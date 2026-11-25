@@ -1237,7 +1237,6 @@ impl OAuthProvider {
             return Err(OAuthError::InvalidToken("Invalid token".to_string()));
         }
         if stored.data.expires_at <= now {
-            self.store.delete_token(&token_id).await?;
             return Err(OAuthError::InvalidToken("Token expired".to_string()));
         }
         let scopes: Vec<String> = stored
@@ -3044,7 +3043,7 @@ mod tests {
             .error_description()
             .contains("missing the \"atproto\" scope"));
         // and a stored session whose access has lapsed is reported expired
-        // and dropped, even while the token's own exp is in the future
+        // and kept, even while the token's own exp is in the future
         let mut lapsed = stored.data.clone();
         lapsed.expires_at = NOW - 1;
         setup
@@ -3064,7 +3063,36 @@ mod tests {
             .read_token("tok-00000000000000000000000000000000")
             .await
             .unwrap()
-            .is_none());
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn access_token_used_just_after_expiry_keeps_session_refreshable() {
+        let setup = setup();
+        let key = dpop_key();
+        let code = run_authorization(&setup, CLIENT_ID, &key, NOW).await;
+        let tokens = run_token(&setup, CLIENT_ID, &key, &code, NOW)
+            .await
+            .unwrap();
+        let late = NOW + TOKEN_MAX_AGE + 30;
+
+        let err = run_verify(&setup, &key, &tokens.access_token, late)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_description(), "Token expired");
+
+        let refreshed = run_refresh(
+            &setup,
+            CLIENT_ID,
+            &key,
+            tokens.refresh_token.as_deref().unwrap(),
+            late,
+        )
+        .await
+        .unwrap();
+        run_verify(&setup, &key, &refreshed.access_token, late)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
