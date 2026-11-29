@@ -410,6 +410,12 @@ pub async fn write_reply_notifications_bulk(
              FROM ancestor a
              JOIN seeds s ON s.uri = a.seed_uri
              WHERE a.height >= 1 AND split_part(a.uri, '/', 3) <> s.did
+               AND NOT EXISTS (
+                   SELECT 1 FROM notification n
+                   WHERE n.did = split_part(a.uri, '/', 3)
+                     AND n.\"recordUri\" = s.uri
+                     AND n.reason IN ('mention', 'quote')
+               )
              ORDER BY 1, 3
              ON CONFLICT (did, \"recordUri\", reason) DO NOTHING",
             &[&dids, &uris, &cids, &sort_ats],

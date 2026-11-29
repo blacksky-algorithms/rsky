@@ -44,6 +44,17 @@ static ACTOR_CACHE: std::sync::LazyLock<DashMap<String, ()>> =
 const ACTOR_CACHE_MAX_SIZE: usize = 2_000_000;
 /// How long a loop waits before retrying work deferred by a fence.
 const FENCE_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// Inserts a post notification unless the recipient already has one of the
+/// reasons in `$8` for the same record: one notification per recipient per post.
+const INSERT_OUTRANKED_NOTIFICATION: &str = "INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \"reasonSubject\", \"sortAt\")
+     SELECT $1::varchar, $2::varchar, $3::varchar, $4::varchar, $5::varchar, $6::varchar, $7::varchar
+     WHERE NOT EXISTS (
+         SELECT 1 FROM notification
+         WHERE did = $1 AND \"recordUri\" = $3 AND reason = ANY($8::varchar[])
+     )
+     ON CONFLICT (did, \"recordUri\", reason) DO NOTHING";
+const QUOTE_OUTRANKED_BY: &[&str] = &["mention"];
+const REPLY_OUTRANKED_BY: &[&str] = &["mention", "quote"];
 const EMBED_IMAGES: &str = "app.bsky.embed.images";
 const EMBED_GALLERY: &str = "app.bsky.embed.gallery";
 const EMBED_GALLERY_IMAGE: &str = "app.bsky.embed.gallery#image";
@@ -3425,6 +3436,7 @@ impl IndexerManager {
                 ));
 
                 // Mention notifications from facets
+                let post_notifs_start = notif_rows.len();
                 if let Some(facets) = record.get("facets").and_then(|f| f.as_array()) {
                     for facet in facets {
                         let features = facet.get("features").and_then(|f| f.as_array());
@@ -3489,7 +3501,10 @@ impl IndexerManager {
                     for (_, _, subject, _, _, _) in &quote_data[quotes_before..] {
                         if let Ok(subject_uri) = AtUri::new(subject.clone(), None) {
                             let quoted_author = subject_uri.get_hostname();
-                            if quoted_author != pj.did.as_str() {
+                            let mentioned = notif_rows[post_notifs_start..]
+                                .iter()
+                                .any(|n| n.did == *quoted_author);
+                            if quoted_author != pj.did.as_str() && !mentioned {
                                 notif_rows.push(bulk::NotificationRow {
                                     did: quoted_author.to_owned(),
                                     author: pj.did.clone(),
@@ -4233,6 +4248,11 @@ impl IndexerManager {
             tracing::debug!("no facets found for post {}", uri);
         }
 
+        // Handle embed.record (quote posts)
+        if let Some(embed) = record.get("embed") {
+            Self::handle_post_embeds(client, embed, &uri, cid, did, created_at, indexed_at).await?;
+        }
+
         // Reply notifications: walk ancestor chain up to REPLY_NOTIF_DEPTH
         // Matches official Bluesky behavior from post.ts notifsForInsert
         if let Some(parent_uri_str) = reply_parent {
@@ -4264,11 +4284,6 @@ impl IndexerManager {
         .await
         {
             tracing::warn!("failed to insert subscribed-post notifications for {uri}: {e}");
-        }
-
-        // Handle embed.record (quote posts)
-        if let Some(embed) = record.get("embed") {
-            Self::handle_post_embeds(client, embed, &uri, cid, did, created_at, indexed_at).await?;
         }
 
         Ok(())
@@ -4317,9 +4332,7 @@ impl IndexerManager {
                     if ancestor_author != did {
                         if let Err(e) = client
                             .execute(
-                                "INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \"reasonSubject\", \"sortAt\")
-                                 VALUES ($1, $2, $3, $4, $5, $6, $7)
-                                 ON CONFLICT (did, \"recordUri\", reason) DO NOTHING",
+                                INSERT_OUTRANKED_NOTIFICATION,
                                 &[
                                     &ancestor_author,
                                     &did,
@@ -4328,6 +4341,7 @@ impl IndexerManager {
                                     &"reply",
                                     &ancestor_uri_str,
                                     &sort_at,
+                                    &REPLY_OUTRANKED_BY,
                                 ],
                             )
                             .await
@@ -4376,9 +4390,7 @@ impl IndexerManager {
                             if anc_author != &desc_creator {
                                 if let Err(e) = client
                                     .execute(
-                                        "INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \"reasonSubject\", \"sortAt\")
-                                         VALUES ($1, $2, $3, $4, $5, $6, $7)
-                                         ON CONFLICT (did, \"recordUri\", reason) DO NOTHING",
+                                        INSERT_OUTRANKED_NOTIFICATION,
                                         &[
                                             &anc_author,
                                             &desc_creator,
@@ -4387,11 +4399,14 @@ impl IndexerManager {
                                             &"reply",
                                             &anc_uri,
                                             &desc_sort_at,
+                                            &REPLY_OUTRANKED_BY,
                                         ],
                                     )
                                     .await
                                 {
-                                    tracing::warn!("failed to insert reply notification for {desc_uri}: {e}");
+                                    tracing::warn!(
+                                        "failed to insert reply notification for {desc_uri}: {e}"
+                                    );
                                 }
                             }
                         }
@@ -4554,14 +4569,23 @@ impl IndexerManager {
                         };
                         if let Err(e) = client
                             .execute(
-                                "INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \"reasonSubject\", \"sortAt\")
-                                 VALUES ($1, $2, $3, $4, $5, $6, $7)
-                                 ON CONFLICT (did, \"recordUri\", reason) DO NOTHING",
-                                &[&quoted_author, &creator, &post_uri, &post_cid, &"quote", &Some(embed_uri), &sort_at],
+                                INSERT_OUTRANKED_NOTIFICATION,
+                                &[
+                                    &quoted_author,
+                                    &creator,
+                                    &post_uri,
+                                    &post_cid,
+                                    &"quote",
+                                    &Some(embed_uri),
+                                    &sort_at,
+                                    &QUOTE_OUTRANKED_BY,
+                                ],
                             )
                             .await
                         {
-                            tracing::warn!("failed to insert quote notification for {post_uri}: {e}");
+                            tracing::warn!(
+                                "failed to insert quote notification for {post_uri}: {e}"
+                            );
                         }
                     }
                 }
