@@ -4700,4 +4700,196 @@ mod indexer_tests {
 
         cleanup().await;
     }
+
+    #[tokio::test]
+    async fn a_post_notifies_each_recipient_once_on_both_paths() {
+        use crate::types::IndexJob;
+
+        let pool = setup_test_pool();
+        let author = "did:plc:wintermute-test-oncenotif-author";
+        let recipient = "did:plc:wintermute-test-oncenotif-recip";
+        let bystander = "did:plc:wintermute-test-oncenotif-bystander";
+        let client = pool.get().await.unwrap();
+        for did in [author, recipient, bystander] {
+            cleanup_test_data(&pool, did).await;
+            client
+                .execute(
+                    "INSERT INTO actor (did, \"indexedAt\") VALUES ($1, NOW()) \
+                     ON CONFLICT (did) DO NOTHING",
+                    &[&did],
+                )
+                .await
+                .unwrap();
+        }
+
+        let cid = "bafyreihhl5mpvjkrhnnagen2fomozzhnhhdq2jr6cego2nzbvmwewv5rd4";
+        let ts = "2026-11-29T00:00:00.000Z";
+        let uri_of = |did: &str, rkey: &str| format!("at://{did}/app.bsky.feed.post/{rkey}");
+        let parent = uri_of(recipient, "parent");
+        let job =
+            |did: &str, rkey: &str, reply: Option<&str>, quote: bool, mention: Option<&str>| {
+                let mut record = serde_json::json!({
+                    "$type": "app.bsky.feed.post",
+                    "text": "@recipient hello",
+                    "createdAt": ts,
+                });
+                if let Some(reply) = reply {
+                    let strong_ref = serde_json::json!({"uri": reply, "cid": cid});
+                    record["reply"] = serde_json::json!({"root": strong_ref, "parent": strong_ref});
+                }
+                if quote {
+                    record["embed"] = serde_json::json!({
+                        "$type": "app.bsky.embed.record",
+                        "record": {"uri": parent, "cid": cid},
+                    });
+                }
+                if let Some(mention) = mention {
+                    record["facets"] = serde_json::json!([{
+                        "index": {"byteStart": 0, "byteEnd": 10},
+                        "features": [{"$type": "app.bsky.richtext.facet#mention", "did": mention}],
+                    }]);
+                }
+                IndexJob {
+                    uri: uri_of(did, rkey),
+                    cid: cid.to_owned(),
+                    action: WriteAction::Create,
+                    record: Some(record),
+                    indexed_at: ts.to_owned(),
+                    rev: "3loncenotif".to_owned(),
+                    provenance: None,
+                }
+            };
+        let reasons_for = |did: &'static str, rkey: &str| {
+            let client = &client;
+            let uri = uri_of(author, rkey);
+            async move {
+                client
+                    .query(
+                        "SELECT reason FROM notification \
+                         WHERE did = $1 AND \"recordUri\" = $2 ORDER BY reason",
+                        &[&did, &uri],
+                    )
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.get(0))
+                    .collect::<Vec<String>>()
+            }
+        };
+
+        IndexerManager::process_job(&pool, &job(recipient, "parent", None, false, None), false)
+            .await
+            .unwrap();
+
+        let cases = |path: &str| {
+            vec![
+                (
+                    format!("{path}-reply-mention"),
+                    true,
+                    false,
+                    true,
+                    "mention",
+                ),
+                (
+                    format!("{path}-quote-mention"),
+                    false,
+                    true,
+                    true,
+                    "mention",
+                ),
+                (format!("{path}-reply-quote"), true, true, false, "quote"),
+                (format!("{path}-reply"), true, false, false, "reply"),
+            ]
+        };
+        let job_for = |(rkey, reply, quote, mention, _): &(String, bool, bool, bool, &str)| {
+            job(
+                author,
+                rkey,
+                reply.then_some(parent.as_str()),
+                *quote,
+                mention.then_some(recipient),
+            )
+        };
+
+        for case in cases("live") {
+            IndexerManager::process_job(&pool, &job_for(&case), false)
+                .await
+                .unwrap();
+            assert_eq!(
+                reasons_for(recipient, &case.0).await,
+                vec![case.4],
+                "{}",
+                case.0
+            );
+        }
+
+        let bulk_cases = cases("bulk");
+        let jobs: Vec<(Vec<u8>, IndexJob)> = bulk_cases
+            .iter()
+            .map(|case| (case.0.clone().into_bytes(), job_for(case)))
+            .collect();
+        let (results, batch_failed) =
+            IndexerManager::process_jobs_batch(&pool, &jobs, false, false).await;
+        assert!(!batch_failed);
+        assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+        for case in &bulk_cases {
+            assert_eq!(
+                reasons_for(recipient, &case.0).await,
+                vec![case.4],
+                "{}",
+                case.0
+            );
+        }
+
+        // A reply indexed before its parent: indexing the parent repairs the
+        // thread without adding a reply notification beside the mention.
+        let middle = uri_of(author, "late-middle");
+        IndexerManager::process_job(
+            &pool,
+            &job(author, "early-child", Some(&middle), false, Some(recipient)),
+            false,
+        )
+        .await
+        .unwrap();
+        IndexerManager::process_job(
+            &pool,
+            &job(author, "late-middle", Some(&parent), false, None),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reasons_for(recipient, "early-child").await, vec!["mention"]);
+        assert_eq!(reasons_for(recipient, "late-middle").await, vec!["reply"]);
+
+        // Mentioning someone else leaves the parent author's reply notification.
+        let other = |rkey: &str| job(author, rkey, Some(&parent), false, Some(bystander));
+        IndexerManager::process_job(&pool, &other("live-other"), false)
+            .await
+            .unwrap();
+        let (results, batch_failed) = IndexerManager::process_jobs_batch(
+            &pool,
+            &[(b"bulk-other".to_vec(), other("bulk-other"))],
+            false,
+            false,
+        )
+        .await;
+        assert!(!batch_failed);
+        assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+        for rkey in ["live-other", "bulk-other"] {
+            assert_eq!(reasons_for(recipient, rkey).await, vec!["reply"], "{rkey}");
+            assert_eq!(
+                reasons_for(bystander, rkey).await,
+                vec!["mention"],
+                "{rkey}"
+            );
+        }
+
+        client
+            .execute("DELETE FROM quote WHERE subject = $1", &[&parent])
+            .await
+            .unwrap();
+        for did in [author, recipient, bystander] {
+            cleanup_test_data(&pool, did).await;
+        }
+    }
 }
