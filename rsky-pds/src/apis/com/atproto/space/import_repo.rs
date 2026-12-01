@@ -96,8 +96,9 @@ pub async fn space_import_repo(
             let (collection, rkey) = path
                 .split_once('/')
                 .ok_or_else(|| ApiError::InvalidRequest(format!("bad record path: {path}")))?;
-            let value_json: serde_json::Value =
-                rsky_common::cbor_to_struct(value.clone()).map_err(|_| ApiError::RuntimeError)?;
+            // A record that doesn't decode is the caller's archive, as in the STAR path.
+            let value_json: serde_json::Value = rsky_common::cbor_to_struct(value.clone())
+                .map_err(|error| ApiError::InvalidRequest(format!("bad record bytes: {error}")))?;
             records.push(ImportedRecord {
                 collection: collection.to_string(),
                 rkey: rkey.to_string(),

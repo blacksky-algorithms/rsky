@@ -3500,7 +3500,6 @@ async fn import_repo_rejects_malformed_car_records() {
 /// bytes"); the CAR form maps the decode failure to `RuntimeError`, a 500 that
 /// reads as a server fault and invites a migration tool to retry forever.
 #[tokio::test]
-#[ignore = "bug: import_repo.rs:100 maps an undecodable CAR record to a 500 RuntimeError instead of 400 InvalidRequest"]
 async fn import_repo_answers_undecodable_car_records_as_a_client_error() {
     let s = setup().await;
     let import = format!("/xrpc/com.atproto.space.importRepo?space={}", s.space);
