@@ -135,6 +135,14 @@ mod indexer_tests {
 
         drop(
             client
+                .execute(
+                    "DELETE FROM feed_item WHERE \"originatorDid\" = $1",
+                    &[&did],
+                )
+                .await,
+        );
+        drop(
+            client
                 .execute("DELETE FROM record WHERE did = $1", &[&did])
                 .await,
         );
@@ -2258,6 +2266,123 @@ mod indexer_tests {
     }
 
     #[tokio::test]
+    async fn bulk_like_repost_and_quote_copies_keep_empty_subject_fields() {
+        use crate::indexer::bulk::{self, SubjectRecordRow};
+
+        let pool = setup_test_pool();
+        let creator = "did:plc:wintermute-test-empty-subject";
+        let cid = "bafyreihhl5mpvjkrhnnagen2fomozzhnhhdq2jr6cego2nzbvmwewv5rd4";
+        let target = "at://did:plc:wintermute-test-empty-subject-target/app.bsky.feed.post/p1";
+        let stamp = "2026-07-30T00:00:00.000Z";
+        cleanup_test_data(&pool, creator).await;
+
+        let client = pool.get().await.unwrap();
+        let quote_prefix = format!("at://{creator}/%");
+        client
+            .execute("DELETE FROM quote WHERE uri LIKE $1", &[&quote_prefix])
+            .await
+            .unwrap();
+        client
+            .execute("DELETE FROM post_agg WHERE uri IN ($1, '')", &[&target])
+            .await
+            .unwrap();
+
+        let row =
+            |collection: &str, rkey: &str, subject: &str, subject_cid: &str| SubjectRecordRow {
+                uri: format!("at://{creator}/{collection}/{rkey}"),
+                cid: cid.to_owned(),
+                creator: creator.to_owned(),
+                subject: subject.to_owned(),
+                subject_cid: subject_cid.to_owned(),
+                created_at: stamp.to_owned(),
+                indexed_at: stamp.to_owned(),
+                via: None,
+                via_cid: Some(String::new()),
+            };
+
+        let likes = [
+            row("app.bsky.feed.like", "empty", "", ""),
+            row("app.bsky.feed.like", "full", target, cid),
+        ];
+        bulk::copy_insert_likes(&client, &likes, true)
+            .await
+            .unwrap();
+        let reposts = [
+            row("app.bsky.feed.repost", "empty", "", ""),
+            row("app.bsky.feed.repost", "nocid", target, ""),
+        ];
+        bulk::copy_insert_reposts(&client, &reposts, true)
+            .await
+            .unwrap();
+        let quote_uri = format!("at://{creator}/app.bsky.feed.post/quoting");
+        bulk::copy_insert_quotes(
+            &client,
+            &[(
+                quote_uri.clone(),
+                cid.to_owned(),
+                target.to_owned(),
+                String::new(),
+                stamp.to_owned(),
+                stamp.to_owned(),
+            )],
+            false,
+        )
+        .await
+        .unwrap();
+
+        for (table, expected) in [
+            ("like", vec![("", ""), (target, cid)]),
+            ("repost", vec![("", ""), (target, "")]),
+        ] {
+            let query = format!(
+                "SELECT subject, \"subjectCid\", via, \"viaCid\" FROM \"{table}\" \
+                 WHERE creator = $1 ORDER BY subject"
+            );
+            let rows = client.query(&query, &[&creator]).await.unwrap();
+            assert_eq!(rows.len(), 2, "{table} must hold exactly both rows");
+            for (found, (subject, subject_cid)) in rows.iter().zip(expected) {
+                assert_eq!(found.get::<_, String>(0), subject);
+                assert_eq!(found.get::<_, String>(1), subject_cid);
+                assert_eq!(found.get::<_, Option<String>>(2), None);
+                assert_eq!(found.get::<_, Option<String>>(3), None);
+            }
+        }
+        let counted = client
+            .query_one(
+                "SELECT \"likeCount\", \"repostCount\" FROM post_agg WHERE uri = $1",
+                &[&target],
+            )
+            .await
+            .unwrap();
+        assert_eq!(counted.get::<_, i64>(0), 1);
+        assert_eq!(counted.get::<_, i64>(1), 1);
+        let uncounted = client
+            .query_one("SELECT count(*) FROM post_agg WHERE uri = ''", &[])
+            .await
+            .unwrap();
+        assert_eq!(uncounted.get::<_, i64>(0), 0);
+        let quote = client
+            .query_one(
+                "SELECT subject, \"subjectCid\" FROM quote WHERE uri = $1",
+                &[&quote_uri],
+            )
+            .await
+            .unwrap();
+        assert_eq!(quote.get::<_, String>(0), target);
+        assert_eq!(quote.get::<_, String>(1), "");
+
+        client
+            .execute("DELETE FROM quote WHERE uri LIKE $1", &[&quote_prefix])
+            .await
+            .unwrap();
+        client
+            .execute("DELETE FROM post_agg WHERE uri = $1", &[&target])
+            .await
+            .unwrap();
+        cleanup_test_data(&pool, creator).await;
+    }
+
+    #[tokio::test]
     async fn bulk_aggregates_increment_exactly_and_are_replay_safe() {
         use crate::indexer::bulk::{self, PostCopyRow};
 
@@ -2389,6 +2514,26 @@ mod indexer_tests {
             "like-via-repost",
         );
         assert!(rows.is_empty());
+
+        // Liking through the author's own repost notifies the author once
+        let mut rows = Vec::new();
+        IndexerManager::collect_subject_notifications(
+            &mut rows,
+            &serde_json::json!({
+                "subject": {"uri": "at://did:plc:subject-author/app.bsky.feed.post/abc"},
+                "via": {"uri": "at://did:plc:subject-author/app.bsky.feed.repost/xyz"},
+            }),
+            "did:plc:liker",
+            "at://did:plc:liker/app.bsky.feed.like/4",
+            "cid4",
+            "at://did:plc:subject-author/app.bsky.feed.post/abc",
+            "2026-07-30T00:00:00.000Z",
+            "like",
+            "like-via-repost",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].did, "did:plc:subject-author");
+        assert_eq!(rows[0].reason, "like");
 
         // Empty subject generates nothing
         let mut rows = Vec::new();
@@ -2596,6 +2741,120 @@ mod indexer_tests {
         for did in [author, recipient] {
             cleanup_test_data(&pool, did).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_bulk_batch_without_the_like_constraint_keeps_one_row_per_subject() {
+        use crate::types::IndexJob;
+
+        // A `like` table with no `(subject, creator)` constraint, ahead of the
+        // real one on this pool's search path only.
+        let pool = setup_test_pool();
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(
+                "CREATE SCHEMA IF NOT EXISTS likes_without_unique;
+                 CREATE TABLE IF NOT EXISTS likes_without_unique.\"like\"
+                   (LIKE public.\"like\" INCLUDING DEFAULTS INCLUDING GENERATED);
+                 CREATE UNIQUE INDEX IF NOT EXISTS like_uri_idx
+                   ON likes_without_unique.\"like\" (uri);",
+            )
+            .await
+            .unwrap();
+        let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:postgres@localhost:5432/bsky_test".to_owned()
+        });
+        let separator = if database_url.contains('?') { '&' } else { '?' };
+        let unconstrained = crate::config::create_pg_pool(
+            &format!(
+                "{database_url}{separator}options=-csearch_path%3Dlikes_without_unique,public"
+            ),
+            crate::config::pg_pool_config(16),
+        )
+        .expect("test pool builds");
+
+        let liker = "did:plc:wintermute-test-repeated-liker";
+        cleanup_test_data(&pool, liker).await;
+        let client = pool.get().await.unwrap();
+        client
+            .execute(
+                "DELETE FROM likes_without_unique.\"like\" WHERE creator = $1",
+                &[&liker],
+            )
+            .await
+            .unwrap();
+        let post = "at://did:plc:wintermute-test-repeated-author/app.bsky.feed.post/p1";
+        let cid = "bafyreihhl5mpvjkrhnnagen2fomozzhnhhdq2jr6cego2nzbvmwewv5rd4";
+        let ts = "2026-11-18T00:00:00.000Z";
+        let like = |rkey: &str, subject: &str| {
+            let uri = format!("at://{liker}/app.bsky.feed.like/{rkey}");
+            let job = IndexJob {
+                uri: uri.clone(),
+                cid: cid.to_owned(),
+                action: WriteAction::Create,
+                record: Some(serde_json::json!({
+                    "$type": "app.bsky.feed.like",
+                    "subject": {"uri": subject, "cid": cid},
+                    "createdAt": ts,
+                })),
+                indexed_at: ts.to_owned(),
+                rev: "3repeated".to_owned(),
+                provenance: None,
+            };
+            (uri.into_bytes(), job)
+        };
+        let jobs = vec![
+            like("first", post),
+            like("second", post),
+            like("empty1", ""),
+            like("empty2", ""),
+        ];
+
+        let (results, batch_failed) =
+            IndexerManager::process_jobs_batch(&unconstrained, &jobs, true, false).await;
+
+        assert!(!batch_failed, "{results:?}");
+        assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+        let rows: Vec<(String, String)> = client
+            .query(
+                "SELECT uri, subject FROM likes_without_unique.\"like\" \
+                 WHERE creator = $1 ORDER BY uri",
+                &[&liker],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    format!("at://{liker}/app.bsky.feed.like/empty1"),
+                    String::new()
+                ),
+                (
+                    format!("at://{liker}/app.bsky.feed.like/first"),
+                    post.to_owned()
+                ),
+            ]
+        );
+        let records: i64 = client
+            .query_one("SELECT count(*) FROM record WHERE did = $1", &[&liker])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(records, 4);
+
+        client
+            .execute(
+                "DELETE FROM likes_without_unique.\"like\" WHERE creator = $1",
+                &[&liker],
+            )
+            .await
+            .unwrap();
+        cleanup_test_data(&pool, liker).await;
     }
 
     #[tokio::test]
@@ -2836,6 +3095,40 @@ mod indexer_tests {
         for did in [liker, author] {
             cleanup_test_data(&pool, did).await;
         }
+    }
+
+    #[test]
+    fn admitted_by_key_keeps_the_first_job_under_each_key() {
+        use crate::types::{IndexJob, WriteAction};
+
+        let job = |rkey: &str| IndexJob {
+            uri: format!("at://did:plc:lookupdid/app.bsky.feed.post/{rkey}"),
+            cid: "cid".to_owned(),
+            action: WriteAction::Create,
+            record: None,
+            indexed_at: "2026-08-01T00:00:00.000Z".to_owned(),
+            rev: "3a".to_owned(),
+            provenance: None,
+        };
+        let admitted: Vec<(Vec<u8>, IndexJob)> = vec![
+            (b"k1".to_vec(), job("first")),
+            (b"k2".to_vec(), job("second")),
+            (b"k1".to_vec(), job("repeat")),
+        ];
+
+        let by_key = IndexerManager::admitted_by_key(&admitted);
+
+        assert_eq!(by_key.len(), 2);
+        assert_eq!(
+            by_key[b"k1".as_slice()].uri,
+            "at://did:plc:lookupdid/app.bsky.feed.post/first"
+        );
+        assert_eq!(
+            by_key[b"k2".as_slice()].uri,
+            "at://did:plc:lookupdid/app.bsky.feed.post/second"
+        );
+        assert!(!by_key.contains_key(b"k3".as_slice()));
+        assert!(IndexerManager::admitted_by_key(&[]).is_empty());
     }
 
     #[test]
@@ -3233,9 +3526,305 @@ mod indexer_tests {
                 assert!(got_via.is_none() && got_via_cid.is_none(), "{uri}");
             }
         }
+
+        let single_actor = "did:plc:wintermute-test-via-single";
+        cleanup_test_data(&pool, single_actor).await;
+        for (coll, record) in [
+            (
+                "app.bsky.feed.like",
+                serde_json::json!({"$type": "app.bsky.feed.like", "subject": subject, "via": via, "createdAt": ts}),
+            ),
+            (
+                "app.bsky.feed.repost",
+                serde_json::json!({"$type": "app.bsky.feed.repost", "subject": subject, "via": via, "createdAt": ts}),
+            ),
+        ] {
+            let single_job = IndexJob {
+                uri: format!("at://{single_actor}/{coll}/selfvia"),
+                ..job(coll, "selfvia", record)
+            };
+            IndexerManager::process_job(&pool, &single_job, false)
+                .await
+                .unwrap();
+        }
+
+        let notif_rows = client
+            .query(
+                "SELECT author, reason FROM notification WHERE did = $1 ORDER BY author, reason",
+                &[&author],
+            )
+            .await
+            .unwrap();
+        let notifs: Vec<(String, String)> =
+            notif_rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+        assert_eq!(
+            notifs,
+            vec![
+                (actor.to_owned(), "follow".to_owned()),
+                (actor.to_owned(), "like".to_owned()),
+                (actor.to_owned(), "like".to_owned()),
+                (actor.to_owned(), "repost".to_owned()),
+                (single_actor.to_owned(), "like".to_owned()),
+                (single_actor.to_owned(), "repost".to_owned()),
+            ]
+        );
         drop(client);
 
-        for did in [author, actor] {
+        for did in [author, actor, single_actor] {
+            cleanup_test_data(&pool, did).await;
+        }
+    }
+
+    #[test]
+    fn sort_at_is_the_earlier_of_created_at_and_indexed_at() {
+        let earlier = "2024-01-02T03:04:05.000Z";
+        let later = "2026-08-04T00:00:00.000Z";
+        let times = |created: &str, indexed: &str| {
+            IndexerManager::created_and_sort_at(&serde_json::json!({"createdAt": created}), indexed)
+        };
+        assert_eq!(
+            times(earlier, later),
+            (earlier.to_owned(), earlier.to_owned())
+        );
+        assert_eq!(
+            times(later, earlier),
+            (later.to_owned(), earlier.to_owned())
+        );
+        assert_eq!(times(later, later), (later.to_owned(), later.to_owned()));
+        assert_eq!(
+            IndexerManager::created_and_sort_at(&serde_json::json!({}), later),
+            (later.to_owned(), later.to_owned())
+        );
+    }
+
+    #[test]
+    fn created_at_is_normalized_before_it_is_compared() {
+        let indexed = "2026-08-04T00:00:00.000Z";
+        let times = |created: &str| {
+            IndexerManager::created_and_sort_at(&serde_json::json!({"createdAt": created}), indexed)
+        };
+        let both = |value: &str| (value.to_owned(), value.to_owned());
+        assert_eq!(
+            times("2024-01-02T12:04:05+09:00"),
+            both("2024-01-02T03:04:05.000Z")
+        );
+        assert_eq!(
+            times("2024-01-02T03:04:05.123456Z"),
+            both("2024-01-02T03:04:05.123Z")
+        );
+        assert_eq!(
+            times("2024-01-02T03:04:05"),
+            both("2024-01-02T03:04:05.000Z")
+        );
+        assert_eq!(
+            times("Tue, 02 Jan 2024 03:04:05 GMT"),
+            both("2024-01-02T03:04:05.000Z")
+        );
+        assert_eq!(
+            times("2026-08-03T23:30:00-05:00"),
+            ("2026-08-04T04:30:00.000Z".to_owned(), indexed.to_owned())
+        );
+        for malformed in ["", "!x", "next tuesday"] {
+            assert_eq!(times(malformed), both("1970-01-01T00:00:00.000Z"));
+        }
+    }
+
+    #[tokio::test]
+    async fn subject_records_sort_at_record_time_on_both_paths() {
+        assert_subject_records_sort_at(
+            "sortat",
+            "2024-01-02T03:04:05.000Z",
+            "2024-01-02T03:04:05.000Z",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn subject_records_normalize_created_at_on_both_paths() {
+        assert_subject_records_sort_at(
+            "sortat-offset",
+            "2024-01-02T12:04:05+09:00",
+            "2024-01-02T03:04:05.000Z",
+        )
+        .await;
+        assert_subject_records_sort_at("sortat-malformed", "!x", "1970-01-01T00:00:00.000Z").await;
+    }
+
+    async fn assert_subject_records_sort_at(tag: &str, created: &str, expected_sort_at: &str) {
+        use crate::types::{IndexJob, WriteAction};
+
+        let pool = setup_test_pool();
+        let author = &format!("did:plc:wintermute-test-{tag}-author");
+        let reposter = &format!("did:plc:wintermute-test-{tag}-reposter");
+        let actor = &format!("did:plc:wintermute-test-{tag}-actor");
+        for did in [author, reposter, actor] {
+            cleanup_test_data(&pool, did).await;
+        }
+        let client = pool.get().await.unwrap();
+        for did in [author, reposter, actor] {
+            client
+                .execute(
+                    "INSERT INTO actor (did, \"indexedAt\") VALUES ($1, NOW()) \
+                     ON CONFLICT (did) DO NOTHING",
+                    &[&did],
+                )
+                .await
+                .unwrap();
+        }
+        drop(client);
+
+        let cid = "bafyreihhl5mpvjkrhnnagen2fomozzhnhhdq2jr6cego2nzbvmwewv5rd4";
+        let indexed = "2026-08-04T00:00:00.000Z";
+        let via = format!("at://{reposter}/app.bsky.feed.repost/sortatvia");
+        let job = |collection: &str, rkey: &str, record: serde_json::Value| IndexJob {
+            uri: format!("at://{actor}/{collection}/{rkey}"),
+            cid: cid.to_owned(),
+            action: WriteAction::Create,
+            record: Some(record),
+            indexed_at: indexed.to_owned(),
+            rev: "3a".to_owned(),
+            provenance: None,
+        };
+        let subject_record = |kind: &str, post: &str| {
+            serde_json::json!({
+                "$type": kind,
+                "subject": {"uri": format!("at://{author}/app.bsky.feed.post/{post}"), "cid": cid},
+                "via": {"uri": via, "cid": cid},
+                "createdAt": created
+            })
+        };
+        let follow_record = |subject: &str| {
+            serde_json::json!({
+                "$type": "app.bsky.graph.follow", "subject": subject, "createdAt": created
+            })
+        };
+
+        for single in [
+            job(
+                "app.bsky.feed.like",
+                "single",
+                subject_record("app.bsky.feed.like", "one"),
+            ),
+            job(
+                "app.bsky.feed.repost",
+                "single",
+                subject_record("app.bsky.feed.repost", "one"),
+            ),
+            job("app.bsky.graph.follow", "single", follow_record(author)),
+        ] {
+            IndexerManager::process_job(&pool, &single, true)
+                .await
+                .unwrap();
+        }
+
+        let batch = vec![
+            (
+                b"b1".to_vec(),
+                job(
+                    "app.bsky.feed.like",
+                    "batch",
+                    subject_record("app.bsky.feed.like", "two"),
+                ),
+            ),
+            (
+                b"b2".to_vec(),
+                job(
+                    "app.bsky.feed.repost",
+                    "batch",
+                    subject_record("app.bsky.feed.repost", "two"),
+                ),
+            ),
+            (
+                b"b3".to_vec(),
+                job("app.bsky.graph.follow", "batch", follow_record(reposter)),
+            ),
+        ];
+        let (results, batch_failed) =
+            IndexerManager::process_jobs_batch(&pool, &batch, false, true).await;
+        assert!(!batch_failed);
+        for (_, r) in &results {
+            assert!(r.is_ok(), "job failed: {r:?}");
+        }
+
+        let client = pool.get().await.unwrap();
+        let rows = client
+            .query(
+                "SELECT \"recordUri\", did, reason, \"sortAt\" FROM notification \
+                 WHERE author = $1 ORDER BY \"recordUri\", reason",
+                &[&actor],
+            )
+            .await
+            .unwrap();
+        let got: Vec<(String, String, String, String)> = rows
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+            .collect();
+        let uri = |collection: &str, rkey: &str| format!("at://{actor}/{collection}/{rkey}");
+        let row = |record_uri: String, did: &str, reason: &str| {
+            (
+                record_uri,
+                did.to_owned(),
+                reason.to_owned(),
+                expected_sort_at.to_owned(),
+            )
+        };
+        let expected = vec![
+            row(uri("app.bsky.feed.like", "batch"), author, "like"),
+            row(
+                uri("app.bsky.feed.like", "batch"),
+                reposter,
+                "like-via-repost",
+            ),
+            row(uri("app.bsky.feed.like", "single"), author, "like"),
+            row(
+                uri("app.bsky.feed.like", "single"),
+                reposter,
+                "like-via-repost",
+            ),
+            row(uri("app.bsky.feed.repost", "batch"), author, "repost"),
+            row(
+                uri("app.bsky.feed.repost", "batch"),
+                reposter,
+                "repost-via-repost",
+            ),
+            row(uri("app.bsky.feed.repost", "single"), author, "repost"),
+            row(
+                uri("app.bsky.feed.repost", "single"),
+                reposter,
+                "repost-via-repost",
+            ),
+            row(uri("app.bsky.graph.follow", "batch"), reposter, "follow"),
+            row(uri("app.bsky.graph.follow", "single"), author, "follow"),
+        ];
+        assert_eq!(got, expected);
+
+        for table in ["\"like\"", "repost", "follow"] {
+            let created_ats: Vec<String> = client
+                .query(
+                    &format!("SELECT \"createdAt\" FROM {table} WHERE creator = $1"),
+                    &[&actor],
+                )
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            assert_eq!(created_ats, vec![expected_sort_at; 2], "{table}");
+        }
+        let feed_sort_ats: Vec<String> = client
+            .query(
+                "SELECT \"sortAt\" FROM feed_item WHERE \"originatorDid\" = $1 AND type = 'repost'",
+                &[&actor],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(feed_sort_ats, vec![expected_sort_at; 2]);
+        drop(client);
+
+        for did in [author, reposter, actor] {
             cleanup_test_data(&pool, did).await;
         }
     }
@@ -3409,6 +3998,261 @@ mod indexer_tests {
         for did in [author, liker] {
             cleanup_test_data(&pool, did).await;
         }
+    }
+
+    fn prune_seed(
+        did: &str,
+        collection: &str,
+        rkey: &str,
+        record: serde_json::Value,
+        indexed_at: &str,
+        rev: &str,
+    ) -> crate::types::IndexJob {
+        crate::types::IndexJob {
+            action: WriteAction::Create,
+            uri: format!("at://{did}/{collection}/{rkey}"),
+            cid: format!("bafyprune{rkey}"),
+            rev: rev.to_owned(),
+            record: Some(record),
+            indexed_at: indexed_at.to_owned(),
+            provenance: None,
+        }
+    }
+
+    async fn prune_reset(pool: &Pool, did: &str) {
+        cleanup_test_data(pool, did).await;
+        let client = pool.get().await.unwrap();
+        client
+            .execute("DELETE FROM actor_block WHERE creator = $1", &[&did])
+            .await
+            .unwrap();
+        client
+            .execute(
+                "DELETE FROM wintermute.reconcile_fence WHERE did = $1",
+                &[&did],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn prune_indexed(pool: &Pool, did: &str) -> Vec<String> {
+        crate::reconcile::prune::absent_uris(
+            pool,
+            did,
+            &std::collections::HashSet::new(),
+            "9999-01-01T00:00:00.000Z",
+        )
+        .await
+        .unwrap()
+    }
+
+    const PRUNE_OLD: &str = "2024-01-01T00:00:00.000Z";
+    const PRUNE_CUTOFF: &str = "2025-01-01T00:00:00.000Z";
+    const PRUNE_NEW: &str = "2026-01-01T00:00:00.000Z";
+
+    #[tokio::test]
+    async fn prune_removes_what_the_export_lacks() {
+        use crate::reconcile::prune::{Pruned, prune_absent};
+        use serde_json::json;
+
+        let pool = setup_test_pool();
+        let did = "did:plc:pruneabsent";
+        prune_reset(&pool, did).await;
+
+        let like = |rkey: &str| json!({"subject": {"uri": format!("at://did:plc:prunesubject/app.bsky.feed.post/{rkey}"), "cid": "bafytest"}, "createdAt": PRUNE_OLD});
+        let seeds = [
+            (
+                "app.bsky.feed.post",
+                "keep",
+                json!({"text": "kept", "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.feed.post",
+                "gone",
+                json!({"text": "deleted", "createdAt": PRUNE_OLD}),
+            ),
+            ("app.bsky.feed.like", "keep", like("a")),
+            ("app.bsky.feed.like", "gone", like("b")),
+            ("app.bsky.feed.repost", "gone", like("c")),
+            (
+                "app.bsky.graph.follow",
+                "gone",
+                json!({"subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.graph.block",
+                "gone",
+                json!({"subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD}),
+            ),
+        ];
+        for (collection, rkey, record) in seeds {
+            let job = prune_seed(did, collection, rkey, record, PRUNE_OLD, "3a");
+            IndexerManager::process_job(&pool, &job, true)
+                .await
+                .unwrap();
+        }
+        assert_eq!(prune_indexed(&pool, did).await.len(), 7);
+
+        let kept = [
+            format!("at://{did}/app.bsky.feed.like/keep"),
+            format!("at://{did}/app.bsky.feed.post/keep"),
+        ];
+        let present: std::collections::HashSet<String> = kept.iter().cloned().collect();
+        let pruned = prune_absent(&pool, did, &present, "3b", PRUNE_CUTOFF, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            pruned,
+            Pruned {
+                absent: 5,
+                remaining: 0
+            }
+        );
+        assert_eq!(prune_indexed(&pool, did).await, kept);
+        let client = pool.get().await.unwrap();
+        let posts: i64 = client
+            .query_one("SELECT COUNT(*) FROM post WHERE creator = $1", &[&did])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(posts, 1);
+
+        let again = prune_absent(&pool, did, &present, "3b", PRUNE_CUTOFF, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            again,
+            Pruned {
+                absent: 0,
+                remaining: 0
+            }
+        );
+        prune_reset(&pool, did).await;
+    }
+
+    #[tokio::test]
+    async fn prune_leaves_newer_and_space_records() {
+        use crate::reconcile::prune::{Pruned, prune_absent};
+        use serde_json::json;
+
+        let pool = setup_test_pool();
+        let did = "did:plc:prunenewer";
+        prune_reset(&pool, did).await;
+
+        let like = |rkey: &str| json!({"subject": {"uri": format!("at://did:plc:prunesubject/app.bsky.feed.post/{rkey}"), "cid": "bafytest"}, "createdAt": PRUNE_OLD});
+        let seeds = [
+            ("app.bsky.feed.like", "late", like("d"), PRUNE_NEW, "3a"),
+            ("app.bsky.feed.like", "space", like("e"), PRUNE_OLD, "3a"),
+            (
+                "app.bsky.feed.post",
+                "ahead",
+                json!({"text": "newer", "createdAt": PRUNE_OLD}),
+                PRUNE_OLD,
+                "3z",
+            ),
+            (
+                "app.bsky.graph.follow",
+                "gone",
+                json!({"subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD}),
+                PRUNE_OLD,
+                "3a",
+            ),
+        ];
+        for (collection, rkey, record, indexed_at, rev) in seeds {
+            let job = prune_seed(did, collection, rkey, record, indexed_at, rev);
+            IndexerManager::process_job(&pool, &job, true)
+                .await
+                .unwrap();
+        }
+        let client = pool.get().await.unwrap();
+        client
+            .execute(
+                "UPDATE \"like\" SET space_uri = 'at://did:plc:prunesubject/space' WHERE uri = $1",
+                &[&format!("at://{did}/app.bsky.feed.like/space")],
+            )
+            .await
+            .unwrap();
+
+        let pruned = prune_absent(
+            &pool,
+            did,
+            &std::collections::HashSet::new(),
+            "3b",
+            PRUNE_CUTOFF,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pruned,
+            Pruned {
+                absent: 2,
+                remaining: 1
+            }
+        );
+        assert_eq!(
+            prune_indexed(&pool, did).await,
+            [
+                format!("at://{did}/app.bsky.feed.like/late"),
+                format!("at://{did}/app.bsky.feed.post/ahead"),
+            ]
+        );
+        let likes: i64 = client
+            .query_one("SELECT COUNT(*) FROM \"like\" WHERE creator = $1", &[&did])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(likes, 2);
+        prune_reset(&pool, did).await;
+    }
+
+    #[tokio::test]
+    async fn prune_reports_what_a_fenced_actor_keeps() {
+        use crate::reconcile::prune::{Pruned, prune_absent};
+        use serde_json::json;
+
+        let pool = setup_test_pool();
+        let did = "did:plc:prunefenced";
+        prune_reset(&pool, did).await;
+
+        let job = prune_seed(
+            did,
+            "app.bsky.graph.follow",
+            "held",
+            json!({"subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD}),
+            PRUNE_OLD,
+            "3a",
+        );
+        IndexerManager::process_job(&pool, &job, true)
+            .await
+            .unwrap();
+        let client = pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO wintermute.reconcile_fence (did, workflow_id) VALUES ($1, 'prune-test')",
+                &[&did],
+            )
+            .await
+            .unwrap();
+
+        let pruned = prune_absent(
+            &pool,
+            did,
+            &std::collections::HashSet::new(),
+            "3b",
+            PRUNE_CUTOFF,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pruned,
+            Pruned {
+                absent: 1,
+                remaining: 1
+            }
+        );
+        prune_reset(&pool, did).await;
     }
 
     mod calendar_tests {
@@ -3945,5 +4789,170 @@ mod indexer_tests {
             assert_eq!(rsvp_row(&pool, BEN).await.len(), 1);
             cleanup(&pool).await;
         }
+    }
+
+    #[tokio::test]
+    async fn subscribed_post_notifications_fan_out_to_activity_subscribers() {
+        use crate::types::{IndexJob, WriteAction};
+
+        let pool = setup_test_pool();
+        let author = "did:plc:wintermute-test-subpost-author";
+        let posts_only = "did:plc:wintermute-test-subpost-posts";
+        let with_replies = "did:plc:wintermute-test-subpost-replies";
+        let non_follower = "did:plc:wintermute-test-subpost-nonfollower";
+        let dids = [author, posts_only, with_replies, non_follower];
+        let client = pool.get().await.unwrap();
+        let cleanup = || async {
+            for did in dids {
+                cleanup_test_data(&pool, did).await;
+            }
+            client
+                .execute(
+                    "DELETE FROM activity_subscription WHERE \"subjectDid\" = $1",
+                    &[&author],
+                )
+                .await
+                .unwrap();
+        };
+        cleanup().await;
+
+        for (creator, key, reply) in [
+            (posts_only, "k1", false),
+            (with_replies, "k2", true),
+            (non_follower, "k3", true),
+        ] {
+            client
+                .execute(
+                    "INSERT INTO activity_subscription (creator, \"subjectDid\", key, \"indexedAt\", post, reply) \
+                     VALUES ($1, $2, $3, '2026-01-01T00:00:00Z', true, $4)",
+                    &[&creator, &author, &key, &reply],
+                )
+                .await
+                .unwrap();
+        }
+        let follow = |creator: &'static str, subject: &'static str| {
+            let client = &client;
+            async move {
+                client
+                    .execute(
+                        "INSERT INTO follow (uri, cid, creator, \"subjectDid\", \"createdAt\", \"indexedAt\") \
+                         VALUES ($1, 'bafyfollow', $2, $3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                        &[
+                            &format!("at://{creator}/app.bsky.graph.follow/{}", subject.len()),
+                            &creator,
+                            &subject,
+                        ],
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        follow(posts_only, author).await;
+        follow(with_replies, author).await;
+        follow(author, with_replies).await;
+        let declare = |allow: &'static str| {
+            let client = &client;
+            async move {
+                client
+                    .execute(
+                        "INSERT INTO record (uri, cid, did, json, \"indexedAt\") VALUES ($1, 'bafydecl', $2, $3, '2026-01-01T00:00:00Z') \
+                         ON CONFLICT (uri) DO UPDATE SET json = EXCLUDED.json",
+                        &[
+                            &format!("at://{author}/app.bsky.notification.declaration/self"),
+                            &author,
+                            &format!(r#"{{"$type":"app.bsky.notification.declaration","allowSubscriptions":"{allow}"}}"#),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        let now = chrono::Utc::now()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        let stale = (chrono::Utc::now() - chrono::Duration::days(2))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        let cid = "bafyreihhl5mpvjkrhnnagen2fomozzhnhhdq2jr6cego2nzbvmwewv5rd4".to_owned();
+        let uri = |rkey: &str| format!("at://{author}/app.bsky.feed.post/{rkey}");
+        let job = |rkey: &str, ts: &str, reply_to: Option<&str>| {
+            let mut record = serde_json::json!({
+                "$type": "app.bsky.feed.post",
+                "text": "subscribed",
+                "createdAt": ts,
+            });
+            if let Some(parent) = reply_to {
+                record["reply"] = serde_json::json!({
+                    "root": {"uri": parent, "cid": cid},
+                    "parent": {"uri": parent, "cid": cid},
+                });
+            }
+            IndexJob {
+                uri: uri(rkey),
+                cid: cid.clone(),
+                action: WriteAction::Create,
+                record: Some(record),
+                indexed_at: ts.to_owned(),
+                rev: "3a".to_owned(),
+                provenance: None,
+            }
+        };
+        let recipients = |rkey: &str| {
+            let record_uri = uri(rkey);
+            let client = &client;
+            async move {
+                client
+                    .query(
+                        "SELECT did FROM notification \
+                         WHERE \"recordUri\" = $1 AND reason = 'subscribed-post' ORDER BY did",
+                        &[&record_uri],
+                    )
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.get::<_, String>(0))
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        let top = uri("top");
+        let batch = vec![
+            (b"k1".to_vec(), job("top", &now, None)),
+            (b"k2".to_vec(), job("reply", &now, Some(&top))),
+            (b"k3".to_vec(), job("old", &stale, None)),
+        ];
+        for _ in 0..2 {
+            let (results, batch_failed) =
+                IndexerManager::process_jobs_batch(&pool, &batch, false, false).await;
+            assert!(!batch_failed);
+            assert!(results.iter().all(|(_, r)| r.is_ok()));
+        }
+        assert_eq!(recipients("top").await, vec![posts_only, with_replies]);
+        assert_eq!(recipients("reply").await, vec![with_replies]);
+        assert_eq!(recipients("old").await, Vec::<String>::new());
+
+        IndexerManager::process_job(&pool, &job("single", &now, None), false)
+            .await
+            .unwrap();
+        IndexerManager::process_job(&pool, &job("single-reply", &now, Some(&top)), false)
+            .await
+            .unwrap();
+        assert_eq!(recipients("single").await, vec![posts_only, with_replies]);
+        assert_eq!(recipients("single-reply").await, vec![with_replies]);
+
+        declare("mutuals").await;
+        IndexerManager::process_job(&pool, &job("mutuals", &now, None), false)
+            .await
+            .unwrap();
+        assert_eq!(recipients("mutuals").await, vec![with_replies]);
+
+        declare("none").await;
+        IndexerManager::process_job(&pool, &job("none", &now, None), false)
+            .await
+            .unwrap();
+        assert_eq!(recipients("none").await, Vec::<String>::new());
+
+        cleanup().await;
     }
 }

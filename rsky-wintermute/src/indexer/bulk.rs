@@ -194,6 +194,22 @@ pub struct SubjectRecordRow {
     pub via_cid: Option<String>,
 }
 
+/// Drops every like after a batch's first for the same `(subject, creator)`
+/// and returns how many were dropped. The like kept is the one the unique
+/// constraint keeps, so a table loaded before that constraint is built holds
+/// the same rows as one loaded after.
+pub fn drop_repeated_likes(rows: &mut Vec<SubjectRecordRow>) -> usize {
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    let mut first: Vec<bool> = rows
+        .iter()
+        .map(|row| seen.insert((row.subject.as_str(), row.creator.as_str())))
+        .collect();
+    first.reverse();
+    let before = rows.len();
+    rows.retain(|_| first.pop().unwrap_or(true));
+    before - rows.len()
+}
+
 /// A follow row for bulk `COPY`: DID subject plus optional via attribution.
 pub struct FollowCopyRow {
     pub uri: String,
@@ -403,6 +419,67 @@ pub async fn write_reply_notifications_bulk(
     Ok(())
 }
 
+/// A newly indexed post that may fan out `subscribed-post` notifications.
+pub struct SubscribedPostSeed {
+    pub did: String,
+    pub uri: String,
+    pub cid: String,
+    pub sort_at: String,
+    pub is_reply: bool,
+}
+
+/// Notify every activity subscriber of each post's author. Replies only reach
+/// subscribers who opted into replies. Posts older than a day are skipped so
+/// replays and backfills do not push stale posts to subscribers. The author's
+/// `allowSubscriptions` declaration (default and unknown values: followers) is
+/// enforced here because subscriptions are never revalidated after an unfollow
+/// or a declaration change.
+pub async fn write_subscribed_post_notifications_bulk(
+    client: &deadpool_postgres::Client,
+    seeds: &[SubscribedPostSeed],
+) -> Result<(), WintermuteError> {
+    if seeds.is_empty() {
+        return Ok(());
+    }
+    let dids: Vec<&str> = seeds.iter().map(|s| s.did.as_str()).collect();
+    let uris: Vec<&str> = seeds.iter().map(|s| s.uri.as_str()).collect();
+    let cids: Vec<&str> = seeds.iter().map(|s| s.cid.as_str()).collect();
+    let sort_ats: Vec<&str> = seeds.iter().map(|s| s.sort_at.as_str()).collect();
+    let is_replies: Vec<bool> = seeds.iter().map(|s| s.is_reply).collect();
+
+    client
+        .execute(
+            "INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \"sortAt\")
+             SELECT a.creator, s.did, s.uri, s.cid, 'subscribed-post', s.sort_at
+             FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::bool[])
+                 AS s(did, uri, cid, sort_at, is_reply)
+             JOIN activity_subscription a ON a.\"subjectDid\" = s.did
+             LEFT JOIN record r
+                 ON r.uri = 'at://' || s.did || '/app.bsky.notification.declaration/self'
+             WHERE CASE WHEN s.is_reply THEN a.reply ELSE a.post END
+               AND a.creator <> s.did
+               AND s.sort_at > to_char(now() AT TIME ZONE 'UTC' - interval '1 day', 'YYYY-MM-DD\"T\"HH24:MI:SS')
+               AND EXISTS (
+                   SELECT 1 FROM follow f
+                   WHERE f.creator = a.creator AND f.\"subjectDid\" = s.did
+               )
+               AND CASE substring(r.json FROM '\"allowSubscriptions\":\\s*\"([a-z]+)\"')
+                   WHEN 'none' THEN false
+                   WHEN 'mutuals' THEN EXISTS (
+                       SELECT 1 FROM follow f
+                       WHERE f.creator = s.did AND f.\"subjectDid\" = a.creator
+                   )
+                   ELSE true
+               END
+             ORDER BY 1, 3
+             ON CONFLICT (did, \"recordUri\", reason) DO NOTHING",
+            &[&dids, &uris, &cids, &sort_ats, &is_replies],
+        )
+        .await?;
+
+    Ok(())
+}
+
 /// Bulk insert records using `COPY` protocol.
 /// Returns vector of booleans indicating which records were applied (not stale).
 pub async fn copy_insert_records(
@@ -455,7 +532,7 @@ pub async fn copy_insert_records(
             .map_err(|e| WintermuteError::Other(format!("buffer write error: {e}")))?;
     }
 
-    sink.send(bytes::Bytes::from(buffer)).await?;
+    send_copy(sink.as_mut(), buffer).await?;
     sink.close().await?;
     let copy_ms = copy_start.elapsed().as_millis();
 
@@ -535,7 +612,7 @@ pub async fn copy_ensure_actors(
             .map_err(|e| WintermuteError::Other(format!("buffer write error: {e}")))?;
     }
 
-    sink.send(bytes::Bytes::from(buffer)).await?;
+    send_copy(sink.as_mut(), buffer).await?;
     sink.close().await?;
     let copy_ms = copy_start.elapsed().as_millis();
 
@@ -618,7 +695,7 @@ pub async fn copy_insert_posts(
         .map_err(|e| WintermuteError::Other(format!("buffer write error: {e}")))?;
     }
 
-    sink.send(bytes::Bytes::from(buffer)).await?;
+    send_copy(sink.as_mut(), buffer).await?;
     sink.close().await?;
     let copy_ms = copy_start.elapsed().as_millis();
 
@@ -728,7 +805,7 @@ pub async fn copy_insert_feed_items(
         .map_err(|e| WintermuteError::Other(format!("buffer write error: {e}")))?;
     }
 
-    sink.send(bytes::Bytes::from(buffer)).await?;
+    send_copy(sink.as_mut(), buffer).await?;
     sink.close().await?;
     let copy_ms = copy_start.elapsed().as_millis();
 
@@ -783,7 +860,7 @@ pub async fn copy_insert_likes(
     // Phase 2: COPY data
     let copy_start = Instant::now();
     let copy_stmt = client
-        .copy_in("COPY _bulk_like (uri, cid, creator, subject, subject_cid, created_at, indexed_at, via, via_cid) FROM STDIN WITH (FORMAT text, DELIMITER E'\\t', NULL '')")
+        .copy_in("COPY _bulk_like (uri, cid, creator, subject, subject_cid, created_at, indexed_at, via, via_cid) FROM STDIN WITH (FORMAT text, DELIMITER E'\\t')")
         .await?;
 
     let sink = copy_stmt;
@@ -798,8 +875,8 @@ pub async fn copy_insert_likes(
         let subject_cid = escape_copy_field(&row.subject_cid);
         let created_at = escape_copy_field(&row.created_at);
         let indexed_at = escape_copy_field(&row.indexed_at);
-        let via = escape_copy_field(row.via.as_deref().unwrap_or(""));
-        let via_cid = escape_copy_field(row.via_cid.as_deref().unwrap_or(""));
+        let via = escape_copy_opt(row.via.as_deref().filter(|v| !v.is_empty()));
+        let via_cid = escape_copy_opt(row.via_cid.as_deref().filter(|v| !v.is_empty()));
         writeln!(
             buffer,
             "{uri}\t{cid}\t{creator}\t{subject}\t{subject_cid}\t{created_at}\t{indexed_at}\t{via}\t{via_cid}"
@@ -807,7 +884,7 @@ pub async fn copy_insert_likes(
         .map_err(|e| WintermuteError::Other(format!("buffer write error: {e}")))?;
     }
 
-    sink.send(bytes::Bytes::from(buffer)).await?;
+    send_copy(sink.as_mut(), buffer).await?;
     sink.close().await?;
     let copy_ms = copy_start.elapsed().as_millis();
 
@@ -831,7 +908,10 @@ pub async fn copy_insert_likes(
     let mut likes: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     for row in &inserted {
         applied.insert(row.get::<_, String>(0));
-        *likes.entry(row.get::<_, String>(1)).or_insert(0) += 1;
+        let subject = row.get::<_, String>(1);
+        if !subject.is_empty() {
+            *likes.entry(subject).or_insert(0) += 1;
+        }
     }
     if compute_agg {
         increment_post_agg(client, "likeCount", likes).await?;
@@ -900,7 +980,7 @@ pub async fn copy_insert_follows(
         .map_err(|e| WintermuteError::Other(format!("buffer write error: {e}")))?;
     }
 
-    sink.send(bytes::Bytes::from(buffer)).await?;
+    send_copy(sink.as_mut(), buffer).await?;
     sink.close().await?;
     let copy_ms = copy_start.elapsed().as_millis();
 
@@ -997,7 +1077,7 @@ pub async fn copy_insert_reposts(
     // Phase 2: COPY data
     let copy_start = Instant::now();
     let copy_stmt = client
-        .copy_in("COPY _bulk_repost (uri, cid, creator, subject, subject_cid, created_at, indexed_at, via, via_cid) FROM STDIN WITH (FORMAT text, DELIMITER E'\\t', NULL '')")
+        .copy_in("COPY _bulk_repost (uri, cid, creator, subject, subject_cid, created_at, indexed_at, via, via_cid) FROM STDIN WITH (FORMAT text, DELIMITER E'\\t')")
         .await?;
 
     let sink = copy_stmt;
@@ -1012,8 +1092,8 @@ pub async fn copy_insert_reposts(
         let subject_cid = escape_copy_field(&row.subject_cid);
         let created_at = escape_copy_field(&row.created_at);
         let indexed_at = escape_copy_field(&row.indexed_at);
-        let via = escape_copy_field(row.via.as_deref().unwrap_or(""));
-        let via_cid = escape_copy_field(row.via_cid.as_deref().unwrap_or(""));
+        let via = escape_copy_opt(row.via.as_deref().filter(|v| !v.is_empty()));
+        let via_cid = escape_copy_opt(row.via_cid.as_deref().filter(|v| !v.is_empty()));
         writeln!(
             buffer,
             "{uri}\t{cid}\t{creator}\t{subject}\t{subject_cid}\t{created_at}\t{indexed_at}\t{via}\t{via_cid}"
@@ -1021,7 +1101,7 @@ pub async fn copy_insert_reposts(
         .map_err(|e| WintermuteError::Other(format!("buffer write error: {e}")))?;
     }
 
-    sink.send(bytes::Bytes::from(buffer)).await?;
+    send_copy(sink.as_mut(), buffer).await?;
     sink.close().await?;
     let copy_ms = copy_start.elapsed().as_millis();
 
@@ -1045,7 +1125,10 @@ pub async fn copy_insert_reposts(
     let mut reposts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     for row in &inserted {
         applied.insert(row.get::<_, String>(0));
-        *reposts.entry(row.get::<_, String>(1)).or_insert(0) += 1;
+        let subject = row.get::<_, String>(1);
+        if !subject.is_empty() {
+            *reposts.entry(subject).or_insert(0) += 1;
+        }
     }
     if compute_agg {
         increment_post_agg(client, "repostCount", reposts).await?;
@@ -1089,7 +1172,7 @@ pub async fn copy_insert_quotes(
 
     let copy_start = Instant::now();
     let copy_stmt = client
-        .copy_in("COPY _bulk_quote (uri, cid, subject, subject_cid, created_at, indexed_at) FROM STDIN WITH (FORMAT text, DELIMITER E'\\t', NULL '')")
+        .copy_in("COPY _bulk_quote (uri, cid, subject, subject_cid, created_at, indexed_at) FROM STDIN WITH (FORMAT text, DELIMITER E'\\t')")
         .await?;
 
     let sink = copy_stmt;
@@ -1110,7 +1193,7 @@ pub async fn copy_insert_quotes(
         .map_err(|e| WintermuteError::Other(format!("buffer write error: {e}")))?;
     }
 
-    sink.send(bytes::Bytes::from(buffer)).await?;
+    send_copy(sink.as_mut(), buffer).await?;
     sink.close().await?;
     let copy_ms = copy_start.elapsed().as_millis();
 
@@ -1196,7 +1279,7 @@ pub async fn copy_insert_blocks(
         .map_err(|e| WintermuteError::Other(format!("buffer write error: {e}")))?;
     }
 
-    sink.send(bytes::Bytes::from(buffer)).await?;
+    send_copy(sink.as_mut(), buffer).await?;
     sink.close().await?;
     let copy_ms = copy_start.elapsed().as_millis();
 
@@ -1270,7 +1353,7 @@ pub async fn copy_insert_post_embed_images(
             .map_err(|e| WintermuteError::Other(format!("buffer write error: {e}")))?;
     }
 
-    sink.send(bytes::Bytes::from(buffer)).await?;
+    send_copy(sink.as_mut(), buffer).await?;
     sink.close().await?;
     let copy_ms = copy_start.elapsed().as_millis();
 
@@ -1346,7 +1429,7 @@ pub async fn copy_insert_post_embed_videos(
             .map_err(|e| WintermuteError::Other(format!("buffer write error: {e}")))?;
     }
 
-    sink.send(bytes::Bytes::from(buffer)).await?;
+    send_copy(sink.as_mut(), buffer).await?;
     sink.close().await?;
     let copy_ms = copy_start.elapsed().as_millis();
 
@@ -1379,8 +1462,122 @@ pub async fn copy_insert_post_embed_videos(
     Ok(())
 }
 
+/// Most COPY bytes sent as one protocol message; the server ends the
+/// connection on a message of 1 GiB or more.
+const COPY_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+fn copy_chunks(buffer: Vec<u8>, max: usize) -> impl Iterator<Item = bytes::Bytes> {
+    let bytes = bytes::Bytes::from(buffer);
+    (0..bytes.len())
+        .step_by(max)
+        .map(move |start| bytes.slice(start..bytes.len().min(start + max)))
+}
+
+async fn send_copy(
+    mut sink: std::pin::Pin<&mut tokio_postgres::CopyInSink<bytes::Bytes>>,
+    buffer: Vec<u8>,
+) -> Result<(), tokio_postgres::Error> {
+    for chunk in copy_chunks(buffer, COPY_CHUNK_BYTES) {
+        sink.send(chunk).await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{SubjectRecordRow, copy_chunks, drop_repeated_likes};
+
+    fn like(rkey: &str, creator: &str, subject: &str) -> SubjectRecordRow {
+        SubjectRecordRow {
+            uri: format!("at://{creator}/app.bsky.feed.like/{rkey}"),
+            cid: String::new(),
+            creator: creator.to_owned(),
+            subject: subject.to_owned(),
+            subject_cid: String::new(),
+            created_at: String::new(),
+            indexed_at: String::new(),
+            via: None,
+            via_cid: None,
+        }
+    }
+
+    fn rkeys(rows: &[SubjectRecordRow]) -> Vec<&str> {
+        rows.iter()
+            .map(|row| row.uri.rsplit('/').next().unwrap_or(""))
+            .collect()
+    }
+
+    #[test]
+    fn the_first_like_of_a_subject_and_creator_is_the_one_kept() {
+        let post = "at://did:plc:author/app.bsky.feed.post/1";
+        let other = "at://did:plc:author/app.bsky.feed.post/2";
+        let mut rows = vec![
+            like("a", "did:plc:one", post),
+            like("b", "did:plc:one", other),
+            like("c", "did:plc:one", post),
+            like("d", "did:plc:two", post),
+            like("e", "did:plc:one", post),
+            like("f", "did:plc:two", post),
+        ];
+
+        assert_eq!(drop_repeated_likes(&mut rows), 3);
+        assert_eq!(rkeys(&rows), vec!["a", "b", "d"]);
+    }
+
+    #[test]
+    fn likes_without_a_subject_repeat_like_any_other() {
+        let mut rows = vec![
+            like("a", "did:plc:one", ""),
+            like("b", "did:plc:one", ""),
+            like("c", "did:plc:two", ""),
+        ];
+
+        assert_eq!(drop_repeated_likes(&mut rows), 1);
+        assert_eq!(rkeys(&rows), vec!["a", "c"]);
+    }
+
+    #[test]
+    fn distinct_likes_are_all_kept() {
+        let mut rows = vec![
+            like(
+                "a",
+                "did:plc:one",
+                "at://did:plc:author/app.bsky.feed.post/1",
+            ),
+            like(
+                "b",
+                "did:plc:one",
+                "at://did:plc:author/app.bsky.feed.post/2",
+            ),
+        ];
+
+        assert_eq!(drop_repeated_likes(&mut rows), 0);
+        assert_eq!(rkeys(&rows), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn copy_chunks_split_a_buffer_in_order() {
+        let chunks: Vec<_> = copy_chunks(b"abcdefgh".to_vec(), 3).collect();
+        assert_eq!(chunks, vec![&b"abc"[..], &b"def"[..], &b"gh"[..]]);
+    }
+
+    #[test]
+    fn copy_chunks_keep_an_exact_multiple_whole() {
+        let chunks: Vec<_> = copy_chunks(b"abcdef".to_vec(), 3).collect();
+        assert_eq!(chunks, vec![&b"abc"[..], &b"def"[..]]);
+    }
+
+    #[test]
+    fn copy_chunks_pass_a_small_buffer_through() {
+        let chunks: Vec<_> = copy_chunks(b"ab".to_vec(), 3).collect();
+        assert_eq!(chunks, vec![&b"ab"[..]]);
+    }
+
+    #[test]
+    fn copy_chunks_of_nothing_are_none() {
+        assert_eq!(copy_chunks(Vec::new(), 3).count(), 0);
+    }
+
     // A table truncated but not declared fails on a fresh connection, not in review.
     #[test]
     fn every_truncated_staging_table_is_declared() {

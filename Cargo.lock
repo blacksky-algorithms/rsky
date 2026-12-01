@@ -8298,7 +8298,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-firehose"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8321,7 +8321,7 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
- "tokio-tungstenite 0.18.0",
+ "tokio-tungstenite 0.26.2",
  "url",
 ]
 
@@ -8367,7 +8367,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-labeler"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "atrium-api 0.24.10",
@@ -8385,6 +8385,7 @@ dependencies = [
  "reqwest 0.12.23",
  "retry",
  "rsky-common",
+ "rsky-firehose",
  "rsky-lexicon",
  "serde",
  "serde_bytes",
@@ -8399,7 +8400,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-lexicon"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8442,7 +8443,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-pds"
-version = "1.14.15"
+version = "1.14.21"
 dependencies = [
  "anyhow",
  "argon2",
@@ -8787,7 +8788,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-wintermute"
-version = "0.14.3"
+version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",

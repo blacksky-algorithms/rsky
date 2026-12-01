@@ -163,6 +163,77 @@ mod backfiller_tests {
         );
     }
 
+    /// A network with its own PLC directory: the DID is known only there, so
+    /// the backfiller has to resolve it through `PLC_URL`, as the ingester
+    /// does, to find the PDS it downloads the repo from.
+    #[tokio::test]
+    #[serial]
+    async fn test_process_job_resolves_through_plc_url() {
+        use mockito::Matcher;
+
+        let did = "did:plc:r7fdhqmw3h2cifeakw5hmvy6";
+        let mut server = mockito::Server::new_async().await;
+        let plc = server
+            .mock(
+                "GET",
+                Matcher::Regex(r"^/did(%3A|:)plc(%3A|:)r7fdhqmw3h2cifeakw5hmvy6$".into()),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "@context": ["https://www.w3.org/ns/did/v1"],
+                    "id": did,
+                    "service": [{
+                        "id": "#atproto_pds",
+                        "type": "AtprotoPersonalDataServer",
+                        "serviceEndpoint": server.url(),
+                    }],
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let car_bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../rsky-repo/resources/test/valid_repo.car"
+        ))
+        .unwrap();
+        let pds = server
+            .mock("GET", "/xrpc/com.atproto.sync.getRepo")
+            .match_query(Matcher::UrlEncoded("did".into(), did.into()))
+            .with_status(200)
+            .with_header("content-type", "application/vnd.ipld.car")
+            .with_body(car_bytes)
+            .create_async()
+            .await;
+
+        let (storage, _dir) = setup_test_storage();
+        let job = BackfillJob {
+            did: did.to_owned(),
+            retry_count: 0,
+            priority: false,
+        };
+        let http_client = rsky_identity::safe_fetch::SafeClient::new(
+            rsky_identity::safe_fetch::NetworkPolicy::PERMISSIVE,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+
+        // SAFETY: serial test; nothing else reads the environment meanwhile.
+        unsafe { std::env::set_var("PLC_URL", server.url()) };
+        let result =
+            BackfillerManager::process_job(&storage, &http_client, &dashmap::DashMap::new(), &job)
+                .await;
+        unsafe { std::env::remove_var("PLC_URL") };
+
+        result.unwrap();
+        plc.assert_async().await;
+        pds.assert_async().await;
+        // valid_repo.car's MST references exactly 6 live records
+        assert_eq!(storage.firehose_backfill_len().unwrap(), 6);
+    }
+
     #[tokio::test]
     async fn test_process_job_with_invalid_did() {
         let (storage, _dir) = setup_test_storage();

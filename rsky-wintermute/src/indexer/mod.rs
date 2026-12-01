@@ -24,6 +24,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use rsky_identity::IdResolver;
 use rsky_identity::types::IdentityResolverOpts;
 use rsky_syntax::aturi::AtUri;
+use rsky_syntax::datetime::normalize_datetime_always;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -1714,6 +1715,16 @@ impl IndexerManager {
         rest.split('/').next().unwrap_or(rest)
     }
 
+    fn admitted_by_key(
+        admitted: &[(Vec<u8>, IndexJob)],
+    ) -> std::collections::HashMap<&[u8], &IndexJob> {
+        let mut by_key = std::collections::HashMap::with_capacity(admitted.len());
+        for (key, job) in admitted {
+            by_key.entry(key.as_slice()).or_insert(job);
+        }
+        by_key
+    }
+
     /// Runs a batch under the write gate of every actor in it: fenced or
     /// stale work is answered without touching the appview, and progress
     /// is recorded for every actor whose jobs were applied.
@@ -1779,10 +1790,11 @@ impl IndexerManager {
         }
         let (applied, batch_failed) =
             Self::apply_jobs_batch(pool, &admitted, bulk_load, skip_boilerplate, &gate_mode).await;
+        let admitted_by_key = Self::admitted_by_key(&admitted);
         let mut progress: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
         for (key, result) in &applied {
             if result.is_ok() {
-                if let Some((_, job)) = admitted.iter().find(|(k, _)| k == key) {
+                if let Some(job) = admitted_by_key.get(key.as_slice()) {
                     let did = Self::job_did(job);
                     let entry = progress.entry(did).or_insert(job.rev.as_str());
                     if job.rev.as_str() > *entry {
@@ -1801,8 +1813,8 @@ impl IndexerManager {
         let failed_dids: std::collections::HashSet<&str> = applied
             .iter()
             .filter(|(_, result)| result.is_err())
-            .filter_map(|(key, _)| admitted.iter().find(|(k, _)| k == key))
-            .map(|(_, job)| Self::job_did(job))
+            .filter_map(|(key, _)| admitted_by_key.get(key.as_slice()))
+            .map(|job| Self::job_did(job))
             .collect();
         results.extend(applied);
         let mut batch_failed = batch_failed;
@@ -3339,6 +3351,7 @@ impl IndexerManager {
         let mut notif_rows: Vec<bulk::NotificationRow> = Vec::new();
         // (did, uri, cid, sort_at) for reply posts; ancestor notifications need queries
         let mut reply_posts: Vec<(String, String, String, String)> = Vec::new();
+        let mut subscribed_seeds: Vec<bulk::SubscribedPostSeed> = Vec::with_capacity(jobs.len());
 
         for pj in jobs {
             if let Some(record) = &pj.job.record {
@@ -3446,6 +3459,13 @@ impl IndexerManager {
                         sort_at.clone(),
                     ));
                 }
+                subscribed_seeds.push(bulk::SubscribedPostSeed {
+                    did: pj.did.clone(),
+                    uri: uri.clone(),
+                    cid: pj.job.cid.clone(),
+                    sort_at: sort_at.clone(),
+                    is_reply,
+                });
 
                 // Extract embed data for images and videos
                 if let Some(embed) = record.get("embed") {
@@ -3510,12 +3530,18 @@ impl IndexerManager {
                 bulk::copy_insert_quotes(client, &quote_data, compute_agg).await
             },
             async {
-                if !compute_agg || (notif_rows.is_empty() && reply_posts.is_empty()) {
+                if !compute_agg || subscribed_seeds.is_empty() {
                     return Ok(());
                 }
                 let conn = pool.get().await.map_err(WintermuteError::Pool)?;
                 bulk::copy_insert_notifications(&conn, &notif_rows).await?;
-                bulk::write_reply_notifications_bulk(&conn, &reply_posts).await
+                bulk::write_reply_notifications_bulk(&conn, &reply_posts).await?;
+                if let Err(e) =
+                    bulk::write_subscribed_post_notifications_bulk(&conn, &subscribed_seeds).await
+                {
+                    tracing::warn!("failed to insert subscribed-post notifications: {e}");
+                }
+                Ok(())
             }
         );
         embed_result?;
@@ -3673,10 +3699,7 @@ impl IndexerManager {
                     .and_then(|s| s.get("cid"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let created_at = record
-                    .get("createdAt")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&pj.job.indexed_at);
+                let (created_at, sort_at) = Self::created_and_sort_at(record, &pj.job.indexed_at);
                 let (via, via_cid) = Self::extract_via(record);
 
                 Self::collect_subject_notifications(
@@ -3686,7 +3709,7 @@ impl IndexerManager {
                     &uri,
                     &pj.job.cid,
                     subject_uri,
-                    &pj.job.indexed_at,
+                    &sort_at,
                     "like",
                     "like-via-repost",
                 );
@@ -3697,7 +3720,7 @@ impl IndexerManager {
                     creator: pj.did.clone(),
                     subject: subject_uri.to_owned(),
                     subject_cid: subject_cid.to_owned(),
-                    created_at: created_at.to_owned(),
+                    created_at,
                     indexed_at: pj.job.indexed_at.clone(),
                     via,
                     via_cid,
@@ -3706,6 +3729,9 @@ impl IndexerManager {
                 metrics::INDEXER_LIKE_EVENTS_TOTAL.inc();
             }
         }
+
+        let repeated = bulk::drop_repeated_likes(&mut like_data);
+        metrics::INDEXER_REPEATED_LIKES_TOTAL.inc_by(repeated as u64);
 
         // The notification insert is independent of the like rows (ungated,
         // deduped), so it runs on its own connection concurrently with the
@@ -3753,7 +3779,7 @@ impl IndexerManager {
         uri: &str,
         cid: &str,
         subject_uri: &str,
-        indexed_at: &str,
+        sort_at: &str,
         reason: &'static str,
         via_reason: &'static str,
     ) {
@@ -3772,7 +3798,7 @@ impl IndexerManager {
                 record_cid: cid.to_owned(),
                 reason,
                 reason_subject: Some(subject_uri.to_owned()),
-                sort_at: indexed_at.to_owned(),
+                sort_at: sort_at.to_owned(),
             });
         }
         let via_uri_str = record
@@ -3782,7 +3808,7 @@ impl IndexerManager {
         if let Some(via_uri_str) = via_uri_str {
             if let Ok(via_uri) = AtUri::new(via_uri_str.to_owned(), None) {
                 let reposter = via_uri.get_hostname();
-                if reposter != did {
+                if reposter != did && reposter != subject_author {
                     notif_rows.push(bulk::NotificationRow {
                         did: reposter.to_owned(),
                         author: did.to_owned(),
@@ -3790,11 +3816,24 @@ impl IndexerManager {
                         record_cid: cid.to_owned(),
                         reason: via_reason,
                         reason_subject: Some(via_uri_str.to_owned()),
-                        sort_at: indexed_at.to_owned(),
+                        sort_at: sort_at.to_owned(),
                     });
                 }
             }
         }
+    }
+
+    fn created_and_sort_at(record: &serde_json::Value, indexed_at: &str) -> (String, String) {
+        let created_at = record
+            .get("createdAt")
+            .and_then(|v| v.as_str())
+            .map_or_else(|| indexed_at.to_owned(), normalize_datetime_always);
+        let sort_at = if indexed_at < created_at.as_str() {
+            indexed_at.to_owned()
+        } else {
+            created_at.clone()
+        };
+        (created_at, sort_at)
     }
 
     async fn copy_batch_insert_follows(
@@ -3816,10 +3855,7 @@ impl IndexerManager {
             if let Some(record) = &pj.job.record {
                 let uri = pj.uri.to_string();
                 let subject = record.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-                let created_at = record
-                    .get("createdAt")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&pj.job.indexed_at);
+                let (created_at, sort_at) = Self::created_and_sort_at(record, &pj.job.indexed_at);
                 let (via, via_cid) = Self::extract_via(record);
 
                 if !subject.is_empty() {
@@ -3830,7 +3866,7 @@ impl IndexerManager {
                         record_cid: pj.job.cid.clone(),
                         reason: "follow",
                         reason_subject: None,
-                        sort_at: pj.job.indexed_at.clone(),
+                        sort_at,
                     });
                 }
 
@@ -3839,7 +3875,7 @@ impl IndexerManager {
                     cid: pj.job.cid.clone(),
                     creator: pj.did.clone(),
                     subject_did: subject.to_owned(),
-                    created_at: created_at.to_owned(),
+                    created_at,
                     indexed_at: pj.job.indexed_at.clone(),
                     via,
                     via_cid,
@@ -3886,16 +3922,7 @@ impl IndexerManager {
                     .and_then(|s| s.get("cid"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let created_at = record
-                    .get("createdAt")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&pj.job.indexed_at)
-                    .to_owned();
-                let sort_at = if pj.job.indexed_at < created_at {
-                    pj.job.indexed_at.clone()
-                } else {
-                    created_at.clone()
-                };
+                let (created_at, sort_at) = Self::created_and_sort_at(record, &pj.job.indexed_at);
                 let (via, via_cid) = Self::extract_via(record);
 
                 Self::collect_subject_notifications(
@@ -3905,7 +3932,7 @@ impl IndexerManager {
                     &uri,
                     &pj.job.cid,
                     subject_uri,
-                    &pj.job.indexed_at,
+                    &sort_at,
                     "repost",
                     "repost-via-repost",
                 );
@@ -4222,6 +4249,21 @@ impl IndexerManager {
                     &[&parent_uri_str],
                 )
                 .await?;
+        }
+
+        if let Err(e) = bulk::write_subscribed_post_notifications_bulk(
+            client,
+            &[bulk::SubscribedPostSeed {
+                did: did.to_owned(),
+                uri: uri.clone(),
+                cid: cid.to_owned(),
+                sort_at: sort_at.to_owned(),
+                is_reply: reply_parent.is_some(),
+            }],
+        )
+        .await
+        {
+            tracing::warn!("failed to insert subscribed-post notifications for {uri}: {e}");
         }
 
         // Handle embed.record (quote posts)
@@ -4639,10 +4681,7 @@ impl IndexerManager {
             .and_then(|v| v.get("cid"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let created_at = record
-            .get("createdAt")
-            .and_then(|v| v.as_str())
-            .unwrap_or(indexed_at);
+        let (created_at, sort_at) = Self::created_and_sort_at(record, indexed_at);
 
         let via = record
             .get("via")
@@ -4671,7 +4710,7 @@ impl IndexerManager {
                             "INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \"reasonSubject\", \"sortAt\")
                              VALUES ($1, $2, $3, $4, $5, $6, $7)
                              ON CONFLICT (did, \"recordUri\", reason) DO NOTHING",
-                            &[&subject_author, &did, &uri, &cid, &"like", &Some(subject), &indexed_at],
+                            &[&subject_author, &did, &uri, &cid, &"like", &Some(subject), &sort_at],
                         )
                         .await
                     {
@@ -4683,14 +4722,14 @@ impl IndexerManager {
                 if let Some(via_uri_str) = via {
                     if let Ok(via_uri) = AtUri::new(via_uri_str.to_owned(), None) {
                         let reposter = via_uri.get_hostname();
-                        if reposter != did {
+                        if reposter != did && reposter != subject_author {
                             drop(
                                 client
                                     .execute(
                                         "INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \"reasonSubject\", \"sortAt\")
                                          VALUES ($1, $2, $3, $4, $5, $6, $7)
                                          ON CONFLICT (did, \"recordUri\", reason) DO NOTHING",
-                                        &[&reposter, &did, &uri, &cid, &"like-via-repost", &Some(via_uri_str), &indexed_at],
+                                        &[&reposter, &did, &uri, &cid, &"like-via-repost", &Some(via_uri_str), &sort_at],
                                     )
                                     .await,
                             );
@@ -4756,10 +4795,7 @@ impl IndexerManager {
             .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
         let uri = uri_obj.to_string();
         let subject = record.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-        let created_at = record
-            .get("createdAt")
-            .and_then(|v| v.as_str())
-            .unwrap_or(indexed_at);
+        let (created_at, sort_at) = Self::created_and_sort_at(record, indexed_at);
         let (via, via_cid) = Self::extract_via(record);
 
         // Ensure the follow subject also has an actor row (cached)
@@ -4785,7 +4821,7 @@ impl IndexerManager {
                     "INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \"reasonSubject\", \"sortAt\")
                      VALUES ($1, $2, $3, $4, $5, $6, $7)
                      ON CONFLICT (did, \"recordUri\", reason) DO NOTHING",
-                    &[&subject, &did, &uri, &cid, &"follow", &None::<String>, &indexed_at],
+                    &[&subject, &did, &uri, &cid, &"follow", &None::<String>, &sort_at],
                 )
                 .await
             {
@@ -4878,10 +4914,7 @@ impl IndexerManager {
             .and_then(|v| v.get("cid"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let created_at = record
-            .get("createdAt")
-            .and_then(|v| v.as_str())
-            .unwrap_or(indexed_at);
+        let (created_at, sort_at) = Self::created_and_sort_at(record, indexed_at);
 
         let via = record
             .get("via")
@@ -4900,13 +4933,6 @@ impl IndexerManager {
                 &[&uri, &cid, &did, &subject, &subject_cid, &via, &via_cid, &created_at, &indexed_at],
             )
             .await?;
-
-        // sortAt is the earlier of indexedAt and createdAt
-        let sort_at = if indexed_at < created_at {
-            indexed_at
-        } else {
-            created_at
-        };
 
         // feed_item for repost: postUri is the subject (reposted post)
         client
@@ -4927,7 +4953,7 @@ impl IndexerManager {
                             "INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \"reasonSubject\", \"sortAt\")
                              VALUES ($1, $2, $3, $4, $5, $6, $7)
                              ON CONFLICT (did, \"recordUri\", reason) DO NOTHING",
-                            &[&subject_author, &did, &uri, &cid, &"repost", &Some(subject), &indexed_at],
+                            &[&subject_author, &did, &uri, &cid, &"repost", &Some(subject), &sort_at],
                         )
                         .await
                     {
@@ -4939,14 +4965,14 @@ impl IndexerManager {
                 if let Some(via_uri_str) = via {
                     if let Ok(via_uri) = AtUri::new(via_uri_str.to_owned(), None) {
                         let original_reposter = via_uri.get_hostname();
-                        if original_reposter != did {
+                        if original_reposter != did && original_reposter != subject_author {
                             drop(
                                 client
                                     .execute(
                                         "INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \"reasonSubject\", \"sortAt\")
                                          VALUES ($1, $2, $3, $4, $5, $6, $7)
                                          ON CONFLICT (did, \"recordUri\", reason) DO NOTHING",
-                                        &[&original_reposter, &did, &uri, &cid, &"repost-via-repost", &Some(via_uri_str), &indexed_at],
+                                        &[&original_reposter, &did, &uri, &cid, &"repost-via-repost", &Some(via_uri_str), &sort_at],
                                     )
                                     .await,
                             );

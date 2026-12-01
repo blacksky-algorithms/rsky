@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -5,6 +6,7 @@ use clap::Parser;
 use color_eyre::Result;
 use iroh_car::CarReader;
 use rsky_identity::IdResolver;
+use rsky_identity::safe_fetch::Redirects;
 use rsky_identity::types::IdentityResolverOpts;
 use rsky_repo::readable_repo::ReadableRepo;
 use rsky_repo::storage::memory_blockstore::MemoryBlockstore;
@@ -26,6 +28,10 @@ struct Args {
     /// PostgreSQL connection URL
     #[arg(long, env = "DATABASE_URL")]
     database_url: String,
+
+    /// Delete indexed records the repo no longer holds
+    #[arg(long)]
+    prune: bool,
 }
 
 #[tokio::main]
@@ -55,14 +61,9 @@ async fn main() -> Result<()> {
         &args.database_url,
         rsky_wintermute::config::pg_pool_config(16),
     )?;
-    let http_client = rsky_wintermute::outbound::client()?
-        .builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()?;
-
     for did in &dids {
         println!("\n=== Processing {} ===", did);
-        match process_did(&pool, &http_client, did).await {
+        match process_did(&pool, did, args.prune).await {
             Ok(count) => println!("Successfully indexed {} records for {}", count, did),
             Err(e) => eprintln!("Failed to index {}: {}", did, e),
         }
@@ -72,11 +73,11 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn process_did(
-    pool: &deadpool_postgres::Pool,
-    http_client: &reqwest::Client,
-    did: &str,
-) -> Result<usize> {
+async fn process_did(pool: &deadpool_postgres::Pool, did: &str, prune: bool) -> Result<usize> {
+    let prune_cutoff = (chrono::Utc::now() - chrono::Duration::seconds(60))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+
     // Resolve DID to get PDS endpoint
     let resolver_opts = IdentityResolverOpts {
         timeout: None,
@@ -108,11 +109,12 @@ async fn process_did(
     println!("  PDS: {}", pds_endpoint);
 
     // Fetch CAR file
-    let repo_url = rsky_wintermute::outbound::client()?.checked(&format!(
+    let http_client = rsky_wintermute::outbound::client()?;
+    let repo_url = http_client.checked(&format!(
         "{pds_endpoint}/xrpc/com.atproto.sync.getRepo?did={did}"
     ))?;
     println!("  Fetching CAR...");
-    let response = http_client.get(repo_url).send().await?;
+    let response = http_client.get(repo_url, Redirects::Follow(3)).await?;
 
     if !response.status().is_success() {
         return Err(color_eyre::eyre::eyre!("HTTP error: {}", response.status()));
@@ -240,6 +242,26 @@ async fn process_did(
     }
 
     println!("\r  Indexed: {}, Skipped: {}", indexed_count, skipped_count);
+
+    if prune {
+        let present: HashSet<String> = leaves
+            .iter()
+            .map(|entry| format!("at://{did}/{}", entry.key))
+            .collect();
+        let pruned = rsky_wintermute::reconcile::prune::prune_absent(
+            pool,
+            did,
+            &present,
+            &rev,
+            &prune_cutoff,
+            *rsky_wintermute::config::RECORD_SKIP_BOILERPLATE,
+        )
+        .await?;
+        println!(
+            "  Pruned: {} absent from the repo, {} still indexed",
+            pruned.absent, pruned.remaining
+        );
+    }
 
     // Update profile_agg
     println!("  Updating profile aggregates...");
