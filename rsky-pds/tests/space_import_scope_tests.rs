@@ -456,3 +456,59 @@ async fn import_repo_republishes_managed_records_from_the_stored_policy() {
         "the published policy is not the stored one"
     );
 }
+
+/// The account's actor store, where the space's records live.
+fn actor_store_path(dir: &std::path::Path) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(DID.as_bytes()));
+    dir.join("actors")
+        .join(&hash[0..2])
+        .join(DID)
+        .join("store.sqlite")
+}
+
+/// Replacing the authority's repo and republishing its policy and member
+/// records are one change (reference `importRepo.ts`: one transaction): when
+/// the republish fails, the import fails without having replaced the repo.
+/// A trigger refusing the policy record stands in for a republish failure.
+#[tokio::test]
+#[ignore = "bug: importRepo replaces the repo, then republishes in a separate step, so a failed republish leaves the repo replaced without its policy"]
+async fn import_repo_leaves_the_repo_untouched_when_republishing_fails() {
+    let (dir, client, token) = setup(json!({
+        "$type": "com.atproto.memberspace.policy",
+        "publishPolicy": true,
+    }))
+    .await;
+    create_record(&client, &token, POSTS, "3kpost").await;
+    create_record(&client, &token, COMMENTS, "3kcomment").await;
+    let before = repo_records(&client, &token).await;
+    assert!(
+        before
+            .iter()
+            .any(|(path, _)| *path == format!("{POLICY_COLLECTION}/self")),
+        "the stored policy is published: {before:?}"
+    );
+
+    rusqlite::Connection::open(actor_store_path(dir.path()))
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse_policy BEFORE INSERT ON space_record \
+             WHEN NEW.collection = '{POLICY_COLLECTION}' \
+             BEGIN SELECT RAISE(ABORT, 'republish refused'); END"
+        ))
+        .unwrap();
+
+    let (status, body) = post_bytes(
+        &client,
+        IMPORT,
+        &token,
+        digested_archive(vec![(
+            format!("{POSTS}/3knew"),
+            json!({"$type": POSTS, "text": "new"}),
+        )]),
+    )
+    .await;
+    let after = repo_records(&client, &token).await;
+    assert_ne!(status, Status::Ok, "{body}");
+    assert_eq!(after, before, "the repo was replaced without its policy");
+}
