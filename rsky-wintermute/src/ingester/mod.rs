@@ -1121,7 +1121,7 @@ impl IngesterManager {
         Ok(())
     }
 
-    /// Process an account event by updating the actor's upstream status
+    /// Process an account event by writing the actor's upstream status
     async fn process_account_event(
         pool: &Pool,
         did: &str,
@@ -1161,14 +1161,20 @@ impl IngesterManager {
             }
         };
 
+        // An account event can arrive before the account's first indexed
+        // commit, so an update-only write would drop the status it carries.
+        let indexed_at = event_at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let client = pool.get().await?;
         let result = client
             .execute(
-                "UPDATE actor
-                    SET \"upstreamStatus\" = $1, \"accountEventAt\" = $2
-                  WHERE did = $3
-                    AND (\"accountEventAt\" IS NULL OR \"accountEventAt\" < $2)",
-                &[&upstream_status, &event_at, &did],
+                "INSERT INTO actor (did, \"indexedAt\", \"upstreamStatus\", \"accountEventAt\")
+                 VALUES ($3, $4, $1, $2)
+                 ON CONFLICT (did) DO UPDATE
+                    SET \"upstreamStatus\" = EXCLUDED.\"upstreamStatus\",
+                        \"accountEventAt\" = EXCLUDED.\"accountEventAt\"
+                  WHERE actor.\"accountEventAt\" IS NULL
+                     OR actor.\"accountEventAt\" < EXCLUDED.\"accountEventAt\"",
+                &[&upstream_status, &event_at, &did, &indexed_at],
             )
             .await?;
 
@@ -1180,11 +1186,7 @@ impl IngesterManager {
                 event_at
             );
         } else {
-            tracing::debug!(
-                "skipped account event for {} (stale or actor missing); time={}",
-                did,
-                event_at
-            );
+            tracing::debug!("skipped stale account event for {}; time={}", did, event_at);
         }
 
         Ok(())

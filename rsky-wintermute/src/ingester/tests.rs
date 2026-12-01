@@ -1128,6 +1128,95 @@ mod ingester_tests {
         }
 
         #[tokio::test]
+        async fn creates_the_actor_when_the_event_precedes_its_first_commit() {
+            let pool = setup_test_pool();
+            let did = "did:plc:wintermute-test-account-before-commit";
+            let client = pool.get().await.unwrap();
+            client
+                .execute("DELETE FROM actor WHERE did = $1", &[&did])
+                .await
+                .unwrap();
+
+            IngesterManager::process_account_event(
+                &pool,
+                did,
+                "2026-06-10T12:00:00Z",
+                false,
+                Some("takendown"),
+            )
+            .await
+            .unwrap();
+
+            let row = client
+                .query_one(
+                    "SELECT \"upstreamStatus\", \"accountEventAt\", handle, \"indexedAt\" \
+                     FROM actor WHERE did = $1",
+                    &[&did],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                row.get::<_, Option<String>>(0).as_deref(),
+                Some("takendown")
+            );
+            assert_eq!(
+                row.get::<_, Option<chrono::DateTime<chrono::Utc>>>(1),
+                Some(
+                    "2026-06-10T12:00:00Z"
+                        .parse::<chrono::DateTime<chrono::Utc>>()
+                        .unwrap()
+                )
+            );
+            assert_eq!(row.get::<_, Option<String>>(2), None);
+            assert_eq!(row.get::<_, String>(3), "2026-06-10T12:00:00.000Z");
+
+            // The first commit's own actor insert must leave the status alone.
+            client
+                .execute(
+                    "INSERT INTO actor (did, \"indexedAt\") VALUES ($1, $2) \
+                     ON CONFLICT (did) DO NOTHING",
+                    &[&did, &"2026-06-10T12:00:09.000Z"],
+                )
+                .await
+                .unwrap();
+            let (status, _at) = read_actor(&pool, did).await;
+            assert_eq!(status.as_deref(), Some("takendown"));
+        }
+
+        #[tokio::test]
+        async fn stores_an_unlisted_status_as_given_and_no_status_as_null() {
+            let pool = setup_test_pool();
+            let did = "did:plc:wintermute-test-unlisted-status";
+            seed_actor(&pool, did).await;
+
+            IngesterManager::process_account_event(
+                &pool,
+                did,
+                "2026-06-10T12:00:00Z",
+                false,
+                Some("throttled"),
+            )
+            .await
+            .unwrap();
+            let (status, _at) = read_actor(&pool, did).await;
+            assert_eq!(status.as_deref(), Some("throttled"));
+
+            IngesterManager::process_account_event(&pool, did, "2026-06-10T12:00:05Z", false, None)
+                .await
+                .unwrap();
+            let (status, at) = read_actor(&pool, did).await;
+            assert_eq!(status, None);
+            assert_eq!(
+                at,
+                Some(
+                    "2026-06-10T12:00:05Z"
+                        .parse::<chrono::DateTime<chrono::Utc>>()
+                        .unwrap()
+                )
+            );
+        }
+
+        #[tokio::test]
         async fn equal_time_is_idempotent_noop() {
             let pool = setup_test_pool();
             let did = "did:plc:wintermute-test-equal-time";
