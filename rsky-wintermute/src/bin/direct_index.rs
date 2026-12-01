@@ -76,17 +76,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// The AT URI of the record at an MST key (`collection/rkey`).
-fn record_uri(did: &str, key: &str) -> Option<AtUri> {
-    let (collection, rkey) = key.split_once('/')?;
-    AtUri::make(
-        did.to_owned(),
-        Some(collection.to_owned()),
-        Some(rkey.to_owned()),
-    )
-    .ok()
-}
-
 async fn process_did(pool: &deadpool_postgres::Pool, did: &str, args: &Args) -> Result<usize> {
     use rsky_wintermute::reconcile::prune::{self, Diff, Indexed};
 
@@ -201,7 +190,7 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, args: &Args) -> 
     // to delete and what to leave alone.
     let uris: Vec<Option<AtUri>> = leaves
         .iter()
-        .map(|entry| record_uri(did, &entry.key))
+        .map(|entry| rsky_wintermute::types::checked_path_uri(did, &entry.key))
         .collect();
     let repo_records: Vec<(String, String)> = leaves
         .iter()

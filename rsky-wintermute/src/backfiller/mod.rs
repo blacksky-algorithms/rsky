@@ -408,7 +408,7 @@ impl BackfillerManager {
 
         for entry in &leaves {
             // entry.key is "collection/rkey" from MST -- split directly, skip regex
-            let Some((collection, rkey)) = entry.key.split_once('/') else {
+            let Some((collection, _)) = entry.key.split_once('/') else {
                 continue;
             };
 
@@ -423,7 +423,7 @@ impl BackfillerManager {
                     .map_err(|e| WintermuteError::Serialization(format!("json failed: {e}")))?;
                 let record_json = convert_record_to_ipld(&record_json_raw);
 
-                let uri_string = format!("at://{did}/{collection}/{rkey}");
+                let uri_string = crate::types::path_uri(did, &entry.key).to_string();
                 let cid = entry.value.to_string();
 
                 batch_jobs.push(IndexJob {

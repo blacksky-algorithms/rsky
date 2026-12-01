@@ -4680,6 +4680,31 @@ mod indexer_tests {
     }
 
     #[test]
+    fn uri_helpers_build_the_same_strings_and_reject_bad_paths() {
+        use crate::types::{actor_uri, checked_path_uri, path_uri, record_uri};
+
+        let did = "did:plc:abc";
+        let uri = "at://did:plc:abc/app.bsky.feed.post/3kabc";
+        assert_eq!(
+            record_uri(did, "app.bsky.feed.post", "3kabc")
+                .unwrap()
+                .to_string(),
+            uri
+        );
+        assert_eq!(path_uri(did, "app.bsky.feed.post/3kabc").to_string(), uri);
+        assert_eq!(
+            checked_path_uri(did, "app.bsky.feed.post/3kabc")
+                .unwrap()
+                .to_string(),
+            uri
+        );
+        assert_eq!(actor_uri(did), "at://did:plc:abc");
+        assert!(checked_path_uri(did, "no-slash").is_none());
+        assert!(checked_path_uri(did, "app.bsky.feed.post/bad key").is_none());
+        assert!(record_uri(did, "app.bsky.feed.post", "bad key").is_err());
+    }
+
+    #[test]
     fn tables_for_covers_dependents_and_boilerplate() {
         use crate::indexer::tables::{COLLECTIONS, tables_for, uri_collection};
 
