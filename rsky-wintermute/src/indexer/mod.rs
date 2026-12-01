@@ -491,7 +491,7 @@ impl IndexerManager {
             let shard = {
                 let did = Self::job_did(&entry.1);
                 let mut hasher = std::hash::DefaultHasher::new();
-                std::hash::Hash::hash(did, &mut hasher);
+                std::hash::Hash::hash(did.as_str(), &mut hasher);
                 usize::try_from(std::hash::Hasher::finish(&hasher) % shard_count).unwrap_or(0)
             };
             out[shard].push(entry);
@@ -1235,21 +1235,13 @@ impl IndexerManager {
 
         metrics::INDEXER_RECORDS_PROCESSED_TOTAL.inc();
 
-        let (did, collection, rkey) = if matches!(job.action, WriteAction::Commit) {
-            (
-                job.uri.trim_start_matches("at://").to_owned(),
-                String::new(),
-                String::new(),
-            )
-        } else {
-            let uri = AtUri::new(job.uri.clone(), None)
-                .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-            (
-                uri.get_hostname().clone(),
-                uri.get_collection(),
-                uri.get_rkey(),
-            )
-        };
+        let uri = AtUri::new(job.uri.clone(), None)
+            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
+        let (did, collection, rkey) = (
+            uri.get_hostname().clone(),
+            uri.get_collection(),
+            uri.get_rkey(),
+        );
 
         tracing::debug!("parsed uri: did={did}, collection={collection}, rkey={rkey}");
 
@@ -1694,13 +1686,12 @@ impl IndexerManager {
             .await
     }
 
-    /// The actor of a job's URI, for the write gate and for sharding.
-    ///
-    /// Split by hand: this runs several times per job on the bulk path, and
-    /// parsing the URI would cost more than everything else done with it.
-    fn job_did(job: &IndexJob) -> &str {
-        let rest = job.uri.trim_start_matches("at://");
-        rest.split('/').next().unwrap_or(rest)
+    /// The actor of a job's URI, for the write gate and for sharding. A URI
+    /// that does not parse stands for itself, so its job still reaches the
+    /// step that reports it.
+    fn job_did(job: &IndexJob) -> String {
+        AtUri::new(job.uri.clone(), None)
+            .map_or_else(|_| job.uri.clone(), |uri| uri.get_hostname().clone())
     }
 
     fn admitted_by_key(
@@ -1727,7 +1718,13 @@ impl IndexerManager {
             return (Vec::new(), false);
         }
 
-        let all_dids: Vec<&str> = jobs.iter().map(|(_, job)| Self::job_did(job)).collect();
+        let job_dids: Vec<String> = jobs.iter().map(|(_, job)| Self::job_did(job)).collect();
+        let all_dids: Vec<&str> = job_dids.iter().map(String::as_str).collect();
+        let did_by_key: std::collections::HashMap<&[u8], &str> = jobs
+            .iter()
+            .zip(&all_dids)
+            .map(|((key, _), did)| (key.as_slice(), *did))
+            .collect();
         let gate_client = match pool.get().await {
             Ok(client) => client,
             Err(e) => {
@@ -1754,16 +1751,15 @@ impl IndexerManager {
         let mut results: Vec<(Vec<u8>, Result<(), WintermuteError>)> =
             Vec::with_capacity(jobs.len());
         let mut admitted: Vec<(Vec<u8>, IndexJob)> = Vec::with_capacity(jobs.len());
-        let mut commits: Vec<(&Vec<u8>, &IndexJob)> = Vec::new();
-        for (key, job) in jobs {
-            let did = Self::job_did(job);
+        let mut commits: Vec<(&Vec<u8>, &IndexJob, &str)> = Vec::new();
+        for ((key, job), did) in jobs.iter().zip(all_dids.iter().copied()) {
             let admission = gate.admit(did, &job.rev, job.provenance.as_ref());
             crate::metrics::INDEXER_ADMISSION_TOTAL
                 .with_label_values(&[admission.label()])
                 .inc();
             match admission {
                 Admission::Apply if matches!(job.action, WriteAction::Commit) => {
-                    commits.push((key, job));
+                    commits.push((key, job, did));
                 }
                 Admission::Apply => admitted.push((key.clone(), job.clone())),
                 Admission::Deferred => {
@@ -1782,8 +1778,8 @@ impl IndexerManager {
         let mut progress: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
         for (key, result) in &applied {
             if result.is_ok() {
-                if let Some(job) = admitted_by_key.get(key.as_slice()) {
-                    let did = Self::job_did(job);
+                let job = admitted_by_key.get(key.as_slice());
+                if let Some((job, did)) = job.zip(did_by_key.get(key.as_slice()).copied()) {
                     let entry = progress.entry(did).or_insert(job.rev.as_str());
                     if job.rev.as_str() > *entry {
                         *entry = job.rev.as_str();
@@ -1801,8 +1797,7 @@ impl IndexerManager {
         let failed_dids: std::collections::HashSet<&str> = applied
             .iter()
             .filter(|(_, result)| result.is_err())
-            .filter_map(|(key, _)| admitted_by_key.get(key.as_slice()))
-            .map(|job| Self::job_did(job))
+            .filter_map(|(key, _)| did_by_key.get(key.as_slice()).copied())
             .collect();
         results.extend(applied);
         let mut batch_failed = batch_failed;
@@ -1810,8 +1805,7 @@ impl IndexerManager {
             tracing::error!("progress record failed: {e}");
             batch_failed = true;
         }
-        for (key, job) in commits {
-            let did = Self::job_did(job);
+        for (key, job, did) in commits {
             if failed_dids.contains(did) {
                 results.push((
                     key.clone(),
