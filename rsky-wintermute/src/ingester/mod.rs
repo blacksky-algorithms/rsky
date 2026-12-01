@@ -1121,7 +1121,7 @@ impl IngesterManager {
         Ok(())
     }
 
-    /// Process an account event by updating the actor's upstream status
+    /// Process an account event by writing the actor's upstream status
     async fn process_account_event(
         pool: &Pool,
         did: &str,
@@ -1162,6 +1162,13 @@ impl IngesterManager {
         };
 
         let client = pool.get().await?;
+        // An account event can arrive before the account's first indexed
+        // commit, and an update alone would drop the status it carries. A
+        // deletion is the exception: a row made for an account that is gone
+        // would never get a handle and never leave the resolution queue.
+        if upstream_status != Some("deleted") {
+            crate::actor_handle::ensure_actor(&client, did).await?;
+        }
         let result = client
             .execute(
                 "UPDATE actor
@@ -1181,7 +1188,7 @@ impl IngesterManager {
             );
         } else {
             tracing::debug!(
-                "skipped account event for {} (stale or actor missing); time={}",
+                "skipped account event for {} (stale, or a deletion of an unknown account); time={}",
                 did,
                 event_at
             );
