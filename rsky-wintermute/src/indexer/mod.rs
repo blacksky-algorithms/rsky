@@ -1,5 +1,6 @@
 pub(crate) mod bulk;
 mod calendar;
+pub mod tables;
 mod tests;
 
 use crate::SHUTDOWN;

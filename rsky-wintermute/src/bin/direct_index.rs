@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -33,7 +32,7 @@ struct Args {
     #[arg(long)]
     prune: bool,
 
-    /// Index only records that are not indexed yet or whose content changed
+    /// Index only records missing from a table they belong in, or changed
     #[arg(long)]
     missing_only: bool,
 }
@@ -78,7 +77,7 @@ async fn main() -> Result<()> {
 }
 
 async fn process_did(pool: &deadpool_postgres::Pool, did: &str, args: &Args) -> Result<usize> {
-    use rsky_wintermute::reconcile::prune::{self, Indexed};
+    use rsky_wintermute::reconcile::prune::{self, Diff, Indexed};
 
     let skip_boilerplate = *rsky_wintermute::config::RECORD_SKIP_BOILERPLATE;
     let prune_cutoff = (chrono::Utc::now() - chrono::Duration::seconds(60))
@@ -187,12 +186,19 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, args: &Args) -> 
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string();
 
-    // One read of what is indexed decides both what to delete and what to
-    // leave alone.
-    let indexed = if args.prune || args.missing_only {
-        Indexed::load(pool, did).await?
+    // One read of what is indexed, compared with the repo, decides both what
+    // to delete and what to leave alone.
+    let repo_records: Vec<(String, String)> = leaves
+        .iter()
+        .map(|entry| (format!("at://{did}/{}", entry.key), entry.value.to_string()))
+        .collect();
+    let diff = if args.prune || args.missing_only {
+        let uris = repo_records.iter().map(|(uri, _)| uri.as_str());
+        Indexed::load(pool, did, uris)
+            .await?
+            .diff(&repo_records, &prune_cutoff, skip_boilerplate)
     } else {
-        Indexed::default()
+        Diff::default()
     };
 
     // Pruning comes first: a stale row can hold the unique key of a record
@@ -201,15 +207,10 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, args: &Args) -> 
         if prune::export_is_behind(pool, did, &rev).await? {
             println!("  Prune skipped: the repo at {rev} is older than what is indexed");
         } else {
-            let present: HashSet<String> = leaves
-                .iter()
-                .map(|entry| format!("at://{did}/{}", entry.key))
-                .collect();
-            let pruned = prune::prune_absent(
+            let pruned = prune::prune(
                 pool,
                 did,
-                &indexed,
-                &present,
+                &diff.delete,
                 &rev,
                 &prune_cutoff,
                 skip_boilerplate,
@@ -226,9 +227,8 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, args: &Args) -> 
     let mut skipped_count = 0;
     let mut unchanged_count = 0;
 
-    for entry in &leaves {
-        let uri_string = format!("at://{did}/{}", entry.key);
-        let Ok(uri) = AtUri::new(uri_string, None) else {
+    for (entry, (uri_string, _)) in leaves.iter().zip(&repo_records) {
+        let Ok(uri) = AtUri::new(uri_string.clone(), None) else {
             skipped_count += 1;
             continue;
         };
@@ -241,9 +241,7 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, args: &Args) -> 
             continue;
         }
 
-        if args.missing_only
-            && indexed.holds(&uri.to_string(), &entry.value.to_string(), skip_boilerplate)
-        {
+        if args.missing_only && !diff.write.contains(uri_string) {
             unchanged_count += 1;
             continue;
         }

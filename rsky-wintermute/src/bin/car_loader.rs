@@ -23,6 +23,7 @@ use rusqlite::OpenFlags;
 use rsky_wintermute::backfiller::convert_record_to_ipld;
 use rsky_wintermute::config::ingest_collection_allowed;
 use rsky_wintermute::indexer::IndexerManager;
+use rsky_wintermute::indexer::tables::{collection_tables, uri_collection};
 use rsky_wintermute::types::{IndexJob, WriteAction};
 
 #[derive(Debug, Parser)]
@@ -501,41 +502,6 @@ fn spawn_repo_enqueuer(args: &Arc<Args>, work_tx: tokio::sync::mpsc::Sender<Mani
     });
 }
 
-/// Tables holding rows keyed by a record's URI, per collection ("uri column", table).
-fn collection_tables(collection: &str) -> &'static [(&'static str, &'static str)] {
-    match collection {
-        "app.bsky.feed.post" => &[
-            ("post", "uri"),
-            ("feed_item", "uri"),
-            ("quote", "uri"),
-            ("post_embed_image", "\"postUri\""),
-            ("post_embed_video", "\"postUri\""),
-        ],
-        "app.bsky.feed.repost" => &[("repost", "uri"), ("feed_item", "uri")],
-        "app.bsky.feed.like" => &[("\"like\"", "uri")],
-        "app.bsky.graph.follow" => &[("follow", "uri")],
-        "app.bsky.graph.block" => &[("actor_block", "uri")],
-        "app.bsky.actor.profile" => &[("profile", "uri")],
-        "app.bsky.graph.list" => &[("list", "uri")],
-        "app.bsky.graph.listitem" => &[("list_item", "uri")],
-        "app.bsky.graph.listblock" => &[("list_block", "uri")],
-        "app.bsky.feed.threadgate" => &[("thread_gate", "uri")],
-        "app.bsky.feed.postgate" => &[("post_gate", "uri")],
-        "app.bsky.feed.generator" => &[("feed_generator", "uri")],
-        "app.bsky.labeler.service" => &[("labeler", "uri")],
-        "app.bsky.graph.starterpack" => &[("starter_pack", "uri")],
-        "app.bsky.graph.verification" => &[("verification", "uri")],
-        "community.lexicon.calendar.event" => &[("calendar_event", "uri")],
-        "community.lexicon.calendar.rsvp" => &[("calendar_rsvp", "uri")],
-        _ => &[],
-    }
-}
-
-/// The collection segment of `at://did/collection/rkey`.
-fn uri_collection(uri: &str) -> Option<&str> {
-    uri.split('/').nth(3)
-}
-
 /// Delete this repo's DB records that are absent from the freshly parsed CAR. Safe to run
 /// before the repo's inserts: the stale and incoming URI sets are disjoint.
 async fn reconcile_stale_records(pool: &Pool, parsed: &ParsedRepo) -> Result<()> {
@@ -836,7 +802,7 @@ async fn load_single_repo(args: &Args, pool: &Pool, did: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{collection_tables, manifest_rev_is_newer, uri_collection};
+    use super::manifest_rev_is_newer;
 
     #[test]
     fn rev_compare_decides_delta_load() {
@@ -845,29 +811,5 @@ mod tests {
         assert!(!manifest_rev_is_newer(Some(&loaded), "3lb2aaaaaaa2a"));
         assert!(!manifest_rev_is_newer(Some(&loaded), "3lb19999999zz"));
         assert!(manifest_rev_is_newer(None, "3lb2aaaaaaa2a"));
-    }
-
-    #[test]
-    fn uri_collection_extracts_segment() {
-        assert_eq!(
-            uri_collection("at://did:plc:abc/app.bsky.feed.post/3kabc"),
-            Some("app.bsky.feed.post")
-        );
-        assert_eq!(uri_collection("at://did:plc:abc"), None);
-    }
-
-    #[test]
-    fn post_deletes_cover_dependent_tables() {
-        let tables: Vec<&str> = collection_tables("app.bsky.feed.post")
-            .iter()
-            .map(|(t, _)| *t)
-            .collect();
-        assert!(tables.contains(&"post"));
-        assert!(tables.contains(&"feed_item"));
-        assert!(tables.contains(&"post_embed_image"));
-        assert_eq!(
-            collection_tables("com.example.custom"),
-            &[] as &[(&str, &str)]
-        );
     }
 }
