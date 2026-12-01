@@ -67,7 +67,7 @@ async fn main() -> Result<()> {
     )?;
     for did in &dids {
         println!("\n=== Processing {} ===", did);
-        match process_did(&pool, did, args.prune, args.missing_only).await {
+        match process_did(&pool, did, &args).await {
             Ok(count) => println!("Successfully indexed {} records for {}", count, did),
             Err(e) => eprintln!("Failed to index {}: {}", did, e),
         }
@@ -77,12 +77,10 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn process_did(
-    pool: &deadpool_postgres::Pool,
-    did: &str,
-    prune: bool,
-    missing_only: bool,
-) -> Result<usize> {
+async fn process_did(pool: &deadpool_postgres::Pool, did: &str, args: &Args) -> Result<usize> {
+    use rsky_wintermute::reconcile::prune::{self, Indexed};
+
+    let skip_boilerplate = *rsky_wintermute::config::RECORD_SKIP_BOILERPLATE;
     let prune_cutoff = (chrono::Utc::now() - chrono::Duration::seconds(60))
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string();
@@ -189,23 +187,32 @@ async fn process_did(
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string();
 
+    // One read of what is indexed decides both what to delete and what to
+    // leave alone.
+    let indexed = if args.prune || args.missing_only {
+        Indexed::load(pool, did).await?
+    } else {
+        Indexed::default()
+    };
+
     // Pruning comes first: a stale row can hold the unique key of a record
     // the repo re-created, and that record only indexes once the row is gone.
-    if prune {
-        if rsky_wintermute::reconcile::prune::export_is_behind(pool, did, &rev).await? {
+    if args.prune {
+        if prune::export_is_behind(pool, did, &rev).await? {
             println!("  Prune skipped: the repo at {rev} is older than what is indexed");
         } else {
             let present: HashSet<String> = leaves
                 .iter()
                 .map(|entry| format!("at://{did}/{}", entry.key))
                 .collect();
-            let pruned = rsky_wintermute::reconcile::prune::prune_absent(
+            let pruned = prune::prune_absent(
                 pool,
                 did,
+                &indexed,
                 &present,
                 &rev,
                 &prune_cutoff,
-                *rsky_wintermute::config::RECORD_SKIP_BOILERPLATE,
+                skip_boilerplate,
             )
             .await?;
             println!(
@@ -214,12 +221,6 @@ async fn process_did(
             );
         }
     }
-
-    let already_indexed = if missing_only {
-        rsky_wintermute::reconcile::prune::indexed_records(pool, did).await?
-    } else {
-        HashSet::new()
-    };
 
     let mut indexed_count = 0;
     let mut skipped_count = 0;
@@ -240,7 +241,9 @@ async fn process_did(
             continue;
         }
 
-        if already_indexed.contains(&(uri.to_string(), entry.value.to_string())) {
+        if args.missing_only
+            && indexed.holds(&uri.to_string(), &entry.value.to_string(), skip_boilerplate)
+        {
             unchanged_count += 1;
             continue;
         }
@@ -268,13 +271,7 @@ async fn process_did(
             };
 
             // Index directly to PostgreSQL
-            if let Err(e) = IndexerManager::process_job(
-                pool,
-                &job,
-                *rsky_wintermute::config::RECORD_SKIP_BOILERPLATE,
-            )
-            .await
-            {
+            if let Err(e) = IndexerManager::process_job(pool, &job, skip_boilerplate).await {
                 eprintln!("  Warning: failed to index {}: {}", job.uri, e);
             } else {
                 indexed_count += 1;
@@ -289,7 +286,7 @@ async fn process_did(
     }
 
     println!("\r  Indexed: {}, Skipped: {}", indexed_count, skipped_count);
-    if missing_only {
+    if args.missing_only {
         println!("  Already indexed: {unchanged_count}");
     }
 

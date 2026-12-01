@@ -4035,15 +4035,20 @@ mod indexer_tests {
             .unwrap();
     }
 
+    async fn prune_load(pool: &Pool, did: &str) -> crate::reconcile::prune::Indexed {
+        crate::reconcile::prune::Indexed::load(pool, did)
+            .await
+            .unwrap()
+    }
+
     async fn prune_indexed(pool: &Pool, did: &str) -> Vec<String> {
-        crate::reconcile::prune::absent_uris(
-            pool,
-            did,
-            &std::collections::HashSet::new(),
-            "9999-01-01T00:00:00.000Z",
-        )
-        .await
-        .unwrap()
+        crate::reconcile::prune::Indexed::load(pool, did)
+            .await
+            .unwrap()
+            .absent(
+                &std::collections::HashSet::new(),
+                "9999-01-01T00:00:00.000Z",
+            )
     }
 
     const PRUNE_OLD: &str = "2024-01-01T00:00:00.000Z";
@@ -4098,9 +4103,17 @@ mod indexer_tests {
             format!("at://{did}/app.bsky.feed.post/keep"),
         ];
         let present: std::collections::HashSet<String> = kept.iter().cloned().collect();
-        let pruned = prune_absent(&pool, did, &present, "3b", PRUNE_CUTOFF, true)
-            .await
-            .unwrap();
+        let pruned = prune_absent(
+            &pool,
+            did,
+            &prune_load(&pool, did).await,
+            &present,
+            "3b",
+            PRUNE_CUTOFF,
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             pruned,
             Pruned {
@@ -4117,9 +4130,17 @@ mod indexer_tests {
             .get(0);
         assert_eq!(posts, 1);
 
-        let again = prune_absent(&pool, did, &present, "3b", PRUNE_CUTOFF, true)
-            .await
-            .unwrap();
+        let again = prune_absent(
+            &pool,
+            did,
+            &prune_load(&pool, did).await,
+            &present,
+            "3b",
+            PRUNE_CUTOFF,
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             again,
             Pruned {
@@ -4176,6 +4197,7 @@ mod indexer_tests {
         let pruned = prune_absent(
             &pool,
             did,
+            &prune_load(&pool, did).await,
             &std::collections::HashSet::new(),
             "3b",
             PRUNE_CUTOFF,
@@ -4242,9 +4264,17 @@ mod indexer_tests {
         assert_eq!(prune_indexed(&pool, did).await, vec![stale.uri.clone()]);
 
         let present = std::collections::HashSet::from([recreated.uri.clone()]);
-        prune_absent(&pool, did, &present, "3b", PRUNE_CUTOFF, true)
-            .await
-            .unwrap();
+        prune_absent(
+            &pool,
+            did,
+            &prune_load(&pool, did).await,
+            &present,
+            "3b",
+            PRUNE_CUTOFF,
+            true,
+        )
+        .await
+        .unwrap();
         IndexerManager::process_job(&pool, &recreated, true)
             .await
             .unwrap();
@@ -4253,49 +4283,133 @@ mod indexer_tests {
     }
 
     #[tokio::test]
-    async fn indexed_records_lists_every_downstream_table() {
-        use crate::reconcile::prune::indexed_records;
+    async fn holds_requires_every_table_a_record_belongs_in() {
         use serde_json::json;
 
         let pool = setup_test_pool();
-        let did = "did:plc:pruneindexed";
+        let did = "did:plc:pruneholds";
         prune_reset(&pool, did).await;
-        assert!(indexed_records(&pool, did).await.unwrap().is_empty());
+        assert!(!prune_load(&pool, did).await.holds("at://x/y/z", "c", true));
 
         let subject =
             json!({"uri": "at://did:plc:prunesubject/app.bsky.feed.post/one", "cid": "bafytest"});
-        let seeds = [
-            (
-                "app.bsky.feed.post",
-                json!({"text": "kept", "createdAt": PRUNE_OLD}),
-            ),
-            (
-                "app.bsky.feed.like",
-                json!({"subject": subject, "createdAt": PRUNE_OLD}),
-            ),
-            (
-                "app.bsky.feed.repost",
-                json!({"subject": subject, "createdAt": PRUNE_OLD}),
-            ),
-            (
-                "app.bsky.graph.follow",
-                json!({"subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD}),
-            ),
-            (
-                "app.bsky.graph.block",
-                json!({"subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD}),
-            ),
-        ];
-        let mut expected = std::collections::HashSet::new();
-        for (collection, record) in seeds {
-            let job = prune_seed(did, collection, "one", record, PRUNE_OLD, "3a");
-            IndexerManager::process_job(&pool, &job, true)
-                .await
-                .unwrap();
-            expected.insert((job.uri, job.cid));
+        let post = prune_seed(
+            did,
+            "app.bsky.feed.post",
+            "one",
+            json!({"text": "kept", "createdAt": PRUNE_OLD}),
+            PRUNE_OLD,
+            "3a",
+        );
+        let like = prune_seed(
+            did,
+            "app.bsky.feed.like",
+            "one",
+            json!({"subject": subject, "createdAt": PRUNE_OLD}),
+            PRUNE_OLD,
+            "3a",
+        );
+        for job in [&post, &like] {
+            IndexerManager::process_job(&pool, job, true).await.unwrap();
         }
-        assert_eq!(indexed_records(&pool, did).await.unwrap(), expected);
+        let indexed = prune_load(&pool, did).await;
+        assert!(indexed.holds(&post.uri, &post.cid, true));
+        assert!(!indexed.holds(&post.uri, "bafychanged", true));
+        assert!(indexed.holds(&like.uri, &like.cid, true));
+        // With boilerplate stored, a like also needs its record row.
+        assert!(!indexed.holds(&like.uri, &like.cid, false));
+
+        // A post whose typed row is gone is not indexed, record row or not.
+        let client = pool.get().await.unwrap();
+        client
+            .execute("DELETE FROM post WHERE uri = $1", &[&post.uri])
+            .await
+            .unwrap();
+        assert!(
+            !prune_load(&pool, did)
+                .await
+                .holds(&post.uri, &post.cid, true)
+        );
         prune_reset(&pool, did).await;
+    }
+
+    #[tokio::test]
+    async fn a_recreated_list_item_behind_a_stale_row_is_not_held() {
+        use crate::reconcile::prune::prune_absent;
+        use serde_json::json;
+
+        let pool = setup_test_pool();
+        let did = "did:plc:prunelistitem";
+        prune_reset(&pool, did).await;
+        let client = pool.get().await.unwrap();
+        client
+            .execute("DELETE FROM list_item WHERE creator = $1", &[&did])
+            .await
+            .unwrap();
+        let item = json!({"list": format!("at://{did}/app.bsky.graph.list/l"), "subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD});
+        let stale = prune_seed(
+            did,
+            "app.bsky.graph.listitem",
+            "stale",
+            item.clone(),
+            PRUNE_OLD,
+            "3a",
+        );
+        let recreated = prune_seed(
+            did,
+            "app.bsky.graph.listitem",
+            "recreated",
+            item,
+            PRUNE_OLD,
+            "3b",
+        );
+        for job in [&stale, &recreated] {
+            IndexerManager::process_job(&pool, job, true).await.unwrap();
+        }
+
+        // The record row of the re-created item exists; its list_item row lost
+        // to the stale row's unique key.
+        let indexed = prune_load(&pool, did).await;
+        assert!(indexed.holds(&stale.uri, &stale.cid, true));
+        assert!(!indexed.holds(&recreated.uri, &recreated.cid, true));
+
+        let present = std::collections::HashSet::from([recreated.uri.clone()]);
+        prune_absent(&pool, did, &indexed, &present, "3b", PRUNE_CUTOFF, true)
+            .await
+            .unwrap();
+        IndexerManager::process_job(&pool, &recreated, true)
+            .await
+            .unwrap();
+        assert!(
+            prune_load(&pool, did)
+                .await
+                .holds(&recreated.uri, &recreated.cid, true)
+        );
+        client
+            .execute("DELETE FROM list_item WHERE creator = $1", &[&did])
+            .await
+            .unwrap();
+        prune_reset(&pool, did).await;
+    }
+
+    #[test]
+    fn every_boilerplate_collection_has_a_typed_table() {
+        use crate::reconcile::prune::TYPED_TABLES;
+
+        let boilerplate: Vec<&str> = TYPED_TABLES
+            .iter()
+            .map(|(collection, _)| *collection)
+            .filter(|collection| crate::config::boilerplate_collection(collection))
+            .collect();
+        assert_eq!(
+            boilerplate,
+            [
+                "app.bsky.feed.like",
+                "app.bsky.feed.repost",
+                "app.bsky.graph.block",
+                "app.bsky.graph.follow"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -4361,6 +4475,7 @@ mod indexer_tests {
         let pruned = prune_absent(
             &pool,
             did,
+            &prune_load(&pool, did).await,
             &std::collections::HashSet::new(),
             "3b",
             PRUNE_CUTOFF,
