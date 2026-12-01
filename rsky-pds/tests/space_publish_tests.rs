@@ -1,0 +1,154 @@
+//! A memberspace with `publishMembers` keeps a `com.atproto.memberspace.member`
+//! record per member in the authority's repo in the space, a copy of the
+//! stored member list (spec §Publishing to readers). These tests pin that
+//! `updateSpace` turning the flag on publishes the members the space already
+//! has, and turning it off takes their records down.
+
+use rocket::http::{ContentType, Header, Status};
+use rocket::local::asynchronous::Client;
+use serde_json::{json, Value};
+
+mod common;
+use common::oauth::*;
+
+/// The account the OAuth helpers create.
+const DID: &str = "did:plc:khvyd3oiw46vif5gm7hijslk";
+const SPACE_TYPE: &str = "com.example.forum";
+const MEMBER: &str = "did:plc:realmemberaaaaaaaaaaaaaa";
+const MEMBER_COLLECTION: &str = "com.atproto.memberspace.member";
+
+fn space_uri() -> String {
+    format!("at://{DID}/space/{SPACE_TYPE}/main")
+}
+
+/// A server with the OAuth test account, a full-access password session for
+/// it, and a space it owns created with `policy`.
+async fn setup(policy: Value) -> (tempfile::TempDir, Client, String) {
+    let (dir, client) = get_oauth_client().await;
+    create_active_account(&client).await;
+    let response = client
+        .post("/xrpc/com.atproto.server.createSession")
+        .header(ContentType::JSON)
+        .body(json!({"identifier": "foo@example.com", "password": "password"}).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let body: Value = response.into_json().await.unwrap();
+    let token = body["accessJwt"].as_str().unwrap().to_string();
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.createSpace",
+        &token,
+        json!({"spaceType": SPACE_TYPE, "skey": "main", "policy": policy}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    (dir, client, token)
+}
+
+async fn post_json(client: &Client, path: &str, token: &str, body: Value) -> (Status, Value) {
+    let response = client
+        .post(path)
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .body(body.to_string())
+        .dispatch()
+        .await;
+    let status = response.status();
+    (status, response.into_json().await.unwrap_or(Value::Null))
+}
+
+/// The published member records in the account's repo in the space, as
+/// `(rkey, value)`.
+async fn member_records(client: &Client, token: &str) -> Vec<(String, Value)> {
+    let response = client
+        .get(format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={DID}&collection={MEMBER_COLLECTION}",
+            space_uri()
+        ))
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .dispatch()
+        .await;
+    let status = response.status();
+    let body: Value = response.into_json().await.unwrap_or(Value::Null);
+    assert_eq!(status, Status::Ok, "{body}");
+    body["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| {
+            (
+                record["rkey"].as_str().unwrap().to_string(),
+                record["value"].clone(),
+            )
+        })
+        .collect()
+}
+
+async fn update_space(client: &Client, token: &str, policy: Value) {
+    let (status, body) = post_json(
+        client,
+        "/xrpc/com.atproto.space.updateSpace",
+        token,
+        json!({"space": space_uri(), "policy": policy}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+}
+
+#[tokio::test]
+async fn update_space_publishes_and_unpublishes_existing_members() {
+    let (_dir, client, token) = setup(json!({"$type": "com.atproto.memberspace.policy"})).await;
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.memberspace.putMember",
+        &token,
+        json!({"space": space_uri(), "did": MEMBER, "read": true, "write": false}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    // A post, so the account's repo in the space exists to be listed.
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.createRecord",
+        &token,
+        json!({
+            "space": space_uri(),
+            "repo": DID,
+            "collection": "com.example.post",
+            "rkey": "3kpost",
+            "record": {"$type": "com.example.post", "text": "hello"}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    // Not published while the flag is off.
+    assert_eq!(member_records(&client, &token).await, vec![]);
+
+    update_space(
+        &client,
+        &token,
+        json!({"$type": "com.atproto.memberspace.policy", "publishMembers": true}),
+    )
+    .await;
+    assert_eq!(
+        member_records(&client, &token).await,
+        vec![(
+            MEMBER.to_string(),
+            json!({"$type": MEMBER_COLLECTION, "read": true, "write": false}),
+        )],
+        "turning publishMembers on publishes the existing member"
+    );
+
+    update_space(
+        &client,
+        &token,
+        json!({"$type": "com.atproto.memberspace.policy"}),
+    )
+    .await;
+    assert_eq!(
+        member_records(&client, &token).await,
+        vec![],
+        "turning publishMembers off takes the member record down"
+    );
+}
