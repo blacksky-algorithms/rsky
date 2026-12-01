@@ -23,7 +23,7 @@ use rsky_wintermute::backfiller::convert_record_to_ipld;
 use rsky_wintermute::config::ingest_collection_allowed;
 use rsky_wintermute::indexer::IndexerManager;
 use rsky_wintermute::indexer::tables::{tables_for, uri_collection};
-use rsky_wintermute::types::{IndexJob, WriteAction, record_uri};
+use rsky_wintermute::types::{IndexJob, WriteAction, checked_path_uri};
 
 #[derive(Debug, Parser)]
 #[command(name = "car_loader")]
@@ -229,11 +229,7 @@ async fn parse_repo_to_jobs(
     let mut record_failures = Vec::new();
 
     for entry in &leaves {
-        let uri = entry
-            .key
-            .split_once('/')
-            .and_then(|(collection, rkey)| record_uri(&did, collection, rkey).ok());
-        let Some(uri) = uri else {
+        let Some(uri) = checked_path_uri(&did, &entry.key) else {
             continue;
         };
         let collection = uri.get_collection();
