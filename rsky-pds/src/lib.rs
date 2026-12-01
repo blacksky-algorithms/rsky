@@ -698,7 +698,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
     let actor_store = ActorStore::new(&cfg.actor_store, background_queue, lifecycle.clone())
         .with_coexistence(cfg.service.coexistence)
         .with_admission(admission.clone())
-        .with_lock_dir(lock_dir)
+        .with_lock_dir(lock_dir.clone())
         .with_read_only(read_only);
     if !read_only {
         let resumed = lifecycle::resume_deletions(&lifecycle::DeletionContext {
@@ -726,16 +726,19 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
             tracing::warn!(count = republished.len(), "resumed publication");
         }
     }
-    let spaces_migration = spaces_migration::MigrationConfig::from_env();
-    if !read_only && spaces_migration.state == spaces_migration::MigrationState::Enabled {
+    if !read_only && cfg.spaces_migration.state == spaces_migration::MigrationState::Enabled {
+        let publisher_store = ActorStore::new(
+            &cfg.actor_store,
+            BackgroundQueue::default(),
+            lifecycle.clone(),
+        )
+        .with_coexistence(cfg.service.coexistence)
+        .with_admission(admission.clone())
+        .with_lock_dir(lock_dir);
         let publisher = spaces_migration::Publisher {
-            config: spaces_migration.clone(),
+            config: cfg.spaces_migration.clone(),
             pacing: spaces_migration::Pacing::default(),
-            actor_store: ActorStore::new(
-                &cfg.actor_store,
-                BackgroundQueue::default(),
-                lifecycle.clone(),
-            ),
+            actor_store: publisher_store,
             account_db: account_manager.db.clone(),
             sequencer: sequencer.sequencer.read().await.clone(),
             plc: plc::Client::new(cfg.identity.plc_url.clone()),
@@ -931,7 +934,6 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .manage(ui_state)
         .manage(crate::space_auth::SharedSpaceDpop::default())
         .manage(crate::permission_set::SharedPermissionSets::default())
-        .manage(spaces_migration)
         .manage(actor_store)
         .manage(exports::Exports::from_env())
         .manage(rate_limits::RateLimits::connect_from_env().await)

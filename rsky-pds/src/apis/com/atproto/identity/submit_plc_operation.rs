@@ -8,7 +8,7 @@ use crate::auth_verifier::AccessStandard;
 use crate::config::ServerConfig;
 use crate::kem::{kem_did_key, KEM_KEY_ID};
 use crate::plc::types::{OpOrTombstone, Operation};
-use crate::spaces_migration::{MigrationConfig, MigrationState};
+use crate::spaces_migration::MigrationState;
 use crate::{plc, SharedIdResolver, SharedSequencer};
 use rocket::serde::json::Json;
 use rocket::State;
@@ -44,14 +44,14 @@ async fn ensure_kem_key_kept(
     op: &Operation,
     actor_store: &ActorStore,
     plc_url: &str,
-    migration: &MigrationConfig,
+    migration: MigrationState,
 ) -> Result<(), ApiError> {
     let our_key = match actor_store.kem_key(did).await? {
         Some(key) => Some(kem_did_key(&key)?),
         None => None,
     };
     let op_key = op.verification_methods.get(KEM_KEY_ID);
-    let complete = migration.state == MigrationState::Complete;
+    let complete = migration == MigrationState::Complete;
     match check_kem_key(op_key.map(String::as_str), our_key.as_deref(), complete) {
         KemKeyCheck::Accept => Ok(()),
         KemKeyCheck::Reject(message) => Err(incorrect_kem_key(message)),
@@ -200,7 +200,6 @@ fn validate_operation_body(request: SubmitPlcOperationRequest) -> Result<Operati
     data = "<body>"
 )]
 #[tracing::instrument(skip_all)]
-#[allow(clippy::too_many_arguments)]
 pub async fn submit_plc_operation(
     body: Json<SubmitPlcOperationRequest>,
     // `AccessStandard` (its pre-existing tier, app passwords included) named
@@ -210,7 +209,6 @@ pub async fn submit_plc_operation(
     id_resolver: &State<SharedIdResolver>,
     server_config: &State<ServerConfig>,
     actor_store: &State<ActorStore>,
-    migration: &State<MigrationConfig>,
     account_manager: AccountManager,
 ) -> Result<(), ApiError> {
     let did = auth.did().await?;
@@ -229,6 +227,7 @@ pub async fn submit_plc_operation(
     .await?;
 
     let plc_url = server_config.identity.plc_url.as_str();
+    let migration = server_config.spaces_migration.state;
     ensure_kem_key_kept(&did, &op, actor_store, plc_url, migration).await?;
 
     //Send PLC Operation to PLC Service
@@ -254,7 +253,6 @@ mod tests {
     use secp256k1::{Keypair, Secp256k1, SecretKey};
     use serde_json::json;
     use std::collections::BTreeMap;
-    use std::time::Duration;
 
     const DID: &str = "did:plc:alice";
 
@@ -272,13 +270,6 @@ mod tests {
             services: BTreeMap::new(),
             prev: None,
             sig: None,
-        }
-    }
-
-    fn migration(state: MigrationState) -> MigrationConfig {
-        MigrationConfig {
-            state,
-            publish_interval: Duration::ZERO,
         }
     }
 
@@ -332,25 +323,25 @@ mod tests {
     #[tokio::test]
     async fn an_operation_naming_another_key_is_refused() {
         let (_dir, store) = store().await;
-        let disabled = migration(MigrationState::Disabled);
+        let disabled = MigrationState::Disabled;
         let omits = op(None);
-        let keyless = ensure_kem_key_kept(DID, &omits, &store, "http://unused", &disabled);
+        let keyless = ensure_kem_key_kept(DID, &omits, &store, "http://unused", disabled);
         assert!(keyless.await.is_ok());
 
         let ours = kem_did_key(&store.ensure_kem_key(DID).await.unwrap()).unwrap();
         let (keeps, replaces) = (op(Some(&ours)), op(Some("did:key:zOther")));
 
-        let kept = ensure_kem_key_kept(DID, &keeps, &store, "http://unused", &disabled);
+        let kept = ensure_kem_key_kept(DID, &keeps, &store, "http://unused", disabled);
         assert!(kept.await.is_ok());
 
-        let refused = ensure_kem_key_kept(DID, &replaces, &store, "http://unused", &disabled);
+        let refused = ensure_kem_key_kept(DID, &replaces, &store, "http://unused", disabled);
         assert_eq!(
             refusal(refused.await),
             "BadRequest(\"IncorrectKemKey\", \"Incorrect KEM key\")"
         );
 
-        let complete = migration(MigrationState::Complete);
-        let refused = ensure_kem_key_kept(DID, &omits, &store, "http://unused", &complete);
+        let complete = MigrationState::Complete;
+        let refused = ensure_kem_key_kept(DID, &omits, &store, "http://unused", complete);
         assert_eq!(
             refusal(refused.await),
             "BadRequest(\"IncorrectKemKey\", \"Operation would remove the KEM key\")"
@@ -360,12 +351,12 @@ mod tests {
     #[tokio::test]
     async fn an_operation_omitting_the_key_is_refused_only_if_it_is_published() {
         let (_dir, store) = store().await;
-        let disabled = migration(MigrationState::Disabled);
+        let disabled = MigrationState::Disabled;
         let ours = kem_did_key(&store.ensure_kem_key(DID).await.unwrap()).unwrap();
         let plc = MockPlc::start("did:key:zRotation", BTreeMap::new());
         let omits = op(None);
 
-        let unpublished = ensure_kem_key_kept(DID, &omits, &store, &plc.url, &disabled);
+        let unpublished = ensure_kem_key_kept(DID, &omits, &store, &plc.url, disabled);
         assert!(unpublished.await.is_ok());
 
         plc.set_last_op(
@@ -377,7 +368,7 @@ mod tests {
                 "services": {}
             }),
         );
-        let published = ensure_kem_key_kept(DID, &omits, &store, &plc.url, &disabled);
+        let published = ensure_kem_key_kept(DID, &omits, &store, &plc.url, disabled);
         assert_eq!(
             refusal(published.await),
             "BadRequest(\"IncorrectKemKey\", \"Operation would remove the KEM key\")"

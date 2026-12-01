@@ -24,6 +24,15 @@ pub fn set_published_signing_key(signing_key: Option<String>) {
     *PUBLISHED_SIGNING_KEY.lock().unwrap() = signing_key;
 }
 
+/// The `atproto_kem` verification method the mock directory serves from
+/// `/{did}/data`, when a test sets one.
+static PUBLISHED_KEM_KEY: Mutex<Option<String>> = Mutex::new(None);
+
+#[allow(dead_code)] // only the activation test binary drives this
+pub fn set_published_kem_key(kem_key: Option<String>) {
+    *PUBLISHED_KEM_KEY.lock().unwrap() = kem_key;
+}
+
 /// Serves DID documents for any did requested, claiming the handle of the
 /// account created by `create_account`. Keeps DID resolution hermetic.
 fn start_mock_plc_directory() -> u16 {
@@ -96,9 +105,15 @@ fn start_mock_plc_directory() -> u16 {
                     .unwrap()
                     .clone()
                     .unwrap_or_default();
+                let kem_key = PUBLISHED_KEM_KEY
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .map(|key| format!(",\"atproto_kem\":\"{key}\""))
+                    .unwrap_or_default();
                 format!(
                     "{{\"did\":\"{did}\",\"rotationKeys\":[\"{rotation_key}\"],\
-                     \"verificationMethods\":{{\"atproto\":\"{signing_key}\"}},\
+                     \"verificationMethods\":{{\"atproto\":\"{signing_key}\"{kem_key}}},\
                      \"alsoKnownAs\":[\"at://foo{domain}\"],\
                      \"services\":{{\"atproto_pds\":{{\"type\":\"AtprotoPersonalDataServer\",\
                      \"endpoint\":\"https://{hostname}\"}}}}}}"

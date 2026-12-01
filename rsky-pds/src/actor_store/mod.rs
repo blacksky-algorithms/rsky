@@ -779,7 +779,7 @@ impl ActorStore {
     }
 
     /// Create an actor's store with its `#atproto_kem` key: `named` when the account's genesis
-    /// operation names one, otherwise a new one.
+    /// operation names one, which also records it as published, otherwise a new one.
     pub async fn create_with_kem_key(
         &self,
         did: &str,
@@ -795,6 +795,10 @@ impl ActorStore {
             named.is_none_or(|key| *key == stored),
             "another KEM key is already stored for {did}"
         );
+        if named.is_some() {
+            let published = crate::kem::kem_did_key(&stored)?;
+            self.set_kem_published(did, &published).await?;
+        }
         Ok(())
     }
 

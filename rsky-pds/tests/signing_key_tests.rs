@@ -6,6 +6,7 @@ use rsky_pds::config::ServerConfig;
 use rsky_pds::context::PDS_REPO_SIGNING_KEYPAIR;
 use rsky_pds::xrpc_server::auth::verify_jwt;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 mod common;
 
@@ -133,10 +134,11 @@ async fn recommended_credentials_carry_the_accounts_kem_key() {
 }
 
 /// An account whose DID this server creates has its KEM key from the genesis
-/// operation on, and it is the key the server goes on to recommend.
+/// operation on, it is the key the server goes on to recommend, and it is
+/// recorded as published from the start.
 #[tokio::test]
 async fn an_account_created_here_has_a_kem_key_from_its_first_operation() {
-    let (_dir, client) = common::get_client().await;
+    let (dir, client) = common::get_client().await;
     let domain = client
         .rocket()
         .state::<ServerConfig>()
@@ -163,11 +165,17 @@ async fn an_account_created_here_has_a_kem_key_from_its_first_operation() {
         .await;
     assert_eq!(response.status(), Status::Ok);
     let body: serde_json::Value = response.into_json().await.unwrap();
-    assert!(body["did"].as_str().unwrap().starts_with("did:plc:"));
+    let did = body["did"].as_str().unwrap();
+    assert!(did.starts_with("did:plc:"));
 
     let kem_key = recommended_kem_key(&client, body["accessJwt"].as_str().unwrap()).await;
     let parsed = rsky_crypto::did::parse_did_key(&kem_key).unwrap();
     assert_eq!(parsed.jwt_alg, rsky_crypto::constants::P256_JWT_ALG);
+
+    let shard = hex::encode(Sha256::digest(did.as_bytes()));
+    let store = dir.path().join("actors").join(&shard[0..2]).join(did);
+    let published = std::fs::read_to_string(store.join("kem_published")).unwrap();
+    assert_eq!(published, kem_key);
 }
 
 /// A PLC operation submitted through this server keeps the account's KEM key:

@@ -68,7 +68,9 @@ mod tests {
             .create_with_kem_key(DID, &signing_key(0x45), Some(&named))
             .await
             .unwrap();
-        assert_eq!(store.kem_key(DID).await.unwrap(), Some(named));
+        assert_eq!(store.kem_key(DID).await.unwrap(), Some(named.clone()));
+        let published = store.kem_published(DID).await.unwrap();
+        assert_eq!(published, Some(kem_did_key(&named).unwrap()));
 
         let other_did = "did:plc:kemkeybbbbbbbbbbbbbbbbbb";
         store
@@ -76,6 +78,7 @@ mod tests {
             .await
             .unwrap();
         assert!(store.kem_key(other_did).await.unwrap().is_some());
+        assert_eq!(store.kem_published(other_did).await.unwrap(), None);
     }
 
     #[tokio::test]

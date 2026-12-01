@@ -1,6 +1,8 @@
 use crate::actor_store::ActorStore;
+use crate::kem::{kem_did_key, KEM_KEY_ID};
+use crate::spaces_migration::MigrationState;
 use crate::{plc, SharedIdResolver};
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use rand::{distributions::Alphanumeric, Rng};
 use rocket::form::validate::Contains;
 use rocket::State;
@@ -112,16 +114,42 @@ pub fn validate_handle(handle: &str, service_handle_domains: &[String]) -> bool 
     })
 }
 
-pub async fn is_valid_did_doc_for_service(actor_store: &ActorStore, did: String) -> Result<bool> {
-    match assert_valid_did_documents_for_service(actor_store, did).await {
+pub async fn is_valid_did_doc_for_service(
+    actor_store: &ActorStore,
+    did: String,
+    migration: MigrationState,
+) -> Result<bool> {
+    match assert_valid_did_documents_for_service(actor_store, did, migration).await {
         Ok(()) => Ok(true),
         Err(_) => Ok(false),
     }
 }
 
+/// Once the spaces migration is complete, a KEM key held for the account must be the one its
+/// document names. Until then a held key may still be waiting to be published.
+async fn assert_kem_key_published(
+    actor_store: &ActorStore,
+    did: &str,
+    published: Option<&str>,
+    migration: MigrationState,
+) -> Result<()> {
+    if migration != MigrationState::Complete {
+        return Ok(());
+    }
+    if let Some(held) = actor_store.kem_key(did).await? {
+        let held = kem_did_key(&held)?;
+        ensure!(
+            published == Some(held.as_str()),
+            "DID document verification method does not match expected KEM key"
+        );
+    }
+    Ok(())
+}
+
 pub async fn assert_valid_did_documents_for_service(
     actor_store: &ActorStore,
     did: String,
+    migration: MigrationState,
 ) -> Result<()> {
     let expected_signing_key = encode_did_key(&actor_store.keypair(&did).await?.public_key());
     if did.starts_with("did:plc") {
@@ -133,6 +161,7 @@ pub async fn assert_valid_did_documents_for_service(
             .get("atproto_pds")
             .map(|service| service.endpoint.clone());
         let signing_key = resolved.verification_methods.get("atproto").cloned();
+        let kem_key = resolved.verification_methods.get(KEM_KEY_ID).cloned();
         assert_valid_doc_contents(
             AssertionContents {
                 pds_endpoint,
@@ -142,6 +171,7 @@ pub async fn assert_valid_did_documents_for_service(
             &expected_signing_key,
         )
         .await?;
+        assert_kem_key_published(actor_store, &did, kem_key.as_deref(), migration).await?;
     } else if let Some(host) = did.strip_prefix("did:web:") {
         // Bare-host did:web: the document lives at the well-known path. No
         // rotation keys to assert; control of the host is the rotation story.
@@ -255,7 +285,10 @@ pub mod update_email;
 
 #[cfg(test)]
 mod tests {
-    use super::{did_doc_for_session, validate_handle};
+    use super::{assert_kem_key_published, did_doc_for_session, validate_handle};
+    use crate::actor_store::ActorStore;
+    use crate::kem::kem_did_key;
+    use crate::spaces_migration::MigrationState;
     use crate::SharedIdResolver;
     use rsky_identity::types::IdentityResolverOpts;
     use rsky_identity::IdResolver;
@@ -337,5 +370,50 @@ mod tests {
     fn rejects_bare_service_domain() {
         assert!(!validate_handle("pds.example.com", &domains()));
         assert!(!validate_handle("alt.example.net", &domains()));
+    }
+
+    #[tokio::test]
+    async fn a_held_kem_key_must_be_published_once_the_migration_is_complete() {
+        use MigrationState::{Complete, Disabled, Enabled};
+        let dir = tempfile::tempdir().unwrap();
+        let lifecycle =
+            crate::lifecycle::LifecycleStore::open(dir.path().join("rsky/lifecycle.sqlite"))
+                .await
+                .unwrap();
+        let store = ActorStore::new(
+            &crate::config::ActorStoreConfig {
+                directory: dir.path().join("actors").to_str().unwrap().to_string(),
+                cache_size: 10,
+            },
+            crate::background::BackgroundQueue::default(),
+            lifecycle,
+        );
+        let secret = secp256k1::SecretKey::from_slice(&[0x51; 32]).unwrap();
+        let keypair = secp256k1::Keypair::from_secret_key(&secp256k1::Secp256k1::new(), &secret);
+        let (holder, keyless) = ("did:plc:kemholder", "did:plc:kemless");
+        store
+            .create_with_kem_key(holder, &keypair, None)
+            .await
+            .unwrap();
+        store.create(keyless, &keypair).await.unwrap();
+        let held = kem_did_key(&store.kem_key(holder).await.unwrap().unwrap()).unwrap();
+
+        for state in [Disabled, Enabled] {
+            let unpublished = assert_kem_key_published(&store, holder, None, state);
+            unpublished.await.unwrap();
+            let other = assert_kem_key_published(&store, holder, Some("did:key:zOther"), state);
+            other.await.unwrap();
+        }
+        let published = assert_kem_key_published(&store, holder, Some(&held), Complete);
+        published.await.unwrap();
+        let nothing_held = assert_kem_key_published(&store, keyless, None, Complete);
+        nothing_held.await.unwrap();
+        for document_key in [None, Some("did:key:zOther")] {
+            let refused = assert_kem_key_published(&store, holder, document_key, Complete);
+            assert_eq!(
+                refused.await.unwrap_err().to_string(),
+                "DID document verification method does not match expected KEM key"
+            );
+        }
     }
 }

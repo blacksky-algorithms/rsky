@@ -170,7 +170,8 @@ impl Publisher {
                 .collect();
             for row in rows {
                 let inactive = row.deactivated_at.is_some() || row.takedown_ref.is_some();
-                if inactive || !row.did.starts_with("did:plc:") {
+                let admitted = self.actor_store.admission.admit_worker(&row.did).is_ok();
+                if inactive || !admitted || !row.did.starts_with("did:plc:") {
                     report.skipped += 1;
                 } else if self.is_recorded(&row.did).await {
                     report.already_published += 1;
@@ -223,12 +224,9 @@ impl Publisher {
                 report.published += 1;
             }
             Outcome::Unpublishable(reason) => {
-                tracing::info!(
-                    did,
-                    reason = reason.as_str(),
-                    "the KEM key is unpublishable"
-                );
-                record_kem_key(reason.as_str());
+                let reason = reason.as_str();
+                tracing::info!(did, reason, "the KEM key is unpublishable");
+                record_kem_key(reason);
                 report.unpublishable += 1;
             }
             Outcome::Failed => {
@@ -241,6 +239,7 @@ impl Publisher {
     /// Every step is idempotent, so a run cut short is completed by the next: the key is on
     /// disk before it is published, and the account is recorded only after `#identity` is out.
     pub async fn publish(&mut self, did: &str) -> Result<Outcome> {
+        self.actor_store.admission.admit_worker(did)?;
         let kem_key = kem_did_key(&self.actor_store.ensure_kem_key(did).await?)?;
         let signing_key = encode_did_key(&self.actor_store.keypair(did).await?.public_key());
         let plc_did = did.to_owned();
@@ -283,6 +282,7 @@ impl Publisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admission::{Admission, NotAdmitted};
     use crate::config::ActorStoreConfig;
     use crate::crawlers::Crawlers;
     use crate::lifecycle::LifecycleStore;
@@ -292,6 +292,7 @@ mod tests {
     use secp256k1::{Secp256k1, SecretKey};
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     const ALICE: &str = "did:plc:alice";
     const BOB: &str = "did:plc:bob";
@@ -827,5 +828,73 @@ mod tests {
         assert!(!running.is_finished());
         running.abort();
         assert_eq!(plc.posted().len(), 2);
+    }
+    #[tokio::test]
+    async fn an_actor_the_allowlist_does_not_name_is_left_alone() {
+        let mut world = world().await;
+        world
+            .account(
+                ALICE,
+                "2026-01-01T00:00:00.000Z",
+                (false, false),
+                Some(0x22),
+            )
+            .await;
+        world
+            .account(BOB, "2026-01-02T00:00:00.000Z", (false, false), Some(0x23))
+            .await;
+        world.serve(ALICE, &keypair(0x11), &keypair(0x22));
+        world.serve(BOB, &keypair(0x11), &keypair(0x23));
+        let allowlist = world._dir.path().join("allowlist.toml");
+        let entries =
+            format!("version = 1\ndefault = \"absent\"\n\n[entries]\n\"{ALICE}\" = \"active\"\n");
+        std::fs::write(&allowlist, entries).unwrap();
+        world.publisher.actor_store.admission = Arc::new(Admission::from_file(&allowlist).unwrap());
+
+        let report = world.publisher.pass().await.unwrap();
+        assert_eq!(
+            report,
+            PassReport {
+                published: 1,
+                skipped: 1,
+                ..PassReport::default()
+            }
+        );
+        assert_eq!(world.plc.posted().len(), 1);
+        assert_eq!(world.identity_events().await, vec![ALICE]);
+
+        let refused = world.publisher.publish(BOB).await.unwrap_err();
+        assert!(refused.downcast_ref::<NotAdmitted>().is_some(), "{refused}");
+        let store = &world.publisher.actor_store;
+        assert!(store.kem_key(BOB).await.unwrap().is_none());
+        assert_eq!(world.plc.posted().len(), 1);
+        assert_eq!(world.identity_events().await, vec![ALICE]);
+    }
+
+    #[tokio::test]
+    async fn an_account_born_with_its_key_is_not_revisited() {
+        let mut world = world().await;
+        let named = p256::SecretKey::from_slice(&[0x29u8; 32]).unwrap();
+        world
+            .publisher
+            .actor_store
+            .create_with_kem_key(ALICE, &keypair(0x22), Some(&named))
+            .await
+            .unwrap();
+        world
+            .account(ALICE, "2026-01-01T00:00:00.000Z", (false, false), None)
+            .await;
+
+        // The directory serves nothing for the account, so reading it would count as a failure.
+        let report = world.publisher.pass().await.unwrap();
+        assert_eq!(
+            report,
+            PassReport {
+                already_published: 1,
+                ..PassReport::default()
+            }
+        );
+        assert!(world.plc.posted().is_empty());
+        assert!(world.identity_events().await.is_empty());
     }
 }
