@@ -20,10 +20,13 @@ impl<'r> rocket::request::FromRequest<'r> for BearerToken {
     async fn from_request(req: &'r Request<'_>) -> rocket::request::Outcome<Self, Self::Error> {
         match bearer_token_from_req(req) {
             Ok(Some(token)) => rocket::request::Outcome::Success(BearerToken(token)),
-            _ => rocket::request::Outcome::Error((
-                rocket::http::Status::Unauthorized,
-                ApiError::AuthRequiredError("missing bearer token".to_string()),
-            )),
+            _ => {
+                // The default catcher answers with the cached error; without
+                // it a missing token would be reported as a 500.
+                let error = ApiError::AuthRequiredError("missing bearer token".to_string());
+                req.local_cache(|| Some(error.clone()));
+                rocket::request::Outcome::Error((rocket::http::Status::Unauthorized, error))
+            }
         }
     }
 }

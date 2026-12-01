@@ -3422,7 +3422,6 @@ async fn notify_credential_revoked_rejects_bad_requests() {
 /// cache, so the default catcher has nothing to render and answers 500
 /// `InternalServerError` instead.
 #[tokio::test]
-#[ignore = "bug: notify_credential_revoked.rs BearerToken guard does not cache its ApiError, so a missing token is a 500 instead of a 401 AuthenticationRequired"]
 async fn notify_credential_revoked_without_a_token_is_unauthorized() {
     let s = setup().await;
     let response = s
