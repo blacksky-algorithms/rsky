@@ -1,50 +1,35 @@
-//! What is indexed for an actor, read once.
+//! What is indexed for an actor, read once and compared with a repository export.
 //!
-//! From it a prune removes the records a repository export no longer holds,
-//! through the same deletes the firehose applies, and an index pass skips the
-//! records that need no write.
+//! The comparison yields the records to write and the ones to delete; the
+//! deletes go through the same path the firehose uses.
 
 use super::{Provenance, Source, current_generation};
 use crate::indexer::IndexerManager;
+use crate::indexer::tables::{COLLECTIONS, tables_for, uri_collection};
 use crate::types::{IndexJob, WintermuteError, WriteAction};
 use deadpool_postgres::Pool;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::hash::BuildHasher;
 
-/// Collections indexed one row per record into a table of their own.
-///
-/// The calendar tables are left out: they keep one row per subject, replaced
-/// by whichever record is indexed last, so a row there says nothing about a
-/// single record.
-pub const TYPED_TABLES: [(&str, &str); 15] = [
-    ("app.bsky.actor.profile", "profile"),
-    ("app.bsky.feed.generator", "feed_generator"),
-    ("app.bsky.feed.like", "like"),
-    ("app.bsky.feed.post", "post"),
-    ("app.bsky.feed.postgate", "post_gate"),
-    ("app.bsky.feed.repost", "repost"),
-    ("app.bsky.feed.threadgate", "thread_gate"),
-    ("app.bsky.graph.block", "actor_block"),
-    ("app.bsky.graph.follow", "follow"),
-    ("app.bsky.graph.list", "list"),
-    ("app.bsky.graph.listblock", "list_block"),
-    ("app.bsky.graph.listitem", "list_item"),
-    ("app.bsky.graph.starterpack", "starter_pack"),
-    ("app.bsky.graph.verification", "verification"),
-    ("app.bsky.labeler.service", "labeler"),
+/// Collections whose own table is not read: not every deployment has the
+/// calendar tables, and an RSVP row is kept per subject, not per record.
+const NOT_PER_RECORD: [&str; 2] = [
+    "community.lexicon.calendar.event",
+    "community.lexicon.calendar.rsvp",
 ];
 
-fn has_typed_table(collection: &str) -> bool {
-    TYPED_TABLES.iter().any(|(typed, _)| *typed == collection)
-}
+/// Tables with no index on `creator`, read by the export's own uris instead.
+pub(crate) const READ_BY_URI: [&str; 4] = ["thread_gate", "post_gate", "labeler", "verification"];
 
-fn collection_of(uri: &str) -> &str {
-    uri.split('/').nth(3).unwrap_or_default()
+pub(crate) fn own_table(collection: &str) -> Option<&'static str> {
+    if NOT_PER_RECORD.contains(&collection) {
+        return None;
+    }
+    tables_for(collection).map(|tables| tables.own.name)
 }
 
 #[derive(Debug)]
-struct Row {
+struct Stored {
     cid: String,
     indexed_at: String,
 }
@@ -58,23 +43,44 @@ pub struct Pruned {
     pub remaining: usize,
 }
 
-/// Every record indexed for one actor.
+/// How what is indexed differs from an export.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Diff {
+    /// Export records missing from a table they belong in, or stored with
+    /// another CID.
+    pub write: HashSet<String>,
+    /// Indexed records the export lacks, in order.
+    pub delete: Vec<String>,
+}
+
+/// The records indexed for one actor.
 #[derive(Debug, Default)]
 pub struct Indexed {
-    stored: HashMap<String, Row>,
-    typed: HashMap<String, Row>,
+    stored: HashMap<String, Stored>,
+    /// Rows in the collections' own tables.
+    typed: HashMap<String, Stored>,
     /// Rows kept outside the repository, which no export can speak for.
     held: HashSet<String>,
 }
 
 impl Indexed {
-    pub async fn load(pool: &Pool, did: &str) -> Result<Self, WintermuteError> {
+    /// Reads the actor's rows; `repo` is the export's uris, which is all
+    /// that is read of the tables that cannot be listed by creator.
+    pub async fn load<'a>(
+        pool: &Pool,
+        did: &str,
+        repo: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, WintermuteError> {
         // A like row carrying a space is held outside the repository; the
         // column is read through jsonb so schemas without it match.
         let mut sql =
             String::from("SELECT uri, cid, \"indexedAt\", false, false FROM record WHERE did = $1");
-        for (_, table) in TYPED_TABLES {
-            let held = if table == "like" {
+        for tables in COLLECTIONS {
+            let listed = own_table(tables.collection).filter(|table| !READ_BY_URI.contains(table));
+            let Some(table) = listed else {
+                continue;
+            };
+            let held = if tables.collection == "app.bsky.feed.like" {
                 "to_jsonb(t) ->> 'space_uri' IS NOT NULL"
             } else {
                 "false"
@@ -82,64 +88,95 @@ impl Indexed {
             let _ = write!(
                 sql,
                 " UNION ALL SELECT uri, cid, \"indexedAt\", true, {held} \
-                 FROM \"{table}\" t WHERE creator = $1"
+                 FROM {table} t WHERE creator = $1"
             );
         }
         let client = pool.get().await?;
         let mut indexed = Self::default();
         for row in client.query(&sql, &[&did]).await? {
             let uri: String = row.get(0);
-            let entry = Row {
-                cid: row.get(1),
-                indexed_at: row.get(2),
-            };
             if row.get(4) {
                 indexed.held.insert(uri.clone());
             }
+            let found = Stored {
+                cid: row.get(1),
+                indexed_at: row.get(2),
+            };
             if row.get(3) {
-                indexed.typed.insert(uri, entry);
+                indexed.typed.insert(uri, found);
             } else {
-                indexed.stored.insert(uri, entry);
+                indexed.stored.insert(uri, found);
+            }
+        }
+
+        let mut by_table: BTreeMap<&'static str, Vec<&str>> = BTreeMap::new();
+        for uri in repo {
+            let table = uri_collection(uri).as_deref().and_then(own_table);
+            if let Some(table) = table.filter(|table| READ_BY_URI.contains(table)) {
+                by_table.entry(table).or_default().push(uri);
+            }
+        }
+        for (table, uris) in by_table {
+            let sql = format!("SELECT uri, cid, \"indexedAt\" FROM {table} WHERE uri = ANY($1)");
+            for row in client.query(&sql, &[&uris]).await? {
+                let found = Stored {
+                    cid: row.get(1),
+                    indexed_at: row.get(2),
+                };
+                indexed.typed.insert(row.get(0), found);
             }
         }
         Ok(indexed)
     }
 
-    /// Whether `uri` is indexed with `cid` in every table that should hold it.
+    /// Whether `uri` is in every table that should hold it.
     ///
-    /// A record row alone does not count for a collection with a table of
-    /// its own: the two are written separately, and the typed write is the
-    /// one a stale row's unique key turns away.
-    #[must_use]
-    pub fn holds(&self, uri: &str, cid: &str, skip_boilerplate: bool) -> bool {
-        let collection = collection_of(uri);
-        let same = |rows: &HashMap<String, Row>| rows.get(uri).is_some_and(|row| row.cid == cid);
-        let stored = (skip_boilerplate && crate::config::boilerplate_collection(collection))
-            || same(&self.stored);
-        stored && (!has_typed_table(collection) || same(&self.typed))
+    /// The stored record must carry `cid`. The collection's own table is
+    /// written separately, and a stale row's unique key can turn that write
+    /// away, so its row must be there too. Its CID is compared only where an
+    /// edit replaces the row; elsewhere the row keeps the CID of the first
+    /// version indexed and writing it again would change nothing.
+    fn holds(&self, uri: &str, cid: &str, skip_boilerplate: bool) -> bool {
+        let collection = uri_collection(uri).unwrap_or_default();
+        let stored = (skip_boilerplate && crate::config::boilerplate_collection(&collection))
+            || self.stored.get(uri).is_some_and(|row| row.cid == cid);
+        let Some(tables) = tables_for(&collection).filter(|_| own_table(&collection).is_some())
+        else {
+            return stored;
+        };
+        stored
+            && self
+                .typed
+                .get(uri)
+                .is_some_and(|row| !tables.edit_replaces_own_row || row.cid == cid)
     }
 
-    /// The uris indexed before `cutoff` that `present` lacks, in order.
+    /// Compares with an export's `(uri, cid)` list.
+    ///
+    /// `cutoff` is a time before the export was requested: a record indexed
+    /// later may have been created after the export and is never a delete.
     #[must_use]
-    pub fn absent<S: BuildHasher>(
-        &self,
-        present: &HashSet<String, S>,
-        cutoff: &str,
-    ) -> Vec<String> {
-        let mut uris: Vec<String> = self
+    pub fn diff(&self, repo: &[(String, String)], cutoff: &str, skip_boilerplate: bool) -> Diff {
+        let present: HashSet<&str> = repo.iter().map(|(uri, _)| uri.as_str()).collect();
+        let write = repo
+            .iter()
+            .filter(|(uri, cid)| !self.holds(uri, cid, skip_boilerplate))
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        let mut delete: Vec<String> = self
             .stored
             .iter()
             .chain(&self.typed)
             .filter(|(uri, row)| {
                 row.indexed_at.as_str() < cutoff
-                    && !present.contains(*uri)
+                    && !present.contains(uri.as_str())
                     && !self.held.contains(*uri)
             })
             .map(|(uri, _)| uri.clone())
             .collect();
-        uris.sort_unstable();
-        uris.dedup();
-        uris
+        delete.sort_unstable();
+        delete.dedup();
+        Diff { write, delete }
     }
 }
 
@@ -153,21 +190,31 @@ pub async fn export_is_behind(pool: &Pool, did: &str, rev: &str) -> Result<bool,
     Ok(progress.is_some_and(|progress| progress.max_rev.as_str() > rev))
 }
 
-/// Deletes every record in `indexed` from before `cutoff` that `present` lacks.
-///
-/// `present` is the export's full record list at `rev`, and `cutoff` a time
-/// before the export was requested: a record indexed later may have been
-/// created after the export and is left alone.
-pub async fn prune_absent<S: BuildHasher + Sync>(
+async fn still_indexed(pool: &Pool, uris: &[String]) -> Result<usize, WintermuteError> {
+    let mut tables: Vec<&str> = uris
+        .iter()
+        .filter_map(|uri| uri_collection(uri).as_deref().and_then(own_table))
+        .collect();
+    tables.sort_unstable();
+    tables.dedup();
+    let mut sql = String::from("SELECT uri FROM record WHERE uri = ANY($1)");
+    for table in tables {
+        let _ = write!(sql, " UNION SELECT uri FROM {table} WHERE uri = ANY($1)");
+    }
+    let client = pool.get().await?;
+    Ok(client.query(&sql, &[&uris]).await?.len())
+}
+
+/// Deletes the records of `did` that a diff against the export at `rev`
+/// found absent.
+pub async fn prune(
     pool: &Pool,
     did: &str,
-    indexed: &Indexed,
-    present: &HashSet<String, S>,
+    absent: &[String],
     rev: &str,
     cutoff: &str,
     skip_boilerplate: bool,
 ) -> Result<Pruned, WintermuteError> {
-    let absent = indexed.absent(present, cutoff);
     if absent.is_empty() {
         return Ok(Pruned {
             absent: 0,
@@ -178,7 +225,7 @@ pub async fn prune_absent<S: BuildHasher + Sync>(
         generation: current_generation(pool, did).await?,
         source: Source::Direct,
     };
-    for uri in &absent {
+    for uri in absent {
         let job = IndexJob {
             uri: uri.clone(),
             cid: String::new(),
@@ -192,12 +239,8 @@ pub async fn prune_absent<S: BuildHasher + Sync>(
             tracing::warn!("prune of {uri} failed: {e}");
         }
     }
-    let remaining = Indexed::load(pool, did)
-        .await?
-        .absent(present, cutoff)
-        .len();
     Ok(Pruned {
         absent: absent.len(),
-        remaining,
+        remaining: still_indexed(pool, absent).await?,
     })
 }
