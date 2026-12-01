@@ -17,14 +17,13 @@ use iroh_car::CarReader;
 use rsky_repo::parse::get_and_parse_record;
 use rsky_repo::readable_repo::ReadableRepo;
 use rsky_repo::storage::memory_blockstore::MemoryBlockstore;
-use rsky_syntax::aturi::AtUri;
 use rusqlite::OpenFlags;
 
 use rsky_wintermute::backfiller::convert_record_to_ipld;
 use rsky_wintermute::config::ingest_collection_allowed;
 use rsky_wintermute::indexer::IndexerManager;
 use rsky_wintermute::indexer::tables::{tables_for, uri_collection};
-use rsky_wintermute::types::{IndexJob, WriteAction};
+use rsky_wintermute::types::{IndexJob, WriteAction, record_uri};
 
 #[derive(Debug, Parser)]
 #[command(name = "car_loader")]
@@ -230,7 +229,11 @@ async fn parse_repo_to_jobs(
     let mut record_failures = Vec::new();
 
     for entry in &leaves {
-        let Ok(uri) = AtUri::new(format!("at://{did}/{}", entry.key), None) else {
+        let uri = entry
+            .key
+            .split_once('/')
+            .and_then(|(collection, rkey)| record_uri(&did, collection, rkey).ok());
+        let Some(uri) = uri else {
             continue;
         };
         let collection = uri.get_collection();

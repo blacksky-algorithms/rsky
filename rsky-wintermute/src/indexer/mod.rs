@@ -489,7 +489,7 @@ impl IndexerManager {
         let shard_count = shards as u64;
         for entry in batch {
             let shard = {
-                let did = entry.1.uri.split('/').nth(2).unwrap_or(&entry.1.uri);
+                let did = Self::job_did(&entry.1);
                 let mut hasher = std::hash::DefaultHasher::new();
                 std::hash::Hash::hash(did, &mut hasher);
                 usize::try_from(std::hash::Hasher::finish(&hasher) % shard_count).unwrap_or(0)
@@ -1235,13 +1235,21 @@ impl IndexerManager {
 
         metrics::INDEXER_RECORDS_PROCESSED_TOTAL.inc();
 
-        let uri = AtUri::new(job.uri.clone(), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let (did, collection, rkey) = (
-            uri.get_hostname().clone(),
-            uri.get_collection(),
-            uri.get_rkey(),
-        );
+        let (did, collection, rkey) = if matches!(job.action, WriteAction::Commit) {
+            (
+                job.uri.trim_start_matches("at://").to_owned(),
+                String::new(),
+                String::new(),
+            )
+        } else {
+            let uri = AtUri::new(job.uri.clone(), None)
+                .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
+            (
+                uri.get_hostname().clone(),
+                uri.get_collection(),
+                uri.get_rkey(),
+            )
+        };
 
         tracing::debug!("parsed uri: did={did}, collection={collection}, rkey={rkey}");
 
@@ -1686,7 +1694,10 @@ impl IndexerManager {
             .await
     }
 
-    /// The actor of a job's URI, for the write gate.
+    /// The actor of a job's URI, for the write gate and for sharding.
+    ///
+    /// Split by hand: this runs several times per job on the bulk path, and
+    /// parsing the URI would cost more than everything else done with it.
     fn job_did(job: &IndexJob) -> &str {
         let rest = job.uri.trim_start_matches("at://");
         rest.split('/').next().unwrap_or(rest)
