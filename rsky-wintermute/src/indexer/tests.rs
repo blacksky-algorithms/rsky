@@ -4445,14 +4445,14 @@ mod indexer_tests {
 
     #[tokio::test]
     async fn tables_listed_by_creator_have_an_index_on_it() {
-        use crate::indexer::tables::COLLECTION_TABLES;
+        use crate::indexer::tables::COLLECTIONS;
         use crate::reconcile::prune::{READ_BY_URI, own_table};
 
         let pool = setup_test_pool();
         let client = pool.get().await.unwrap();
         let mut listed = 0;
-        for (collection, _) in COLLECTION_TABLES {
-            let Some(table) = own_table(collection) else {
+        for tables in COLLECTIONS {
+            let Some(table) = own_table(tables.collection) else {
                 continue;
             };
             let led_by_creator: bool = client
@@ -4472,8 +4472,8 @@ mod indexer_tests {
     }
 
     #[test]
-    fn collection_tables_cover_boilerplate_and_dependents() {
-        use crate::indexer::tables::{COLLECTION_TABLES, collection_tables, uri_collection};
+    fn tables_for_covers_dependents_and_boilerplate() {
+        use crate::indexer::tables::{COLLECTIONS, tables_for, uri_collection};
 
         assert_eq!(
             uri_collection("at://did:plc:abc/app.bsky.feed.post/3kabc").as_deref(),
@@ -4481,16 +4481,26 @@ mod indexer_tests {
         );
         assert_eq!(uri_collection("not a uri"), None);
         assert_eq!(uri_collection("at://did:plc:abc"), None);
-        let post: Vec<&str> = collection_tables("app.bsky.feed.post")
+
+        let post = tables_for("app.bsky.feed.post").unwrap();
+        assert_eq!(post.own.name, "post");
+        let names: Vec<&str> = post.all().map(|table| table.name).collect();
+        assert_eq!(
+            names,
+            [
+                "post",
+                "feed_item",
+                "quote",
+                "post_embed_image",
+                "post_embed_video"
+            ]
+        );
+        assert_eq!(post.dependents[2].uri_column, "\"postUri\"");
+        assert!(tables_for("com.example.custom").is_none());
+
+        let mut boilerplate: Vec<&str> = COLLECTIONS
             .iter()
-            .map(|(table, _)| *table)
-            .collect();
-        assert_eq!(post[0], "post");
-        assert!(post.contains(&"feed_item") && post.contains(&"post_embed_image"));
-        assert!(collection_tables("com.example.custom").is_empty());
-        let mut boilerplate: Vec<&str> = COLLECTION_TABLES
-            .iter()
-            .map(|(collection, _)| *collection)
+            .map(|tables| tables.collection)
             .filter(|collection| crate::config::boilerplate_collection(collection))
             .collect();
         boilerplate.sort_unstable();

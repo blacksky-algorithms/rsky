@@ -23,7 +23,7 @@ use rusqlite::OpenFlags;
 use rsky_wintermute::backfiller::convert_record_to_ipld;
 use rsky_wintermute::config::ingest_collection_allowed;
 use rsky_wintermute::indexer::IndexerManager;
-use rsky_wintermute::indexer::tables::{collection_tables, uri_collection};
+use rsky_wintermute::indexer::tables::{tables_for, uri_collection};
 use rsky_wintermute::types::{IndexJob, WriteAction};
 
 #[derive(Debug, Parser)]
@@ -530,13 +530,15 @@ async fn reconcile_stale_records(pool: &Pool, parsed: &ParsedRepo) -> Result<()>
         }
     }
     for (collection, uris) in by_collection {
-        for (table, col) in collection_tables(&collection) {
-            client
-                .execute(
-                    &format!("DELETE FROM {table} WHERE {col} = ANY($1)"),
-                    &[&uris],
-                )
-                .await?;
+        let Some(tables) = tables_for(&collection) else {
+            continue;
+        };
+        for table in tables.all() {
+            let sql = format!(
+                "DELETE FROM {} WHERE {} = ANY($1)",
+                table.name, table.uri_column
+            );
+            client.execute(&sql, &[&uris]).await?;
         }
     }
     tracing::debug!(

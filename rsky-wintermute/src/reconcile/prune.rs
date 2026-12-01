@@ -5,7 +5,7 @@
 
 use super::{Provenance, Source, current_generation};
 use crate::indexer::IndexerManager;
-use crate::indexer::tables::{COLLECTION_TABLES, collection_tables, uri_collection};
+use crate::indexer::tables::{COLLECTIONS, tables_for, uri_collection};
 use crate::types::{IndexJob, WintermuteError, WriteAction};
 use deadpool_postgres::Pool;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -25,9 +25,7 @@ pub(crate) fn own_table(collection: &str) -> Option<&'static str> {
     if NOT_PER_RECORD.contains(&collection) {
         return None;
     }
-    collection_tables(collection)
-        .first()
-        .map(|(table, _)| *table)
+    tables_for(collection).map(|tables| tables.own.name)
 }
 
 #[derive(Debug)]
@@ -77,12 +75,12 @@ impl Indexed {
         // column is read through jsonb so schemas without it match.
         let mut sql =
             String::from("SELECT uri, cid, \"indexedAt\", false, false FROM record WHERE did = $1");
-        for (collection, _) in COLLECTION_TABLES {
-            let Some(table) = own_table(collection).filter(|table| !READ_BY_URI.contains(table))
-            else {
+        for tables in COLLECTIONS {
+            let listed = own_table(tables.collection).filter(|table| !READ_BY_URI.contains(table));
+            let Some(table) = listed else {
                 continue;
             };
-            let held = if collection == "app.bsky.feed.like" {
+            let held = if tables.collection == "app.bsky.feed.like" {
                 "to_jsonb(t) ->> 'space_uri' IS NOT NULL"
             } else {
                 "false"
