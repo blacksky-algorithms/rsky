@@ -2,7 +2,9 @@
 //! (`tests/interop/syntax/`). The three `language_*.txt` vector files are
 //! intentionally not wired up: rsky has no BCP-47 implementation yet.
 
-use rsky_syntax::aturi_validation::{ensure_valid_at_uri, ensure_valid_at_uri_regex};
+use rsky_syntax::aturi_validation::{
+    ensure_valid_at_uri, ensure_valid_at_uri_regex, is_at_uri_string, ParseAtUriStringOptions,
+};
 use rsky_syntax::datetime::{ensure_valid_datetime, is_valid_datetime};
 use rsky_syntax::did::{ensure_valid_did, ensure_valid_did_regex};
 use rsky_syntax::handle::{ensure_valid_handle, ensure_valid_handle_regex, is_valid_handle};
@@ -110,6 +112,9 @@ fn aturi_validators<'a>() -> Vec<Validator<'a>> {
         }),
         ("ensure_valid_at_uri_regex", &|s: &str| {
             ensure_valid_at_uri_regex(s).is_ok()
+        }),
+        ("is_at_uri_string", &|s: &str| {
+            is_at_uri_string(s, &ParseAtUriStringOptions::default())
         }),
     ]
 }

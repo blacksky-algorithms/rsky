@@ -8601,7 +8601,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-repo"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -8658,7 +8658,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-space"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -8719,7 +8719,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-syntax"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8727,6 +8727,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_derive",
+ "serde_json",
  "thiserror 1.0.69",
  "url",
 ]
