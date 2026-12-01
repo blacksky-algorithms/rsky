@@ -1,9 +1,9 @@
 //! `com.atproto.space.importRepo` replaces the caller's whole repo in a
-//! space, so it has to be authorized as a whole-repo replacement: full
-//! access, space read, and create/update/delete over every collection
-//! (reference `importRepo.ts`). These tests pin where rsky's handler
-//! authorizes less than that, and where it trusts more of the archive than it
-//! should. Each is ignored until the handler is fixed.
+//! space, so it has to be authorized as a whole-repo replacement: space read
+//! and create/update/delete over every collection (reference
+//! `importRepo.ts`). These tests pin that sessions short of that are refused,
+//! that a scoped session holding it is not, and that the archive is trusted
+//! no further than it can be verified.
 
 use rocket::http::{ContentType, Header, Status};
 use rocket::local::asynchronous::Client;
@@ -290,13 +290,11 @@ async fn assert_empty_import_refused(scope: &str) {
 }
 
 #[tokio::test]
-#[ignore = "bug: importRepo with an empty archive skips the grant check, so a session with no space grant wipes the repo"]
 async fn import_repo_refuses_a_session_with_no_space_grant() {
     assert_empty_import_refused("atproto repo:app.bsky.feed.post").await;
 }
 
 #[tokio::test]
-#[ignore = "bug: importRepo with an empty archive skips the grant check, so a grant for another space wipes this one"]
 async fn import_repo_refuses_a_session_granted_a_different_space() {
     assert_empty_import_refused("atproto space:com.example.other?collection=*").await;
 }
@@ -306,7 +304,6 @@ async fn import_repo_refuses_a_session_granted_a_different_space() {
 /// grant never allowed. The reference requires full access and
 /// create/update/delete on collection `*`.
 #[tokio::test]
-#[ignore = "bug: importRepo only checks create on the archive's collections, so a one-collection create grant deletes every other collection"]
 async fn import_repo_refuses_a_session_granted_only_one_collection() {
     let (_dir, client, token) = setup(memberspace()).await;
     create_record(&client, &token, POSTS, "3kpost").await;
@@ -344,10 +341,39 @@ async fn import_repo_refuses_a_session_granted_only_one_collection() {
     assert_eq!(after, before, "the repo was replaced");
 }
 
+/// A scoped session whose grant covers the whole space, a literal `*`
+/// collection with the default read/create/update/delete actions, holds
+/// everything an import needs: it replaces the repo.
+#[tokio::test]
+async fn import_repo_accepts_a_session_granted_the_whole_space() {
+    let (_dir, client, token) = setup(memberspace()).await;
+    create_record(&client, &token, POSTS, "3kpost").await;
+    create_record(&client, &token, COMMENTS, "3kcomment").await;
+
+    let scope = format!("atproto space:{SPACE_TYPE}?collection=*");
+    let (access_token, key) = granular_access_token(&client, &scope).await;
+    let (status, body) = dispatch_scoped_post(
+        &client,
+        IMPORT,
+        &access_token,
+        &key,
+        ContentType::Binary,
+        digested_archive(vec![(
+            format!("{POSTS}/3knew"),
+            json!({"$type": POSTS, "text": "new"}),
+        )]),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        repo_paths(&client, &token).await,
+        vec![format!("{POSTS}/3knew")]
+    );
+}
+
 /// A STAR repo archive carries its commit digest in `data`; without it the
 /// archive cannot be verified and must be refused, not imported unchecked.
 #[tokio::test]
-#[ignore = "bug: importRepo skips the digest check when STAR metadata lacks data, importing an unverified archive"]
 async fn import_repo_refuses_a_star_archive_without_a_digest() {
     let (_dir, client, token) = setup(memberspace()).await;
     create_record(&client, &token, POSTS, "3kpost").await;
@@ -377,7 +403,6 @@ async fn import_repo_refuses_a_star_archive_without_a_digest() {
 /// are dropped, and what is published afterwards is the stored policy, not
 /// whatever the archive held.
 #[tokio::test]
-#[ignore = "bug: importRepo imports the archive's policy/member records verbatim instead of republishing from the stored config"]
 async fn import_repo_republishes_managed_records_from_the_stored_policy() {
     let (_dir, client, token) = setup(json!({
         "$type": "com.atproto.memberspace.policy",

@@ -2969,6 +2969,21 @@ fn repo_archive(
     rsky_space::star::encode_star(&rsky_space::star::Drisl::Map(metadata), &records)
 }
 
+/// `repo_archive` with the commit digest a real export carries over `records`.
+fn digested_repo_archive(
+    space: Option<&str>,
+    repo: &str,
+    records: Vec<(&str, Vec<u8>)>,
+) -> Vec<u8> {
+    let mut lthash = rsky_space::lthash::LtHash::new();
+    for (path, value) in &records {
+        let (collection, rkey) = path.split_once('/').unwrap();
+        let cid = rsky_space::car::cid_for_block(0x71, value).to_string();
+        lthash.add(&rsky_space::lthash::element(collection, rkey, &cid));
+    }
+    repo_archive(space, repo, Some(lthash.hash().to_vec()), records)
+}
+
 fn post_record(text: &str) -> Vec<u8> {
     drisl(json!({"$type": COLLECTION, "text": text}))
 }
@@ -3048,10 +3063,9 @@ async fn import_repo_restores_star_and_car_archives() {
         &target,
         import,
         &token,
-        repo_archive(
+        digested_repo_archive(
             Some(&s.space),
             AUTHOR_DID,
-            None,
             vec![(&format!("{COLLECTION}/3konly"), post_record("only"))],
         ),
     )
@@ -3088,10 +3102,9 @@ async fn import_repo_restores_star_and_car_archives() {
         &target,
         import,
         &member_token,
-        repo_archive(
+        digested_repo_archive(
             Some(&s.space),
             MEMBER_DID,
-            None,
             vec![(
                 &format!("{COLLECTION}/3kmember"),
                 post_record("from a member"),
