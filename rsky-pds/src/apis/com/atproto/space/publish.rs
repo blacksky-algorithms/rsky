@@ -136,6 +136,66 @@ async fn apply_published(
     Ok(())
 }
 
+/// The member records a memberspace publishes, keyed by record key: one per
+/// member, the authority excepted.
+async fn member_records(
+    space_store: &SpaceStore,
+    space: &SpaceId,
+) -> Result<Vec<(String, Value)>, ApiError> {
+    let mut records = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = space_store
+            .list_members(&space.uri(), 500, cursor.clone())
+            .await
+            .map_err(space_def_error)?;
+        let full_page = page.len() == 500;
+        for MemberRow {
+            did, read, write, ..
+        } in &page
+        {
+            // The authority is never published as its own member; a row
+            // for it predates `createSpace` no longer seeding one.
+            if *did == space.authority {
+                continue;
+            }
+            records.push((member_record_key(did), member_record(*read, *write)));
+        }
+        cursor = page.last().map(|row| row.did.clone());
+        if !full_page {
+            return Ok(records);
+        }
+    }
+}
+
+/// The policy and member records `policy` publishes, as creates into a repo
+/// that holds none of them: an imported repo, whose archive's copies were
+/// dropped.
+pub async fn published_creates(
+    space_store: &SpaceStore,
+    space: &SpaceId,
+    policy: &SpacePolicy,
+) -> Result<Vec<SpaceWrite>, ApiError> {
+    let mut writes = Vec::new();
+    if publish_policy_flag(policy) {
+        writes.push(SpaceWrite::Create {
+            collection: POLICY_COLLECTION.to_string(),
+            rkey: "self".to_string(),
+            value: policy_record(policy),
+        });
+    }
+    if publish_members_flag(policy) {
+        for (rkey, value) in member_records(space_store, space).await? {
+            writes.push(SpaceWrite::Create {
+                collection: MEMBER_COLLECTION.to_string(),
+                rkey,
+                value,
+            });
+        }
+    }
+    Ok(writes)
+}
+
 /// After `createSpace`/`updateSpace` stores the new def, reconcile the
 /// published records with it: upsert the policy record when the new policy
 /// publishes, drop member records for the old member list, then republish
@@ -207,39 +267,9 @@ pub async fn reconcile_published(
     // `createSpace` seeded it as a member, comes down.
     current.insert(member_record_key(&space.authority));
     if publish_members_flag(policy) {
-        let mut cursor = None;
-        loop {
-            let page = space_store
-                .list_members(&space.uri(), 500, cursor.clone())
-                .await
-                .map_err(space_def_error)?;
-            let full_page = page.len() == 500;
-            for MemberRow {
-                did, read, write, ..
-            } in &page
-            {
-                // The authority is never published as its own member; a row
-                // for it predates `createSpace` no longer seeding one.
-                if *did == space.authority {
-                    continue;
-                }
-                let rkey = member_record_key(did);
-                current.remove(&rkey);
-                writes.push(
-                    upsert(
-                        space_store,
-                        &space.uri(),
-                        MEMBER_COLLECTION,
-                        rkey,
-                        member_record(*read, *write),
-                    )
-                    .await?,
-                );
-            }
-            cursor = page.last().map(|row| row.did.clone());
-            if !full_page {
-                break;
-            }
+        for (rkey, value) in member_records(space_store, space).await? {
+            current.remove(&rkey);
+            writes.push(upsert(space_store, &space.uri(), MEMBER_COLLECTION, rkey, value).await?);
         }
     }
     for did in published {

@@ -1,13 +1,12 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
-use crate::actor_store::space::{blob_cids_in_record, ImportedRecord};
+use crate::actor_store::space::{blob_cids_in_record, oplog_window, ImportedRecord};
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::space::publish::{reconcile_published, MANAGED_COLLECTIONS};
+use crate::apis::com::atproto::space::publish::{published_creates, MANAGED_COLLECTIONS};
 use crate::apis::com::atproto::space::{
     parse_space_uri, require_repo_matches_subject, space_error,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
-use crate::config::ServerConfig;
 use crate::space_auth::session_permits;
 use crate::space_scope::{SpaceAction, SpaceRequest};
 use rocket::data::Data;
@@ -33,7 +32,6 @@ pub async fn space_import_repo(
     auth: AccessSpace,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
 ) -> Result<(), ApiError> {
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
@@ -180,14 +178,18 @@ pub async fn space_import_repo(
         .into_iter()
         .filter(|record| !MANAGED_COLLECTIONS.contains(&record.collection.as_str()))
         .collect();
-    // If the account is the space's authority, the space itself must exist
-    // (importSpaceMeta runs first, spec §Account migration).
-    let authority = if space_id.authority == did {
-        let reader = actor_store
-            .read(did.clone(), blobstore_factory.blobstore(did.clone()))
-            .await
-            .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
-        let def = reader
+    // Replacing the repo and republishing the authority's policy and member
+    // records are one transaction (reference `importRepo.ts`), so a failed
+    // republish leaves the repo as it was. The configuration is read under
+    // the account's write lock, so the records match the stored state.
+    let transactor = actor_store
+        .transact(did.clone(), blobstore_factory.blobstore(did.clone()))
+        .await
+        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
+    let published = if space_id.authority == did {
+        // The space itself must exist (importSpaceMeta runs first, spec
+        // §Account migration).
+        let def = transactor
             .space
             .get_space_def(&space_id.uri())
             .await
@@ -198,40 +200,14 @@ pub async fn space_import_repo(
                     "import the space's meta archive first".to_string(),
                 )
             })?;
-        Some((reader, def))
+        published_creates(&transactor.space, &space_id, &def.policy).await?
     } else {
-        None
+        Vec::new()
     };
-    // The replacement takes the account's write lock (and its admission and
-    // tombstone checks). The lock is not re-entrant and republishing below
-    // writes through `apply_space_writes`, which takes it again, so the
-    // transactor is dropped first: replace and republish are two steps, with
-    // a brief window in which the managed records are absent.
-    {
-        let transactor = actor_store
-            .transact(did.clone(), blobstore_factory.blobstore(did.clone()))
-            .await
-            .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
-        transactor
-            .space
-            .replace_repo(&space_id, records)
-            .await
-            .map_err(space_error)?;
-    }
-    if let Some((reader, def)) = authority {
-        // The replacement left no published records behind, so there are no
-        // stale member records to name for removal.
-        reconcile_published(
-            actor_store,
-            blobstore_factory,
-            server_config,
-            &reader.space,
-            &did,
-            &space_id,
-            &def.policy,
-            Vec::new(),
-        )
-        .await?;
-    }
+    transactor
+        .space
+        .replace_repo(&space_id, records, published, oplog_window())
+        .await
+        .map_err(space_error)?;
     Ok(())
 }

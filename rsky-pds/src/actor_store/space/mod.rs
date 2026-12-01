@@ -318,34 +318,7 @@ impl SpaceStore {
         writes: Vec<SpaceWrite>,
         window: usize,
     ) -> Result<SpaceCommitResult> {
-        let prepared = writes
-            .into_iter()
-            .map(|write| {
-                let (action, new, swap_cid) = match &write {
-                    SpaceWrite::Create { value, .. } => (PreparedAction::Create, Some(value), None),
-                    SpaceWrite::Update {
-                        value, swap_cid, ..
-                    } => (PreparedAction::Update, Some(value), Some(swap_cid.clone())),
-                    SpaceWrite::Delete { swap_cid, .. } => {
-                        (PreparedAction::Delete, None, Some(swap_cid.clone()))
-                    }
-                };
-                let new = match new {
-                    Some(value) => {
-                        let (cid, bytes) = encode_record(value)?;
-                        Some((cid, bytes, blob_cids_in_record(value)))
-                    }
-                    None => None,
-                };
-                Ok(PreparedSpaceWrite {
-                    collection: write.collection().to_string(),
-                    rkey: write.rkey().to_string(),
-                    new,
-                    action,
-                    swap_cid,
-                })
-            })
-            .collect::<Result<Vec<PreparedSpaceWrite>>>()?;
+        let prepared = prepare_writes(writes)?;
         let space_uri = space.uri();
         let authority = space.authority.clone();
         let space_type = space.space_type.clone();
@@ -1071,13 +1044,20 @@ impl SpaceStore {
     /// Replace a repo wholesale from an imported archive (spec §Repo
     /// lifecycle): drop records, blob refs, and the oplog, rebuild under a
     /// fresh rev. The digest is recomputed from the imported records, so a
-    /// well-formed archive lands on the commit data it carried.
+    /// well-formed archive lands on the commit data it carried. `published`
+    /// (the authority's policy and member records, republished from its
+    /// configuration) is then applied as a commit of its own, in the same
+    /// transaction, so a failure leaves the repo as it was (reference
+    /// `importRepo.ts`).
     pub async fn replace_repo(
         &self,
         space: &SpaceId,
         records: Vec<ImportedRecord>,
+        published: Vec<SpaceWrite>,
+        window: usize,
     ) -> Result<SpaceCommitResult> {
         let rev = TID::next_str(None)?;
+        let published = prepare_writes(published)?;
         let space_uri = space.uri();
         let (authority, space_type, skey) = (
             space.authority.clone(),
@@ -1134,6 +1114,17 @@ impl SpaceStore {
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, ?7)",
                         params![space_uri, authority, space_type, skey, rev, state, rsky_common::now()],
                     )?;
+                }
+                if !published.is_empty() {
+                    return apply_writes_tx(
+                        tx,
+                        &space_uri,
+                        &authority,
+                        &space_type,
+                        &skey,
+                        &published,
+                        window,
+                    );
                 }
                 Ok(SpaceCommitResult {
                     rev: rev.clone(),
@@ -1424,6 +1415,38 @@ fn row_to_record(row: &rusqlite::Row) -> Result<SpaceRecordRow, rusqlite::Error>
         rev: row.get(3)?,
         value: row.get(4)?,
     })
+}
+
+/// Encode each write's record, for [`apply_writes_tx`].
+fn prepare_writes(writes: Vec<SpaceWrite>) -> Result<Vec<PreparedSpaceWrite>> {
+    writes
+        .into_iter()
+        .map(|write| {
+            let (action, new, swap_cid) = match &write {
+                SpaceWrite::Create { value, .. } => (PreparedAction::Create, Some(value), None),
+                SpaceWrite::Update {
+                    value, swap_cid, ..
+                } => (PreparedAction::Update, Some(value), Some(swap_cid.clone())),
+                SpaceWrite::Delete { swap_cid, .. } => {
+                    (PreparedAction::Delete, None, Some(swap_cid.clone()))
+                }
+            };
+            let new = match new {
+                Some(value) => {
+                    let (cid, bytes) = encode_record(value)?;
+                    Some((cid, bytes, blob_cids_in_record(value)))
+                }
+                None => None,
+            };
+            Ok(PreparedSpaceWrite {
+                collection: write.collection().to_string(),
+                rkey: write.rkey().to_string(),
+                new,
+                action,
+                swap_cid,
+            })
+        })
+        .collect::<Result<Vec<PreparedSpaceWrite>>>()
 }
 
 fn apply_writes_tx(

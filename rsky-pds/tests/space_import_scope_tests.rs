@@ -410,8 +410,23 @@ async fn import_repo_republishes_managed_records_from_the_stored_policy() {
         "publishMembers": true,
     }))
     .await;
+    let member = "did:plc:realmemberaaaaaaaaaaaaaa";
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.memberspace.putMember",
+        &token,
+        json!({"space": space_uri(), "did": member, "read": true, "write": false}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
     create_record(&client, &token, POSTS, "3kpost").await;
     let published = repo_records(&client, &token).await;
+    let member_path = format!("{MEMBER_COLLECTION}/{member}");
+    let stored_member = published
+        .iter()
+        .find(|(path, _)| *path == member_path)
+        .map(|(_, value)| value.clone())
+        .expect("the stored member is published");
     let policy_path = format!("{POLICY_COLLECTION}/self");
     let stored_policy = published
         .iter()
@@ -455,6 +470,15 @@ async fn import_repo_republishes_managed_records_from_the_stored_policy() {
         Some(stored_policy),
         "the published policy is not the stored one"
     );
+    let member_record = after
+        .iter()
+        .find(|(path, _)| *path == member_path)
+        .map(|(_, value)| value.clone());
+    assert_eq!(
+        member_record,
+        Some(stored_member),
+        "the stored member is not republished"
+    );
 }
 
 /// The account's actor store, where the space's records live.
@@ -472,7 +496,6 @@ fn actor_store_path(dir: &std::path::Path) -> std::path::PathBuf {
 /// the republish fails, the import fails without having replaced the repo.
 /// A trigger refusing the policy record stands in for a republish failure.
 #[tokio::test]
-#[ignore = "bug: importRepo replaces the repo, then republishes in a separate step, so a failed republish leaves the repo replaced without its policy"]
 async fn import_repo_leaves_the_repo_untouched_when_republishing_fails() {
     let (dir, client, token) = setup(json!({
         "$type": "com.atproto.memberspace.policy",
