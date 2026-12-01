@@ -30,6 +30,9 @@ pub struct CollectionTables {
     pub collection: &'static str,
     /// The table with one row per record, keyed by the record's URI.
     pub own: RecordTable,
+    /// Whether an edited record replaces its row there. Where it does not,
+    /// the row keeps the CID of the version first indexed.
+    pub edit_replaces_own_row: bool,
     /// Tables whose rows exist because of that row and go when it goes.
     pub dependents: &'static [RecordTable],
 }
@@ -55,10 +58,20 @@ const fn keyed_by_post_uri(name: &'static str) -> RecordTable {
     }
 }
 
-const fn only(collection: &'static str, table: &'static str) -> CollectionTables {
+const fn first_write_kept(collection: &'static str, table: &'static str) -> CollectionTables {
     CollectionTables {
         collection,
         own: keyed_by_uri(table),
+        edit_replaces_own_row: false,
+        dependents: &[],
+    }
+}
+
+const fn replaced_on_edit(collection: &'static str, table: &'static str) -> CollectionTables {
+    CollectionTables {
+        collection,
+        own: keyed_by_uri(table),
+        edit_replaces_own_row: true,
         dependents: &[],
     }
 }
@@ -68,6 +81,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
     CollectionTables {
         collection: "app.bsky.feed.post",
         own: keyed_by_uri("post"),
+        edit_replaces_own_row: false,
         dependents: &[
             keyed_by_uri("feed_item"),
             keyed_by_uri("quote"),
@@ -78,23 +92,24 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
     CollectionTables {
         collection: "app.bsky.feed.repost",
         own: keyed_by_uri("repost"),
+        edit_replaces_own_row: false,
         dependents: &[keyed_by_uri("feed_item")],
     },
-    only("app.bsky.feed.like", "\"like\""),
-    only("app.bsky.graph.follow", "follow"),
-    only("app.bsky.graph.block", "actor_block"),
-    only("app.bsky.actor.profile", "profile"),
-    only("app.bsky.graph.list", "list"),
-    only("app.bsky.graph.listitem", "list_item"),
-    only("app.bsky.graph.listblock", "list_block"),
-    only("app.bsky.feed.threadgate", "thread_gate"),
-    only("app.bsky.feed.postgate", "post_gate"),
-    only("app.bsky.feed.generator", "feed_generator"),
-    only("app.bsky.labeler.service", "labeler"),
-    only("app.bsky.graph.starterpack", "starter_pack"),
-    only("app.bsky.graph.verification", "verification"),
-    only("community.lexicon.calendar.event", "calendar_event"),
-    only("community.lexicon.calendar.rsvp", "calendar_rsvp"),
+    first_write_kept("app.bsky.feed.like", "\"like\""),
+    first_write_kept("app.bsky.graph.follow", "follow"),
+    first_write_kept("app.bsky.graph.block", "actor_block"),
+    replaced_on_edit("app.bsky.actor.profile", "profile"),
+    replaced_on_edit("app.bsky.graph.list", "list"),
+    first_write_kept("app.bsky.graph.listitem", "list_item"),
+    first_write_kept("app.bsky.graph.listblock", "list_block"),
+    first_write_kept("app.bsky.feed.threadgate", "thread_gate"),
+    first_write_kept("app.bsky.feed.postgate", "post_gate"),
+    replaced_on_edit("app.bsky.feed.generator", "feed_generator"),
+    first_write_kept("app.bsky.labeler.service", "labeler"),
+    replaced_on_edit("app.bsky.graph.starterpack", "starter_pack"),
+    first_write_kept("app.bsky.graph.verification", "verification"),
+    replaced_on_edit("community.lexicon.calendar.event", "calendar_event"),
+    replaced_on_edit("community.lexicon.calendar.rsvp", "calendar_rsvp"),
 ];
 
 /// The tables `collection` is indexed into, if it has any beyond `record`.

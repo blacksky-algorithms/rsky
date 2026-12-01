@@ -4444,6 +4444,187 @@ mod indexer_tests {
     }
 
     #[tokio::test]
+    async fn an_edit_replaces_the_own_row_only_where_the_table_says_so() {
+        use crate::indexer::tables::tables_for;
+        use serde_json::json;
+
+        let pool = setup_test_pool();
+        let did = "did:plc:pruneedits";
+        prune_reset(&pool, did).await;
+        let client = pool.get().await.unwrap();
+        let subject =
+            json!({"uri": "at://did:plc:prunesubject/app.bsky.feed.post/one", "cid": "bafytest"});
+        let list = format!("at://{did}/app.bsky.graph.list/one");
+        let post = format!("at://{did}/app.bsky.feed.post/one");
+        let records = [
+            (
+                "app.bsky.feed.post",
+                "one",
+                json!({"text": "t", "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.feed.like",
+                "one",
+                json!({"subject": subject, "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.feed.repost",
+                "one",
+                json!({"subject": subject, "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.graph.follow",
+                "one",
+                json!({"subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.graph.block",
+                "one",
+                json!({"subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.actor.profile",
+                "self",
+                json!({"displayName": "n", "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.graph.list",
+                "one",
+                json!({"name": "n", "purpose": "app.bsky.graph.defs#curatelist", "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.graph.listitem",
+                "one",
+                json!({"list": list, "subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.graph.listblock",
+                "one",
+                json!({"subject": list, "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.feed.threadgate",
+                "one",
+                json!({"post": post, "allow": [], "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.feed.postgate",
+                "one",
+                json!({"post": post, "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.feed.generator",
+                "one",
+                json!({"did": "did:web:prune.example", "displayName": "n", "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.labeler.service",
+                "self",
+                json!({"policies": {"labelValues": []}, "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.graph.starterpack",
+                "one",
+                json!({"name": "n", "list": list, "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.graph.verification",
+                "one",
+                json!({"subject": "did:plc:prunesubject", "handle": "s.test", "displayName": "n", "createdAt": PRUNE_OLD}),
+            ),
+        ];
+        for (collection, _, _) in &records {
+            let table = tables_for(collection).unwrap().own.name;
+            let sql = format!("DELETE FROM {table} WHERE creator = $1");
+            client.execute(&sql, &[&did]).await.unwrap();
+        }
+
+        for (collection, rkey, record) in records {
+            let tables = tables_for(collection).unwrap();
+            let first = prune_seed(did, collection, rkey, record, PRUNE_OLD, "3a");
+            let mut edited = first.clone();
+            edited.cid = "bafypruneedited".to_owned();
+            edited.rev = "3b".to_owned();
+            for job in [&first, &edited] {
+                IndexerManager::process_job(&pool, job, true).await.unwrap();
+            }
+            let sql = format!("SELECT cid FROM {} WHERE uri = $1", tables.own.name);
+            let cid: String = client.query_one(&sql, &[&first.uri]).await.unwrap().get(0);
+            assert_eq!(
+                cid == edited.cid,
+                tables.edit_replaces_own_row,
+                "{collection}"
+            );
+
+            // Either way the edited record is settled after that one write.
+            let repo = vec![(edited.uri.clone(), edited.cid.clone())];
+            assert!(
+                prune_diff(&pool, did, &repo, PRUNE_CUTOFF)
+                    .await
+                    .write
+                    .is_empty(),
+                "{collection}"
+            );
+            let sql = format!("DELETE FROM {} WHERE creator = $1", tables.own.name);
+            client.execute(&sql, &[&did]).await.unwrap();
+        }
+        prune_reset(&pool, did).await;
+    }
+
+    #[tokio::test]
+    async fn an_outdated_profile_row_is_written_again() {
+        use serde_json::json;
+
+        let pool = setup_test_pool();
+        let did = "did:plc:pruneprofile";
+        prune_reset(&pool, did).await;
+        let client = pool.get().await.unwrap();
+        client
+            .execute("DELETE FROM profile WHERE creator = $1", &[&did])
+            .await
+            .unwrap();
+        let profile = prune_seed(
+            did,
+            "app.bsky.actor.profile",
+            "self",
+            json!({"displayName": "new", "createdAt": PRUNE_OLD}),
+            PRUNE_OLD,
+            "3a",
+        );
+        IndexerManager::process_job(&pool, &profile, true)
+            .await
+            .unwrap();
+
+        // The record row took the edit; the profile row did not.
+        client
+            .execute(
+                "UPDATE profile SET cid = 'bafypruneold' WHERE uri = $1",
+                &[&profile.uri],
+            )
+            .await
+            .unwrap();
+        let repo = vec![(profile.uri.clone(), profile.cid.clone())];
+        assert_eq!(
+            prune_diff(&pool, did, &repo, PRUNE_CUTOFF).await.write,
+            std::collections::HashSet::from([profile.uri.clone()])
+        );
+        IndexerManager::process_job(&pool, &profile, true)
+            .await
+            .unwrap();
+        assert!(
+            prune_diff(&pool, did, &repo, PRUNE_CUTOFF)
+                .await
+                .write
+                .is_empty()
+        );
+        client
+            .execute("DELETE FROM profile WHERE creator = $1", &[&did])
+            .await
+            .unwrap();
+        prune_reset(&pool, did).await;
+    }
+
+    #[tokio::test]
     async fn tables_listed_by_creator_have_an_index_on_it() {
         use crate::indexer::tables::COLLECTIONS;
         use crate::reconcile::prune::{READ_BY_URI, own_table};

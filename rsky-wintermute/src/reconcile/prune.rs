@@ -57,8 +57,8 @@ pub struct Diff {
 #[derive(Debug, Default)]
 pub struct Indexed {
     stored: HashMap<String, Stored>,
-    /// Uri and `indexedAt` of rows in the collections' own tables.
-    typed: HashMap<String, String>,
+    /// Rows in the collections' own tables.
+    typed: HashMap<String, Stored>,
     /// Rows kept outside the repository, which no export can speak for.
     held: HashSet<String>,
 }
@@ -98,14 +98,14 @@ impl Indexed {
             if row.get(4) {
                 indexed.held.insert(uri.clone());
             }
+            let found = Stored {
+                cid: row.get(1),
+                indexed_at: row.get(2),
+            };
             if row.get(3) {
-                indexed.typed.insert(uri, row.get(2));
+                indexed.typed.insert(uri, found);
             } else {
-                let stored = Stored {
-                    cid: row.get(1),
-                    indexed_at: row.get(2),
-                };
-                indexed.stored.insert(uri, stored);
+                indexed.stored.insert(uri, found);
             }
         }
 
@@ -117,9 +117,13 @@ impl Indexed {
             }
         }
         for (table, uris) in by_table {
-            let sql = format!("SELECT uri, \"indexedAt\" FROM {table} WHERE uri = ANY($1)");
+            let sql = format!("SELECT uri, cid, \"indexedAt\" FROM {table} WHERE uri = ANY($1)");
             for row in client.query(&sql, &[&uris]).await? {
-                indexed.typed.insert(row.get(0), row.get(1));
+                let found = Stored {
+                    cid: row.get(1),
+                    indexed_at: row.get(2),
+                };
+                indexed.typed.insert(row.get(0), found);
             }
         }
         Ok(indexed)
@@ -127,15 +131,24 @@ impl Indexed {
 
     /// Whether `uri` is in every table that should hold it.
     ///
-    /// The stored record must carry `cid`. A row in the collection's own
-    /// table counts by its presence: it is written separately from the
-    /// record row, a stale row's unique key can turn the write away, and
-    /// most of those writes never replace a row, so its CID says nothing.
+    /// The stored record must carry `cid`. The collection's own table is
+    /// written separately, and a stale row's unique key can turn that write
+    /// away, so its row must be there too. Its CID is compared only where an
+    /// edit replaces the row; elsewhere the row keeps the CID of the first
+    /// version indexed and writing it again would change nothing.
     fn holds(&self, uri: &str, cid: &str, skip_boilerplate: bool) -> bool {
         let collection = uri_collection(uri).unwrap_or_default();
         let stored = (skip_boilerplate && crate::config::boilerplate_collection(&collection))
             || self.stored.get(uri).is_some_and(|row| row.cid == cid);
-        stored && (own_table(&collection).is_none() || self.typed.contains_key(uri))
+        let Some(tables) = tables_for(&collection).filter(|_| own_table(&collection).is_some())
+        else {
+            return stored;
+        };
+        stored
+            && self
+                .typed
+                .get(uri)
+                .is_some_and(|row| !tables.edit_replaces_own_row || row.cid == cid)
     }
 
     /// Compares with an export's `(uri, cid)` list.
@@ -150,11 +163,12 @@ impl Indexed {
             .filter(|(uri, cid)| !self.holds(uri, cid, skip_boilerplate))
             .map(|(uri, _)| uri.clone())
             .collect();
-        let stored = self.stored.iter().map(|(uri, row)| (uri, &row.indexed_at));
-        let mut delete: Vec<String> = stored
+        let mut delete: Vec<String> = self
+            .stored
+            .iter()
             .chain(&self.typed)
-            .filter(|(uri, indexed_at)| {
-                indexed_at.as_str() < cutoff
+            .filter(|(uri, row)| {
+                row.indexed_at.as_str() < cutoff
                     && !present.contains(uri.as_str())
                     && !self.held.contains(*uri)
             })
