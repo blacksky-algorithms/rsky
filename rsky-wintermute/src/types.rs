@@ -1,3 +1,4 @@
+use rsky_syntax::aturi::AtUri;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -121,6 +122,29 @@ pub enum WriteAction {
     /// recorded even when the commit changed no record. `uri` is the
     /// actor's `at://` URI and `cid` the commit's.
     Commit,
+}
+
+/// The AT URI of the record at `collection/rkey` in an actor's repo.
+pub fn record_uri(did: &str, collection: &str, rkey: &str) -> Result<AtUri, WintermuteError> {
+    AtUri::make(
+        did.to_owned(),
+        Some(collection.to_owned()),
+        Some(rkey.to_owned()),
+    )
+    .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))
+}
+
+/// The AT URI of the record at a repo path (`collection/rkey`). The path is
+/// taken as it stands: an MST key or a firehose op path is not parsed again.
+#[must_use]
+pub fn path_uri(did: &str, path: &str) -> AtUri {
+    AtUri::from_parts(did.to_owned(), format!("/{path}"))
+}
+
+/// The AT URI of an actor's repo, which a commit job carries.
+#[must_use]
+pub fn actor_uri(did: &str) -> String {
+    AtUri::from_parts(did.to_owned(), String::new()).get_origin()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -17,7 +17,7 @@ use crate::reconcile::{Admission, Gate, GateMode};
 use crate::storage::Storage;
 #[cfg(test)]
 use crate::types::LabelEvent;
-use crate::types::{IndexJob, WintermuteError, WriteAction};
+use crate::types::{IndexJob, WintermuteError, WriteAction, record_uri};
 use dashmap::DashMap;
 use deadpool_postgres::Pool;
 use futures::FutureExt;
@@ -1070,12 +1070,7 @@ impl IndexerManager {
             }
         };
 
-        // Extract handle from alsoKnownAs (format: "at://<handle>")
-        let handle = did_doc.also_known_as.as_ref().and_then(|aka| {
-            aka.iter()
-                .find(|s| s.starts_with("at://"))
-                .map(|s| s.trim_start_matches("at://").to_lowercase())
-        });
+        let handle = rsky_common::get_handle(&did_doc).map(|handle| handle.to_lowercase());
 
         let handle = match handle {
             Some(h) if !h.is_empty() => h,
@@ -1240,21 +1235,13 @@ impl IndexerManager {
 
         metrics::INDEXER_RECORDS_PROCESSED_TOTAL.inc();
 
-        let (did, collection, rkey) = if matches!(job.action, WriteAction::Commit) {
-            (
-                job.uri.trim_start_matches("at://").to_owned(),
-                String::new(),
-                String::new(),
-            )
-        } else {
-            let uri = AtUri::new(job.uri.clone(), None)
-                .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-            (
-                uri.get_hostname().clone(),
-                uri.get_collection(),
-                uri.get_rkey(),
-            )
-        };
+        let uri = AtUri::new(job.uri.clone(), None)
+            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
+        let (did, collection, rkey) = (
+            uri.get_hostname().clone(),
+            uri.get_collection(),
+            uri.get_rkey(),
+        );
 
         tracing::debug!("parsed uri: did={did}, collection={collection}, rkey={rkey}");
 
@@ -4111,9 +4098,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.feed.post/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.feed.post", rkey)?.to_string();
         let text = sanitize_text(record.get("text").and_then(|v| v.as_str()).unwrap_or(""));
         let created_at = record
             .get("createdAt")
@@ -4566,9 +4551,7 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.feed.post/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.feed.post", rkey)?.to_string();
 
         let deleted = client
             .query(
@@ -4616,7 +4599,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        let uri = format!("at://{did}/community.blacksky.feed.post/{rkey}");
+        let uri = record_uri(did, "community.blacksky.feed.post", rkey)?.to_string();
 
         let rows = client
             .execute(
@@ -4642,7 +4625,7 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri = format!("at://{did}/community.blacksky.feed.post/{rkey}");
+        let uri = record_uri(did, "community.blacksky.feed.post", rkey)?.to_string();
         client
             .execute("DELETE FROM community_post WHERE uri = $1", &[&uri])
             .await?;
@@ -4658,9 +4641,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.feed.like/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.feed.like", rkey)?.to_string();
         let subject = record
             .get("subject")
             .and_then(|v| v.get("uri"))
@@ -4748,9 +4729,7 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.feed.like/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.feed.like", rkey)?.to_string();
 
         let deleted = client
             .query(
@@ -4781,9 +4760,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.graph.follow/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.graph.follow", rkey)?.to_string();
         let subject = record.get("subject").and_then(|v| v.as_str()).unwrap_or("");
         let (created_at, sort_at) = Self::created_and_sort_at(record, indexed_at);
         let (via, via_cid) = Self::extract_via(record);
@@ -4845,9 +4822,7 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.graph.follow/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.graph.follow", rkey)?.to_string();
 
         // Fetch creator and subjectDid before deleting so we can decrement aggregate counts
         let row = client
@@ -4891,9 +4866,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.feed.repost/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.feed.repost", rkey)?.to_string();
         let subject = record
             .get("subject")
             .and_then(|v| v.get("uri"))
@@ -4991,9 +4964,7 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.feed.repost/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.feed.repost", rkey)?.to_string();
 
         let deleted = client
             .query(
@@ -5027,9 +4998,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.graph.block/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.graph.block", rkey)?.to_string();
         let subject = record.get("subject").and_then(|v| v.as_str()).unwrap_or("");
         let created_at = record
             .get("createdAt")
@@ -5061,9 +5030,7 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.graph.block/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.graph.block", rkey)?.to_string();
         client
             .execute("DELETE FROM actor_block WHERE uri = $1", &[&uri])
             .await?;
@@ -5082,9 +5049,7 @@ impl IndexerManager {
             return Ok(());
         }
 
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.actor.profile/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.actor.profile", rkey)?.to_string();
         let display_name = sanitize_opt(record.get("displayName").and_then(|v| v.as_str()));
         let description = sanitize_opt(record.get("description").and_then(|v| v.as_str()));
         let avatar_cid = record
@@ -5148,9 +5113,7 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.actor.profile/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.actor.profile", rkey)?.to_string();
         client
             .execute("DELETE FROM profile WHERE uri = $1", &[&uri])
             .await?;
@@ -5165,9 +5128,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.feed.generator/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.feed.generator", rkey)?.to_string();
         let feed_did = record.get("did").and_then(|v| v.as_str());
         let display_name = sanitize_opt(record.get("displayName").and_then(|v| v.as_str()));
         let description = sanitize_opt(record.get("description").and_then(|v| v.as_str()));
@@ -5207,9 +5168,7 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.feed.generator/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.feed.generator", rkey)?.to_string();
         client
             .execute("DELETE FROM feed_generator WHERE uri = $1", &[&uri])
             .await?;
@@ -5224,9 +5183,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.graph.list/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.graph.list", rkey)?.to_string();
         let name = sanitize_opt(record.get("name").and_then(|v| v.as_str()));
         let purpose = record.get("purpose").and_then(|v| v.as_str());
         let description = sanitize_opt(record.get("description").and_then(|v| v.as_str()));
@@ -5266,9 +5223,7 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.graph.list/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.graph.list", rkey)?.to_string();
         client
             .execute("DELETE FROM list WHERE uri = $1", &[&uri])
             .await?;
@@ -5283,9 +5238,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.graph.listitem/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.graph.listitem", rkey)?.to_string();
         let list_uri = record.get("list").and_then(|v| v.as_str());
         let subject = record.get("subject").and_then(|v| v.as_str());
         let created_at = record
@@ -5317,9 +5270,7 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.graph.listitem/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.graph.listitem", rkey)?.to_string();
         client
             .execute("DELETE FROM list_item WHERE uri = $1", &[&uri])
             .await?;
@@ -5334,9 +5285,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.graph.listblock/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.graph.listblock", rkey)?.to_string();
         let subject = record.get("subject").and_then(|v| v.as_str());
         let created_at = record
             .get("createdAt")
@@ -5360,9 +5309,7 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.graph.listblock/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.graph.listblock", rkey)?.to_string();
         client
             .execute("DELETE FROM list_block WHERE uri = $1", &[&uri])
             .await?;
@@ -5377,12 +5324,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(
-            format!("at://{did}/app.bsky.graph.starterpack/{rkey}"),
-            None,
-        )
-        .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.graph.starterpack", rkey)?.to_string();
         let name = record.get("name").and_then(|v| v.as_str());
         let created_at = record
             .get("createdAt")
@@ -5409,12 +5351,7 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(
-            format!("at://{did}/app.bsky.graph.starterpack/{rkey}"),
-            None,
-        )
-        .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.graph.starterpack", rkey)?.to_string();
         client
             .execute("DELETE FROM starter_pack WHERE uri = $1", &[&uri])
             .await?;
@@ -5429,9 +5366,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.labeler.service/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.labeler.service", rkey)?.to_string();
         let created_at = record
             .get("createdAt")
             .and_then(|v| v.as_str())
@@ -5454,9 +5389,7 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.labeler.service/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.labeler.service", rkey)?.to_string();
         client
             .execute("DELETE FROM labeler WHERE uri = $1", &[&uri])
             .await?;
@@ -5471,9 +5404,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.feed.threadgate/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.feed.threadgate", rkey)?.to_string();
         let post_uri = record.get("post").and_then(|v| v.as_str());
         let created_at = record
             .get("createdAt")
@@ -5508,15 +5439,13 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.feed.threadgate/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.feed.threadgate", rkey)?.to_string();
         client
             .execute("DELETE FROM thread_gate WHERE uri = $1", &[&uri])
             .await?;
 
         // Clear hasThreadGate flag on the associated post
-        let post_uri = format!("at://{did}/app.bsky.feed.post/{rkey}");
+        let post_uri = record_uri(did, "app.bsky.feed.post", rkey)?.to_string();
         client
             .execute(
                 "UPDATE post SET \"hasThreadGate\" = false WHERE uri = $1",
@@ -5535,9 +5464,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.feed.postgate/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.feed.postgate", rkey)?.to_string();
         let post_uri = record.get("post").and_then(|v| v.as_str());
         let created_at = record
             .get("createdAt")
@@ -5572,15 +5499,13 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.feed.postgate/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.feed.postgate", rkey)?.to_string();
         client
             .execute("DELETE FROM post_gate WHERE uri = $1", &[&uri])
             .await?;
 
         // Clear hasPostGate flag on the associated post
-        let post_uri = format!("at://{did}/app.bsky.feed.post/{rkey}");
+        let post_uri = record_uri(did, "app.bsky.feed.post", rkey)?.to_string();
         client
             .execute(
                 "UPDATE post SET \"hasPostGate\" = false WHERE uri = $1",
@@ -5600,13 +5525,9 @@ impl IndexerManager {
         _cid: &str,
         _indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(
-            format!("at://{did}/chat.bsky.actor.declaration/{rkey}"),
-            None,
-        )
-        .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
+        let uri = record_uri(did, "chat.bsky.actor.declaration", rkey)?;
 
-        if uri_obj.get_rkey() != "self" {
+        if uri.get_rkey() != "self" {
             return Ok(());
         }
 
@@ -5619,13 +5540,9 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(
-            format!("at://{did}/chat.bsky.actor.declaration/{rkey}"),
-            None,
-        )
-        .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
+        let uri = record_uri(did, "chat.bsky.actor.declaration", rkey)?;
 
-        if uri_obj.get_rkey() != "self" {
+        if uri.get_rkey() != "self" {
             return Ok(());
         }
 
@@ -5642,13 +5559,9 @@ impl IndexerManager {
         _indexed_at: &str,
     ) -> Result<(), WintermuteError> {
         // Placeholder - this record type is only indexed in the generic record table
-        let uri_obj = AtUri::new(
-            format!("at://{did}/app.bsky.notification.declaration/{rkey}"),
-            None,
-        )
-        .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
+        let uri = record_uri(did, "app.bsky.notification.declaration", rkey)?;
 
-        if uri_obj.get_rkey() != "self" {
+        if uri.get_rkey() != "self" {
             return Ok(());
         }
 
@@ -5662,13 +5575,9 @@ impl IndexerManager {
         rkey: &str,
     ) -> Result<(), WintermuteError> {
         // Placeholder - this record type is only indexed in the generic record table
-        let uri_obj = AtUri::new(
-            format!("at://{did}/app.bsky.notification.declaration/{rkey}"),
-            None,
-        )
-        .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
+        let uri = record_uri(did, "app.bsky.notification.declaration", rkey)?;
 
-        if uri_obj.get_rkey() != "self" {
+        if uri.get_rkey() != "self" {
             return Ok(());
         }
 
@@ -5685,10 +5594,9 @@ impl IndexerManager {
         _indexed_at: &str,
     ) -> Result<(), WintermuteError> {
         // Placeholder - app.bsky.actor.status table doesn't exist in production schema
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.actor.status/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
+        let uri = record_uri(did, "app.bsky.actor.status", rkey)?;
 
-        if uri_obj.get_rkey() != "self" {
+        if uri.get_rkey() != "self" {
             return Ok(());
         }
 
@@ -5702,10 +5610,9 @@ impl IndexerManager {
         rkey: &str,
     ) -> Result<(), WintermuteError> {
         // Placeholder - app.bsky.actor.status table doesn't exist in production schema
-        let uri_obj = AtUri::new(format!("at://{did}/app.bsky.actor.status/{rkey}"), None)
-            .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
+        let uri = record_uri(did, "app.bsky.actor.status", rkey)?;
 
-        if uri_obj.get_rkey() != "self" {
+        if uri.get_rkey() != "self" {
             return Ok(());
         }
 
@@ -5720,12 +5627,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(
-            format!("at://{did}/app.bsky.graph.verification/{rkey}"),
-            None,
-        )
-        .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.graph.verification", rkey)?.to_string();
 
         // Extract fields from the verification record
         let subject = record.get("subject").and_then(|v| v.as_str()).unwrap_or("");
@@ -5758,12 +5660,7 @@ impl IndexerManager {
         did: &str,
         rkey: &str,
     ) -> Result<(), WintermuteError> {
-        let uri_obj = AtUri::new(
-            format!("at://{did}/app.bsky.graph.verification/{rkey}"),
-            None,
-        )
-        .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
-        let uri = uri_obj.to_string();
+        let uri = record_uri(did, "app.bsky.graph.verification", rkey)?.to_string();
         client
             .execute("DELETE FROM verification WHERE uri = $1", &[&uri])
             .await?;

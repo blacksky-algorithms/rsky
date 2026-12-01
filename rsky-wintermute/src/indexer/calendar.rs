@@ -1,17 +1,11 @@
 use super::{sanitize_opt, sanitize_text};
-use crate::types::WintermuteError;
+use crate::types::{WintermuteError, record_uri};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rsky_syntax::aturi::AtUri;
 
 pub const EVENT_COLLECTION: &str = "community.lexicon.calendar.event";
 pub const RSVP_COLLECTION: &str = "community.lexicon.calendar.rsvp";
 const TID_ALPHABET: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
-
-fn record_uri(did: &str, collection: &str, rkey: &str) -> Result<String, WintermuteError> {
-    AtUri::new(format!("at://{did}/{collection}/{rkey}"), None)
-        .map(|uri| uri.to_string())
-        .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))
-}
 
 fn format_time(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -51,7 +45,7 @@ pub async fn index_event(
     cid: &str,
     indexed_at: &str,
 ) -> Result<(), WintermuteError> {
-    let uri = record_uri(did, EVENT_COLLECTION, rkey)?;
+    let uri = record_uri(did, EVENT_COLLECTION, rkey)?.to_string();
     let starts_at = str_field(record, "startsAt").and_then(normalize_datetime);
     let status = sanitize_opt(str_field(record, "status"));
 
@@ -75,7 +69,7 @@ pub async fn delete_event(
     did: &str,
     rkey: &str,
 ) -> Result<(), WintermuteError> {
-    let uri = record_uri(did, EVENT_COLLECTION, rkey)?;
+    let uri = record_uri(did, EVENT_COLLECTION, rkey)?.to_string();
     client
         .execute("DELETE FROM calendar_event WHERE uri = $1", &[&uri])
         .await?;
@@ -105,7 +99,7 @@ pub async fn index_rsvp(
     cid: &str,
     indexed_at: &str,
 ) -> Result<(), WintermuteError> {
-    let uri = record_uri(did, RSVP_COLLECTION, rkey)?;
+    let uri = record_uri(did, RSVP_COLLECTION, rkey)?.to_string();
     let Some((subject_uri, subject_cid, status)) = rsvp_target(record) else {
         // An update can turn a counted RSVP into one this index can't hold.
         client
@@ -143,7 +137,7 @@ pub async fn delete_rsvp(
     did: &str,
     rkey: &str,
 ) -> Result<(), WintermuteError> {
-    let uri = record_uri(did, RSVP_COLLECTION, rkey)?;
+    let uri = record_uri(did, RSVP_COLLECTION, rkey)?.to_string();
     client
         .execute("DELETE FROM calendar_rsvp WHERE uri = $1", &[&uri])
         .await?;
