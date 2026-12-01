@@ -1291,7 +1291,13 @@ impl OAuthProvider {
             "code_challenge_methods_supported": [CODE_CHALLENGE_METHOD_S256],
             "ui_locales_supported": ["en-US"],
             "display_values_supported": ["page", "popup", "touch"],
-            "prompt_values_supported": ["consent", "create"],
+            "prompt_values_supported": [
+                "none",
+                "login",
+                "consent",
+                "select_account",
+                "create",
+            ],
             "authorization_response_iss_parameter_supported": true,
             "request_parameter_supported": false,
             "request_uri_parameter_supported": true,
@@ -3488,6 +3494,10 @@ mod tests {
         assert_eq!(
             metadata["dpop_signing_alg_values_supported"],
             json!(["ES256", "ES256K"])
+        );
+        assert_eq!(
+            metadata["prompt_values_supported"],
+            json!(["none", "login", "consent", "select_account", "create"])
         );
 
         let resource = setup.provider.protected_resource_metadata();
