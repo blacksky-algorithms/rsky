@@ -1168,19 +1168,60 @@ mod ingester_tests {
                 )
             );
             assert_eq!(row.get::<_, Option<String>>(2), None);
-            assert_eq!(row.get::<_, String>(3), "2026-06-10T12:00:00.000Z");
+            // The row is as new as one a commit creates, so handle resolution
+            // takes it at once.
+            assert_eq!(row.get::<_, String>(3), "1970-01-01T00:00:00Z");
 
-            // The first commit's own actor insert must leave the status alone.
-            client
-                .execute(
-                    "INSERT INTO actor (did, \"indexedAt\") VALUES ($1, $2) \
-                     ON CONFLICT (did) DO NOTHING",
-                    &[&did, &"2026-06-10T12:00:09.000Z"],
-                )
-                .await
-                .unwrap();
+            // The first commit's own actor insert leaves the status alone.
+            crate::indexer::IndexerManager::ensure_actor_exists(
+                &client,
+                did,
+                "2026-06-10T12:00:09.000Z",
+            )
+            .await
+            .unwrap();
             let (status, _at) = read_actor(&pool, did).await;
             assert_eq!(status.as_deref(), Some("takendown"));
+        }
+
+        #[tokio::test]
+        async fn a_deletion_of_an_unknown_account_creates_no_row() {
+            let pool = setup_test_pool();
+            let did = "did:plc:wintermute-test-deleted-unknown";
+            let client = pool.get().await.unwrap();
+            client
+                .execute("DELETE FROM actor WHERE did = $1", &[&did])
+                .await
+                .unwrap();
+
+            IngesterManager::process_account_event(
+                &pool,
+                did,
+                "2026-06-10T12:00:00Z",
+                false,
+                Some("deleted"),
+            )
+            .await
+            .unwrap();
+            let rows = client
+                .query("SELECT 1 FROM actor WHERE did = $1", &[&did])
+                .await
+                .unwrap();
+            assert!(rows.is_empty());
+
+            // A known account still takes the status.
+            seed_actor(&pool, did).await;
+            IngesterManager::process_account_event(
+                &pool,
+                did,
+                "2026-06-10T12:00:05Z",
+                false,
+                Some("deleted"),
+            )
+            .await
+            .unwrap();
+            let (status, _at) = read_actor(&pool, did).await;
+            assert_eq!(status.as_deref(), Some("deleted"));
         }
 
         #[tokio::test]

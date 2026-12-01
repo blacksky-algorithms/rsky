@@ -1005,7 +1005,7 @@ impl IndexerManager {
         }
     }
 
-    async fn ensure_actor_exists(
+    pub(crate) async fn ensure_actor_exists(
         client: &deadpool_postgres::Client,
         did: &str,
         _indexed_at: &str,

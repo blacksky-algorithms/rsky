@@ -1161,20 +1161,21 @@ impl IngesterManager {
             }
         };
 
-        // An account event can arrive before the account's first indexed
-        // commit, so an update-only write would drop the status it carries.
-        let indexed_at = event_at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let client = pool.get().await?;
+        // An account event can arrive before the account's first indexed
+        // commit, and an update alone would drop the status it carries. A
+        // deletion is the exception: a row made for an account that is gone
+        // would never get a handle and never leave the resolution queue.
+        if upstream_status != Some("deleted") {
+            crate::indexer::IndexerManager::ensure_actor_exists(&client, did, time).await?;
+        }
         let result = client
             .execute(
-                "INSERT INTO actor (did, \"indexedAt\", \"upstreamStatus\", \"accountEventAt\")
-                 VALUES ($3, $4, $1, $2)
-                 ON CONFLICT (did) DO UPDATE
-                    SET \"upstreamStatus\" = EXCLUDED.\"upstreamStatus\",
-                        \"accountEventAt\" = EXCLUDED.\"accountEventAt\"
-                  WHERE actor.\"accountEventAt\" IS NULL
-                     OR actor.\"accountEventAt\" < EXCLUDED.\"accountEventAt\"",
-                &[&upstream_status, &event_at, &did, &indexed_at],
+                "UPDATE actor
+                    SET \"upstreamStatus\" = $1, \"accountEventAt\" = $2
+                  WHERE did = $3
+                    AND (\"accountEventAt\" IS NULL OR \"accountEventAt\" < $2)",
+                &[&upstream_status, &event_at, &did],
             )
             .await?;
 
@@ -1186,7 +1187,11 @@ impl IngesterManager {
                 event_at
             );
         } else {
-            tracing::debug!("skipped stale account event for {}; time={}", did, event_at);
+            tracing::debug!(
+                "skipped account event for {} (stale, or a deletion of an unknown account); time={}",
+                did,
+                event_at
+            );
         }
 
         Ok(())
