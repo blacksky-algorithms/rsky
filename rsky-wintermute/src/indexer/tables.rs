@@ -1,5 +1,7 @@
 //! Where each collection's records are indexed.
 
+use rsky_syntax::aturi::AtUri;
+
 /// Tables holding rows keyed by a record's URI, per collection ("table",
 /// "uri column"). The record's own row comes first.
 pub const COLLECTION_TABLES: [(&str, &[(&str, &str)]); 17] = [
@@ -48,8 +50,9 @@ pub fn collection_tables(collection: &str) -> &'static [(&'static str, &'static 
         .map_or(&[], |(_, tables)| *tables)
 }
 
-/// The collection segment of `at://did/collection/rkey`.
+/// The collection of a record's AT URI.
 #[must_use]
-pub fn uri_collection(uri: &str) -> Option<&str> {
-    uri.split('/').nth(3)
+pub fn uri_collection(uri: &str) -> Option<String> {
+    let collection = AtUri::new(uri.to_owned(), None).ok()?.get_collection();
+    (!collection.is_empty()).then_some(collection)
 }

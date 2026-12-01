@@ -522,7 +522,7 @@ async fn reconcile_stale_records(pool: &Pool, parsed: &ParsedRepo) -> Result<()>
     client
         .execute("DELETE FROM record WHERE uri = ANY($1)", &[&stale])
         .await?;
-    let mut by_collection: std::collections::HashMap<&str, Vec<String>> =
+    let mut by_collection: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     for uri in &stale {
         if let Some(c) = uri_collection(uri) {
@@ -530,7 +530,7 @@ async fn reconcile_stale_records(pool: &Pool, parsed: &ParsedRepo) -> Result<()>
         }
     }
     for (collection, uris) in by_collection {
-        for (table, col) in collection_tables(collection) {
+        for (table, col) in collection_tables(&collection) {
             client
                 .execute(
                     &format!("DELETE FROM {table} WHERE {col} = ANY($1)"),

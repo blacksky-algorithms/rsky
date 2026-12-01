@@ -113,7 +113,7 @@ impl Indexed {
 
         let mut by_table: BTreeMap<&'static str, Vec<&str>> = BTreeMap::new();
         for uri in repo {
-            let table = uri_collection(uri).and_then(own_table);
+            let table = uri_collection(uri).as_deref().and_then(own_table);
             if let Some(table) = table.filter(|table| READ_BY_URI.contains(table)) {
                 by_table.entry(table).or_default().push(uri);
             }
@@ -135,9 +135,9 @@ impl Indexed {
     /// most of those writes never replace a row, so its CID says nothing.
     fn holds(&self, uri: &str, cid: &str, skip_boilerplate: bool) -> bool {
         let collection = uri_collection(uri).unwrap_or_default();
-        let stored = (skip_boilerplate && crate::config::boilerplate_collection(collection))
+        let stored = (skip_boilerplate && crate::config::boilerplate_collection(&collection))
             || self.stored.get(uri).is_some_and(|row| row.cid == cid);
-        stored && (own_table(collection).is_none() || self.typed.contains_key(uri))
+        stored && (own_table(&collection).is_none() || self.typed.contains_key(uri))
     }
 
     /// Compares with an export's `(uri, cid)` list.
@@ -181,7 +181,7 @@ pub async fn export_is_behind(pool: &Pool, did: &str, rev: &str) -> Result<bool,
 async fn still_indexed(pool: &Pool, uris: &[String]) -> Result<usize, WintermuteError> {
     let mut tables: Vec<&str> = uris
         .iter()
-        .filter_map(|uri| uri_collection(uri).and_then(own_table))
+        .filter_map(|uri| uri_collection(uri).as_deref().and_then(own_table))
         .collect();
     tables.sort_unstable();
     tables.dedup();

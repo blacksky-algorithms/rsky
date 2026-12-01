@@ -4476,9 +4476,10 @@ mod indexer_tests {
         use crate::indexer::tables::{COLLECTION_TABLES, collection_tables, uri_collection};
 
         assert_eq!(
-            uri_collection("at://did:plc:abc/app.bsky.feed.post/3kabc"),
+            uri_collection("at://did:plc:abc/app.bsky.feed.post/3kabc").as_deref(),
             Some("app.bsky.feed.post")
         );
+        assert_eq!(uri_collection("not a uri"), None);
         assert_eq!(uri_collection("at://did:plc:abc"), None);
         let post: Vec<&str> = collection_tables("app.bsky.feed.post")
             .iter()

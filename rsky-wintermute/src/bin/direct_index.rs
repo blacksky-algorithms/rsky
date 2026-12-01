@@ -76,6 +76,17 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// The AT URI of the record at an MST key (`collection/rkey`).
+fn record_uri(did: &str, key: &str) -> Option<AtUri> {
+    let (collection, rkey) = key.split_once('/')?;
+    AtUri::make(
+        did.to_owned(),
+        Some(collection.to_owned()),
+        Some(rkey.to_owned()),
+    )
+    .ok()
+}
+
 async fn process_did(pool: &deadpool_postgres::Pool, did: &str, args: &Args) -> Result<usize> {
     use rsky_wintermute::reconcile::prune::{self, Diff, Indexed};
 
@@ -188,9 +199,14 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, args: &Args) -> 
 
     // One read of what is indexed, compared with the repo, decides both what
     // to delete and what to leave alone.
+    let uris: Vec<Option<AtUri>> = leaves
+        .iter()
+        .map(|entry| record_uri(did, &entry.key))
+        .collect();
     let repo_records: Vec<(String, String)> = leaves
         .iter()
-        .map(|entry| (format!("at://{did}/{}", entry.key), entry.value.to_string()))
+        .zip(&uris)
+        .filter_map(|(entry, uri)| Some((uri.as_ref()?.to_string(), entry.value.to_string())))
         .collect();
     let diff = if args.prune || args.missing_only {
         let uris = repo_records.iter().map(|(uri, _)| uri.as_str());
@@ -227,21 +243,18 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, args: &Args) -> 
     let mut skipped_count = 0;
     let mut unchanged_count = 0;
 
-    for (entry, (uri_string, _)) in leaves.iter().zip(&repo_records) {
-        let Ok(uri) = AtUri::new(uri_string.clone(), None) else {
+    for (entry, uri) in leaves.iter().zip(&uris) {
+        let Some(uri) = uri else {
             skipped_count += 1;
             continue;
         };
 
-        let collection = uri.get_collection();
-        let rkey = uri.get_rkey();
-
-        if !rsky_wintermute::config::ingest_collection_allowed(&collection) {
+        if !rsky_wintermute::config::ingest_collection_allowed(&uri.get_collection()) {
             skipped_count += 1;
             continue;
         }
 
-        if args.missing_only && !diff.write.contains(uri_string) {
+        if args.missing_only && !diff.write.contains(&uri.to_string()) {
             unchanged_count += 1;
             continue;
         }
@@ -250,9 +263,6 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, args: &Args) -> 
             let record_json_raw = serde_json::to_value(&parsed.record)?;
             let record_json = convert_record_to_ipld(&record_json_raw);
 
-            let uri_string = format!("at://{did}/{collection}/{rkey}");
-            let uri = AtUri::new(uri_string.clone(), None)
-                .map_err(|e| color_eyre::eyre::eyre!("Invalid URI {}: {}", uri_string, e))?;
             let cid = entry.value.to_string();
 
             let job = IndexJob {
