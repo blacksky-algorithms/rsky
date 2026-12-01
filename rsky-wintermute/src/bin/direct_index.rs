@@ -32,6 +32,10 @@ struct Args {
     /// Delete indexed records the repo no longer holds
     #[arg(long)]
     prune: bool,
+
+    /// Index only records that are not indexed yet or whose content changed
+    #[arg(long)]
+    missing_only: bool,
 }
 
 #[tokio::main]
@@ -63,7 +67,7 @@ async fn main() -> Result<()> {
     )?;
     for did in &dids {
         println!("\n=== Processing {} ===", did);
-        match process_did(&pool, did, args.prune).await {
+        match process_did(&pool, did, args.prune, args.missing_only).await {
             Ok(count) => println!("Successfully indexed {} records for {}", count, did),
             Err(e) => eprintln!("Failed to index {}: {}", did, e),
         }
@@ -73,7 +77,12 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn process_did(pool: &deadpool_postgres::Pool, did: &str, prune: bool) -> Result<usize> {
+async fn process_did(
+    pool: &deadpool_postgres::Pool,
+    did: &str,
+    prune: bool,
+    missing_only: bool,
+) -> Result<usize> {
     let prune_cutoff = (chrono::Utc::now() - chrono::Duration::seconds(60))
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string();
@@ -206,8 +215,15 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, prune: bool) -> 
         }
     }
 
+    let already_indexed = if missing_only {
+        rsky_wintermute::reconcile::prune::indexed_records(pool, did).await?
+    } else {
+        HashSet::new()
+    };
+
     let mut indexed_count = 0;
     let mut skipped_count = 0;
+    let mut unchanged_count = 0;
 
     for entry in &leaves {
         let uri_string = format!("at://{did}/{}", entry.key);
@@ -221,6 +237,11 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, prune: bool) -> 
 
         if !rsky_wintermute::config::ingest_collection_allowed(&collection) {
             skipped_count += 1;
+            continue;
+        }
+
+        if already_indexed.contains(&(uri.to_string(), entry.value.to_string())) {
+            unchanged_count += 1;
             continue;
         }
 
@@ -268,6 +289,9 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, prune: bool) -> 
     }
 
     println!("\r  Indexed: {}, Skipped: {}", indexed_count, skipped_count);
+    if missing_only {
+        println!("  Already indexed: {unchanged_count}");
+    }
 
     // Update profile_agg
     println!("  Updating profile aggregates...");

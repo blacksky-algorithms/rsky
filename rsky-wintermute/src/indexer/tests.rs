@@ -4253,6 +4253,52 @@ mod indexer_tests {
     }
 
     #[tokio::test]
+    async fn indexed_records_lists_every_downstream_table() {
+        use crate::reconcile::prune::indexed_records;
+        use serde_json::json;
+
+        let pool = setup_test_pool();
+        let did = "did:plc:pruneindexed";
+        prune_reset(&pool, did).await;
+        assert!(indexed_records(&pool, did).await.unwrap().is_empty());
+
+        let subject =
+            json!({"uri": "at://did:plc:prunesubject/app.bsky.feed.post/one", "cid": "bafytest"});
+        let seeds = [
+            (
+                "app.bsky.feed.post",
+                json!({"text": "kept", "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.feed.like",
+                json!({"subject": subject, "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.feed.repost",
+                json!({"subject": subject, "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.graph.follow",
+                json!({"subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.graph.block",
+                json!({"subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD}),
+            ),
+        ];
+        let mut expected = std::collections::HashSet::new();
+        for (collection, record) in seeds {
+            let job = prune_seed(did, collection, "one", record, PRUNE_OLD, "3a");
+            IndexerManager::process_job(&pool, &job, true)
+                .await
+                .unwrap();
+            expected.insert((job.uri, job.cid));
+        }
+        assert_eq!(indexed_records(&pool, did).await.unwrap(), expected);
+        prune_reset(&pool, did).await;
+    }
+
+    #[tokio::test]
     async fn an_export_older_than_the_indexed_rev_is_behind() {
         use crate::reconcile::prune::export_is_behind;
 

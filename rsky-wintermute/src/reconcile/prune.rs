@@ -19,6 +19,16 @@ UNION SELECT uri FROM follow WHERE creator = $1 AND \"indexedAt\" < $2 \
 UNION SELECT uri FROM actor_block WHERE creator = $1 AND \"indexedAt\" < $2 \
 ORDER BY uri";
 
+// Likes, reposts, follows and blocks are judged by their own tables: the
+// record table holds them only when boilerplate is stored.
+const DOWNSTREAM_RECORDS: &str = "\
+SELECT uri, cid FROM record WHERE did = $1 AND split_part(uri, '/', 4) NOT IN \
+  ('app.bsky.feed.like', 'app.bsky.feed.repost', 'app.bsky.graph.follow', 'app.bsky.graph.block') \
+UNION ALL SELECT uri, cid FROM \"like\" WHERE creator = $1 \
+UNION ALL SELECT uri, cid FROM repost WHERE creator = $1 \
+UNION ALL SELECT uri, cid FROM follow WHERE creator = $1 \
+UNION ALL SELECT uri, cid FROM actor_block WHERE creator = $1";
+
 /// What a prune found and what it left behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pruned {
@@ -41,6 +51,19 @@ pub async fn absent_uris<S: BuildHasher + Sync>(
         .into_iter()
         .map(|row| row.get::<_, String>(0))
         .filter(|uri| !present.contains(uri))
+        .collect())
+}
+
+/// The `(uri, cid)` of every record indexed for `did`.
+pub async fn indexed_records(
+    pool: &Pool,
+    did: &str,
+) -> Result<HashSet<(String, String)>, WintermuteError> {
+    let client = pool.get().await?;
+    let rows = client.query(DOWNSTREAM_RECORDS, &[&did]).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
         .collect())
 }
 
