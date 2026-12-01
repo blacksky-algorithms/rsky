@@ -4207,6 +4207,83 @@ mod indexer_tests {
     }
 
     #[tokio::test]
+    async fn pruning_first_lets_a_recreated_follow_index() {
+        use crate::reconcile::prune::prune_absent;
+        use serde_json::json;
+
+        let pool = setup_test_pool();
+        let did = "did:plc:prunerecreated";
+        prune_reset(&pool, did).await;
+        let follow = json!({"subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD});
+        let stale = prune_seed(
+            did,
+            "app.bsky.graph.follow",
+            "stale",
+            follow.clone(),
+            PRUNE_OLD,
+            "3a",
+        );
+        let recreated = prune_seed(
+            did,
+            "app.bsky.graph.follow",
+            "recreated",
+            follow,
+            PRUNE_NEW,
+            "3b",
+        );
+        IndexerManager::process_job(&pool, &stale, true)
+            .await
+            .unwrap();
+
+        // Indexed behind the stale row, the re-created follow is not stored.
+        IndexerManager::process_job(&pool, &recreated, true)
+            .await
+            .unwrap();
+        assert_eq!(prune_indexed(&pool, did).await, vec![stale.uri.clone()]);
+
+        let present = std::collections::HashSet::from([recreated.uri.clone()]);
+        prune_absent(&pool, did, &present, "3b", PRUNE_CUTOFF, true)
+            .await
+            .unwrap();
+        IndexerManager::process_job(&pool, &recreated, true)
+            .await
+            .unwrap();
+        assert_eq!(prune_indexed(&pool, did).await, vec![recreated.uri]);
+        prune_reset(&pool, did).await;
+    }
+
+    #[tokio::test]
+    async fn an_export_older_than_the_indexed_rev_is_behind() {
+        use crate::reconcile::prune::export_is_behind;
+
+        let pool = setup_test_pool();
+        let did = "did:plc:prunebehind";
+        let client = pool.get().await.unwrap();
+        client
+            .execute(
+                "DELETE FROM wintermute.did_progress WHERE did = $1",
+                &[&did],
+            )
+            .await
+            .unwrap();
+        assert!(!export_is_behind(&pool, did, "3b").await.unwrap());
+
+        crate::reconcile::record_progress(&client, &[(did.to_owned(), "3b".to_owned())])
+            .await
+            .unwrap();
+        assert!(export_is_behind(&pool, did, "3a").await.unwrap());
+        assert!(!export_is_behind(&pool, did, "3b").await.unwrap());
+        assert!(!export_is_behind(&pool, did, "3c").await.unwrap());
+        client
+            .execute(
+                "DELETE FROM wintermute.did_progress WHERE did = $1",
+                &[&did],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn prune_reports_what_a_fenced_actor_keeps() {
         use crate::reconcile::prune::{Pruned, prune_absent};
         use serde_json::json;

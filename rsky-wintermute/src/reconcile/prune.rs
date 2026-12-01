@@ -44,6 +44,16 @@ pub async fn absent_uris<S: BuildHasher + Sync>(
         .collect())
 }
 
+/// Whether an export at `rev` is older than what is already indexed for `did`.
+///
+/// A host can serve an export that trails its own firehose; pruning against
+/// one would delete records the firehose has since delivered.
+pub async fn export_is_behind(pool: &Pool, did: &str, rev: &str) -> Result<bool, WintermuteError> {
+    let client = pool.get().await?;
+    let progress = super::progress_of(&client, did).await?;
+    Ok(progress.is_some_and(|progress| progress.max_rev.as_str() > rev))
+}
+
 /// Deletes every record of `did` indexed before `cutoff` that `present` lacks.
 ///
 /// `present` is the export's full record list at `rev`, and `cutoff` a time

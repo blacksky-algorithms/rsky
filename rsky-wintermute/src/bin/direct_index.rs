@@ -180,6 +180,32 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, prune: bool) -> 
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string();
 
+    // Pruning comes first: a stale row can hold the unique key of a record
+    // the repo re-created, and that record only indexes once the row is gone.
+    if prune {
+        if rsky_wintermute::reconcile::prune::export_is_behind(pool, did, &rev).await? {
+            println!("  Prune skipped: the repo at {rev} is older than what is indexed");
+        } else {
+            let present: HashSet<String> = leaves
+                .iter()
+                .map(|entry| format!("at://{did}/{}", entry.key))
+                .collect();
+            let pruned = rsky_wintermute::reconcile::prune::prune_absent(
+                pool,
+                did,
+                &present,
+                &rev,
+                &prune_cutoff,
+                *rsky_wintermute::config::RECORD_SKIP_BOILERPLATE,
+            )
+            .await?;
+            println!(
+                "  Pruned: {} absent from the repo, {} still indexed",
+                pruned.absent, pruned.remaining
+            );
+        }
+    }
+
     let mut indexed_count = 0;
     let mut skipped_count = 0;
 
@@ -242,26 +268,6 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, prune: bool) -> 
     }
 
     println!("\r  Indexed: {}, Skipped: {}", indexed_count, skipped_count);
-
-    if prune {
-        let present: HashSet<String> = leaves
-            .iter()
-            .map(|entry| format!("at://{did}/{}", entry.key))
-            .collect();
-        let pruned = rsky_wintermute::reconcile::prune::prune_absent(
-            pool,
-            did,
-            &present,
-            &rev,
-            &prune_cutoff,
-            *rsky_wintermute::config::RECORD_SKIP_BOILERPLATE,
-        )
-        .await?;
-        println!(
-            "  Pruned: {} absent from the repo, {} still indexed",
-            pruned.absent, pruned.remaining
-        );
-    }
 
     // Update profile_agg
     println!("  Updating profile aggregates...");
