@@ -535,3 +535,65 @@ async fn import_repo_leaves_the_repo_untouched_when_republishing_fails() {
     assert_ne!(status, Status::Ok, "{body}");
     assert_eq!(after, before, "the repo was replaced without its policy");
 }
+
+/// The space's records as stored, `collection/rkey`, read from the account's
+/// actor store: the API no longer lists a deleted space's records.
+fn stored_paths(dir: &std::path::Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(actor_store_path(dir)).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT collection || '/' || rkey FROM space_record \
+             WHERE space_uri = ?1 ORDER BY collection, rkey",
+        )
+        .unwrap();
+    let paths = stmt
+        .query_map([space_uri()], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<String>, _>>()
+        .unwrap();
+    paths
+}
+
+/// An import into a space its authority has deleted is refused before
+/// anything is replaced: the reference reads the policy with
+/// `getActiveSpacePolicy`, which answers `SpaceNotFound` for a deleted space,
+/// inside the import's transaction.
+#[tokio::test]
+#[ignore = "bug: importRepo only checks that the space def exists, so an import into a deleted space replaces its records"]
+async fn import_repo_refuses_a_deleted_space() {
+    let (dir, client, token) = setup(memberspace()).await;
+    create_record(&client, &token, POSTS, "3kpost").await;
+    create_record(&client, &token, COMMENTS, "3kcomment").await;
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &token,
+        json!({"space": space_uri()}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let before = stored_paths(dir.path());
+    assert_eq!(
+        before,
+        vec![format!("{COMMENTS}/3kcomment"), format!("{POSTS}/3kpost")]
+    );
+
+    let (status, body) = post_bytes(
+        &client,
+        IMPORT,
+        &token,
+        digested_archive(vec![(
+            format!("{POSTS}/3knew"),
+            json!({"$type": POSTS, "text": "new"}),
+        )]),
+    )
+    .await;
+    let after = stored_paths(dir.path());
+    assert_eq!(
+        status,
+        Status::BadRequest,
+        "{body}; stored after: {after:?}"
+    );
+    assert_eq!(body["error"], "SpaceNotFound", "{body}");
+    assert_eq!(after, before, "the deleted space's repo was replaced");
+}
