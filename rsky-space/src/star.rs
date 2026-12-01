@@ -23,6 +23,11 @@ pub struct StarArchive {
     pub pairs: Vec<(String, Vec<u8>)>,
 }
 
+/// How deep arrays and maps may nest in a decoded item. Far deeper than any
+/// record needs, and shallow enough that the recursion stays well inside a
+/// thread's stack, even in a debug build.
+pub const MAX_DRISL_DEPTH: usize = 128;
+
 fn err(msg: impl Into<String>) -> SpaceError {
     SpaceError::Decode(msg.into())
 }
@@ -190,7 +195,13 @@ impl Drisl {
     }
 
     /// Decode one item at `pos`, returning it and the position just past it.
+    /// Arrays and maps may nest at most [`MAX_DRISL_DEPTH`] deep: decoding
+    /// recurses once per level, and request bodies reach it.
     pub fn decode(bytes: &[u8], pos: &mut usize) -> Result<Drisl, SpaceError> {
+        Drisl::decode_at(bytes, pos, 0)
+    }
+
+    fn decode_at(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Drisl, SpaceError> {
         let initial = *bytes.get(*pos).ok_or_else(|| err("truncated drisl"))?;
         *pos += 1;
         let (major, info) = (initial >> 5, initial & 0x1f);
@@ -247,22 +258,28 @@ impl Drisl {
                 )
             }
             4 => {
+                if depth >= MAX_DRISL_DEPTH {
+                    return Err(err("drisl nested too deeply"));
+                }
                 let n = len(pos)?;
                 let mut items = Vec::with_capacity(n.min(1 << 20) as usize);
                 for _ in 0..n {
-                    items.push(Drisl::decode(bytes, pos)?);
+                    items.push(Drisl::decode_at(bytes, pos, depth + 1)?);
                 }
                 Drisl::Array(items)
             }
             5 => {
+                if depth >= MAX_DRISL_DEPTH {
+                    return Err(err("drisl nested too deeply"));
+                }
                 let n = len(pos)?;
                 let mut entries = Vec::with_capacity(n.min(1 << 20) as usize);
                 for _ in 0..n {
-                    let key = match Drisl::decode(bytes, pos)? {
+                    let key = match Drisl::decode_at(bytes, pos, depth + 1)? {
                         Drisl::Str(s) => s,
                         _ => return Err(err("non-text drisl map key")),
                     };
-                    entries.push((key, Drisl::decode(bytes, pos)?));
+                    entries.push((key, Drisl::decode_at(bytes, pos, depth + 1)?));
                 }
                 Drisl::Map(entries)
             }
@@ -504,10 +521,9 @@ mod tests {
     /// Decoding recurses once per nested array or map, so unbounded nesting
     /// from a request body overflows the stack and aborts the process (in a
     /// debug build, 1,000 levels already do). Past a small limit it must be an
-    /// error instead. 256 levels is past the limit yet shallow enough to
-    /// return before it is enforced.
+    /// error instead. 256 levels is past the limit yet shallow enough to have
+    /// returned (wrongly decoded) before it was enforced.
     #[test]
-    #[ignore = "bug: Drisl::decode has no depth limit"]
     fn drisl_refuses_deep_nesting() {
         let mut pos = 0;
         let result = Drisl::decode(&nested_arrays(256), &mut pos);
@@ -518,10 +534,9 @@ mod tests {
         );
     }
 
-    /// Rudy's input: about 1 MB of nesting, a million frames deep. Before the
-    /// limit this overflows the stack and aborts the test binary.
+    /// Rudy's input: about 1 MB of nesting, a million levels deep. Without
+    /// the limit this overflowed the stack and aborted the test binary.
     #[test]
-    #[ignore = "bug: Drisl::decode has no depth limit; this aborts the process"]
     fn drisl_refuses_a_million_levels_of_nesting() {
         let mut pos = 0;
         let result = Drisl::decode(&nested_arrays(1_000_000), &mut pos);
@@ -535,7 +550,6 @@ mod tests {
     /// The metadata of a STAR archive goes through the same decoder before
     /// anything else in the archive is looked at.
     #[test]
-    #[ignore = "bug: Drisl::decode has no depth limit"]
     fn decode_star_refuses_deeply_nested_metadata() {
         let meta = nested_arrays(256);
         let mut bytes = STAR_MAGIC.to_vec();
