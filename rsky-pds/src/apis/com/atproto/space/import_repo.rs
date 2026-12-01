@@ -188,7 +188,9 @@ pub async fn space_import_repo(
         .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
     let published = if space_id.authority == did {
         // The space itself must exist (importSpaceMeta runs first, spec
-        // §Account migration).
+        // §Account migration) and not be deleted: deleteSpace keeps the
+        // records, and an import must not replace them (reference
+        // `getActiveSpacePolicy`).
         let def = transactor
             .space
             .get_space_def(&space_id.uri())
@@ -200,6 +202,12 @@ pub async fn space_import_repo(
                     "import the space's meta archive first".to_string(),
                 )
             })?;
+        if def.deleted {
+            return Err(ApiError::BadRequest(
+                "SpaceNotFound".to_string(),
+                "the space has been deleted".to_string(),
+            ));
+        }
         published_creates(&transactor.space, &space_id, &def.policy).await?
     } else {
         Vec::new()

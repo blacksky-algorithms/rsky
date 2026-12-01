@@ -559,7 +559,6 @@ fn stored_paths(dir: &std::path::Path) -> Vec<String> {
 /// `getActiveSpacePolicy`, which answers `SpaceNotFound` for a deleted space,
 /// inside the import's transaction.
 #[tokio::test]
-#[ignore = "bug: importRepo only checks that the space def exists, so an import into a deleted space replaces its records"]
 async fn import_repo_refuses_a_deleted_space() {
     let (dir, client, token) = setup(memberspace()).await;
     create_record(&client, &token, POSTS, "3kpost").await;
