@@ -4323,6 +4323,33 @@ mod indexer_tests {
             std::collections::HashSet::from([post.uri.clone()])
         );
 
+        // A collection with no table of its own is held by its record row.
+        let declaration = prune_seed(
+            did,
+            "chat.bsky.actor.declaration",
+            "self",
+            json!({"allowIncoming": "all"}),
+            PRUNE_OLD,
+            "3a",
+        );
+        let declared = vec![(declaration.uri.clone(), declaration.cid.clone())];
+        assert_eq!(
+            prune_diff(&pool, did, &declared, PRUNE_CUTOFF)
+                .await
+                .write
+                .len(),
+            1
+        );
+        IndexerManager::process_job(&pool, &declaration, true)
+            .await
+            .unwrap();
+        assert!(
+            prune_diff(&pool, did, &declared, PRUNE_CUTOFF)
+                .await
+                .write
+                .is_empty()
+        );
+
         // A post whose own row is gone is written again, record row or not.
         let client = pool.get().await.unwrap();
         client

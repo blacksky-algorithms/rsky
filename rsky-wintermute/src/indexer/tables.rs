@@ -44,72 +44,181 @@ impl CollectionTables {
     }
 }
 
-const fn keyed_by_uri(name: &'static str) -> RecordTable {
-    RecordTable {
-        name,
-        uri_column: "uri",
-    }
-}
-
-const fn keyed_by_post_uri(name: &'static str) -> RecordTable {
-    RecordTable {
-        name,
-        uri_column: "\"postUri\"",
-    }
-}
-
-const fn first_write_kept(collection: &'static str, table: &'static str) -> CollectionTables {
-    CollectionTables {
-        collection,
-        own: keyed_by_uri(table),
-        edit_replaces_own_row: false,
-        dependents: &[],
-    }
-}
-
-const fn replaced_on_edit(collection: &'static str, table: &'static str) -> CollectionTables {
-    CollectionTables {
-        collection,
-        own: keyed_by_uri(table),
-        edit_replaces_own_row: true,
-        dependents: &[],
-    }
-}
-
 /// Every collection that is indexed into tables beyond `record`.
 pub const COLLECTIONS: [CollectionTables; 17] = [
     CollectionTables {
         collection: "app.bsky.feed.post",
-        own: keyed_by_uri("post"),
+        own: RecordTable {
+            name: "post",
+            uri_column: "uri",
+        },
         edit_replaces_own_row: false,
         dependents: &[
-            keyed_by_uri("feed_item"),
-            keyed_by_uri("quote"),
-            keyed_by_post_uri("post_embed_image"),
-            keyed_by_post_uri("post_embed_video"),
+            RecordTable {
+                name: "feed_item",
+                uri_column: "uri",
+            },
+            RecordTable {
+                name: "quote",
+                uri_column: "uri",
+            },
+            RecordTable {
+                name: "post_embed_image",
+                uri_column: "\"postUri\"",
+            },
+            RecordTable {
+                name: "post_embed_video",
+                uri_column: "\"postUri\"",
+            },
         ],
     },
     CollectionTables {
         collection: "app.bsky.feed.repost",
-        own: keyed_by_uri("repost"),
+        own: RecordTable {
+            name: "repost",
+            uri_column: "uri",
+        },
         edit_replaces_own_row: false,
-        dependents: &[keyed_by_uri("feed_item")],
+        dependents: &[RecordTable {
+            name: "feed_item",
+            uri_column: "uri",
+        }],
     },
-    first_write_kept("app.bsky.feed.like", "\"like\""),
-    first_write_kept("app.bsky.graph.follow", "follow"),
-    first_write_kept("app.bsky.graph.block", "actor_block"),
-    replaced_on_edit("app.bsky.actor.profile", "profile"),
-    replaced_on_edit("app.bsky.graph.list", "list"),
-    first_write_kept("app.bsky.graph.listitem", "list_item"),
-    first_write_kept("app.bsky.graph.listblock", "list_block"),
-    first_write_kept("app.bsky.feed.threadgate", "thread_gate"),
-    first_write_kept("app.bsky.feed.postgate", "post_gate"),
-    replaced_on_edit("app.bsky.feed.generator", "feed_generator"),
-    first_write_kept("app.bsky.labeler.service", "labeler"),
-    replaced_on_edit("app.bsky.graph.starterpack", "starter_pack"),
-    first_write_kept("app.bsky.graph.verification", "verification"),
-    replaced_on_edit("community.lexicon.calendar.event", "calendar_event"),
-    replaced_on_edit("community.lexicon.calendar.rsvp", "calendar_rsvp"),
+    CollectionTables {
+        collection: "app.bsky.feed.like",
+        own: RecordTable {
+            name: "\"like\"",
+            uri_column: "uri",
+        },
+        edit_replaces_own_row: false,
+        dependents: &[],
+    },
+    CollectionTables {
+        collection: "app.bsky.graph.follow",
+        own: RecordTable {
+            name: "follow",
+            uri_column: "uri",
+        },
+        edit_replaces_own_row: false,
+        dependents: &[],
+    },
+    CollectionTables {
+        collection: "app.bsky.graph.block",
+        own: RecordTable {
+            name: "actor_block",
+            uri_column: "uri",
+        },
+        edit_replaces_own_row: false,
+        dependents: &[],
+    },
+    CollectionTables {
+        collection: "app.bsky.actor.profile",
+        own: RecordTable {
+            name: "profile",
+            uri_column: "uri",
+        },
+        edit_replaces_own_row: true,
+        dependents: &[],
+    },
+    CollectionTables {
+        collection: "app.bsky.graph.list",
+        own: RecordTable {
+            name: "list",
+            uri_column: "uri",
+        },
+        edit_replaces_own_row: true,
+        dependents: &[],
+    },
+    CollectionTables {
+        collection: "app.bsky.graph.listitem",
+        own: RecordTable {
+            name: "list_item",
+            uri_column: "uri",
+        },
+        edit_replaces_own_row: false,
+        dependents: &[],
+    },
+    CollectionTables {
+        collection: "app.bsky.graph.listblock",
+        own: RecordTable {
+            name: "list_block",
+            uri_column: "uri",
+        },
+        edit_replaces_own_row: false,
+        dependents: &[],
+    },
+    CollectionTables {
+        collection: "app.bsky.feed.threadgate",
+        own: RecordTable {
+            name: "thread_gate",
+            uri_column: "uri",
+        },
+        edit_replaces_own_row: false,
+        dependents: &[],
+    },
+    CollectionTables {
+        collection: "app.bsky.feed.postgate",
+        own: RecordTable {
+            name: "post_gate",
+            uri_column: "uri",
+        },
+        edit_replaces_own_row: false,
+        dependents: &[],
+    },
+    CollectionTables {
+        collection: "app.bsky.feed.generator",
+        own: RecordTable {
+            name: "feed_generator",
+            uri_column: "uri",
+        },
+        edit_replaces_own_row: true,
+        dependents: &[],
+    },
+    CollectionTables {
+        collection: "app.bsky.labeler.service",
+        own: RecordTable {
+            name: "labeler",
+            uri_column: "uri",
+        },
+        edit_replaces_own_row: false,
+        dependents: &[],
+    },
+    CollectionTables {
+        collection: "app.bsky.graph.starterpack",
+        own: RecordTable {
+            name: "starter_pack",
+            uri_column: "uri",
+        },
+        edit_replaces_own_row: true,
+        dependents: &[],
+    },
+    CollectionTables {
+        collection: "app.bsky.graph.verification",
+        own: RecordTable {
+            name: "verification",
+            uri_column: "uri",
+        },
+        edit_replaces_own_row: false,
+        dependents: &[],
+    },
+    CollectionTables {
+        collection: "community.lexicon.calendar.event",
+        own: RecordTable {
+            name: "calendar_event",
+            uri_column: "uri",
+        },
+        edit_replaces_own_row: true,
+        dependents: &[],
+    },
+    CollectionTables {
+        collection: "community.lexicon.calendar.rsvp",
+        own: RecordTable {
+            name: "calendar_rsvp",
+            uri_column: "uri",
+        },
+        edit_replaces_own_row: true,
+        dependents: &[],
+    },
 ];
 
 /// The tables `collection` is indexed into, if it has any beyond `record`.
