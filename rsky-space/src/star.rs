@@ -484,4 +484,68 @@ mod tests {
         )
         .is_err());
     }
+
+    /// `depth` one-item arrays (`0x81`) around a null (`0xf6`).
+    fn nested_arrays(depth: usize) -> Vec<u8> {
+        let mut bytes = vec![0x81; depth];
+        bytes.push(0xf6);
+        bytes
+    }
+
+    /// Nesting a real record uses still decodes.
+    #[test]
+    fn drisl_decodes_moderate_nesting() {
+        let bytes = nested_arrays(64);
+        let mut pos = 0;
+        assert!(Drisl::decode(&bytes, &mut pos).is_ok());
+        assert_eq!(pos, bytes.len());
+    }
+
+    /// Decoding recurses once per nested array or map, so unbounded nesting
+    /// from a request body overflows the stack and aborts the process (in a
+    /// debug build, 1,000 levels already do). Past a small limit it must be an
+    /// error instead. 256 levels is past the limit yet shallow enough to
+    /// return before it is enforced.
+    #[test]
+    #[ignore = "bug: Drisl::decode has no depth limit"]
+    fn drisl_refuses_deep_nesting() {
+        let mut pos = 0;
+        let result = Drisl::decode(&nested_arrays(256), &mut pos);
+        assert!(
+            matches!(&result, Err(error) if error.to_string().contains("too deep")),
+            "{:?}",
+            result.map(|_| ())
+        );
+    }
+
+    /// Rudy's input: about 1 MB of nesting, a million frames deep. Before the
+    /// limit this overflows the stack and aborts the test binary.
+    #[test]
+    #[ignore = "bug: Drisl::decode has no depth limit; this aborts the process"]
+    fn drisl_refuses_a_million_levels_of_nesting() {
+        let mut pos = 0;
+        let result = Drisl::decode(&nested_arrays(1_000_000), &mut pos);
+        assert!(
+            matches!(&result, Err(error) if error.to_string().contains("too deep")),
+            "{:?}",
+            result.map(|_| ())
+        );
+    }
+
+    /// The metadata of a STAR archive goes through the same decoder before
+    /// anything else in the archive is looked at.
+    #[test]
+    #[ignore = "bug: Drisl::decode has no depth limit"]
+    fn decode_star_refuses_deeply_nested_metadata() {
+        let meta = nested_arrays(256);
+        let mut bytes = STAR_MAGIC.to_vec();
+        write_varint(meta.len() as u64, &mut bytes);
+        bytes.extend(meta);
+        let result = decode_star(&bytes);
+        assert!(
+            matches!(&result, Err(error) if error.to_string().contains("too deep")),
+            "{:?}",
+            result.map(|_| ())
+        );
+    }
 }
