@@ -255,9 +255,12 @@ impl BackfillerManager {
         let pds_endpoint = if let Some(cached) = pds_cache.get(did) {
             cached.value().clone()
         } else {
+            // PLC_URL names the PLC directory, as for the ingester, so a
+            // network with its own directory can be backfilled; unset, the
+            // public one.
             let resolver_opts = IdentityResolverOpts {
                 timeout: None,
-                plc_url: None,
+                plc_url: std::env::var("PLC_URL").ok(),
                 did_cache: None,
                 backup_nameservers: None,
             };
