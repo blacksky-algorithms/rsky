@@ -16,7 +16,7 @@ use crate::lifecycle::LifecycleStore;
 use crate::locks::{FileLock, LockDir};
 use crate::publication::settle_pending_work;
 use crate::sequencer::events::{format_seq_commit, format_seq_sync_evt, sync_evt_data_from_commit};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use lexicon_cid::Cid;
 use lru::LruCache;
 use rsky_crypto::utils::encode_did_key;
@@ -274,6 +274,14 @@ async fn load_key(location: &Path) -> Result<Option<Keypair>> {
     }
 }
 
+async fn read_kem_key(location: &Path) -> Result<Option<p256::SecretKey>> {
+    match tokio::fs::read(location).await {
+        Ok(bytes) => Ok(Some(p256::SecretKey::from_slice(&bytes)?)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// A truncating in-place rewrite of a key file destroys an unrecoverable
 /// secret if the process dies mid-write, so stage and rename instead.
 pub(crate) async fn atomic_write_key(location: &Path, bytes: &[u8]) -> Result<()> {
@@ -301,6 +309,10 @@ pub struct ActorLocation {
     pub directory: PathBuf,
     pub db_location: PathBuf,
     pub key_location: PathBuf,
+    /// The `#atproto_kem` private key: a raw 32-byte P-256 scalar, as the reference PDS stores it.
+    pub kem_key_location: PathBuf,
+    /// The KEM `did:key` last confirmed in the account's DID document.
+    pub kem_published_location: PathBuf,
 }
 
 /// Service managing per-actor sqlite stores under a root directory.
@@ -487,10 +499,14 @@ impl ActorStore {
         let directory = self.directory.join(&did_hash[0..2]).join(did);
         let db_location = directory.join("store.sqlite");
         let key_location = directory.join("key");
+        let kem_key_location = directory.join("kem_key");
+        let kem_published_location = directory.join("kem_published");
         Ok(ActorLocation {
             directory,
             db_location,
             key_location,
+            kem_key_location,
+            kem_published_location,
         })
     }
 
@@ -505,6 +521,58 @@ impl ActorStore {
             Some(keypair) => Ok(keypair),
             None => bail!("Keypair not found for {did}"),
         }
+    }
+
+    pub async fn kem_key(&self, did: &str) -> Result<Option<p256::SecretKey>> {
+        read_kem_key(&self.get_location(did)?.kem_key_location).await
+    }
+
+    pub async fn ensure_kem_key(&self, did: &str) -> Result<p256::SecretKey> {
+        if let Some(key) = self.kem_key(did).await? {
+            return Ok(key);
+        }
+        // Bound first: a `thread_rng` temporary held across the await would make the future `!Send`.
+        let key = p256::SecretKey::random(&mut rand::thread_rng());
+        self.install_kem_key(did, key).await
+    }
+
+    /// A DID document must never name a KEM key this server does not hold, so the key is
+    /// hard-linked into place, which fails rather than overwrites, and the stored key is returned.
+    pub async fn install_kem_key(
+        &self,
+        did: &str,
+        key: p256::SecretKey,
+    ) -> Result<p256::SecretKey> {
+        let location = self.get_location(did)?;
+        let mut tmp_location = location.kem_key_location.clone().into_os_string();
+        tmp_location.push(format!(".{}.tmp", rsky_common::get_random_str()));
+        {
+            let mut file = tokio::fs::File::create(&tmp_location).await?;
+            file.write_all(&key.to_bytes()).await?;
+            file.sync_all().await?;
+        }
+        let linked = tokio::fs::hard_link(&tmp_location, &location.kem_key_location).await;
+        tokio::fs::remove_file(&tmp_location).await?;
+        if linked.is_ok() {
+            let directory = tokio::fs::File::open(&location.directory).await?;
+            directory.sync_all().await?;
+        }
+        let stored = read_kem_key(&location.kem_key_location).await?;
+        stored.context("the KEM key could not be stored")
+    }
+
+    pub async fn kem_published(&self, did: &str) -> Result<Option<String>> {
+        let location = self.get_location(did)?.kem_published_location;
+        match tokio::fs::read_to_string(&location).await {
+            Ok(did_key) => Ok(Some(did_key.trim().to_string())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub async fn set_kem_published(&self, did: &str, did_key: &str) -> Result<()> {
+        let location = self.get_location(did)?.kem_published_location;
+        atomic_write_key(&location, did_key.as_bytes()).await
     }
 
     fn did_lock(&self, did: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -707,6 +775,26 @@ impl ActorStore {
         let db = get_migrated_db(&location.db_location).await?;
         let mut cache = self.cache.lock().expect("actor store cache poisoned");
         cache.put(did.to_string(), CachedDb { db, migrated: true });
+        Ok(())
+    }
+
+    /// Create an actor's store with its `#atproto_kem` key: `named` when the account's genesis
+    /// operation names one, otherwise a new one.
+    pub async fn create_with_kem_key(
+        &self,
+        did: &str,
+        keypair: &Keypair,
+        named: Option<&p256::SecretKey>,
+    ) -> Result<()> {
+        self.create(did, keypair).await?;
+        let stored = match named {
+            Some(key) => self.install_kem_key(did, key.clone()).await?,
+            None => self.ensure_kem_key(did).await?,
+        };
+        ensure!(
+            named.is_none_or(|key| *key == stored),
+            "another KEM key is already stored for {did}"
+        );
         Ok(())
     }
 

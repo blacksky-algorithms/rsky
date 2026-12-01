@@ -8434,7 +8434,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-pds"
-version = "1.14.21"
+version = "1.15.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -8471,6 +8471,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "p256 0.13.2",
  "prometheus",
  "rand 0.8.5",
  "rand_core 0.6.4",

@@ -1,7 +1,7 @@
 //! An in-process stand-in for a PLC directory, so the rotation paths can be
 //! exercised without reaching the network.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -12,6 +12,12 @@ pub(crate) struct MockPlcState {
     pub keys: BTreeMap<String, String>,
     /// every operation the directory accepted, in order
     pub posted: Vec<serde_json::Value>,
+    /// did -> the last operation the directory serves for it, when it is not the default one
+    pub last_ops: BTreeMap<String, serde_json::Value>,
+    /// statuses the next submissions are refused with, in order
+    pub refusals: VecDeque<u16>,
+    /// the `If-Match` header of every submission, accepted or not
+    pub if_matches: Vec<Option<String>>,
 }
 
 pub(crate) struct MockPlc {
@@ -25,7 +31,7 @@ impl MockPlc {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(MockPlcState {
             keys,
-            posted: Vec::new(),
+            ..MockPlcState::default()
         }));
         let thread_state = state.clone();
         let rotation_key = rotation_key.to_owned();
@@ -44,6 +50,19 @@ impl MockPlc {
 
     pub fn posted(&self) -> Vec<serde_json::Value> {
         self.state.lock().unwrap().posted.clone()
+    }
+
+    pub fn set_last_op(&self, did: &str, op: serde_json::Value) {
+        let mut state = self.state.lock().unwrap();
+        state.last_ops.insert(did.to_owned(), op);
+    }
+
+    pub fn refuse_next(&self, statuses: &[u16]) {
+        self.state.lock().unwrap().refusals.extend(statuses);
+    }
+
+    pub fn if_matches(&self) -> Vec<Option<String>> {
+        self.state.lock().unwrap().if_matches.clone()
     }
 }
 
@@ -78,6 +97,11 @@ fn handle(stream: &mut TcpStream, state: &Arc<Mutex<MockPlcState>>, rotation_key
             value.trim().parse::<usize>().ok()
         })
         .unwrap_or(0);
+    let if_match = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("if-match")
+            .then(|| value.trim().to_owned())
+    });
     while buf.len() < head_end + content_length {
         let n = match stream.read(&mut chunk) {
             Ok(0) | Err(_) => break,
@@ -97,8 +121,17 @@ fn handle(stream: &mut TcpStream, state: &Arc<Mutex<MockPlcState>>, rotation_key
         .get(&did)
         .cloned()
         .unwrap_or_default();
+    let last_op = state.lock().unwrap().last_ops.get(&did).cloned();
 
     let response_body = match (method.as_str(), segments.len()) {
+        ("GET", 2) if segments[1] == "data" && last_op.is_some() => {
+            let mut data = last_op.unwrap_or_default();
+            data["did"] = serde_json::json!(did);
+            data.to_string()
+        }
+        ("GET", 3) if segments[1] == "log" && segments[2] == "last" && last_op.is_some() => {
+            last_op.unwrap_or_default().to_string()
+        }
         ("GET", 2) if segments[1] == "data" => serde_json::json!({
             "did": did,
             "rotationKeys": [rotation_key],
@@ -130,6 +163,15 @@ fn handle(stream: &mut TcpStream, state: &Arc<Mutex<MockPlcState>>, rotation_key
         ("POST", 1) => {
             let op: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
             let mut guard = state.lock().unwrap();
+            guard.if_matches.push(if_match);
+            if let Some(status) = guard.refusals.pop_front() {
+                let response = format!(
+                    "HTTP/1.1 {status} Refused\r\nContent-Length: 7\r\nConnection: close\r\n\r\nrefused"
+                );
+                let _ = stream.write_all(response.as_bytes());
+                return;
+            }
+            guard.last_ops.insert(did.clone(), op.clone());
             if let Some(key) = op
                 .get("verificationMethods")
                 .and_then(|methods| methods.get("atproto"))

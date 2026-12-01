@@ -5,7 +5,52 @@ use anyhow::{bail, Result};
 use rsky_common::encode_uri_component;
 use secp256k1::SecretKey;
 use serde::de::DeserializeOwned;
+use std::time::Duration;
 use types::{AuditLogEntry, CompatibleOpOrTombstone, DocumentData};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The directory answered a request with an error status.
+#[derive(Debug, thiserror::Error)]
+#[error("the plc directory answered {status}: {body}")]
+pub struct DirectoryError {
+    pub status: u16,
+    pub body: String,
+}
+
+/// The status the directory refused a request with, if that is why `error` was raised.
+pub fn directory_status(error: &anyhow::Error) -> Option<u16> {
+    error.downcast_ref::<DirectoryError>().map(|e| e.status)
+}
+
+fn http_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent(APP_USER_AGENT)
+        .timeout(REQUEST_TIMEOUT)
+        .build()?)
+}
+
+async fn ensure_success(response: reqwest::Response) -> Result<reqwest::Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let body = response.text().await?;
+    bail!(DirectoryError {
+        status: status.as_u16(),
+        body
+    })
+}
+
+/// An update names the operation it follows, so the directory can tell it from the creation of
+/// an identifier and refuse it if the identifier has moved on (did:plc v0.3.1).
+fn if_match(op: &OpOrTombstone) -> Option<String> {
+    let prev = match op {
+        OpOrTombstone::Operation(op) => op.prev.clone(),
+        OpOrTombstone::Tombstone(op) => Some(op.prev.clone()),
+    };
+    prev.map(|prev| format!("\"{prev}\""))
+}
 
 pub struct Client {
     pub url: String,
@@ -26,36 +71,28 @@ impl Client {
         url: String,
         params: Option<Vec<(&str, String)>>,
     ) -> Result<T> {
-        let client = reqwest::Client::builder()
-            .user_agent(APP_USER_AGENT)
-            .build()?;
-        let mut builder = client
+        let mut builder = http_client()?
             .get(url)
             .header("Connection", "Keep-Alive")
             .header("Keep-Alive", "timeout=5, max=1000");
         if let Some(params) = params {
             builder = builder.query(&params);
         }
-        let res = builder.send().await?;
+        let res = ensure_success(builder.send().await?).await?;
         Ok(res.json().await?)
     }
 
     pub async fn send_operation(&self, did: &String, op: &OpOrTombstone) -> Result<()> {
-        let client = reqwest::Client::builder()
-            .user_agent(APP_USER_AGENT)
-            .build()?;
-        let response = client
+        let mut builder = http_client()?
             .post(self.post_op_url(did))
             .json(op)
             .header("Connection", "Keep-Alive")
-            .header("Keep-Alive", "timeout=5, max=1000")
-            .send()
-            .await?;
-        let res = &response;
-        match res.error_for_status_ref() {
-            Ok(_) => Ok(()),
-            Err(_) => bail!(response.text().await?),
+            .header("Keep-Alive", "timeout=5, max=1000");
+        if let Some(if_match) = if_match(op) {
+            builder = builder.header("If-Match", if_match);
         }
+        ensure_success(builder.send().await?).await?;
+        Ok(())
     }
 
     pub async fn get_document_data(&self, did: &String) -> Result<DocumentData> {
@@ -87,16 +124,11 @@ impl Client {
     }
 
     pub async fn get_last_op(&self, did: &String) -> Result<CompatibleOpOrTombstone> {
-        match self
-            .make_get_req(
-                format!("{0}/{1}/log/last", self.url, encode_uri_component(did)),
-                None,
-            )
-            .await
-        {
-            Ok(res) => Ok(res),
-            Err(error) => bail!(error.to_string()),
-        }
+        self.make_get_req(
+            format!("{0}/{1}/log/last", self.url, encode_uri_component(did)),
+            None,
+        )
+        .await
     }
 
     pub async fn ensure_last_op(&self, did: &String) -> Result<CompatibleOpOrTombstone> {
@@ -187,6 +219,69 @@ mod tests {
         assert!(op.prev.is_some());
         assert!(op.sig.is_some());
         assert_eq!(plc.published_key(&did), Some(new_key));
+    }
+
+    fn genesis_op() -> Operation {
+        Operation {
+            r#type: "plc_operation".to_owned(),
+            rotation_keys: vec![],
+            verification_methods: BTreeMap::new(),
+            also_known_as: vec![],
+            services: BTreeMap::new(),
+            prev: None,
+            sig: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_names_the_operation_it_follows() {
+        let rotation = keypair(0x11);
+        let did = "did:plc:alice".to_owned();
+        let plc = MockPlc::start(&encode_did_key(&rotation.public_key()), BTreeMap::new());
+        let client = Client::new(plc.url.clone());
+
+        let genesis = OpOrTombstone::Operation(genesis_op());
+        client.send_operation(&did, &genesis).await.unwrap();
+        client
+            .update_handle(&did, &rotation.secret_key(), "alice.test")
+            .await
+            .unwrap();
+        let tombstone = OpOrTombstone::Tombstone(types::Tombstone {
+            r#type: "plc_tombstone".to_owned(),
+            prev: "bafyprev".to_owned(),
+            sig: None,
+        });
+        client.send_operation(&did, &tombstone).await.unwrap();
+
+        let update_prev = plc.posted()[1]["prev"].as_str().unwrap().to_owned();
+        assert_eq!(
+            plc.if_matches(),
+            vec![
+                None,
+                Some(format!("\"{update_prev}\"")),
+                Some("\"bafyprev\"".to_owned())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_carries_the_directory_status() {
+        let rotation = keypair(0x11);
+        let did = "did:plc:alice".to_owned();
+        let plc = MockPlc::start(&encode_did_key(&rotation.public_key()), BTreeMap::new());
+        let client = Client::new(plc.url.clone());
+
+        plc.refuse_next(&[429]);
+        let op = OpOrTombstone::Operation(genesis_op());
+        let error = client.send_operation(&did, &op).await.unwrap_err();
+        assert_eq!(directory_status(&error), Some(429));
+        assert_eq!(error.to_string(), "the plc directory answered 429: refused");
+        assert!(plc.posted().is_empty());
+
+        let missing = Client::new(format!("{}/missing", plc.url));
+        let error = missing.get_last_op(&did).await.unwrap_err();
+        assert_eq!(directory_status(&error), Some(404));
+        assert_eq!(directory_status(&anyhow::anyhow!("other")), None);
     }
 
     #[tokio::test]

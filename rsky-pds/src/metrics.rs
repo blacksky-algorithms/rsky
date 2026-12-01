@@ -45,6 +45,7 @@ pub struct Metrics {
     pub blob_uploads: IntCounter,
     pub blob_upload_bytes: IntCounter,
     pub accounts_created: IntCounterVec,
+    pub kem_keys: IntCounterVec,
     pub oauth_authorization_grants: IntCounterVec,
     pub oauth_sessions_revoked: IntCounter,
     draining: AtomicBool,
@@ -258,6 +259,12 @@ impl Metrics {
                 "Accounts created, by source, invitation, and deactivation",
                 &["source", "invited", "deactivated"],
             ),
+            kem_keys: counter_vec(
+                &registry,
+                "pds_spaces_migration_kem_keys_total",
+                "KEM key publication attempts, by outcome",
+                &["outcome"],
+            ),
             oauth_authorization_grants: counter_vec(
                 &registry,
                 "pds_oauth_authorization_grants_total",
@@ -425,6 +432,10 @@ pub fn record_account_created(source: &str, invited: bool, deactivated: bool) {
         .inc();
 }
 
+pub fn record_kem_key(outcome: &str) {
+    METRICS.kem_keys.with_label_values(&[outcome]).inc();
+}
+
 pub fn record_oauth_authorization_granted(client_first_party: bool) {
     METRICS
         .oauth_authorization_grants
@@ -482,6 +493,7 @@ mod tests {
         record_firehose_subscriber_connected();
         record_firehose_subscriber_disconnected();
         record_account_created("self_service", true, false);
+        record_kem_key("published");
         record_oauth_authorization_granted(true);
         record_oauth_sessions_revoked(0);
         record_oauth_sessions_revoked(2);
@@ -503,6 +515,7 @@ mod tests {
             "pds_repo_writes_total{op=\"create\"}",
             "pds_blob_upload_bytes_total ",
             "pds_accounts_created_total{deactivated=\"false\",invited=\"true\",source=\"self_service\"}",
+            "pds_spaces_migration_kem_keys_total{outcome=\"published\"}",
             "pds_oauth_authorization_grants_total{client_first_party=\"true\"}",
             "pds_oauth_sessions_revoked_total ",
             "pds_xrpc_requests_total{method=\"com.atproto.server.getSession\",status=\"200\"}",

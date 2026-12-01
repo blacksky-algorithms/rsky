@@ -31,6 +31,7 @@ pub mod exports;
 pub mod frontier;
 pub mod handle;
 pub mod image;
+pub mod kem;
 pub mod lexicon;
 pub mod lifecycle;
 pub mod locks;
@@ -53,6 +54,7 @@ pub mod rotate_keys;
 pub mod sequencer;
 pub mod space_auth;
 pub mod space_scope;
+pub mod spaces_migration;
 pub mod spool;
 pub mod telemetry;
 pub mod ui;
@@ -724,6 +726,23 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
             tracing::warn!(count = republished.len(), "resumed publication");
         }
     }
+    let spaces_migration = spaces_migration::MigrationConfig::from_env();
+    if !read_only && spaces_migration.state == spaces_migration::MigrationState::Enabled {
+        let publisher = spaces_migration::Publisher {
+            config: spaces_migration.clone(),
+            pacing: spaces_migration::Pacing::default(),
+            actor_store: ActorStore::new(
+                &cfg.actor_store,
+                BackgroundQueue::default(),
+                lifecycle.clone(),
+            ),
+            account_db: account_manager.db.clone(),
+            sequencer: sequencer.sequencer.read().await.clone(),
+            plc: plc::Client::new(cfg.identity.plc_url.clone()),
+            rotation_key: *apis::com::atproto::server::PDS_PLC_ROTATION_KEYPAIR,
+        };
+        tokio::spawn(publisher.run());
+    }
 
     // the gate must outrank every mounted mutating route; explicit ranks
     // in the attribute cannot be negative, so they are set here
@@ -912,6 +931,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .manage(ui_state)
         .manage(crate::space_auth::SharedSpaceDpop::default())
         .manage(crate::permission_set::SharedPermissionSets::default())
+        .manage(spaces_migration)
         .manage(actor_store)
         .manage(exports::Exports::from_env())
         .manage(rate_limits::RateLimits::connect_from_env().await)
