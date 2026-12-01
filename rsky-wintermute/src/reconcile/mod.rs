@@ -9,6 +9,7 @@
 //! actor's current acquisition generation.
 
 pub mod frontier;
+pub mod prune;
 pub mod workflow;
 
 use crate::types::WintermuteError;

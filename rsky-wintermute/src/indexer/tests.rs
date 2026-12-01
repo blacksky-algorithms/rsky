@@ -4000,6 +4000,261 @@ mod indexer_tests {
         }
     }
 
+    fn prune_seed(
+        did: &str,
+        collection: &str,
+        rkey: &str,
+        record: serde_json::Value,
+        indexed_at: &str,
+        rev: &str,
+    ) -> crate::types::IndexJob {
+        crate::types::IndexJob {
+            action: WriteAction::Create,
+            uri: format!("at://{did}/{collection}/{rkey}"),
+            cid: format!("bafyprune{rkey}"),
+            rev: rev.to_owned(),
+            record: Some(record),
+            indexed_at: indexed_at.to_owned(),
+            provenance: None,
+        }
+    }
+
+    async fn prune_reset(pool: &Pool, did: &str) {
+        cleanup_test_data(pool, did).await;
+        let client = pool.get().await.unwrap();
+        client
+            .execute("DELETE FROM actor_block WHERE creator = $1", &[&did])
+            .await
+            .unwrap();
+        client
+            .execute(
+                "DELETE FROM wintermute.reconcile_fence WHERE did = $1",
+                &[&did],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn prune_indexed(pool: &Pool, did: &str) -> Vec<String> {
+        crate::reconcile::prune::absent_uris(
+            pool,
+            did,
+            &std::collections::HashSet::new(),
+            "9999-01-01T00:00:00.000Z",
+        )
+        .await
+        .unwrap()
+    }
+
+    const PRUNE_OLD: &str = "2024-01-01T00:00:00.000Z";
+    const PRUNE_CUTOFF: &str = "2025-01-01T00:00:00.000Z";
+    const PRUNE_NEW: &str = "2026-01-01T00:00:00.000Z";
+
+    #[tokio::test]
+    async fn prune_removes_what_the_export_lacks() {
+        use crate::reconcile::prune::{Pruned, prune_absent};
+        use serde_json::json;
+
+        let pool = setup_test_pool();
+        let did = "did:plc:pruneabsent";
+        prune_reset(&pool, did).await;
+
+        let like = |rkey: &str| json!({"subject": {"uri": format!("at://did:plc:prunesubject/app.bsky.feed.post/{rkey}"), "cid": "bafytest"}, "createdAt": PRUNE_OLD});
+        let seeds = [
+            (
+                "app.bsky.feed.post",
+                "keep",
+                json!({"text": "kept", "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.feed.post",
+                "gone",
+                json!({"text": "deleted", "createdAt": PRUNE_OLD}),
+            ),
+            ("app.bsky.feed.like", "keep", like("a")),
+            ("app.bsky.feed.like", "gone", like("b")),
+            ("app.bsky.feed.repost", "gone", like("c")),
+            (
+                "app.bsky.graph.follow",
+                "gone",
+                json!({"subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.graph.block",
+                "gone",
+                json!({"subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD}),
+            ),
+        ];
+        for (collection, rkey, record) in seeds {
+            let job = prune_seed(did, collection, rkey, record, PRUNE_OLD, "3a");
+            IndexerManager::process_job(&pool, &job, true)
+                .await
+                .unwrap();
+        }
+        assert_eq!(prune_indexed(&pool, did).await.len(), 7);
+
+        let kept = [
+            format!("at://{did}/app.bsky.feed.like/keep"),
+            format!("at://{did}/app.bsky.feed.post/keep"),
+        ];
+        let present: std::collections::HashSet<String> = kept.iter().cloned().collect();
+        let pruned = prune_absent(&pool, did, &present, "3b", PRUNE_CUTOFF, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            pruned,
+            Pruned {
+                absent: 5,
+                remaining: 0
+            }
+        );
+        assert_eq!(prune_indexed(&pool, did).await, kept);
+        let client = pool.get().await.unwrap();
+        let posts: i64 = client
+            .query_one("SELECT COUNT(*) FROM post WHERE creator = $1", &[&did])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(posts, 1);
+
+        let again = prune_absent(&pool, did, &present, "3b", PRUNE_CUTOFF, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            again,
+            Pruned {
+                absent: 0,
+                remaining: 0
+            }
+        );
+        prune_reset(&pool, did).await;
+    }
+
+    #[tokio::test]
+    async fn prune_leaves_newer_and_space_records() {
+        use crate::reconcile::prune::{Pruned, prune_absent};
+        use serde_json::json;
+
+        let pool = setup_test_pool();
+        let did = "did:plc:prunenewer";
+        prune_reset(&pool, did).await;
+
+        let like = |rkey: &str| json!({"subject": {"uri": format!("at://did:plc:prunesubject/app.bsky.feed.post/{rkey}"), "cid": "bafytest"}, "createdAt": PRUNE_OLD});
+        let seeds = [
+            ("app.bsky.feed.like", "late", like("d"), PRUNE_NEW, "3a"),
+            ("app.bsky.feed.like", "space", like("e"), PRUNE_OLD, "3a"),
+            (
+                "app.bsky.feed.post",
+                "ahead",
+                json!({"text": "newer", "createdAt": PRUNE_OLD}),
+                PRUNE_OLD,
+                "3z",
+            ),
+            (
+                "app.bsky.graph.follow",
+                "gone",
+                json!({"subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD}),
+                PRUNE_OLD,
+                "3a",
+            ),
+        ];
+        for (collection, rkey, record, indexed_at, rev) in seeds {
+            let job = prune_seed(did, collection, rkey, record, indexed_at, rev);
+            IndexerManager::process_job(&pool, &job, true)
+                .await
+                .unwrap();
+        }
+        let client = pool.get().await.unwrap();
+        client
+            .execute(
+                "UPDATE \"like\" SET space_uri = 'at://did:plc:prunesubject/space' WHERE uri = $1",
+                &[&format!("at://{did}/app.bsky.feed.like/space")],
+            )
+            .await
+            .unwrap();
+
+        let pruned = prune_absent(
+            &pool,
+            did,
+            &std::collections::HashSet::new(),
+            "3b",
+            PRUNE_CUTOFF,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pruned,
+            Pruned {
+                absent: 2,
+                remaining: 1
+            }
+        );
+        assert_eq!(
+            prune_indexed(&pool, did).await,
+            [
+                format!("at://{did}/app.bsky.feed.like/late"),
+                format!("at://{did}/app.bsky.feed.post/ahead"),
+            ]
+        );
+        let likes: i64 = client
+            .query_one("SELECT COUNT(*) FROM \"like\" WHERE creator = $1", &[&did])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(likes, 2);
+        prune_reset(&pool, did).await;
+    }
+
+    #[tokio::test]
+    async fn prune_reports_what_a_fenced_actor_keeps() {
+        use crate::reconcile::prune::{Pruned, prune_absent};
+        use serde_json::json;
+
+        let pool = setup_test_pool();
+        let did = "did:plc:prunefenced";
+        prune_reset(&pool, did).await;
+
+        let job = prune_seed(
+            did,
+            "app.bsky.graph.follow",
+            "held",
+            json!({"subject": "did:plc:prunesubject", "createdAt": PRUNE_OLD}),
+            PRUNE_OLD,
+            "3a",
+        );
+        IndexerManager::process_job(&pool, &job, true)
+            .await
+            .unwrap();
+        let client = pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO wintermute.reconcile_fence (did, workflow_id) VALUES ($1, 'prune-test')",
+                &[&did],
+            )
+            .await
+            .unwrap();
+
+        let pruned = prune_absent(
+            &pool,
+            did,
+            &std::collections::HashSet::new(),
+            "3b",
+            PRUNE_CUTOFF,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pruned,
+            Pruned {
+                absent: 1,
+                remaining: 1
+            }
+        );
+        prune_reset(&pool, did).await;
+    }
+
     mod calendar_tests {
         use super::{cleanup_test_data, setup_test_pool};
         use crate::indexer::IndexerManager;
