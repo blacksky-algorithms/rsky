@@ -1005,23 +1005,12 @@ impl IndexerManager {
         }
     }
 
-    pub(crate) async fn ensure_actor_exists(
+    async fn ensure_actor_exists(
         client: &deadpool_postgres::Client,
         did: &str,
         _indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        // Use epoch as indexedAt for new actors so they get picked up for handle resolution immediately
-        // The handle resolution loop will update indexedAt after attempting resolution
-        let epoch = "1970-01-01T00:00:00Z";
-        client
-            .execute(
-                "INSERT INTO actor (did, \"indexedAt\")
-                 VALUES ($1, $2)
-                 ON CONFLICT (did) DO NOTHING",
-                &[&did, &epoch],
-            )
-            .await?;
-        Ok(())
+        crate::actor_handle::ensure_actor(client, did).await
     }
 
     /// Resolve and verify a handle for a DID, updating the actor table.
@@ -2646,7 +2635,7 @@ impl IndexerManager {
             return Ok(());
         }
 
-        let epoch = "1970-01-01T00:00:00Z";
+        let epoch = crate::actor_handle::UNRESOLVED_INDEXED_AT;
         let dids_vec: Vec<String> = dids.iter().map(|s| (*s).to_owned()).collect();
 
         client

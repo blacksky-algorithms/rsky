@@ -1167,7 +1167,7 @@ impl IngesterManager {
         // deletion is the exception: a row made for an account that is gone
         // would never get a handle and never leave the resolution queue.
         if upstream_status != Some("deleted") {
-            crate::indexer::IndexerManager::ensure_actor_exists(&client, did, time).await?;
+            crate::actor_handle::ensure_actor(&client, did).await?;
         }
         let result = client
             .execute(

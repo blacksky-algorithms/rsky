@@ -621,10 +621,10 @@ pub async fn copy_ensure_actors(
     client
         .execute(
             "INSERT INTO actor (did, \"indexedAt\")
-             SELECT did, '1970-01-01T00:00:00Z'
+             SELECT did, $1
              FROM _bulk_actor
              ON CONFLICT (did) DO NOTHING",
-            &[],
+            &[&crate::actor_handle::UNRESOLVED_INDEXED_AT],
         )
         .await?;
     let insert_ms = insert_start.elapsed().as_millis();

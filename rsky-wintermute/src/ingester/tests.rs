@@ -1170,16 +1170,15 @@ mod ingester_tests {
             assert_eq!(row.get::<_, Option<String>>(2), None);
             // The row is as new as one a commit creates, so handle resolution
             // takes it at once.
-            assert_eq!(row.get::<_, String>(3), "1970-01-01T00:00:00Z");
+            assert_eq!(
+                row.get::<_, String>(3),
+                crate::actor_handle::UNRESOLVED_INDEXED_AT
+            );
 
             // The first commit's own actor insert leaves the status alone.
-            crate::indexer::IndexerManager::ensure_actor_exists(
-                &client,
-                did,
-                "2026-06-10T12:00:09.000Z",
-            )
-            .await
-            .unwrap();
+            crate::actor_handle::ensure_actor(&client, did)
+                .await
+                .unwrap();
             let (status, _at) = read_actor(&pool, did).await;
             assert_eq!(status.as_deref(), Some("takendown"));
         }
