@@ -22,11 +22,80 @@ fn capture_groups<'a>(regex: &Regex, input: &'a str) -> Option<Vec<&'a str>> {
     })
 }
 
-pub fn atp_uri_regex(input: &str) -> Option<Vec<&str>> {
+const PUBLIC_URI_PREFIX: &str = "at://";
+
+fn public_uri_regex(input: &str) -> Option<Vec<&str>> {
     lazy_static! {
         static ref RE: Regex = Regex::new(r"(?i)^(at://)?((?:did:[a-z0-9._:%-]+)|(?:[a-z0-9][a-z0-9.:-]*))(/[^?#\s]*)?(\?[^#\s]+)?(#[^\s]+)?$").unwrap();
     }
     capture_groups(&RE, input)
+}
+
+fn is_host(host: &str) -> bool {
+    let bytes = host.as_bytes();
+    let is_did = bytes.len() > 4
+        && bytes[..4].eq_ignore_ascii_case(b"did:")
+        && bytes[4..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'%' | b'-'));
+    let is_name = bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-'));
+    is_did || is_name
+}
+
+fn has_whitespace(part: &str) -> bool {
+    part.bytes().any(|b| matches!(b, b' ' | 0x09..=0x0D))
+}
+
+fn scan_after_protocol(rest: &str) -> Option<[&str; 4]> {
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, tail) = rest.split_at(host_end);
+    let path_end = match tail.starts_with('/') {
+        true => tail.find(['?', '#']).unwrap_or(tail.len()),
+        false => 0,
+    };
+    let (path, tail) = tail.split_at(path_end);
+    let query_end = match tail.starts_with('?') {
+        true => tail.find('#').unwrap_or(tail.len()),
+        false => 0,
+    };
+    let (query, hash) = tail.split_at(query_end);
+    let is_match = is_host(host)
+        && query.len() != 1
+        && hash.len() != 1
+        && !has_whitespace(path)
+        && !has_whitespace(query)
+        && !has_whitespace(hash);
+    is_match.then_some([host, path, query, hash])
+}
+
+/// Matches ASCII input exactly as `public_uri_regex` does, without running the regex.
+fn scan_public_uri(input: &str) -> Option<[&str; 5]> {
+    input
+        .get(..PUBLIC_URI_PREFIX.len())
+        .filter(|protocol| protocol.eq_ignore_ascii_case(PUBLIC_URI_PREFIX))
+        .and_then(|protocol| {
+            scan_after_protocol(&input[PUBLIC_URI_PREFIX.len()..])
+                .map(|[host, path, query, hash]| [protocol, host, path, query, hash])
+        })
+        .or_else(|| {
+            scan_after_protocol(input)
+                .map(|[host, path, query, hash]| ["", host, path, query, hash])
+        })
+}
+
+fn public_uri_groups(input: &str) -> Option<[&str; 5]> {
+    if input.is_ascii() {
+        scan_public_uri(input)
+    } else {
+        public_uri_regex(input).and_then(|groups| groups.try_into().ok())
+    }
+}
+
+pub fn atp_uri_regex(input: &str) -> Option<Vec<&str>> {
+    public_uri_groups(input).map(|groups| groups.to_vec())
 }
 
 pub fn space_uri_regex(input: &str) -> Option<Vec<&str>> {
@@ -177,7 +246,7 @@ impl AtUri {
         if self.is_space {
             format!("{SPACE_URI_PREFIX}{}", self.host)
         } else {
-            format!("at://{}", self.host)
+            format!("{PUBLIC_URI_PREFIX}{}", self.host)
         }
     }
 
@@ -236,10 +305,11 @@ impl AtUri {
         if self.is_space {
             return self.space_segment(3, is_valid_nsid).unwrap_or_default();
         }
-        match &self.pathname.split("/").collect::<Vec<&str>>().get(1) {
-            Some(collection) => collection.to_string(),
-            None => "".to_string(),
-        }
+        self.pathname
+            .split('/')
+            .nth(1)
+            .unwrap_or_default()
+            .to_string()
     }
 
     pub fn set_collection(&mut self, v: String) -> Result<()> {
@@ -269,10 +339,11 @@ impl AtUri {
                 .space_segment(4, |rkey| is_valid_record_key(rkey))
                 .unwrap_or_default();
         }
-        match &self.pathname.split("/").collect::<Vec<&str>>().get(2) {
-            Some(rkey) => rkey.to_string(),
-            None => "".to_string(),
-        }
+        self.pathname
+            .split('/')
+            .nth(2)
+            .unwrap_or_default()
+            .to_string()
     }
 
     pub fn set_rkey(&mut self, v: String) -> Result<()> {
@@ -299,116 +370,79 @@ impl AtUri {
         Ok(())
     }
 
-    fn fmt_space(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut path = self.pathname.trim_end_matches('/').to_string();
-        if !path.is_empty() && !path.starts_with('/') {
-            path = format!("/{path}");
-        }
-        let qs = match self.get_search() {
-            Ok(Some(search)) if !search.is_empty() => format!("?{search}"),
-            _ => String::new(),
-        };
-        let hash = match self.hash.as_str() {
-            "" | "#" => String::new(),
-            hash if hash.starts_with('#') => hash.to_string(),
-            hash => format!("#{hash}"),
-        };
-        write!(f, "{}{path}{qs}{hash}", self.get_origin())
-    }
-
     pub fn get_href(&self) -> String {
         self.to_string()
     }
 }
 
+fn query_pairs(query: &str) -> Result<Vec<(String, String)>> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = Url::parse(&format!("http://example.com{query}"))?;
+    Ok(url
+        .query_pairs()
+        .map(|pair| (pair.0.to_string(), pair.1.to_string()))
+        .collect())
+}
+
 pub fn parse(str: &str) -> Result<Option<ParsedOutput>> {
     let is_space = str.starts_with(SPACE_URI_PREFIX);
-    let matches = if is_space {
-        space_uri_regex(str)
+    let groups = if is_space {
+        space_uri_regex(str).and_then(|groups| groups.try_into().ok())
     } else {
-        atp_uri_regex(str)
+        public_uri_groups(str)
     };
-    match matches {
-        None => Ok(None),
-        Some(matches) => {
-            // The query string we want to parse
-            // e.g. `?q=URLUtils.searchParams&topic=api`
-            let query_string = matches[3];
-            // Create a dummy base URL and append the query string
-            let dummy_url = format!("http://example.com{}", query_string);
-            // Parse the URL
-            let url = Url::parse(&dummy_url)?;
-            let query_pairs: Vec<(String, String)> = url
-                .query_pairs()
-                .map(|pair| (pair.0.to_string(), pair.1.to_string()))
-                .collect();
-            Ok(Some(ParsedOutput {
-                hash: matches[4].to_string(),
-                host: matches[1].to_string(),
-                pathname: matches[2].to_string(),
-                search_params: query_pairs,
-                is_space,
-            }))
-        }
-    }
+    let Some([_, host, pathname, query, hash]) = groups else {
+        return Ok(None);
+    };
+    Ok(Some(ParsedOutput {
+        hash: hash.to_string(),
+        host: host.to_string(),
+        pathname: pathname.to_string(),
+        search_params: query_pairs(query)?,
+        is_space,
+    }))
 }
 
 pub fn parse_relative(str: &str) -> Result<Option<ParsedRelativeOutput>> {
-    match relative_regex(str) {
-        None => Ok(None),
-        Some(matches) => {
-            // The query string we want to parse
-            // e.g. `?q=URLUtils.searchParams&topic=api`
-            let query_string = matches[1];
-            // Create a dummy base URL and append the query string
-            let dummy_url = format!("http://example.com{}", query_string);
-            // Parse the URL
-            let url = Url::parse(&dummy_url)?;
-            let query_pairs: Vec<(String, String)> = url
-                .query_pairs()
-                .map(|pair| (pair.0.to_string(), pair.1.to_string()))
-                .collect();
-            Ok(Some(ParsedRelativeOutput {
-                hash: matches[2].to_string(),
-                pathname: matches[0].to_string(),
-                search_params: query_pairs,
-            }))
-        }
-    }
+    let Some(matches) = relative_regex(str) else {
+        return Ok(None);
+    };
+    Ok(Some(ParsedRelativeOutput {
+        hash: matches[2].to_string(),
+        pathname: matches[0].to_string(),
+        search_params: query_pairs(matches[1])?,
+    }))
 }
 
 impl Display for AtUri {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.is_space {
-            return self.fmt_space(f);
+        let (prefix, path, hash) = if self.is_space {
+            let hash = if self.hash == "#" { "" } else { &self.hash };
+            (SPACE_URI_PREFIX, self.pathname.trim_end_matches('/'), hash)
+        } else {
+            (
+                PUBLIC_URI_PREFIX,
+                self.pathname.as_str(),
+                self.hash.as_str(),
+            )
+        };
+        f.write_str(prefix)?;
+        f.write_str(&self.host)?;
+        if !(path.starts_with('/') || self.is_space && path.is_empty()) {
+            f.write_str("/")?;
         }
-        let mut path = match self.pathname.is_empty() {
-            true => "/".to_string(),
-            false => self.pathname.clone(),
-        };
-        if !path.starts_with("/") {
-            path = format!("/{path}");
+        f.write_str(path)?;
+        if !self.search_params.is_empty() {
+            if let Ok(Some(search)) = self.get_search() {
+                write!(f, "?{search}")?;
+            }
         }
-        let qs = match self.get_search() {
-            Ok(Some(search_params))
-                if !search_params.starts_with("?") && !search_params.is_empty() =>
-            {
-                format!("?{search_params}")
-            }
-            Ok(Some(search_params)) => search_params,
-            _ => "".to_string(),
-        };
-        let hash = match self.hash.is_empty() {
-            true => self.hash.clone(),
-            false => {
-                if self.hash.starts_with("#") {
-                    self.hash.to_string()
-                } else {
-                    format!("#{}", self.hash)
-                }
-            }
-        };
-        write!(f, "at://{}{}{}{}", self.host, path, qs, hash)
+        if !hash.is_empty() && !hash.starts_with('#') {
+            f.write_str("#")?;
+        }
+        f.write_str(hash)
     }
 }
 
@@ -1220,5 +1254,87 @@ mod space_tests {
         assert!(space_ref
             .record_uri("did:plc:user1", "com.atproto.feed.post", "..")
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod scanner_tests {
+    use super::*;
+
+    const TOKENS: [&str; 22] = [
+        "at://",
+        "AT://",
+        "at:",
+        "did:",
+        "DID:plc:abc",
+        "did:web:a_b%3A1",
+        "foo.com",
+        "a",
+        "Z9",
+        ".",
+        "_",
+        "%",
+        "-",
+        ":",
+        "/",
+        "?",
+        "#",
+        " ",
+        "\t",
+        "\u{b}",
+        "x=y",
+        "path",
+    ];
+
+    fn sequences(length: usize) -> Vec<String> {
+        (0..length).fold(vec![String::new()], |prefixes, _| {
+            prefixes
+                .iter()
+                .flat_map(|prefix| TOKENS.iter().map(move |token| format!("{prefix}{token}")))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn scanner_matches_the_regex_on_ascii_input() {
+        let inputs: Vec<String> = (0..=4).flat_map(sequences).collect();
+        assert_eq!(inputs.len(), 245_411);
+        let mismatches: Vec<&String> = inputs
+            .iter()
+            .filter(|input| {
+                scan_public_uri(input).map(|groups| groups.to_vec()) != public_uri_regex(input)
+            })
+            .collect();
+        assert_eq!(mismatches, Vec::<&String>::new());
+        let matched = inputs
+            .iter()
+            .filter(|input| scan_public_uri(input).is_some())
+            .count();
+        assert_eq!(matched, 50_989);
+    }
+
+    #[test]
+    fn rejects_a_relative_path_without_a_leading_slash() {
+        let base = Some("at://foo.com".to_string());
+        assert!(AtUri::new("bar".to_string(), base.clone()).is_err());
+        assert_eq!(
+            AtUri::new("/bar".to_string(), base).unwrap().to_string(),
+            "at://foo.com/bar"
+        );
+    }
+
+    #[test]
+    fn non_ascii_input_is_matched_by_the_regex() {
+        assert_eq!(
+            atp_uri_regex("at://foo.com/caf\u{e9}"),
+            Some(vec!["at://", "foo.com", "/caf\u{e9}", "", ""])
+        );
+        assert_eq!(atp_uri_regex("caf\u{e9}.com"), None);
+        assert_eq!(
+            atp_uri_regex("at://foo.com/a?b=c#d"),
+            Some(vec!["at://", "foo.com", "/a", "?b=c", "#d"])
+        );
+        let uri = AtUri::new("at://foo.com/caf\u{e9}".to_string(), None).unwrap();
+        assert_eq!(uri.pathname, "/caf\u{e9}");
     }
 }
