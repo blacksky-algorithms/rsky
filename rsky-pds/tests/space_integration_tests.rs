@@ -2485,3 +2485,1114 @@ async fn missing_key_material_is_an_internal_error() {
     .await;
     assert_eq!(status, Status::InternalServerError);
 }
+
+// ---------------------------------------------------------------------------
+// Account migration: exportSpaceMeta, importSpaceMeta, importRepo, and the
+// inbound notifyCredentialRevoked.
+// ---------------------------------------------------------------------------
+
+/// A read handle on a local account's store, for seeding and inspecting
+/// state the XRPC surface does not expose directly.
+async fn store_reader(client: &Client, did: &str) -> rsky_pds::actor_store::ActorStoreReader {
+    client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .read(
+            did.to_string(),
+            client
+                .rocket()
+                .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+                .unwrap()
+                .blobstore(did.to_string()),
+        )
+        .await
+        .unwrap()
+}
+
+/// GET an archive-serving method, optionally asking for a content type.
+async fn get_bytes(
+    client: &Client,
+    path: &str,
+    token: &str,
+    accept: Option<&str>,
+) -> (Status, Vec<u8>) {
+    let mut request = client.get(path);
+    if let Some(accept) = accept {
+        request = request.header(Header::new("accept", accept.to_string()));
+    }
+    for header in auth_headers(client, "GET", path, token) {
+        request = request.header(header);
+    }
+    let response = request.dispatch().await;
+    let status = response.status();
+    (status, response.into_bytes().await.unwrap_or_default())
+}
+
+/// POST an archive body to an import method.
+async fn post_bytes(client: &Client, path: &str, token: &str, body: Vec<u8>) -> (Status, Value) {
+    let mut request = client.post(path).header(ContentType::Binary);
+    for header in auth_headers(client, "POST", path, token) {
+        request = request.header(header);
+    }
+    let response = request.body(body).dispatch().await;
+    let status = response.status();
+    let body = response.into_json::<Value>().await.unwrap_or(Value::Null);
+    (status, body)
+}
+
+fn drisl(value: Value) -> Vec<u8> {
+    rsky_space::star::Drisl::from_json(&value)
+        .unwrap()
+        .encode_to_vec()
+}
+
+/// A space meta archive whose metadata names `space` (or nothing), holding
+/// `pairs` verbatim -- which lets a test hand the server malformed bodies.
+fn meta_archive(space: Option<&str>, pairs: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
+    let mut metadata = json!({"$type": rsky_space::star::PROFILE_SPACE_META, "ver": 1});
+    if let Some(space) = space {
+        metadata["space"] = json!(space);
+    }
+    let pairs: Vec<(String, Vec<u8>)> = pairs
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect();
+    rsky_space::star::encode_star(
+        &rsky_space::star::Drisl::from_json(&metadata).unwrap(),
+        &pairs,
+    )
+}
+
+fn memberspace_policy() -> Vec<u8> {
+    drisl(json!({"$type": "com.atproto.memberspace.policy"}))
+}
+
+const WRITER_BYTES_DID: &str = "did:plc:writerbytesccccccccccccc";
+const WRITER_STR_DID: &str = "did:plc:writerstrddddddddddddddd";
+const WRITER_NULL_DID: &str = "did:plc:writernulleeeeeeeeeeeeee";
+
+#[tokio::test]
+async fn space_meta_export_import_round_trip() {
+    use rsky_space::star::{decode_star, Drisl};
+    let s = setup().await;
+    // The writer set's digests take every shape an archive can carry: a
+    // hex digest (exported as bytes), a non-hex legacy value (exported as a
+    // string), and none at all (exported as null).
+    let reader = store_reader(&s.client, AUTHOR_DID).await;
+    let hex_hash = "ab".repeat(32);
+    for (did, hash) in [
+        (WRITER_BYTES_DID, Some(hex_hash.clone())),
+        (WRITER_STR_DID, Some("not-a-hex-digest".to_string())),
+        (WRITER_NULL_DID, None),
+    ] {
+        reader
+            .space
+            .upsert_writer(&s.space, did, "3kwriterrev", hash)
+            .await
+            .unwrap();
+    }
+
+    let (status, archive) = get_bytes(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.exportSpaceMeta?space={}", s.space),
+        &s.author_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    let decoded = decode_star(&archive).unwrap();
+    assert_eq!(
+        decoded.metadata.get("$type"),
+        Some(&Drisl::Str("atproto-space-meta".to_string()))
+    );
+    assert_eq!(decoded.metadata.get("ver"), Some(&Drisl::Int(1)));
+    assert_eq!(
+        decoded.metadata.get("space"),
+        Some(&Drisl::Str(s.space.clone()))
+    );
+    // Policy, member list and writer set, in key order.
+    let keys: Vec<&str> = decoded.pairs.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            format!("com.atproto.memberspace.member/{MEMBER_DID}").as_str(),
+            "policy",
+            format!("writer/{WRITER_BYTES_DID}").as_str(),
+            format!("writer/{WRITER_NULL_DID}").as_str(),
+            format!("writer/{WRITER_STR_DID}").as_str(),
+        ]
+    );
+    let value = |key: &str| -> Drisl {
+        let (_, bytes) = decoded.pairs.iter().find(|(k, _)| k == key).unwrap();
+        Drisl::decode(bytes, &mut 0).unwrap()
+    };
+    assert_eq!(
+        value("policy").to_json()["$type"],
+        "com.atproto.memberspace.policy"
+    );
+    let member = value(&format!("com.atproto.memberspace.member/{MEMBER_DID}")).to_json();
+    assert_eq!(member["read"], true, "{member}");
+    assert_eq!(member["write"], true, "{member}");
+    let writer = value(&format!("writer/{WRITER_BYTES_DID}"));
+    assert_eq!(
+        writer.get("rev"),
+        Some(&Drisl::Str("3kwriterrev".to_string()))
+    );
+    assert_eq!(
+        writer.get("data"),
+        Some(&Drisl::Bytes(hex::decode(&hex_hash).unwrap()))
+    );
+    assert_eq!(
+        value(&format!("writer/{WRITER_STR_DID}")).get("data"),
+        Some(&Drisl::Str("not-a-hex-digest".to_string()))
+    );
+    assert_eq!(
+        value(&format!("writer/{WRITER_NULL_DID}")).get("data"),
+        Some(&Drisl::Null)
+    );
+
+    // The archive restores the space on a fresh host: the definition is
+    // created, and members and writers come back as they were.
+    let (_target_dir, target) = common::get_client().await;
+    let target_token = create_active_account(&target, AUTHOR_DID, "spcmetatarget").await;
+    let import = "/xrpc/com.atproto.space.importSpaceMeta";
+    let (status, body) = post_bytes(&target, import, &target_token, archive.clone()).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let restored = store_reader(&target, AUTHOR_DID).await;
+    let def = restored.space.live_space_def(&s.space).await.unwrap();
+    assert_eq!(def.policy.type_name(), "com.atproto.memberspace.policy");
+    let members = restored
+        .space
+        .list_members(&s.space, 10, None)
+        .await
+        .unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].did, MEMBER_DID);
+    assert!(members[0].read && members[0].write);
+    let mut writers: Vec<(String, Option<String>)> = restored
+        .space
+        .list_writers(&s.space, 10, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.did, row.hash))
+        .collect();
+    writers.sort();
+    assert_eq!(
+        writers,
+        vec![
+            (WRITER_BYTES_DID.to_string(), Some(hex_hash.clone())),
+            (WRITER_NULL_DID.to_string(), None),
+            (
+                WRITER_STR_DID.to_string(),
+                Some("not-a-hex-digest".to_string())
+            ),
+        ]
+    );
+
+    // Importing over an existing definition replaces its state rather than
+    // conflicting: a second archive with no members and no writers clears
+    // both and swaps the policy.
+    let replacement = meta_archive(
+        Some(&s.space),
+        vec![(
+            "policy",
+            drisl(json!({"$type": "com.atproto.personalspace.policy"})),
+        )],
+    );
+    let (status, body) = post_bytes(&target, import, &target_token, replacement).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let def = restored.space.live_space_def(&s.space).await.unwrap();
+    assert_eq!(def.policy.type_name(), "com.atproto.personalspace.policy");
+    assert!(restored
+        .space
+        .list_members(&s.space, 10, None)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(restored
+        .space
+        .list_writers(&s.space, 10, None)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // A space whose policy keeps no member list exports just its policy.
+    let (status, archive) = get_bytes(
+        &target,
+        &format!("/xrpc/com.atproto.space.exportSpaceMeta?space={}", s.space),
+        &target_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    let keys: Vec<String> = decode_star(&archive)
+        .unwrap()
+        .pairs
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(keys, vec!["policy".to_string()]);
+}
+
+#[tokio::test]
+async fn export_space_meta_rejects_bad_requests() {
+    let s = setup().await;
+    let export = |space: &str| format!("/xrpc/com.atproto.space.exportSpaceMeta?space={space}");
+
+    // not a space URI
+    let (status, body) = get_json(&s.client, &export("not-a-space"), &s.author_token).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRequest", "{body}");
+
+    // only the authority may export, even a member with read access
+    let (status, body) = get_json(&s.client, &export(&s.space), &s.member_token).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "NotSpaceOwner", "{body}");
+
+    // a space the authority never created
+    let missing = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/missing");
+    let (status, body) = get_json(&s.client, &export(&missing), &s.author_token).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "SpaceNotFound", "{body}");
+
+    // a deleted space is not exported
+    let (status, _) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": s.space}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    let (status, body) = get_json(&s.client, &export(&s.space), &s.author_token).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "SpaceDeleted", "{body}");
+
+    // no session at all
+    let response = s.client.get(export(&s.space)).dispatch().await;
+    assert_ne!(response.status(), Status::Ok);
+}
+
+#[tokio::test]
+async fn import_space_meta_rejects_malformed_archives() {
+    let s = setup().await;
+    let import = "/xrpc/com.atproto.space.importSpaceMeta";
+    let space = s.space.as_str();
+    let member_key = format!("com.atproto.memberspace.member/{MEMBER_DID}");
+    let writer_key = format!("writer/{WRITER_BYTES_DID}");
+    let cases: Vec<(&str, Vec<u8>, &str, &str)> = vec![
+        (
+            "not a STAR archive",
+            b"definitely not an archive".to_vec(),
+            "InvalidRequest",
+            "bad space meta archive",
+        ),
+        (
+            "metadata without a space",
+            meta_archive(None, vec![("policy", memberspace_policy())]),
+            "InvalidRequest",
+            "without a space",
+        ),
+        (
+            "metadata naming something that is not a space",
+            meta_archive(Some("at://nope"), vec![("policy", memberspace_policy())]),
+            "InvalidRequest",
+            "invalid space uri",
+        ),
+        (
+            "a space with another authority",
+            meta_archive(
+                Some(&format!("at://{MEMBER_DID}/space/{SPACE_TYPE}/main")),
+                vec![("policy", memberspace_policy())],
+            ),
+            "NotSpaceOwner",
+            "only the space authority",
+        ),
+        (
+            "a value that is not DRISL",
+            meta_archive(Some(space), vec![("policy", vec![0xff])]),
+            "InvalidRequest",
+            "bad archive value",
+        ),
+        (
+            "an unknown policy",
+            meta_archive(
+                Some(space),
+                vec![("policy", drisl(json!({"$type": "com.example.nopolicy"})))],
+            ),
+            "UnsupportedPolicy",
+            "",
+        ),
+        (
+            "a member key that is not a DID",
+            meta_archive(
+                Some(space),
+                vec![
+                    (
+                        "com.atproto.memberspace.member/alice",
+                        drisl(json!({"read": true, "write": true})),
+                    ),
+                    ("policy", memberspace_policy()),
+                ],
+            ),
+            "InvalidRequest",
+            "malformed member key",
+        ),
+        (
+            "a member without its write flag",
+            meta_archive(
+                Some(space),
+                vec![
+                    (member_key.as_str(), drisl(json!({"read": true}))),
+                    ("policy", memberspace_policy()),
+                ],
+            ),
+            "InvalidRequest",
+            "malformed member value",
+        ),
+        (
+            "a writer key that is not a DID",
+            meta_archive(
+                Some(space),
+                vec![
+                    ("policy", memberspace_policy()),
+                    ("writer/bob", drisl(json!({"rev": "3k"}))),
+                ],
+            ),
+            "InvalidRequest",
+            "malformed writer key",
+        ),
+        (
+            "a writer without a rev",
+            meta_archive(
+                Some(space),
+                vec![
+                    ("policy", memberspace_policy()),
+                    (writer_key.as_str(), drisl(json!({"data": null}))),
+                ],
+            ),
+            "InvalidRequest",
+            "malformed writer value",
+        ),
+        (
+            "state this host does not implement",
+            meta_archive(
+                Some(space),
+                vec![
+                    ("com.example.unknown/thing", drisl(json!({}))),
+                    ("policy", memberspace_policy()),
+                ],
+            ),
+            "UnsupportedPolicy",
+            "unrecognized policy state key",
+        ),
+        (
+            "no policy",
+            meta_archive(
+                Some(space),
+                vec![(
+                    member_key.as_str(),
+                    drisl(json!({"read": true, "write": true})),
+                )],
+            ),
+            "InvalidRequest",
+            "without a policy",
+        ),
+    ];
+    for (case, archive, error, message) in cases {
+        let (status, body) = post_bytes(&s.client, import, &s.author_token, archive).await;
+        assert_eq!(status, Status::BadRequest, "{case}: {body}");
+        assert_eq!(body["error"], error, "{case}: {body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(message),
+            "{case}: {body}"
+        );
+    }
+
+    // None of the rejected archives touched the stored state.
+    let reader = store_reader(&s.client, AUTHOR_DID).await;
+    let def = reader.space.live_space_def(&s.space).await.unwrap();
+    assert_eq!(def.policy.type_name(), "com.atproto.memberspace.policy");
+    let members = reader.space.list_members(&s.space, 10, None).await.unwrap();
+    assert_eq!(members.len(), 1);
+
+    // no session at all
+    let response = s
+        .client
+        .post(import)
+        .header(ContentType::Binary)
+        .body(meta_archive(
+            Some(space),
+            vec![("policy", memberspace_policy())],
+        ))
+        .dispatch()
+        .await;
+    assert_ne!(response.status(), Status::Ok);
+}
+
+/// The STAR archive of `records` as `getRepo` would serve it, minus the
+/// commit digest unless one is given.
+fn repo_archive(
+    space: Option<&str>,
+    repo: &str,
+    data: Option<Vec<u8>>,
+    records: Vec<(&str, Vec<u8>)>,
+) -> Vec<u8> {
+    let mut metadata = vec![
+        (
+            "$type".to_string(),
+            rsky_space::star::Drisl::Str(rsky_space::star::PROFILE_SPACE_REPO.to_string()),
+        ),
+        (
+            "repo".to_string(),
+            rsky_space::star::Drisl::Str(repo.to_string()),
+        ),
+    ];
+    if let Some(space) = space {
+        metadata.push((
+            "space".to_string(),
+            rsky_space::star::Drisl::Str(space.to_string()),
+        ));
+    }
+    if let Some(data) = data {
+        metadata.push(("data".to_string(), rsky_space::star::Drisl::Bytes(data)));
+    }
+    let records: Vec<(String, Vec<u8>)> = records
+        .into_iter()
+        .map(|(path, value)| (path.to_string(), value))
+        .collect();
+    rsky_space::star::encode_star(&rsky_space::star::Drisl::Map(metadata), &records)
+}
+
+fn post_record(text: &str) -> Vec<u8> {
+    drisl(json!({"$type": COLLECTION, "text": text}))
+}
+
+async fn list_rkeys(client: &Client, space: &str, repo: &str, token: &str) -> Vec<String> {
+    let (status, body) = get_json(
+        client,
+        &format!("/xrpc/com.atproto.space.listRecords?space={space}&repo={repo}"),
+        token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    body["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["rkey"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn import_repo_restores_star_and_car_archives() {
+    let s = setup().await;
+    create_post(&s, "3kfirst", "hello space").await;
+    create_post(&s, "3ksecond", "more").await;
+    let get_repo = format!(
+        "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
+        s.space
+    );
+    let (status, star) = get_bytes(&s.client, &get_repo, &s.author_token, None).await;
+    assert_eq!(status, Status::Ok);
+    let (status, car) = get_bytes(
+        &s.client,
+        &get_repo,
+        &s.author_token,
+        Some("application/vnd.ipld.car"),
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    let (status, meta) = get_bytes(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.exportSpaceMeta?space={}", s.space),
+        &s.author_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+
+    // Migrate to a fresh host: the authority's repo needs its space first.
+    let (_target_dir, target) = common::get_client().await;
+    let token = create_active_account(&target, AUTHOR_DID, "spcrepotarget").await;
+    let import = "/xrpc/com.atproto.space.importRepo";
+    let (status, body) = post_bytes(&target, import, &token, star.clone()).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "SpaceNotFound", "{body}");
+    let (status, body) = post_bytes(
+        &target,
+        "/xrpc/com.atproto.space.importSpaceMeta",
+        &token,
+        meta,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    // The STAR archive restores every record, its digest checked against
+    // the archive's commit.
+    let (status, body) = post_bytes(&target, import, &token, star).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        list_rkeys(&target, &s.space, AUTHOR_DID, &token).await,
+        vec!["3kfirst", "3ksecond"]
+    );
+
+    // An import replaces what the host holds: a one-record archive leaves
+    // one record behind.
+    let (status, body) = post_bytes(
+        &target,
+        import,
+        &token,
+        repo_archive(
+            Some(&s.space),
+            AUTHOR_DID,
+            None,
+            vec![(&format!("{COLLECTION}/3konly"), post_record("only"))],
+        ),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        list_rkeys(&target, &s.space, AUTHOR_DID, &token).await,
+        vec!["3konly"]
+    );
+
+    // The CAR stream names neither space nor repo: the space comes from the
+    // query and the repo is the caller's.
+    let (status, body) = post_bytes(&target, import, &token, car.clone()).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("a space is required"),
+        "{body}"
+    );
+    let (status, body) =
+        post_bytes(&target, &format!("{import}?space={}", s.space), &token, car).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        list_rkeys(&target, &s.space, AUTHOR_DID, &token).await,
+        vec!["3kfirst", "3ksecond"]
+    );
+
+    // A member's repo in a space anchored elsewhere needs no local space
+    // definition: only the space's authority must import the meta first.
+    let member_token = create_active_account(&target, MEMBER_DID, "spcrepomember").await;
+    let (status, body) = post_bytes(
+        &target,
+        import,
+        &member_token,
+        repo_archive(
+            Some(&s.space),
+            MEMBER_DID,
+            None,
+            vec![(
+                &format!("{COLLECTION}/3kmember"),
+                post_record("from a member"),
+            )],
+        ),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let member_reader = store_reader(&target, MEMBER_DID).await;
+    let space_id = rsky_space::space_id::SpaceId::parse(&s.space).unwrap();
+    assert!(member_reader
+        .space
+        .get_space_def(&space_id.uri())
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn import_repo_rejects_malformed_archives() {
+    let s = setup().await;
+    let import = "/xrpc/com.atproto.space.importRepo";
+    let space = s.space.as_str();
+    let record_path = format!("{COLLECTION}/3kone");
+    let cases: Vec<(&str, String, Vec<u8>, &str)> = vec![
+        (
+            "a STAR archive that does not parse",
+            import.to_string(),
+            [rsky_space::star::STAR_MAGIC.as_slice(), &[0xff, 0xff]].concat(),
+            "bad repo archive",
+        ),
+        (
+            "a record path without a collection",
+            import.to_string(),
+            repo_archive(
+                Some(space),
+                AUTHOR_DID,
+                None,
+                vec![("norkey", post_record("x"))],
+            ),
+            "bad record path",
+        ),
+        (
+            "record bytes that are not DRISL",
+            import.to_string(),
+            repo_archive(
+                Some(space),
+                AUTHOR_DID,
+                None,
+                vec![(&record_path, vec![0xff])],
+            ),
+            "bad record bytes",
+        ),
+        (
+            "a STAR archive without a space",
+            import.to_string(),
+            repo_archive(
+                None,
+                AUTHOR_DID,
+                None,
+                vec![(&record_path, post_record("x"))],
+            ),
+            "a space is required",
+        ),
+        (
+            "a space that does not parse",
+            import.to_string(),
+            repo_archive(
+                Some("at://nope"),
+                AUTHOR_DID,
+                None,
+                vec![(&record_path, post_record("x"))],
+            ),
+            "invalid space uri",
+        ),
+        (
+            "someone else's repo",
+            import.to_string(),
+            repo_archive(
+                Some(space),
+                MEMBER_DID,
+                None,
+                vec![(&record_path, post_record("x"))],
+            ),
+            "repo must equal the authenticated subject",
+        ),
+        (
+            "a digest that does not match the records",
+            import.to_string(),
+            repo_archive(
+                Some(space),
+                AUTHOR_DID,
+                Some(vec![0u8; 32]),
+                vec![(&record_path, post_record("x"))],
+            ),
+            "digest does not match",
+        ),
+        (
+            "neither STAR nor CAR",
+            format!("{import}?space={space}"),
+            b"definitely not an archive".to_vec(),
+            "bad repo archive",
+        ),
+    ];
+    for (case, path, archive, message) in cases {
+        let (status, body) = post_bytes(&s.client, &path, &s.author_token, archive).await;
+        assert_eq!(status, Status::BadRequest, "{case}: {body}");
+        assert_eq!(body["error"], "InvalidRequest", "{case}: {body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(message),
+            "{case}: {body}"
+        );
+    }
+
+    // A CAR whose blocks are cut short is rejected before anything is
+    // replaced.
+    create_post(&s, "3kkept", "kept").await;
+    let get_repo = format!("/xrpc/com.atproto.space.getRepo?space={space}&repo={AUTHOR_DID}");
+    let (_, car) = get_bytes(
+        &s.client,
+        &get_repo,
+        &s.author_token,
+        Some("application/vnd.ipld.car"),
+    )
+    .await;
+    let (status, body) = post_bytes(
+        &s.client,
+        &format!("{import}?space={space}"),
+        &s.author_token,
+        car[..car.len() - 8].to_vec(),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(
+        list_rkeys(&s.client, space, AUTHOR_DID, &s.author_token).await,
+        vec!["3kkept"]
+    );
+
+    // no session at all
+    let response = s
+        .client
+        .post(import)
+        .header(ContentType::Binary)
+        .body(repo_archive(Some(space), AUTHOR_DID, None, vec![]))
+        .dispatch()
+        .await;
+    assert_ne!(response.status(), Status::Ok);
+}
+
+const NOTIFY_CREDENTIAL_REVOKED: &str = "/xrpc/com.atproto.space.notifyCredentialRevoked";
+
+#[tokio::test]
+async fn notify_credential_revoked_rejects_revoked_credentials() {
+    let s = setup().await;
+    create_post(&s, "3kfirst", "hello").await;
+    let credential = mint_credential(&s).await;
+    let jti = credential_claims(&credential)["jti"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let get_record = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kfirst",
+        s.space
+    );
+    let (status, body) = get_json(&s.client, &get_record, &credential).await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    // The authority tells its own repo host (itself) the credential is
+    // revoked: the credential no longer reads the repo.
+    let author_keypair = actor_keypair(&s.client, AUTHOR_DID).await;
+    let token = mint_space_service_token(
+        &author_keypair,
+        AUTHOR_DID,
+        AUTHOR_DID,
+        rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &token,
+        json!({"space": s.space, "credentials": [jti]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let (status, _) = get_json(&s.client, &get_record, &credential).await;
+    assert_ne!(status, Status::Ok);
+    let author = store_reader(&s.client, AUTHOR_DID).await;
+    assert!(author
+        .space
+        .credential_revoked(&s.space, &jti)
+        .await
+        .unwrap());
+
+    // Addressed to a member's repo on the same host, the revocation lands
+    // on the member's store and on the authority's.
+    let token = mint_space_service_token(
+        &author_keypair,
+        AUTHOR_DID,
+        MEMBER_DID,
+        rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &token,
+        json!({"space": s.space, "credentials": ["jti-for-member"]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let member = store_reader(&s.client, MEMBER_DID).await;
+    assert!(member
+        .space
+        .credential_revoked(&s.space, "jti-for-member")
+        .await
+        .unwrap());
+    assert!(author
+        .space
+        .credential_revoked(&s.space, "jti-for-member")
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn notify_credential_revoked_rejects_bad_requests() {
+    use rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM;
+    let s = setup().await;
+    let author_keypair = actor_keypair(&s.client, AUTHOR_DID).await;
+    let valid = mint_space_service_token(
+        &author_keypair,
+        AUTHOR_DID,
+        AUTHOR_DID,
+        NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+
+    // No bearer token: the request is refused. (Which status it is refused
+    // with is pinned by `notify_credential_revoked_without_a_token_is_unauthorized`.)
+    let response = s
+        .client
+        .post(NOTIFY_CREDENTIAL_REVOKED)
+        .header(ContentType::JSON)
+        .body(json!({"space": s.space, "credentials": ["a"]}).to_string())
+        .dispatch()
+        .await;
+    assert_ne!(response.status(), Status::Ok);
+
+    // not a space URI
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &valid,
+        json!({"space": "not-a-space", "credentials": ["a"]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRequest", "{body}");
+
+    // between 1 and 100 jtis
+    let too_many: Vec<String> = (0..101).map(|n| format!("jti-{n}")).collect();
+    for credentials in [json!([]), json!(too_many)] {
+        let (status, body) = post_json(
+            &s.client,
+            NOTIFY_CREDENTIAL_REVOKED,
+            &valid,
+            json!({"space": s.space, "credentials": credentials}),
+        )
+        .await;
+        assert_eq!(status, Status::BadRequest, "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("1 to 100"),
+            "{body}"
+        );
+    }
+
+    // a token that is not a service JWT, or is for another method
+    let wrong_lxm =
+        mint_space_service_token(&author_keypair, AUTHOR_DID, AUTHOR_DID, NOTIFY_WRITE_LXM)
+            .unwrap();
+    for token in ["garbage", wrong_lxm.as_str()] {
+        let (status, _) = post_json(
+            &s.client,
+            NOTIFY_CREDENTIAL_REVOKED,
+            token,
+            json!({"space": s.space, "credentials": ["a"]}),
+        )
+        .await;
+        assert_ne!(status, Status::Ok);
+    }
+
+    // a validly signed token from someone other than the space's authority
+    let member_keypair = actor_keypair(&s.client, MEMBER_DID).await;
+    let not_authority = mint_space_service_token(
+        &member_keypair,
+        MEMBER_DID,
+        AUTHOR_DID,
+        NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &not_authority,
+        json!({"space": s.space, "credentials": ["a"]}),
+    )
+    .await;
+    assert_ne!(status, Status::Ok, "{body}");
+    assert_eq!(body["error"], "InvalidToken", "{body}");
+
+    // none of the rejected requests recorded anything
+    let author = store_reader(&s.client, AUTHOR_DID).await;
+    assert!(!author
+        .space
+        .credential_revoked(&s.space, "a")
+        .await
+        .unwrap());
+}
+
+/// The bearer-token guard answers a missing token with 401, but unlike
+/// notifyWrite's guard it never records its `ApiError` in the request's local
+/// cache, so the default catcher has nothing to render and answers 500
+/// `InternalServerError` instead.
+#[tokio::test]
+#[ignore = "bug: notify_credential_revoked.rs BearerToken guard does not cache its ApiError, so a missing token is a 500 instead of a 401 AuthenticationRequired"]
+async fn notify_credential_revoked_without_a_token_is_unauthorized() {
+    let s = setup().await;
+    let response = s
+        .client
+        .post(NOTIFY_CREDENTIAL_REVOKED)
+        .header(ContentType::JSON)
+        .body(json!({"space": s.space, "credentials": ["a"]}).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Unauthorized);
+    let body: Value = response.into_json().await.unwrap();
+    assert_eq!(body["error"], "AuthenticationRequired", "{body}");
+}
+
+/// A repo CAR in the shape `getRepo` serves, over arbitrary `(path, block)`
+/// entries. Its commit carries the index digest but no real signature:
+/// `importRepo` takes the caller's own repo on the session's word, so only
+/// the digest is checked.
+async fn crafted_car(entries: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
+    use rsky_space::car::{cid_for_block, repo_car_bytes};
+    let mut index = std::collections::BTreeMap::new();
+    let mut blocks = std::collections::HashMap::new();
+    let mut lthash = rsky_space::lthash::LtHash::new();
+    for (path, bytes) in entries {
+        let cid = cid_for_block(0x71, &bytes);
+        lthash.add(&format!("{path}/{cid}"));
+        index.insert(path.to_string(), cid);
+        blocks.insert(cid, bytes);
+    }
+    let commit = rsky_space::types::SignedCommit {
+        ver: 1,
+        hash: serde_bytes::ByteBuf::from(lthash.hash().to_vec()),
+        ikm: serde_bytes::ByteBuf::from(vec![0u8; 32]),
+        sig: serde_bytes::ByteBuf::from(vec![0u8; 64]),
+        mac: serde_bytes::ByteBuf::from(vec![0u8; 32]),
+        rev: "3kcraftedrev".to_string(),
+    };
+    repo_car_bytes(&commit, &index, |cid| blocks.get(cid).cloned())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn import_repo_rejects_malformed_car_records() {
+    let s = setup().await;
+    create_post(&s, "3kkept", "kept").await;
+    let import = format!("/xrpc/com.atproto.space.importRepo?space={}", s.space);
+
+    // The CAR is internally consistent, but its index names a record path
+    // with no collection.
+    let car = crafted_car(vec![("norkey", post_record("x"))]).await;
+    let (status, body) = post_bytes(&s.client, &import, &s.author_token, car).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("bad record path"),
+        "{body}"
+    );
+
+    // A record block whose CID matches but whose bytes are not DAG-CBOR is
+    // refused. (Which status it is refused with is pinned by
+    // `import_repo_answers_undecodable_car_records_as_a_client_error`.)
+    let car = crafted_car(vec![(&format!("{COLLECTION}/3kbad"), vec![0xff])]).await;
+    let (status, body) = post_bytes(&s.client, &import, &s.author_token, car).await;
+    assert_ne!(status, Status::Ok, "{body}");
+    // Neither import replaced what the host holds.
+    assert_eq!(
+        list_rkeys(&s.client, &s.space, AUTHOR_DID, &s.author_token).await,
+        vec!["3kkept"]
+    );
+}
+
+/// The STAR form of the same archive answers `InvalidRequest` ("bad record
+/// bytes"); the CAR form maps the decode failure to `RuntimeError`, a 500 that
+/// reads as a server fault and invites a migration tool to retry forever.
+#[tokio::test]
+#[ignore = "bug: import_repo.rs:100 maps an undecodable CAR record to a 500 RuntimeError instead of 400 InvalidRequest"]
+async fn import_repo_answers_undecodable_car_records_as_a_client_error() {
+    let s = setup().await;
+    let import = format!("/xrpc/com.atproto.space.importRepo?space={}", s.space);
+    let car = crafted_car(vec![(&format!("{COLLECTION}/3kbad"), vec![0xff])]).await;
+    let (status, body) = post_bytes(&s.client, &import, &s.author_token, car).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRequest", "{body}");
+}
+
+#[tokio::test]
+async fn space_methods_report_a_missing_actor_store() {
+    use rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM;
+    let s = setup().await;
+    create_post(&s, "3kfirst", "hello").await;
+    let get_repo = format!(
+        "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
+        s.space
+    );
+    let (_, star) = get_bytes(&s.client, &get_repo, &s.author_token, None).await;
+    let export = format!("/xrpc/com.atproto.space.exportSpaceMeta?space={}", s.space);
+    let (_, meta) = get_bytes(&s.client, &export, &s.author_token, None).await;
+    let actor_store = s.client.rocket().state::<ActorStore>().unwrap();
+
+    // The member's store is present on disk but cannot be opened: the
+    // revocation addressed to it has nowhere to land.
+    actor_store.unlink(MEMBER_DID).await.unwrap();
+    let location = actor_store.get_location(MEMBER_DID).unwrap();
+    std::fs::create_dir_all(&location.directory).unwrap();
+    std::fs::write(&location.db_location, b"").unwrap();
+    let token = mint_space_service_token(
+        &actor_keypair(&s.client, AUTHOR_DID).await,
+        AUTHOR_DID,
+        MEMBER_DID,
+        NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &token,
+        json!({"space": s.space, "credentials": ["a"]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "RepoNotFound", "{body}");
+
+    // The authority's store is gone while its session is still valid.
+    actor_store.unlink(AUTHOR_DID).await.unwrap();
+    let (status, body) = get_json(&s.client, &export, &s.author_token).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "RepoNotFound", "{body}");
+    for (path, archive) in [
+        ("/xrpc/com.atproto.space.importSpaceMeta", meta),
+        ("/xrpc/com.atproto.space.importRepo", star),
+    ] {
+        let (status, body) = post_bytes(&s.client, path, &s.author_token, archive).await;
+        assert_eq!(status, Status::BadRequest, "{path}: {body}");
+        assert_eq!(body["error"], "RepoNotFound", "{path}: {body}");
+    }
+}
+
+/// An upload that ends before its declared `Content-Length` cannot be read.
+/// The local client hands the server the whole body at once, so this speaks
+/// HTTP to a served instance over the same data directory.
+#[tokio::test]
+async fn import_methods_refuse_an_upload_cut_short() {
+    use rocket::tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (dir, client) = common::get_client().await;
+    let token = create_active_account(&client, AUTHOR_DID, "spcshortupload").await;
+    let port = common::serve_in(dir.path()).await;
+    for path in [
+        "/xrpc/com.atproto.space.importSpaceMeta",
+        "/xrpc/com.atproto.space.importRepo",
+    ] {
+        let mut stream = rocket::tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Authorization: Bearer {token}\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Length: 4096\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        // More than the 512 bytes Rocket peeks at before routing, so the
+        // short read surfaces inside the handler rather than in the peek.
+        stream.write_all(&[0u8; 1024]).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response).await;
+        let response = String::from_utf8_lossy(&response);
+        assert!(!response.starts_with("HTTP/1.1 200"), "{path}: {response}");
+    }
+}

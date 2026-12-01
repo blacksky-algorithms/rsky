@@ -223,9 +223,50 @@ pub async fn get_client() -> (TempDir, Client) {
 /// Boots a PDS over an existing data directory, as a restart would.
 #[allow(dead_code)]
 pub async fn get_client_in(dir: &std::path::Path) -> Client {
+    Client::untracked(build_rocket(Some(rocket_config(dir))).await)
+        .await
+        .expect("Valid Rocket instance")
+}
+
+/// Serves a PDS over an existing data directory on a real loopback socket,
+/// for requests the local client cannot make (a body cut short mid-upload).
+/// Returns the port once the server accepts connections; the server runs
+/// until the test's runtime shuts down.
+#[allow(dead_code)]
+pub async fn serve_in(dir: &std::path::Path) -> u16 {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let rocket = build_rocket(Some(rocket_config(dir))).await;
+    let figment = rocket
+        .figment()
+        .clone()
+        .merge(("port", port))
+        .merge(("address", "127.0.0.1"))
+        .merge(("shutdown.ctrlc", false))
+        .merge(("shutdown.signals", Vec::<String>::new()));
+    let rocket = rocket.configure(figment);
+    rocket::tokio::spawn(async move {
+        let _ = rocket.launch().await;
+    });
+    for _ in 0..200 {
+        if rocket::tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            return port;
+        }
+        rocket::tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the PDS never started listening on port {port}");
+}
+
+fn rocket_config(dir: &std::path::Path) -> RocketConfig {
     init_env();
     let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
-    let rocket_cfg = RocketConfig {
+    RocketConfig {
         service_db: Some(ServiceDbConfig {
             account_db_location: path("account.sqlite"),
             sequencer_db_location: path("sequencer.sqlite"),
@@ -237,10 +278,7 @@ pub async fn get_client_in(dir: &std::path::Path) -> Client {
             repair_db_location: path("rsky/repair.sqlite"),
         }),
         actor_store_directory: Some(path("actors")),
-    };
-    Client::untracked(build_rocket(Some(rocket_cfg)).await)
-        .await
-        .expect("Valid Rocket instance")
+    }
 }
 
 /**
