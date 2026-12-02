@@ -17,13 +17,18 @@ use rusqlite::{params, OptionalExtension, Row};
 #[derive(Clone)]
 pub struct PdsOAuthStore {
     db: Db,
+    service_did: String,
     /// Where an account's display name and avatar come from; neither is set without it.
     profiles: Option<Profiles>,
 }
 
 impl PdsOAuthStore {
-    pub fn new(db: Db) -> Self {
-        Self { db, profiles: None }
+    pub fn new(db: Db, service_did: String) -> Self {
+        Self {
+            db,
+            service_did,
+            profiles: None,
+        }
     }
 
     pub fn with_profiles(mut self, profiles: Profiles) -> Self {
@@ -36,12 +41,16 @@ impl PdsOAuthStore {
             Some(profiles) => profiles.shown(&actor.did).await,
             None => Shown::default(),
         };
+        let email_verified = actor.email_confirmed_at.is_some();
         AccountInfo {
             did: actor.did,
-            handle: actor.handle,
-            email: actor.email,
-            email_verified: actor.email_confirmed_at.is_some(),
+            pds: self.service_did.clone(),
             deactivated: actor.deactivated_at.is_some(),
+            locale: None,
+            handle: actor.handle,
+            email_verified: actor.email.as_ref().map(|_| email_verified),
+            email: actor.email,
+            email_auth_factor: None,
             name: shown.name,
             picture: shown.picture,
         }
@@ -959,6 +968,7 @@ mod tests {
     const NOW: u64 = 1_700_000_000;
     const DID: &str = "did:plc:oauthstoretest";
     const HANDLE: &str = "alice.test";
+    const SERVICE_DID: &str = "did:web:pds.test";
 
     async fn test_store() -> (tempfile::TempDir, PdsOAuthStore) {
         init_env();
@@ -983,7 +993,7 @@ mod tests {
             })
             .await
             .unwrap();
-        (dir, PdsOAuthStore::new(db))
+        (dir, PdsOAuthStore::new(db, SERVICE_DID.to_owned()))
     }
 
     fn parameters() -> AuthorizationRequestParameters {
@@ -1236,7 +1246,7 @@ mod tests {
             .unwrap();
         assert_eq!(linked.account.did, DID);
         assert_eq!(linked.account.handle.as_deref(), Some(HANDLE));
-        assert!(!linked.account.email_verified);
+        assert_eq!(linked.account.email_verified, Some(false));
         assert_eq!(linked.device_id, "dev-1");
         assert_eq!(linked.device, updated);
         assert_eq!(linked.created_at, NOW);
@@ -1469,7 +1479,12 @@ mod tests {
             .unwrap();
         assert_eq!(by_handle.did, DID);
         assert!(!by_handle.deactivated);
-        assert!(!by_handle.email_verified);
+        assert_eq!(by_handle.pds, SERVICE_DID);
+        assert_eq!(by_handle.email_verified, Some(false));
+        assert_eq!(
+            (by_handle.locale, by_handle.email_auth_factor),
+            (None, None)
+        );
         let by_email = store
             .authenticate_account("ALICE@example.com", "password123")
             .await
@@ -1549,14 +1564,8 @@ mod tests {
     #[tokio::test]
     async fn email_verification_is_reported() {
         let (_dir, store) = test_store().await;
-        assert!(
-            !store
-                .get_account(DID)
-                .await
-                .unwrap()
-                .unwrap()
-                .email_verified
-        );
+        let account = store.get_account(DID).await.unwrap().unwrap();
+        assert_eq!(account.email_verified, Some(false));
         store
             .db
             .run(|conn| {
@@ -1568,13 +1577,16 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(
-            store
-                .get_account(DID)
-                .await
-                .unwrap()
-                .unwrap()
-                .email_verified
-        );
+        let account = store.get_account(DID).await.unwrap().unwrap();
+        assert_eq!(account.email_verified, Some(true));
+
+        // An actor without an email has nothing to verify.
+        store
+            .db
+            .run(|conn| Ok(conn.execute("DELETE FROM account", [])?))
+            .await
+            .unwrap();
+        let account = store.get_account(DID).await.unwrap().unwrap();
+        assert_eq!((account.email, account.email_verified), (None, None));
     }
 }

@@ -582,7 +582,10 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .expect("Failed to open lifecycle database");
 
     let background_queue = BackgroundQueue::default();
-    let oauth_store = account_manager::oauth_store::PdsOAuthStore::new(account_db.clone());
+    let oauth_store = account_manager::oauth_store::PdsOAuthStore::new(
+        account_db.clone(),
+        cfg.service.did.clone(),
+    );
     let account_manager = AccountManager::new(account_db);
     let branding = ui::branding::Branding::from_env(&cfg.service.hostname)
         .expect("the branding environment must parse");

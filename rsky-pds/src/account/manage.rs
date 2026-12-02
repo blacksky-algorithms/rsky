@@ -108,7 +108,7 @@ pub async fn manage_page(
             Ok(found) => found,
             Err(answer) => return answer,
         };
-    let (email, email_confirmed) = (account.email.clone(), account.email_verified);
+    let (email, email_confirmed) = (account.email.clone(), account.email_verified == Some(true));
     let base = manage_href(&account);
     let nav = nav_for(&session, &account, Section::Manage);
     let mut rows = Vec::new();
