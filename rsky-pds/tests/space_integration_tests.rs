@@ -3468,6 +3468,58 @@ async fn a_revoked_credential_from_a_remote_authority_is_refused() {
     }
 }
 
+/// When the host cannot tell whether a credential was revoked, it must not
+/// assume it wasn't: the credential is refused. A revocations table whose
+/// expiry column is gone stands in for a lookup that fails.
+#[tokio::test]
+#[ignore = "bug: a credential is accepted when the revocation lookup fails"]
+async fn a_credential_is_refused_when_the_revocation_lookup_fails() {
+    use rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM;
+    let s = setup().await;
+    create_post(&s, "3kfirst", "hello").await;
+    let credential = mint_credential(&s).await;
+    let get_record = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kfirst",
+        s.space
+    );
+    let (status, body) = get_json(&s.client, &get_record, &credential).await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    // Another credential's revocation creates the table.
+    let token = mint_space_service_token(
+        &actor_keypair(&s.client, AUTHOR_DID).await,
+        AUTHOR_DID,
+        AUTHOR_DID,
+        NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &token,
+        json!({"space": s.space, "credentials": ["another-jti"]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    s.client
+        .rocket()
+        .state::<AccountManager>()
+        .unwrap()
+        .db
+        .run(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE rsky_revoked_space_credential \
+                 RENAME COLUMN \"expiresAt\" TO broken",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let (status, body) = get_json(&s.client, &get_record, &credential).await;
+    assert_ne!(status, Status::Ok, "{body}");
+}
+
 #[tokio::test]
 async fn notify_credential_revoked_rejects_bad_requests() {
     use rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM;
