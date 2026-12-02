@@ -7,11 +7,27 @@ use rsky_repo::types::Ids;
 /// this server serves it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageUrlBuilder {
-    pub pds_hostname: String,
-    pub cdn_url_pattern: Option<String>,
+    pds_hostname: String,
+    cdn_url_pattern: Option<String>,
 }
 
 impl ImageUrlBuilder {
+    /// The pattern takes `%s` for the image kind, the DID and the CID, as the reference PDS
+    /// reads it. One written with the `{}` this server read before is still understood.
+    pub fn new(pds_hostname: String, cdn_url_pattern: Option<String>) -> Self {
+        let cdn_url_pattern = cdn_url_pattern.map(|pattern| {
+            if pattern.contains("%s") || !pattern.contains("{}") {
+                return pattern;
+            }
+            tracing::warn!("the CDN URL pattern uses {{}} placeholders; write them as %s");
+            pattern.replace("{}", "%s")
+        });
+        ImageUrlBuilder {
+            pds_hostname,
+            cdn_url_pattern,
+        }
+    }
+
     pub fn build(&self, pattern: &str, did: &str, cid: &str) -> String {
         match &self.cdn_url_pattern {
             Some(cdn_url_pattern) => nodejs_format(cdn_url_pattern, &[&pattern, &did, &cid]),
@@ -30,18 +46,28 @@ mod tests {
 
     #[test]
     fn an_image_is_served_from_the_cdn_when_one_is_configured() {
-        let mut images = ImageUrlBuilder {
-            pds_hostname: "pds.test".to_owned(),
-            cdn_url_pattern: None,
+        let images = |pattern: Option<&str>| {
+            ImageUrlBuilder::new("pds.test".to_owned(), pattern.map(str::to_owned))
         };
         assert_eq!(
-            images.build("avatar", "did:plc:alice", "bafkreicid"),
+            images(None).build("avatar", "did:plc:alice", "bafkreicid"),
             "https://pds.test/xrpc/com.atproto.sync.getBlob?did=did:plc:alice&cid=bafkreicid"
         );
-        images.cdn_url_pattern = Some("https://cdn.test/img/%s/plain/%s/%s@jpeg".to_owned());
+        // The reference's placeholders, the ones this server read before, and a fixed address.
+        for pattern in [
+            "https://cdn.test/img/%s/plain/%s/%s@jpeg",
+            "https://cdn.test/img/{}/plain/{}/{}@jpeg",
+        ] {
+            assert_eq!(
+                images(Some(pattern)).build("avatar", "did:plc:alice", "bafkreicid"),
+                "https://cdn.test/img/avatar/plain/did:plc:alice/bafkreicid@jpeg"
+            );
+        }
+        assert_eq!(nodejs_format("%s/%s", &[&"only"]), "only/%s");
+        let fixed = images(Some("https://cdn.test/one.jpeg"));
         assert_eq!(
-            images.build("avatar", "did:plc:alice", "bafkreicid"),
-            "https://cdn.test/img/avatar/plain/did:plc:alice/bafkreicid@jpeg"
+            fixed.build("avatar", "did:plc:alice", "bafkreicid"),
+            "https://cdn.test/one.jpeg"
         );
     }
 }

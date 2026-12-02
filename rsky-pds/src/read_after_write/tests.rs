@@ -101,10 +101,7 @@ async fn test_viewer_with_appview(appview: Option<String>) -> (tempfile::TempDir
 }
 
 fn test_images() -> crate::image::url::ImageUrlBuilder {
-    crate::image::url::ImageUrlBuilder {
-        pds_hostname: TEST_HOSTNAME.to_owned(),
-        cdn_url_pattern: None,
-    }
+    crate::image::url::ImageUrlBuilder::new(TEST_HOSTNAME.to_owned(), None)
 }
 
 fn test_cid() -> Cid {

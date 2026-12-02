@@ -94,11 +94,10 @@ mod tests {
     }
 
     fn profiles(actor_store: ActorStore) -> Profiles {
-        let images = ImageUrlBuilder {
-            pds_hostname: "pds.test".to_owned(),
-            cdn_url_pattern: None,
-        };
-        Profiles::new(actor_store, images)
+        Profiles::new(
+            actor_store,
+            ImageUrlBuilder::new("pds.test".to_owned(), None),
+        )
     }
 
     async fn account(actor_store: &ActorStore) {

@@ -1,6 +1,6 @@
 use crate::account_manager::helpers::account::AvailabilityFlags;
 use crate::account_manager::helpers::{account, password};
-use crate::account_manager::profile::{Profiles, Shown};
+use crate::account_manager::profile::Profiles;
 use crate::db::sqlite::Db;
 use anyhow::Result;
 use rsky_common::time::from_str_to_micros;
@@ -18,29 +18,20 @@ use rusqlite::{params, OptionalExtension, Row};
 pub struct PdsOAuthStore {
     db: Db,
     service_did: String,
-    /// Where an account's display name and avatar come from; neither is set without it.
-    profiles: Option<Profiles>,
+    profiles: Profiles,
 }
 
 impl PdsOAuthStore {
-    pub fn new(db: Db, service_did: String) -> Self {
+    pub fn new(db: Db, service_did: String, profiles: Profiles) -> Self {
         Self {
             db,
             service_did,
-            profiles: None,
+            profiles,
         }
     }
 
-    pub fn with_profiles(mut self, profiles: Profiles) -> Self {
-        self.profiles = Some(profiles);
-        self
-    }
-
     async fn account_info(&self, actor: account::ActorAccount) -> AccountInfo {
-        let shown = match &self.profiles {
-            Some(profiles) => profiles.shown(&actor.did).await,
-            None => Shown::default(),
-        };
+        let shown = self.profiles.shown(&actor.did).await;
         let email_verified = actor.email_confirmed_at.is_some();
         AccountInfo {
             did: actor.did,
@@ -993,7 +984,24 @@ mod tests {
             })
             .await
             .unwrap();
-        (dir, PdsOAuthStore::new(db, SERVICE_DID.to_owned()))
+        let lifecycle =
+            crate::lifecycle::LifecycleStore::open(dir.path().join("rsky/lifecycle.sqlite"))
+                .await
+                .unwrap();
+        let actor_store = crate::actor_store::ActorStore::new(
+            &crate::config::ActorStoreConfig {
+                directory: dir.path().join("actors").to_str().unwrap().to_owned(),
+                cache_size: 10,
+            },
+            crate::background::BackgroundQueue::default(),
+            lifecycle,
+        );
+        let images = crate::image::url::ImageUrlBuilder::new("pds.test".to_owned(), None);
+        let profiles = Profiles::new(actor_store, images);
+        (
+            dir,
+            PdsOAuthStore::new(db, SERVICE_DID.to_owned(), profiles),
+        )
     }
 
     fn parameters() -> AuthorizationRequestParameters {

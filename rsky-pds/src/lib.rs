@@ -582,10 +582,6 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .expect("Failed to open lifecycle database");
 
     let background_queue = BackgroundQueue::default();
-    let oauth_store = account_manager::oauth_store::PdsOAuthStore::new(
-        account_db.clone(),
-        cfg.service.did.clone(),
-    );
     let account_manager = AccountManager::new(account_db);
     let branding = ui::branding::Branding::from_env(&cfg.service.hostname)
         .expect("the branding environment must parse");
@@ -694,13 +690,12 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
             }
         }
     };
-    let images = image::url::ImageUrlBuilder {
-        pds_hostname: cfg.service.hostname.clone(),
-        cdn_url_pattern: cfg
-            .bsky_app_view
+    let images = image::url::ImageUrlBuilder::new(
+        cfg.service.hostname.clone(),
+        cfg.bsky_app_view
             .as_ref()
             .and_then(|bsky_app_view| bsky_app_view.cdn_url_pattern.clone()),
-    };
+    );
     let local_viewer = SharedLocalViewer {
         local_viewer: RwLock::new(LocalViewer::creator(LocalViewerCreatorParams {
             images: images.clone(),
@@ -732,9 +727,12 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .with_admission(admission.clone())
         .with_lock_dir(lock_dir)
         .with_read_only(read_only);
-    let profiles = account_manager::profile::Profiles::new(actor_store.clone(), images);
     let shared_oauth_provider = oauth::SharedOAuthProvider::new(
-        oauth_store.with_profiles(profiles),
+        account_manager::oauth_store::PdsOAuthStore::new(
+            account_manager.db.clone(),
+            cfg.service.did.clone(),
+            account_manager::profile::Profiles::new(actor_store.clone(), images),
+        ),
         cfg.service.public_url.clone(),
         cfg.service.did.clone(),
         cfg.service.account_ui_sessions_since,
