@@ -8434,7 +8434,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-pds"
-version = "1.15.1"
+version = "1.15.2"
 dependencies = [
  "anyhow",
  "argon2",

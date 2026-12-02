@@ -7,6 +7,7 @@ pub mod branding;
 pub mod client;
 pub mod format;
 pub mod pages;
+pub mod profile;
 pub mod respond;
 pub mod scopes;
 pub mod shell;
@@ -30,6 +31,8 @@ pub struct UiState {
     pub signup: SignUp,
     /// Keys the attestation the delete flow carries between its steps
     pub intent_key: [u8; 32],
+    /// Where display names and avatars come from; none are shown without it
+    pub profiles: Option<profile::Profiles>,
 }
 
 /// How a new account is created from the pages.
@@ -89,6 +92,20 @@ impl UiState {
                 .collect(),
             signup,
             intent_key,
+            profiles: None,
+        }
+    }
+
+    pub fn with_profiles(mut self, profiles: profile::Profiles) -> Self {
+        self.profiles = Some(profiles);
+        self
+    }
+
+    /// What the account's profile record adds to how the pages show it.
+    pub async fn shown(&self, did: &str) -> profile::Shown {
+        match &self.profiles {
+            Some(profiles) => profiles.shown(did).await,
+            None => profile::Shown::default(),
         }
     }
 
@@ -232,5 +249,11 @@ mod tests {
         );
         assert!(std::panic::catch_unwind(|| intent_key_for(None, None)).is_err());
         assert!(std::panic::catch_unwind(|| intent_key_for(None, Some("zz".into()))).is_err());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_shown_for_an_account_without_a_profile_source() {
+        let ui = UiState::new(&Branding::default(), "https://pds.test", "pds.test", &[]);
+        assert_eq!(ui.shown("did:plc:anyone").await, profile::Shown::default());
     }
 }

@@ -732,6 +732,13 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .with_admission(admission.clone())
         .with_lock_dir(lock_dir)
         .with_read_only(read_only);
+    let ui_state = ui_state.with_profiles(ui::profile::Profiles::new(
+        actor_store.clone(),
+        cfg.service.hostname.clone(),
+        cfg.bsky_app_view
+            .as_ref()
+            .and_then(|app_view| app_view.cdn_url_pattern.clone()),
+    ));
     if !read_only {
         let resumed = lifecycle::resume_deletions(&lifecycle::DeletionContext {
             lifecycle: &lifecycle,

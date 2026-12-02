@@ -2,7 +2,7 @@
 //! password, each a short sequence of pages built on the same operations
 //! the XRPC methods use.
 
-use super::routes::{account_href, account_id, nav_for, page_session, redirect};
+use super::routes::{account_href, account_id, nav_for, page_session, redirect, PageAccount};
 use crate::account_manager::{AccountManager, ResetPasswordOpts};
 use crate::apis::com::atproto::identity::update_handle::update_handle_for;
 use crate::apis::com::atproto::server::confirm_email::confirm_email_for;
@@ -176,7 +176,7 @@ pub async fn manage_page(
 fn email_page(
     ui: &UiState,
     session: &DeviceSession,
-    account: &AccountInfo,
+    account: &PageAccount,
     current_email: Option<String>,
     step: EmailStep,
     new_email: String,
@@ -203,7 +203,7 @@ fn email_page(
 /// Everything an email page needs before it can decide anything.
 struct EmailContext {
     session: DeviceSession,
-    account: AccountInfo,
+    account: PageAccount,
     current_email: Option<String>,
 }
 
@@ -572,7 +572,7 @@ fn handle_page(
     ui: &UiState,
     cfg: &ServerConfig,
     session: &DeviceSession,
-    account: &AccountInfo,
+    account: &PageAccount,
     mode: HandleMode,
     typed: Option<(String, String)>,
     custom: Option<String>,
@@ -765,7 +765,7 @@ pub async fn handle_update(
 fn password_page(
     ui: &UiState,
     session: &DeviceSession,
-    account: &AccountInfo,
+    account: &PageAccount,
     step: PasswordStep,
     error: Option<String>,
 ) -> UiHtml {
