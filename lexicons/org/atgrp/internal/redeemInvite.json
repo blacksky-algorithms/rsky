@@ -1,0 +1,45 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.redeemInvite",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Join with an invite code.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "group",
+            "code"
+          ],
+          "properties": {
+            "group": {
+              "type": "string",
+              "format": "did",
+              "description": "The group DID."
+            },
+            "code": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.atgrp.internal.membershipDefs#memberView"
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidInvite"
+        },
+        {
+          "name": "Banned"
+        }
+      ]
+    }
+  }
+}

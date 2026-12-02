@@ -1,0 +1,37 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.deleteMembershipRule",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Delete a membership rule.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "group",
+            "id"
+          ],
+          "properties": {
+            "group": {
+              "type": "string",
+              "format": "did",
+              "description": "The group DID."
+            },
+            "id": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {}
+        }
+      }
+    }
+  }
+}

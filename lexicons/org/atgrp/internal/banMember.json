@@ -1,0 +1,52 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.banMember",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Ban an account and revoke its access at once.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "group",
+            "subject"
+          ],
+          "properties": {
+            "group": {
+              "type": "string",
+              "format": "did",
+              "description": "The group DID."
+            },
+            "subject": {
+              "type": "string",
+              "format": "did",
+              "description": "The account."
+            },
+            "reason": {
+              "type": "string",
+              "maxLength": 20000
+            },
+            "expiresAt": {
+              "type": "string",
+              "format": "datetime"
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.atgrp.internal.moderationDefs#banView"
+        }
+      },
+      "errors": [
+        {
+          "name": "LastConfigurer"
+        }
+      ]
+    }
+  }
+}

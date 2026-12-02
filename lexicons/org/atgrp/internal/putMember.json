@@ -1,0 +1,67 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.putMember",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Set a member's roles, admitting them if they are not one. The caller must be able to assign each role added or removed, and hold each scope added.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "group",
+            "member",
+            "roles"
+          ],
+          "properties": {
+            "group": {
+              "type": "string",
+              "format": "did",
+              "description": "The group DID."
+            },
+            "member": {
+              "type": "string",
+              "format": "did",
+              "description": "The member."
+            },
+            "roles": {
+              "type": "array",
+              "maxLength": 100,
+              "items": {
+                "type": "string",
+                "maxLength": 64
+              }
+            },
+            "handle": {
+              "type": "string",
+              "format": "handle"
+            },
+            "displayName": {
+              "type": "string",
+              "maxLength": 640
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.atgrp.internal.membershipDefs#memberView"
+        }
+      },
+      "errors": [
+        {
+          "name": "Banned"
+        },
+        {
+          "name": "LastConfigurer"
+        },
+        {
+          "name": "ScopeMissing"
+        }
+      ]
+    }
+  }
+}

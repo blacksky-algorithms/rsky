@@ -1,0 +1,53 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.listInvites",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "The group's invites. Requires member management.",
+      "parameters": {
+        "type": "params",
+        "required": [
+          "group"
+        ],
+        "properties": {
+          "group": {
+            "type": "string",
+            "format": "did",
+            "description": "The group DID."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 50
+          },
+          "cursor": {
+            "type": "string"
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "invites"
+          ],
+          "properties": {
+            "cursor": {
+              "type": "string"
+            },
+            "invites": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.atgrp.internal.membershipDefs#inviteView"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

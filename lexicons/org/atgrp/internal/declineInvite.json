@@ -1,0 +1,41 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.declineInvite",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Decline an invite addressed to the caller, or every one from the group when no code is given.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "group"
+          ],
+          "properties": {
+            "group": {
+              "type": "string",
+              "format": "did",
+              "description": "The group DID."
+            },
+            "code": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "errors": [
+        {
+          "name": "InviteNotFound"
+        }
+      ]
+    }
+  }
+}

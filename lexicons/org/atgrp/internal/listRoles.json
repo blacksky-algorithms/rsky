@@ -1,0 +1,41 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.listRoles",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "The group's roles, built-in ones included.",
+      "parameters": {
+        "type": "params",
+        "required": [
+          "group"
+        ],
+        "properties": {
+          "group": {
+            "type": "string",
+            "format": "did",
+            "description": "The group DID."
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "roles"
+          ],
+          "properties": {
+            "roles": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.atgrp.internal.membershipDefs#roleView"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

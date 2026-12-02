@@ -1,0 +1,41 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.putMembershipRule",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Create or replace a membership rule.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "group",
+            "rule"
+          ],
+          "properties": {
+            "group": {
+              "type": "string",
+              "format": "did",
+              "description": "The group DID."
+            },
+            "id": {
+              "type": "string"
+            },
+            "rule": {
+              "type": "ref",
+              "ref": "org.atgrp.internal.membershipDefs#membershipRule"
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.atgrp.internal.membershipDefs#membershipRuleView"
+        }
+      }
+    }
+  }
+}

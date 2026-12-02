@@ -1,0 +1,53 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.applyLabel",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Apply or negate a label on a subject. Without appliedBy the group applies it and the caller must moderate; with it, the caller must be that labeler and the value must be in its policy. The !takedown label takes the subject down.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "group",
+            "subject",
+            "val"
+          ],
+          "properties": {
+            "group": {
+              "type": "string",
+              "format": "did",
+              "description": "The group DID."
+            },
+            "subject": {
+              "type": "string",
+              "format": "uri"
+            },
+            "val": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "neg": {
+              "type": "boolean",
+              "default": false
+            },
+            "appliedBy": {
+              "type": "string",
+              "format": "did",
+              "description": "The external labeler applying it."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.atgrp.internal.moderationDefs#labelView"
+        }
+      }
+    }
+  }
+}

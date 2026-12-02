@@ -1,0 +1,46 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.putRole",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Create or replace a role. Stewards who do not configure the group may only grant what they hold.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "group",
+            "role"
+          ],
+          "properties": {
+            "group": {
+              "type": "string",
+              "format": "did",
+              "description": "The group DID."
+            },
+            "role": {
+              "type": "ref",
+              "ref": "org.atgrp.internal.membershipDefs#roleView"
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.atgrp.internal.membershipDefs#roleView"
+        }
+      },
+      "errors": [
+        {
+          "name": "ScopeMissing"
+        },
+        {
+          "name": "LastConfigurer"
+        }
+      ]
+    }
+  }
+}

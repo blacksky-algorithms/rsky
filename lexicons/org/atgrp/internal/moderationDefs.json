@@ -1,0 +1,114 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.moderationDefs",
+  "defs": {
+    "banEvent": {
+      "type": "object",
+      "description": "The account was banned, and its access revoked.",
+      "properties": {
+        "reason": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "datetime"
+        }
+      }
+    },
+    "unbanEvent": {
+      "type": "object",
+      "description": "The account's ban was lifted.",
+      "properties": {}
+    },
+    "banView": {
+      "type": "object",
+      "required": [
+        "subject",
+        "bannedBy",
+        "createdAt"
+      ],
+      "properties": {
+        "subject": {
+          "type": "string",
+          "format": "did"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "bannedBy": {
+          "type": "string",
+          "format": "did"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "datetime"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "datetime"
+        }
+      }
+    },
+    "labelView": {
+      "type": "object",
+      "required": [
+        "id",
+        "subject",
+        "val",
+        "neg",
+        "appliedBy",
+        "createdAt"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string",
+          "format": "uri"
+        },
+        "val": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "neg": {
+          "type": "boolean"
+        },
+        "appliedBy": {
+          "type": "string",
+          "format": "did"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "datetime"
+        }
+      }
+    },
+    "labelerPolicyView": {
+      "type": "object",
+      "required": [
+        "labeler",
+        "allowedVals",
+        "createdAt"
+      ],
+      "properties": {
+        "labeler": {
+          "type": "string",
+          "format": "did"
+        },
+        "allowedVals": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 128
+          }
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "datetime"
+        }
+      }
+    }
+  }
+}

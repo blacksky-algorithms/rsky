@@ -1,0 +1,39 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.getActorInvites",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Invites addressed to the caller that may still be redeemed.",
+      "parameters": {
+        "type": "params",
+        "required": [],
+        "properties": {
+          "group": {
+            "type": "string",
+            "format": "did",
+            "description": "The group DID."
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "invites"
+          ],
+          "properties": {
+            "invites": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.atgrp.internal.membershipDefs#inviteView"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

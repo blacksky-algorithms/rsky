@@ -1,0 +1,48 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.appealModSubject",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Appeal a decision about the caller or one of their records.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "group",
+            "subject"
+          ],
+          "properties": {
+            "group": {
+              "type": "string",
+              "format": "did",
+              "description": "The group DID."
+            },
+            "subject": {
+              "type": "string",
+              "format": "uri"
+            },
+            "reason": {
+              "type": "string",
+              "maxGraphemes": 2000,
+              "maxLength": 20000
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.atgrp.defs#modSubjectView"
+        }
+      },
+      "errors": [
+        {
+          "name": "SubjectNotFound"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.unbanMember",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Lift a ban.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "group",
+            "subject"
+          ],
+          "properties": {
+            "group": {
+              "type": "string",
+              "format": "did",
+              "description": "The group DID."
+            },
+            "subject": {
+              "type": "string",
+              "format": "did",
+              "description": "The account."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "errors": [
+        {
+          "name": "NotBanned"
+        }
+      ]
+    }
+  }
+}

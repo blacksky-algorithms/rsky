@@ -1,0 +1,225 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.membershipDefs",
+  "defs": {
+    "actorView": {
+      "type": "object",
+      "required": [
+        "did"
+      ],
+      "properties": {
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "handle": {
+          "type": "string",
+          "format": "handle"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 640
+        }
+      }
+    },
+    "roleRef": {
+      "type": "object",
+      "required": [
+        "role"
+      ],
+      "properties": {
+        "role": {
+          "type": "string",
+          "maxLength": 64
+        }
+      }
+    },
+    "memberView": {
+      "type": "object",
+      "required": [
+        "actor",
+        "roles"
+      ],
+      "properties": {
+        "actor": {
+          "type": "ref",
+          "ref": "#actorView"
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#roleRef"
+          }
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "datetime"
+        }
+      }
+    },
+    "groupViewBasic": {
+      "type": "object",
+      "required": [
+        "did",
+        "handle"
+      ],
+      "properties": {
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "handle": {
+          "type": "string",
+          "format": "handle"
+        }
+      }
+    },
+    "inviteView": {
+      "type": "object",
+      "required": [
+        "code",
+        "group",
+        "inviter",
+        "uses",
+        "status",
+        "createdAt"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "group": {
+          "type": "string",
+          "format": "did"
+        },
+        "inviter": {
+          "type": "string",
+          "format": "did"
+        },
+        "invitee": {
+          "type": "string",
+          "format": "did",
+          "description": "The one account it admits; anyone holding the code when absent."
+        },
+        "role": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "maxUses": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "uses": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "type": "string",
+          "knownValues": [
+            "active",
+            "declined",
+            "revoked"
+          ]
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "datetime"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "datetime"
+        }
+      }
+    },
+    "roleView": {
+      "type": "object",
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 640
+        },
+        "permissions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 400
+          },
+          "description": "Group actions the role permits. A trailing * covers every permission it prefixes."
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "description": "OAuth scopes the role grants when acting as the group."
+        },
+        "assignable": {
+          "type": "boolean",
+          "description": "Whether stewards other than configurers may assign it."
+        },
+        "isConfigurer": {
+          "type": "boolean",
+          "description": "Whether holders configure the group."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "datetime"
+        }
+      }
+    },
+    "membershipRule": {
+      "type": "object",
+      "description": "A declarative condition for admission without review, tagged by type: pds_host {hosts}, list_membership {list}, group_membership {group}, verified_domain {domain}, account_age {minDays}, all_of {rules}, any_of {rules}, not {rule}. Nests at most four deep.",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "knownValues": [
+            "pds_host",
+            "list_membership",
+            "group_membership",
+            "verified_domain",
+            "account_age",
+            "all_of",
+            "any_of",
+            "not"
+          ]
+        }
+      }
+    },
+    "membershipRuleView": {
+      "type": "object",
+      "required": [
+        "id",
+        "rule",
+        "createdAt"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "rule": {
+          "type": "ref",
+          "ref": "#membershipRule"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "datetime"
+        }
+      }
+    }
+  }
+}

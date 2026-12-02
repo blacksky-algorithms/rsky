@@ -1,0 +1,41 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.listLabelDefinitions",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "The group's own label values, defined.",
+      "parameters": {
+        "type": "params",
+        "required": [
+          "group"
+        ],
+        "properties": {
+          "group": {
+            "type": "string",
+            "format": "did",
+            "description": "The group DID."
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "definitions"
+          ],
+          "properties": {
+            "definitions": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "com.atproto.label.defs#labelValueDefinition"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
