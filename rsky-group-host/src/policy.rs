@@ -316,6 +316,82 @@ pub fn covers(held: &str, wanted: &str) -> bool {
         || rest.starts_with(SEGMENT_ENDS)
 }
 
+/// Expands one of the host's own permission sets (`include:org.atgrp.auth*`)
+/// into the concrete scopes its lexicon grants.
+pub fn expand_permission_set(scope: &str) -> Option<&'static [&'static str]> {
+    const PROFILE: &[&str] = &[
+        "space:org.atgrp.meta?authority=self&skey=self&collection=org.atgrp.profile&collection=org.atgrp.rule&action=read&action=create&action=update&action=delete",
+    ];
+    const MODERATE: &[&str] = &[
+        "space:org.atgrp.meta?authority=self&skey=self&collection=com.atproto.label.record&action=read&action=create&action=update&action=delete",
+        "space:org.atgrp.members?authority=self&skey=self&collection=org.atgrp.membership&collection=com.atproto.label.record&action=read&action=create&action=update&action=delete",
+        "space:org.atgrp.invites?authority=*&skey=self&collection=org.atgrp.invite&action=read_self&action=create&action=update&action=delete",
+        "rpc:org.atgrp.listJoinRequests?aud=*",
+        "rpc:org.atgrp.denyJoinRequest?aud=*",
+        "rpc:org.atgrp.internal.listInvites?aud=*",
+        "rpc:org.atgrp.listModSubjects?aud=*",
+        "rpc:org.atgrp.getModSubjectHistory?aud=*",
+        "rpc:org.atgrp.internal.getModSubjectBlob?aud=*",
+        "rpc:org.atgrp.resolveModSubject?aud=*",
+    ];
+    const MANAGE_GROUP: &[&str] = &[
+        "space:org.atgrp.meta?authority=self&skey=self&collection=org.atgrp.profile&collection=org.atgrp.rule&collection=org.atgrp.labeler&collection=com.atproto.label.record&action=read&action=create&action=update&action=delete",
+        "space:org.atgrp.meta?authority=self&skey=self&manage=update",
+        "space:org.atgrp.members?authority=self&skey=self&collection=org.atgrp.role&collection=org.atgrp.membership&collection=com.atproto.label.record&action=read&action=create&action=update&action=delete",
+        "space:org.atgrp.members?authority=self&skey=self&manage=update",
+        "space:org.atgrp.invites?authority=*&skey=self&collection=org.atgrp.invite&action=read_self&action=create&action=update&action=delete",
+        "rpc:org.atgrp.listJoinRequests?aud=*",
+        "rpc:org.atgrp.denyJoinRequest?aud=*",
+        "rpc:org.atgrp.internal.listInvites?aud=*",
+        "rpc:org.atgrp.listModSubjects?aud=*",
+        "rpc:org.atgrp.getModSubjectHistory?aud=*",
+        "rpc:org.atgrp.internal.getModSubjectBlob?aud=*",
+        "rpc:org.atgrp.resolveModSubject?aud=*",
+    ];
+    match scope {
+        "include:org.atgrp.authManageProfile" => Some(PROFILE),
+        "include:org.atgrp.authModerate" => Some(MODERATE),
+        "include:org.atgrp.authManageGroup" => Some(MANAGE_GROUP),
+        _ => None,
+    }
+}
+
+fn parse_grant_scope(raw: &str) -> Option<Scope> {
+    space_grant(raw).or_else(|| Scope::parse(raw))
+}
+
+fn single_scope_covers(held: &str, wanted: &str) -> bool {
+    if covers(held, wanted) {
+        return true;
+    }
+    match (parse_grant_scope(held), parse_grant_scope(wanted)) {
+        (Some(h), Some(w)) => h.covers(&w),
+        _ => false,
+    }
+}
+
+/// Whether the union of `held` scopes covers every permission in `wanted`,
+/// expanding the host's own permission sets on both sides.
+pub fn covers_scope(held: &[String], wanted: &str) -> bool {
+    if held.iter().any(|h| single_scope_covers(h, wanted)) {
+        return true;
+    }
+    let mut expanded_held: Vec<&str> = Vec::with_capacity(held.len());
+    for h in held {
+        expanded_held.push(h.as_str());
+        if let Some(parts) = expand_permission_set(h) {
+            expanded_held.extend(parts.iter().copied());
+        }
+    }
+    let wanted_parts: Vec<&str> = match expand_permission_set(wanted) {
+        Some(parts) => parts.to_vec(),
+        None => vec![wanted],
+    };
+    wanted_parts
+        .iter()
+        .all(|w| expanded_held.iter().any(|h| single_scope_covers(h, w)))
+}
+
 /// Each requested scope `held` covers, and for each it covers only in
 /// part, the narrower held scopes within it.
 pub fn narrow_scopes(held: &[String], requested: &[String]) -> Vec<String> {
@@ -326,11 +402,13 @@ pub fn narrow_scopes(held: &[String], requested: &[String]) -> Vec<String> {
         }
     };
     for want in requested {
-        if held.iter().any(|h| covers(h, want)) {
+        if covers_scope(held, want) {
             push(want);
             continue;
         }
-        held.iter().filter(|h| covers(want, h)).for_each(&mut push);
+        held.iter()
+            .filter(|h| covers_scope(std::slice::from_ref(want), h))
+            .for_each(&mut push);
     }
     out
 }

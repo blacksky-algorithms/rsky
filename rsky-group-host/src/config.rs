@@ -61,7 +61,10 @@ impl GroupHostConfig {
                 .map(|d| d.trim().to_string())
                 .filter(|d| !d.is_empty())
                 .collect(),
-            None => vec![format!(".{hostname}")],
+            None => {
+                let host_without_port = hostname.split(':').next().unwrap_or(&hostname);
+                vec![format!(".{host_without_port}")]
+            }
         };
         let data_dir: PathBuf = get("DATA_DIR")
             .unwrap_or_else(|| DEFAULT_DATA_DIR.into())
@@ -148,6 +151,10 @@ mod tests {
         assert_eq!(c.plc_url, DEFAULT_PLC_URL);
         assert_eq!(c.service_key_hex, None);
         assert_eq!(c.sync_ack_timeout_ms, None);
+
+        let local = from(&[("PUBLIC_URL", "http://localhost:2600")]).unwrap();
+        assert_eq!(local.service_did, "did:web:localhost%3A2600");
+        assert_eq!(local.handle_domains, vec![".localhost"]);
     }
 
     #[test]

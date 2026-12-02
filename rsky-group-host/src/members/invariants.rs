@@ -4,7 +4,7 @@
 
 use super::{ApiError, ApiResult};
 use crate::policy::{
-    actions_for, actions_of, assignable, assigns, covers, held_scopes, Grant, EVERY_ROLE,
+    actions_for, actions_of, assignable, assigns, covers_scope, held_scopes, Grant, EVERY_ROLE,
 };
 use std::collections::BTreeMap;
 
@@ -89,7 +89,7 @@ impl Writer<'_> {
         }
         let held = held_scopes(self.grants, self.roles);
         for scope in after.scopes.iter().filter(|s| !before.scopes.contains(s)) {
-            if !held.iter().any(|h| covers(h, scope)) {
+            if !covers_scope(&held, scope) {
                 return Err(ApiError::bad(
                     "ScopeNotHeld",
                     format!("your roles do not hold {scope}, to give it"),
@@ -231,5 +231,67 @@ mod tests {
             .role("same", Some(&narrow), Some(&narrow), false)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn permission_set_hierarchy_and_space_scopes_are_covered() {
+        let grants = [
+            grant(
+                "admin",
+                &[
+                    "include:org.atgrp.authManageGroup",
+                    "space:*?collection=*",
+                    "space:*?manage=create&manage=delete",
+                    "repo:*",
+                ],
+                &["*"],
+            ),
+            grant("mod", &["include:org.atgrp.authModerate"], &["helper"]),
+        ];
+        let admin_roles = ["admin".to_string()];
+        let admin = Writer {
+            group: "did:plc:g",
+            roles: &admin_roles,
+            grants: &grants,
+        };
+        let mod_role = grant(
+            "mod2",
+            &[
+                "include:org.atgrp.authModerate",
+                "include:org.atgrp.authManageProfile",
+                "space:org.atgrp.forum?collection=org.atgrp.post",
+                "space:*?manage=create",
+                "repo:org.atgrp.post?action=create",
+            ],
+            &[],
+        );
+        assert!(admin.role("mod2", None, Some(&mod_role), true).is_ok());
+
+        let mod_roles = ["mod".to_string()];
+        let moderator = Writer {
+            group: "did:plc:g",
+            roles: &mod_roles,
+            grants: &grants,
+        };
+        let escalate_admin = grant("helper", &["include:org.atgrp.authManageGroup"], &[]);
+        assert_eq!(
+            moderator
+                .role("helper", None, Some(&escalate_admin), false)
+                .unwrap_err()
+                .error,
+            "ScopeNotHeld"
+        );
+        let escalate_profile = grant("helper", &["include:org.atgrp.authManageProfile"], &[]);
+        assert_eq!(
+            moderator
+                .role("helper", None, Some(&escalate_profile), false)
+                .unwrap_err()
+                .error,
+            "ScopeNotHeld"
+        );
+        let subset_rpc = grant("helper", &["rpc:org.atgrp.resolveModSubject?aud=*"], &[]);
+        assert!(moderator
+            .role("helper", None, Some(&subset_rpc), false)
+            .is_ok());
     }
 }
