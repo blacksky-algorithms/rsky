@@ -1297,6 +1297,29 @@ async fn put_and_apply_writes() {
     assert_eq!(status, Status::Ok, "{body}");
 }
 
+/// A space's policy is its authority's own state: `allowedApps`,
+/// `managingApp` and the rest are not for other accounts on the host to
+/// read, members or not (reference `getSpace.ts`: `assertSpaceAuthority`).
+#[tokio::test]
+#[ignore = "bug: getSpace answers any full-access session on the host"]
+async fn get_space_answers_only_the_authority_s_session() {
+    let s = setup().await;
+    let path = format!("/xrpc/com.atproto.space.getSpace?space={}", s.space);
+    let (status, body) = get_json(&s.client, &path, &s.author_token).await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let stranger_token =
+        create_active_account(&s.client, "did:plc:spacestrangercccccccccc", "spcstranger").await;
+    for (who, token) in [
+        ("a member", &s.member_token),
+        ("a stranger", &stranger_token),
+    ] {
+        let (status, body) = get_json(&s.client, &path, token).await;
+        assert_ne!(status, Status::Ok, "{who}: {body}");
+        assert!(body.get("policy").is_none(), "{who}: {body}");
+    }
+}
+
 #[tokio::test]
 async fn host_methods_and_notifications() {
     let s = setup().await;
