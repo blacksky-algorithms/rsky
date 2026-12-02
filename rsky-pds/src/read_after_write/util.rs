@@ -205,9 +205,11 @@ pub fn format_munged_response<T: DeserializeOwned + serde::Serialize>(
     })
 }
 
+/// Node's `util.format` for a pattern of `%s` placeholders, which is how the reference PDS
+/// reads `PDS_BSKY_APP_VIEW_CDN_URL_PATTERN`.
 pub fn nodejs_format(format: &str, args: &[&dyn std::fmt::Display]) -> String {
     let mut result = String::new();
-    let parts = format.split("{}");
+    let parts = format.split("%s");
     for (i, part) in parts.enumerate() {
         result.push_str(part);
         if i < args.len() {

@@ -38,7 +38,7 @@ mod tests {
             images.build("avatar", "did:plc:alice", "bafkreicid"),
             "https://pds.test/xrpc/com.atproto.sync.getBlob?did=did:plc:alice&cid=bafkreicid"
         );
-        images.cdn_url_pattern = Some("https://cdn.test/img/{}/plain/{}/{}@jpeg".to_owned());
+        images.cdn_url_pattern = Some("https://cdn.test/img/%s/plain/%s/%s@jpeg".to_owned());
         assert_eq!(
             images.build("avatar", "did:plc:alice", "bafkreicid"),
             "https://cdn.test/img/avatar/plain/did:plc:alice/bafkreicid@jpeg"
