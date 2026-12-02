@@ -364,11 +364,23 @@ mod tests {
         assert!(html.contains("aria-label=\"Sign in as @alice.test\""));
         assert!(html.contains("action=\"/oauth/authorize/select\""));
         assert!(html.contains("name=\"did\" value=\"did:plc:alice\""));
+        assert!(html.contains("name=\"client_id\" value=\"https:"));
+        assert!(
+            html.contains("name=\"request_uri\" value=\"urn:ietf:params:oauth:request_uri:req-1\"")
+        );
         assert!(html.contains("Login required"));
         assert!(html.contains("Another account"));
         assert!(html.contains(">Sign up</a>"));
         assert!(html.contains(">Cancel</a>"));
         assert!(!html.contains("name=\"password\""));
+
+        // outside an authorization request the picker names no client
+        page.client_id = String::new();
+        page.request_uri = String::new();
+        let html = page.render().unwrap();
+        assert!(html.contains("name=\"did\" value=\"did:plc:alice\""));
+        assert!(!html.contains("name=\"client_id\""));
+        assert!(!html.contains("name=\"request_uri\""));
     }
 
     fn consent(trusted: bool) -> ConsentPage {
