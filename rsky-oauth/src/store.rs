@@ -16,6 +16,12 @@ pub struct AccountInfo {
     #[serde(default)]
     pub email_verified: bool,
     pub deactivated: bool,
+    /// The display name the account's profile gives, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The URL of the account's avatar, when its profile has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
 }
 
 /// A device session row (`device` table).
@@ -643,6 +649,8 @@ mod tests {
             email: None,
             email_verified: false,
             deactivated: false,
+            name: None,
+            picture: None,
         }
     }
 

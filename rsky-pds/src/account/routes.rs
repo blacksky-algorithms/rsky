@@ -12,7 +12,6 @@ use crate::ui::pages::account::{
 };
 use crate::ui::pages::oauth::{ErrorPage, SignInPage, SignInView, WelcomePage};
 use crate::ui::pages::AccountCardView;
-use crate::ui::profile::Shown;
 use crate::ui::respond::{render_page, UiHtml};
 use crate::ui::scopes::permission_groups;
 use crate::ui::UiState;
@@ -86,12 +85,10 @@ pub(super) fn redirect(href: String) -> Result<Redirect, UiHtml> {
 struct DeviceSessionInfo {
     linked: DeviceAccount,
     login_required: bool,
-    shown: Shown,
 }
 
 /// The accounts on this device, freshest authentication first.
 async fn device_sessions(
-    ui: &UiState,
     shared: &SharedOAuthProvider,
     session: &DeviceSession,
     now: u64,
@@ -102,24 +99,19 @@ async fn device_sessions(
         .list_device_accounts(&session.device_id)
         .await?;
     linked.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    let mut sessions = Vec::with_capacity(linked.len());
-    for linked in linked {
-        sessions.push(DeviceSessionInfo {
+    Ok(linked
+        .into_iter()
+        .map(|linked| DeviceSessionInfo {
             login_required: shared.provider.check_login_required(&linked, now),
-            shown: ui.shown(&linked.account.did).await,
             linked,
-        });
-    }
-    Ok(sessions)
+        })
+        .collect())
 }
 
 fn account_cards(sessions: &[DeviceSessionInfo]) -> Vec<AccountCardView> {
     sessions
         .iter()
-        .map(|s| {
-            AccountCardView::from_account(&s.linked.account, s.login_required)
-                .shown_as(s.shown.clone())
-        })
+        .map(|s| AccountCardView::from_account(&s.linked.account, s.login_required))
         .collect()
 }
 
@@ -186,23 +178,9 @@ fn sign_in_page(
     }
 }
 
-/// The account a page acts for, with what its profile adds to how it is shown.
-pub(super) struct PageAccount {
-    info: AccountInfo,
-    shown: Shown,
-}
-
-impl std::ops::Deref for PageAccount {
-    type Target = AccountInfo;
-
-    fn deref(&self) -> &AccountInfo {
-        &self.info
-    }
-}
-
 pub(super) fn nav_for(
     session: &DeviceSession,
-    account: &PageAccount,
+    account: &AccountInfo,
     section: Section,
 ) -> AccountNav {
     let id = account_id(account);
@@ -211,7 +189,7 @@ pub(super) fn nav_for(
         items: AccountNav::items_for(&id, section),
         page_title: section.title().to_string(),
         at_base: section == Section::Home,
-        account: AccountCardView::from_account(account, false).shown_as(account.shown.clone()),
+        account: AccountCardView::from_account(account, false),
         can_switch: true,
         switch_href: SIGN_IN_PATH.to_string(),
         sign_out_action: format!("{}/sign-out", account_href(&id)),
@@ -230,7 +208,7 @@ pub(super) async fn page_session(
     id: &str,
     section: Section,
     now: u64,
-) -> Result<(DeviceSession, PageAccount), Result<Redirect, UiHtml>> {
+) -> Result<(DeviceSession, AccountInfo), Result<Redirect, UiHtml>> {
     let shell = &ui.shell;
     let session = device_session(shell, shared, jar, info, now)
         .await
@@ -249,9 +227,7 @@ pub(super) async fn page_session(
     if linked.account.deactivated && !matches!(section, Section::Home | Section::Manage) {
         return Err(redirect(account_href(&account_id(&linked.account))));
     }
-    let shown = ui.shown(&linked.account.did).await;
-    let info = linked.account;
-    Ok((session, PageAccount { info, shown }))
+    Ok((session, linked.account))
 }
 
 /// The membership row for the account `id` names, checked together with
@@ -306,7 +282,7 @@ pub async fn account_index(
     let shell = &ui.shell;
     let now = now_secs();
     let session = device_session(shell, shared, jar, &info, now).await?;
-    let sessions = device_sessions(ui, shared, &session, now)
+    let sessions = device_sessions(shared, &session, now)
         .await
         .map_err(store_error(shell))?;
     let usable: Vec<&DeviceSessionInfo> = sessions.iter().filter(|s| !s.login_required).collect();
@@ -351,7 +327,7 @@ pub async fn account_sign_in_page(
     let shell = &ui.shell;
     let now = now_secs();
     let session = device_session(shell, shared, jar, &info, now).await?;
-    let sessions = device_sessions(ui, shared, &session, now)
+    let sessions = device_sessions(shared, &session, now)
         .await
         .map_err(store_error(shell))?;
     let otp_error = query.otp_error.unwrap_or(false);
@@ -413,7 +389,7 @@ pub async fn account_sign_in(
     if info.cross_site {
         return Err(cross_site_page(ui, SIGN_IN_PATH.to_string()));
     }
-    let sessions = device_sessions(ui, shared, &session, now)
+    let sessions = device_sessions(shared, &session, now)
         .await
         .map_err(store_error(shell))?;
     let form_again = |error: &str| {
@@ -484,7 +460,7 @@ pub async fn account_select(
     if info.cross_site {
         return Err(cross_site_page(ui, SIGN_IN_PATH.to_string()));
     }
-    let sessions = device_sessions(ui, shared, &session, now)
+    let sessions = device_sessions(shared, &session, now)
         .await
         .map_err(store_error(shell))?;
     if form.csrf != session.csrf {
@@ -926,6 +902,8 @@ mod tests {
             email: None,
             email_verified: false,
             deactivated: false,
+            name: None,
+            picture: None,
         };
         assert_eq!(account_id(&account), "did:plc:a");
         assert!(matches_filter("", &["anything"]));

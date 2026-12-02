@@ -1,5 +1,4 @@
 use crate::account_manager::oauth_store::PdsOAuthStore;
-use crate::db::sqlite::Db;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use rocket::fairing::{Fairing, Info, Kind};
@@ -120,7 +119,7 @@ impl SharedOAuthProvider {
     /// `sessions_since` is the instant (unix seconds) before which device
     /// authentications no longer count.
     pub async fn new(
-        account_db: Db,
+        store: PdsOAuthStore,
         issuer: String,
         audience: String,
         sessions_since: Option<u64>,
@@ -143,7 +142,7 @@ impl SharedOAuthProvider {
             audience,
             signing_key,
             fetcher: Arc::new(fetcher::HttpClientMetadataFetcher::default()),
-            store: Arc::new(PdsOAuthStore::new(account_db)),
+            store: Arc::new(store),
             dpop: DpopManager::new(Some(nonce), replay_store),
             trusted_clients: env_list("PDS_OAUTH_TRUSTED_CLIENTS"),
             scope_expander: Some(Arc::new(IncludeExpander::default())),

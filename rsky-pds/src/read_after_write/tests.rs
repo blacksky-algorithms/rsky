@@ -92,13 +92,19 @@ async fn test_viewer_with_appview(appview: Option<String>) -> (tempfile::TempDir
     let viewer = LocalViewer::new(
         reader,
         account_manager,
-        TEST_HOSTNAME.to_owned(),
+        test_images(),
         appview_agent,
         appview,
         appview_did,
-        None,
     );
     (dir, viewer)
+}
+
+fn test_images() -> crate::image::url::ImageUrlBuilder {
+    crate::image::url::ImageUrlBuilder {
+        pds_hostname: TEST_HOSTNAME.to_owned(),
+        cdn_url_pattern: None,
+    }
 }
 
 fn test_cid() -> Cid {
@@ -1227,11 +1233,10 @@ async fn service_auth_headers_are_signed_with_the_actors_key() {
     let viewer = LocalViewer::new(
         viewer.actor_store,
         viewer.account_manager,
-        TEST_HOSTNAME.to_owned(),
+        test_images(),
         None,
         None,
         Some("did:web:appview.test".to_owned()),
-        None,
     );
     let headers = viewer
         .service_auth_headers(TEST_DID, "app.bsky.feed.getTimeline")

@@ -420,18 +420,13 @@ struct SignInOptions {
     remember_checked: bool,
 }
 
-async fn sign_in_page(
+fn sign_in_page(
     ui: &UiState,
     page: &AuthorizePageData,
     session: &DeviceSession,
     options: SignInOptions,
 ) -> SignInPage {
     let shell = &ui.shell;
-    let mut sessions = Vec::with_capacity(page.sessions.len());
-    for info in &page.sessions {
-        let card = AccountCardView::from_account(&info.account, info.login_required);
-        sessions.push(card.shown_as(ui.shown(&info.account.did).await));
-    }
     let hinted = page.login_hint.clone().filter(|hint| !hint.is_empty());
     let view = options.view.unwrap_or(if hinted.is_some() {
         SignInView::ForcedIdentifier
@@ -474,7 +469,11 @@ async fn sign_in_page(
         show_remember: true,
         remember_checked: options.remember_checked,
         submit_label: "Sign in".to_string(),
-        sessions,
+        sessions: page
+            .sessions
+            .iter()
+            .map(|info| AccountCardView::from_account(&info.account, info.login_required))
+            .collect(),
         show_picker: view == SignInView::Picker,
         sign_in_action: SIGN_IN_ACTION.to_string(),
         select_action: SELECT_ACTION.to_string(),
@@ -500,7 +499,7 @@ fn welcome_page(ui: &UiState, page: &AuthorizePageData, session: &DeviceSession)
     }
 }
 
-async fn reactivate_page(
+fn reactivate_page(
     ui: &UiState,
     page: &AuthorizePageData,
     session: &DeviceSession,
@@ -513,8 +512,7 @@ async fn reactivate_page(
         csrf: session.csrf.clone(),
         client_id: page.client_id.clone(),
         request_uri: page.request_uri.clone(),
-        account: AccountCardView::from_account(account, false)
-            .shown_as(ui.shown(&account.did).await),
+        account: AccountCardView::from_account(account, false),
         session_token,
         error,
         reactivate_action: REACTIVATE_ACTION.to_string(),
@@ -579,8 +577,7 @@ async fn consent_page(
         client_id: page.client_id.clone(),
         request_uri: page.request_uri.clone(),
         csrf: session.csrf.clone(),
-        account: AccountCardView::from_account(account, false)
-            .shown_as(ui.shown(&account.did).await),
+        account: AccountCardView::from_account(account, false),
         scope_raw: page.scopes.join(" "),
         only_atproto: grouping.only_atproto,
         identity_warning: grouping.identity_warning,
@@ -615,7 +612,7 @@ async fn account_page(
         return Ok(render_page(
             Status::Ok,
             &ui.shell,
-            &reactivate_page(ui, page, session, account, session_token, None).await,
+            &reactivate_page(ui, page, session, account, session_token, None),
         ));
     }
     let consent = consent_page(ui, sets, page, session, account, session_token).await?;
@@ -951,7 +948,7 @@ pub async fn oauth_authorize(
     Err(render_page(
         Status::Ok,
         shell,
-        &sign_in_page(ui, &page, &session, options).await,
+        &sign_in_page(ui, &page, &session, options),
     ))
 }
 
@@ -1026,7 +1023,7 @@ pub async fn oauth_authorize_sign_in(
         return Err(render_page(
             Status::Ok,
             shell,
-            &sign_in_page(ui, &page, &session, options).await,
+            &sign_in_page(ui, &page, &session, options),
         ));
     }
     let signed_in = shared
@@ -1091,7 +1088,7 @@ pub async fn oauth_authorize_sign_in(
             Err(render_page(
                 Status::Ok,
                 shell,
-                &sign_in_page(ui, &page, &session, options).await,
+                &sign_in_page(ui, &page, &session, options),
             ))
         }
     }
@@ -1151,7 +1148,7 @@ pub async fn oauth_authorize_select(
         return Err(render_page(
             Status::Ok,
             shell,
-            &sign_in_page(ui, &page, &session, options).await,
+            &sign_in_page(ui, &page, &session, options),
         ));
     }
     let (account, login_required) = linked_account(shell, shared, &session, &form.did, now).await?;
@@ -1190,7 +1187,7 @@ pub async fn oauth_authorize_select(
         return Err(render_page(
             Status::Ok,
             shell,
-            &sign_in_page(ui, &page, &session, options).await,
+            &sign_in_page(ui, &page, &session, options),
         ));
     }
     Err(either(
@@ -1513,8 +1510,7 @@ pub async fn oauth_authorize_reactivate(
                     &account,
                     form.session_token.clone(),
                     Some("Something went wrong".to_string()),
-                )
-                .await,
+                ),
             ));
         }
     }

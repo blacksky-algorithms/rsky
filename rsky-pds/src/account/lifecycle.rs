@@ -1,7 +1,7 @@
 //! Deactivating, reactivating and deleting an account from its pages.
 
 use super::manage::{page_message, SOMETHING_WENT_WRONG};
-use super::routes::{account_href, account_id, nav_for, page_session, redirect, PageAccount};
+use super::routes::{account_href, account_id, nav_for, page_session, redirect};
 use crate::account_manager::helpers::account::AvailabilityFlags;
 use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
@@ -97,7 +97,7 @@ pub fn verify_delete_intent(
 fn deactivate_page(
     ui: &UiState,
     session: &DeviceSession,
-    account: &PageAccount,
+    account: &AccountInfo,
     error: Option<String>,
 ) -> UiHtml {
     let base = manage_href(account);
@@ -205,7 +205,7 @@ pub async fn deactivate(
 fn reactivate_page(
     ui: &UiState,
     session: &DeviceSession,
-    account: &PageAccount,
+    account: &AccountInfo,
     error: Option<String>,
 ) -> UiHtml {
     let base = manage_href(account);
@@ -300,7 +300,7 @@ pub async fn reactivate(
 fn delete_page(
     ui: &UiState,
     session: &DeviceSession,
-    account: &PageAccount,
+    account: &AccountInfo,
     email: Option<String>,
     step: DeleteStep,
     code: String,

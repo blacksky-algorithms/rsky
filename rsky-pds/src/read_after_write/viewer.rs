@@ -1,9 +1,9 @@
 use crate::account_manager::helpers::auth::ServiceJwtParams;
 use crate::account_manager::AccountManager;
 use crate::actor_store::ActorStoreReader;
+use crate::image::url::ImageUrlBuilder;
 use crate::read_after_write::feed_json;
 use crate::read_after_write::types::{LocalRecords, RecordDescript};
-use crate::read_after_write::util;
 use crate::xrpc_server::auth::create_service_auth_headers;
 use crate::APP_USER_AGENT;
 use anyhow::{bail, Result};
@@ -52,42 +52,38 @@ pub type LocalViewerCreator =
     Box<dyn Fn(ActorStoreReader, AccountManager) -> LocalViewer + Send + Sync>;
 
 pub struct LocalViewerCreatorParams {
-    pub pds_hostname: String,
+    pub images: ImageUrlBuilder,
     pub appview_agent: Option<String>,
     pub appview_did: Option<String>,
-    pub appview_cdn_url_pattern: Option<String>,
 }
 
 pub struct LocalViewer {
     pub account_manager: AccountManager,
     pub did: String,
     pub actor_store: ActorStoreReader,
-    pub pds_hostname: String,
+    pub images: ImageUrlBuilder,
     pub appview_agent: Option<Agent>,
     appview_agent_str: Option<String>,
     pub appview_did: Option<String>,
-    pub appview_cdn_url_pattern: Option<String>,
 }
 
 impl LocalViewer {
     pub fn new(
         actor_store: ActorStoreReader,
         account_manager: AccountManager,
-        pds_hostname: String,
+        images: ImageUrlBuilder,
         appview_agent: Option<Agent>,
         appview_agent_str: Option<String>,
         appview_did: Option<String>,
-        appview_cdn_url_pattern: Option<String>,
     ) -> Self {
         LocalViewer {
             did: actor_store.did.clone(),
             actor_store,
             account_manager,
-            pds_hostname,
+            images,
             appview_agent,
             appview_agent_str,
             appview_did,
-            appview_cdn_url_pattern,
         }
     }
 
@@ -97,7 +93,7 @@ impl LocalViewer {
                 LocalViewer::new(
                     actor_store,
                     account_manager,
-                    params.pds_hostname.clone(),
+                    params.images.clone(),
                     match params.appview_agent {
                         None => None,
                         Some(ref bsky_app_view_url) => {
@@ -115,25 +111,13 @@ impl LocalViewer {
                     },
                     params.appview_agent.clone(),
                     params.appview_did.clone(),
-                    params.appview_cdn_url_pattern.clone(),
                 )
             },
         )
     }
 
     pub fn get_image_url(&self, pattern: String, cid: String) -> String {
-        match &self.appview_cdn_url_pattern {
-            None => format!(
-                "https://{}/xrpc/{}?did={}&cid={}",
-                self.pds_hostname,
-                Ids::ComAtprotoSyncGetBlob.as_str(),
-                self.did,
-                cid
-            ),
-            Some(appview_cdn_url_pattern) => {
-                util::nodejs_format(appview_cdn_url_pattern, &[&pattern, &self.did, &cid])
-            }
-        }
+        self.images.build(&pattern, &self.did, &cid)
     }
 
     pub async fn service_auth_headers(&self, did: &str, lxm: &str) -> Result<HeaderMap> {

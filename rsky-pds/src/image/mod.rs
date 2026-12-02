@@ -1,3 +1,5 @@
+pub mod url;
+
 use anyhow::Result;
 use image::ImageReader;
 use std::io::Cursor;

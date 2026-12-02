@@ -25,16 +25,10 @@ impl AccountCardView {
                 .clone()
                 .map(|h| format!("@{h}"))
                 .unwrap_or_else(|| account.did.clone()),
-            name: String::new(),
-            picture: String::new(),
+            name: account.name.clone().unwrap_or_default(),
+            picture: account.picture.clone().unwrap_or_default(),
             login_required,
             deactivated: account.deactivated,
         }
-    }
-
-    pub fn shown_as(mut self, shown: crate::ui::profile::Shown) -> Self {
-        self.name = shown.name;
-        self.picture = shown.picture;
-        self
     }
 }

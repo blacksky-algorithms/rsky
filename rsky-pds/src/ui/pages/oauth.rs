@@ -701,9 +701,12 @@ mod tests {
             email: None,
             email_verified: false,
             deactivated: true,
+            name: Some("X".into()),
+            picture: None,
         };
         let view = AccountCardView::from_account(&info, true);
         assert_eq!(view.handle, "@x.test");
+        assert_eq!((view.name.as_str(), view.picture.as_str()), ("X", ""));
         assert!(view.login_required && view.deactivated);
         let info = rsky_oauth::store::AccountInfo {
             handle: None,

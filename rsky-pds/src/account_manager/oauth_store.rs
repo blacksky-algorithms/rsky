@@ -1,5 +1,6 @@
 use crate::account_manager::helpers::account::AvailabilityFlags;
 use crate::account_manager::helpers::{account, password};
+use crate::account_manager::profile::{Profiles, Shown};
 use crate::db::sqlite::Db;
 use anyhow::Result;
 use rsky_common::time::from_str_to_micros;
@@ -13,14 +14,37 @@ use rusqlite::{params, OptionalExtension, Row};
 
 /// [`OAuthStore`] implementation over the PDS account database, mirroring
 /// the upstream `oauth-store.ts` semantics.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PdsOAuthStore {
     db: Db,
+    /// Where an account's display name and avatar come from; neither is set without it.
+    profiles: Option<Profiles>,
 }
 
 impl PdsOAuthStore {
     pub fn new(db: Db) -> Self {
-        Self { db }
+        Self { db, profiles: None }
+    }
+
+    pub fn with_profiles(mut self, profiles: Profiles) -> Self {
+        self.profiles = Some(profiles);
+        self
+    }
+
+    async fn account_info(&self, actor: account::ActorAccount) -> AccountInfo {
+        let shown = match &self.profiles {
+            Some(profiles) => profiles.shown(&actor.did).await,
+            None => Shown::default(),
+        };
+        AccountInfo {
+            did: actor.did,
+            handle: actor.handle,
+            email: actor.email,
+            email_verified: actor.email_confirmed_at.is_some(),
+            deactivated: actor.deactivated_at.is_some(),
+            name: shown.name,
+            picture: shown.picture,
+        }
     }
 }
 
@@ -48,16 +72,6 @@ fn to_json<T: serde::Serialize>(value: &T) -> Result<String, OAuthError> {
 
 fn from_json<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, OAuthError> {
     serde_json::from_str(json).map_err(server_error)
-}
-
-fn actor_to_account_info(actor: account::ActorAccount) -> AccountInfo {
-    AccountInfo {
-        did: actor.did,
-        handle: actor.handle,
-        email: actor.email,
-        email_verified: actor.email_confirmed_at.is_some(),
-        deactivated: actor.deactivated_at.is_some(),
-    }
 }
 
 fn device_session_changed() -> OAuthError {
@@ -592,7 +606,10 @@ impl OAuthStore for PdsOAuthStore {
             password::verify_account_password(&actor.did, &password_str.to_string(), &self.db)
                 .await
                 .map_err(server_error)?;
-        Ok(valid.then(|| actor_to_account_info(actor)))
+        Ok(match valid {
+            true => Some(self.account_info(actor).await),
+            false => None,
+        })
     }
 
     async fn get_account(&self, did: &str) -> Result<Option<AccountInfo>, OAuthError> {
@@ -606,7 +623,10 @@ impl OAuthStore for PdsOAuthStore {
         )
         .await
         .map_err(server_error)?;
-        Ok(found.map(actor_to_account_info))
+        Ok(match found {
+            Some(actor) => Some(self.account_info(actor).await),
+            None => None,
+        })
     }
 
     async fn create_device(&self, device_id: &str, data: &DeviceData) -> Result<(), OAuthError> {

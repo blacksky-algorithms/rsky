@@ -1520,6 +1520,8 @@ mod tests {
             email: email.map(String::from),
             email_verified: false,
             deactivated: false,
+            name: None,
+            picture: None,
         }
     }
 

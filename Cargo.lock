@@ -8225,7 +8225,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-daemon"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-trait",
  "axum 0.7.9",
@@ -8413,7 +8413,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-oauth"
-version = "1.1.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -8686,7 +8686,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-space-host"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "async-trait",
  "axum 0.7.9",
