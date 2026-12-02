@@ -31,7 +31,7 @@ use tokio::sync::RwLock;
 
 const CAR_MIME: &str = "application/vnd.ipld.car";
 const DEFAULT_LIMIT: usize = 50;
-const MAX_BLOB_BYTES: usize = 50 * 1024 * 1024;
+pub const MAX_BLOB_BYTES: usize = 50 * 1024 * 1024;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -42,7 +42,10 @@ pub fn routes() -> Router<AppState> {
         .route("/xrpc/com.atproto.repo.putRecord", post(put_record))
         .route("/xrpc/com.atproto.repo.deleteRecord", post(delete_record))
         .route("/xrpc/com.atproto.repo.applyWrites", post(apply_writes))
-        .route("/xrpc/com.atproto.repo.uploadBlob", post(upload_blob))
+        .route(
+            "/xrpc/com.atproto.repo.uploadBlob",
+            post(upload_blob).layer(axum::extract::DefaultBodyLimit::max(MAX_BLOB_BYTES)),
+        )
         .route("/xrpc/com.atproto.sync.getRepo", get(sync_get_repo))
         .route(
             "/xrpc/com.atproto.sync.getLatestCommit",
@@ -198,6 +201,7 @@ fn to_commit(did: &str, rev: &str, writes: &[Write], built: Built) -> Result<Rep
         group_did: did.to_string(),
         space_key: PUBLIC_REPO.to_string(),
         rev: rev.to_string(),
+        prev_rev: None,
         head: built.cid,
         writes,
         blocks,
@@ -210,13 +214,20 @@ pub struct Committed {
     pub record_cids: Vec<Option<String>>,
 }
 
-/// Applies `writes` to the group's public repo as one commit.
+/// Applies `writes` to the group's public repo as one commit, built on
+/// its head as it is once this host's other commits to it are done.
 pub async fn commit(
     state: &AppState,
     group: &GroupDetail,
     writes: Vec<Write>,
 ) -> Result<Committed> {
     let did = &group.record.did;
+    let _turn = super::repo_lock(did, PUBLIC_REPO).await;
+    let group = &state
+        .lifecycle_store
+        .get_group_detail(did)
+        .await?
+        .ok_or_else(|| GroupHostError::GroupNotFound(did.clone()))?;
     let current = state.lifecycle_store.all_records(did, PUBLIC_REPO).await?;
     let mut records = record_map(&current)?;
     for w in &writes {
@@ -238,7 +249,8 @@ pub async fn commit(
     let rev = next_rev(group.rev.as_deref())?;
     let key = HostKey::from_bytes(&group.signing_key)?;
     let built = build_repo(did, &key, &rev, &records).await?;
-    let commit = to_commit(did, &rev, &writes, built)?;
+    let mut commit = to_commit(did, &rev, &writes, built)?;
+    commit.prev_rev = group.rev.clone();
     let record_cids = commit
         .writes
         .iter()

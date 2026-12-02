@@ -1,6 +1,7 @@
 //! Group-scoped permissioned spaces: the group as their authority, and the
 //! group's own repo in each.
 
+pub mod credential;
 pub mod repo;
 pub mod wire_compat;
 
@@ -130,6 +131,9 @@ fn deny(decision: PolicyDecision) -> ApiResult<()> {
 
 /// Reads are open for a `publicRead` space, otherwise for who may read the group.
 pub async fn require_read(state: &AppState, space: &Hosted, headers: &HeaderMap) -> ApiResult<()> {
+    if credential::presented(state, space, headers, space.did()).await? {
+        return Ok(());
+    }
     if space.public_read() {
         return Ok(());
     }
@@ -325,15 +329,29 @@ pub async fn commit_space(
     state: &AppState,
     space: &Hosted,
     writes: &[(String, String, Option<Value>)],
+    creates: &[bool],
 ) -> ApiResult<(String, Vec<Option<String>>)> {
+    let key_name = space.key();
+    let _turn = crate::lifecycle::repo_lock(space.did(), &key_name).await;
+    let detail = state
+        .lifecycle_store
+        .get_space_detail(space.did(), &space.id.space_type, &space.id.skey)
+        .await?
+        .ok_or_else(|| space_not_found(&space.uri()))?;
     let current = state
         .lifecycle_store
-        .all_records(space.did(), &space.key())
+        .all_records(space.did(), &key_name)
         .await?;
-    for (collection, rkey, value) in writes {
+    for (i, (collection, rkey, value)) in writes.iter().enumerate() {
         let exists = current
             .iter()
             .any(|r| r.collection == *collection && r.rkey == *rkey);
+        if exists && creates.get(i).copied().unwrap_or(false) {
+            return Err(ApiError::bad(
+                "RecordAlreadyExists",
+                format!("{collection}/{rkey}"),
+            ));
+        }
         if value.is_none() && !exists {
             return Err(ApiError::not_found(
                 "RecordNotFound",
@@ -341,19 +359,17 @@ pub async fn commit_space(
             ));
         }
     }
-    let rev = next_rev(space.detail.rev.as_deref())?;
+    let rev = next_rev(detail.rev.as_deref())?;
     let key = HostKey::from_bytes(&space.group.signing_key)?;
-    let (commit, _) = repo::commit(space.did(), &space.id, &key, &rev, &current, writes)?;
+    let (mut commit, _) = repo::commit(space.did(), &space.id, &key, &rev, &current, writes)?;
+    commit.prev_rev = detail.rev;
     let cids = commit
         .writes
         .iter()
         .map(|w| w.value.as_ref().map(|(cid, _)| cid.clone()))
         .collect();
     state.lifecycle_store.apply_commit(commit).await?;
-    state
-        .sync_hook
-        .on_space_commit(space.did(), &space.uri(), &rev)
-        .await?;
+    crate::lifecycle::handlers::announce(state, space.did(), &space.uri(), &rev).await;
     Ok((rev, cids))
 }
 
@@ -402,23 +418,12 @@ async fn write_one(
     };
     rsky_syntax::record_key::ensure_valid_record_key(rkey.as_str())
         .map_err(|_| ApiError::bad("InvalidRequest", "rkey is not a record key"))?;
-    if create
-        && state
-            .lifecycle_store
-            .get_record(space.did(), &space.key(), collection, &rkey)
-            .await?
-            .is_some()
-    {
-        return Err(ApiError::bad(
-            "RecordAlreadyExists",
-            format!("{collection}/{rkey}"),
-        ));
-    }
     let value = record_value(body, collection)?;
     let (rev, cids) = commit_space(
         state,
         &space,
         &[(collection.to_string(), rkey.clone(), Some(value))],
+        &[create],
     )
     .await?;
     Ok(Json(json!({
@@ -456,6 +461,7 @@ async fn delete_record(
         &state,
         &space,
         &[(collection.to_string(), rkey.to_string(), None)],
+        &[false],
     )
     .await?;
     Ok(Json(json!({ "commit": { "rev": rev } })))
@@ -481,7 +487,8 @@ async fn apply_writes(
         .iter()
         .map(|w| (w.collection.clone(), w.rkey.clone(), w.value.clone()))
         .collect();
-    let (rev, cids) = commit_space(&state, &space, &tuples).await?;
+    let creates: Vec<bool> = writes.iter().map(|w| w.create).collect();
+    let (rev, cids) = commit_space(&state, &space, &tuples, &creates).await?;
     let mut results = write_results(space.did(), &writes, &cids);
     for (result, w) in results.iter_mut().zip(&writes) {
         if result.get("uri").is_some() {

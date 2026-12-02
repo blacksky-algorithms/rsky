@@ -7,8 +7,8 @@ use super::identity::{domain_did, name_taken, normalize_handle};
 use super::migration::{arriving_address, recommended_creds};
 use super::repo::{initial_commit, next_rev, Write};
 use super::{
-    audit, extract_actor_did, members_space, meta_space, plc, str_field, ApiError, ApiResult,
-    HostKey,
+    audit, extract_actor_did, members_space, meta_space, outbound, plc, str_field, ApiError,
+    ApiResult, HostKey, KemKey,
 };
 use crate::spaces;
 use crate::state::AppState;
@@ -17,16 +17,16 @@ use crate::store::lifecycle::{
 };
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::time::Duration;
 
 const IMPORT: &str = "import";
 const IMPORT_LXM: &str = "com.atproto.server.createAccount";
-const PULL_TIMEOUT: Duration = Duration::from_secs(60);
+const RECORDS_AT_MOST: usize = 100_000;
+const MOVE_SESSION: &str = "move_session";
 const PAGE: &str = "100";
 
 pub fn routes() -> Router<AppState> {
@@ -38,7 +38,9 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/xrpc/org.atgrp.internal.importAccountSpace",
-            post(import_account_space),
+            post(import_account_space).layer(axum::extract::DefaultBodyLimit::max(
+                super::repo::MAX_BLOB_BYTES,
+            )),
         )
         .route(
             "/xrpc/org.atgrp.internal.completeImport",
@@ -60,10 +62,6 @@ pub fn routes() -> Router<AppState> {
             "/xrpc/org.atgrp.internal.getAccountMove",
             get(get_account_move),
         )
-}
-
-fn upstream(e: impl std::fmt::Display) -> ApiError {
-    ApiError::new(StatusCode::BAD_GATEWAY, "UpstreamFailure", e.to_string())
 }
 
 /// An account elsewhere, as its DID document names it.
@@ -159,39 +157,15 @@ async fn check_import(
     Ok(Json(out))
 }
 
-async fn pds_json(
-    state: &AppState,
-    pds: &str,
-    nsid: &str,
-    query: &[(&str, &str)],
-) -> ApiResult<Value> {
-    let res = state
-        .http_client
-        .get(format!("{pds}/xrpc/{nsid}"))
-        .query(query)
-        .timeout(PULL_TIMEOUT)
-        .send()
-        .await
-        .map_err(upstream)?;
-    if !res.status().is_success() {
-        return Err(upstream(format!("{nsid}: {}", res.status())));
-    }
-    res.json().await.map_err(upstream)
+async fn pds_json(pds: &str, nsid: &str, query: &[(&str, &str)]) -> ApiResult<Value> {
+    let res = outbound::get(&format!("{pds}/xrpc/{nsid}"), query).await?;
+    outbound::json(res).await
 }
 
 /// Every public record and file the account's server holds for it.
-async fn pull_account(
-    state: &AppState,
-    acct: &Account,
-) -> ApiResult<(Vec<Write>, Vec<StoredBlob>)> {
+async fn pull_account(acct: &Account) -> ApiResult<(Vec<Write>, Vec<StoredBlob>)> {
     let did = acct.did.as_str();
-    let described = pds_json(
-        state,
-        &acct.pds,
-        "com.atproto.repo.describeRepo",
-        &[("repo", did)],
-    )
-    .await?;
+    let described = pds_json(&acct.pds, "com.atproto.repo.describeRepo", &[("repo", did)]).await?;
     let mut writes = Vec::new();
     for collection in described["collections"]
         .as_array()
@@ -205,7 +179,7 @@ async fn pull_account(
             if let Some(c) = cursor.as_deref() {
                 q.push(("cursor", c));
             }
-            let page = pds_json(state, &acct.pds, "com.atproto.repo.listRecords", &q).await?;
+            let page = pds_json(&acct.pds, "com.atproto.repo.listRecords", &q).await?;
             for r in page["records"].as_array().into_iter().flatten() {
                 let rkey = r["uri"]
                     .as_str()
@@ -213,19 +187,19 @@ async fn pull_account(
                     .unwrap_or_default();
                 writes.push(Write::put(collection, rkey, r["value"].clone()));
             }
+            if writes.len() > RECORDS_AT_MOST {
+                return Err(ApiError::bad(
+                    "InvalidArchive",
+                    "the account holds too many records to move",
+                ));
+            }
             cursor = page["cursor"].as_str().map(str::to_string);
             if cursor.is_none() || page["records"].as_array().is_none_or(Vec::is_empty) {
                 break;
             }
         }
     }
-    let listed = pds_json(
-        state,
-        &acct.pds,
-        "com.atproto.sync.listBlobs",
-        &[("did", did)],
-    )
-    .await?;
+    let listed = pds_json(&acct.pds, "com.atproto.sync.listBlobs", &[("did", did)]).await?;
     let mut blobs = Vec::new();
     for cid in listed["cids"]
         .as_array()
@@ -233,21 +207,15 @@ async fn pull_account(
         .flatten()
         .filter_map(Value::as_str)
     {
-        let res = state
-            .http_client
-            .get(format!("{}/xrpc/com.atproto.sync.getBlob", acct.pds))
-            .query(&[("did", did), ("cid", cid)])
-            .timeout(PULL_TIMEOUT)
-            .send()
-            .await
-            .map_err(upstream)?;
+        let url = format!("{}/xrpc/com.atproto.sync.getBlob", acct.pds);
+        let res = outbound::get(&url, &[("did", did), ("cid", cid)]).await?;
         let mime = res
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_string();
-        let bytes = res.bytes().await.map_err(upstream)?.to_vec();
+        let bytes = outbound::body(res, outbound::BLOB_AT_MOST).await?;
         if super::raw_cid(&bytes) != cid {
             return Err(ApiError::bad(
                 "InvalidArchive",
@@ -291,9 +259,9 @@ async fn stage(
         ));
     }
     let land = landing(state, acct, label).await?;
-    let (writes, blobs) = pull_account(state, acct).await?;
+    let (writes, blobs) = pull_account(acct).await?;
     let name = display_name(&writes, &land.label);
-    let (signing, kem) = (HostKey::generate(), HostKey::generate());
+    let (signing, kem, rotation) = (HostKey::generate(), KemKey::generate(), HostKey::generate());
     let founding = Founding {
         display_name: name.clone(),
         description: None,
@@ -323,7 +291,7 @@ async fn stage(
             address: Some(land.address.clone()),
             status: GroupStatus::Deactivated,
             kem_key: Some(kem.secret().to_vec()),
-            rotation_key: None,
+            rotation_key: Some(rotation.secret().to_vec()),
             plc_op: None,
             spaces: space_details,
             commits,
@@ -335,7 +303,7 @@ async fn stage(
             .put_blob(did, PUBLIC_REPO, blob.clone())
             .await?;
     }
-    let creds = recommended_creds(state, &land.handle, &signing, &kem)?;
+    let creds = recommended_creds(state, &land.handle, &signing, &kem, &rotation)?;
     let now = rsky_common::now();
     state
         .lifecycle_store
@@ -433,8 +401,10 @@ async fn import_account_space(
             )
             .uri();
             let records = commit.writes.len();
-            state.lifecycle_store.put_space_detail(detail).await?;
-            state.lifecycle_store.apply_commit(commit).await?;
+            state
+                .lifecycle_store
+                .create_space_with_commit(detail, commit)
+                .await?;
             Ok(Json(json!({ "space": uri, "records": records })))
         }
         "repo" => {
@@ -458,14 +428,8 @@ async fn import_account_space(
                     ))
                 })
                 .collect::<ApiResult<_>>()?;
-            let current = state
-                .lifecycle_store
-                .all_records(&p.did, &space.key())
-                .await?;
-            let rev = next_rev(space.detail.rev.as_deref())?;
-            let (commit, _) =
-                spaces::repo::commit(&p.did, &space.id, &key, &rev, &current, &writes)?;
-            state.lifecycle_store.apply_commit(commit).await?;
+            let creates = vec![false; writes.len()];
+            spaces::commit_space(&state, &space, &writes, &creates).await?;
             Ok(Json(json!({ "space": uri, "records": writes.len() })))
         }
         "blob" => {
@@ -523,10 +487,7 @@ async fn finish(state: &AppState, job: &MigrationJob, op: &Value) -> ApiResult<V
     seat_stewards(state, did, &[steward.clone()]).await?;
     for s in store.list_space_details(did).await? {
         let uri = rsky_space::SpaceId::new(did, s.space.space_type, s.space.skey).uri();
-        state
-            .sync_hook
-            .on_space_commit(did, &uri, &s.rev.unwrap_or_default())
-            .await?;
+        super::handlers::announce(state, did, &uri, &s.rev.unwrap_or_default()).await;
     }
     store.delete_job(&job.id).await?;
     audit(state, did, Some(&steward), "completeImport", json!({})).await;
@@ -555,16 +516,74 @@ struct MoveBody {
     address: Option<String>,
 }
 
+/// Keeps the session the caller signed in to their account's server
+/// with, for the move to act on it there.
+pub async fn put_move_session(state: &AppState, did: &str, access_jwt: &str) -> ApiResult<()> {
+    let now = rsky_common::now();
+    state
+        .lifecycle_store
+        .put_job(MigrationJob {
+            id: format!("{MOVE_SESSION}:{did}"),
+            kind: MOVE_SESSION.into(),
+            group_did: did.to_string(),
+            actor_did: Some(did.to_string()),
+            state: "signed_in".into(),
+            token: Some(access_jwt.to_string()),
+            detail_json: "{}".into(),
+            expires_at: None,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .await?;
+    Ok(())
+}
+
+async fn move_session(state: &AppState, did: &str) -> ApiResult<String> {
+    state
+        .lifecycle_store
+        .get_job(&format!("{MOVE_SESSION}:{did}"))
+        .await?
+        .and_then(|j| j.token)
+        .ok_or_else(|| ApiError::bad("SignInAgain", "sign in to the account's server again"))
+}
+
+/// Calls `nsid` on the account's server as the account.
+async fn as_account(pds: &str, session: &str, nsid: &str, body: &Value) -> ApiResult<Value> {
+    let url = outbound::checked(&format!("{pds}/xrpc/{nsid}"))?;
+    let res = outbound::client()
+        .post(url)
+        .bearer_auth(session)
+        .json(body)
+        .send()
+        .await
+        .map_err(outbound::upstream)?;
+    if !res.status().is_success() {
+        return Err(outbound::upstream(format!(
+            "{nsid}: the account's server answered {}",
+            res.status()
+        )));
+    }
+    let bytes = outbound::body(res, outbound::JSON_AT_MOST).await?;
+    Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
 async fn start_account_move(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<MoveBody>,
 ) -> ApiResult<Json<Value>> {
     let did = extract_actor_did(&headers)?;
+    let session = move_session(&state, &did).await?;
     let acct = account(&state, &did).await?;
-    Ok(Json(
-        stage(&state, &acct, &did, body.address.as_deref(), "account_move").await?,
-    ))
+    let staged = stage(&state, &acct, &did, body.address.as_deref(), "account_move").await?;
+    as_account(
+        &acct.pds,
+        &session,
+        "com.atproto.identity.requestPlcOperationSignature",
+        &Value::Null,
+    )
+    .await?;
+    Ok(Json(staged))
 }
 
 async fn finish_account_move(
@@ -576,28 +595,25 @@ async fn finish_account_move(
     let job = staged(&state, &did, &did)
         .await
         .map_err(|_| ApiError::bad("NotStarted", "the move is not started (startAccountMove)"))?;
-    let code = str_field(&body, "code")?;
+    let session = move_session(&state, &did).await?;
+    let code = str_field(&body, "code")?.trim();
     let detail: Value = serde_json::from_str(&job.detail_json).unwrap_or_default();
     let mut request = detail["recommendedCreds"].clone();
     request["token"] = json!(code);
     let pds = detail["pds"].as_str().unwrap_or_default();
-    let mut call = state
-        .http_client
-        .post(format!("{pds}/xrpc/com.atproto.identity.signPlcOperation"))
-        .json(&request)
-        .timeout(PULL_TIMEOUT);
-    if let Some(auth) = headers.get(header::AUTHORIZATION) {
-        call = call.header(header::AUTHORIZATION, auth.clone());
-    }
-    let res = call.send().await.map_err(upstream)?;
-    if !res.status().is_success() {
-        return Err(upstream(format!(
-            "the account's server refused the code: {}",
-            res.status()
-        )));
-    }
-    let signed: Value = res.json().await.map_err(upstream)?;
-    Ok(Json(finish(&state, &job, &signed["operation"]).await?))
+    let signed = as_account(
+        pds,
+        &session,
+        "com.atproto.identity.signPlcOperation",
+        &request,
+    )
+    .await?;
+    let done = finish(&state, &job, &signed["operation"]).await?;
+    state
+        .lifecycle_store
+        .delete_job(&format!("{MOVE_SESSION}:{did}"))
+        .await?;
+    Ok(Json(done))
 }
 
 async fn cancel_account_move(
@@ -616,6 +632,10 @@ async fn cancel_account_move(
             state.lifecycle_store.purge_group(&did).await?;
         }
     }
+    state
+        .lifecycle_store
+        .delete_job(&format!("{MOVE_SESSION}:{did}"))
+        .await?;
     Ok(Json(json!({})))
 }
 

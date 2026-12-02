@@ -104,6 +104,7 @@ pub fn commit(
             group_did: group_did.to_string(),
             space_key: space_key(space),
             rev: rev.to_string(),
+            prev_rev: None,
             head: hex::encode(hash),
             writes: record_writes,
             blocks: vec![(commit_cid, bytes)],

@@ -4,7 +4,7 @@
 use super::{Migration, Page, SqliteDb};
 use crate::error::{GroupHostError, Result};
 use async_trait::async_trait;
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 pub const MIGRATIONS: &[Migration] = &[
@@ -252,6 +252,9 @@ pub struct RepoCommit {
     pub group_did: String,
     pub space_key: String,
     pub rev: String,
+    /// The repo's revision this commit was built on; the commit is refused
+    /// if the repo has moved since.
+    pub prev_rev: Option<String>,
     /// The commit CID (public repo) or LtHash digest (space repo), hex or CID string.
     pub head: String,
     pub writes: Vec<RecordWrite>,
@@ -379,6 +382,8 @@ pub trait LifecycleStore: Send + Sync {
 
     /// Applies record writes and replaces the repo's head and blocks atomically.
     async fn apply_commit(&self, commit: RepoCommit) -> Result<()>;
+    /// Makes a space and its repo's first commit in one transaction.
+    async fn create_space_with_commit(&self, space: SpaceDetail, commit: RepoCommit) -> Result<()>;
     async fn get_record(
         &self,
         group_did: &str,
@@ -580,7 +585,33 @@ fn split_space_key(space_key: &str) -> Option<(&str, &str)> {
     space_key.split_once('/')
 }
 
+fn current_rev(tx: &Transaction, c: &RepoCommit) -> Result<Option<Option<String>>> {
+    let found = match split_space_key(&c.space_key) {
+        None => tx
+            .query_row("SELECT rev FROM groups WHERE did = ?1", [&c.group_did], |r| r.get(0))
+            .optional()?,
+        Some((space_type, skey)) => tx
+            .query_row(
+                "SELECT rev FROM group_spaces WHERE group_did = ?1 AND space_type = ?2 AND skey = ?3",
+                params![c.group_did, space_type, skey],
+                |r| r.get(0),
+            )
+            .optional()?,
+    };
+    Ok(found)
+}
+
 fn write_commit(tx: &Transaction, c: &RepoCommit, now: &str) -> Result<()> {
+    let current = current_rev(tx, c)?.ok_or_else(|| {
+        GroupHostError::NotFound(format!("no repo {} for {}", c.space_key, c.group_did))
+    })?;
+    if current != c.prev_rev {
+        return Err(GroupHostError::Conflict(format!(
+            "the repo moved to {} since {}",
+            current.as_deref().unwrap_or("nothing"),
+            c.prev_rev.as_deref().unwrap_or("nothing"),
+        )));
+    }
     for w in &c.writes {
         let prev: Option<String> = tx
             .query_row(
@@ -643,7 +674,7 @@ fn write_commit(tx: &Transaction, c: &RepoCommit, now: &str) -> Result<()> {
             params![c.group_did, c.space_key, cid, bytes],
         )?;
     }
-    let updated = match split_space_key(&c.space_key) {
+    match split_space_key(&c.space_key) {
         None => tx.execute(
             "UPDATE groups SET rev = ?2, head_cid = ?3, updated_at = ?4 WHERE did = ?1",
             params![c.group_did, c.rev, c.head, now],
@@ -654,12 +685,6 @@ fn write_commit(tx: &Transaction, c: &RepoCommit, now: &str) -> Result<()> {
             params![c.group_did, space_type, skey, c.rev, c.head],
         )?,
     };
-    if updated == 0 {
-        return Err(GroupHostError::NotFound(format!(
-            "no repo {} for {}",
-            c.space_key, c.group_did
-        )));
-    }
     Ok(())
 }
 
@@ -860,7 +885,7 @@ impl LifecycleStore for SqliteLifecycleStore {
         );
         self.db
             .with_conn(move |c| {
-                let tx = c.transaction()?;
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let key = format!("{t}/{s}");
                 for table in ["repo_records", "repo_ops", "repo_blocks", "repo_blobs"] {
                     tx.execute(
@@ -883,7 +908,7 @@ impl LifecycleStore for SqliteLifecycleStore {
         self.db
             .with_conn(move |c| {
                 let now = rsky_common::now();
-                let tx = c.transaction()?;
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 insert_group(&tx, &b, &now)?;
                 for space in &b.spaces {
                     upsert_space(&tx, space)?;
@@ -953,7 +978,7 @@ impl LifecycleStore for SqliteLifecycleStore {
         let did = did.to_string();
         self.db
             .with_conn(move |c| {
-                let tx = c.transaction()?;
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute("DELETE FROM migration_jobs WHERE group_did = ?1", [&did])?;
                 let n = tx.execute("DELETE FROM groups WHERE did = ?1", [&did])?;
                 tx.commit()?;
@@ -1148,10 +1173,37 @@ impl LifecycleStore for SqliteLifecycleStore {
             .await
     }
 
+    async fn create_space_with_commit(&self, space: SpaceDetail, commit: RepoCommit) -> Result<()> {
+        self.db
+            .with_conn(move |c| {
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM group_spaces WHERE group_did = ?1 \
+                     AND space_type = ?2 AND skey = ?3)",
+                    params![
+                        space.space.group_did,
+                        space.space.space_type,
+                        space.space.skey
+                    ],
+                    |r| r.get(0),
+                )?;
+                if exists {
+                    return Err(GroupHostError::BadRequest(
+                        "SpaceAlreadyExists: the space exists already".into(),
+                    ));
+                }
+                upsert_space(&tx, &space)?;
+                write_commit(&tx, &commit, &rsky_common::now())?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
     async fn apply_commit(&self, commit: RepoCommit) -> Result<()> {
         self.db
             .with_conn(move |c| {
-                let tx = c.transaction()?;
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 write_commit(&tx, &commit, &rsky_common::now())?;
                 tx.commit()?;
                 Ok(())
@@ -1593,6 +1645,7 @@ mod tests {
             group_did: "did:plc:g".into(),
             space_key: "org.atgrp.space/missing".into(),
             rev: "r1".into(),
+            prev_rev: None,
             head: "h".into(),
             writes: vec![write("org.atgrp.group.meta", "self", Some("a"))],
             blocks: vec![],
@@ -1632,15 +1685,17 @@ mod tests {
         s.create_group(new_group("did:plc:g", "g.test"))
             .await
             .unwrap();
-        let commit = |rev: &str, writes| RepoCommit {
+        let commit = |prev: Option<&str>, rev: &str, writes| RepoCommit {
             group_did: "did:plc:g".into(),
             space_key: PUBLIC_REPO.into(),
             rev: rev.into(),
+            prev_rev: prev.map(str::to_string),
             head: format!("head-{rev}"),
             writes,
             blocks: vec![("b1".into(), vec![1, 2])],
         };
         s.apply_commit(commit(
+            None,
             "r1",
             vec![
                 write("a.b.c", "1", Some("x")),
@@ -1650,7 +1705,12 @@ mod tests {
         ))
         .await
         .unwrap();
+        let stale = s
+            .apply_commit(commit(None, "r2", vec![write("a.b.c", "9", Some("z"))]))
+            .await;
+        assert!(matches!(stale, Err(GroupHostError::Conflict(_))));
         s.apply_commit(commit(
+            Some("r1"),
             "r2",
             vec![write("a.b.c", "1", Some("x2")), write("a.b.d", "1", None)],
         ))

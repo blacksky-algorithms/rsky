@@ -230,15 +230,40 @@ pub async fn resolve(state: &AppState, did: &str, local_op: Option<&str>) -> Res
             return Err(GroupHostError::NotFound(format!("no document for {did}")));
         }
     }
-    let url = match did.strip_prefix("did:web:") {
-        Some(host) => format!("https://{}/.well-known/did.json", host.replace("%3A", ":")),
-        None => format!("{}/{did}", plc_url(state)),
-    };
-    let res = state.http_client.get(url).send().await.map_err(upstream)?;
+    if let Some(host) = did.strip_prefix("did:web:") {
+        let url = format!("https://{}/.well-known/did.json", host.replace("%3A", ":"));
+        let res = super::outbound::get(&url, &[])
+            .await
+            .map_err(|_| GroupHostError::NotFound(format!("no document for {did}")))?;
+        return super::outbound::json(res)
+            .await
+            .map_err(|e| GroupHostError::SpaceHost(e.message));
+    }
+    let res = state
+        .http_client
+        .get(format!("{}/{did}", plc_url(state)))
+        .send()
+        .await
+        .map_err(upstream)?;
     if !res.status().is_success() {
         return Err(GroupHostError::NotFound(format!("no document for {did}")));
     }
     res.json().await.map_err(upstream)
+}
+
+/// The operation the group's next one builds on: the directory's last,
+/// or the one kept here when identities stay on this host.
+pub async fn current_op(state: &AppState, did: &str, stored: Option<&str>) -> Result<Value> {
+    if !is_local(state) {
+        return last_op(state, did).await;
+    }
+    stored
+        .and_then(|op| serde_json::from_str(op).ok())
+        .ok_or_else(|| {
+            GroupHostError::BadRequest(
+                "NotController: this host holds no operation for the group".into(),
+            )
+        })
 }
 
 /// `did`'s last operation, as the directory has it.

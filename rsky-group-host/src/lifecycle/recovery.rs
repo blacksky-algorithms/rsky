@@ -3,12 +3,11 @@
 
 use super::identity::update_plc;
 use super::{
-    audit, extract_actor_did, group_detail, random_token, require, rotation_key, str_field,
-    timestamp_in, ApiError, ApiResult,
+    audit, extract_actor_did, group_detail, require, rotation_key, str_field, ApiError, ApiResult,
 };
 use crate::policy::GroupAction;
 use crate::state::AppState;
-use crate::store::lifecycle::{GroupDetail, MigrationJob};
+use crate::store::lifecycle::GroupDetail;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
@@ -16,8 +15,8 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-const PLC_TOKEN_JOB: &str = "plc_token";
-const PLC_TOKEN_TTL_SECS: i64 = 15 * 60;
+/// PLC allows five rotation keys, one of which is this host's.
+pub const PLC_RECOVERY_KEYS_AT_MOST: usize = 4;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -33,14 +32,13 @@ pub fn routes() -> Router<AppState> {
             "/xrpc/org.atgrp.internal.listRecoveryKeys",
             get(list_recovery_keys),
         )
-        .route(
-            "/xrpc/com.atproto.identity.requestPlcOperationSignature",
-            post(request_plc_operation_signature),
-        )
-        .route(
-            "/xrpc/com.atproto.identity.signPlcOperation",
-            post(sign_plc_operation),
-        )
+}
+
+pub fn max_keys(state: &AppState) -> usize {
+    state
+        .config
+        .max_recovery_keys
+        .min(PLC_RECOVERY_KEYS_AT_MOST)
 }
 
 async fn steward(
@@ -67,7 +65,7 @@ pub fn check_did_key(key: &str) -> ApiResult<()> {
 
 /// Rotation keys, stewards' first, ahead of the host's.
 async fn rotation_keys(state: &AppState, group: &GroupDetail) -> ApiResult<Vec<String>> {
-    let host = rotation_key(state, group)?.did_key();
+    let host = rotation_key(group)?.did_key();
     let mut keys: Vec<String> = state
         .lifecycle_store
         .list_recovery_keys(&group.record.did)
@@ -95,18 +93,15 @@ async fn add_recovery_key(
             format!("{key} is already a recovery key"),
         ));
     }
-    if held.len() >= state.config.max_recovery_keys {
+    if held.len() >= max_keys(&state) {
         return Err(ApiError::bad(
             "TooManyKeys",
-            format!(
-                "a group holds at most {} recovery keys",
-                state.config.max_recovery_keys
-            ),
+            format!("a group holds at most {} recovery keys", max_keys(&state)),
         ));
     }
     let mut keys: Vec<String> = held.into_iter().map(|k| k.key_did).collect();
     keys.push(key.to_string());
-    keys.push(rotation_key(&state, &group)?.did_key());
+    keys.push(rotation_key(&group)?.did_key());
     update_plc(&state, &group, |op| op["rotationKeys"] = json!(keys)).await?;
     state
         .lifecycle_store
@@ -131,7 +126,7 @@ async fn remove_recovery_key(
     let (group, actor) = steward(&state, &headers, str_field(&body, "group")?).await?;
     let did = &group.record.did;
     let key = str_field(&body, "key")?;
-    if key == rotation_key(&state, &group)?.did_key() {
+    if key == rotation_key(&group)?.did_key() {
         return Err(ApiError::bad(
             "HostKey",
             "this host's own key cannot be removed",
@@ -149,7 +144,7 @@ async fn remove_recovery_key(
         .map(|k| k.key_did)
         .filter(|k| k != key)
         .collect();
-    keys.push(rotation_key(&state, &group)?.did_key());
+    keys.push(rotation_key(&group)?.did_key());
     update_plc(&state, &group, |op| op["rotationKeys"] = json!(keys)).await?;
     state.lifecycle_store.remove_recovery_key(did, key).await?;
     audit(
@@ -174,7 +169,7 @@ async fn list_recovery_keys(
     Query(p): Query<GroupParams>,
 ) -> ApiResult<Json<Value>> {
     let (group, _) = steward(&state, &headers, &p.group).await?;
-    let host = rotation_key(&state, &group)?.did_key();
+    let host = rotation_key(&group)?.did_key();
     let on_plc: Vec<String> = group
         .plc_op
         .as_deref()
@@ -202,73 +197,8 @@ async fn list_recovery_keys(
     Ok(Json(json!({
         "keys": keys,
         "hostHolds": host_holds,
-        "max": state.config.max_recovery_keys,
+        "max": max_keys(&state),
     })))
-}
-
-async fn request_plc_operation_signature(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> ApiResult<Json<Value>> {
-    let (group, actor) = steward(&state, &headers, str_field(&body, "group")?).await?;
-    let did = &group.record.did;
-    let now = rsky_common::now();
-    let token = random_token();
-    state
-        .lifecycle_store
-        .put_job(MigrationJob {
-            id: format!("{PLC_TOKEN_JOB}:{did}"),
-            kind: PLC_TOKEN_JOB.into(),
-            group_did: did.clone(),
-            actor_did: Some(actor.clone()),
-            state: "issued".into(),
-            token: Some(token.clone()),
-            detail_json: "{}".into(),
-            expires_at: Some(timestamp_in(PLC_TOKEN_TTL_SECS)),
-            created_at: now.clone(),
-            updated_at: now,
-        })
-        .await?;
-    audit(
-        &state,
-        did,
-        Some(&actor),
-        "requestPlcOperationSignature",
-        json!({}),
-    )
-    .await;
-    Ok(Json(json!({ "token": token })))
-}
-
-/// Signs the group's next PLC operation with the host's rotation key,
-/// without publishing it, for the caller to hand to another host.
-async fn sign_plc_operation(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> ApiResult<Json<Value>> {
-    let (group, actor) = steward(&state, &headers, str_field(&body, "group")?).await?;
-    let did = &group.record.did;
-    let id = format!("{PLC_TOKEN_JOB}:{did}");
-    let job = state.lifecycle_store.get_job(&id).await?;
-    let valid = job.as_ref().is_some_and(|j| {
-        j.token.as_deref() == body["token"].as_str()
-            && j.expires_at
-                .as_ref()
-                .is_some_and(|e| *e > rsky_common::now())
-            && j.actor_did.as_deref() == Some(actor.as_str())
-    });
-    if !valid {
-        return Err(ApiError::bad(
-            "InvalidToken",
-            "no live signature token for this request",
-        ));
-    }
-    state.lifecycle_store.delete_job(&id).await?;
-    let op = signed_operation(&state, &group, &body).await?;
-    audit(&state, did, Some(&actor), "signPlcOperation", json!({})).await;
-    Ok(Json(json!({ "operation": op })))
 }
 
 /// The group's next operation, with the fields `changes` names replacing
@@ -278,16 +208,7 @@ pub async fn signed_operation(
     group: &GroupDetail,
     changes: &Value,
 ) -> ApiResult<Value> {
-    let prev: Value = group
-        .plc_op
-        .as_deref()
-        .and_then(|op| serde_json::from_str(op).ok())
-        .ok_or_else(|| {
-            ApiError::bad(
-                "NotController",
-                "this host holds no operation for the group",
-            )
-        })?;
+    let prev = super::plc::current_op(state, &group.record.did, group.plc_op.as_deref()).await?;
     let keys = rotation_keys(state, group).await?;
     let op = super::plc::next_op(&prev, |op| {
         op["rotationKeys"] = json!(keys);
@@ -302,7 +223,7 @@ pub async fn signed_operation(
             }
         }
     })?;
-    Ok(super::plc::sign(op, &rotation_key(state, group)?)?)
+    Ok(super::plc::sign(op, &rotation_key(group)?)?)
 }
 
 #[cfg(test)]
@@ -460,66 +381,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_plc_operation_needs_a_live_token() {
+    async fn identity_signing_methods_are_not_served() {
         let h = harness();
-        let did = create_group(&h.state, "riders").await;
-        let sign = "/xrpc/com.atproto.identity.signPlcOperation";
-        let (_, out) = send(
-            &h.state,
-            "POST",
-            sign,
-            Some(FOUNDER),
-            Some(json!({ "group": did, "token": "x" })),
-        )
-        .await;
-        assert_eq!(out["error"], "InvalidToken");
-        let (status, out) = send(
-            &h.state,
-            "POST",
-            "/xrpc/com.atproto.identity.requestPlcOperationSignature",
-            Some(FOUNDER),
-            Some(json!({ "group": did })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let token = out["token"].as_str().unwrap().to_string();
-        let changes = json!({ "group": did, "token": token, "services": { "atproto_pds": { "type": "AtprotoPersonalDataServer", "endpoint": "https://elsewhere.test" } } });
-        let (_, out) = send(
-            &h.state,
-            "POST",
-            sign,
-            Some(STRANGER),
-            Some(changes.clone()),
-        )
-        .await;
-        assert_eq!(out["error"], "Forbidden");
-        let (status, out) =
-            send(&h.state, "POST", sign, Some(FOUNDER), Some(changes.clone())).await;
-        assert_eq!(status, StatusCode::OK, "{out}");
-        let op = &out["operation"];
-        assert_eq!(
-            op["services"]["atproto_pds"]["endpoint"],
-            "https://elsewhere.test"
-        );
-        let detail = h
-            .state
-            .lifecycle_store
-            .get_group_detail(&did)
-            .await
-            .unwrap()
-            .unwrap();
-        let key = rotation_key(&h.state, &detail).unwrap();
-        assert!(super::super::plc::verify(op, &key.did_key()));
-        let (_, out) = send(&h.state, "POST", sign, Some(FOUNDER), Some(changes)).await;
-        assert_eq!(out["error"], "InvalidToken");
-        let mut detail = detail;
-        detail.plc_op = None;
-        assert_eq!(
-            signed_operation(&h.state, &detail, &json!({}))
-                .await
-                .unwrap_err()
-                .code,
-            "NotController"
-        );
+        for nsid in ["requestPlcOperationSignature", "signPlcOperation"] {
+            let (status, _) = send(
+                &h.state,
+                "POST",
+                &format!("/xrpc/com.atproto.identity.{nsid}"),
+                Some(FOUNDER),
+                Some(json!({})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{nsid}");
+        }
+    }
+
+    #[test]
+    fn max_keys_never_exceeds_plc() {
+        let mut cfg = config("groups.test", "local");
+        cfg.max_recovery_keys = 9;
+        assert_eq!(max_keys(&harness_with(cfg).state), 4);
+        let mut cfg = config("groups.test", "local");
+        cfg.max_recovery_keys = 2;
+        assert_eq!(max_keys(&harness_with(cfg).state), 2);
     }
 }

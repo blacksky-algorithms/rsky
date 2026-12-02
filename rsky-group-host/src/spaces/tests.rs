@@ -12,6 +12,7 @@ use rsky_space_host::policy::Policy;
 use rsky_space_host::signing::Signer;
 use rsky_space_host::store::{InMemoryRegistrations, InMemoryWriterSet};
 use std::sync::Arc;
+use tower::ServiceExt;
 
 const POST: &str = "org.atgrp.post";
 
@@ -582,61 +583,296 @@ async fn space_blobs() {
     );
 }
 
+async fn send_with(
+    state: &AppState,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut req = axum::http::Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let req = match body {
+        Some(b) => req
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string())),
+        None => req.body(Body::empty()),
+    }
+    .unwrap();
+    let res = crate::build_router(state.clone())
+        .oneshot(req)
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = http_body_util::BodyExt::collect(res.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn delegation(
+    user: &crate::lifecycle::HostKey,
+    iss: &str,
+    space: &str,
+    group: &str,
+    jti: &str,
+) -> String {
+    let now = credential::now();
+    let head = rsky_space::credential::JwtHeader {
+        typ: rsky_space::credential::DELEGATION_TYP.into(),
+        alg: rsky_crypto::constants::SECP256K1_JWT_ALG.into(),
+        kid: Some("#atproto".into()),
+    };
+    let claims = rsky_space::credential::SpaceClaims {
+        iss: iss.into(),
+        sub: space.into(),
+        aud: Some(format!("{group}#atproto_pds")),
+        iat: now,
+        exp: now + 60,
+        jti: jti.into(),
+        cnf: None,
+    };
+    rsky_space::credential::encode(&head, &claims, |i| Ok::<_, String>(user.sign(i))).unwrap()
+}
+
+#[tokio::test]
+async fn authorize_space_sync_issues_bound_credentials() {
+    let plc = MockPlc::default();
+    let plc_url = plc.serve().await;
+    let h = harness_with(config("groups.test", &plc_url));
+    let (did, space) = group_with_space(&h, false).await;
+    let authorize = "/xrpc/com.atproto.space.authorizeSpaceSync";
+    let key = crate::lifecycle::KemKey::generate().did_key();
+
+    let (status, out) = send(
+        &h.state,
+        "POST",
+        authorize,
+        None,
+        Some(json!({ "space": space, "credentialKey": key })),
+    )
+    .await;
+    assert_eq!(
+        (status, out["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("SpaceNotFound"))
+    );
+    let k1 = crate::lifecycle::HostKey::generate().did_key();
+    assert_eq!(
+        send(
+            &h.state,
+            "POST",
+            authorize,
+            None,
+            Some(json!({ "space": space, "credentialKey": k1 }))
+        )
+        .await
+        .1["error"],
+        "InvalidRequest"
+    );
+
+    let user = crate::lifecycle::HostKey::generate();
+    let uk = user.did_key();
+    let id = crate::lifecycle::plc::Identity {
+        rotation_keys: vec![uk.clone()],
+        signing: &uk,
+        kem: None,
+        handle: "f.test",
+        endpoint: "https://pds.test",
+    };
+    plc.ops.lock().unwrap().insert(
+        FOUNDER.into(),
+        vec![crate::lifecycle::plc::unsigned_op(&id, None)],
+    );
+    plc.ops.lock().unwrap().insert(
+        STRANGER.into(),
+        vec![crate::lifecycle::plc::unsigned_op(&id, None)],
+    );
+    let token = delegation(&user, FOUNDER, &space, &did, "j1");
+    let notify = json!({ "endpoint": "https://syncer.test/notify", "token": "t" });
+    let (status, out) = send(&h.state, "POST", authorize, None, Some(json!({ "space": space, "credentialKey": key, "delegationToken": token, "notify": notify }))).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let cred = out["credential"].as_str().unwrap().to_string();
+    let group = h
+        .state
+        .lifecycle_store
+        .get_group_detail(&did)
+        .await
+        .unwrap()
+        .unwrap();
+    let signing = crate::lifecycle::HostKey::from_bytes(&group.signing_key)
+        .unwrap()
+        .did_key();
+    let binding = rsky_space::credential::verify_space_credential_binding(
+        &cred,
+        &space,
+        &did,
+        &signing,
+        credential::now(),
+    )
+    .unwrap();
+    assert_eq!(binding.kid.as_deref(), Some(key.as_str()));
+    assert!(out.get("spaceRev").is_none());
+    assert!(h
+        .state
+        .lifecycle_store
+        .get_job(&format!(
+            "sync_registration:{space}:https://syncer.test/notify"
+        ))
+        .await
+        .unwrap()
+        .is_some());
+    let (_, out) = send(
+        &h.state,
+        "POST",
+        authorize,
+        None,
+        Some(json!({ "space": space, "credentialKey": key, "delegationToken": token })),
+    )
+    .await;
+    assert_eq!(out["error"], "InvalidDelegationToken");
+    let forged = delegation(
+        &crate::lifecycle::HostKey::generate(),
+        FOUNDER,
+        &space,
+        &did,
+        "j2",
+    );
+    assert_eq!(
+        send(
+            &h.state,
+            "POST",
+            authorize,
+            None,
+            Some(json!({ "space": space, "credentialKey": key, "delegationToken": forged }))
+        )
+        .await
+        .1["error"],
+        "InvalidDelegationToken"
+    );
+    let stranger = delegation(&user, STRANGER, &space, &did, "j3");
+    assert_eq!(send(&h.state, "POST", authorize, None, Some(json!({ "space": space, "credentialKey": key, "delegationToken": stranger, "notify": notify }))).await.1["error"], "SpaceNotFound");
+    assert!(h
+        .state
+        .lifecycle_store
+        .get_job(&format!(
+            "sync_registration:{space}:https://syncer.test/notify"
+        ))
+        .await
+        .unwrap()
+        .is_none());
+    for bad in [
+        json!({ "endpoint": "http://syncer.test", "token": "t" }),
+        json!({ "endpoint": "https://s.test", "token": "x".repeat(513) }),
+    ] {
+        let (status, _) = send(
+            &h.state,
+            "POST",
+            authorize,
+            None,
+            Some(json!({ "space": space, "credentialKey": key, "notify": bad })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    send(
+        &h.state,
+        "POST",
+        "/xrpc/com.atproto.space.createRecord",
+        Some(FOUNDER),
+        Some(json!({ "space": space, "collection": POST, "rkey": "a", "record": {} })),
+    )
+    .await;
+    let token = delegation(&user, FOUNDER, &space, &did, "j4");
+    let (_, out) = send(
+        &h.state,
+        "POST",
+        authorize,
+        None,
+        Some(json!({ "space": space, "credentialKey": key, "delegationToken": token })),
+    )
+    .await;
+    assert!(out["spaceRev"].is_string());
+
+    let read = format!(
+        "/xrpc/com.atproto.space.getRecord?space={space}&repo={did}&collection={POST}&rkey=a"
+    );
+    let scheme = format!("Atproto-Space-Credential {cred}");
+    let (status, out) = send_with(
+        &h.state,
+        "GET",
+        &read,
+        &[("authorization", &scheme), ("atproto-space-audience", &did)],
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, out["error"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("BadSpaceSignature"))
+    );
+    let (_, out) = send_with(
+        &h.state,
+        "GET",
+        &read,
+        &[("authorization", &scheme), ("accept-signature", "x")],
+        None,
+    )
+    .await;
+    assert_eq!(out["error"], "InvalidSpaceMac");
+    let (_, out) = send_with(
+        &h.state,
+        "GET",
+        &read,
+        &[("authorization", "Atproto-Space-Credential a.b.c")],
+        None,
+    )
+    .await;
+    assert_eq!(out["error"], "InvalidCredential");
+    let (_, other) = send(&h.state, "POST", "/xrpc/com.atproto.space.createSpace", Some(FOUNDER), Some(json!({ "group": did, "spaceType": "org.atgrp.chat", "skey": "x", "policy": { "$type": "com.atproto.memberspace.policy", "publicRead": true } }))).await;
+    let other_read = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={did}&collection={POST}&rkey=a",
+        other["space"].as_str().unwrap()
+    );
+    let (status, out) = send_with(
+        &h.state,
+        "GET",
+        &other_read,
+        &[("authorization", &scheme)],
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, out["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("InvalidCredential"))
+    );
+    let jti = rsky_space::credential::decode(&cred).unwrap().claims.jti;
+    let revoked = "/xrpc/com.atproto.space.notifyCredentialsRevoked";
+    assert_eq!(
+        send(
+            &h.state,
+            "POST",
+            revoked,
+            Some(FOUNDER),
+            Some(json!({ "space": space, "credentials": [jti] }))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, out) = send_with(&h.state, "GET", &read, &[("authorization", &scheme)], None).await;
+    assert_eq!(out["error"], "CredentialRevoked");
+}
+
 #[tokio::test]
 async fn newer_wire_names_on_group_spaces() {
     let h = harness();
     let (did, space) = group_with_space(&h, false).await;
-    let authorize = "/xrpc/com.atproto.space.authorizeSpaceSync";
-    let (status, out) = send(&h.state, "POST", authorize, Some(FOUNDER), Some(json!({ "space": space, "endpoint": "https://syncer.test", "service": "did:web:syncer.test#sync" }))).await;
-    assert_eq!(status, StatusCode::OK, "{out}");
-    assert_eq!(out["authorized"], true);
-    assert!(out["expiresAt"].as_str().unwrap().ends_with('Z'));
-    assert_eq!(
-        send(
-            &h.state,
-            "POST",
-            authorize,
-            Some(FOUNDER),
-            Some(json!({ "space": space, "endpoint": "http://plain.test" }))
-        )
-        .await
-        .0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        send(
-            &h.state,
-            "POST",
-            authorize,
-            Some(FOUNDER),
-            Some(json!({ "space": space }))
-        )
-        .await
-        .0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        send(
-            &h.state,
-            "POST",
-            authorize,
-            Some(STRANGER),
-            Some(json!({ "space": space, "endpoint": "https://x.test" }))
-        )
-        .await
-        .0,
-        StatusCode::FORBIDDEN
-    );
-    let (status, _, _) = send_raw(
-        &h.state,
-        "POST",
-        authorize,
-        Some(FOUNDER),
-        Some(("application/json", b"nope".to_vec())),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
     let writers = format!("/xrpc/com.atproto.space.listWriters?space={space}");
     assert_eq!(
         send(&h.state, "GET", &writers, Some(FOUNDER), None).await.1,
@@ -653,6 +889,12 @@ async fn newer_wire_names_on_group_spaces() {
     let (_, out) = send(&h.state, "GET", &writers, Some(FOUNDER), None).await;
     assert_eq!(out["repos"][0]["did"], json!(did));
     assert_eq!(
+        send(&h.state, "GET", &writers, Some(STRANGER), None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
         send(
             &h.state,
             "GET",
@@ -664,39 +906,48 @@ async fn newer_wire_names_on_group_spaces() {
         .0,
         StatusCode::BAD_REQUEST
     );
-    assert_eq!(
-        send(
-            &h.state,
-            "GET",
-            "/xrpc/com.atproto.space.listWriters?space=at://did:plc:x/space/a.b.c/d",
-            None,
-            None
-        )
-        .await
-        .1["error"],
-        "SpaceNotFound"
-    );
 
     h.hook.0.lock().unwrap().clear();
     let update = "/xrpc/com.atproto.space.notifyRepoUpdate";
+    let (status, out) = send(
+        &h.state,
+        "POST",
+        update,
+        Some(&did),
+        Some(json!({ "space": space, "repo": did, "repoRev": "3kabc" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
     let (status, _) = send(
         &h.state,
         "POST",
         update,
         Some("did:plc:writer"),
-        Some(json!({ "space": space, "repo": "did:plc:writer", "rev": "3kabc" })),
+        Some(json!({ "space": space, "repo": "did:plc:writer", "repoRev": "3kabd" })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let (_, out) = send(
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = send(
         &h.state,
         "POST",
         update,
         Some("did:plc:liar"),
-        Some(json!({ "space": space, "repo": "did:plc:writer", "rev": "3kabd" })),
+        Some(json!({ "space": space, "repo": did, "repoRev": "3kabd" })),
     )
     .await;
-    assert_eq!(out["error"], "InvalidToken");
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        send(
+            &h.state,
+            "POST",
+            update,
+            Some(&did),
+            Some(json!({ "space": space, "repo": did }))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
     let revoked = "/xrpc/com.atproto.space.notifyCredentialsRevoked";
     assert_eq!(
         send(
@@ -742,6 +993,90 @@ async fn newer_wire_names_on_group_spaces() {
             format!("revoked {did} {space} d1"),
         ]
     );
+}
+
+#[tokio::test]
+async fn concurrent_writes_lose_nothing() {
+    let h = harness();
+    let (did, space) = group_with_space(&h, false).await;
+    let mut tasks = Vec::new();
+    for i in 0..24 {
+        let state = h.state.clone();
+        let (did, space) = (did.clone(), space.clone());
+        tasks.push(tokio::spawn(async move {
+            let (a, _) = send(&state, "POST", "/xrpc/com.atproto.repo.createRecord", Some(FOUNDER), Some(json!({ "repo": did, "collection": POST, "rkey": format!("p{i}"), "record": { "i": i } }))).await;
+            let (b, _) = send(&state, "POST", "/xrpc/com.atproto.space.createRecord", Some(FOUNDER), Some(json!({ "space": space, "collection": POST, "rkey": format!("s{i}"), "record": { "i": i } }))).await;
+            (a, b)
+        }));
+    }
+    for t in tasks {
+        assert_eq!(t.await.unwrap(), (StatusCode::OK, StatusCode::OK));
+    }
+    let public = h.state.lifecycle_store.all_records(&did, "").await.unwrap();
+    assert_eq!(public.len(), 24 + 1);
+    let (_, car, _) = send_raw(
+        &h.state,
+        "GET",
+        &format!("/xrpc/com.atproto.sync.getRepo?did={did}"),
+        None,
+        None,
+    )
+    .await;
+    let group = h
+        .state
+        .lifecycle_store
+        .get_group_detail(&did)
+        .await
+        .unwrap()
+        .unwrap();
+    let key = crate::lifecycle::HostKey::from_bytes(&group.signing_key)
+        .unwrap()
+        .did_key();
+    let in_car = crate::lifecycle::migration::public_records(&did, &key, car)
+        .await
+        .unwrap();
+    assert_eq!(in_car.len(), public.len());
+    let parsed = rsky_repo::car::read_car_with_root(
+        send_raw(
+            &h.state,
+            "GET",
+            &format!("/xrpc/com.atproto.sync.getRepo?did={did}"),
+            None,
+            None,
+        )
+        .await
+        .1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(Some(parsed.root.to_string()), group.head_cid);
+    let private = h
+        .state
+        .lifecycle_store
+        .all_records(&did, "org.atgrp.forum/main")
+        .await
+        .unwrap();
+    assert_eq!(private.len(), 24);
+    let detail = h
+        .state
+        .lifecycle_store
+        .get_space_detail(&did, "org.atgrp.forum", "main")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        detail.head_hash,
+        Some(hex::encode(repo::records_digest(&private)))
+    );
+    let (_, out) = send(
+        &h.state,
+        "POST",
+        "/xrpc/com.atproto.space.createRecord",
+        Some(FOUNDER),
+        Some(json!({ "space": space, "collection": POST, "rkey": "s0", "record": {} })),
+    )
+    .await;
+    assert_eq!(out["error"], "RecordAlreadyExists");
 }
 
 struct NoKeys;
@@ -876,9 +1211,9 @@ async fn mounted_space_host_answers_the_older_names() {
     assert_ne!(status, StatusCode::NOT_FOUND, "{out}");
     for (older, newer) in [
         ("notifyWrite", "notifyRepoUpdate"),
-        ("registerNotify", "authorizeSpaceSync"),
+        ("getSpaceCredential", "authorizeSpaceSync"),
     ] {
-        let body = json!({ "space": HOSTED_SPACE, "repo": "did:plc:w", "rev": "3k", "endpoint": "https://s.test" });
+        let body = json!({ "space": HOSTED_SPACE, "repo": "did:plc:w", "rev": "3k", "credentialKey": "did:key:x" });
         let a = send(
             &state,
             "POST",

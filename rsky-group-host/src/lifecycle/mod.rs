@@ -5,6 +5,7 @@ pub mod handlers;
 pub mod identity;
 pub mod import;
 pub mod migration;
+pub mod outbound;
 pub mod plc;
 pub mod recovery;
 pub mod repo;
@@ -99,19 +100,31 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// The DID of whoever is calling, from the request's bearer token: the
-/// acting member (`act.sub`), a service token's issuer (`iss`, when it
-/// names an `lxm`), or the subject (`sub`).
-pub fn extract_actor_did(headers: &HeaderMap) -> Result<String> {
+fn bearer_token(headers: &HeaderMap) -> Result<&str> {
     let auth = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| GroupHostError::Unauthorized("authorization required".into()))?;
-    let token = auth
-        .strip_prefix("Bearer ")
+    auth.strip_prefix("Bearer ")
         .or_else(|| auth.strip_prefix("DPoP "))
-        .ok_or_else(|| GroupHostError::Unauthorized("unsupported authorization scheme".into()))?;
-    let claims = jwt_claims(token)?;
+        .ok_or_else(|| GroupHostError::Unauthorized("unsupported authorization scheme".into()))
+}
+
+/// The DID of whoever is calling. No token is accepted until a verifier
+/// that checks its signature is wired in here.
+#[cfg(not(test))]
+pub fn extract_actor_did(headers: &HeaderMap) -> Result<String> {
+    bearer_token(headers)?;
+    Err(GroupHostError::Unauthorized(
+        "no verifier accepts this token".into(),
+    ))
+}
+
+/// The DID a test bearer token names: the acting member (`act.sub`), a
+/// service token's issuer (`iss`, when it names an `lxm`), or the subject.
+#[cfg(test)]
+pub fn extract_actor_did(headers: &HeaderMap) -> Result<String> {
+    let claims = jwt_claims(bearer_token(headers)?)?;
     if let Some(exp) = claims.get("exp").and_then(Value::as_i64) {
         if exp < chrono::Utc::now().timestamp() {
             return Err(GroupHostError::OAuth("token expired".into()));
@@ -242,22 +255,76 @@ impl HostKey {
     }
 }
 
-/// The host's own rotation key, when configured; otherwise the group's.
-pub fn rotation_key(state: &AppState, group: &GroupDetail) -> Result<HostKey> {
-    match (&state.config.service_key_hex, &group.rotation_key) {
-        (_, Some(bytes)) => HostKey::from_bytes(bytes),
-        (Some(hex_key), None) => HostKey::from_hex(hex_key),
-        (None, None) => HostKey::from_bytes(&group.signing_key),
+/// The group's own PLC rotation key, kept apart from its signing key.
+pub fn rotation_key(group: &GroupDetail) -> Result<HostKey> {
+    let bytes = group.rotation_key.as_deref().ok_or_else(|| {
+        GroupHostError::BadRequest(
+            "NotController: this host holds no rotation key for the group".into(),
+        )
+    })?;
+    HostKey::from_bytes(bytes)
+}
+
+/// A P-256 key for `#atproto_kem`, by its 32 secret bytes.
+#[derive(Clone)]
+pub struct KemKey {
+    secret: [u8; 32],
+    did_key: String,
+}
+
+impl KemKey {
+    pub fn generate() -> Self {
+        loop {
+            if let Ok(key) = Self::from_bytes(&rand::random::<[u8; 32]>()) {
+                return key;
+            }
+        }
+    }
+
+    pub fn from_bytes(secret: &[u8]) -> Result<Self> {
+        let unusable = |e: String| GroupHostError::Internal(format!("unusable KEM key: {e}"));
+        let jwk =
+            rsky_oauth::jwk::Jwk::from_private_key_bytes(rsky_oauth::jwk::EcCurve::P256, secret)
+                .map_err(|e| unusable(e.to_string()))?;
+        let point = jwk
+            .to_sec1_uncompressed()
+            .map_err(|e| unusable(e.to_string()))?;
+        let compressed = rsky_crypto::p256::encoding::compress_pubkey(point)
+            .map_err(|e| unusable(e.to_string()))?;
+        let did_key = rsky_crypto::did::format_did_key(
+            rsky_crypto::constants::P256_JWT_ALG.to_string(),
+            compressed,
+        )
+        .map_err(|e| unusable(e.to_string()))?;
+        let secret: [u8; 32] = secret
+            .try_into()
+            .map_err(|_| unusable("not 32 bytes".into()))?;
+        Ok(Self { secret, did_key })
+    }
+
+    pub fn secret(&self) -> &[u8] {
+        &self.secret
+    }
+
+    pub fn did_key(&self) -> String {
+        self.did_key.clone()
     }
 }
 
-pub fn new_rotation_key(state: &AppState) -> Result<Option<HostKey>> {
-    state
-        .config
-        .service_key_hex
-        .as_deref()
-        .map(HostKey::from_hex)
-        .transpose()
+/// Commits to one repo run one at a time on this host; the store's
+/// compare-and-swap catches any that do not.
+pub async fn repo_lock(group: &str, space_key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let lock = {
+        let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry(format!("{group} {space_key}"))
+            .or_default()
+            .clone()
+    };
+    lock.lock_owned().await
 }
 
 /// A service-auth token from `iss`, signed by `key`.
@@ -599,7 +666,6 @@ pub(crate) mod testkit {
 
 #[cfg(test)]
 mod tests {
-    use super::testkit::*;
     use super::*;
 
     fn headers(auth: &str) -> HeaderMap {
@@ -730,9 +796,8 @@ mod tests {
         assert!(str_field(&json!({}), "x").is_err());
     }
 
-    #[tokio::test]
-    async fn rotation_key_prefers_stored_then_host_then_signing() {
-        let h = harness();
+    #[test]
+    fn rotation_key_is_only_the_stored_one() {
         let mut g = GroupDetail {
             record: crate::store::lifecycle::GroupRecord {
                 did: "d".into(),
@@ -753,26 +818,37 @@ mod tests {
             deactivated_at: None,
             deleted_at: None,
         };
-        let signing = HostKey::from_bytes(&g.signing_key).unwrap().did_key();
-        assert_eq!(rotation_key(&h.state, &g).unwrap().did_key(), signing);
-        let host = HostKey::generate();
-        let mut config = config("groups.test", "local");
-        config.service_key_hex = Some(hex::encode(host.secret()));
-        let h2 = harness_with(config);
-        assert_eq!(
-            rotation_key(&h2.state, &g).unwrap().did_key(),
-            host.did_key()
-        );
-        assert_eq!(
-            new_rotation_key(&h2.state).unwrap().unwrap().did_key(),
-            host.did_key()
-        );
+        let err: ApiError = rotation_key(&g).err().unwrap().into();
+        assert_eq!(err.code, "NotController");
         let stored = HostKey::generate();
         g.rotation_key = Some(stored.secret().to_vec());
+        assert_eq!(rotation_key(&g).unwrap().did_key(), stored.did_key());
+    }
+
+    #[test]
+    fn kem_keys_are_p256() {
+        let kem = KemKey::generate();
+        assert!(kem.did_key().starts_with("did:key:zDn"));
+        let parsed = rsky_crypto::did::parse_did_key(&kem.did_key()).unwrap();
+        assert_eq!(parsed.jwt_alg, rsky_crypto::constants::P256_JWT_ALG);
         assert_eq!(
-            rotation_key(&h.state, &g).unwrap().did_key(),
-            stored.did_key()
+            KemKey::from_bytes(kem.secret()).unwrap().did_key(),
+            kem.did_key()
         );
-        assert!(new_rotation_key(&h.state).unwrap().is_none());
+        assert!(KemKey::from_bytes(&[0; 32]).is_err());
+        assert!(KemKey::from_bytes(&[1; 31]).is_err());
+    }
+
+    #[tokio::test]
+    async fn repo_lock_serializes_one_repo() {
+        let held = repo_lock("g", "").await;
+        let other =
+            tokio::time::timeout(std::time::Duration::from_millis(20), repo_lock("g", "x")).await;
+        assert!(other.is_ok());
+        let same =
+            tokio::time::timeout(std::time::Duration::from_millis(20), repo_lock("g", "")).await;
+        assert!(same.is_err());
+        drop(held);
+        repo_lock("g", "").await;
     }
 }

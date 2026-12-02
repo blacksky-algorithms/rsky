@@ -1,6 +1,7 @@
 use super::*;
 use crate::lifecycle::testkit::*;
 use axum::extract::Query as Q;
+use axum::http::StatusCode;
 use std::collections::HashMap;
 
 const CODE: &str = "123456";
@@ -54,6 +55,12 @@ async fn pds(remotes: std::sync::Arc<std::sync::Mutex<Vec<Remote>>>) -> String {
         .route("/xrpc/com.atproto.sync.listBlobs", get(|| async { Json(json!({ "cids": [crate::lifecycle::raw_cid(&blob_bytes())] })) }))
         .route("/xrpc/com.atproto.sync.getBlob", get(|| async { ([(header::CONTENT_TYPE, "image/jpeg")], blob_bytes()) }))
         .route(
+            "/xrpc/com.atproto.identity.requestPlcOperationSignature",
+            post(|headers: HeaderMap| async move {
+                extract_actor_did(&headers).map(|_| Json(json!({}))).map_err(|_| StatusCode::UNAUTHORIZED)
+            }),
+        )
+        .route(
             "/xrpc/com.atproto.identity.signPlcOperation",
             post(move |headers: HeaderMap, Json(req): Json<Value>| {
                 let remotes = remotes.clone();
@@ -76,6 +83,14 @@ async fn pds(remotes: std::sync::Arc<std::sync::Mutex<Vec<Remote>>>) -> String {
         );
     tokio::spawn(async move { axum::serve(listener, app).await });
     url
+}
+
+/// What a sign-in to the account's own server leaves for the move.
+async fn sign_in(state: &AppState, did: &str) {
+    let session = bearer(did);
+    put_move_session(state, did, session.trim_start_matches("Bearer "))
+        .await
+        .unwrap();
 }
 
 async fn setup() -> (
@@ -362,6 +377,9 @@ async fn account_move_start_cancel_finish() {
     );
 
     let start = "/xrpc/org.atgrp.internal.startAccountMove";
+    let (_, out) = send(&h.state, "POST", start, me, Some(json!({}))).await;
+    assert_eq!(out["error"], "SignInAgain");
+    sign_in(&h.state, &did).await;
     let (status, out) = send(
         &h.state,
         "POST",
@@ -412,7 +430,9 @@ async fn account_move_start_cancel_finish() {
         StatusCode::OK
     );
 
-    send(&h.state, "POST", start, me, Some(json!({}))).await;
+    sign_in(&h.state, &did).await;
+    let (status, out) = send(&h.state, "POST", start, me, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
     let finish = "/xrpc/org.atgrp.internal.finishAccountMove";
     let (status, out) = send(
         &h.state,
@@ -441,12 +461,19 @@ async fn account_move_start_cancel_finish() {
         plc.last(&did).unwrap()["services"]["atproto_pds"]["endpoint"],
         "http://groups.test"
     );
+    let (_, out) = send(&h.state, "POST", finish, me, Some(json!({ "code": CODE }))).await;
+    assert_eq!(out["error"], "NotStarted");
+    assert_eq!(
+        move_session(&h.state, &did).await.unwrap_err().code,
+        "SignInAgain"
+    );
 }
 
 #[tokio::test]
 async fn unreachable_servers_are_upstream_failures() {
     let (h, plc, _, _) = setup().await;
     let carol = publish(&plc, "carol", "http://127.0.0.1:1");
+    sign_in(&h.state, &carol.did).await;
     let (status, out) = send(
         &h.state,
         "POST",
@@ -460,4 +487,31 @@ async fn unreachable_servers_are_upstream_failures() {
         (StatusCode::BAD_GATEWAY, Some("UpstreamFailure"))
     );
     assert_eq!(display_name(&[], "fallback"), "fallback");
+}
+
+#[tokio::test]
+async fn servers_on_private_addresses_are_refused() {
+    let (h, plc, _, _) = setup().await;
+    let dave = publish(&plc, "dave", "https://169.254.169.254");
+    sign_in(&h.state, &dave.did).await;
+    let (status, out) = send(
+        &h.state,
+        "POST",
+        "/xrpc/org.atgrp.internal.startAccountMove",
+        Some(&dave.did),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        (status, out["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("InvalidRequest")),
+        "{out}"
+    );
+    assert!(h
+        .state
+        .lifecycle_store
+        .get_group(&dave.did)
+        .await
+        .unwrap()
+        .is_none());
 }

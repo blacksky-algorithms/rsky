@@ -3,8 +3,8 @@
 use super::identity::{check_new_address, domain_did, host_domain, name_taken, normalize_handle};
 use super::repo::{initial_commit, next_rev, Write};
 use super::{
-    audit, extract_actor_did, group_detail, members_space, meta_space, new_rotation_key,
-    optional_actor, plc, require, str_field, ApiError, ApiResult, HostKey, NS,
+    audit, extract_actor_did, group_detail, members_space, meta_space, optional_actor, plc,
+    require, str_field, ApiError, ApiResult, HostKey, KemKey, NS,
 };
 use crate::error::GroupHostError;
 use crate::policy::{GroupAction, PolicyDecision};
@@ -63,7 +63,7 @@ pub fn members_policy() -> Value {
     json!({ "$type": "com.atproto.memberspace.policy", "publicRead": false })
 }
 
-fn space_detail(did: &str, space_type: &str, policy: &Value, rev: &str, at: &str) -> SpaceDetail {
+fn space_detail(did: &str, space_type: &str, policy: &Value, at: &str) -> SpaceDetail {
     SpaceDetail {
         space: GroupSpace {
             group_did: did.to_string(),
@@ -73,7 +73,7 @@ fn space_detail(did: &str, space_type: &str, policy: &Value, rev: &str, at: &str
         },
         managing_app_did: None,
         policy_json: policy.to_string(),
-        rev: Some(rev.to_string()),
+        rev: None,
         head_hash: None,
     }
 }
@@ -186,15 +186,16 @@ pub async fn founding_state(
     }
     let public = initial_commit(did, key, &rev, &public_writes).await?;
     let spaces = vec![
-        space_detail(did, &c("meta"), &meta_policy(f.public), &rev, &at),
-        space_detail(did, &c("members"), &members_policy(), &rev, &at),
+        space_detail(did, &c("meta"), &meta_policy(f.public), &at),
+        space_detail(did, &c("members"), &members_policy(), &at),
     ];
     Ok((spaces, vec![public, meta_commit, members_commit]))
 }
 
-/// Gives `stewards` their roles where membership is kept.
+/// Gives `stewards` their roles where membership is kept; on a failure,
+/// those already seated are unseated.
 pub async fn seat_stewards(state: &AppState, group: &str, stewards: &[String]) -> ApiResult<()> {
-    for steward in stewards {
+    for (seated, steward) in stewards.iter().enumerate() {
         let member = Member {
             group_did: group.to_string(),
             actor_did: steward.clone(),
@@ -207,10 +208,25 @@ pub async fn seat_stewards(state: &AppState, group: &str, stewards: &[String]) -
                 tracing::warn!(group, what, "membership store cannot seat stewards yet");
                 return Ok(());
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                for done in &stewards[..seated] {
+                    if let Err(undo) = state.membership_store.remove_member(group, done).await {
+                        tracing::warn!(group, steward = %done, error = %undo, "could not unseat a steward");
+                    }
+                }
+                return Err(e.into());
+            }
         }
     }
     Ok(())
+}
+
+/// Tells the sync hook of commits already kept: a failure is logged, as
+/// the commit stands either way.
+pub async fn announce(state: &AppState, group: &str, space: &str, rev: &str) {
+    if let Err(e) = state.sync_hook.on_space_commit(group, space, rev).await {
+        tracing::warn!(group, space, rev, error = %e, "sync hook refused a committed space write");
+    }
 }
 
 /// Ends a DID made here that never became a group.
@@ -239,8 +255,7 @@ async fn create_group_handler(
             format!("{handle} is taken"),
         ));
     }
-    let (signing, kem) = (HostKey::generate(), HostKey::generate());
-    let rotation = new_rotation_key(&state)?.unwrap_or_else(|| signing.clone());
+    let (signing, kem, rotation) = (HostKey::generate(), KemKey::generate(), HostKey::generate());
     let (signing_did, kem_did) = (signing.did_key(), kem.did_key());
     let identity = plc::Identity {
         rotation_keys: vec![rotation.did_key()],
@@ -264,7 +279,7 @@ async fn create_group_handler(
         address: Some(handle.clone()),
         status: GroupStatus::Active,
         kem_key: Some(kem.secret().to_vec()),
-        rotation_key: None,
+        rotation_key: Some(rotation.secret().to_vec()),
         plc_op: Some(op.to_string()),
         spaces,
         commits,
@@ -281,14 +296,16 @@ async fn create_group_handler(
         return Err(e);
     }
     let (meta, members) = (meta_space(&did), members_space(&did));
+    let rev = state
+        .lifecycle_store
+        .get_group_detail(&did)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|g| g.rev)
+        .unwrap_or_default();
     for space in [&meta, &members] {
-        let rev = state
-            .lifecycle_store
-            .get_group_detail(&did)
-            .await?
-            .and_then(|g| g.rev)
-            .unwrap_or_default();
-        state.sync_hook.on_space_commit(&did, space, &rev).await?;
+        announce(&state, &did, space, &rev).await;
     }
     audit(
         &state,
@@ -565,7 +582,7 @@ async fn delete_group(
         .as_deref()
         .and_then(|op| serde_json::from_str::<Value>(op).ok());
     if let (false, Some(op), None) = (recoverable, last_op, &group.moved_to) {
-        let key = super::rotation_key(&state, &group)?;
+        let key = super::rotation_key(&group)?;
         let ended = plc::sign(plc::tombstone(&op)?, &key)?;
         plc::submit(&state, did, &ended).await?;
         tombstoned = true;
@@ -667,10 +684,19 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(plc::verify(
-            &op,
-            &HostKey::from_bytes(&detail.signing_key).unwrap().did_key()
-        ));
+        let signing = HostKey::from_bytes(&detail.signing_key).unwrap().did_key();
+        let rotation = HostKey::from_bytes(detail.rotation_key.as_deref().unwrap())
+            .unwrap()
+            .did_key();
+        assert_ne!(signing, rotation);
+        assert_eq!(op["rotationKeys"], json!([rotation]));
+        assert!(plc::verify(&op, &rotation));
+        assert!(!plc::verify(&op, &signing));
+        let kem = op["verificationMethods"]["atproto_kem"].as_str().unwrap();
+        let parsed = rsky_crypto::did::parse_did_key(&kem.to_string()).unwrap();
+        assert_eq!(parsed.jwt_alg, rsky_crypto::constants::P256_JWT_ALG);
+        let stored_kem = KemKey::from_bytes(detail.kem_key.as_deref().unwrap()).unwrap();
+        assert_eq!(stored_kem.did_key(), kem);
         assert_eq!(detail.address.as_deref(), Some("riders.groups.test"));
         let members = h
             .state
@@ -814,6 +840,52 @@ mod tests {
         abandon_identity(&h.state, "did:plc:x", &op, &key).await;
         assert_eq!(plc.ops.lock().unwrap().len(), before + 1);
         assert_eq!(plc.last("did:plc:x").unwrap()["type"], "plc_tombstone");
+    }
+
+    #[tokio::test]
+    async fn create_group_handler_rolls_back_when_storage_fails() {
+        use crate::store::SqliteStores;
+        let plc = MockPlc::default();
+        let url = plc.serve().await;
+        let stores = SqliteStores::open_in_memory().unwrap();
+        stores
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_spaces BEFORE INSERT ON group_spaces \
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        let state = AppState::with_components(
+            config("groups.test", &url),
+            stores.into(),
+            std::sync::Arc::new(TestPolicy),
+            std::sync::Arc::new(RecordingHook::default()),
+        );
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/xrpc/org.atgrp.internal.createGroup",
+            Some(FOUNDER),
+            Some(json!({ "handle": "riders.groups.test", "displayName": "Riders" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(state
+            .lifecycle_store
+            .get_group_by_handle("riders.groups.test")
+            .await
+            .unwrap()
+            .is_none());
+        let ops = plc.ops.lock().unwrap();
+        assert_eq!(ops.len(), 1);
+        let history = ops.values().next().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0]["type"], "plc_operation");
+        assert_eq!(history[1]["type"], "plc_tombstone");
+        let rotation = history[0]["rotationKeys"][0].as_str().unwrap();
+        assert!(plc::verify(&history[1], rotation));
     }
 
     #[tokio::test]
@@ -1043,7 +1115,7 @@ mod tests {
         assert_eq!(out["error"], "NoOwnDomain");
         h.state
             .lifecycle_store
-            .update_handle(&did, "riders.org")
+            .update_handle(&did, "riders-domain.org")
             .await
             .unwrap();
         let (_, out) = send(&h.state, "POST", put, Some(FOUNDER), body.clone()).await;
@@ -1061,14 +1133,11 @@ mod tests {
             .trim_start_matches("http://")
             .parse()
             .unwrap();
-        let client = reqwest::Client::builder()
-            .resolve("riders.org", addr)
-            .build()
-            .unwrap();
-        let state = h.state.clone().with_http_client(client);
+        super::super::outbound::serve_as("riders-domain.org", addr);
+        let state = h.state.clone();
         let (status, out) = send(&state, "POST", put, Some(FOUNDER), body.clone()).await;
         assert_eq!(status, StatusCode::OK, "{out}");
-        assert_eq!(out["domain"], "riders.org");
+        assert_eq!(out["domain"], "riders-domain.org");
         let (_, out) = send(
             &state,
             "GET",
@@ -1077,7 +1146,7 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(out["group"]["domain"], "riders.org");
+        assert_eq!(out["group"]["domain"], "riders-domain.org");
         assert_eq!(
             send(&state, "POST", put, Some(STRANGER), body.clone())
                 .await

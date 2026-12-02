@@ -4,10 +4,11 @@
 
 use super::handlers::seat_stewards;
 use super::identity::{name_taken, normalize_handle};
+use super::outbound;
 use super::repo::{initial_commit, next_rev, Write};
 use super::{
-    audit, did_rkey, extract_actor_did, group_detail, new_rotation_key, plc, random_token, require,
-    str_field, timestamp_in, ApiError, ApiResult, HostKey, NS,
+    audit, did_rkey, extract_actor_did, group_detail, plc, random_token, require, str_field,
+    timestamp_in, ApiError, ApiResult, HostKey, KemKey, NS,
 };
 use crate::policy::GroupAction;
 use crate::spaces::{self, Hosted};
@@ -24,13 +25,11 @@ use axum::{Json, Router};
 use rsky_space::SpaceId;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::time::Duration;
 
 const MIGRATE_OUT: &str = "migrate_out";
 const MIGRATE_IN: &str = "migrate_in";
 const EXPORT_TTL_SECS: i64 = 60 * 60;
 const RECEIVE_LXM: &str = "org.atgrp.internal.migrateReceive";
-const PULL_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -122,7 +121,7 @@ pub fn space_from_meta(
         },
         managing_app_did: meta["managingApp"].as_str().map(str::to_string),
         policy_json: meta["policy"].to_string(),
-        rev: Some(rev),
+        rev: None,
         head_hash: None,
     };
     Ok((detail, commit))
@@ -148,7 +147,7 @@ async fn migrate_prepare(
             group_did: did.clone(),
             actor_did: Some(actor.clone()),
             state: "prepared".into(),
-            token: Some(token.clone()),
+            token: Some(token_hash(&token)),
             detail_json: json!({ "destDid": dest }).to_string(),
             expires_at: Some(timestamp_in(EXPORT_TTL_SECS)),
             created_at: now.clone(),
@@ -178,10 +177,15 @@ async fn migrate_prepare(
     })))
 }
 
+/// What is kept of an export token: its hash, never the token.
+fn token_hash(token: &str) -> String {
+    hex::encode(<sha2::Sha256 as sha2::Digest>::digest(token.as_bytes()))
+}
+
 #[derive(Deserialize)]
 struct ExportParams {
     group: String,
-    token: String,
+    token: Option<String>,
     part: String,
     space: Option<String>,
     cid: Option<String>,
@@ -189,14 +193,20 @@ struct ExportParams {
 
 async fn migrate_export(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(p): Query<ExportParams>,
 ) -> ApiResult<Response> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|a| a.strip_prefix("Bearer "));
+    let token = p.token.as_deref().or(bearer).unwrap_or_default();
     let job = state
         .lifecycle_store
         .get_job(&format!("{MIGRATE_OUT}:{}", p.group))
         .await?;
     let live = job.is_some_and(|j| {
-        j.token.as_deref() == Some(p.token.as_str())
+        j.token.as_deref() == Some(token_hash(token).as_str())
             && j.expires_at.is_some_and(|e| e > rsky_common::now())
     });
     if !live {
@@ -286,7 +296,6 @@ async fn group_meta(state: &AppState, group: &GroupDetail) -> ApiResult<Value> {
 
 /// Pulls one part of `group` from the host it is leaving.
 struct Source<'a> {
-    state: &'a AppState,
     url: String,
     group: &'a str,
     token: &'a str,
@@ -294,47 +303,29 @@ struct Source<'a> {
 
 impl Source<'_> {
     async fn get(&self, query: &[(&str, &str)]) -> ApiResult<reqwest::Response> {
-        let res = self
-            .state
-            .http_client
-            .get(format!(
-                "{}/xrpc/org.atgrp.internal.migrateExport",
-                self.url
-            ))
-            .query(&[("group", self.group), ("token", self.token)])
-            .query(query)
-            .timeout(PULL_TIMEOUT)
+        let mut all = vec![("group", self.group)];
+        all.extend_from_slice(query);
+        let url = format!("{}/xrpc/org.atgrp.internal.migrateExport", self.url);
+        let url = outbound::checked(&url)?;
+        let res = outbound::client()
+            .get(url)
+            .query(&all)
+            .bearer_auth(self.token)
             .send()
             .await
-            .map_err(|e| {
-                ApiError::new(
-                    axum::http::StatusCode::BAD_GATEWAY,
-                    "UpstreamFailure",
-                    e.to_string(),
-                )
-            })?;
+            .map_err(outbound::upstream)?;
         if !res.status().is_success() {
-            let said = res.text().await.unwrap_or_default();
-            return Err(ApiError::new(
-                axum::http::StatusCode::BAD_GATEWAY,
-                "UpstreamFailure",
-                said,
-            ));
+            let said = outbound::body(res, 4096).await.unwrap_or_default();
+            return Err(outbound::upstream(String::from_utf8_lossy(&said)));
         }
         Ok(res)
     }
 
     async fn json(&self, query: &[(&str, &str)]) -> ApiResult<Value> {
-        self.get(query).await?.json().await.map_err(|e| {
-            ApiError::new(
-                axum::http::StatusCode::BAD_GATEWAY,
-                "UpstreamFailure",
-                e.to_string(),
-            )
-        })
+        outbound::json(self.get(query).await?).await
     }
 
-    async fn bytes(&self, query: &[(&str, &str)]) -> ApiResult<(String, Vec<u8>)> {
+    async fn bytes(&self, query: &[(&str, &str)], at_most: usize) -> ApiResult<(String, Vec<u8>)> {
         let res = self.get(query).await?;
         let mime = res
             .headers()
@@ -342,14 +333,7 @@ impl Source<'_> {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_string();
-        let bytes = res.bytes().await.map_err(|e| {
-            ApiError::new(
-                axum::http::StatusCode::BAD_GATEWAY,
-                "UpstreamFailure",
-                e.to_string(),
-            )
-        })?;
-        Ok((mime, bytes.to_vec()))
+        Ok((mime, outbound::body(res, at_most).await?))
     }
 
     async fn blobs(&self, space: Option<&str>) -> ApiResult<Vec<StoredBlob>> {
@@ -369,7 +353,7 @@ impl Source<'_> {
             if let Some(s) = space {
                 q.push(("space", s));
             }
-            let (mime, bytes) = self.bytes(&q).await?;
+            let (mime, bytes) = self.bytes(&q, outbound::BLOB_AT_MOST).await?;
             if super::raw_cid(&bytes) != cid {
                 return Err(ApiError::bad(
                     "InvalidArchive",
@@ -449,9 +433,9 @@ pub fn recommended_creds(
     state: &AppState,
     handle: &str,
     signing: &HostKey,
-    kem: &HostKey,
+    kem: &KemKey,
+    rotation: &HostKey,
 ) -> ApiResult<Value> {
-    let rotation = new_rotation_key(state)?.unwrap_or_else(|| signing.clone());
     Ok(json!({
         "rotationKeys": [rotation.did_key()],
         "alsoKnownAs": [format!("at://{handle}")],
@@ -496,7 +480,6 @@ async fn migrate_receive(
         ));
     }
     let source = Source {
-        state: &state,
         url: plc::doc_pds(&doc)
             .ok_or_else(|| ApiError::bad("InvalidRequest", "the group's document names no host"))?,
         group: &did,
@@ -520,8 +503,10 @@ async fn migrate_receive(
         }
     }
 
-    let (signing, kem) = (HostKey::generate(), HostKey::generate());
-    let (car_mime, car) = source.bytes(&[("part", "repo")]).await?;
+    let (signing, kem, rotation) = (HostKey::generate(), KemKey::generate(), HostKey::generate());
+    let (car_mime, car) = source
+        .bytes(&[("part", "repo")], outbound::CAR_AT_MOST)
+        .await?;
     tracing::debug!(did, car_mime, bytes = car.len(), "pulled public repo");
     let writes = public_records(&did, &old_key, car).await?;
     let rev = next_rev(None)?;
@@ -570,7 +555,7 @@ async fn migrate_receive(
             address: Some(address),
             status: GroupStatus::Deactivated,
             kem_key: Some(kem.secret().to_vec()),
-            rotation_key: None,
+            rotation_key: Some(rotation.secret().to_vec()),
             plc_op: None,
             spaces: space_details,
             commits,
@@ -582,7 +567,7 @@ async fn migrate_receive(
             .put_blob(&did, key, blob.clone())
             .await?;
     }
-    let creds = recommended_creds(&state, &handle, &signing, &kem)?;
+    let creds = recommended_creds(&state, &handle, &signing, &kem, &rotation)?;
     let now = rsky_common::now();
     state
         .lifecycle_store
@@ -697,7 +682,7 @@ pub async fn activate_arrived(state: &AppState, did: &str) -> ApiResult<usize> {
         let uri = SpaceId::new(did, s.space_type.as_str(), s.skey.as_str()).uri();
         let detail = store.get_space_detail(did, &s.space_type, &s.skey).await?;
         let rev = detail.and_then(|d| d.rev).unwrap_or_default();
-        state.sync_hook.on_space_commit(did, &uri, &rev).await?;
+        super::handlers::announce(state, did, &uri, &rev).await;
     }
     Ok(spaces.len())
 }
@@ -763,25 +748,16 @@ async fn import_space_meta(
     require(&state, &did, &actor, GroupAction::ManageSpaces).await?;
     let meta = &body["meta"];
     let (space_type, skey) = (str_field(meta, "spaceType")?, str_field(meta, "skey")?);
-    if state
-        .lifecycle_store
-        .get_space_detail(&did, space_type, skey)
-        .await?
-        .is_some()
-    {
-        return Err(ApiError::bad(
-            "SpaceAlreadyExists",
-            "the space exists already",
-        ));
-    }
     let key = HostKey::from_bytes(&group.signing_key)?;
     let (detail, commit) = space_from_meta(&did, &key, meta)?;
     let uri = SpaceId::new(did.as_str(), space_type, skey).uri();
     let rev = commit.rev.clone();
     let records = commit.writes.len();
-    state.lifecycle_store.put_space_detail(detail).await?;
-    state.lifecycle_store.apply_commit(commit).await?;
-    state.sync_hook.on_space_commit(&did, &uri, &rev).await?;
+    state
+        .lifecycle_store
+        .create_space_with_commit(detail, commit)
+        .await?;
+    super::handlers::announce(&state, &did, &uri, &rev).await;
     audit(
         &state,
         &did,

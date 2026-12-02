@@ -14,9 +14,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::time::Duration;
 
-const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+const DID_AT_MOST: usize = 2048;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -90,17 +89,9 @@ fn scheme(state: &AppState) -> &'static str {
 /// The DID a domain names at its `/.well-known/atproto-did`.
 pub async fn domain_did(state: &AppState, domain: &str) -> Option<String> {
     let url = format!("{}://{domain}/.well-known/atproto-did", scheme(state));
-    let res = state
-        .http_client
-        .get(url)
-        .timeout(RESOLVE_TIMEOUT)
-        .send()
-        .await
-        .ok()?;
-    if !res.status().is_success() {
-        return None;
-    }
-    let did = res.text().await.ok()?.trim().to_string();
+    let res = super::outbound::get(&url, &[]).await.ok()?;
+    let bytes = super::outbound::body(res, DID_AT_MOST).await.ok()?;
+    let did = String::from_utf8(bytes).ok()?.trim().to_string();
     did.starts_with("did:").then_some(did)
 }
 
@@ -247,17 +238,8 @@ pub async fn update_plc(
     edit: impl FnOnce(&mut Value),
 ) -> ApiResult<Value> {
     let did = &group.record.did;
-    let prev: Value = group
-        .plc_op
-        .as_deref()
-        .and_then(|op| serde_json::from_str(op).ok())
-        .ok_or_else(|| {
-            ApiError::bad(
-                "NotController",
-                "this host holds no operation for the group",
-            )
-        })?;
-    let key = rotation_key(state, group)?;
+    let prev = plc::current_op(state, did, group.plc_op.as_deref()).await?;
+    let key = rotation_key(group)?;
     let held = prev["rotationKeys"].as_array().is_some_and(|keys| {
         keys.iter()
             .any(|k| k.as_str() == Some(key.did_key().as_str()))
@@ -448,12 +430,9 @@ mod tests {
         let did = create_group(&base.state, "riders").await;
         let addr = domain_server(&did).await;
         let wrong = domain_server("did:plc:someoneelse").await;
-        let client = reqwest::Client::builder()
-            .resolve("riders.org", addr)
-            .resolve("wrong.org", wrong)
-            .build()
-            .unwrap();
-        let state = base.state.clone().with_http_client(client);
+        super::super::outbound::serve_as("riders.org", addr);
+        super::super::outbound::serve_as("wrong.org", wrong);
+        let state = base.state.clone();
         let check = |handle: &str| {
             format!("/xrpc/org.atgrp.internal.checkGroupHandle?group={did}&handle={handle}")
         };

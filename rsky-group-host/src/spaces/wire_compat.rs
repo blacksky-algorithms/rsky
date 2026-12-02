@@ -1,13 +1,12 @@
 //! Space-sync methods under the names the newer alpha gives them, beside
 //! the older names the mounted space host answers: `authorizeSpaceSync`
-//! (authorize and register in one call), `listWriters` (`listRepos`),
-//! `notifyRepoUpdate` (`notifyWrite`), and `notifyCredentialsRevoked`
-//! (`notifyCredentialRevoked`).
+//! (`getSpaceCredential`, with a registration to be told of changes),
+//! `listWriters` (`listRepos`), `notifyRepoUpdate` (`notifyWrite`), and
+//! `notifyCredentialsRevoked` (`notifyCredentialRevoked`).
 
+use super::credential::{self, REVOKED_JOB};
 use super::{find, forward, rebuild, require_read, Hosted};
-use crate::lifecycle::{
-    active_group, extract_actor_did, str_field, timestamp_in, ApiError, ApiResult,
-};
+use crate::lifecycle::{active_group, extract_actor_did, plc, str_field, ApiError, ApiResult};
 use crate::policy::{GroupAction, PolicyDecision};
 use crate::state::AppState;
 use crate::store::lifecycle::MigrationJob;
@@ -17,11 +16,11 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rsky_space_host::store::Subscriber;
 use serde_json::{json, Value};
 
 const REGISTRATION_JOB: &str = "sync_registration";
-const REGISTRATION_TTL_SECS: i64 = 24 * 60 * 60;
+const DELEGATION_JOB: &str = "spent_delegation";
+const TOKEN_AT_MOST: usize = 512;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -44,6 +43,10 @@ fn json_body(body: &Bytes) -> ApiResult<Value> {
     serde_json::from_slice(body).map_err(|e| ApiError::bad("InvalidRequest", format!("body: {e}")))
 }
 
+fn space_not_found() -> ApiError {
+    ApiError::bad("SpaceNotFound", "space not found")
+}
+
 /// Answered by the mounted space host under `older`, or by nobody.
 async fn delegate(
     state: &AppState,
@@ -58,26 +61,131 @@ async fn delegate(
         None => format!("/xrpc/{older}"),
     };
     let req = rebuild(method, &uri, headers, body);
-    forward(state, req)
-        .await
-        .ok_or_else(|| ApiError::not_found("SpaceNotFound", "no space here by that URI"))
+    forward(state, req).await.ok_or_else(space_not_found)
 }
 
-fn subscriber(body: &Value) -> ApiResult<Subscriber> {
-    let endpoint = body["endpoint"]
-        .as_str()
-        .ok_or_else(|| ApiError::bad("InvalidRequest", "endpoint is required"))?;
-    if !endpoint.starts_with("https://") {
-        return Err(ApiError::bad("InvalidRequest", "endpoint must be https"));
+/// The endpoint and token `notify` registers: an https URL (or http while
+/// this host is on http itself), and a token of at most 512 bytes.
+fn notify_of(state: &AppState, body: &Value) -> ApiResult<Option<(String, String)>> {
+    let notify = &body["notify"];
+    if notify.is_null() {
+        return Ok(None);
     }
-    Ok(Subscriber {
-        endpoint: endpoint.to_string(),
-        service: body["service"].as_str().map(str::to_string),
-    })
+    let (endpoint, token) = (str_field(notify, "endpoint")?, str_field(notify, "token")?);
+    let http_here = state.config.public_url.starts_with("http://");
+    let url = reqwest::Url::parse(endpoint).ok();
+    if !url.is_some_and(|u| u.scheme() == "https" || (http_here && u.scheme() == "http")) {
+        return Err(ApiError::bad(
+            "InvalidRequest",
+            "notify's endpoint is an https URL",
+        ));
+    }
+    if token.len() > TOKEN_AT_MOST {
+        return Err(ApiError::bad(
+            "InvalidRequest",
+            "notify's token is at most 512 bytes",
+        ));
+    }
+    Ok(Some((endpoint.to_string(), token.to_string())))
 }
 
-/// Authorizes the caller to sync a group space and registers where its
-/// writes are announced, in one call.
+/// The user a delegation token names, once it is signed by them for this
+/// space and its authority.
+async fn delegated(
+    state: &AppState,
+    token: &str,
+    space: &Hosted,
+) -> ApiResult<(String, String, u64)> {
+    let refused = |m: String| ApiError::bad("InvalidDelegationToken", m);
+    let decoded = rsky_space::credential::decode(token).map_err(|e| refused(e.to_string()))?;
+    let user = decoded.claims.iss.clone();
+    let doc = plc::resolve(state, &user, None)
+        .await
+        .map_err(|_| refused(format!("no document for {user}")))?;
+    let key = plc::doc_key(&doc, "atproto")
+        .ok_or_else(|| refused(format!("no signing key for {user}")))?;
+    rsky_space::credential::verify_delegation_token(
+        token,
+        &space.uri(),
+        space.did(),
+        &key,
+        credential::now(),
+    )
+    .map_err(|e| refused(e.to_string()))?;
+    Ok((user, decoded.claims.jti, decoded.claims.exp))
+}
+
+async fn spend(state: &AppState, user: &str, jti: &str, exp: u64) -> ApiResult<()> {
+    let id = format!("{DELEGATION_JOB}:{user}:{jti}");
+    if state.lifecycle_store.get_job(&id).await?.is_some() {
+        return Err(ApiError::bad(
+            "InvalidDelegationToken",
+            "the delegation token was used already",
+        ));
+    }
+    let now = rsky_common::now();
+    let until = chrono::DateTime::from_timestamp(exp as i64, 0)
+        .map(|t| t.format(rsky_common::RFC3339_VARIANT).to_string());
+    state
+        .lifecycle_store
+        .put_job(job(
+            id,
+            DELEGATION_JOB,
+            user,
+            Some(user),
+            "spent",
+            None,
+            json!({}),
+            until,
+            &now,
+        ))
+        .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn job(
+    id: String,
+    kind: &str,
+    group: &str,
+    actor: Option<&str>,
+    state: &str,
+    token: Option<String>,
+    detail: Value,
+    expires_at: Option<String>,
+    now: &str,
+) -> MigrationJob {
+    MigrationJob {
+        id,
+        kind: kind.into(),
+        group_did: group.into(),
+        actor_did: actor.map(str::to_string),
+        state: state.into(),
+        token,
+        detail_json: detail.to_string(),
+        expires_at,
+        created_at: now.to_string(),
+        updated_at: now.to_string(),
+    }
+}
+
+async fn may_read(state: &AppState, space: &Hosted, user: Option<&str>) -> ApiResult<bool> {
+    if space.public_read() {
+        return Ok(true);
+    }
+    let Some(user) = user else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        state.policy.can_read_as_group(space.did(), user).await?,
+        PolicyDecision::Allow
+    ))
+}
+
+/// A space credential for the body's `credentialKey`, to the user its
+/// `delegationToken` names if the space lets them read it, or to anyone
+/// for a space anyone may read; with `notify`, a registration to be told
+/// of the space's changes while the credential lasts.
 async fn authorize_space_sync(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -89,41 +197,63 @@ async fn authorize_space_sync(
         return delegate(
             &state,
             Method::POST,
-            "com.atproto.space.registerNotify",
+            "com.atproto.space.getSpaceCredential",
             None,
             &headers,
             body,
         )
         .await;
     };
+    let key = str_field(&input, "credentialKey")?;
+    rsky_space::credential::Confirmation::kid(key)
+        .map_err(|_| ApiError::bad("InvalidRequest", "credentialKey is a P-256 did:key"))?;
+    let notify = notify_of(&state, &input)?;
     active_group(&state, space.did()).await?;
-    let actor = extract_actor_did(&headers)?;
-    require_read(&state, &space, &headers).await?;
-    let sub = subscriber(&input)?;
-    let expires_at = timestamp_in(REGISTRATION_TTL_SECS);
-    let now = rsky_common::now();
-    state
-        .lifecycle_store
-        .put_job(MigrationJob {
-            id: format!("{REGISTRATION_JOB}:{}:{}", space.uri(), sub.endpoint),
-            kind: REGISTRATION_JOB.into(),
-            group_did: space.did().to_string(),
-            actor_did: Some(actor.clone()),
-            state: "registered".into(),
-            token: None,
-            detail_json:
-                json!({ "space": space.uri(), "endpoint": sub.endpoint, "service": sub.service })
-                    .to_string(),
-            expires_at: Some(expires_at.clone()),
-            created_at: now.clone(),
-            updated_at: now,
-        })
-        .await?;
-    tracing::info!(space = %space.uri(), actor, endpoint = %sub.endpoint, "space sync authorized");
-    Ok(
-        Json(json!({ "space": space.uri(), "authorized": true, "expiresAt": expires_at }))
-            .into_response(),
-    )
+    let delegation = match input["delegationToken"].as_str() {
+        Some(token) => Some(delegated(&state, token, &space).await?),
+        None => None,
+    };
+    let user = delegation.as_ref().map(|(u, _, _)| u.as_str());
+    if !may_read(&state, &space, user).await? {
+        if let Some((endpoint, _)) = &notify {
+            state
+                .lifecycle_store
+                .delete_job(&format!("{REGISTRATION_JOB}:{}:{endpoint}", space.uri()))
+                .await?;
+        }
+        return Err(space_not_found());
+    }
+    if let Some((user, jti, exp)) = &delegation {
+        spend(&state, user, jti, *exp).await?;
+    }
+    let credential = credential::issue(&space, key)?;
+    let expires = credential::now() + rsky_space::credential::CREDENTIAL_TTL_SECS;
+    if let Some((endpoint, token)) = notify {
+        let until = chrono::DateTime::from_timestamp(expires as i64, 0)
+            .map(|t| t.format(rsky_common::RFC3339_VARIANT).to_string());
+        let id = format!("{REGISTRATION_JOB}:{}:{endpoint}", space.uri());
+        let detail = json!({ "space": space.uri(), "endpoint": endpoint });
+        state
+            .lifecycle_store
+            .put_job(job(
+                id,
+                REGISTRATION_JOB,
+                space.did(),
+                user,
+                "registered",
+                Some(token),
+                detail,
+                until,
+                &rsky_common::now(),
+            ))
+            .await?;
+    }
+    tracing::info!(space = %space.uri(), user, "space sync authorized");
+    let mut answer = json!({ "credential": credential });
+    if let Some(rev) = &space.detail.rev {
+        answer["spaceRev"] = json!(rev);
+    }
+    Ok(Json(answer).into_response())
 }
 
 fn writers_of(space: &Hosted) -> Value {
@@ -164,6 +294,8 @@ async fn list_writers(
     Ok(Json(writers_of(&space)).into_response())
 }
 
+/// A repo host says a repo was written in a space here. The only repo a
+/// group space keeps here is the group's own.
 async fn notify_repo_update(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -171,17 +303,27 @@ async fn notify_repo_update(
 ) -> ApiResult<Response> {
     let input = json_body(&body)?;
     let uri = str_field(&input, "space")?.to_string();
-    let rev = str_field(&input, "rev")?.to_string();
+    let rev = input["repoRev"]
+        .as_str()
+        .or_else(|| input["rev"].as_str())
+        .ok_or_else(|| ApiError::bad("InvalidRequest", "repoRev is required"))?
+        .to_string();
     let repo = str_field(&input, "repo")?.to_string();
     let authority = match find(&state, &uri).await? {
         Some(space) => {
             active_group(&state, space.did()).await?;
-            let actor = extract_actor_did(&headers)?;
-            if actor != repo {
+            if repo != space.did() {
                 return Err(ApiError::new(
-                    StatusCode::UNAUTHORIZED,
-                    "InvalidToken",
-                    "issuer does not match notified repo",
+                    StatusCode::FORBIDDEN,
+                    "Forbidden",
+                    "the repo does not write in this space",
+                ));
+            }
+            if extract_actor_did(&headers)? != repo {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "Forbidden",
+                    "notifyRepoUpdate's issuer is not the repo",
                 ));
             }
             space.did().to_string()
@@ -202,10 +344,7 @@ async fn notify_repo_update(
             super::parse_space(&uri)?.authority
         }
     };
-    state
-        .sync_hook
-        .on_space_commit(&authority, &uri, &rev)
-        .await?;
+    crate::lifecycle::handlers::announce(&state, &authority, &uri, &rev).await;
     Ok(Json(json!({})).into_response())
 }
 
@@ -236,6 +375,23 @@ async fn notify_credentials_revoked(
                 reason,
             ));
         }
+    }
+    let now = rsky_common::now();
+    for jti in &revoked {
+        state
+            .lifecycle_store
+            .put_job(job(
+                format!("{REVOKED_JOB}:{jti}"),
+                REVOKED_JOB,
+                &id.authority,
+                Some(&actor),
+                "revoked",
+                None,
+                json!({ "space": uri }),
+                None,
+                &now,
+            ))
+            .await?;
     }
     state
         .sync_hook
