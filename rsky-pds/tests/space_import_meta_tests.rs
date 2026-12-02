@@ -120,7 +120,6 @@ fn actor_store_path(dir: &std::path::Path) -> std::path::PathBuf {
 /// trigger refusing the writer, the last thing stored, stands in for the
 /// failure.
 #[tokio::test]
-#[ignore = "bug: importSpaceMeta commits the policy, members and writers separately"]
 async fn import_space_meta_leaves_the_space_untouched_when_it_fails_partway() {
     let (dir, client, token) = setup().await;
     let (status, body) = post_json(

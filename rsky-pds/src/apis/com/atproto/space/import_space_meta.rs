@@ -45,11 +45,6 @@ pub async fn space_import_space_meta(
     require_manage(&credentials, &did, &space_id, ManageOp::Create)?;
     require_manage(&credentials, &did, &space_id, ManageOp::Update)?;
 
-    let reader = actor_store
-        .read(did.clone(), blobstore_factory.blobstore(did.clone()))
-        .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
-
     // Decode the archive body first: every key must be one this host
     // implements before the stored state is touched.
     let mut policy: Option<SpacePolicy> = None;
@@ -110,60 +105,26 @@ pub async fn space_import_space_meta(
         ));
     };
 
-    if reader
-        .space
-        .get_space_def(&space_id.uri())
+    // The policy, members and writers are one state: replaced together, in
+    // one transaction under the actor lock, or not at all.
+    let transactor = actor_store
+        .transact(did.clone(), blobstore_factory.blobstore(did.clone()))
         .await
-        .map_err(space_def_error)?
-        .is_some()
-    {
-        reader
-            .space
-            .update_space_def(SpaceDefRow {
+        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
+    transactor
+        .space
+        .import_meta(
+            SpaceDefRow {
                 space_uri: space_id.uri(),
                 space_type: space_id.space_type.clone(),
                 skey: space_id.skey.clone(),
                 policy,
                 deleted: false,
-            })
-            .await
-            .map_err(space_def_error)?;
-    } else {
-        reader
-            .space
-            .create_space_def(SpaceDefRow {
-                space_uri: space_id.uri(),
-                space_type: space_id.space_type.clone(),
-                skey: space_id.skey.clone(),
-                policy,
-                deleted: false,
-            })
-            .await
-            .map_err(space_def_error)?;
-    }
-    reader
-        .space
-        .clear_members(&space_id.uri())
+            },
+            members,
+            writers,
+        )
         .await
         .map_err(space_def_error)?;
-    for (member, read, write) in members {
-        reader
-            .space
-            .put_member(&space_id.uri(), &member, read, write)
-            .await
-            .map_err(space_def_error)?;
-    }
-    reader
-        .space
-        .clear_writers(&space_id.uri())
-        .await
-        .map_err(space_def_error)?;
-    for (writer, rev, hash) in writers {
-        reader
-            .space
-            .upsert_writer(&space_id.uri(), &writer, &rev, hash)
-            .await
-            .map_err(space_def_error)?;
-    }
     Ok(())
 }

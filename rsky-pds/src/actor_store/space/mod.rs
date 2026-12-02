@@ -822,28 +822,9 @@ impl SpaceStore {
         read: bool,
         write: bool,
     ) -> Result<()> {
-        let member_rev = TID::next_str(None)?;
-        let added_at = rsky_common::now();
         let (space_uri, did) = (space_uri.to_string(), did.to_string());
         self.db
-            .run(move |conn| {
-                conn.execute(
-                    "INSERT INTO space_member (space_uri, did, read, write, member_rev, added_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-                     ON CONFLICT(space_uri, did) DO UPDATE SET \
-                     read = excluded.read, write = excluded.write, \
-                     member_rev = excluded.member_rev, added_at = excluded.added_at",
-                    params![
-                        space_uri,
-                        did,
-                        read as i64,
-                        write as i64,
-                        member_rev,
-                        added_at
-                    ],
-                )?;
-                Ok(())
-            })
+            .run(move |conn| put_member_row(conn, &space_uri, &did, read, write))
             .await
     }
 
@@ -908,15 +889,62 @@ impl SpaceStore {
             .await
     }
 
-    /// Replace the whole writer set on `importSpaceMeta`.
-    pub async fn clear_writers(&self, space_uri: &str) -> Result<()> {
-        let space_uri = space_uri.to_string();
+    /// Replace a space's definition, member list and writer set from an
+    /// `importSpaceMeta` archive, in one transaction (reference `manager.ts`
+    /// `importSpaceMeta`): a failure partway leaves the space as it was. A
+    /// deleted space is not brought back.
+    pub async fn import_meta(
+        &self,
+        def: SpaceDefRow,
+        members: Vec<(String, bool, bool)>,
+        writers: Vec<(String, String, Option<String>)>,
+    ) -> Result<()> {
+        self.ensure_json_policies().await?;
+        self.ensure_sequenced_writer_set().await?;
+        let created_at = rsky_common::now();
+        let policy = serde_json::to_string(&def.policy).expect("policy object");
         self.db
-            .run(move |conn| {
-                conn.execute(
-                    "DELETE FROM space_writer WHERE space_uri = ?1",
-                    params![space_uri],
+            .tx(move |tx| {
+                let deleted: Option<i64> = tx
+                    .query_row(
+                        "SELECT deleted FROM space_def WHERE space_uri = ?1",
+                        [&def.space_uri],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                match deleted {
+                    None => {
+                        tx.execute(
+                            "INSERT INTO space_def \
+                             (space_uri, space_type, skey, policy, deleted, created_at) \
+                             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                            params![def.space_uri, def.space_type, def.skey, policy, created_at],
+                        )?;
+                    }
+                    Some(0) => {
+                        tx.execute(
+                            "UPDATE space_def SET policy = ?2 WHERE space_uri = ?1",
+                            params![def.space_uri, policy],
+                        )?;
+                    }
+                    Some(_) => {
+                        return Err(SpaceStoreError::SpaceNotFound(def.space_uri.clone()).into())
+                    }
+                }
+                tx.execute(
+                    "DELETE FROM space_member WHERE space_uri = ?1",
+                    params![def.space_uri],
                 )?;
+                for (did, read, write) in &members {
+                    put_member_row(tx, &def.space_uri, did, *read, *write)?;
+                }
+                tx.execute(
+                    "DELETE FROM space_writer WHERE space_uri = ?1",
+                    params![def.space_uri],
+                )?;
+                for (did, rev, hash) in &writers {
+                    upsert_writer_row(tx, &def.space_uri, did, rev, hash.clone())?;
+                }
                 Ok(())
             })
             .await
@@ -1269,34 +1297,7 @@ impl SpaceStore {
         self.ensure_sequenced_writer_set().await?;
         let (space_uri, did, rev) = (space_uri.to_string(), did.to_string(), rev.to_string());
         self.db
-            .run(move |conn| {
-                // Each accepted update takes the next space revision: a TID
-                // after the space's latest, so the writer set reads as a feed.
-                let latest: Option<String> = conn.query_row(
-                    "SELECT MAX(space_rev) FROM space_writer WHERE space_uri = ?1",
-                    params![space_uri],
-                    |row| row.get(0),
-                )?;
-                let latest = latest.filter(|latest| !latest.is_empty());
-                let space_rev = latest
-                    .clone()
-                    .and_then(|latest| rsky_common::tid::TID::next_str(Some(latest)).ok())
-                    .map_or_else(|| rsky_common::tid::TID::next_str(None), Ok)?;
-                let changed = conn.execute(
-                    "INSERT INTO space_writer (space_uri, did, rev, hash, space_rev) \
-                     VALUES (?1, ?2, ?3, ?4, ?5) \
-                     ON CONFLICT (space_uri, did) DO UPDATE \
-                     SET rev = excluded.rev, hash = excluded.hash, space_rev = excluded.space_rev \
-                     WHERE excluded.rev > space_writer.rev \
-                        OR (excluded.rev = space_writer.rev \
-                            AND space_writer.hash IS NULL AND excluded.hash IS NOT NULL)",
-                    params![space_uri, did, rev, hash, space_rev],
-                )?;
-                Ok((changed > 0).then_some(WriterAdvance {
-                    space_rev,
-                    prev_space_rev: latest,
-                }))
-            })
+            .run(move |conn| upsert_writer_row(conn, &space_uri, &did, &rev, hash.clone()))
             .await
     }
 
@@ -1447,6 +1448,71 @@ fn prepare_writes(writes: Vec<SpaceWrite>) -> Result<Vec<PreparedSpaceWrite>> {
             })
         })
         .collect::<Result<Vec<PreparedSpaceWrite>>>()
+}
+
+/// `putMember` semantics: add a member or replace their `read`/`write`
+/// access together, restamping the row's rev and timestamp.
+fn put_member_row(
+    conn: &rusqlite::Connection,
+    space_uri: &str,
+    did: &str,
+    read: bool,
+    write: bool,
+) -> Result<()> {
+    let member_rev = TID::next_str(None)?;
+    let added_at = rsky_common::now();
+    conn.execute(
+        "INSERT INTO space_member (space_uri, did, read, write, member_rev, added_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(space_uri, did) DO UPDATE SET \
+         read = excluded.read, write = excluded.write, \
+         member_rev = excluded.member_rev, added_at = excluded.added_at",
+        params![
+            space_uri,
+            did,
+            read as i64,
+            write as i64,
+            member_rev,
+            added_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// [`SpaceStore::upsert_writer`] on a connection or transaction.
+fn upsert_writer_row(
+    conn: &rusqlite::Connection,
+    space_uri: &str,
+    did: &str,
+    rev: &str,
+    hash: Option<String>,
+) -> Result<Option<WriterAdvance>> {
+    // Each accepted update takes the next space revision: a TID after the
+    // space's latest, so the writer set reads as a feed.
+    let latest: Option<String> = conn.query_row(
+        "SELECT MAX(space_rev) FROM space_writer WHERE space_uri = ?1",
+        params![space_uri],
+        |row| row.get(0),
+    )?;
+    let latest = latest.filter(|latest| !latest.is_empty());
+    let space_rev = latest
+        .clone()
+        .and_then(|latest| rsky_common::tid::TID::next_str(Some(latest)).ok())
+        .map_or_else(|| rsky_common::tid::TID::next_str(None), Ok)?;
+    let changed = conn.execute(
+        "INSERT INTO space_writer (space_uri, did, rev, hash, space_rev) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT (space_uri, did) DO UPDATE \
+         SET rev = excluded.rev, hash = excluded.hash, space_rev = excluded.space_rev \
+         WHERE excluded.rev > space_writer.rev \
+            OR (excluded.rev = space_writer.rev \
+                AND space_writer.hash IS NULL AND excluded.hash IS NOT NULL)",
+        params![space_uri, did, rev, hash, space_rev],
+    )?;
+    Ok((changed > 0).then_some(WriterAdvance {
+        space_rev,
+        prev_space_rev: latest,
+    }))
 }
 
 fn apply_writes_tx(

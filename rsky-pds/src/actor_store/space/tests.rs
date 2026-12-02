@@ -716,11 +716,25 @@ async fn space_def_crud_and_members() {
         err.downcast_ref::<SpaceStoreError>(),
         Some(SpaceStoreError::SpaceDeleted(_))
     ));
-    let err = store.update_space_def(updated).await.unwrap_err();
+    let err = store.update_space_def(updated.clone()).await.unwrap_err();
     assert!(matches!(
         err.downcast_ref::<SpaceStoreError>(),
         Some(SpaceStoreError::SpaceNotFound(_))
     ));
+    // ... and imports: importSpaceMeta does not bring a deleted space back.
+    let err = store
+        .import_meta(
+            updated,
+            vec![("did:plc:m3".to_string(), true, true)],
+            vec![],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<SpaceStoreError>(),
+        Some(SpaceStoreError::SpaceNotFound(_))
+    ));
+    assert!(store.list_members(&uri, 10, None).await.unwrap().is_empty());
 }
 
 #[tokio::test]
