@@ -1,0 +1,54 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.importSpaceMeta",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Make a space of the group from a space meta archive (exportSpaceMeta): its policy and the group's records in it. Requires the right to manage the group's spaces.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "group",
+            "meta"
+          ],
+          "properties": {
+            "group": {
+              "type": "string",
+              "format": "did",
+              "description": "The group DID."
+            },
+            "meta": {
+              "type": "ref",
+              "ref": "org.atgrp.internal.exportSpaceMeta#spaceMeta"
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "space",
+            "records"
+          ],
+          "properties": {
+            "space": {
+              "type": "string"
+            },
+            "records": {
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "SpaceAlreadyExists"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,96 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.exportSpaceMeta",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "What this host keeps of one of a group's spaces as its authority, with the group's own records in it, as a space meta archive. Requires the right to manage the group's spaces.",
+      "parameters": {
+        "type": "params",
+        "required": [
+          "space"
+        ],
+        "properties": {
+          "space": {
+            "type": "string",
+            "description": "The space, by its URI."
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#spaceMeta"
+        }
+      },
+      "errors": [
+        {
+          "name": "SpaceNotFound"
+        }
+      ]
+    },
+    "spaceMeta": {
+      "type": "object",
+      "required": [
+        "space",
+        "spaceType",
+        "skey",
+        "policy",
+        "records"
+      ],
+      "properties": {
+        "space": {
+          "type": "string"
+        },
+        "spaceType": {
+          "type": "string",
+          "format": "nsid"
+        },
+        "skey": {
+          "type": "string",
+          "format": "record-key"
+        },
+        "policy": {
+          "type": "unknown"
+        },
+        "managingApp": {
+          "type": "string",
+          "format": "did"
+        },
+        "rev": {
+          "type": "string",
+          "format": "tid"
+        },
+        "records": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#spaceMetaRecord"
+          }
+        }
+      }
+    },
+    "spaceMetaRecord": {
+      "type": "object",
+      "required": [
+        "collection",
+        "rkey",
+        "value"
+      ],
+      "properties": {
+        "collection": {
+          "type": "string",
+          "format": "nsid"
+        },
+        "rkey": {
+          "type": "string",
+          "format": "record-key"
+        },
+        "value": {
+          "type": "unknown"
+        }
+      }
+    }
+  }
+}
