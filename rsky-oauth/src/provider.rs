@@ -42,7 +42,41 @@ pub trait ScopeExpander: Send + Sync {
     async fn expand(&self, granted_scope: &str) -> Result<String, ScopeExpandError>;
 }
 
+/// Bounds a session's scope by live policy: given the account `did`, the
+/// member `actor_did` acting through it (if any), and the client, returns the
+/// part of `requested` the session may hold, or an error when it may hold
+/// none. Consulted at consent, at issuance, and at every refresh.
+#[async_trait::async_trait]
+pub trait ScopeNarrower: Send + Sync {
+    async fn narrow_scope(
+        &self,
+        did: &str,
+        actor_did: Option<&str>,
+        client_id: &str,
+        requested: &str,
+    ) -> Result<String, OAuthError>;
+}
+
+/// A token issued directly by the server rather than through the
+/// authorization-code flow.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectTokenParams {
+    pub did: String,
+    pub actor_did: Option<String>,
+    pub client_id: String,
+    /// How the client authenticated, compared again at refresh.
+    pub client_auth: ClientAuth,
+    pub scope: String,
+    /// Binds the access token to this DPoP key thumbprint; `None` issues a
+    /// bearer token.
+    pub dpop_jkt: Option<String>,
+    pub ttl_secs: i64,
+    pub refreshable: bool,
+}
+
 pub const ACCESS_TOKEN_TYP: &str = "at+jwt";
+/// The RFC 8693 actor claim.
+pub const ACT_CLAIM: &str = "act";
 /// Audience prefix of ephemeral sign-in proofs, followed by the issuer.
 pub const EPHEMERAL_TOKEN_AUDIENCE_PREFIX: &str = "oauth-provider-api@";
 const PERMISSION_SETS_UNAVAILABLE: &str = "Unable to retrieve permission sets";
@@ -165,6 +199,8 @@ pub struct VerifiedAccess {
     pub did: String,
     pub scopes: Vec<String>,
     pub token_id: String,
+    /// The `act.sub` of the token: the member acting for `did`.
+    pub actor_did: Option<String>,
 }
 
 pub struct OAuthProviderConfig {
@@ -182,6 +218,9 @@ pub struct OAuthProviderConfig {
     /// Expands `include:` permission sets into the token's effective scope.
     /// `None` leaves the granted scope unexpanded.
     pub scope_expander: Option<Arc<dyn ScopeExpander>>,
+    /// Bounds every granted scope by live policy. `None` grants the
+    /// (expanded) scope as requested.
+    pub scope_narrower: Option<Arc<dyn ScopeNarrower>>,
     /// Device authentications older than this instant (unix seconds) must
     /// sign in again, whatever their age.
     pub sessions_since: Option<u64>,
@@ -196,6 +235,7 @@ pub struct OAuthProvider {
     dpop: DpopManager,
     trusted_clients: Vec<String>,
     scope_expander: Option<Arc<dyn ScopeExpander>>,
+    scope_narrower: Option<Arc<dyn ScopeNarrower>>,
     sessions_since: Option<u64>,
 }
 
@@ -210,6 +250,7 @@ impl OAuthProvider {
             dpop: config.dpop,
             trusted_clients: config.trusted_clients,
             scope_expander: config.scope_expander,
+            scope_narrower: config.scope_narrower,
             sessions_since: config.sessions_since,
         }
     }
@@ -232,6 +273,53 @@ impl OAuthProvider {
     /// The value for the `DPoP-Nonce` response header.
     pub fn next_dpop_nonce(&self, now: u64) -> Option<String> {
         self.dpop.next_nonce(now)
+    }
+
+    /// Resolves and authenticates the client presenting `credentials`.
+    pub async fn authenticate_client(
+        &self,
+        credentials: &ClientCredentials,
+        now: u64,
+    ) -> Result<(Client, ClientAuth), OAuthError> {
+        self.authenticated_client(credentials, now).await
+    }
+
+    /// Validates a DPoP proof against this server's nonce and replay state.
+    /// `client_id` selects the replay namespace as in
+    /// [`DpopManager::check_proof`].
+    pub async fn check_dpop_proof(
+        &self,
+        dpop: &DpopRequest<'_>,
+        client_id: Option<&str>,
+        now: u64,
+    ) -> Result<Option<DpopProof>, OAuthError> {
+        self.dpop.check_proof(dpop, client_id, now).await
+    }
+
+    /// `scope` bounded by the configured [`ScopeNarrower`]; the result must
+    /// still carry `atproto`.
+    pub async fn narrow_scope(
+        &self,
+        did: &str,
+        actor_did: Option<&str>,
+        client_id: &str,
+        scope: &str,
+    ) -> Result<String, OAuthError> {
+        let Some(narrower) = &self.scope_narrower else {
+            return Ok(scope.to_string());
+        };
+        let narrowed = narrower
+            .narrow_scope(did, actor_did, client_id, scope)
+            .await?;
+        if !narrowed
+            .split_ascii_whitespace()
+            .any(|scope| scope == SCOPE_ATPROTO)
+        {
+            return Err(OAuthError::InvalidScope(format!(
+                "granted scope must include \"{SCOPE_ATPROTO}\""
+            )));
+        }
+        Ok(narrowed)
     }
 
     async fn authenticated_client(
@@ -282,6 +370,7 @@ impl OAuthProvider {
         parameters.dpop_jkt = proof.map(|proof| proof.jkt);
         let request_id = generate_request_id();
         let data = RequestData {
+            actor_did: None,
             client_id: client.id.clone(),
             client_auth,
             parameters,
@@ -692,6 +781,33 @@ impl OAuthProvider {
         granted_scope: Option<&str>,
         now: u64,
     ) -> Result<String, OAuthError> {
+        self.accept_as(
+            client_id,
+            request_uri,
+            device_id,
+            did,
+            None,
+            proof,
+            granted_scope,
+            now,
+        )
+        .await
+    }
+
+    /// [`Self::accept`] with `actor_did` acting for `did`: the member is
+    /// bound into the session and its tokens carry it as `act.sub`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_as(
+        &self,
+        client_id: &str,
+        request_uri: &str,
+        device_id: &str,
+        did: &str,
+        actor_did: Option<&str>,
+        proof: AccountProof<'_>,
+        granted_scope: Option<&str>,
+        now: u64,
+    ) -> Result<String, OAuthError> {
         let (request_id, mut data) = self
             .active_request(client_id, request_uri, device_id, now)
             .await?;
@@ -733,9 +849,35 @@ impl OAuthProvider {
                 )
                 .await;
         }
+        let narrowed = match self
+            .narrow_scope(
+                did,
+                actor_did,
+                client_id,
+                granted_scope.unwrap_or(&data.parameters.scope),
+            )
+            .await
+        {
+            Ok(narrowed) => narrowed,
+            Err(error) => {
+                return self
+                    .authorization_error_redirect(
+                        &request_id,
+                        &data.parameters,
+                        "access_denied",
+                        error.error_description(),
+                    )
+                    .await
+            }
+        };
+        data.actor_did = actor_did.map(String::from);
         let code = self
             .set_authorized(&request_id, &mut data, did, granted_scope, now)
             .await?;
+        if data.parameters.scope != narrowed {
+            data.parameters.scope = narrowed;
+            self.store.update_request(&request_id, &data).await?;
+        }
         if consent_required {
             let mut union: Vec<&str> = authorized
                 .as_deref()
@@ -990,6 +1132,14 @@ impl OAuthProvider {
         // grants and refreshes stay consistent. The requested parameters are
         // kept as they were, the way the reference PDS stores them.
         let granted_scope = self.compile_scope(&parameters.scope).await?;
+        let granted_scope = self
+            .narrow_scope(
+                &account.did,
+                data.actor_did.as_deref(),
+                &client.id,
+                &granted_scope,
+            )
+            .await?;
         let token_data = TokenData {
             created_at: now,
             updated_at: now,
@@ -1001,6 +1151,7 @@ impl OAuthProvider {
             parameters,
             code: Some(code.to_string()),
             scope: Some(granted_scope),
+            actor_did: data.actor_did.clone(),
         };
         self.store
             .create_token(&token_id, &token_data, refresh_token.as_deref())
@@ -1088,12 +1239,29 @@ impl OAuthProvider {
         // The grants are recompiled from the request the user accepted so a
         // changed permission set takes effect at refresh; when the sets cannot
         // be resolved the session keeps what it had rather than dying.
-        let scope = match self.compile_scope(&token.data.parameters.scope).await {
+        let compiled = match self.compile_scope(&token.data.parameters.scope).await {
             Ok(scope) => Some(scope),
             Err(_) => {
                 tracing::info!(token_id = %token.token_id, "keeping the session scope unchanged");
                 None
             }
+        };
+        let scope = match compiled {
+            Some(scope) => Some(scope),
+            None if self.scope_narrower.is_some() => Some(token.data.granted_scope().to_string()),
+            None => None,
+        };
+        let scope = match scope {
+            Some(scope) => Some(
+                self.narrow_scope(
+                    &token.data.did,
+                    token.data.actor_did.as_deref(),
+                    &client.id,
+                    &scope,
+                )
+                .await?,
+            ),
+            None => None,
         };
         let new_token_id = generate_token_id();
         let new_refresh_token = generate_refresh_token();
@@ -1123,11 +1291,6 @@ impl OAuthProvider {
         refresh_token: Option<String>,
         now: u64,
     ) -> Result<TokenResponse, OAuthError> {
-        let jkt = data
-            .parameters
-            .dpop_jkt
-            .as_deref()
-            .ok_or_else(|| OAuthError::ServerError("missing DPoP key binding".to_string()))?;
         // The same claim set as the reference PDS's stateful tokens: the
         // scope lives with the stored session, not in the token.
         let mut header = JwtHeader::new(self.signing_key.alg()?);
@@ -1141,15 +1304,23 @@ impl OAuthProvider {
             jti: Some(token_id.to_string()),
             ..Default::default()
         };
-        claims.extra.insert("cnf".to_string(), json!({"jkt": jkt}));
+        let jkt = data.parameters.dpop_jkt.as_deref();
+        if let Some(jkt) = jkt {
+            claims.extra.insert("cnf".to_string(), json!({"jkt": jkt}));
+        }
+        if let Some(actor) = &data.actor_did {
+            claims
+                .extra
+                .insert(ACT_CLAIM.to_string(), json!({"sub": actor}));
+        }
         claims
             .extra
             .insert("client_id".to_string(), json!(data.client_id));
         let access_token = jwt::sign_with(&header, &claims, &self.signing_key)?;
         Ok(TokenResponse {
             access_token,
-            token_type: "DPoP".to_string(),
-            expires_in: TOKEN_MAX_AGE,
+            token_type: if jkt.is_some() { "DPoP" } else { "Bearer" }.to_string(),
+            expires_in: data.expires_at.saturating_sub(now),
             refresh_token,
             scope: data.granted_scope().to_string(),
             sub: data.did.clone(),
@@ -1218,21 +1389,41 @@ impl OAuthProvider {
                 "malformed access token".to_string(),
             ));
         };
-        let Some(jkt) = decoded
+        let jkt = decoded
             .claims
             .extra
             .get("cnf")
             .and_then(|cnf| cnf.get("jkt"))
-            .and_then(Value::as_str)
-        else {
+            .and_then(Value::as_str);
+        let actor_did = match decoded.claims.extra.get(ACT_CLAIM) {
+            None => None,
+            Some(act) => match act.get("sub").and_then(Value::as_str) {
+                Some(sub) => Some(sub.to_string()),
+                None => {
+                    return Err(OAuthError::InvalidToken(
+                        "malformed access token".to_string(),
+                    ))
+                }
+            },
+        };
+        let stored = self.store.read_token(&token_id).await?;
+        // A bearer token is only ever one the server issued unbound.
+        let bearer = jkt.is_none()
+            && stored
+                .as_ref()
+                .is_some_and(|stored| stored.data.parameters.dpop_jkt.is_none());
+        if jkt.is_none() && !bearer {
             return Err(OAuthError::InvalidToken(
                 "access token is not DPoP-bound".to_string(),
             ));
-        };
-        let Some(stored) = self.store.read_token(&token_id).await? else {
+        }
+        let Some(stored) = stored else {
             return Err(OAuthError::InvalidToken("Invalid token".to_string()));
         };
-        if stored.data.did != did || stored.data.parameters.dpop_jkt.as_deref() != Some(jkt) {
+        if stored.data.did != did
+            || stored.data.parameters.dpop_jkt.as_deref() != jkt
+            || stored.data.actor_did != actor_did
+        {
             self.store.delete_token(&token_id).await?;
             return Err(OAuthError::InvalidToken("Invalid token".to_string()));
         }
@@ -1251,21 +1442,86 @@ impl OAuthProvider {
                 "access token is missing the \"{SCOPE_ATPROTO}\" scope"
             )));
         }
-        let Some(proof) = self.dpop.check_proof(dpop, None, now).await? else {
-            return Err(OAuthError::InvalidDpopProof(
-                "DPoP proof is required".to_string(),
-            ));
-        };
-        if proof.jkt != jkt {
-            return Err(OAuthError::InvalidToken(
-                "DPoP key does not match the token binding".to_string(),
-            ));
+        if let Some(jkt) = jkt {
+            let Some(proof) = self.dpop.check_proof(dpop, None, now).await? else {
+                return Err(OAuthError::InvalidDpopProof(
+                    "DPoP proof is required".to_string(),
+                ));
+            };
+            if proof.jkt != jkt {
+                return Err(OAuthError::InvalidToken(
+                    "DPoP key does not match the token binding".to_string(),
+                ));
+            }
         }
         Ok(VerifiedAccess {
             did,
             scopes,
             token_id,
+            actor_did,
         })
+    }
+
+    /// Issues a token without the authorization-code flow, for a caller the
+    /// host has already authenticated and authorized. The scope is bounded
+    /// by the [`ScopeNarrower`]; a refresh token is issued only when
+    /// `refreshable`.
+    pub async fn issue_direct(
+        &self,
+        params: DirectTokenParams,
+        now: u64,
+    ) -> Result<TokenResponse, OAuthError> {
+        let ttl = u64::try_from(params.ttl_secs)
+            .ok()
+            .filter(|ttl| *ttl > 0)
+            .ok_or_else(|| OAuthError::InvalidRequest("ttl must be positive".to_string()))?;
+        let scope = self
+            .narrow_scope(
+                &params.did,
+                params.actor_did.as_deref(),
+                &params.client_id,
+                &params.scope,
+            )
+            .await?;
+        if !scope
+            .split_ascii_whitespace()
+            .any(|scope| scope == SCOPE_ATPROTO)
+        {
+            return Err(OAuthError::InvalidScope(format!(
+                "scope must include \"{SCOPE_ATPROTO}\""
+            )));
+        }
+        let token_id = generate_token_id();
+        let refresh_token = params.refreshable.then(generate_refresh_token);
+        let data = TokenData {
+            created_at: now,
+            updated_at: now,
+            expires_at: now + ttl,
+            client_id: params.client_id.clone(),
+            client_auth: params.client_auth,
+            device_id: None,
+            did: params.did,
+            parameters: AuthorizationRequestParameters {
+                client_id: params.client_id,
+                response_type: RESPONSE_TYPE_CODE.to_string(),
+                redirect_uri: String::new(),
+                scope: scope.clone(),
+                state: None,
+                code_challenge: String::new(),
+                code_challenge_method: CODE_CHALLENGE_METHOD_S256.to_string(),
+                login_hint: None,
+                response_mode: None,
+                prompt: None,
+                dpop_jkt: params.dpop_jkt,
+            },
+            code: None,
+            scope: Some(scope),
+            actor_did: params.actor_did,
+        };
+        self.store
+            .create_token(&token_id, &data, refresh_token.as_deref())
+            .await?;
+        self.build_token_response(&token_id, &data, refresh_token, now)
     }
 
     /// The public JWK set served at /oauth/jwks.
@@ -1505,6 +1761,7 @@ mod tests {
         trusted: Vec<String>,
         sessions_since: Option<u64>,
         expander: bool,
+        narrower: Option<Arc<dyn ScopeNarrower>>,
     }
 
     fn account(did: &str, handle: &str, email: Option<&str>) -> AccountInfo {
@@ -1536,6 +1793,7 @@ mod tests {
         store.add_account(carol, "carols-password");
         let expander = Arc::new(StubExpander::default());
         let provider = OAuthProvider::new(OAuthProviderConfig {
+            scope_narrower: options.narrower.clone(),
             issuer: ISSUER.to_string(),
             audience: AUDIENCE.to_string(),
             signing_key: signing_key(),
@@ -3061,6 +3319,7 @@ mod tests {
         let setup = setup();
         // a request whose stored redirect_uri no longer parses
         let mut data = RequestData {
+            actor_did: None,
             client_id: CLIENT_ID.to_string(),
             client_auth: ClientAuth::None,
             parameters: AuthorizationRequestParameters {
@@ -3093,9 +3352,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.error_description().contains("redirect_uri is invalid"));
-        // a session that lost its DPoP binding cannot be turned into a token
+        // a session without a DPoP binding yields an unbound bearer token
         data.parameters.dpop_jkt = None;
         let token = TokenData {
+            actor_did: None,
             created_at: NOW,
             updated_at: NOW,
             expires_at: NOW + TOKEN_MAX_AGE,
@@ -3107,11 +3367,14 @@ mod tests {
             code: None,
             scope: None,
         };
-        let err = setup
+        let response = setup
             .provider
             .build_token_response("tok-x", &token, None, NOW)
-            .unwrap_err();
-        assert!(err.error_description().contains("DPoP key binding"));
+            .unwrap();
+        assert_eq!(response.token_type, "Bearer");
+        let claims = jwt::decode(&response.access_token).unwrap().claims;
+        assert!(!claims.extra.contains_key("cnf"));
+        assert!(!claims.extra.contains_key(ACT_CLAIM));
     }
 
     #[tokio::test]
@@ -3122,6 +3385,7 @@ mod tests {
         // a code bound to a request that was never authorized
         let code = crate::request::generate_code();
         let data = RequestData {
+            actor_did: None,
             client_id: CLIENT_ID.to_string(),
             client_auth: ClientAuth::None,
             parameters: AuthorizationRequestParameters {
@@ -3183,6 +3447,7 @@ mod tests {
         let restricted = setup_with(vec![no_refresh], None);
         let refresh_token = crate::token::generate_refresh_token();
         let token_data = TokenData {
+            actor_did: None,
             created_at: NOW,
             updated_at: NOW,
             expires_at: NOW + TOKEN_MAX_AGE,
@@ -3255,6 +3520,7 @@ mod tests {
             "correct-password",
         );
         let provider = OAuthProvider::new(OAuthProviderConfig {
+            scope_narrower: None,
             issuer: ISSUER.to_string(),
             audience: AUDIENCE.to_string(),
             signing_key: SigningKey::Symmetric(b"a shared secret".to_vec()),
@@ -3317,6 +3583,7 @@ mod tests {
         let code = crate::request::generate_code();
         let jkt = key.to_public().thumbprint();
         let token_data = TokenData {
+            actor_did: None,
             created_at: NOW,
             updated_at: NOW,
             expires_at: NOW + TOKEN_MAX_AGE,
@@ -3449,6 +3716,7 @@ mod tests {
         assert_eq!(error.clone(), error);
         assert!(!format!("{outcome:?}{proof:?}{result:?}{error:?}").is_empty());
         let access = VerifiedAccess {
+            actor_did: None,
             did: "did:plc:alice".to_string(),
             scopes: vec!["atproto".to_string()],
             token_id: "tok-x".to_string(),
@@ -4652,5 +4920,511 @@ mod tests {
             .await
             .unwrap();
         assert!(setup.store.read_token(&trusted_id).await.unwrap().is_none());
+    }
+
+    const MEMBER: &str = "did:plc:member";
+    const BANNED: &str = "did:plc:banned";
+
+    /// Drops `transition:generic`, refuses `BANNED`, and can be told to deny
+    /// everyone or to drop `atproto` too.
+    #[derive(Default)]
+    struct StubNarrower {
+        deny: AtomicBool,
+        strip_atproto: AtomicBool,
+        calls: std::sync::Mutex<Vec<(String, Option<String>, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ScopeNarrower for StubNarrower {
+        async fn narrow_scope(
+            &self,
+            did: &str,
+            actor_did: Option<&str>,
+            client_id: &str,
+            requested: &str,
+        ) -> Result<String, OAuthError> {
+            self.calls.lock().unwrap().push((
+                did.to_string(),
+                actor_did.map(String::from),
+                client_id.to_string(),
+            ));
+            if self.deny.load(Ordering::SeqCst) || actor_did == Some(BANNED) {
+                return Err(OAuthError::InvalidGrant(
+                    "actor may not act for the account".to_string(),
+                ));
+            }
+            let strip_atproto = self.strip_atproto.load(Ordering::SeqCst);
+            Ok(requested
+                .split_ascii_whitespace()
+                .filter(|scope| *scope != SCOPE_TRANSITION_GENERIC)
+                .filter(|scope| !strip_atproto || *scope != SCOPE_ATPROTO)
+                .collect::<Vec<_>>()
+                .join(" "))
+        }
+    }
+
+    fn setup_narrowed() -> (Setup, Arc<StubNarrower>) {
+        let narrower = Arc::new(StubNarrower::default());
+        let setup = build_setup(
+            vec![public_metadata(CLIENT_ID), public_metadata(OTHER_CLIENT_ID)],
+            SetupOptions {
+                narrower: Some(narrower.clone()),
+                ..Default::default()
+            },
+        );
+        (setup, narrower)
+    }
+
+    /// PAR -> sign in -> accept as `actor`, returning the redirect.
+    async fn authorize_as(setup: &Setup, actor: Option<&str>, now: u64) -> (String, Url) {
+        let par = run_par(setup, CLIENT_ID, &dpop_key(), now).await;
+        sign_in(
+            setup,
+            CLIENT_ID,
+            &par.request_uri,
+            "alice.example.com",
+            "correct-password",
+            now,
+        )
+        .await
+        .unwrap();
+        let session_id = device_session(setup).await;
+        let redirect = setup
+            .provider
+            .accept_as(
+                CLIENT_ID,
+                &par.request_uri,
+                DEVICE,
+                "did:plc:alice",
+                actor,
+                AccountProof::Device {
+                    session_id: &session_id,
+                },
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+        (par.request_uri, Url::parse(&redirect).unwrap())
+    }
+
+    fn direct(
+        actor: Option<&str>,
+        dpop_jkt: Option<String>,
+        refreshable: bool,
+    ) -> DirectTokenParams {
+        DirectTokenParams {
+            did: "did:plc:alice".to_string(),
+            actor_did: actor.map(String::from),
+            client_id: CLIENT_ID.to_string(),
+            client_auth: ClientAuth::None,
+            scope: "atproto transition:generic".to_string(),
+            dpop_jkt,
+            ttl_secs: 900,
+            refreshable,
+        }
+    }
+
+    #[tokio::test]
+    async fn act_claim_roundtrips_and_tampering_is_rejected() {
+        let setup = setup();
+        let key = dpop_key();
+        let (_, redirect) = authorize_as(&setup, Some(MEMBER), NOW).await;
+        let code = query_value(&redirect, "code").unwrap();
+        let tokens = run_token(&setup, CLIENT_ID, &key, &code, NOW)
+            .await
+            .unwrap();
+        let decoded = jwt::decode(&tokens.access_token).unwrap();
+        assert_eq!(decoded.claims.extra[ACT_CLAIM], json!({"sub": MEMBER}));
+        let verified = run_verify(&setup, &key, &tokens.access_token, NOW)
+            .await
+            .unwrap();
+        assert_eq!(verified.actor_did.as_deref(), Some(MEMBER));
+        assert_eq!(verified.did, "did:plc:alice");
+
+        // the actor survives rotation
+        let refreshed = run_refresh(
+            &setup,
+            CLIENT_ID,
+            &key,
+            tokens.refresh_token.as_deref().unwrap(),
+            NOW + 10,
+        )
+        .await
+        .unwrap();
+        let verified = run_verify(&setup, &key, &refreshed.access_token, NOW + 10)
+            .await
+            .unwrap();
+        assert_eq!(verified.actor_did.as_deref(), Some(MEMBER));
+
+        // an edited payload no longer matches its signature
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        let parts: Vec<&str> = refreshed.access_token.split('.').collect();
+        let mut claims: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        claims[ACT_CLAIM] = json!({"sub": "did:plc:mallory"});
+        let forged = format!(
+            "{}.{}.{}",
+            parts[0],
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap()),
+            parts[2]
+        );
+        let err = run_verify(&setup, &key, &forged, NOW + 10)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            OAuthError::InvalidToken("JWT signature verification failed".to_string())
+        );
+
+        // a validly signed token naming another actor than the session's
+        // revokes the session
+        let mut resigned = jwt::decode(&refreshed.access_token).unwrap();
+        resigned
+            .claims
+            .extra
+            .insert(ACT_CLAIM.to_string(), json!({"sub": "did:plc:mallory"}));
+        let resigned = jwt::sign_with(&resigned.header, &resigned.claims, &signing_key()).unwrap();
+        let err = run_verify(&setup, &key, &resigned, NOW + 10)
+            .await
+            .unwrap_err();
+        assert_eq!(err, OAuthError::InvalidToken("Invalid token".to_string()));
+        assert!(run_verify(&setup, &key, &refreshed.access_token, NOW + 10)
+            .await
+            .is_err());
+
+        // an `act` without a subject is malformed
+        let mut malformed = jwt::decode(&tokens.access_token).unwrap();
+        malformed
+            .claims
+            .extra
+            .insert(ACT_CLAIM.to_string(), json!({"iss": MEMBER}));
+        let malformed =
+            jwt::sign_with(&malformed.header, &malformed.claims, &signing_key()).unwrap();
+        assert_eq!(
+            run_verify(&setup, &key, &malformed, NOW).await.unwrap_err(),
+            OAuthError::InvalidToken("malformed access token".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_accept_issues_tokens_without_an_actor() {
+        let setup = setup();
+        let key = dpop_key();
+        let code = run_authorization(&setup, CLIENT_ID, &key, NOW).await;
+        let tokens = run_token(&setup, CLIENT_ID, &key, &code, NOW)
+            .await
+            .unwrap();
+        let claims = jwt::decode(&tokens.access_token).unwrap().claims;
+        assert!(!claims.extra.contains_key(ACT_CLAIM));
+        let verified = run_verify(&setup, &key, &tokens.access_token, NOW)
+            .await
+            .unwrap();
+        assert_eq!(verified.actor_did, None);
+    }
+
+    #[tokio::test]
+    async fn scope_narrower_bounds_consent_issuance_and_refresh() {
+        let (setup, narrower) = setup_narrowed();
+        let key = dpop_key();
+        let (request_uri, redirect) = authorize_as(&setup, Some(MEMBER), NOW).await;
+        let code = query_value(&redirect, "code").unwrap();
+        let tokens = run_token(&setup, CLIENT_ID, &key, &code, NOW)
+            .await
+            .unwrap();
+        assert_eq!(tokens.scope, "atproto");
+        assert_eq!(
+            setup
+                .store
+                .get_authorized_client_scope("did:plc:alice", CLIENT_ID)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("atproto")
+        );
+        assert!(request_uri.starts_with("urn:"));
+        let calls = narrower.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2, "consulted at consent and at issuance");
+        assert!(calls
+            .iter()
+            .all(|(did, actor, client)| did == "did:plc:alice"
+                && actor.as_deref() == Some(MEMBER)
+                && client == CLIENT_ID));
+
+        let refreshed = run_refresh(
+            &setup,
+            CLIENT_ID,
+            &key,
+            tokens.refresh_token.as_deref().unwrap(),
+            NOW + 10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(refreshed.scope, "atproto");
+
+        // policy turned against the actor: the refresh fails and the
+        // session is gone
+        narrower.deny.store(true, Ordering::SeqCst);
+        let err = run_refresh(
+            &setup,
+            CLIENT_ID,
+            &key,
+            refreshed.refresh_token.as_deref().unwrap(),
+            NOW + 20,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            OAuthError::InvalidGrant("actor may not act for the account".to_string())
+        );
+        assert!(setup
+            .store
+            .list_account_tokens("did:plc:alice")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn scope_narrower_denial_at_consent_redirects_access_denied() {
+        let (setup, _) = setup_narrowed();
+        let (_, redirect) = authorize_as(&setup, Some(BANNED), NOW).await;
+        assert_eq!(
+            query_value(&redirect, "error").as_deref(),
+            Some("access_denied")
+        );
+        assert!(query_value(&redirect, "code").is_none());
+    }
+
+    #[tokio::test]
+    async fn scope_narrower_must_leave_atproto() {
+        let (setup, narrower) = setup_narrowed();
+        narrower.strip_atproto.store(true, Ordering::SeqCst);
+        let err = setup
+            .provider
+            .issue_direct(direct(Some(MEMBER), None, false), NOW)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            OAuthError::InvalidScope("granted scope must include \"atproto\"".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_narrows_kept_scope_when_sets_are_unavailable() {
+        let narrower = Arc::new(StubNarrower::default());
+        let setup = build_setup(
+            vec![include_metadata()],
+            SetupOptions {
+                expander: true,
+                narrower: Some(narrower.clone()),
+                ..Default::default()
+            },
+        );
+        let tokens = setup
+            .provider
+            .issue_direct(
+                DirectTokenParams {
+                    client_id: INCLUDE_CLIENT_ID.to_string(),
+                    ..direct(Some(MEMBER), Some(dpop_key().thumbprint()), true)
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+        setup.expander.fail.store(true, Ordering::SeqCst);
+        narrower.calls.lock().unwrap().clear();
+        let refreshed = run_refresh(
+            &setup,
+            INCLUDE_CLIENT_ID,
+            &dpop_key(),
+            tokens.refresh_token.as_deref().unwrap(),
+            NOW + 10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(refreshed.scope, "atproto");
+        assert_eq!(narrower.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn issue_direct_without_refresh_is_short_lived_and_dpop_bound() {
+        let (setup, _) = setup_narrowed();
+        let key = dpop_key();
+        let tokens = setup
+            .provider
+            .issue_direct(direct(Some(MEMBER), Some(key.thumbprint()), false), NOW)
+            .await
+            .unwrap();
+        assert_eq!(tokens.refresh_token, None);
+        assert_eq!(tokens.token_type, "DPoP");
+        assert_eq!(tokens.expires_in, 900);
+        assert_eq!(tokens.scope, "atproto");
+        assert_eq!(tokens.sub, "did:plc:alice");
+        let claims = jwt::decode(&tokens.access_token).unwrap().claims;
+        assert_eq!(claims.exp, Some(NOW + 900));
+        assert_eq!(claims.extra["cnf"], json!({"jkt": key.thumbprint()}));
+        assert_eq!(claims.extra[ACT_CLAIM], json!({"sub": MEMBER}));
+
+        let verified = run_verify(&setup, &key, &tokens.access_token, NOW)
+            .await
+            .unwrap();
+        assert_eq!(verified.actor_did.as_deref(), Some(MEMBER));
+        assert_eq!(verified.scopes, vec!["atproto".to_string()]);
+        assert_eq!(
+            run_verify(&setup, &other_dpop_key(), &tokens.access_token, NOW)
+                .await
+                .unwrap_err(),
+            OAuthError::InvalidToken("DPoP key does not match the token binding".to_string())
+        );
+        assert_eq!(
+            run_verify(&setup, &key, &tokens.access_token, NOW + 900)
+                .await
+                .unwrap_err(),
+            OAuthError::InvalidToken("Token expired".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_direct_refreshable_rotates_through_the_token_endpoint() {
+        let setup = setup();
+        let key = dpop_key();
+        let tokens = setup
+            .provider
+            .issue_direct(direct(Some(MEMBER), Some(key.thumbprint()), true), NOW)
+            .await
+            .unwrap();
+        assert_eq!(tokens.scope, "atproto transition:generic");
+        let refresh = tokens.refresh_token.clone().unwrap();
+        assert!(crate::token::is_refresh_token(&refresh));
+        // the refresh must come from the bound key
+        assert_eq!(
+            run_refresh(&setup, CLIENT_ID, &other_dpop_key(), &refresh, NOW + 1)
+                .await
+                .unwrap_err(),
+            OAuthError::InvalidGrant("DPoP key does not match the session key".to_string())
+        );
+        let tokens = setup
+            .provider
+            .issue_direct(direct(Some(MEMBER), Some(key.thumbprint()), true), NOW)
+            .await
+            .unwrap();
+        let refreshed = run_refresh(
+            &setup,
+            CLIENT_ID,
+            &key,
+            tokens.refresh_token.as_deref().unwrap(),
+            NOW + 1,
+        )
+        .await
+        .unwrap();
+        let verified = run_verify(&setup, &key, &refreshed.access_token, NOW + 1)
+            .await
+            .unwrap();
+        assert_eq!(verified.actor_did.as_deref(), Some(MEMBER));
+    }
+
+    #[tokio::test]
+    async fn issue_direct_bearer_tokens_need_no_proof() {
+        let setup = setup();
+        let tokens = setup
+            .provider
+            .issue_direct(direct(None, None, false), NOW)
+            .await
+            .unwrap();
+        assert_eq!(tokens.token_type, "Bearer");
+        let verified = setup
+            .provider
+            .verify_access_token(
+                &tokens.access_token,
+                &DpopRequest {
+                    method: "GET",
+                    uri: "https://pds.example.com/xrpc/x",
+                    dpop_headers: &[],
+                    access_token: Some(&tokens.access_token),
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+        assert_eq!(verified.actor_did, None);
+        assert_eq!(verified.did, "did:plc:alice");
+    }
+
+    #[tokio::test]
+    async fn issue_direct_rejects_bad_parameters_and_denials() {
+        let (setup, _) = setup_narrowed();
+        for ttl_secs in [0, -5] {
+            let err = setup
+                .provider
+                .issue_direct(
+                    DirectTokenParams {
+                        ttl_secs,
+                        ..direct(None, None, false)
+                    },
+                    NOW,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err,
+                OAuthError::InvalidRequest("ttl must be positive".to_string())
+            );
+        }
+        assert!(setup
+            .provider
+            .issue_direct(direct(Some(BANNED), None, false), NOW)
+            .await
+            .is_err());
+        let setup = self::setup();
+        let err = setup
+            .provider
+            .issue_direct(
+                DirectTokenParams {
+                    scope: "transition:generic".to_string(),
+                    ..direct(None, None, false)
+                },
+                NOW,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            OAuthError::InvalidScope("scope must include \"atproto\"".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn client_authentication_and_dpop_checks_are_exposed() {
+        let setup = setup();
+        let (client, auth) = setup
+            .provider
+            .authenticate_client(&credentials(CLIENT_ID), NOW)
+            .await
+            .unwrap();
+        assert_eq!(client.id, CLIENT_ID);
+        assert_eq!(auth, ClientAuth::None);
+        let htu = format!("{ISSUER}/xrpc/org.example.issue");
+        let proof = proof(&dpop_key(), "POST", &htu, NOW, None, None);
+        let headers = [proof.as_str()];
+        let checked = setup
+            .provider
+            .check_dpop_proof(
+                &DpopRequest {
+                    method: "POST",
+                    uri: &htu,
+                    dpop_headers: &headers,
+                    access_token: None,
+                },
+                Some(CLIENT_ID),
+                NOW,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(checked.jkt, dpop_key().thumbprint());
     }
 }

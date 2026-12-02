@@ -83,6 +83,10 @@ pub struct TokenData {
     /// `parameters.scope` (the `token.scope` column).
     #[serde(default)]
     pub scope: Option<String>,
+    /// The member acting through the session, carried as the RFC 8693
+    /// `act` claim of its access tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_did: Option<String>,
 }
 
 impl TokenData {
@@ -140,6 +144,7 @@ mod tests {
 
     fn token_data(client_auth: ClientAuth) -> TokenData {
         TokenData {
+            actor_did: None,
             created_at: NOW,
             updated_at: NOW,
             expires_at: NOW + TOKEN_MAX_AGE,

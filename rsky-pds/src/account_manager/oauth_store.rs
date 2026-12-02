@@ -134,6 +134,7 @@ impl RequestRow {
 
     fn into_request_data(self) -> Result<RequestData, OAuthError> {
         Ok(RequestData {
+            actor_did: None,
             client_id: self.client_id,
             client_auth: from_json::<ClientAuth>(&self.client_auth)?,
             parameters: from_json::<AuthorizationRequestParameters>(&self.parameters)?,
@@ -186,6 +187,7 @@ impl TokenRow {
         Ok(TokenInfo {
             token_id: self.token_id,
             data: TokenData {
+                actor_did: None,
                 created_at: iso_to_secs(&self.created_at)?,
                 updated_at: iso_to_secs(&self.updated_at)?,
                 expires_at: iso_to_secs(&self.expires_at)?,
@@ -984,6 +986,7 @@ mod tests {
 
     fn request_data() -> RequestData {
         RequestData {
+            actor_did: None,
             client_id: "https://app.example.com/client".to_string(),
             client_auth: ClientAuth::None,
             parameters: parameters(),
@@ -996,6 +999,7 @@ mod tests {
 
     fn token_data() -> TokenData {
         TokenData {
+            actor_did: None,
             created_at: NOW,
             updated_at: NOW,
             expires_at: NOW + 3600,
