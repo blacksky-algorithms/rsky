@@ -4,6 +4,7 @@ pub mod app_passwords;
 pub mod console_login;
 pub mod group_tokens;
 pub mod handlers;
+pub mod outbound;
 pub mod provider;
 pub mod provision;
 pub mod scopes;
@@ -36,6 +37,7 @@ pub struct OAuthDeps {
     pub identity: Option<Arc<dyn IdentityResolver>>,
     pub provisioner: Option<Arc<dyn GroupProvisioner>>,
     pub fetcher: Option<Arc<dyn ClientMetadataFetcher>>,
+    pub outbound: Option<outbound::Outbound>,
 }
 
 impl OAuthDeps {
@@ -51,10 +53,16 @@ impl OAuthDeps {
             .unwrap_or_else(|| Arc::new(provision::UnavailableProvisioner))
     }
 
-    pub fn fetcher(&self, state: &AppState) -> Arc<dyn ClientMetadataFetcher> {
+    pub fn fetcher(&self) -> Arc<dyn ClientMetadataFetcher> {
         self.fetcher
             .clone()
-            .unwrap_or_else(|| Arc::new(HttpClientMetadataFetcher::new(state.http_client.clone())))
+            .unwrap_or_else(|| Arc::new(HttpClientMetadataFetcher::new(self.outbound())))
+    }
+
+    pub fn outbound(&self) -> outbound::Outbound {
+        self.outbound
+            .clone()
+            .unwrap_or_else(outbound::Outbound::guarded)
     }
 }
 
@@ -258,9 +266,12 @@ pub async fn verify_group_request(
         )
         .await
         .map_err(xrpc_error)?;
-    if scheme.eq_ignore_ascii_case("bearer") && !proofs.is_empty() {
+    let bound = rsky_oauth::jwt::decode(token)
+        .ok()
+        .is_some_and(|decoded| decoded.claims.extra.contains_key("cnf"));
+    if scheme.eq_ignore_ascii_case("bearer") == bound || (!bound && !proofs.is_empty()) {
         return Err(GroupHostError::OAuth(
-            "a DPoP-bound token must use the DPoP scheme".into(),
+            "a DPoP-bound token must use the DPoP scheme, an unbound one Bearer".into(),
         ));
     }
     let Some(actor_did) = verified.actor_did else {

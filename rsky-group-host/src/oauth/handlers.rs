@@ -1,8 +1,8 @@
 //! Authorization-server endpoints, authorization decisions, and connected apps.
 
-use super::console_login::{console_caller, hash_secret};
+use super::console_login::console_caller;
 use super::group_tokens::ensure_configures;
-use super::provider::{build_provider, PolicyScopeNarrower};
+use super::provider::{build_provider, keyed_hash, PolicyScopeNarrower};
 use super::{dpop_headers, now_secs, request_url, scopes, signed_in, xrpc_error, OAuthDeps};
 use crate::error::{GroupHostError, Result};
 use crate::policy::{GroupAction, PolicyDecision};
@@ -209,7 +209,7 @@ pub async fn authorize(
 
 /// The OAuth device standing for `member` in authorization flows.
 async fn member_device(state: &AppState, member: &str) -> Result<(String, String)> {
-    let hash = hash_secret(&format!("device|{member}"));
+    let hash = keyed_hash(state, "group-host oauth device", member);
     let (device_id, session_id) = (
         format!("dev-{}", &hash[..32]),
         format!("ses-{}", &hash[32..]),
@@ -368,7 +368,7 @@ pub async fn get_authorization(
     let request = pending(&state, &params.request_uri).await?;
     let requested = scopes::split(&request.parameters.scope);
     let metadata = deps
-        .fetcher(&state)
+        .fetcher()
         .fetch_client_metadata(&request.client_id)
         .await
         .ok();
@@ -443,7 +443,7 @@ pub async fn list_connected_apps(
 ) -> Result<Json<ListConnectedAppsOutput>> {
     let me = signed_in(&state, &deps, "GET", &headers, LIST_CONNECTED_APPS).await?;
     ensure_configures(&state, &params.group, &me).await?;
-    let fetcher = deps.fetcher(&state);
+    let fetcher = deps.fetcher();
     let mut apps = Vec::new();
     for client in state
         .auth_store

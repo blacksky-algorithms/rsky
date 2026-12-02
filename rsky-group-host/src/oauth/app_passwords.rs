@@ -1,13 +1,12 @@
 //! App passwords and the `com.atproto.server` session methods.
 
-use super::console_login::hash_secret;
 use super::group_tokens::ensure_configures;
-use super::provider::{build_provider, APP_PASSWORD_CLIENT};
+use super::provider::{build_provider, keyed_hash, PolicyScopeNarrower, APP_PASSWORD_CLIENT};
 use super::OAuthDeps;
 use super::{authorization, now_secs, request_url, signed_in, verify_group_request, xrpc_error};
 use crate::error::{GroupHostError, Result};
 use crate::state::AppState;
-use crate::store::auth::AppPassword;
+use crate::store::auth::{AppPassword, SessionRotation};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Uri};
 use axum::{Extension, Json};
@@ -18,9 +17,9 @@ use rsky_lexicon::org::atgrp::auth::{
     ActorView, AppPasswordView, CreateAppPasswordInput, CreateAppPasswordOutput, GroupParams,
     ListAppPasswordsOutput, RevokeAppPasswordInput,
 };
-use rsky_oauth::token::is_refresh_token;
+use rsky_oauth::token::{generate_refresh_token, generate_token_id, is_refresh_token};
 use rsky_oauth::types::{SCOPE_ATPROTO, SCOPE_TRANSITION_CHAT_BSKY, SCOPE_TRANSITION_GENERIC};
-use rsky_oauth::{ClientAuth, DirectTokenParams, TokenInfo, TokenResponse};
+use rsky_oauth::{ClientAuth, DirectTokenParams, ScopeNarrower, TokenInfo, TokenResponse};
 use serde_json::{json, Value};
 
 pub const CREATE_APP_PASSWORD: &str = "org.atgrp.internal.createAppPassword";
@@ -53,6 +52,11 @@ pub fn generate_password() -> String {
         .map(|chunk| chunk.iter().collect::<String>())
         .collect::<Vec<_>>()
         .join("-")
+}
+
+/// The stored form of an app password: keyed by the host's secret.
+pub fn password_hash(state: &AppState, password: &str) -> String {
+    keyed_hash(state, "group-host app password", password)
 }
 
 pub fn session_client_id(name: &str) -> String {
@@ -100,7 +104,7 @@ pub async fn create_app_password(
             group_did: input.group.clone(),
             name: input.name.clone(),
             member_did: me.clone(),
-            password_hash: hash_secret(&password),
+            password_hash: password_hash(&state, &password),
             privileged,
             created_at: created_at.clone(),
             last_used_at: None,
@@ -238,7 +242,7 @@ pub async fn create_session(
     };
     let Some(password) = state
         .auth_store
-        .find_app_password(&group, &hash_secret(input.password.trim()))
+        .find_app_password(&group, &password_hash(&state, input.password.trim()))
         .await?
     else {
         return Err(invalid_login());
@@ -321,20 +325,60 @@ pub async fn refresh_session(
     headers: HeaderMap,
 ) -> Result<Json<RefreshSessionOutput>> {
     let token = refresh_session_of(&state, &headers).await?;
-    state.auth_store.delete_oauth_token(&token.token_id).await?;
-    let data = token.data;
-    data.validate_refresh_lifetimes(now_secs(), false)
-        .map_err(|e| GroupHostError::Unauthorized(format!("ExpiredToken: {e}")))?;
-    let member = data.actor_did.clone().unwrap_or_else(|| data.did.clone());
-    let session = issue_session(
-        &state,
-        &deps,
-        &data.did,
-        &member,
-        &data.client_id,
-        &data.parameters.scope,
-    )
-    .await?;
+    let ended = |why: String| GroupHostError::Unauthorized(format!("ExpiredToken: {why}"));
+    let current = token.current_refresh_token.clone().unwrap_or_default();
+    let mut data = token.data;
+    let now = now_secs();
+    if let Err(e) = data.validate_refresh_lifetimes(now, false) {
+        state.auth_store.delete_oauth_token(&token.token_id).await?;
+        return Err(ended(e.to_string()));
+    }
+    let name = data
+        .client_id
+        .strip_prefix(&format!("{APP_PASSWORD_CLIENT}:"))
+        .unwrap_or_default()
+        .to_string();
+    let scope = match PolicyScopeNarrower::new(state.policy.clone())
+        .narrow_scope(
+            &data.did,
+            data.actor_did.as_deref(),
+            &data.client_id,
+            &data.parameters.scope,
+        )
+        .await
+    {
+        Ok(scope) => scope,
+        Err(e) => {
+            state.auth_store.delete_oauth_token(&token.token_id).await?;
+            return Err(xrpc_error(e));
+        }
+    };
+    let rotation = SessionRotation {
+        token_id: token.token_id,
+        new_token_id: generate_token_id(),
+        new_refresh_token: generate_refresh_token(),
+        updated_at: now,
+        expires_at: now + SESSION_ACCESS_TTL_SECS as u64,
+        scope: Some(scope.clone()),
+    };
+    if !state
+        .auth_store
+        .rotate_app_password_session(rotation.clone(), &current, &data.did, &name)
+        .await?
+    {
+        return Err(ended("the session has ended".into()));
+    }
+    data.updated_at = rotation.updated_at;
+    data.expires_at = rotation.expires_at;
+    data.scope = Some(scope);
+    let session = build_provider(&state, &deps, false)
+        .build_token_response(
+            &rotation.new_token_id,
+            &data,
+            Some(rotation.new_refresh_token),
+            now,
+        )
+        .map_err(xrpc_error)?;
     Ok(Json(RefreshSessionOutput {
         handle: group_handle(&state, &data.did).await,
         did: data.did,

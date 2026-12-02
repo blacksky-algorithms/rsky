@@ -221,6 +221,8 @@ pub struct OAuthProviderConfig {
     /// Bounds every granted scope by live policy. `None` grants the
     /// (expanded) scope as requested.
     pub scope_narrower: Option<Arc<dyn ScopeNarrower>>,
+    /// Whether tokens without a DPoP binding may be issued and accepted.
+    pub allow_bearer: bool,
     /// Device authentications older than this instant (unix seconds) must
     /// sign in again, whatever their age.
     pub sessions_since: Option<u64>,
@@ -236,6 +238,7 @@ pub struct OAuthProvider {
     trusted_clients: Vec<String>,
     scope_expander: Option<Arc<dyn ScopeExpander>>,
     scope_narrower: Option<Arc<dyn ScopeNarrower>>,
+    allow_bearer: bool,
     sessions_since: Option<u64>,
 }
 
@@ -251,6 +254,7 @@ impl OAuthProvider {
             trusted_clients: config.trusted_clients,
             scope_expander: config.scope_expander,
             scope_narrower: config.scope_narrower,
+            allow_bearer: config.allow_bearer,
             sessions_since: config.sessions_since,
         }
     }
@@ -1284,7 +1288,8 @@ impl OAuthProvider {
         self.build_token_response(&new_token_id, &data, Some(new_refresh_token), now)
     }
 
-    fn build_token_response(
+    /// Mints the access token response for a stored session.
+    pub fn build_token_response(
         &self,
         token_id: &str,
         data: &TokenData,
@@ -1408,7 +1413,8 @@ impl OAuthProvider {
         };
         let stored = self.store.read_token(&token_id).await?;
         // A bearer token is only ever one the server issued unbound.
-        let bearer = jkt.is_none()
+        let bearer = self.allow_bearer
+            && jkt.is_none()
             && stored
                 .as_ref()
                 .is_some_and(|stored| stored.data.parameters.dpop_jkt.is_none());
@@ -1475,6 +1481,11 @@ impl OAuthProvider {
             .ok()
             .filter(|ttl| *ttl > 0)
             .ok_or_else(|| OAuthError::InvalidRequest("ttl must be positive".to_string()))?;
+        if params.dpop_jkt.is_none() && !self.allow_bearer {
+            return Err(OAuthError::InvalidRequest(
+                "tokens must be DPoP-bound".to_string(),
+            ));
+        }
         let scope = self
             .narrow_scope(
                 &params.did,
@@ -1762,6 +1773,7 @@ mod tests {
         sessions_since: Option<u64>,
         expander: bool,
         narrower: Option<Arc<dyn ScopeNarrower>>,
+        allow_bearer: bool,
     }
 
     fn account(did: &str, handle: &str, email: Option<&str>) -> AccountInfo {
@@ -1794,6 +1806,7 @@ mod tests {
         let expander = Arc::new(StubExpander::default());
         let provider = OAuthProvider::new(OAuthProviderConfig {
             scope_narrower: options.narrower.clone(),
+            allow_bearer: options.allow_bearer,
             issuer: ISSUER.to_string(),
             audience: AUDIENCE.to_string(),
             signing_key: signing_key(),
@@ -3521,6 +3534,7 @@ mod tests {
         );
         let provider = OAuthProvider::new(OAuthProviderConfig {
             scope_narrower: None,
+            allow_bearer: false,
             issuer: ISSUER.to_string(),
             audience: AUDIENCE.to_string(),
             signing_key: SigningKey::Symmetric(b"a shared secret".to_vec()),
@@ -5204,7 +5218,10 @@ mod tests {
         narrower.strip_atproto.store(true, Ordering::SeqCst);
         let err = setup
             .provider
-            .issue_direct(direct(Some(MEMBER), None, false), NOW)
+            .issue_direct(
+                direct(Some(MEMBER), Some(dpop_key().thumbprint()), false),
+                NOW,
+            )
             .await
             .unwrap_err();
         assert_eq!(
@@ -5329,7 +5346,13 @@ mod tests {
 
     #[tokio::test]
     async fn issue_direct_bearer_tokens_need_no_proof() {
-        let setup = setup();
+        let setup = build_setup(
+            vec![public_metadata(CLIENT_ID)],
+            SetupOptions {
+                allow_bearer: true,
+                ..Default::default()
+            },
+        );
         let tokens = setup
             .provider
             .issue_direct(direct(None, None, false), NOW)
@@ -5355,6 +5378,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn strict_providers_refuse_unbound_tokens() {
+        let setup = setup();
+        assert_eq!(
+            setup
+                .provider
+                .issue_direct(direct(None, None, false), NOW)
+                .await
+                .unwrap_err(),
+            OAuthError::InvalidRequest("tokens must be DPoP-bound".to_string())
+        );
+        // an unbound session stored by other means is still refused
+        let mut data = TokenData {
+            created_at: NOW,
+            updated_at: NOW,
+            expires_at: NOW + TOKEN_MAX_AGE,
+            client_id: CLIENT_ID.to_string(),
+            client_auth: ClientAuth::None,
+            device_id: None,
+            did: "did:plc:alice".to_string(),
+            parameters: par_parameters(),
+            code: None,
+            scope: None,
+            actor_did: None,
+        };
+        data.parameters.dpop_jkt = None;
+        setup
+            .store
+            .create_token("tok-0000000000000000000000000000beef", &data, None)
+            .await
+            .unwrap();
+        let tokens = setup
+            .provider
+            .build_token_response("tok-0000000000000000000000000000beef", &data, None, NOW)
+            .unwrap();
+        let err = setup
+            .provider
+            .verify_access_token(
+                &tokens.access_token,
+                &DpopRequest {
+                    method: "GET",
+                    uri: "https://pds.example.com/xrpc/x",
+                    dpop_headers: &[],
+                    access_token: Some(&tokens.access_token),
+                },
+                NOW,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            OAuthError::InvalidToken("access token is not DPoP-bound".to_string())
+        );
+    }
+
+    fn par_parameters() -> AuthorizationRequestParameters {
+        AuthorizationRequestParameters {
+            client_id: CLIENT_ID.to_string(),
+            response_type: "code".to_string(),
+            redirect_uri: "https://app.example.com/callback".to_string(),
+            scope: "atproto".to_string(),
+            state: None,
+            code_challenge: PKCE_CHALLENGE.to_string(),
+            code_challenge_method: CODE_CHALLENGE_METHOD_S256.to_string(),
+            login_hint: None,
+            response_mode: None,
+            prompt: None,
+            dpop_jkt: None,
+        }
+    }
+
+    #[tokio::test]
     async fn issue_direct_rejects_bad_parameters_and_denials() {
         let (setup, _) = setup_narrowed();
         for ttl_secs in [0, -5] {
@@ -5376,7 +5470,10 @@ mod tests {
         }
         assert!(setup
             .provider
-            .issue_direct(direct(Some(BANNED), None, false), NOW)
+            .issue_direct(
+                direct(Some(BANNED), Some(dpop_key().thumbprint()), false),
+                NOW
+            )
             .await
             .is_err());
         let setup = self::setup();
@@ -5385,7 +5482,7 @@ mod tests {
             .issue_direct(
                 DirectTokenParams {
                     scope: "transition:generic".to_string(),
-                    ..direct(None, None, false)
+                    ..direct(None, Some(dpop_key().thumbprint()), false)
                 },
                 NOW,
             )

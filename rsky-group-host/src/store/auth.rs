@@ -188,6 +188,17 @@ pub struct AppPassword {
     pub last_used_at: Option<String>,
 }
 
+/// A session moving to new identifiers; timestamps are unix seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRotation {
+    pub token_id: String,
+    pub new_token_id: String,
+    pub new_refresh_token: String,
+    pub updated_at: u64,
+    pub expires_at: u64,
+    pub scope: Option<String>,
+}
+
 /// A device row with the accounts linked to it, as unix seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceLink {
@@ -205,7 +216,8 @@ pub trait AuthStore: Send + Sync {
         actor_did: Option<&str>,
     ) -> Result<Vec<GroupToken>>;
     async fn revoke_token(&self, id: &str) -> Result<bool>;
-    /// Revokes every live token `actor_did` holds for `group_did`; returns the ids revoked.
+    /// Revokes every live token `actor_did` holds for `group_did` and ends
+    /// their console sessions; returns the token ids revoked.
     async fn revoke_actor_tokens(&self, group_did: &str, actor_did: &str) -> Result<Vec<String>>;
     /// Every unrevoked token of `group_did`, newest first.
     async fn list_token_views(&self, group_did: &str) -> Result<Vec<GroupTokenView>>;
@@ -251,6 +263,16 @@ pub trait AuthStore: Send + Sync {
         expires_at: u64,
         scope: Option<&str>,
     ) -> Result<()>;
+    /// Rotates an app-password session presented with `current_refresh`, only
+    /// while it is still the session's refresh token and the group's app
+    /// password `name` still exists; false otherwise.
+    async fn rotate_app_password_session(
+        &self,
+        rotation: SessionRotation,
+        current_refresh: &str,
+        group_did: &str,
+        name: &str,
+    ) -> Result<bool>;
     async fn delete_oauth_token(&self, token_id: &str) -> Result<()>;
     async fn list_oauth_tokens(&self, did: &str) -> Result<Vec<TokenInfo>>;
     async fn delete_oauth_tokens(&self, did: &str) -> Result<()>;
@@ -428,6 +450,51 @@ fn find_info(conn: &Connection, filter: &str, arg: &str) -> Result<Option<TokenI
         .transpose()
 }
 
+/// Moves a session to new identifiers, recording the refresh token it
+/// leaves behind. With `expected_refresh`, only from that refresh token.
+fn rotate_in(
+    tx: &rusqlite::Transaction<'_>,
+    rotation: &SessionRotation,
+    expected_refresh: Option<&str>,
+) -> Result<bool> {
+    let Some(info) = find_info(tx, "id = ?1", &rotation.token_id)? else {
+        return Ok(false);
+    };
+    if expected_refresh
+        .is_some_and(|expected| info.current_refresh_token.as_deref() != Some(expected))
+    {
+        return Ok(false);
+    }
+    let mut data = info.data;
+    data.updated_at = rotation.updated_at;
+    data.expires_at = rotation.expires_at;
+    if let Some(scope) = &rotation.scope {
+        data.scope = Some(scope.clone());
+    }
+    let scopes: Vec<&str> = data.granted_scope().split_ascii_whitespace().collect();
+    if let Some(old) = &info.current_refresh_token {
+        tx.execute(
+            "INSERT OR IGNORE INTO auth_used_refresh_token (refresh_token, token_id)
+             VALUES (?1, ?2)",
+            params![old, rotation.token_id],
+        )?;
+    }
+    tx.execute(
+        "UPDATE auth_token SET id = ?2, refresh_token = ?3, expires_at = ?4, data = ?5,
+             scopes = ?6
+         WHERE id = ?1",
+        params![
+            rotation.token_id,
+            rotation.new_token_id,
+            rotation.new_refresh_token,
+            iso_from_secs(rotation.expires_at),
+            to_json(&data)?,
+            to_json(&scopes)?
+        ],
+    )?;
+    Ok(true)
+}
+
 fn link(row: &Row<'_>) -> rusqlite::Result<(String, DeviceLink)> {
     Ok((
         row.get(0)?,
@@ -549,6 +616,7 @@ impl AuthStore for SqliteAuthStore {
                  WHERE group_did = ?1 AND actor_did = ?2 AND revoked_at IS NULL",
                 params![group, actor, rsky_common::now()],
             )?;
+            tx.execute("DELETE FROM auth_console_session WHERE did = ?1", [&actor])?;
             tx.commit()?;
             Ok(ids)
         })
@@ -855,46 +923,50 @@ impl AuthStore for SqliteAuthStore {
         expires_at: u64,
         scope: Option<&str>,
     ) -> Result<()> {
-        let (id, new_id, new_refresh) = (
-            token_id.to_string(),
-            new_token_id.to_string(),
-            new_refresh_token.to_string(),
-        );
-        let scope = scope.map(String::from);
+        let rotation = SessionRotation {
+            token_id: token_id.to_string(),
+            new_token_id: new_token_id.to_string(),
+            new_refresh_token: new_refresh_token.to_string(),
+            updated_at,
+            expires_at,
+            scope: scope.map(String::from),
+        };
         self.run(move |c| {
             let tx = c.transaction()?;
-            let Some(info) = find_info(&tx, "id = ?1", &id)? else {
-                return Err(GroupHostError::NotFound(format!("token {id}")));
-            };
-            let mut data = info.data;
-            data.updated_at = updated_at;
-            data.expires_at = expires_at;
-            if let Some(scope) = scope {
-                data.scope = Some(scope);
+            if !rotate_in(&tx, &rotation, None)? {
+                return Err(GroupHostError::NotFound(format!(
+                    "token {}",
+                    rotation.token_id
+                )));
             }
-            let scopes: Vec<&str> = data.granted_scope().split_ascii_whitespace().collect();
-            if let Some(old) = &info.current_refresh_token {
-                tx.execute(
-                    "INSERT OR IGNORE INTO auth_used_refresh_token (refresh_token, token_id)
-                     VALUES (?1, ?2)",
-                    params![old, id],
-                )?;
-            }
-            tx.execute(
-                "UPDATE auth_token SET id = ?2, refresh_token = ?3, expires_at = ?4, data = ?5,
-                     scopes = ?6
-                 WHERE id = ?1",
-                params![
-                    id,
-                    new_id,
-                    new_refresh,
-                    iso_from_secs(expires_at),
-                    to_json(&data)?,
-                    to_json(&scopes)?
-                ],
-            )?;
             tx.commit()?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn rotate_app_password_session(
+        &self,
+        rotation: SessionRotation,
+        current_refresh: &str,
+        group_did: &str,
+        name: &str,
+    ) -> Result<bool> {
+        let (current, group, name) = (
+            current_refresh.to_string(),
+            group_did.to_string(),
+            name.to_string(),
+        );
+        self.run(move |c| {
+            let tx = c.transaction()?;
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM auth_app_password WHERE group_did = ?1 AND name = ?2)",
+                [&group, &name],
+                |r| r.get(0),
+            )?;
+            let rotated = exists && rotate_in(&tx, &rotation, Some(&current))?;
+            tx.commit()?;
+            Ok(rotated)
         })
         .await
     }
@@ -1784,6 +1856,31 @@ mod tests {
         );
         assert!(s.list_tokens("did:plc:g", None).await.unwrap().is_empty());
         assert_eq!(s.delete_client_tokens("did:plc:g", "c").await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn revoking_an_actor_ends_their_console_sessions() {
+        let s = store();
+        s.put_token(group_token("t", "did:plc:a")).await.unwrap();
+        for (hash, did) in [("ha", "did:plc:a"), ("hb", "did:plc:b")] {
+            s.put_console_session(ConsoleSession {
+                id_hash: hash.into(),
+                did: did.into(),
+                created_at: iso_from_secs(NOW),
+                expires_at: iso_from_secs(NOW + 60),
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            s.revoke_actor_tokens("did:plc:g", "did:plc:a")
+                .await
+                .unwrap(),
+            vec!["t".to_string()]
+        );
+        let now = iso_from_secs(NOW);
+        assert!(s.get_console_session("ha", &now).await.unwrap().is_none());
+        assert!(s.get_console_session("hb", &now).await.unwrap().is_some());
     }
 
     #[tokio::test]

@@ -1,5 +1,6 @@
 //! Console sign-in, session, and sign-out.
 
+use super::outbound::Outbound;
 use super::provider::{console_jwks, console_key};
 use super::{now_secs, OAuthDeps};
 use crate::error::{GroupHostError, Result};
@@ -25,7 +26,6 @@ pub const LOGIN_COOKIE: &str = "group_host_login";
 const SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
 const LOGIN_TTL_SECS: u64 = 10 * 60;
 const CONSOLE_SCOPE: &str = "atproto";
-const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub fn client_id(state: &AppState) -> String {
     format!("{}/console/client-metadata.json", state.config.public_url)
@@ -42,7 +42,7 @@ pub async fn client_metadata(State(state): State<AppState>) -> Json<Value> {
         "client_uri": state.config.public_url,
         "redirect_uris": [callback_url(&state)],
         "scope": CONSOLE_SCOPE,
-        "grant_types": ["authorization_code", "refresh_token"],
+        "grant_types": ["authorization_code"],
         "response_types": ["code"],
         "token_endpoint_auth_method": "private_key_jwt",
         "token_endpoint_auth_signing_alg": "ES256",
@@ -127,17 +127,34 @@ pub async fn console_caller(
         .map(|session| session.did))
 }
 
-/// A page path on this host to return to; anything else goes home.
-fn back_to(back: Option<&String>) -> String {
-    match back {
-        Some(path) if path.starts_with('/') && !path.starts_with("//") => path.clone(),
-        _ => "/".to_string(),
+/// A path on this host to return to; anything else goes home.
+fn back_to(state: &AppState, back: Option<&String>) -> String {
+    let home = "/".to_string();
+    let Some(back) = back else {
+        return home;
+    };
+    if back.contains('\\') || back.chars().any(|c| c.is_ascii_control()) {
+        return home;
+    }
+    if back.starts_with('/') && !back.starts_with("//") {
+        return back.clone();
+    }
+    let (Ok(to), Ok(ours)) = (
+        reqwest::Url::parse(back),
+        reqwest::Url::parse(&state.config.public_url),
+    ) else {
+        return home;
+    };
+    if to.origin() != ours.origin() {
+        return home;
+    }
+    match to.query() {
+        Some(query) => format!("{}?{query}", to.path()),
+        None => to.path().to_string(),
     }
 }
 
-fn failed(status: StatusCode, message: impl Into<String>) -> Response {
-    let message = message.into();
-    tracing::info!(%status, message, "console sign-in failed");
+fn failed(status: StatusCode, message: &str) -> Response {
     (
         status,
         Json(json!({"error": "LoginFailed", "message": message})),
@@ -145,48 +162,52 @@ fn failed(status: StatusCode, message: impl Into<String>) -> Response {
         .into_response()
 }
 
-async fn get_json(state: &AppState, url: &str) -> std::result::Result<Value, String> {
-    let response = state
-        .http_client
-        .get(url)
-        .timeout(HTTP_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| format!("fetching {url}: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("{url} answered {}", response.status()));
-    }
-    response
-        .json()
-        .await
-        .map_err(|e| format!("reading {url}: {e}"))
+/// A failure at the account's server: the details are logged, never echoed.
+fn upstream_failed(why: String) -> Response {
+    tracing::info!(why, "console sign-in failed upstream");
+    failed(
+        StatusCode::BAD_GATEWAY,
+        "the account's server could not complete the sign-in",
+    )
 }
 
 /// The authorization server metadata for the account served by `pds`.
-async fn authorization_server(state: &AppState, pds: &str) -> std::result::Result<Value, String> {
+async fn authorization_server(
+    outbound: &Outbound,
+    pds: &str,
+) -> std::result::Result<Value, String> {
     let pds = pds.trim_end_matches('/');
-    let resource = get_json(
-        state,
-        &format!("{pds}/.well-known/oauth-protected-resource"),
-    )
-    .await?;
+    let resource = outbound
+        .get_json(&format!("{pds}/.well-known/oauth-protected-resource"))
+        .await?;
     let Some(issuer) = resource["authorization_servers"][0].as_str() else {
         return Err(format!("{pds} names no authorization server"));
     };
     let issuer = issuer.trim_end_matches('/');
-    let metadata = get_json(
-        state,
-        &format!("{issuer}/.well-known/oauth-authorization-server"),
-    )
-    .await?;
+    outbound.check_url(issuer)?;
+    let metadata = outbound
+        .get_json(&format!("{issuer}/.well-known/oauth-authorization-server"))
+        .await?;
     if metadata["issuer"].as_str() != Some(issuer) {
         return Err(format!("{issuer} describes another issuer"));
+    }
+    for endpoint in [
+        "pushed_authorization_request_endpoint",
+        "authorization_endpoint",
+        "token_endpoint",
+    ] {
+        outbound.check_url(metadata[endpoint].as_str().unwrap_or_default())?;
+    }
+    if let Some(revocation) = metadata["revocation_endpoint"].as_str() {
+        outbound.check_url(revocation)?;
     }
     Ok(metadata)
 }
 
+/// POSTs `form` as the console client, answering one DPoP nonce challenge.
 async fn client_post(
     state: &AppState,
+    outbound: &Outbound,
     url: &str,
     issuer: &str,
     dpop_key: &Jwk,
@@ -207,37 +228,19 @@ async fn client_post(
             ("client_assertion_type", CLIENT_ASSERTION_TYPE_JWT_BEARER),
             ("client_assertion", assertion.as_str()),
         ]);
-        let response = state
-            .http_client
-            .post(url)
-            .timeout(HTTP_TIMEOUT)
-            .header("DPoP", proof)
-            .form(&body)
-            .send()
-            .await
-            .map_err(|e| format!("posting to {url}: {e}"))?;
-        if let Some(fresh) = response
-            .headers()
-            .get("dpop-nonce")
-            .and_then(|v| v.to_str().ok())
-        {
-            *nonce = Some(fresh.to_string());
+        let answer = outbound.post_form(url, &proof, &body).await?;
+        if answer.dpop_nonce.is_some() {
+            nonce.clone_from(&answer.dpop_nonce);
         }
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        if status.is_success() {
-            return Ok(value);
+        if answer.status.is_success() {
+            return Ok(answer.body);
         }
-        if attempt == 0 && value["error"] == "use_dpop_nonce" && nonce.is_some() {
+        if attempt == 0 && answer.body["error"] == "use_dpop_nonce" && nonce.is_some() {
             continue;
         }
         return Err(format!(
-            "{url} answered {status}: {}",
-            value["error_description"]
-                .as_str()
-                .or(value["error"].as_str())
-                .unwrap_or("no reason given")
+            "{url} answered {}: {}",
+            answer.status, answer.body["error"]
         ));
     }
     Err(format!("{url} kept asking for a new DPoP nonce"))
@@ -258,20 +261,18 @@ pub async fn login(
         identity.resolve_handle(handle).await?
     };
     let Some(did) = did else {
-        return Ok(failed(
-            StatusCode::BAD_REQUEST,
-            format!("{handle} is not a known account"),
-        ));
+        return Ok(failed(StatusCode::BAD_REQUEST, "unknown account"));
     };
     let Some(pds) = identity.resolve_did(&did).await?.and_then(|id| id.pds) else {
         return Ok(failed(
             StatusCode::BAD_REQUEST,
-            format!("{did} names no server"),
+            "the account names no server",
         ));
     };
-    let server = match authorization_server(&state, &pds).await {
+    let outbound = deps.outbound();
+    let server = match authorization_server(&outbound, &pds).await {
         Ok(server) => server,
-        Err(why) => return Ok(failed(StatusCode::BAD_GATEWAY, why)),
+        Err(why) => return Ok(upstream_failed(why)),
     };
     let text = |key: &str| server[key].as_str().unwrap_or_default().to_string();
     let issuer = text("issuer");
@@ -283,6 +284,7 @@ pub async fn login(
     let mut nonce = None;
     let pushed = client_post(
         &state,
+        &outbound,
         &text("pushed_authorization_request_endpoint"),
         &issuer,
         &dpop_key,
@@ -300,20 +302,14 @@ pub async fn login(
     .await;
     let pushed = match pushed {
         Ok(pushed) => pushed,
-        Err(why) => return Ok(failed(StatusCode::BAD_GATEWAY, why)),
+        Err(why) => return Ok(upstream_failed(why)),
     };
     let Some(request_uri) = pushed["request_uri"].as_str() else {
-        return Ok(failed(
-            StatusCode::BAD_GATEWAY,
-            format!("{issuer} gave no request_uri"),
-        ));
+        return Ok(upstream_failed(format!("{issuer} gave no request_uri")));
     };
-    let Ok(mut to) = reqwest::Url::parse(&text("authorization_endpoint")) else {
-        return Ok(failed(
-            StatusCode::BAD_GATEWAY,
-            format!("{issuer} names no authorization endpoint"),
-        ));
-    };
+    let mut to = outbound
+        .check_url(&text("authorization_endpoint"))
+        .expect("checked with the server metadata");
     to.query_pairs_mut()
         .append_pair("client_id", &client_id(&state))
         .append_pair("request_uri", request_uri);
@@ -325,7 +321,7 @@ pub async fn login(
         dpop_key,
         dpop_nonce: nonce,
         verifier,
-        back: back_to(q.get("back")),
+        back: back_to(&state, q.get("back")),
     };
     let data = serde_json::to_value(&pending)
         .map_err(|e| GroupHostError::Internal(format!("encoding sign-in: {e}")))?;
@@ -347,6 +343,7 @@ pub async fn login(
 
 pub async fn callback(
     State(state): State<AppState>,
+    Extension(deps): Extension<OAuthDeps>,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response> {
@@ -376,18 +373,14 @@ pub async fn callback(
         ));
     }
     let Some(code) = q.get("code") else {
-        let why = q
-            .get("error_description")
-            .or(q.get("error"))
-            .map_or("no reason given", String::as_str);
-        return Ok(failed(
-            StatusCode::FORBIDDEN,
-            format!("it was refused: {why}"),
-        ));
+        tracing::info!(did = %p.did, error = ?q.get("error"), "console sign-in refused");
+        return Ok(failed(StatusCode::FORBIDDEN, "the sign-in was refused"));
     };
+    let outbound = deps.outbound();
     let callback = callback_url(&state);
     let tokens = client_post(
         &state,
+        &outbound,
         &p.token_endpoint,
         &p.issuer,
         &p.dpop_key,
@@ -402,13 +395,14 @@ pub async fn callback(
     .await;
     let tokens = match tokens {
         Ok(tokens) => tokens,
-        Err(why) => return Ok(failed(StatusCode::BAD_GATEWAY, why)),
+        Err(why) => return Ok(upstream_failed(why)),
     };
     let sub = tokens["sub"].as_str().unwrap_or_default();
     let granted = tokens["access_token"].as_str();
     if let (Some(url), Some(token)) = (&p.revocation_endpoint, granted) {
         let revoked = client_post(
             &state,
+            &outbound,
             url,
             &p.issuer,
             &p.dpop_key,
@@ -421,9 +415,10 @@ pub async fn callback(
         }
     }
     if sub != p.did {
+        tracing::info!(did = %p.did, sub, "console sign-in named another account");
         return Ok(failed(
             StatusCode::FORBIDDEN,
-            format!("signed in as {sub:?}, not {}", p.did),
+            "signed in as another account",
         ));
     }
     let session = random_token();
@@ -477,5 +472,37 @@ pub async fn session(State(state): State<AppState>, headers: HeaderMap) -> Resul
             ..Default::default()
         })),
         None => Err(GroupHostError::Unauthorized("not signed in".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GroupHostConfig;
+
+    #[test]
+    fn back_to_stays_on_this_host() {
+        let state = AppState::new_sqlite(GroupHostConfig::for_test("groups.test")).unwrap();
+        let back = |v: &str| back_to(&state, Some(&v.to_string()));
+        for evil in [
+            "//evil.com",
+            "/\\evil.com",
+            "\\evil.com",
+            "/ok\\..\\x",
+            "https://evil.com/x",
+            "https://groups.test.evil.com/x",
+            "http://groups.test/x",
+            "/a\tb",
+            "/a\nb",
+            "javascript:alert(1)",
+            "evil.com",
+            "",
+        ] {
+            assert_eq!(back(evil), "/", "{evil:?}");
+        }
+        assert_eq!(back("/groups?tab=1"), "/groups?tab=1");
+        assert_eq!(back("https://groups.test/groups?x=1"), "/groups?x=1");
+        assert_eq!(back("https://groups.test"), "/");
+        assert_eq!(back_to(&state, None), "/");
     }
 }

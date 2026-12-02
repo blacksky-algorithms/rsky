@@ -15,6 +15,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const MAX_FUTURE_IAT_SECS: u64 = 60;
+const MAX_LIFETIME_SECS: u64 = 300;
 
 /// What a DID document says about an account.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -132,7 +133,10 @@ pub async fn verify_pds_service_auth(
     let Some(iss) = claims.iss.as_deref() else {
         return Err(refuse("service auth names no issuer"));
     };
-    let did = iss.split('#').next().unwrap_or_default().to_string();
+    let did = iss.to_string();
+    if iss.contains('#') {
+        return Err(refuse("service auth issuer must be a bare DID"));
+    }
     if !did.starts_with("did:") {
         return Err(refuse("service auth issuer is not a DID"));
     }
@@ -153,11 +157,12 @@ pub async fn verify_pds_service_auth(
     let Some(exp) = claims.exp.filter(|exp| *exp > now) else {
         return Err(refuse("service auth has expired"));
     };
-    if claims
-        .iat
-        .is_some_and(|iat| iat > now + MAX_FUTURE_IAT_SECS)
-    {
+    let iat = claims.iat.unwrap_or(now);
+    if iat > now + MAX_FUTURE_IAT_SECS {
         return Err(refuse("service auth is issued in the future"));
+    }
+    if exp.saturating_sub(iat) > MAX_LIFETIME_SECS {
+        return Err(refuse("service auth lives too long"));
     }
     if claims.extra.get("lxm").and_then(Value::as_str) != Some(lxm) {
         return Err(refuse(format!("service auth is not for {lxm}")));

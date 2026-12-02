@@ -34,9 +34,16 @@ fn requested_scopes(space: &str) -> Vec<String> {
     vec![
         "atproto".to_string(),
         format!("space:{space}?action=read&action=create&action=update&action=delete"),
-        "repo:*".to_string(),
         "blob:*/*".to_string(),
     ]
+}
+
+/// The public-repo scopes for the collections a space grant reaches.
+fn publishing_scopes(collections: &[String]) -> Vec<String> {
+    collections
+        .iter()
+        .map(|c| format!("repo:{c}?action=create&action=update&action=delete"))
+        .collect()
 }
 
 fn collection_refs(collections: Vec<String>) -> Vec<CollectionRef> {
@@ -79,25 +86,22 @@ pub async fn get_group_auth(
     .await
     .map_err(xrpc_error)?
     .ok_or_else(|| GroupHostError::OAuth("a DPoP proof is required".into()))?;
-    let action = GroupAction::IssueGroupToken {
-        space_id: Some(input.space.clone()),
-    };
-    if let PolicyDecision::Deny { reason } = state
-        .policy
-        .can_perform_action(&input.group, &actor, &action)
-        .await?
-    {
-        return Err(GroupHostError::Forbidden(reason));
-    }
-    let granted = PolicyScopeNarrower::new(state.policy.clone())
+    let narrower = PolicyScopeNarrower::new(state.policy.clone());
+    let in_space = narrower
         .grantable(&input.group, &actor, &requested_scopes(&input.space))
         .await
         .map_err(xrpc_error)?;
-    if scopes::spaces(&granted) != [input.space.clone()] {
+    if scopes::spaces(&in_space) != [input.space.clone()] {
         return Err(GroupHostError::Forbidden(
             "no role of yours may act as the group in this space".into(),
         ));
     }
+    let mut requested = in_space.clone();
+    requested.extend(publishing_scopes(&scopes::collections(&in_space, "space")));
+    let granted = narrower
+        .grantable(&input.group, &actor, &requested)
+        .await
+        .map_err(xrpc_error)?;
     let tokens = build_provider(&state, &deps, false)
         .issue_direct(
             DirectTokenParams {

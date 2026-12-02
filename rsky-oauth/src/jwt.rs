@@ -171,6 +171,13 @@ pub fn verify_with(token: &str, key: &SigningKey) -> Result<DecodedJwt, OAuthErr
     Ok(decoded)
 }
 
+/// HMAC-SHA256 of `data` under `key`.
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac accepts any key length");
+    mac.update(data);
+    mac.finalize().into_bytes().into()
+}
+
 /// Signs with the server's signing key, whichever kind it is.
 pub fn sign_with(
     header: &JwtHeader,
@@ -312,6 +319,14 @@ fn decode_json_part<T: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231() {
+        assert_eq!(
+            hex::encode(hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
     use serde_json::json;
 
     const NOW: u64 = 1_700_000_000;

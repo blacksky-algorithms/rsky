@@ -1,5 +1,6 @@
 //! The group host's [`OAuthProvider`] and its policy-backed scope narrower.
 
+use super::outbound::Outbound;
 use super::{scopes, OAuthDeps};
 use crate::error::GroupHostError;
 use crate::policy::{GroupAction, GroupPolicy, PolicyDecision};
@@ -37,6 +38,14 @@ fn root_secret(state: &AppState) -> [u8; 32] {
             rand::random()
         }),
     }
+}
+
+/// A keyed digest of `value` under this host's secret, as hex.
+pub fn keyed_hash(state: &AppState, label: &str, value: &str) -> String {
+    hex::encode(rsky_oauth::jwt::hmac_sha256(
+        &derive(state, label, 0),
+        value.as_bytes(),
+    ))
 }
 
 fn derive(state: &AppState, label: &str, counter: u8) -> [u8; 32] {
@@ -113,7 +122,7 @@ pub fn build_provider(state: &AppState, deps: &OAuthDeps, with_nonce: bool) -> O
         issuer: issuer(state),
         audience: state.config.service_did.clone(),
         signing_key: signing_key(state),
-        fetcher: deps.fetcher(state),
+        fetcher: deps.fetcher(),
         store: Arc::new(OAuthStoreAdapter::new(
             state.auth_store.clone(),
             Arc::new(token_meta),
@@ -125,6 +134,7 @@ pub fn build_provider(state: &AppState, deps: &OAuthDeps, with_nonce: bool) -> O
         trusted_clients: Vec::new(),
         scope_expander: None,
         scope_narrower: Some(Arc::new(PolicyScopeNarrower::new(state.policy.clone()))),
+        allow_bearer: true,
         sessions_since: None,
     })
 }
@@ -223,32 +233,23 @@ impl ScopeNarrower for PolicyScopeNarrower {
     }
 }
 
-/// Fetches client metadata documents and key sets over HTTPS.
+/// Fetches client metadata documents and key sets through [`Outbound`].
 pub struct HttpClientMetadataFetcher {
-    client: reqwest::Client,
+    outbound: Outbound,
 }
 
 impl HttpClientMetadataFetcher {
-    pub fn new(client: reqwest::Client) -> Self {
-        Self { client }
+    pub fn new(outbound: Outbound) -> Self {
+        Self { outbound }
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, OAuthError> {
-        let failed = |e: String| OAuthError::InvalidClient(format!("fetching {url}: {e}"));
-        let parsed = reqwest::Url::parse(url).map_err(|e| failed(e.to_string()))?;
-        if parsed.scheme() != "https" {
-            return Err(failed("only https URLs are fetched".into()));
-        }
-        self.client
-            .get(parsed)
-            .timeout(std::time::Duration::from_secs(10))
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| failed(e.to_string()))?
-            .json()
-            .await
-            .map_err(|e| failed(e.to_string()))
+        let refused = |why: String| {
+            tracing::info!(url, why, "client metadata fetch failed");
+            OAuthError::InvalidClient(format!("could not fetch {url}"))
+        };
+        let value = self.outbound.get_json(url).await.map_err(refused)?;
+        serde_json::from_value(value).map_err(|e| refused(e.to_string()))
     }
 }
 

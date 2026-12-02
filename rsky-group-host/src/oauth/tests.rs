@@ -94,8 +94,10 @@ impl GroupPolicy for FakePolicy {
             ADMIN => requested.to_vec(),
             _ => vec![
                 "atproto".to_string(),
-                format!("space:{SPACE}?action=read&action=create"),
+                format!("space:{SPACE}?action=read&action=create&collection=app.bsky.feed.post"),
+                format!("space:{OTHER_SPACE}?action=read&action=create"),
                 "repo:app.bsky.feed.post?action=create".to_string(),
+                "repo:app.bsky.graph.follow".to_string(),
                 "blob:image/*".to_string(),
             ],
         })
@@ -376,6 +378,7 @@ async fn harness_with(pds: Option<String>) -> Harness {
             client_metadata(APP, false),
             client_metadata(CONFIDENTIAL_APP, true),
         ]))),
+        outbound: Some(outbound::Outbound::loopback()),
     };
     for (cookie, did) in [
         (ADMIN_COOKIE, ADMIN),
@@ -544,6 +547,7 @@ async fn metadata_documents_describe_this_host() {
         console.body["token_endpoint_auth_method"],
         "private_key_jwt"
     );
+    assert_eq!(console.body["grant_types"], json!(["authorization_code"]));
     assert_eq!(console.body["jwks"]["keys"][0]["kid"], "console");
     assert!(console.body["jwks"]["keys"][0].get("d").is_none());
 }
@@ -1078,10 +1082,14 @@ async fn get_group_auth_issues_short_single_space_dpop_tokens() {
     assert_eq!(
         scope,
         format!(
-            "atproto space:{SPACE}?action=read&action=create repo:app.bsky.feed.post?action=create blob:image/*"
+            "atproto space:{SPACE}?action=read&action=create&collection=app.bsky.feed.post blob:image/* repo:app.bsky.feed.post?action=create"
         )
     );
-    assert_eq!(issued.body["collections"], json!([{"collection": "*"}]));
+    assert!(!scope.contains(OTHER_SPACE) && !scope.contains("graph.follow"));
+    assert_eq!(
+        issued.body["collections"],
+        json!([{"collection": "app.bsky.feed.post"}])
+    );
     assert_eq!(
         issued.body["repoCollections"],
         json!([{"collection": "app.bsky.feed.post"}])
@@ -1123,7 +1131,9 @@ async fn get_group_auth_issues_short_single_space_dpop_tokens() {
         .await
         .unwrap();
     assert_eq!(caller.actor_did, MEMBER);
-    assert!(caller.has_scope(&format!("space:{SPACE}?action=create")));
+    assert!(caller.has_scope(&format!(
+        "space:{SPACE}?action=create&collection=app.bsky.feed.post"
+    )));
     assert!(!caller.has_scope(&format!("space:{OTHER_SPACE}?action=create")));
     let other_key = generate_key(EcCurve::P256).unwrap();
     headers.insert(
@@ -1233,7 +1243,7 @@ async fn service_auth_claim_checks() {
         let mut header = JwtHeader::new("ES256K");
         let now = now_secs();
         let mut claims = JwtClaims {
-            iss: Some(format!("{MEMBER}#atproto")),
+            iss: Some(MEMBER.to_string()),
             aud: Some(json!("did:web:groups.test#group_host")),
             exp: Some(now + 60),
             iat: Some(now),
@@ -1263,6 +1273,21 @@ async fn service_auth_claim_checks() {
             "service auth is issued in the future",
         ),
         (mint(&|_, c| c.jti = None), "service auth carries no jti"),
+        (
+            mint(&|_, c| c.iss = Some(format!("{MEMBER}#atproto_labeler"))),
+            "service auth issuer must be a bare DID",
+        ),
+        (
+            mint(&|_, c| c.exp = Some(now_secs() + 301)),
+            "service auth lives too long",
+        ),
+        (
+            mint(&|_, c| {
+                c.iat = None;
+                c.exp = Some(now_secs() + 600);
+            }),
+            "service auth lives too long",
+        ),
         (
             mint(&|h, _| h.typ = Some("at+jwt".into())),
             "not a service auth token",
@@ -1706,6 +1731,20 @@ async fn app_passwords_and_legacy_sessions() {
             .await
             .is_err()
     );
+    let mut dpop_scheme = HeaderMap::new();
+    dpop_scheme.insert("authorization", format!("DPoP {access}").parse().unwrap());
+    assert!(matches!(
+        verify_group_request(&h.state, "GET", &format!("{HOST}/xrpc/x"), &dpop_scheme).await,
+        Err(GroupHostError::OAuth(_))
+    ));
+    let stored = h
+        .state
+        .auth_store
+        .find_app_password(GROUP, &app_passwords::password_hash(&h.state, &password))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(stored.password_hash, hash_secret(&password));
 
     let refreshed = send(
         &h.app,
@@ -1741,6 +1780,22 @@ async fn app_passwords_and_legacy_sessions() {
         .await;
         assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
     }
+    let killed = send(
+        &h.app,
+        post_json(
+            "/xrpc/com.atproto.server.refreshSession",
+            &[bearer(&refresh2)],
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        killed.status,
+        StatusCode::UNAUTHORIZED,
+        "reuse ends the session"
+    );
+    let fresh = send(&h.app, login(GROUP, &password)).await;
+    let refresh2 = fresh.body["refreshJwt"].as_str().unwrap().to_string();
     let deleted = send(
         &h.app,
         post_json(
@@ -1804,7 +1859,7 @@ async fn app_password_limits_and_lost_standing() {
                 group_did: GROUP.into(),
                 name: format!("p{n}"),
                 member_did: if n == 0 { BANNED.into() } else { ADMIN.into() },
-                password_hash: hash_secret(&format!("secret-{n}")),
+                password_hash: app_passwords::password_hash(&h.state, &format!("secret-{n}")),
                 privileged: false,
                 created_at: rsky_common::now(),
                 last_used_at: None,
@@ -2221,4 +2276,214 @@ async fn console_login_reports_unreachable_servers() {
     assert_eq!(identity.handle.as_deref(), Some("alice.test"));
     assert_eq!(identity.pds.as_deref(), Some("https://pds.test"));
     assert_eq!(identity.signing_key, Some(did_key(&account_key(ADMIN))));
+}
+
+#[tokio::test]
+async fn app_password_refresh_keeps_the_session_lifetime_cap() {
+    let h = harness().await;
+    let created = send(
+        &h.app,
+        post_json(
+            "/xrpc/org.atgrp.internal.createAppPassword",
+            &[cookie(ADMIN_COOKIE)],
+            json!({"group": GROUP, "name": "old"}),
+        ),
+    )
+    .await;
+    let password = created.body["password"].as_str().unwrap().to_string();
+    let session = send(
+        &h.app,
+        post_json(
+            "/xrpc/com.atproto.server.createSession",
+            &[],
+            json!({"identifier": GROUP, "password": password}),
+        ),
+    )
+    .await;
+    let refresh = session.body["refreshJwt"].as_str().unwrap().to_string();
+    let first = send(
+        &h.app,
+        post_json(
+            "/xrpc/com.atproto.server.refreshSession",
+            &[bearer(&refresh)],
+            json!({}),
+        ),
+    )
+    .await;
+    let refresh = first.body["refreshJwt"].as_str().unwrap().to_string();
+    let mut token = h
+        .state
+        .auth_store
+        .find_oauth_token_by_refresh(&refresh)
+        .await
+        .unwrap()
+        .unwrap();
+    let created_at = token.data.created_at;
+    assert!(created_at <= now_secs(), "rotation keeps created_at");
+    // age the session past the two-week cap
+    token.data.created_at = now_secs() - 15 * 24 * 3600;
+    h.state
+        .auth_store
+        .delete_oauth_token(&token.token_id)
+        .await
+        .unwrap();
+    h.state
+        .auth_store
+        .create_oauth_token(
+            &token.token_id,
+            &token.data,
+            Some(&refresh),
+            &provider::token_meta(&token.data),
+        )
+        .await
+        .unwrap();
+    let expired = send(
+        &h.app,
+        post_json(
+            "/xrpc/com.atproto.server.refreshSession",
+            &[bearer(&refresh)],
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(expired.status, StatusCode::UNAUTHORIZED);
+    assert!(h
+        .state
+        .auth_store
+        .read_oauth_token(&token.token_id)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn app_password_refresh_loses_to_revocation() {
+    let h = harness().await;
+    let created = send(
+        &h.app,
+        post_json(
+            "/xrpc/org.atgrp.internal.createAppPassword",
+            &[cookie(ADMIN_COOKIE)],
+            json!({"group": GROUP, "name": "racy"}),
+        ),
+    )
+    .await;
+    let password = created.body["password"].as_str().unwrap().to_string();
+    let session = send(
+        &h.app,
+        post_json(
+            "/xrpc/com.atproto.server.createSession",
+            &[],
+            json!({"identifier": GROUP, "password": password}),
+        ),
+    )
+    .await;
+    let refresh = session.body["refreshJwt"].as_str().unwrap().to_string();
+    let token = h
+        .state
+        .auth_store
+        .find_oauth_token_by_refresh(&refresh)
+        .await
+        .unwrap()
+        .unwrap();
+    // the password goes between reading the session and rotating it
+    assert!(h
+        .state
+        .auth_store
+        .delete_app_password(GROUP, "racy")
+        .await
+        .unwrap());
+    let rotation = crate::store::auth::SessionRotation {
+        token_id: token.token_id.clone(),
+        new_token_id: "tok-new".into(),
+        new_refresh_token: "ref-new".into(),
+        updated_at: now_secs(),
+        expires_at: now_secs() + 60,
+        scope: None,
+    };
+    assert!(!h
+        .state
+        .auth_store
+        .rotate_app_password_session(rotation.clone(), &refresh, GROUP, "racy")
+        .await
+        .unwrap());
+    let unchanged = h
+        .state
+        .auth_store
+        .read_oauth_token(&token.token_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        unchanged.current_refresh_token.as_deref(),
+        Some(refresh.as_str())
+    );
+    let refused = send(
+        &h.app,
+        post_json(
+            "/xrpc/com.atproto.server.refreshSession",
+            &[bearer(&refresh)],
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    // and a stale refresh token cannot rotate even while the password stands
+    h.state
+        .auth_store
+        .create_app_password(crate::store::auth::AppPassword {
+            group_did: GROUP.into(),
+            name: "racy".into(),
+            member_did: ADMIN.into(),
+            password_hash: "x".into(),
+            privileged: false,
+            created_at: rsky_common::now(),
+            last_used_at: None,
+        })
+        .await
+        .unwrap();
+    assert!(!h
+        .state
+        .auth_store
+        .rotate_app_password_session(rotation, "ref-stale", GROUP, "racy")
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn get_group_auth_never_reaches_beyond_its_space() {
+    let h = harness().await;
+    let key = generate_key(EcCurve::P256).unwrap();
+    let path = "/xrpc/org.atgrp.internal.getGroupAuth";
+    let issued = group_auth(&h, ADMIN, SPACE, Some(dpop(&key, "POST", path, None, None))).await;
+    assert_eq!(issued.status, StatusCode::OK, "{:?}", issued.body);
+    let granted = scopes::split(issued.body["scope"].as_str().unwrap());
+    assert_eq!(scopes::spaces(&granted), vec![SPACE.to_string()]);
+    assert!(!granted.iter().any(|s| s.starts_with("transition:")
+        || s.starts_with("rpc:")
+        || s.starts_with("account")
+        || s.starts_with("identity")));
+}
+
+#[tokio::test]
+async fn console_login_does_not_echo_upstream_failures() {
+    let guarded = harness().await;
+    for pds in [
+        "http://pds.example.com",
+        "https://10.0.0.1",
+        "https://[fd00::1]",
+    ] {
+        let deps = OAuthDeps {
+            outbound: None,
+            identity: Some(Arc::new(identity(Some(pds.into())))),
+            ..guarded.deps.clone()
+        };
+        let app = routes_with(deps).with_state(guarded.state.clone());
+        let reply = send(&app, get("/console/login?handle=admin.test", &[])).await;
+        assert_eq!(reply.status, StatusCode::BAD_GATEWAY, "{pds}");
+        assert_eq!(
+            reply.body["message"],
+            "the account's server could not complete the sign-in"
+        );
+    }
 }
