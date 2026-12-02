@@ -160,7 +160,6 @@ fn is_refusal(status: Status) -> bool {
 
 /// A `delete` grant on each collection the repo holds covers clearing it.
 #[tokio::test]
-#[ignore = "bug: clearRecords asks for delete on its own method name, not the repo's collections"]
 async fn clear_records_accepts_delete_on_each_collection() {
     let (_dir, client, token) = setup(memberspace()).await;
     let scope = format!(
@@ -174,7 +173,6 @@ async fn clear_records_accepts_delete_on_each_collection() {
 /// A grant naming the method is not a grant to delete any collection: it
 /// clears nothing.
 #[tokio::test]
-#[ignore = "bug: a grant naming com.atproto.space.clearRecords clears every collection"]
 async fn clear_records_refuses_a_grant_naming_the_method() {
     let (_dir, client, token) = setup(memberspace()).await;
     let before = repo_paths(&client, &token).await;
@@ -208,7 +206,6 @@ async fn clear_records_refuses_delete_on_only_some_collections() {
 /// The authority's published policy record is kept, so clearing its repo
 /// needs no grant for it.
 #[tokio::test]
-#[ignore = "bug: clearRecords asks for delete on its own method name, not the repo's collections"]
 async fn clear_records_needs_no_grant_for_the_records_the_authority_keeps() {
     let (_dir, client, token) = setup(json!({
         "$type": "com.atproto.memberspace.policy",

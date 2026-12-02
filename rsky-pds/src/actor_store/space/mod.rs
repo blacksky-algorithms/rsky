@@ -402,6 +402,23 @@ impl SpaceStore {
 
     /// List records ordered by `(collection, rkey)`. The cursor is the last
     /// returned `collection/rkey` path.
+    /// The collections the repo in `space_uri` holds records in, in order.
+    pub async fn list_collections(&self, space_uri: &str) -> Result<Vec<String>> {
+        let space_uri = space_uri.to_string();
+        self.db
+            .run(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT collection FROM space_record \
+                     WHERE space_uri = ?1 ORDER BY collection",
+                )?;
+                let collections = stmt
+                    .query_map(params![space_uri], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<String>, rusqlite::Error>>()?;
+                Ok(collections)
+            })
+            .await
+    }
+
     pub async fn list_records(
         &self,
         space_uri: &str,

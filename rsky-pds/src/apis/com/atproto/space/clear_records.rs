@@ -37,20 +37,6 @@ pub async fn space_clear_records(
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
     require_repo_matches_subject(&repo, &did)?;
-    // Clearing is a whole-repo delete: a session needs a covering delete grant.
-    if !session_permits(
-        &credentials,
-        &did,
-        &space_id,
-        &SpaceRequest::Write {
-            action: SpaceAction::Delete,
-            collection: "com.atproto.space.clearRecords".to_string(),
-        },
-    ) {
-        return Err(ApiError::AuthRequiredError(
-            "session does not cover clearing this repo".to_string(),
-        ));
-    }
     if space_id.authority == did {
         // An authority's space must already exist (spec §Repo lifecycle).
         local_space_def(actor_store, blobstore_factory, &space_id).await?;
@@ -59,11 +45,38 @@ pub async fn space_clear_records(
         .transact(did.clone(), blobstore_factory.blobstore(did.clone()))
         .await
         .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
+    // In the authority's own repo the published policy and member records
+    // are kept, and keeping them takes no grant.
     let keep: &[&str] = if did == space_id.authority {
         &MANAGED_COLLECTIONS
     } else {
         &[]
     };
+    // Clearing deletes every other collection the repo holds: a session
+    // needs a delete grant on each one (reference `clearRecords.ts`).
+    let collections = transactor
+        .space
+        .list_collections(&space_id.uri())
+        .await
+        .map_err(space_error)?;
+    for collection in collections {
+        if keep.contains(&collection.as_str()) {
+            continue;
+        }
+        if !session_permits(
+            &credentials,
+            &did,
+            &space_id,
+            &SpaceRequest::Write {
+                action: SpaceAction::Delete,
+                collection,
+            },
+        ) {
+            return Err(ApiError::AuthRequiredError(
+                "session does not cover clearing this repo".to_string(),
+            ));
+        }
+    }
     let commit = transactor
         .space
         .clear_repo(&space_id, keep)
