@@ -93,7 +93,7 @@ async fn an_enabled_publisher_publishes_for_hosted_accounts() {
         methods["atproto_kem"].as_str().unwrap().to_owned()
     };
 
-    let _client = get_client_in(dir.path()).await;
+    let client = get_client_in(dir.path()).await;
     for _ in 0..400 {
         if record.exists() {
             break;
@@ -105,5 +105,17 @@ async fn an_enabled_publisher_publishes_for_hosted_accounts() {
     assert!(
         metrics.contains("pds_spaces_migration_kem_keys_total{outcome=\"published\"} 1"),
         "{metrics}"
+    );
+
+    // Shutting the server down stops the publisher.
+    let stopped = client.terminate().await;
+    let publisher = stopped.state::<Option<rsky_pds::spaces_migration::Running>>();
+    assert!(
+        publisher
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .stop(Duration::ZERO)
+            .await
     );
 }

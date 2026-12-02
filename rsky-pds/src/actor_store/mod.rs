@@ -12,6 +12,7 @@ use crate::actor_store::space::SpaceStore;
 use crate::admission::Admission;
 use crate::background::BackgroundQueue;
 use crate::config::ActorStoreConfig;
+use crate::kem::KemRetry;
 use crate::lifecycle::LifecycleStore;
 use crate::locks::{FileLock, LockDir};
 use crate::publication::settle_pending_work;
@@ -313,6 +314,8 @@ pub struct ActorLocation {
     pub kem_key_location: PathBuf,
     /// The KEM `did:key` last confirmed in the account's DID document.
     pub kem_published_location: PathBuf,
+    /// Why the KEM key is not published yet, and when publishing is tried again.
+    pub kem_retry_location: PathBuf,
 }
 
 /// Service managing per-actor sqlite stores under a root directory. A clone
@@ -510,12 +513,14 @@ impl ActorStore {
         let key_location = directory.join("key");
         let kem_key_location = directory.join("kem_key");
         let kem_published_location = directory.join("kem_published");
+        let kem_retry_location = directory.join("kem_retry");
         Ok(ActorLocation {
             directory,
             db_location,
             key_location,
             kem_key_location,
             kem_published_location,
+            kem_retry_location,
         })
     }
 
@@ -579,9 +584,28 @@ impl ActorStore {
         }
     }
 
+    /// Records the key as published, which also ends any wait to retry it.
     pub async fn set_kem_published(&self, did: &str, did_key: &str) -> Result<()> {
-        let location = self.get_location(did)?.kem_published_location;
-        atomic_write_key(&location, did_key.as_bytes()).await
+        let location = self.get_location(did)?;
+        atomic_write_key(&location.kem_published_location, did_key.as_bytes()).await?;
+        match tokio::fs::remove_file(&location.kem_retry_location).await {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+            _ => Ok(()),
+        }
+    }
+
+    pub async fn kem_retry(&self, did: &str) -> Result<Option<KemRetry>> {
+        let location = self.get_location(did)?.kem_retry_location;
+        match tokio::fs::read(&location).await {
+            Ok(retry) => Ok(Some(serde_json::from_slice(&retry)?)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub async fn set_kem_retry(&self, did: &str, retry: &KemRetry) -> Result<()> {
+        let location = self.get_location(did)?.kem_retry_location;
+        atomic_write_key(&location, &serde_json::to_vec(retry)?).await
     }
 
     fn did_lock(&self, did: &str) -> Arc<tokio::sync::Mutex<()>> {

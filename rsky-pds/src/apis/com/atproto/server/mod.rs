@@ -1,4 +1,5 @@
 use crate::actor_store::ActorStore;
+use crate::config::ServerConfig;
 use crate::kem::{kem_did_key, KEM_KEY_ID};
 use crate::spaces_migration::MigrationState;
 use crate::{plc, SharedIdResolver};
@@ -117,9 +118,9 @@ pub fn validate_handle(handle: &str, service_handle_domains: &[String]) -> bool 
 pub async fn is_valid_did_doc_for_service(
     actor_store: &ActorStore,
     did: String,
-    migration: MigrationState,
+    cfg: &ServerConfig,
 ) -> Result<bool> {
-    match assert_valid_did_documents_for_service(actor_store, did, migration).await {
+    match assert_valid_did_documents_for_service(actor_store, did, cfg).await {
         Ok(()) => Ok(true),
         Err(_) => Ok(false),
     }
@@ -149,8 +150,9 @@ async fn assert_kem_key_published(
 pub async fn assert_valid_did_documents_for_service(
     actor_store: &ActorStore,
     did: String,
-    migration: MigrationState,
+    cfg: &ServerConfig,
 ) -> Result<()> {
+    let migration = cfg.spaces_migration.state;
     let expected_signing_key = encode_did_key(&actor_store.keypair(&did).await?.public_key());
     if did.starts_with("did:plc") {
         let plc_url = env_str("PDS_DID_PLC_URL").unwrap_or("https://plc.directory".to_owned());

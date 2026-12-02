@@ -281,7 +281,7 @@ pub async fn reactivate(
         blobstore_factory,
         actor_store,
         account_manager,
-        cfg.spaces_migration.state,
+        cfg,
     )
     .await
     {

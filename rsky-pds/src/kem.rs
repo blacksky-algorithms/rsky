@@ -1,9 +1,20 @@
 use anyhow::Result;
 use rsky_crypto::constants::P256_JWT_ALG;
 use rsky_crypto::did::format_did_key;
+use serde::{Deserialize, Serialize};
 
 /// The verification method id an account's KEM key is published under.
 pub const KEM_KEY_ID: &str = "atproto_kem";
+
+/// Why an account's KEM key is not published yet, and when publishing is tried again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KemRetry {
+    pub reason: String,
+    pub attempts: u32,
+    /// Unix milliseconds.
+    pub retry_at: u64,
+}
 
 /// The `did:key` of a KEM key's public half, as a DID document carries it.
 pub fn kem_did_key(key: &p256::SecretKey) -> Result<String> {
@@ -113,6 +124,14 @@ mod tests {
 
         std::fs::create_dir(&location.kem_published_location).unwrap();
         assert!(store.kem_published(DID).await.is_err());
+
+        std::fs::write(&location.kem_retry_location, "not json").unwrap();
+        assert!(store.kem_retry(DID).await.is_err());
+        std::fs::remove_file(&location.kem_retry_location).unwrap();
+        std::fs::create_dir(&location.kem_retry_location).unwrap();
+        assert!(store.kem_retry(DID).await.is_err());
+        std::fs::remove_dir(&location.kem_published_location).unwrap();
+        assert!(store.set_kem_published(DID, "did:key:zKem").await.is_err());
     }
 
     #[tokio::test]
@@ -125,6 +144,28 @@ mod tests {
             store.kem_published(DID).await.unwrap().as_deref(),
             Some("did:key:zKem")
         );
+    }
+
+    #[tokio::test]
+    async fn a_retry_is_recorded_until_the_key_is_published() {
+        let (_dir, store) = store().await;
+        store.create(DID, &signing_key(0x4a)).await.unwrap();
+        assert_eq!(store.kem_retry(DID).await.unwrap(), None);
+        let retry = KemRetry {
+            reason: "failed".to_owned(),
+            attempts: 2,
+            retry_at: 1_800_000_000_000,
+        };
+        store.set_kem_retry(DID, &retry).await.unwrap();
+        let location = store.get_location(DID).unwrap().kem_retry_location;
+        assert_eq!(
+            std::fs::read_to_string(location).unwrap(),
+            r#"{"reason":"failed","attempts":2,"retryAt":1800000000000}"#
+        );
+        assert_eq!(store.kem_retry(DID).await.unwrap(), Some(retry));
+
+        store.set_kem_published(DID, "did:key:zKem").await.unwrap();
+        assert_eq!(store.kem_retry(DID).await.unwrap(), None);
     }
 
     #[test]

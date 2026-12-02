@@ -186,6 +186,10 @@ impl Fairing for Telemetry {
     async fn on_shutdown(&self, rocket: &rocket::Rocket<rocket::Orbit>) {
         metrics::METRICS.begin_shutdown();
         tracing::warn!("shutdown requested; draining");
+        let publisher = rocket.state::<Option<spaces_migration::Running>>();
+        if let Some(publisher) = publisher.and_then(Option::as_ref) {
+            publisher.stop(spaces_migration::STOP_GRACE).await;
+        }
         if let Some(sequencer) = rocket.state::<SharedSequencer>() {
             sequencer.sequencer.write().await.destroy().await;
         }
@@ -726,7 +730,8 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
             tracing::warn!(count = republished.len(), "resumed publication");
         }
     }
-    if !read_only && cfg.spaces_migration.state == spaces_migration::MigrationState::Enabled {
+    let enabled = cfg.spaces_migration.state == spaces_migration::MigrationState::Enabled;
+    let publisher = if enabled && !read_only {
         let publisher = spaces_migration::Publisher {
             config: cfg.spaces_migration.clone(),
             pacing: spaces_migration::Pacing::default(),
@@ -735,9 +740,12 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
             sequencer: sequencer.sequencer.read().await.clone(),
             plc: plc::Client::new(cfg.identity.plc_url.clone()),
             rotation_key: *apis::com::atproto::server::PDS_PLC_ROTATION_KEYPAIR,
+            stop: tokio_util::sync::CancellationToken::new(),
         };
-        tokio::spawn(publisher.run());
-    }
+        Some(publisher.spawn())
+    } else {
+        None
+    };
 
     // the gate must outrank every mounted mutating route; explicit ranks
     // in the attribute cannot be negative, so they are set here
@@ -927,6 +935,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .manage(crate::space_auth::SharedSpaceDpop::default())
         .manage(crate::permission_set::SharedPermissionSets::default())
         .manage(actor_store)
+        .manage(publisher)
         .manage(exports::Exports::from_env())
         .manage(rate_limits::RateLimits::connect_from_env().await)
         .manage(lifecycle)

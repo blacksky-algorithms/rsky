@@ -166,7 +166,7 @@ async fn validate_plc_request(
 async fn do_plc_operation(plc_url: &str, did: &str, op: Operation) -> Result<(), ApiError> {
     let plc_client = plc::Client::new(plc_url.to_string());
     match plc_client
-        .send_operation(&did.to_string(), &OpOrTombstone::Operation(op))
+        .send_client_operation(&did.to_string(), &OpOrTombstone::Operation(op))
         .await
     {
         Ok(_res) => {

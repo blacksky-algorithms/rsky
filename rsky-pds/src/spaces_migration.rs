@@ -8,7 +8,7 @@ use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::sync::list_repos::paginate_repos;
 use crate::db::pagination::TimeCidKeyset;
 use crate::db::sqlite::Db;
-use crate::kem::{kem_did_key, KEM_KEY_ID};
+use crate::kem::{kem_did_key, KemRetry, KEM_KEY_ID};
 use crate::metrics::record_kem_key;
 use crate::plc::operations::{normalize_op, update_kem_key_op};
 use crate::plc::types::{CompatibleOp, CompatibleOpOrTombstone, OpOrTombstone, Operation};
@@ -18,7 +18,10 @@ use anyhow::Result;
 use rsky_common::env::{env_int, env_str};
 use rsky_crypto::utils::encode_did_key;
 use secp256k1::Keypair;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 const DEFAULT_PUBLISH_INTERVAL: Duration = Duration::from_millis(4_500);
 const PAGE_SIZE: i64 = 500;
@@ -99,15 +102,20 @@ pub struct PassReport {
     pub failed: usize,
     /// Accounts left alone: taken down, deactivated, not a `did:plc`, or not accepting writes here.
     pub skipped: usize,
+    /// Accounts an earlier pass could not publish, whose retry time has not come.
+    pub waiting: usize,
     pub backoffs: usize,
 }
 
-/// How long the publisher waits: between passes, and after the directory pushes back.
+/// How long the publisher waits: between passes, after the directory pushes back, and before
+/// it returns to an account it could not publish.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pacing {
     pub rescan_interval: Duration,
     pub backoff_base: Duration,
     pub backoff_cap: Duration,
+    pub retry_base: Duration,
+    pub retry_cap: Duration,
 }
 
 impl Default for Pacing {
@@ -116,23 +124,72 @@ impl Default for Pacing {
             rescan_interval: Duration::from_secs(3600),
             backoff_base: Duration::from_secs(30),
             backoff_cap: Duration::from_secs(3600),
+            retry_base: Duration::from_secs(60),
+            retry_cap: Duration::from_secs(24 * 3600),
         }
     }
 }
 
+fn doubling(base: Duration, attempts: u32, cap: Duration) -> Duration {
+    base.saturating_mul(2u32.saturating_pow(attempts)).min(cap)
+}
+
 impl Pacing {
     fn backoff(&self, attempts: u32) -> Duration {
-        self.backoff_base
-            .saturating_mul(2u32.saturating_pow(attempts))
-            .min(self.backoff_cap)
+        doubling(self.backoff_base, attempts, self.backoff_cap)
+    }
+
+    fn retry(&self, attempts: u32) -> Duration {
+        doubling(self.retry_base, attempts, self.retry_cap)
     }
 }
 
-/// The directory is overloaded or unreachable, as opposed to refusing this one operation.
+fn now_ms() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| now.as_millis() as u64)
+}
+
+/// The directory is overloaded or unreachable, as opposed to refusing this one operation. An
+/// answer that cannot be read is the account's failure, so it is not retried on the spot.
 fn is_pushback(error: &anyhow::Error) -> bool {
     match directory_status(error) {
         Some(status) => status == 429 || status >= 500,
-        None => error.downcast_ref::<reqwest::Error>().is_some(),
+        None => error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|error| !error.is_decode()),
+    }
+}
+
+/// How long a publish in progress is given to finish when the server shuts down.
+pub const STOP_GRACE: Duration = Duration::from_secs(3);
+
+/// A started publisher, kept by the server so that shutdown stops it.
+pub struct Running {
+    stop: CancellationToken,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Running {
+    /// Stops the publisher and says whether it stopped within `grace`. A publish still in
+    /// progress by then is abandoned, and the next start completes it.
+    pub async fn stop(&self, grace: Duration) -> bool {
+        self.stop.cancel();
+        let task = self.task.lock().expect("publisher task poisoned").take();
+        let Some(mut task) = task else {
+            return true;
+        };
+        let stopped = tokio::time::timeout(grace, &mut task).await.is_ok();
+        if !stopped {
+            tracing::warn!(?grace, "spaces migration publisher did not stop in time");
+            task.abort();
+        }
+        stopped
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop.cancel();
     }
 }
 
@@ -144,20 +201,41 @@ pub struct Publisher {
     pub sequencer: Sequencer,
     pub plc: plc::Client,
     pub rotation_key: Keypair,
+    pub stop: CancellationToken,
 }
 
 impl Publisher {
+    pub fn spawn(self) -> Running {
+        Running {
+            stop: self.stop.clone(),
+            task: Mutex::new(Some(tokio::spawn(self.run()))),
+        }
+    }
+
     pub async fn run(mut self) {
         loop {
             match self.pass().await {
                 Ok(report) => tracing::info!(?report, "spaces migration pass complete"),
                 Err(error) => tracing::error!(%error, "spaces migration pass failed"),
             }
-            tokio::time::sleep(self.pacing.rescan_interval).await;
+            if !self.pause(self.pacing.rescan_interval).await {
+                break;
+            }
+        }
+        tracing::info!("spaces migration publisher stopped");
+    }
+
+    /// Waits, unless the publisher is stopped first. False once it is stopped.
+    async fn pause(&self, wait: Duration) -> bool {
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => false,
+            () = tokio::time::sleep(wait) => true,
         }
     }
 
-    /// Visits every hosted account once, publishing the keys that are not yet recorded as published.
+    /// Visits every hosted account once, publishing the keys that are neither recorded as
+    /// published nor waiting to be retried. A stop ends the pass early.
     pub async fn pass(&mut self) -> Result<PassReport> {
         let keyset = TimeCidKeyset::new("actor.\"createdAt\"", "actor.did");
         let mut report = PassReport::default();
@@ -175,9 +253,13 @@ impl Publisher {
                     report.skipped += 1;
                 } else if self.is_recorded(&row.did).await {
                     report.already_published += 1;
+                } else if self.is_waiting(&row.did).await {
+                    report.waiting += 1;
                 } else {
-                    self.attempt(&row.did, &mut report).await;
-                    tokio::time::sleep(self.config.publish_interval).await;
+                    let attempted = self.attempt(&row.did, &mut report).await;
+                    if !(attempted && self.pause(self.config.publish_interval).await) {
+                        return Ok(report);
+                    }
                 }
             }
             cursor = keyset.pack_from_result(&seen)?;
@@ -198,7 +280,33 @@ impl Publisher {
         recorded.await.unwrap_or(false)
     }
 
-    async fn attempt(&mut self, did: &str, report: &mut PassReport) {
+    async fn is_waiting(&self, did: &str) -> bool {
+        let retry = self.actor_store.kem_retry(did).await;
+        retry.is_ok_and(|retry| retry.is_some_and(|retry| retry.retry_at > now_ms()))
+    }
+
+    /// Records why the account was left, so that passes skip it until its retry time: a minute
+    /// after the first attempt, doubling up to a day.
+    async fn defer(&self, did: &str, reason: &str) {
+        let recorded = async {
+            let _held = self.actor_store.hold_mutation(did).await?;
+            let earlier = self.actor_store.kem_retry(did).await.ok().flatten();
+            let attempts = earlier.map_or(0, |retry| retry.attempts);
+            let retry = KemRetry {
+                reason: reason.to_owned(),
+                attempts: attempts.saturating_add(1),
+                retry_at: now_ms() + self.pacing.retry(attempts).as_millis() as u64,
+            };
+            self.actor_store.set_kem_retry(did, &retry).await
+        };
+        if let Err(error) = recorded.await {
+            tracing::warn!(did, %error, "could not record when to retry the KEM key");
+        }
+    }
+
+    /// False when the publisher was stopped while it waited on the directory, which says
+    /// nothing about the account.
+    async fn attempt(&mut self, did: &str, report: &mut PassReport) -> bool {
         let mut backoffs = 0;
         let outcome = loop {
             match self.publish(did).await {
@@ -209,7 +317,9 @@ impl Publisher {
                     record_kem_key("backoff");
                     report.backoffs += 1;
                     backoffs += 1;
-                    tokio::time::sleep(wait).await;
+                    if !self.pause(wait).await {
+                        return false;
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(did, %error, "could not publish the KEM key");
@@ -227,13 +337,16 @@ impl Publisher {
                 let reason = reason.as_str();
                 tracing::info!(did, reason, "the KEM key is unpublishable");
                 record_kem_key(reason);
+                self.defer(did, reason).await;
                 report.unpublishable += 1;
             }
             Outcome::Failed => {
                 record_kem_key("failed");
+                self.defer(did, "failed").await;
                 report.failed += 1;
             }
         }
+        true
     }
 
     /// Every step is idempotent, so a run cut short is completed by the next: the key is on
@@ -409,6 +522,8 @@ mod tests {
                 rescan_interval: Duration::from_millis(5),
                 backoff_base: Duration::from_millis(1),
                 backoff_cap: Duration::from_millis(4),
+                retry_base: Duration::from_secs(60),
+                retry_cap: Duration::from_secs(24 * 3600),
             },
             actor_store: ActorStore::new(
                 &ActorStoreConfig {
@@ -426,6 +541,7 @@ mod tests {
             ),
             plc: plc::Client::new(plc.url.clone()),
             rotation_key,
+            stop: CancellationToken::new(),
         };
         World {
             _dir: dir,
@@ -475,6 +591,11 @@ mod tests {
         assert_eq!(pacing.backoff(6), Duration::from_secs(1920));
         assert_eq!(pacing.backoff(7), Duration::from_secs(3600));
         assert_eq!(pacing.backoff(64), Duration::from_secs(3600));
+        assert_eq!(pacing.retry(0), Duration::from_secs(60));
+        assert_eq!(pacing.retry(3), Duration::from_secs(480));
+        assert_eq!(pacing.retry(10), Duration::from_secs(61_440));
+        assert_eq!(pacing.retry(11), Duration::from_secs(86_400));
+        assert_eq!(pacing.retry(64), Duration::from_secs(86_400));
     }
 
     #[test]
@@ -697,21 +818,25 @@ mod tests {
                 unpublishable: 1,
                 failed: 1,
                 skipped: 3,
+                waiting: 0,
                 backoffs: 0,
             }
         );
         assert_eq!(world.plc.posted().len(), 2);
         assert_eq!(world.identity_events().await, vec![ALICE, BOB]);
 
+        // The unpublishable account waits for its retry time. The one without a store has
+        // nowhere to record a wait, so it is looked at again.
         let report = world.publisher.pass().await.unwrap();
         assert_eq!(
             report,
             PassReport {
                 published: 0,
                 already_published: 2,
-                unpublishable: 1,
+                unpublishable: 0,
                 failed: 1,
                 skipped: 3,
+                waiting: 1,
                 backoffs: 0,
             }
         );
@@ -745,6 +870,7 @@ mod tests {
                 unpublishable: 0,
                 failed: 1,
                 skipped: 0,
+                waiting: 0,
                 backoffs: 2,
             }
         );
@@ -830,6 +956,251 @@ mod tests {
         assert!(!running.is_finished());
         running.abort();
         assert_eq!(plc.posted().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_account_that_was_not_published_waits_for_its_retry_time() {
+        let mut world = world().await;
+        world
+            .account(
+                ALICE,
+                "2026-01-01T00:00:00.000Z",
+                (false, false),
+                Some(0x22),
+            )
+            .await;
+        world
+            .account(BOB, "2026-01-02T00:00:00.000Z", (false, false), Some(0x23))
+            .await;
+        world.serve(ALICE, &keypair(0x33), &keypair(0x22));
+        world.serve(BOB, &keypair(0x11), &keypair(0x23));
+        world.plc.refuse_next(&[400]);
+        let store = world.publisher.actor_store.clone();
+
+        let started = now_ms();
+        let report = world.publisher.pass().await.unwrap();
+        assert_eq!(
+            report,
+            PassReport {
+                unpublishable: 1,
+                failed: 1,
+                ..PassReport::default()
+            }
+        );
+        let alice = store.kem_retry(ALICE).await.unwrap().unwrap();
+        assert_eq!(alice.reason, "rotation-key-not-held");
+        assert_eq!(alice.attempts, 1);
+        assert!(alice.retry_at >= started + 60_000);
+        let bob = store.kem_retry(BOB).await.unwrap().unwrap();
+        assert_eq!((bob.reason.as_str(), bob.attempts), ("failed", 1));
+
+        // Until then a pass asks nothing of the directory for either account.
+        let report = world.publisher.pass().await.unwrap();
+        assert_eq!(
+            report,
+            PassReport {
+                waiting: 2,
+                ..PassReport::default()
+            }
+        );
+        assert_eq!(world.plc.if_matches().len(), 1);
+
+        // Each further failure waits twice as long.
+        let due = KemRetry {
+            reason: "failed".to_owned(),
+            attempts: 3,
+            retry_at: 0,
+        };
+        store.set_kem_retry(BOB, &due).await.unwrap();
+        world.plc.refuse_next(&[400]);
+        let started = now_ms();
+        let report = world.publisher.pass().await.unwrap();
+        assert_eq!(
+            report,
+            PassReport {
+                failed: 1,
+                waiting: 1,
+                ..PassReport::default()
+            }
+        );
+        let bob = store.kem_retry(BOB).await.unwrap().unwrap();
+        assert_eq!(bob.attempts, 4);
+        assert!(bob.retry_at >= started + 480_000);
+
+        // Once due, an account that can now be published is, and its wait is over.
+        for did in [ALICE, BOB] {
+            store.set_kem_retry(did, &due).await.unwrap();
+        }
+        world.serve(ALICE, &keypair(0x11), &keypair(0x22));
+        let report = world.publisher.pass().await.unwrap();
+        assert_eq!(
+            report,
+            PassReport {
+                published: 2,
+                ..PassReport::default()
+            }
+        );
+        assert_eq!(store.kem_retry(ALICE).await.unwrap(), None);
+        assert_eq!(store.kem_retry(BOB).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_read_is_the_accounts_failure() {
+        let mut world = world().await;
+        world
+            .account(
+                ALICE,
+                "2026-01-01T00:00:00.000Z",
+                (false, false),
+                Some(0x22),
+            )
+            .await;
+        world.plc.set_last_op(ALICE, json!("not an operation"));
+
+        let unreadable = world.publisher.plc.get_last_op(&ALICE.to_owned()).await;
+        assert!(!is_pushback(&unreadable.unwrap_err()));
+        let report = world.publisher.pass().await.unwrap();
+        assert_eq!(
+            report,
+            PassReport {
+                failed: 1,
+                ..PassReport::default()
+            }
+        );
+        let store = &world.publisher.actor_store;
+        let retry = store.kem_retry(ALICE).await.unwrap().unwrap();
+        assert_eq!(retry.reason, "failed");
+    }
+
+    async fn submissions(plc: &MockPlc, expected: usize) -> usize {
+        for _ in 0..400 {
+            if plc.if_matches().len() >= expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        plc.if_matches().len()
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_between_passes() {
+        let mut world = world().await;
+        world.publisher.pacing.rescan_interval = HOUR;
+        world
+            .account(
+                ALICE,
+                "2026-01-01T00:00:00.000Z",
+                (false, false),
+                Some(0x22),
+            )
+            .await;
+        world.serve(ALICE, &keypair(0x11), &keypair(0x22));
+        let World {
+            _dir,
+            plc,
+            publisher,
+        } = world;
+        let running = publisher.spawn();
+
+        assert_eq!(posted_count(&plc, 1).await, 1);
+        assert!(running.stop(HOUR).await);
+        assert!(running.stop(HOUR).await);
+        assert_eq!(plc.posted().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_between_accounts() {
+        let mut world = world().await;
+        world.publisher.config.publish_interval = HOUR;
+        world
+            .account(
+                ALICE,
+                "2026-01-01T00:00:00.000Z",
+                (false, false),
+                Some(0x22),
+            )
+            .await;
+        world
+            .account(BOB, "2026-01-02T00:00:00.000Z", (false, false), Some(0x23))
+            .await;
+        world.serve(ALICE, &keypair(0x11), &keypair(0x22));
+        world.serve(BOB, &keypair(0x11), &keypair(0x23));
+        let World {
+            _dir,
+            plc,
+            publisher,
+        } = world;
+        let running = publisher.spawn();
+
+        assert_eq!(posted_count(&plc, 1).await, 1);
+        assert!(running.stop(HOUR).await);
+        assert_eq!(plc.posted().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_a_backoff_without_blaming_the_account() {
+        let mut world = world().await;
+        world.publisher.pacing.backoff_base = HOUR;
+        world.publisher.pacing.backoff_cap = HOUR;
+        world
+            .account(
+                ALICE,
+                "2026-01-01T00:00:00.000Z",
+                (false, false),
+                Some(0x22),
+            )
+            .await;
+        world.serve(ALICE, &keypair(0x11), &keypair(0x22));
+        world.plc.refuse_next(&[503]);
+        let store = world.publisher.actor_store.clone();
+        let World {
+            _dir,
+            plc,
+            publisher,
+        } = world;
+        let running = publisher.spawn();
+
+        assert_eq!(submissions(&plc, 1).await, 1);
+        assert!(running.stop(HOUR).await);
+        assert!(plc.posted().is_empty());
+        assert_eq!(store.kem_retry(ALICE).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_publish_that_outlasts_the_grace_is_abandoned() {
+        let mut world = world().await;
+        world
+            .account(
+                ALICE,
+                "2026-01-01T00:00:00.000Z",
+                (false, false),
+                Some(0x22),
+            )
+            .await;
+        // A directory that takes the connection and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        world.publisher.plc = plc::Client::new(format!("http://{}", silent.local_addr().unwrap()));
+        let store = world.publisher.actor_store.clone();
+        let running = world.publisher.spawn();
+
+        for _ in 0..400 {
+            if store.inflight_mutations(ALICE) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(store.inflight_mutations(ALICE), 1);
+        assert!(!running.stop(Duration::from_millis(20)).await);
+        for _ in 0..400 {
+            if store.inflight_mutations(ALICE) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(store.inflight_mutations(ALICE), 0);
+        assert_eq!(store.kem_retry(ALICE).await.unwrap(), None);
     }
 
     #[tokio::test]

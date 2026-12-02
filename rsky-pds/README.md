@@ -363,6 +363,12 @@ is lost cannot be used until a new one is published.
   not list this server's rotation key or signing key, or is tombstoned. Its
   owner publishes the key from `getRecommendedDidCredentials`. The same goes
   for `did:web` accounts.
+- An account that is unpublishable, or whose attempt failed, gets a
+  `kem_retry` file beside its key with the reason and the time it is looked
+  at again: a minute later, doubling with each attempt up to a day. The file
+  is removed when the key is published.
+- The publisher stops when the server shuts down. A publish in progress has
+  three seconds to finish and is otherwise completed after the next start.
 - `pds_spaces_migration_kem_keys_total{outcome}` counts each attempt.
 - `submitPlcOperation` refuses an operation that names another KEM key, or
   that omits a published one. Once every account is published,

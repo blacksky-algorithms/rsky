@@ -43,7 +43,7 @@ async fn inner_check_account_status(
 
     let (activated, valid_did) = try_join!(
         account_manager.is_account_activated(&requester),
-        is_valid_did_doc_for_service(actor_store, requester.clone(), cfg.spaces_migration.state)
+        is_valid_did_doc_for_service(actor_store, requester.clone(), cfg)
     )?;
 
     Ok(CheckAccountStatusOutput {

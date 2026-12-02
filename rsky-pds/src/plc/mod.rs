@@ -42,14 +42,26 @@ async fn ensure_success(response: reqwest::Response) -> Result<reqwest::Response
     })
 }
 
-/// An update names the operation it follows, so the directory can tell it from the creation of
-/// an identifier and refuse it if the identifier has moved on (did:plc v0.3.1).
-fn if_match(op: &OpOrTombstone) -> Option<String> {
+/// How an update relates to the identifier's latest operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Follows {
+    /// Built on the latest operation, so the directory refuses it if the identifier has moved on.
+    Head,
+    /// Signed by the client, who may be recovering the identifier from an earlier operation.
+    Any,
+}
+
+/// An update tells the directory what it follows, which also tells it from the creation of an
+/// identifier (did:plc v0.3.1).
+fn if_match(op: &OpOrTombstone, follows: Follows) -> Option<String> {
     let prev = match op {
         OpOrTombstone::Operation(op) => op.prev.clone(),
         OpOrTombstone::Tombstone(op) => Some(op.prev.clone()),
     };
-    prev.map(|prev| format!("\"{prev}\""))
+    prev.map(|prev| match follows {
+        Follows::Head => format!("\"{prev}\""),
+        Follows::Any => "*".to_owned(),
+    })
 }
 
 pub struct Client {
@@ -83,12 +95,22 @@ impl Client {
     }
 
     pub async fn send_operation(&self, did: &String, op: &OpOrTombstone) -> Result<()> {
+        self.send(did, op, Follows::Head).await
+    }
+
+    /// Sends an operation the client signed. The directory is asked only that the identifier
+    /// exists, since a recovery operation follows an earlier operation than the latest.
+    pub async fn send_client_operation(&self, did: &String, op: &OpOrTombstone) -> Result<()> {
+        self.send(did, op, Follows::Any).await
+    }
+
+    async fn send(&self, did: &String, op: &OpOrTombstone, follows: Follows) -> Result<()> {
         let mut builder = http_client()?
             .post(self.post_op_url(did))
             .json(op)
             .header("Connection", "Keep-Alive")
             .header("Keep-Alive", "timeout=5, max=1000");
-        if let Some(if_match) = if_match(op) {
+        if let Some(if_match) = if_match(op, follows) {
             builder = builder.header("If-Match", if_match);
         }
         ensure_success(builder.send().await?).await?;
@@ -252,6 +274,12 @@ mod tests {
             sig: None,
         });
         client.send_operation(&did, &tombstone).await.unwrap();
+        // An operation the client signed may follow any earlier one; a new identifier follows none.
+        client
+            .send_client_operation(&did, &tombstone)
+            .await
+            .unwrap();
+        client.send_client_operation(&did, &genesis).await.unwrap();
 
         let update_prev = plc.posted()[1]["prev"].as_str().unwrap().to_owned();
         assert_eq!(
@@ -259,7 +287,9 @@ mod tests {
             vec![
                 None,
                 Some(format!("\"{update_prev}\"")),
-                Some("\"bafyprev\"".to_owned())
+                Some("\"bafyprev\"".to_owned()),
+                Some("*".to_owned()),
+                None
             ]
         );
     }
