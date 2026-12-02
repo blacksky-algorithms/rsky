@@ -76,6 +76,21 @@ pub fn internal_error<E: std::fmt::Display>(context: &'static str) -> impl FnOnc
     }
 }
 
+/// An import's archive body, refused as too large when it runs past `limit`
+/// bytes: a STAR archive has no end marker, so one cut at the limit could
+/// decode as a complete archive.
+pub async fn read_archive(body: rocket::data::Data<'_>, limit: usize) -> Result<Vec<u8>, ApiError> {
+    let bytes = body
+        .open((limit as u64).into())
+        .into_bytes()
+        .await
+        .map_err(|_| ApiError::RuntimeError)?;
+    if !bytes.is_complete() {
+        return Err(ApiError::PayloadTooLarge);
+    }
+    Ok(bytes.into_inner())
+}
+
 pub fn parse_space_uri(space: &str) -> Result<SpaceId, ApiError> {
     SpaceId::parse(space)
         .map_err(|_| ApiError::InvalidRequest(format!("invalid space uri: {space}")))

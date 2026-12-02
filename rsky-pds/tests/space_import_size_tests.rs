@@ -171,7 +171,6 @@ async fn import_space_meta_accepts_an_archive_at_the_limit() {
 /// limit, it decodes as a complete archive without its writer. It must be
 /// refused, not imported without the writer.
 #[tokio::test]
-#[ignore = "bug: importSpaceMeta imports an archive over its size limit as far as the limit"]
 async fn import_space_meta_refuses_an_archive_over_the_limit() {
     let (_dir, client, token) = setup().await;
     let before = exported_meta_keys(&client, &token).await;
@@ -215,7 +214,6 @@ async fn repo_paths(client: &Client, token: &str) -> Vec<String> {
 /// A whole repo archive, digest included, that is larger than the limit is
 /// refused as too large, and the repo is left as it was.
 #[tokio::test]
-#[ignore = "bug: importRepo reads an archive over its size limit as far as the limit"]
 async fn import_repo_refuses_an_archive_over_the_limit() {
     use rsky_space::lthash::{element, LtHash};
     use rsky_space::star::Drisl;

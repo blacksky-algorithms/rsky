@@ -3,14 +3,13 @@ use crate::actor_store::space::{blob_cids_in_record, oplog_window, ImportedRecor
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::publish::{published_creates, MANAGED_COLLECTIONS};
 use crate::apis::com::atproto::space::{
-    parse_space_uri, require_repo_matches_subject, space_error,
+    parse_space_uri, read_archive, require_repo_matches_subject, space_error,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
 use crate::space_auth::session_permits;
 use crate::space_scope::{SpaceAction, SpaceRequest};
 use rocket::data::Data;
-use rocket::tokio::io::AsyncReadExt;
 use rocket::State;
 use rsky_space::car::{cid_for_block, RepoCarValidator};
 use rsky_space::lthash::{element, LtHash};
@@ -35,11 +34,7 @@ pub async fn space_import_repo(
 ) -> Result<(), ApiError> {
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
-    let mut bytes = Vec::new();
-    body.open((MAX_ARCHIVE as u64).into())
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|_| ApiError::RuntimeError)?;
+    let bytes = read_archive(body, MAX_ARCHIVE).await?;
 
     let (space_uri, repo, commit_data, records): (
         String,

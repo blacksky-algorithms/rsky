@@ -2,12 +2,13 @@ use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::{SpaceDefRow, SpacePolicy};
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::host::parse_policy;
-use crate::apis::com::atproto::space::{parse_space_uri, require_manage, space_def_error};
+use crate::apis::com::atproto::space::{
+    parse_space_uri, read_archive, require_manage, space_def_error,
+};
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
 use crate::space_scope::ManageOp;
 use rocket::data::Data;
-use rocket::tokio::io::AsyncReadExt;
 use rocket::State;
 use rsky_space::star::{decode_star, Drisl};
 
@@ -26,11 +27,7 @@ pub async fn space_import_space_meta(
 ) -> Result<(), ApiError> {
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
-    let mut bytes = Vec::new();
-    body.open((MAX_ARCHIVE as u64).into())
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|_| ApiError::RuntimeError)?;
+    let bytes = read_archive(body, MAX_ARCHIVE).await?;
     let archive = decode_star(&bytes)
         .map_err(|error| ApiError::InvalidRequest(format!("bad space meta archive: {error}")))?;
     let Some(space) = archive.metadata.get("space").and_then(Drisl::as_str) else {
