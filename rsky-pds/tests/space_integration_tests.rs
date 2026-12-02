@@ -3470,9 +3470,8 @@ async fn a_revoked_credential_from_a_remote_authority_is_refused() {
 
 /// When the host cannot tell whether a credential was revoked, it must not
 /// assume it wasn't: the credential is refused. A revocations table whose
-/// expiry column is gone stands in for a lookup that fails.
+/// `jti` column is gone stands in for a lookup that fails.
 #[tokio::test]
-#[ignore = "bug: a credential is accepted when the revocation lookup fails"]
 async fn a_credential_is_refused_when_the_revocation_lookup_fails() {
     use rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM;
     let s = setup().await;
@@ -3508,8 +3507,7 @@ async fn a_credential_is_refused_when_the_revocation_lookup_fails() {
         .db
         .run(|conn| {
             conn.execute_batch(
-                "ALTER TABLE rsky_revoked_space_credential \
-                 RENAME COLUMN \"expiresAt\" TO broken",
+                "ALTER TABLE rsky_revoked_space_credential RENAME COLUMN jti TO broken",
             )?;
             Ok(())
         })

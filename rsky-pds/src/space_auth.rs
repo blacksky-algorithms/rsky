@@ -290,15 +290,15 @@ async fn verify_space_credential_token(
     let jti = decoded.claims.jti.clone();
     // Revocations from every authority, local or not, are kept host-wide
     // (com.atproto.space.notifyCredentialRevoked; reference
-    // `auth-verifier.ts`).
+    // `auth-verifier.ts`). A lookup that fails refuses the credential: not
+    // knowing whether it was revoked is no reason to accept it.
     let account_manager = req
         .guard::<&State<AccountManager>>()
         .await
         .expect("AccountManager managed");
     if account_manager
         .is_space_credential_revoked(&space_uri, &jti)
-        .await
-        .unwrap_or(false)
+        .await?
     {
         bail!("space credential has been revoked");
     }
