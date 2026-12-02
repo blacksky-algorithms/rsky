@@ -325,6 +325,32 @@ mod tests {
         }
     }
 
+    /// `allowedApps: []` admits no app (reference `isAppAuthorized`). As a
+    /// legacy `config` it must stay an empty allow-list: reported as `Open`,
+    /// a client sending the config back would open the space to every app.
+    #[test]
+    #[ignore = "bug: an empty allowedApps is reported to legacy clients as Open"]
+    fn test_policy_to_config_keeps_an_empty_allow_list() {
+        let policy = SpacePolicy::Memberspace(memberspace::Policy {
+            public_read: Some(false),
+            public_write: Some(false),
+            allowed_apps: Some(vec![]),
+            publish_policy: Some(false),
+            publish_members: Some(false),
+        });
+
+        let config = policy_to_config(&policy);
+        match &config.app_access {
+            Some(simplespace::AppAccess::AllowList(list)) => assert!(list.allowed.is_empty()),
+            other => panic!("expected an empty AllowList, got {other:?}"),
+        }
+        // Sent back through the legacy API, it still admits no app.
+        match config_to_policy(&config).unwrap() {
+            SpacePolicy::Memberspace(policy) => assert_eq!(policy.allowed_apps, Some(vec![])),
+            other => panic!("expected a memberspace policy, got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_policy_to_config_managing_app() {
         let policy = SpacePolicy::Managedspace(managedspace::Policy {
