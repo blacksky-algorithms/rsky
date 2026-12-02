@@ -15,6 +15,7 @@
 //! the session's scope carrier; every route already evaluates through
 //! [`session_permits`].
 
+use crate::account_manager::AccountManager;
 use crate::actor_store::ActorStore;
 use crate::apis::ApiError;
 use crate::auth_verifier::{
@@ -287,24 +288,19 @@ async fn verify_space_credential_token(
     )
     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let jti = decoded.claims.jti.clone();
-    if actor_store.exists(&authority).await.unwrap_or(false) {
-        let blob_factory = req
-            .guard::<&State<crate::actor_store::blobstore::BlobstoreFactory>>()
-            .await
-            .expect("BlobstoreFactory managed");
-        if let Ok(reader) = actor_store
-            .read(authority.clone(), blob_factory.blobstore(authority.clone()))
-            .await
-        {
-            if reader
-                .space
-                .credential_revoked(&space_uri, &jti)
-                .await
-                .unwrap_or(false)
-            {
-                bail!("space credential has been revoked");
-            }
-        }
+    // Revocations from every authority, local or not, are kept host-wide
+    // (com.atproto.space.notifyCredentialRevoked; reference
+    // `auth-verifier.ts`).
+    let account_manager = req
+        .guard::<&State<AccountManager>>()
+        .await
+        .expect("AccountManager managed");
+    if account_manager
+        .is_space_credential_revoked(&space_uri, &jti)
+        .await
+        .unwrap_or(false)
+    {
+        bail!("space credential has been revoked");
     }
     match (&binding.kid, signed) {
         (Some(cnf_kid), true) => verify_signed_presentation(req, cnf_kid, &authority)?,

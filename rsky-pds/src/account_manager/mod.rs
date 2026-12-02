@@ -14,7 +14,7 @@ use anyhow::Result;
 use chrono::offset::Utc as UtcOffset;
 use chrono::DateTime;
 use futures::try_join;
-use helpers::{account, auth, email_token, invite, password};
+use helpers::{account, auth, email_token, invite, password, revoked_space_credential};
 use lexicon_cid::Cid;
 use rocket::http::Status;
 use rocket::request::{FromRequest, Outcome};
@@ -561,6 +561,14 @@ impl AccountManager {
         purpose: EmailTokenPurpose,
     ) -> Result<String> {
         email_token::create_email_token(did, purpose, &self.db).await
+    }
+
+    pub async fn add_revoked_space_credentials(&self, space: &str, jtis: &[String]) -> Result<()> {
+        revoked_space_credential::add_revoked_space_credentials(space, jtis, &self.db).await
+    }
+
+    pub async fn is_space_credential_revoked(&self, space: &str, jti: &str) -> Result<bool> {
+        revoked_space_credential::is_space_credential_revoked(space, jti, &self.db).await
     }
 }
 

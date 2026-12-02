@@ -213,7 +213,6 @@ pub async fn open_local_repo(
     account_manager: &AccountManager,
     did: &str,
     is_user_or_admin: bool,
-    auth: &crate::space_auth::SpaceReadAuth,
 ) -> Result<ActorStoreReader, ApiError> {
     assert_repo_availability(did, is_user_or_admin, account_manager)
         .await
@@ -225,18 +224,6 @@ pub async fn open_local_repo(
         )
         .await
         .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
-    // Credentials revoked for this repo's space are rejected here
-    // (com.atproto.space.notifyCredentialRevoked).
-    if let crate::space_auth::SpaceReadAuth::Credential(credential) = auth {
-        if reader
-            .space
-            .credential_revoked(&credential.space_uri, &credential.jti)
-            .await
-            .unwrap_or(false)
-        {
-            return Err(ApiError::InvalidToken("Token is invalid".to_string()));
-        }
-    }
     Ok(reader)
 }
 

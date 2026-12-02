@@ -44,7 +44,6 @@ pub async fn serve_latest_commit_with_hash(
         &account_manager,
         &repo,
         false,
-        &auth,
     )
     .await?;
     let state = reader
@@ -86,7 +85,6 @@ pub async fn serve_latest_space_commit(
         &account_manager,
         &repo,
         false,
-        &auth,
     )
     .await?;
     let state = reader

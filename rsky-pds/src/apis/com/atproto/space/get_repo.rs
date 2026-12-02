@@ -110,7 +110,6 @@ pub async fn space_get_repo(
         &account_manager,
         &repo,
         false,
-        &auth,
     )
     .await?;
     // The caller is authorized by now, so a repo with no commit in this space

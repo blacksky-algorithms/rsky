@@ -3268,6 +3268,17 @@ async fn import_repo_rejects_malformed_archives() {
 
 const NOTIFY_CREDENTIAL_REVOKED: &str = "/xrpc/com.atproto.space.notifyCredentialRevoked";
 
+/// Whether this host has recorded `jti` as revoked for `space`.
+async fn credential_revoked(client: &Client, space: &str, jti: &str) -> bool {
+    client
+        .rocket()
+        .state::<AccountManager>()
+        .unwrap()
+        .is_space_credential_revoked(space, jti)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn notify_credential_revoked_rejects_revoked_credentials() {
     let s = setup().await;
@@ -3304,15 +3315,10 @@ async fn notify_credential_revoked_rejects_revoked_credentials() {
     assert_eq!(status, Status::Ok, "{body}");
     let (status, _) = get_json(&s.client, &get_record, &credential).await;
     assert_ne!(status, Status::Ok);
-    let author = store_reader(&s.client, AUTHOR_DID).await;
-    assert!(author
-        .space
-        .credential_revoked(&s.space, &jti)
-        .await
-        .unwrap());
+    assert!(credential_revoked(&s.client, &s.space, &jti).await);
 
-    // Addressed to a member's repo on the same host, the revocation lands
-    // on the member's store and on the authority's.
+    // Addressed to a member's repo on the same host, the revocation is
+    // recorded for the whole host.
     let token = mint_space_service_token(
         &author_keypair,
         AUTHOR_DID,
@@ -3328,17 +3334,7 @@ async fn notify_credential_revoked_rejects_revoked_credentials() {
     )
     .await;
     assert_eq!(status, Status::Ok, "{body}");
-    let member = store_reader(&s.client, MEMBER_DID).await;
-    assert!(member
-        .space
-        .credential_revoked(&s.space, "jti-for-member")
-        .await
-        .unwrap());
-    assert!(author
-        .space
-        .credential_revoked(&s.space, "jti-for-member")
-        .await
-        .unwrap());
+    assert!(credential_revoked(&s.client, &s.space, "jti-for-member").await);
 }
 
 const REMOTE_AUTHORITY: &str = "did:plc:remoteauthorityzzzzzzzz";
@@ -3347,7 +3343,7 @@ const REMOTE_AUTHORITY: &str = "did:plc:remoteauthorityzzzzzzzz";
 /// host's resolver cache, so credentials and service tokens it signs verify
 /// here without a network.
 async fn remote_account(client: &Client, did: &str) -> secp256k1::Keypair {
-    use rsky_identity::types::{DidCache, DidDocument, VerificationMethod};
+    use rsky_identity::types::{DidDocument, VerificationMethod};
     let secp = secp256k1::Secp256k1::new();
     let keypair = secp256k1::Keypair::from_secret_key(
         &secp,
@@ -3389,7 +3385,6 @@ async fn remote_account(client: &Client, did: &str) -> secp256k1::Keypair {
 /// it: the reads of the repo already did, a registration for its write
 /// notifications did not.
 #[tokio::test]
-#[ignore = "bug: a revoked credential from a remote authority is still accepted"]
 async fn a_revoked_credential_from_a_remote_authority_is_refused() {
     use rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM;
     let (_dir, client) = common::get_client().await;
@@ -3563,12 +3558,7 @@ async fn notify_credential_revoked_rejects_bad_requests() {
     assert_eq!(body["error"], "InvalidToken", "{body}");
 
     // none of the rejected requests recorded anything
-    let author = store_reader(&s.client, AUTHOR_DID).await;
-    assert!(!author
-        .space
-        .credential_revoked(&s.space, "a")
-        .await
-        .unwrap());
+    assert!(!credential_revoked(&s.client, &s.space, "a").await);
 }
 
 /// The bearer-token guard answers a missing token with 401, but unlike
@@ -3677,8 +3667,9 @@ async fn space_methods_report_a_missing_actor_store() {
     let (_, meta) = get_bytes(&s.client, &export, &s.author_token, None).await;
     let actor_store = s.client.rocket().state::<ActorStore>().unwrap();
 
-    // The member's store is present on disk but cannot be opened: the
-    // revocation addressed to it has nowhere to land.
+    // The member's store is present on disk but cannot be opened. The
+    // revocation addressed to it is recorded for the whole host, so it never
+    // needs the store.
     actor_store.unlink(MEMBER_DID).await.unwrap();
     let location = actor_store.get_location(MEMBER_DID).unwrap();
     std::fs::create_dir_all(&location.directory).unwrap();
@@ -3697,8 +3688,8 @@ async fn space_methods_report_a_missing_actor_store() {
         json!({"space": s.space, "credentials": ["a"]}),
     )
     .await;
-    assert_eq!(status, Status::BadRequest, "{body}");
-    assert_eq!(body["error"], "RepoNotFound", "{body}");
+    assert_eq!(status, Status::Ok, "{body}");
+    assert!(credential_revoked(&s.client, &s.space, "a").await);
 
     // The authority's store is gone while its session is still valid.
     actor_store.unlink(AUTHOR_DID).await.unwrap();

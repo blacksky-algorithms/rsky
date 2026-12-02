@@ -950,56 +950,6 @@ impl SpaceStore {
             .await
     }
 
-    /// Record revoked space credentials (spec §Access control); each `jti`
-    /// stays rejected for at least 60 minutes, by which point every
-    /// credential carrying it has expired anyway.
-    pub async fn revoke_credentials(&self, space_uri: &str, jtis: &[String]) -> Result<()> {
-        let space_uri = space_uri.to_string();
-        let jtis = jtis.to_vec();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        self.db
-            .tx(move |tx| {
-                for jti in &jtis {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO space_revoked (space_uri, jti, revoked_at) \
-                         VALUES (?1, ?2, ?3)",
-                        params![space_uri, jti, now],
-                    )?;
-                }
-                tx.execute(
-                    "DELETE FROM space_revoked WHERE revoked_at < ?1",
-                    params![now - 3600],
-                )?;
-                Ok(())
-            })
-            .await
-    }
-
-    /// Whether a credential's `jti` was revoked within the retention window.
-    pub async fn credential_revoked(&self, space_uri: &str, jti: &str) -> Result<bool> {
-        let (space_uri, jti) = (space_uri.to_string(), jti.to_string());
-        let cutoff = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64 - 3600)
-            .unwrap_or(0);
-        Ok(self
-            .db
-            .run(move |conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT 1 FROM space_revoked WHERE space_uri = ?1 AND jti = ?2 AND revoked_at >= ?3",
-                        params![space_uri, jti, cutoff],
-                        |_| Ok(()),
-                    )
-                    .optional()?
-                    .is_some())
-            })
-            .await?)
-    }
-
     /// `clearRecords`: drop every record except the `keep` collections (the
     /// published policy/member records in the authority's own repo), advance
     /// to a fresh rev whose digest covers only what remains, and empty the

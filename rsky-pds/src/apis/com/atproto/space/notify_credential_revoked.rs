@@ -1,4 +1,4 @@
-use crate::actor_store::blobstore::BlobstoreFactory;
+use crate::account_manager::AccountManager;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::{parse_space_uri, space_error};
 use crate::apis::ApiError;
@@ -44,7 +44,7 @@ pub async fn space_notify_credential_revoked(
     body: Json<NotifyCredentialRevokedInput>,
     token: BearerToken,
     actor_store: &State<ActorStore>,
-    blobstore_factory: &State<BlobstoreFactory>,
+    account_manager: AccountManager,
     id_resolver: &State<SharedIdResolver>,
 ) -> Result<(), ApiError> {
     let NotifyCredentialRevokedInput { space, credentials } = body.into_inner();
@@ -74,41 +74,9 @@ pub async fn space_notify_credential_revoked(
     if !actor_store.exists(&repo_did).await.unwrap_or(false) {
         return Err(ApiError::InvalidToken("Token is invalid".to_string()));
     }
-    let reader = actor_store
-        .read(
-            repo_did.clone(),
-            blobstore_factory.blobstore(repo_did.clone()),
-        )
-        .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
-    reader
-        .space
-        .revoke_credentials(&space_id.uri(), &credentials)
+    account_manager
+        .add_revoked_space_credentials(&space_id.uri(), &credentials)
         .await
         .map_err(space_error)?;
-    // A locally anchored space's revocation list also lives on the authority's
-    // store so credential verification sees it regardless of the repo read.
-    if space_id.authority != repo_did
-        && actor_store
-            .exists(&space_id.authority)
-            .await
-            .unwrap_or(false)
-    {
-        if let Ok(authority_reader) = actor_store
-            .read(
-                space_id.authority.clone(),
-                blobstore_factory.blobstore(space_id.authority.clone()),
-            )
-            .await
-        {
-            if let Err(error) = authority_reader
-                .space
-                .revoke_credentials(&space_id.uri(), &credentials)
-                .await
-            {
-                tracing::warn!(%error, "failed to record revocation on the authority's store");
-            }
-        }
-    }
     Ok(())
 }
