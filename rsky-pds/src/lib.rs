@@ -430,14 +430,42 @@ async fn sqlite_report(
     }))
 }
 
+const UNREADABLE_FORM: &str = "This request could not be read. Go back and try again.";
+
+/// What a request that reached no handler is answered with. A body or form the server could
+/// not read is the client's error.
+fn unhandled(status: Status) -> ApiError {
+    match status.code {
+        404 => ApiError::NotFound,
+        400 | 422 => ApiError::InvalidRequest("Request input could not be read".to_string()),
+        413 => ApiError::PayloadTooLarge,
+        _ => ApiError::RuntimeError,
+    }
+}
+
+/// A form posted from one of the browser pages is answered with a page.
 #[tracing::instrument(skip_all)]
 #[catch(default)]
-async fn default_catcher(status: Status, request: &Request<'_>) -> ApiError {
+async fn default_catcher(
+    status: Status,
+    request: &Request<'_>,
+) -> Result<ui::respond::UiHtml, ApiError> {
     let api_error: &Option<ApiError> = request.local_cache(|| None);
-    match api_error {
-        Some(error) => error.clone(),
-        None if status == Status::NotFound => ApiError::NotFound,
-        None => ApiError::RuntimeError,
+    if let Some(error) = api_error {
+        return Err(error.clone());
+    }
+    let form = request.content_type().is_some_and(|kind| kind.is_form());
+    let page_form = form && !request.uri().path().starts_with("/xrpc/");
+    match request.rocket().state::<ui::UiState>() {
+        Some(ui) if page_form && matches!(status.code, 400 | 422) => {
+            let page = ui::pages::oauth::ErrorPage::new((*ui.shell).clone(), UNREADABLE_FORM);
+            Ok(ui::respond::render_page(
+                Status::BadRequest,
+                &ui.shell,
+                &page,
+            ))
+        }
+        _ => Err(unhandled(status)),
     }
 }
 
