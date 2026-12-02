@@ -57,7 +57,7 @@ async fn pds(remotes: std::sync::Arc<std::sync::Mutex<Vec<Remote>>>) -> String {
         .route(
             "/xrpc/com.atproto.identity.requestPlcOperationSignature",
             post(|headers: HeaderMap| async move {
-                extract_actor_did(&headers).map(|_| Json(json!({}))).map_err(|_| StatusCode::UNAUTHORIZED)
+                session_did(&headers).map(|_| Json(json!({}))).ok_or(StatusCode::UNAUTHORIZED)
             }),
         )
         .route(
@@ -68,7 +68,7 @@ async fn pds(remotes: std::sync::Arc<std::sync::Mutex<Vec<Remote>>>) -> String {
                     if req["token"] != CODE {
                         return Err(StatusCode::BAD_REQUEST);
                     }
-                    let did = extract_actor_did(&headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
+                    let did = session_did(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
                     let remotes = remotes.lock().unwrap();
                     let r = remotes.iter().find(|r| r.did == did).ok_or(StatusCode::NOT_FOUND)?;
                     let op = plc::next_op(&r.genesis, |op| {
@@ -85,10 +85,21 @@ async fn pds(remotes: std::sync::Arc<std::sync::Mutex<Vec<Remote>>>) -> String {
     url
 }
 
+/// A session the mock account server issues for `did`.
+fn session_for(did: &str) -> String {
+    format!("session-{did}")
+}
+
+/// The account a session presented to the mock account server is for.
+fn session_did(headers: &HeaderMap) -> Option<String> {
+    let auth = headers.get("authorization")?.to_str().ok()?;
+    let did = auth.strip_prefix("Bearer session-")?;
+    Some(did.to_string())
+}
+
 /// What a sign-in to the account's own server leaves for the move.
 async fn sign_in(state: &AppState, did: &str) {
-    let session = bearer(did);
-    put_move_session(state, did, session.trim_start_matches("Bearer "))
+    put_move_session(state, did, &session_for(did))
         .await
         .unwrap();
 }

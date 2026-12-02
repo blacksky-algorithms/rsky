@@ -2,9 +2,8 @@
 //! files: the account, or the record's author, who may have been put out
 //! since.
 
-use super::{
-    account_of, audit, extract_actor_did, invalid_subject, meta_space, space_of, subject_of,
-};
+use super::{account_of, audit, invalid_subject, meta_space, space_of, subject_of};
+use crate::auth::Xrpc;
 use crate::error::GroupHostError;
 use crate::members::{ensure_active_group, next_tid, ApiError, ApiResult};
 use crate::state::AppState;
@@ -21,10 +20,11 @@ const MAX_REASON_TYPE: usize = 256;
 
 pub async fn create_report(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(input): Json<CreateReportInput>,
 ) -> ApiResult<Json<CreateReportOutput>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     let group = input.group.as_str();
     ensure_active_group(&state, group).await?;
     if input.reason_type.is_empty() || input.reason_type.len() > MAX_REASON_TYPE {

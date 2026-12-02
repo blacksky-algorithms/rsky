@@ -688,7 +688,17 @@ async fn blob(f: &Fixture, who: &str, cid: &str) -> axum::response::Response {
     );
     let req = axum::http::Request::builder()
         .uri(uri)
-        .header("authorization", format!("Bearer {MODERATOR}"))
+        .header(
+            "authorization",
+            format!(
+                "Bearer {}",
+                crate::test_util::service_auth(
+                    &f.state,
+                    MODERATOR,
+                    "org.atgrp.internal.getModSubjectBlob"
+                )
+            ),
+        )
         .body(axum::body::Body::empty())
         .unwrap();
     crate::build_router(f.state.clone())

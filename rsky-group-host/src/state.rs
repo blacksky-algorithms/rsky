@@ -1,5 +1,6 @@
 use crate::config::GroupHostConfig;
 use crate::error::{GroupHostError, Result};
+use crate::oauth::{IdentityResolver, NetworkIdentityResolver};
 use crate::policy::{DefaultGroupPolicy, GroupPolicy};
 use crate::store::{
     AuthStore, LifecycleStore, MembershipStore, ModerationStore, SqliteStores, Stores,
@@ -19,6 +20,7 @@ pub struct AppState {
     pub moderation_store: Arc<dyn ModerationStore>,
     pub policy: Arc<dyn GroupPolicy>,
     pub sync_hook: Arc<dyn LocalSyncHook>,
+    pub identity: Arc<dyn IdentityResolver>,
     /// When set, the space host's XRPC surface is served alongside the group host's.
     pub space_host_state: Option<rsky_space_host::http::AppState>,
     pub http_client: reqwest::Client,
@@ -58,7 +60,9 @@ impl AppState {
         policy: Arc<dyn GroupPolicy>,
         sync_hook: Arc<dyn LocalSyncHook>,
     ) -> Self {
+        let identity = Arc::new(NetworkIdentityResolver::new(&config.plc_url));
         Self {
+            identity,
             config: Arc::new(config),
             lifecycle_store: stores.lifecycle,
             auth_store: stores.auth,
@@ -73,6 +77,11 @@ impl AppState {
 
     pub fn with_space_host(mut self, space_host: rsky_space_host::http::AppState) -> Self {
         self.space_host_state = Some(space_host);
+        self
+    }
+
+    pub fn with_identity(mut self, identity: Arc<dyn IdentityResolver>) -> Self {
+        self.identity = identity;
         self
     }
 
@@ -186,7 +195,7 @@ mod tests {
         let state = AppState::new_sqlite(GroupHostConfig::for_test("groups.test")).unwrap();
         assert!(matches!(
             state.policy.can_read_as_group("g", "a").await,
-            Err(GroupHostError::NotImplemented(_))
+            Err(GroupHostError::GroupNotFound(_))
         ));
         state
             .sync_hook

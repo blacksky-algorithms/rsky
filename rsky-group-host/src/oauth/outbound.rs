@@ -27,6 +27,7 @@ pub struct Outbound {
 
 fn builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(TIMEOUT)
         .connect_timeout(TIMEOUT)
@@ -178,7 +179,8 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         || (first & 0xfe00) == 0xfc00
         || (first & 0xffc0) == 0xfe80
         || first == 0x2001 && ip.segments()[1] == 0x0db8
-        || first == 0x0064 && ip.segments()[1] == 0xff9b)
+        || first == 0x0064 && ip.segments()[1] == 0xff9b
+        || first == 0x2002)
 }
 
 /// Resolves names, keeping only public addresses.
@@ -232,6 +234,7 @@ mod tests {
             "::ffff:10.0.0.1",
             "2001:db8::1",
             "64:ff9b::a00:1",
+            "2002:a00:1::1",
         ] {
             assert!(!is_public(private.parse().unwrap()), "{private}");
         }

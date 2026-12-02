@@ -616,6 +616,73 @@ async fn send_with(
     )
 }
 
+/// Reads `read` with the credential `use_of` presents, asking for a record
+/// MAC with a fresh key share, and checks the MAC against the group's
+/// published KEM key.
+async fn verify_record_mac(
+    h: &Harness,
+    plc: &MockPlc,
+    did: &str,
+    read: &str,
+    use_of: &[(&str, &str)],
+) {
+    use crate::spaces::mac::{record_header, send_export, signature_base, RECORD_PROFILE};
+    use base64::Engine;
+    use hmac::Mac;
+    let share = p256::SecretKey::from_slice(&[9; 32]).unwrap();
+    let keyid = crate::lifecycle::KemKey::from_bytes(&[9; 32])
+        .unwrap()
+        .did_key();
+    let params = format!("(\"{RECORD_PROFILE}\";sf);keyid=\"{keyid}\";tag=\"{RECORD_PROFILE}\"");
+    let accept = format!("mac={params}");
+    let mut req = axum::http::Request::builder().uri(read);
+    for (k, v) in use_of
+        .iter()
+        .chain([&("accept-signature", accept.as_str())])
+    {
+        req = req.header(*k, *v);
+    }
+    let res = crate::build_router(h.state.clone())
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let header = |name: &str| res.headers()[name].to_str().unwrap().to_string();
+    assert_eq!(header("vary"), "Accept-Signature");
+    assert_eq!(header("signature-input"), accept);
+    let covered = header(RECORD_PROFILE);
+    let doc = crate::lifecycle::plc::document(did, &plc.last(did).unwrap());
+    let kem = doc["verificationMethod"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| {
+            m["id"]
+                .as_str()
+                .is_some_and(|id| id.ends_with("#atproto_kem"))
+        })
+        .unwrap()["publicKeyMultibase"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let kem = rsky_crypto::did::parse_did_key(&format!("did:key:{kem}")).unwrap();
+    let kem = p256::PublicKey::from_sec1_bytes(&kem.key_bytes).unwrap();
+    let secret = send_export(&share, &kem, b"atproto-mac");
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&secret).unwrap();
+    mac.update(&signature_base(RECORD_PROFILE, &covered, &params));
+    let expected = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+    assert_eq!(header("signature"), format!("mac=:{expected}:"));
+    let body = http_body_util::BodyExt::collect(res.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        covered,
+        record_header(body["uri"].as_str().unwrap(), body["cid"].as_str().unwrap())
+    );
+}
+
 fn delegation(
     user: &crate::lifecycle::HostKey,
     iss: &str,
@@ -648,7 +715,10 @@ async fn authorize_space_sync_issues_bound_credentials() {
     let h = harness_with(config("groups.test", &plc_url));
     let (did, space) = group_with_space(&h, false).await;
     let authorize = "/xrpc/com.atproto.space.authorizeSpaceSync";
-    let key = crate::lifecycle::KemKey::generate().did_key();
+    let syncer = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    let key = crate::lifecycle::KemKey::from_bytes(&[7; 32])
+        .unwrap()
+        .did_key();
 
     let (status, out) = send(
         &h.state,
@@ -816,15 +886,20 @@ async fn authorize_space_sync_issues_bound_credentials() {
         (status, out["error"].as_str()),
         (StatusCode::UNAUTHORIZED, Some("BadSpaceSignature"))
     );
-    let (_, out) = send_with(
-        &h.state,
-        "GET",
-        &read,
-        &[("authorization", &scheme), ("accept-signature", "x")],
-        None,
-    )
-    .await;
+    let signed = rsky_space::http_signature::sign_credential_use(&cred, &did, &syncer);
+    let use_of = [
+        ("authorization", signed.authorization.as_str()),
+        ("atproto-space-audience", signed.audience.as_str()),
+        ("signature-input", signed.signature_input.as_str()),
+        ("signature", signed.signature.as_str()),
+    ];
+    let (_, out) = send_with(&h.state, "GET", &read, &use_of, None).await;
     assert_eq!(out["error"], "InvalidSpaceMac");
+    let mut asked = use_of.to_vec();
+    asked.push(("accept-signature", "x"));
+    let (_, out) = send_with(&h.state, "GET", &read, &asked, None).await;
+    assert_eq!(out["error"], "InvalidSpaceMac");
+    verify_record_mac(&h, &plc, &did, &read, &use_of).await;
     let (_, out) = send_with(
         &h.state,
         "GET",

@@ -72,7 +72,8 @@ fn public_v6(ip: Ipv6Addr) -> bool {
         || (first & 0xfe00) == 0xfc00
         || (first & 0xffc0) == 0xfe80
         || first == 0x2001 && ip.segments()[1] == 0x0db8
-        || first == 0x0064)
+        || first == 0x0064
+        || first == 0x2002)
 }
 
 /// `url`, if fetches may go there: HTTPS (or, reaching loopback, HTTP)
@@ -122,6 +123,7 @@ pub async fn get(
     let url = check_url(url, reach)?;
     let addr = resolve(&url, reach).await?;
     let client = reqwest::Client::builder()
+        .no_proxy()
         .redirect(Policy::none())
         .timeout(TIMEOUT)
         .resolve(url.host_str().unwrap_or_default(), addr)
@@ -209,6 +211,8 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
             "2001:db8::1",
+            "64:ff9b::a00:1",
+            "2002:a00:1::1",
         ] {
             let ip: IpAddr = private.parse().unwrap();
             assert!(!is_public(ip), "{private}");

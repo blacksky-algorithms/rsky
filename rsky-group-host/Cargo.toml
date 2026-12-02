@@ -26,11 +26,15 @@ axum = "0.7"
 base64 = "0.22"
 chrono = { version = "0.4.24", features = ["serde"] }
 hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+p256 = { version = "0.13.2", features = ["ecdh", "ecdsa"] }
 rand = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sfv = "0.15"
 sha2 = { workspace = true }
 thiserror = "1.0"
 tokio = { workspace = true }

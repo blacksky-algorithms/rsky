@@ -2,7 +2,8 @@
 //! writes by the group's members, and labels from external labelers the
 //! group lets in, each held to its policy's values.
 
-use super::{audit, extract_actor_did, members_space, subject_of};
+use super::{audit, members_space, subject_of};
+use crate::auth::Xrpc;
 use crate::members::{ensure_active_group, next_tid, require, ApiError, ApiResult};
 use crate::state::AppState;
 use crate::store::moderation::{Label, LabelDefinition, LabelerPolicy, ModSubject};
@@ -26,10 +27,11 @@ pub fn is_own_label(label: &str) -> bool {
 /// the name and description in the given language.
 pub async fn put_label_definition(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(input): Json<PutLabelDefinitionInput>,
 ) -> ApiResult<Json<LabelValueDefinition>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     require(&state, &input.group, &me, "group.configure").await?;
     if !is_own_label(&input.label) {
         return Err(ApiError::invalid("label is lowercase letters and hyphens"));
@@ -72,10 +74,11 @@ pub async fn put_label_definition(
 /// Stops defining one of the group's own labels; labels applied stay.
 pub async fn delete_label_definition(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(input): Json<DeleteLabelDefinitionInput>,
 ) -> ApiResult<Json<EmptyOutput>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     require(&state, &input.group, &me, "group.configure").await?;
     if !is_own_label(&input.label) {
         return Err(ApiError::invalid("label is lowercase letters and hyphens"));

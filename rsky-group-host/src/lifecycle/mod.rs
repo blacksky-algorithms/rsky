@@ -14,7 +14,7 @@ use crate::error::{GroupHostError, Result};
 use crate::policy::{GroupAction, PolicyDecision};
 use crate::state::AppState;
 use crate::store::lifecycle::{GroupDetail, GroupStatus};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -90,6 +90,21 @@ impl From<GroupHostError> for ApiError {
     }
 }
 
+/// An API failure as a host error, its lexicon name kept in the message.
+impl From<ApiError> for GroupHostError {
+    fn from(e: ApiError) -> Self {
+        let named = format!("{}: {}", e.code, e.message);
+        match e.status {
+            StatusCode::UNAUTHORIZED => Self::Unauthorized(e.message),
+            StatusCode::FORBIDDEN => Self::Forbidden(e.message),
+            StatusCode::NOT_FOUND => Self::NotFound(named),
+            StatusCode::CONFLICT => Self::Conflict(named),
+            s if s.is_server_error() => Self::Internal(e.message),
+            _ => Self::BadRequest(named),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if self.status.is_server_error() {
@@ -98,50 +113,6 @@ impl IntoResponse for ApiError {
         let body = json!({ "error": self.code, "message": self.message });
         (self.status, Json(body)).into_response()
     }
-}
-
-fn bearer_token(headers: &HeaderMap) -> Result<&str> {
-    let auth = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| GroupHostError::Unauthorized("authorization required".into()))?;
-    auth.strip_prefix("Bearer ")
-        .or_else(|| auth.strip_prefix("DPoP "))
-        .ok_or_else(|| GroupHostError::Unauthorized("unsupported authorization scheme".into()))
-}
-
-/// The DID of whoever is calling. No token is accepted until a verifier
-/// that checks its signature is wired in here.
-#[cfg(not(test))]
-pub fn extract_actor_did(headers: &HeaderMap) -> Result<String> {
-    bearer_token(headers)?;
-    Err(GroupHostError::Unauthorized(
-        "no verifier accepts this token".into(),
-    ))
-}
-
-/// The DID a test bearer token names: the acting member (`act.sub`), a
-/// service token's issuer (`iss`, when it names an `lxm`), or the subject.
-#[cfg(test)]
-pub fn extract_actor_did(headers: &HeaderMap) -> Result<String> {
-    let claims = jwt_claims(bearer_token(headers)?)?;
-    if let Some(exp) = claims.get("exp").and_then(Value::as_i64) {
-        if exp < chrono::Utc::now().timestamp() {
-            return Err(GroupHostError::OAuth("token expired".into()));
-        }
-    }
-    let did = claims
-        .pointer("/act/sub")
-        .or_else(|| claims.get("lxm").and(claims.get("iss")))
-        .or_else(|| claims.get("sub"))
-        .and_then(Value::as_str)
-        .filter(|d| d.starts_with("did:"))
-        .ok_or_else(|| GroupHostError::OAuth("token names no caller".into()))?;
-    Ok(did.to_string())
-}
-
-pub fn optional_actor(headers: &HeaderMap) -> Option<String> {
-    extract_actor_did(headers).ok()
 }
 
 /// The claims of a compact JWT, unverified.
@@ -445,7 +416,7 @@ pub(crate) mod testkit {
     use crate::sync_hook::LocalSyncHook;
     use async_trait::async_trait;
     use axum::body::Body;
-    use axum::http::{Request, StatusCode};
+    use axum::http::{HeaderMap, Request, StatusCode};
     use http_body_util::BodyExt;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
@@ -587,6 +558,7 @@ pub(crate) mod testkit {
         let hook = Arc::new(RecordingHook::default());
         let stores: Stores = SqliteStores::open_in_memory().unwrap().into();
         let state = AppState::with_components(config, stores, Arc::new(TestPolicy), hook.clone());
+        let state = crate::test_util::with_test_identity(state);
         Harness { state, hook }
     }
 
@@ -594,12 +566,75 @@ pub(crate) mod testkit {
         harness_with(config("groups.test", "local"))
     }
 
-    /// An unsigned bearer token naming `did` as its subject.
-    pub fn bearer(did: &str) -> String {
-        let claims = json!({ "sub": did, "exp": chrono::Utc::now().timestamp() + 600 });
+    /// Space and repo writes a member makes as the group, through a group
+    /// token; everything else they call by their own service auth.
+    const ACTING: [&str; 12] = [
+        "com.atproto.repo.createRecord",
+        "com.atproto.repo.putRecord",
+        "com.atproto.repo.deleteRecord",
+        "com.atproto.repo.applyWrites",
+        "com.atproto.repo.uploadBlob",
+        "com.atproto.space.createSpace",
+        "com.atproto.space.updateSpace",
+        "com.atproto.space.deleteSpace",
+        "com.atproto.space.createRecord",
+        "com.atproto.space.putRecord",
+        "com.atproto.space.deleteRecord",
+        "com.atproto.space.applyWrites",
+    ];
+
+    /// Every scope a group token may hold.
+    pub const ALL_SCOPES: [&str; 4] = [
+        "atproto",
+        "repo:*?action=create&action=update&action=delete",
+        "space:*?action=read&action=create&action=update&action=delete",
+        "blob:*/*",
+    ];
+
+    /// The group a request names: its `repo`, `group`, or `space`'s authority.
+    fn named_group(uri: &str, body: Option<&Value>) -> Option<String> {
+        let query: HashMap<String, String> = uri
+            .split_once('?')
+            .and_then(|(_, q)| serde_urlencoded_pairs(q))
+            .unwrap_or_default();
+        let field = |k: &str| {
+            body.and_then(|b| b[k].as_str().map(str::to_string))
+                .or_else(|| query.get(k).cloned())
+        };
+        field("repo").or_else(|| field("group")).or_else(|| {
+            field("space").and_then(|s| rsky_space::SpaceId::parse(&s).ok().map(|id| id.authority))
+        })
+    }
+
+    fn serde_urlencoded_pairs(query: &str) -> Option<HashMap<String, String>> {
+        let url = reqwest::Url::parse(&format!("http://x/?{query}")).ok()?;
+        Some(url.query_pairs().into_owned().collect())
+    }
+
+    /// The `Authorization` header `actor` presents to `uri`.
+    pub async fn credential(
+        state: &AppState,
+        uri: &str,
+        actor: &str,
+        body: Option<&Value>,
+    ) -> String {
+        let lxm = uri.trim_start_matches("/xrpc/").split('?').next().unwrap();
+        if ACTING.contains(&lxm) {
+            if let Some(named) = named_group(uri, body) {
+                let group = match named.starts_with("did:") {
+                    true => named,
+                    false => match state.lifecycle_store.get_group_by_handle(&named).await {
+                        Ok(Some(g)) => g.did,
+                        _ => named,
+                    },
+                };
+                let token = crate::test_util::group_token(state, &group, actor, &ALL_SCOPES).await;
+                return format!("Bearer {token}");
+            }
+        }
         format!(
-            "Bearer e30.{}.sig",
-            URL_SAFE_NO_PAD.encode(claims.to_string())
+            "Bearer {}",
+            crate::test_util::service_auth(state, actor, lxm)
         )
     }
 
@@ -629,9 +664,16 @@ pub(crate) mod testkit {
         actor: Option<&str>,
         body: Option<(&str, Vec<u8>)>,
     ) -> (StatusCode, Vec<u8>, HeaderMap) {
+        let json = body
+            .as_ref()
+            .filter(|(mime, _)| *mime == "application/json")
+            .and_then(|(_, b)| serde_json::from_slice::<Value>(b).ok());
         let mut req = Request::builder().method(method).uri(uri);
         if let Some(actor) = actor {
-            req = req.header("authorization", bearer(actor));
+            req = req.header(
+                "authorization",
+                credential(state, uri, actor, json.as_ref()).await,
+            );
         }
         let req = match body {
             Some((mime, bytes)) => req.header("content-type", mime).body(Body::from(bytes)),
@@ -667,68 +709,6 @@ pub(crate) mod testkit {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn headers(auth: &str) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        h.insert("authorization", auth.parse().unwrap());
-        h
-    }
-
-    fn token(claims: Value) -> String {
-        format!(
-            "Bearer e30.{}.x",
-            URL_SAFE_NO_PAD.encode(claims.to_string())
-        )
-    }
-
-    #[test]
-    fn actor_extraction_prefers_act_then_service_iss_then_sub() {
-        let act = json!({ "sub": "did:plc:group", "act": { "sub": "did:plc:member" } });
-        assert_eq!(
-            extract_actor_did(&headers(&token(act))).unwrap(),
-            "did:plc:member"
-        );
-        let svc = json!({ "iss": "did:plc:svc", "lxm": "x.y.z", "sub": "did:plc:other" });
-        assert_eq!(
-            extract_actor_did(&headers(&token(svc))).unwrap(),
-            "did:plc:svc"
-        );
-        let sub = json!({ "iss": "did:plc:issuer", "sub": "did:plc:sub" });
-        assert_eq!(
-            extract_actor_did(&headers(&token(sub)).clone()).unwrap(),
-            "did:plc:sub"
-        );
-        let dpop = token(json!({ "sub": "did:plc:d" })).replacen("Bearer", "DPoP", 1);
-        assert_eq!(extract_actor_did(&headers(&dpop)).unwrap(), "did:plc:d");
-    }
-
-    #[test]
-    fn actor_extraction_rejects_bad_tokens() {
-        assert!(matches!(
-            extract_actor_did(&HeaderMap::new()),
-            Err(GroupHostError::Unauthorized(_))
-        ));
-        assert!(matches!(
-            extract_actor_did(&headers("Basic abc")),
-            Err(GroupHostError::Unauthorized(_))
-        ));
-        for bad in [
-            "Bearer nodots".to_string(),
-            "Bearer a.!!!.c".to_string(),
-            format!("Bearer a.{}.c", URL_SAFE_NO_PAD.encode("not json")),
-            token(json!({ "sub": "not-a-did" })),
-            token(json!({ "sub": "did:plc:x", "exp": 1 })),
-        ] {
-            assert!(
-                matches!(
-                    extract_actor_did(&headers(&bad)),
-                    Err(GroupHostError::OAuth(_))
-                ),
-                "{bad}"
-            );
-        }
-        assert!(optional_actor(&HeaderMap::new()).is_none());
-    }
 
     #[tokio::test]
     async fn api_errors_carry_lexicon_names() {

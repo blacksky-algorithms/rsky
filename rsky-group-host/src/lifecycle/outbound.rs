@@ -52,7 +52,9 @@ pub fn is_public(ip: IpAddr) -> bool {
                     || v6.is_unspecified()
                     || v6.is_multicast()
                     || (first & 0xfe00) == 0xfc00
-                    || (first & 0xffc0) == 0xfe80)
+                    || (first & 0xffc0) == 0xfe80
+                    || first == 0x0064 && v6.segments()[1] == 0xff9b
+                    || first == 0x2002)
             }
         },
     }
@@ -109,6 +111,7 @@ impl Resolve for PublicOnly {
 
 pub fn client() -> reqwest::Client {
     reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(TIMEOUT)
         .dns_resolver(Arc::new(PublicOnly))
@@ -176,6 +179,8 @@ mod tests {
             "fe80::1",
             "::ffff:10.0.0.1",
             "192.0.0.1",
+            "64:ff9b::a00:1",
+            "2002:a00:1::1",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip}");
         }

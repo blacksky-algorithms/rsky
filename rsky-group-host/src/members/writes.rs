@@ -681,10 +681,7 @@ mod tests {
 
     #[tokio::test]
     async fn failing_token_revocation_keeps_the_member() {
-        let f = Fixture::with_auth(std::sync::Arc::new(
-            crate::members::test_support::RecordingAuth::failing(),
-        ))
-        .await;
+        let f = Fixture::with_auth(crate::members::test_support::failing_auth()).await;
         f.member(ADMIN, &[ADMIN_ROLE, MEMBER_ROLE]).await;
         f.member(MEMBER, &[MEMBER_ROLE]).await;
         assert!(write_members(&f.state, G, ADMIN, vec![delete(MEMBER)])

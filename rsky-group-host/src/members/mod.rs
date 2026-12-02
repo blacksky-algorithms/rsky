@@ -20,8 +20,7 @@ use crate::policy::{actions_for, NS};
 use crate::state::AppState;
 use crate::store::lifecycle::GroupStatus;
 use crate::store::membership::MemberEntry;
-use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, MethodRouter};
 use axum::{Json, Router};
@@ -114,32 +113,6 @@ pub(crate) fn mount<const N: usize>(
         .fold(Router::new(), |router, (name, method)| {
             router.route(&format!("/xrpc/{NS}.{name}"), method)
         })
-}
-
-/// The DID of the account making the request. Every handler resolves its
-/// caller here and nowhere else.
-pub fn extract_actor_did(headers: &HeaderMap) -> ApiResult<String> {
-    let token = headers
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or_else(|| GroupHostError::Unauthorized("bearer token required".into()))?;
-    Ok(verify_bearer(token)?)
-}
-
-#[cfg(test)]
-fn verify_bearer(token: &str) -> crate::Result<String> {
-    match token.starts_with("did:") {
-        true => Ok(token.to_string()),
-        false => Err(GroupHostError::Unauthorized("invalid token".into())),
-    }
-}
-
-#[cfg(not(test))]
-fn verify_bearer(_token: &str) -> crate::Result<String> {
-    Err(GroupHostError::Unauthorized(
-        "token verification is not configured".into(),
-    ))
 }
 
 static TICKER: LazyLock<Mutex<Ticker>> = LazyLock::new(|| Mutex::new(Ticker::new()));
@@ -240,17 +213,6 @@ pub fn member_view(entry: MemberEntry) -> MemberView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
-
-    #[test]
-    fn actor_comes_from_the_bearer_token() {
-        let mut headers = HeaderMap::new();
-        assert_eq!(extract_actor_did(&headers).unwrap_err().status, 401);
-        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer nope"));
-        assert!(extract_actor_did(&headers).is_err());
-        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer did:plc:a"));
-        assert_eq!(extract_actor_did(&headers).unwrap(), "did:plc:a");
-    }
 
     #[test]
     fn tids_increase_and_limits_clamp() {

@@ -2,9 +2,8 @@
 //! domain of its own, and how both resolve.
 
 use super::plc;
-use super::{
-    audit, extract_actor_did, group_detail, require, rotation_key, str_field, ApiError, ApiResult,
-};
+use super::{audit, group_detail, require, rotation_key, str_field, ApiError, ApiResult};
+use crate::auth::Xrpc;
 use crate::policy::GroupAction;
 use crate::state::AppState;
 use axum::extract::{Query, State};
@@ -215,10 +214,11 @@ struct CheckHandleParams {
 
 async fn check_group_handle(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<CheckHandleParams>,
 ) -> ApiResult<Json<Value>> {
-    let actor = extract_actor_did(&headers)?;
+    let actor = xrpc.member(&state, &headers).await?;
     let group = group_detail(&state, &p.group).await?;
     require(&state, &p.group, &actor, GroupAction::ManageSettings).await?;
     let handle = normalize_handle(&p.handle)?;
@@ -261,10 +261,11 @@ pub async fn update_plc(
 
 async fn update_group_handle(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let actor = extract_actor_did(&headers)?;
+    let actor = xrpc.member(&state, &headers).await?;
     let did = str_field(&body, "group")?;
     let group = group_detail(&state, did).await?;
     require(&state, did, &actor, GroupAction::ManageSettings).await?;

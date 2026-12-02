@@ -21,8 +21,6 @@ use axum::Router;
 use rsky_lexicon::org::atgrp::common::ActorView;
 use rsky_lexicon::org::atgrp::moderation::{ModSubjectView, ModerationEventView};
 
-pub use crate::members::extract_actor_did;
-
 pub fn routes() -> Router<AppState> {
     let routes: [(&str, MethodRouter<AppState>); 7] = [
         ("createReport", post(reports::create_report)),

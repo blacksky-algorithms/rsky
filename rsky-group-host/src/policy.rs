@@ -2,6 +2,7 @@
 //! Distinct from per-space access policy, which the space host evaluates.
 
 use crate::error::{GroupHostError, Result};
+use crate::oauth::scopes::Scope;
 use crate::store::lifecycle::GroupStatus;
 use crate::store::{LifecycleStore, MembershipStore, ModerationStore};
 use async_trait::async_trait;
@@ -359,6 +360,40 @@ fn actions_allowing(action: &GroupAction) -> &'static [&'static str] {
     }
 }
 
+/// A role's grant of writes in spaces as a token scope: one naming no
+/// actions lets its holder write records there, as well as read them.
+fn space_grant(held: &str) -> Option<Scope> {
+    let mut scope = Scope::parse(held)?;
+    if scope.resource != "space" || scope.dims.contains_key("manage") {
+        return None;
+    }
+    scope
+        .dims
+        .entry("action".into())
+        .or_insert_with(|| SPACE_WRITES.map(String::from).to_vec());
+    Some(scope)
+}
+
+const SPACE_WRITES: [&str; 4] = ["read", "create", "update", "delete"];
+
+/// The part of each requested space scope that the `held` role grants
+/// allow, as token scopes.
+pub fn space_grants(held: &[String], requested: &[String]) -> Vec<String> {
+    let grants: Vec<Scope> = held.iter().filter_map(|h| space_grant(h)).collect();
+    requested
+        .iter()
+        .filter_map(|r| Scope::parse(r))
+        .filter(|r| r.resource == "space")
+        .flat_map(|r| {
+            grants
+                .iter()
+                .filter_map(move |g| r.intersect(g))
+                .collect::<Vec<_>>()
+        })
+        .map(|s| s.to_string())
+        .collect()
+}
+
 /// Whether a member holding `roles` under `grants` may do `action`.
 pub fn permits(grants: &[Grant], roles: &[String], action: &GroupAction) -> bool {
     let held = held_scopes(grants, roles);
@@ -383,6 +418,14 @@ pub fn permits(grants: &[Grant], roles: &[String], action: &GroupAction) -> bool
 pub fn still_running(expires_at: Option<&str>) -> bool {
     expires_at.is_none_or(|end| {
         chrono::DateTime::parse_from_rfc3339(end).is_ok_and(|end| end > chrono::Utc::now())
+    })
+}
+
+/// Whether a ban ending at `expires_at` still holds; one whose end cannot
+/// be read does.
+pub fn ban_still_running(expires_at: Option<&str>) -> bool {
+    expires_at.is_none_or(|end| {
+        chrono::DateTime::parse_from_rfc3339(end).map_or(true, |end| end > chrono::Utc::now())
     })
 }
 
@@ -463,7 +506,7 @@ impl GroupPolicy for DefaultGroupPolicy {
             .moderation
             .get_ban(group_did, actor_did)
             .await?
-            .is_some_and(|ban| still_running(ban.expires_at.as_deref())))
+            .is_some_and(|ban| ban_still_running(ban.expires_at.as_deref())))
     }
 
     async fn grantable_scopes(
@@ -473,7 +516,16 @@ impl GroupPolicy for DefaultGroupPolicy {
         requested: &[String],
     ) -> Result<Vec<String>> {
         Ok(match self.standing(group_did, actor_did).await? {
-            Ok((grants, roles)) => narrow_scopes(&held_scopes(&grants, &roles), requested),
+            Ok((grants, roles)) => {
+                let held = held_scopes(&grants, &roles);
+                let mut granted = narrow_scopes(&held, requested);
+                for scope in space_grants(&held, requested) {
+                    if !granted.contains(&scope) {
+                        granted.push(scope);
+                    }
+                }
+                granted
+            }
             Err(_) => Vec::new(),
         })
     }
@@ -543,7 +595,7 @@ mod tests {
         let s: Stores = SqliteStores::open_in_memory().unwrap().into();
         let p = DefaultGroupPolicy::new(s.lifecycle, s.membership, s.moderation);
         let err = p.can_read_as_group("g", "a").await.unwrap_err();
-        assert!(matches!(err, GroupHostError::NotImplemented(_)));
+        assert!(matches!(err, GroupHostError::GroupNotFound(_)));
         assert!(!p.is_banned("g", "a").await.unwrap());
         assert!(p.grantable_scopes("g", "a", &[]).await.is_err());
     }
@@ -652,7 +704,7 @@ mod tests {
             p.can_read_as_group("did:plc:nope", ADMIN).await,
             Err(GroupHostError::GroupNotFound(_))
         ));
-        f.deactivate(G);
+        f.deactivate(G).await;
         assert!(matches!(
             p.can_read_as_group(G, ADMIN).await,
             Err(GroupHostError::GroupDeactivated(_))
@@ -677,7 +729,29 @@ mod tests {
             .unwrap();
         assert!(p.is_banned(G, MEMBER).await.unwrap());
         m.put_ban(ban(MEMBER, Some("garbage"))).await.unwrap();
-        assert!(!p.is_banned(G, MEMBER).await.unwrap());
+        assert!(p.is_banned(G, MEMBER).await.unwrap());
+    }
+
+    #[test]
+    fn space_grants_meet_requests_dimension_by_dimension() {
+        let held = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let asked = held(&[
+            "space:at://did:plc:g/space/a.b/c?action=read&action=create",
+            "repo:*",
+        ]);
+        let granted = space_grants(
+            &held(&["space:*?collection=x.y", "space:*?manage=update", "repo:*"]),
+            &asked,
+        );
+        assert_eq!(granted.len(), 1, "{granted:?}");
+        let granted = Scope::parse(&granted[0]).unwrap();
+        let wanted =
+            Scope::parse("space:at://did:plc:g/space/a.b/c?action=create&collection=x.y").unwrap();
+        assert!(granted.covers(&wanted));
+        let other =
+            Scope::parse("space:at://did:plc:g/space/a.b/c?action=create&collection=z").unwrap();
+        assert!(!granted.covers(&other));
+        assert!(space_grants(&held(&["space:*?manage=update"]), &asked).is_empty());
     }
 
     #[tokio::test]

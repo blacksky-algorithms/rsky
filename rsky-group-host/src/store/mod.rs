@@ -6,6 +6,8 @@ pub mod auth;
 pub mod lifecycle;
 pub mod membership;
 pub mod moderation;
+#[cfg(test)]
+pub mod testing;
 
 pub use auth::{AuthStore, SqliteAuthStore};
 pub use lifecycle::{LifecycleStore, SqliteLifecycleStore};
@@ -177,11 +179,6 @@ impl From<SqliteStores> for Stores {
             moderation: s.moderation,
         }
     }
-}
-
-#[cfg(test)]
-pub(crate) fn assert_unimplemented<T: std::fmt::Debug>(r: Result<T>) {
-    assert!(matches!(r, Err(GroupHostError::NotImplemented(_))), "{r:?}");
 }
 
 #[cfg(test)]

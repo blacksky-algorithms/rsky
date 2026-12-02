@@ -1,8 +1,9 @@
 //! `provisionGroup`.
 
 use super::provider::build_provider;
-use super::{dpop_headers, now_secs, request_url, signed_in, OAuthDeps};
+use super::{dpop_headers, now_secs, request_url, OAuthDeps};
 use crate::error::{GroupHostError, Result};
+use crate::lifecycle::handlers::{found_group, unfound_group};
 use crate::state::AppState;
 use async_trait::async_trait;
 use axum::extract::State;
@@ -32,7 +33,7 @@ pub struct ProvisionedGroup {
     pub members: String,
 }
 
-/// Makes groups; the lifecycle side of the host supplies the real one.
+/// Makes groups, and undoes one whose session could not be issued.
 #[async_trait]
 pub trait GroupProvisioner: Send + Sync {
     async fn create_group(
@@ -40,19 +41,36 @@ pub trait GroupProvisioner: Send + Sync {
         state: &AppState,
         request: &NewGroupRequest,
     ) -> Result<ProvisionedGroup>;
+
+    async fn undo_group(&self, state: &AppState, group: &ProvisionedGroup) -> Result<()>;
 }
 
-/// Answers that this host does not make groups.
-pub struct UnavailableProvisioner;
+/// Founds groups as `createGroup` does.
+pub struct LifecycleProvisioner;
 
 #[async_trait]
-impl GroupProvisioner for UnavailableProvisioner {
+impl GroupProvisioner for LifecycleProvisioner {
     async fn create_group(
         &self,
-        _state: &AppState,
-        _request: &NewGroupRequest,
+        state: &AppState,
+        request: &NewGroupRequest,
     ) -> Result<ProvisionedGroup> {
-        Err(GroupHostError::not_implemented(PROVISION_GROUP))
+        let body = serde_json::to_value(&request.input)
+            .map_err(|e| GroupHostError::Internal(format!("encoding the group: {e}")))?;
+        let made = found_group(state, &request.founder, &body)
+            .await
+            .map_err(GroupHostError::from)?;
+        Ok(ProvisionedGroup {
+            did: made.did,
+            meta: made.meta,
+            members: made.members,
+        })
+    }
+
+    async fn undo_group(&self, state: &AppState, group: &ProvisionedGroup) -> Result<()> {
+        unfound_group(state, &group.did)
+            .await
+            .map_err(GroupHostError::from)
     }
 }
 
@@ -90,7 +108,7 @@ pub async fn provision_group(
     headers: HeaderMap,
     Json(input): Json<ProvisionGroupInput>,
 ) -> Result<Response> {
-    let founder = signed_in(&state, &deps, "POST", &headers, PROVISION_GROUP).await?;
+    let founder = crate::auth::member(&state, "POST", &headers, PROVISION_GROUP).await?;
     let provider = build_provider(&state, &deps, true);
     let now = now_secs();
     let nonce = provider.next_dpop_nonce(now);
@@ -146,8 +164,8 @@ pub async fn provision_group(
         };
         return Ok(refused(&OAuthError::InvalidScope(why), nonce));
     }
-    let made = deps
-        .provisioner()
+    let provisioner = deps.provisioner();
+    let made = provisioner
         .create_group(
             &state,
             &NewGroupRequest {
@@ -173,7 +191,12 @@ pub async fn provision_group(
         .await;
     let session = match session {
         Ok(session) => session,
-        Err(e) => return Ok(refused(&e, nonce)),
+        Err(e) => {
+            if let Err(undo) = provisioner.undo_group(&state, &made).await {
+                tracing::error!(group = %made.did, error = %undo, "could not undo a group whose session failed");
+            }
+            return Ok(refused(&e, nonce));
+        }
     };
     tracing::info!(group = %made.did, founder = %founder, client = %client.id, "provisioned a group");
     let output = ProvisionGroupOutput {

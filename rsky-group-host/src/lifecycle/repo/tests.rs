@@ -303,14 +303,10 @@ async fn sync_reads_and_car_integrity() {
         "{}",
         String::from_utf8_lossy(&out)
     );
-    let acting = {
-        use base64::Engine;
-        let claims = json!({ "sub": did, "act": { "sub": FOUNDER } });
-        format!(
-            "Bearer e30.{}.sig",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string())
-        )
-    };
+    let acting = format!(
+        "Bearer {}",
+        crate::test_util::group_token(s, &did, FOUNDER, &ALL_SCOPES).await
+    );
     let req = axum::http::Request::builder()
         .method("POST")
         .uri("/xrpc/com.atproto.repo.uploadBlob")

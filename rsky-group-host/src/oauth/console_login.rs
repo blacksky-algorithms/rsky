@@ -254,7 +254,7 @@ pub async fn login(
     let Some(handle) = q.get("handle").map(|h| h.trim().trim_start_matches('@')) else {
         return Ok(failed(StatusCode::BAD_REQUEST, "say who you are"));
     };
-    let identity = deps.identity(&state);
+    let identity = state.identity.clone();
     let did = if handle.starts_with("did:") {
         Some(handle.to_string())
     } else {

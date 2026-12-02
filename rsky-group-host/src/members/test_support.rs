@@ -1,111 +1,21 @@
 use crate::config::GroupHostConfig;
-use crate::error::{GroupHostError, Result};
+use crate::error::Result;
 use crate::policy::DefaultGroupPolicy;
 use crate::state::AppState;
-use crate::store::auth::{AuthorizationRequest, GroupToken};
-use crate::store::lifecycle::{GroupRecord, GroupSpace, GroupStatus, NewGroup, RecoveryKey};
+use crate::store::lifecycle::{GroupStatus, NewGroup};
 use crate::store::membership::Member;
-use crate::store::{AuthStore, LifecycleStore, Page, SqliteStores, Stores};
+use crate::store::testing::Faulty;
+use crate::store::{AuthStore, SqliteStores, Stores};
 use crate::sync_hook::LocalSyncHook;
+use crate::test_util::{account_key, service_auth, with_test_identity};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
 pub const G: &str = "did:plc:group";
-
-fn unsupported<T>() -> Result<T> {
-    Err(GroupHostError::not_implemented("test lifecycle store"))
-}
-
-#[derive(Default)]
-pub struct FakeLifecycle {
-    groups: Mutex<HashMap<String, GroupRecord>>,
-}
-
-impl FakeLifecycle {
-    pub fn add(&self, did: &str, handle: &str) {
-        let now = rsky_common::now();
-        self.groups.lock().unwrap().insert(
-            did.to_string(),
-            GroupRecord {
-                did: did.into(),
-                handle: handle.into(),
-                status: GroupStatus::Active,
-                created_at: now.clone(),
-                updated_at: now,
-            },
-        );
-    }
-}
-
-pub fn groups_with(dids: &[&str]) -> Arc<FakeLifecycle> {
-    let l = FakeLifecycle::default();
-    for did in dids {
-        l.add(
-            did,
-            &format!("{}.groups.test", did.rsplit(':').next().unwrap()),
-        );
-    }
-    Arc::new(l)
-}
-
-#[async_trait]
-impl LifecycleStore for FakeLifecycle {
-    async fn create_group(&self, _group: NewGroup) -> Result<GroupRecord> {
-        unsupported()
-    }
-    async fn get_group(&self, did: &str) -> Result<Option<GroupRecord>> {
-        Ok(self.groups.lock().unwrap().get(did).cloned())
-    }
-    async fn get_group_by_handle(&self, _handle: &str) -> Result<Option<GroupRecord>> {
-        unsupported()
-    }
-    async fn list_groups(&self, _cursor: Option<&str>, _limit: usize) -> Result<Page<GroupRecord>> {
-        unsupported()
-    }
-    async fn set_status(&self, did: &str, status: GroupStatus) -> Result<()> {
-        if let Some(g) = self.groups.lock().unwrap().get_mut(did) {
-            g.status = status;
-        }
-        Ok(())
-    }
-    async fn update_handle(&self, _did: &str, _handle: &str) -> Result<()> {
-        unsupported()
-    }
-    async fn signing_key(&self, _did: &str) -> Result<Option<Vec<u8>>> {
-        unsupported()
-    }
-    async fn list_recovery_keys(&self, _group_did: &str) -> Result<Vec<RecoveryKey>> {
-        unsupported()
-    }
-    async fn add_recovery_key(&self, _group_did: &str, _key_did: &str) -> Result<RecoveryKey> {
-        unsupported()
-    }
-    async fn remove_recovery_key(&self, _group_did: &str, _key_did: &str) -> Result<bool> {
-        unsupported()
-    }
-    async fn put_space(&self, _space: GroupSpace) -> Result<()> {
-        unsupported()
-    }
-    async fn get_space(
-        &self,
-        _group_did: &str,
-        _space_type: &str,
-        _skey: &str,
-    ) -> Result<Option<GroupSpace>> {
-        unsupported()
-    }
-    async fn list_spaces(&self, _group_did: &str) -> Result<Vec<GroupSpace>> {
-        unsupported()
-    }
-    async fn delete_space(&self, _group_did: &str, _space_type: &str, _skey: &str) -> Result<bool> {
-        unsupported()
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookCall {
@@ -147,115 +57,86 @@ impl LocalSyncHook for RecordingHook {
     }
 }
 
-/// Records `revoke_actor_tokens`; `fail` makes it fail with a storage error.
-#[derive(Default)]
-pub struct RecordingAuth {
-    revoked: Mutex<Vec<(String, String)>>,
-    fail: bool,
-}
+pub type RecordingAuth = Faulty<dyn AuthStore>;
 
-impl RecordingAuth {
-    pub fn failing() -> Self {
-        Self {
-            fail: true,
-            ..Default::default()
-        }
-    }
-
+impl Faulty<dyn AuthStore> {
+    /// Each `(group, actor)` whose tokens were revoked.
     pub fn revoked(&self) -> Vec<(String, String)> {
-        self.revoked.lock().unwrap().clone()
+        self.calls("revoke_actor_tokens")
+            .into_iter()
+            .map(|args| (args[0].clone(), args[1].clone()))
+            .collect()
     }
 }
 
-fn no_auth<T>() -> Result<T> {
-    Err(GroupHostError::not_implemented("test auth store"))
-}
-
-#[async_trait]
-impl AuthStore for RecordingAuth {
-    async fn put_token(&self, _token: GroupToken) -> Result<()> {
-        no_auth()
-    }
-    async fn get_token(&self, _id: &str) -> Result<Option<GroupToken>> {
-        no_auth()
-    }
-    async fn list_tokens(&self, _g: &str, _a: Option<&str>) -> Result<Vec<GroupToken>> {
-        no_auth()
-    }
-    async fn revoke_token(&self, _id: &str) -> Result<bool> {
-        no_auth()
-    }
-    async fn revoke_actor_tokens(&self, group_did: &str, actor_did: &str) -> Result<Vec<String>> {
-        if self.fail {
-            return Err(GroupHostError::Storage("token store down".into()));
-        }
-        self.revoked
-            .lock()
-            .unwrap()
-            .push((group_did.into(), actor_did.into()));
-        Ok(vec![format!("token-{actor_did}")])
-    }
-    async fn put_authorization_request(&self, _r: AuthorizationRequest) -> Result<()> {
-        no_auth()
-    }
-    async fn take_authorization_request(&self, _u: &str) -> Result<Option<AuthorizationRequest>> {
-        no_auth()
-    }
-    async fn consume_jti(&self, _jti: &str, _expires_at: &str) -> Result<bool> {
-        no_auth()
-    }
-    async fn prune_expired(&self, _now: &str) -> Result<u64> {
-        no_auth()
-    }
+/// A token store whose revocations fail.
+pub fn failing_auth() -> Arc<dyn AuthStore> {
+    let sqlite = SqliteStores::open_in_memory().unwrap();
+    Arc::new(Faulty::new(sqlite.auth as Arc<dyn AuthStore>).failing("revoke_actor_tokens"))
 }
 
 pub struct Fixture {
     pub state: AppState,
     pub stores: Stores,
-    pub lifecycle: Arc<FakeLifecycle>,
     pub hook: Arc<RecordingHook>,
     pub auth: Arc<RecordingAuth>,
 }
 
 impl Fixture {
     pub async fn new() -> Self {
-        let auth = Arc::new(RecordingAuth::default());
-        Self::build(auth.clone(), auth)
+        let sqlite = SqliteStores::open_in_memory().unwrap();
+        let auth = Arc::new(Faulty::new(sqlite.auth.clone() as Arc<dyn AuthStore>));
+        Self::build(sqlite, auth.clone(), auth).await
     }
 
     /// Uses `auth_store` in place of the recording one.
     pub async fn with_auth(auth_store: Arc<dyn AuthStore>) -> Self {
-        Self::build(Arc::new(RecordingAuth::default()), auth_store)
+        let sqlite = SqliteStores::open_in_memory().unwrap();
+        let auth = Arc::new(Faulty::new(sqlite.auth.clone() as Arc<dyn AuthStore>));
+        Self::build(sqlite, auth, auth_store).await
     }
 
-    fn build(auth: Arc<RecordingAuth>, auth_store: Arc<dyn AuthStore>) -> Self {
-        let sqlite = SqliteStores::open_in_memory().unwrap();
-        let lifecycle = groups_with(&[G]);
-        let stores = Stores {
-            lifecycle: lifecycle.clone(),
-            auth: auth_store,
-            membership: sqlite.membership,
-            moderation: sqlite.moderation,
-        };
+    async fn build(
+        sqlite: SqliteStores,
+        auth: Arc<RecordingAuth>,
+        auth_store: Arc<dyn AuthStore>,
+    ) -> Self {
+        let mut stores: Stores = sqlite.into();
+        stores.auth = auth_store;
         let policy = Arc::new(DefaultGroupPolicy::new(
             stores.lifecycle.clone(),
             stores.membership.clone(),
             stores.moderation.clone(),
         ));
         let hook = Arc::new(RecordingHook::default());
-        let state = AppState::with_components(
+        let state = with_test_identity(AppState::with_components(
             GroupHostConfig::for_test("groups.test"),
             stores.clone(),
             policy,
             hook.clone(),
-        );
-        Self {
+        ));
+        let f = Self {
             state,
             stores,
-            lifecycle,
             hook,
             auth,
-        }
+        };
+        f.add_group(G, "group.groups.test").await;
+        f
+    }
+
+    /// Hosts the active group `did`.
+    pub async fn add_group(&self, did: &str, handle: &str) {
+        self.stores
+            .lifecycle
+            .create_group(NewGroup {
+                did: did.into(),
+                handle: handle.into(),
+                signing_key: account_key(did).secret().to_vec(),
+                created_by: did.into(),
+            })
+            .await
+            .unwrap();
     }
 
     pub async fn member(&self, did: &str, roles: &[&str]) {
@@ -318,14 +199,12 @@ impl Fixture {
             .unwrap();
     }
 
-    pub fn deactivate(&self, did: &str) {
-        self.lifecycle
-            .groups
-            .lock()
-            .unwrap()
-            .get_mut(did)
-            .unwrap()
-            .status = GroupStatus::Deactivated;
+    pub async fn deactivate(&self, did: &str) {
+        self.stores
+            .lifecycle
+            .set_status(did, GroupStatus::Deactivated)
+            .await
+            .unwrap();
     }
 
     pub async fn call(
@@ -337,7 +216,9 @@ impl Fixture {
     ) -> (StatusCode, serde_json::Value) {
         let mut req = Request::builder().method(method).uri(uri);
         if let Some(actor) = actor {
-            req = req.header("authorization", format!("Bearer {actor}"));
+            let lxm = uri.trim_start_matches("/xrpc/").split('?').next().unwrap();
+            let token = service_auth(&self.state, actor, lxm);
+            req = req.header("authorization", format!("Bearer {token}"));
         }
         let req = match body {
             Some(body) => req

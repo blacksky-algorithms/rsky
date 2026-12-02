@@ -3,7 +3,7 @@
 use super::console_login::console_caller;
 use super::group_tokens::ensure_configures;
 use super::provider::{build_provider, keyed_hash, PolicyScopeNarrower};
-use super::{dpop_headers, now_secs, request_url, scopes, signed_in, xrpc_error, OAuthDeps};
+use super::{dpop_headers, now_secs, request_url, scopes, xrpc_error, OAuthDeps};
 use crate::error::{GroupHostError, Result};
 use crate::policy::{GroupAction, PolicyDecision};
 use crate::state::AppState;
@@ -342,7 +342,7 @@ pub async fn approve_authorization(
     headers: HeaderMap,
     Json(input): Json<ApproveAuthorizationInput>,
 ) -> Result<Json<RedirectOutput>> {
-    let me = signed_in(&state, &deps, "POST", &headers, APPROVE_AUTHORIZATION).await?;
+    let me = crate::auth::member(&state, "POST", &headers, APPROVE_AUTHORIZATION).await?;
     let redirect_url = approve(&state, &deps, &me, &input.request_uri, &input.group).await?;
     Ok(Json(RedirectOutput { redirect_url }))
 }
@@ -353,7 +353,7 @@ pub async fn decline_authorization(
     headers: HeaderMap,
     Json(input): Json<DeclineAuthorizationInput>,
 ) -> Result<Json<RedirectOutput>> {
-    let me = signed_in(&state, &deps, "POST", &headers, DECLINE_AUTHORIZATION).await?;
+    let me = crate::auth::member(&state, "POST", &headers, DECLINE_AUTHORIZATION).await?;
     let redirect_url = decline(&state, &deps, &me, &input.request_uri).await?;
     Ok(Json(RedirectOutput { redirect_url }))
 }
@@ -364,7 +364,7 @@ pub async fn get_authorization(
     headers: HeaderMap,
     Query(params): Query<RequestUriParams>,
 ) -> Result<Json<GetAuthorizationOutput>> {
-    let me = signed_in(&state, &deps, "GET", &headers, GET_AUTHORIZATION).await?;
+    let me = crate::auth::member(&state, "GET", &headers, GET_AUTHORIZATION).await?;
     let request = pending(&state, &params.request_uri).await?;
     let requested = scopes::split(&request.parameters.scope);
     let metadata = deps
@@ -441,7 +441,7 @@ pub async fn list_connected_apps(
     headers: HeaderMap,
     Query(params): Query<GroupParams>,
 ) -> Result<Json<ListConnectedAppsOutput>> {
-    let me = signed_in(&state, &deps, "GET", &headers, LIST_CONNECTED_APPS).await?;
+    let me = crate::auth::member(&state, "GET", &headers, LIST_CONNECTED_APPS).await?;
     ensure_configures(&state, &params.group, &me).await?;
     let fetcher = deps.fetcher();
     let mut apps = Vec::new();
@@ -468,11 +468,10 @@ pub async fn list_connected_apps(
 
 pub async fn revoke_connected_app(
     State(state): State<AppState>,
-    Extension(deps): Extension<OAuthDeps>,
     headers: HeaderMap,
     Json(input): Json<RevokeConnectedAppInput>,
 ) -> Result<Json<Value>> {
-    let me = signed_in(&state, &deps, "POST", &headers, REVOKE_CONNECTED_APP).await?;
+    let me = crate::auth::member(&state, "POST", &headers, REVOKE_CONNECTED_APP).await?;
     ensure_configures(&state, &input.group, &me).await?;
     state
         .auth_store
@@ -488,16 +487,15 @@ pub async fn revoke_connected_app(
 
 pub async fn get_viewer(
     State(state): State<AppState>,
-    Extension(deps): Extension<OAuthDeps>,
     headers: HeaderMap,
 ) -> Result<Json<GetViewerOutput>> {
-    let me = match signed_in(&state, &deps, "GET", &headers, GET_VIEWER).await {
+    let me = match crate::auth::member(&state, "GET", &headers, GET_VIEWER).await {
         Ok(me) => me,
         Err(GroupHostError::Unauthorized(_)) => return Ok(Json(GetViewerOutput::default())),
         Err(e) => return Err(e),
     };
-    let handle = deps
-        .identity(&state)
+    let handle = state
+        .identity
         .resolve_did(&me)
         .await
         .ok()

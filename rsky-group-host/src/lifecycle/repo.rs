@@ -2,9 +2,8 @@
 //! the `com.atproto.sync.*` reads, with commits built as an MST signed by
 //! the group's key.
 
-use super::{
-    active_group, dag_cbor_cid, extract_actor_did, raw_cid, str_field, ApiError, ApiResult, HostKey,
-};
+use super::{active_group, dag_cbor_cid, raw_cid, str_field, ApiError, ApiResult, HostKey};
+use crate::auth::Xrpc;
 use crate::error::{GroupHostError, Result};
 use crate::policy::PolicyDecision;
 use crate::state::AppState;
@@ -292,24 +291,51 @@ pub async fn resolve_repo(state: &AppState, repo: &str) -> Result<GroupDetail> {
     active_group(state, &did).await
 }
 
+/// The member acting as the group `repo` names through a group token that
+/// grants `scopes`, once the policy lets them write each of `collections`.
 async fn writer(
     state: &AppState,
+    xrpc: &Xrpc,
     headers: &HeaderMap,
     repo: &str,
     collections: &[&str],
+    scopes: &[String],
 ) -> Result<(GroupDetail, String)> {
-    let actor = extract_actor_did(headers)?;
+    let caller = xrpc.acting(state, headers).await?;
     let group = resolve_repo(state, repo).await?;
+    if caller.group_did != group.record.did {
+        return Err(GroupHostError::Forbidden(
+            "a token writes only its own group's repo".into(),
+        ));
+    }
+    if let Some(missing) = scopes.iter().find(|s| !caller.has_scope(s)) {
+        return Err(GroupHostError::Forbidden(format!(
+            "the token does not grant {missing}"
+        )));
+    }
     for collection in collections {
         if let PolicyDecision::Deny { reason } = state
             .policy
-            .can_write_as_group(&group.record.did, &actor, collection)
+            .can_write_as_group(&group.record.did, &caller.actor_did, collection)
             .await?
         {
             return Err(GroupHostError::Forbidden(reason));
         }
     }
-    Ok((group, actor))
+    Ok((group, caller.actor_did))
+}
+
+/// What a write does, as a scope names it.
+pub fn write_action(write: &Write) -> &'static str {
+    match (&write.value, write.create) {
+        (None, _) => "delete",
+        (Some(_), true) => "create",
+        (Some(_), false) => "update",
+    }
+}
+
+fn repo_scope(collection: &str, action: &str) -> String {
+    format!("repo:{collection}?action={action}")
 }
 
 fn at_uri(did: &str, collection: &str, rkey: &str) -> String {
@@ -436,12 +462,15 @@ fn commit_view(c: &Committed) -> Value {
 
 async fn create_record(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let collection = str_field(&body, "collection")?;
     check_nsid(collection)?;
-    let (group, actor) = writer(&state, &headers, str_field(&body, "repo")?, &[collection]).await?;
+    let scopes = [repo_scope(collection, "create")];
+    let repo = str_field(&body, "repo")?;
+    let (group, actor) = writer(&state, &xrpc, &headers, repo, &[collection], &scopes).await?;
     let rkey = match body.get("rkey").and_then(Value::as_str) {
         Some(r) => r.to_string(),
         None => next_rev(None)?,
@@ -465,6 +494,7 @@ async fn create_record(
 
 async fn put_record(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
@@ -472,7 +502,9 @@ async fn put_record(
     check_nsid(collection)?;
     let rkey = str_field(&body, "rkey")?;
     check_rkey(rkey)?;
-    let (group, _) = writer(&state, &headers, str_field(&body, "repo")?, &[collection]).await?;
+    let scopes = [repo_scope(collection, "update")];
+    let repo = str_field(&body, "repo")?;
+    let (group, _) = writer(&state, &xrpc, &headers, repo, &[collection], &scopes).await?;
     let record = with_type(
         body.get("record").cloned().unwrap_or(Value::Null),
         collection,
@@ -488,12 +520,15 @@ async fn put_record(
 
 async fn delete_record(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let collection = str_field(&body, "collection")?;
     let rkey = str_field(&body, "rkey")?;
-    let (group, _) = writer(&state, &headers, str_field(&body, "repo")?, &[collection]).await?;
+    let scopes = [repo_scope(collection, "delete")];
+    let repo = str_field(&body, "repo")?;
+    let (group, _) = writer(&state, &xrpc, &headers, repo, &[collection], &scopes).await?;
     let write = Write {
         collection: collection.into(),
         rkey: rkey.into(),
@@ -554,6 +589,7 @@ pub fn write_results(did: &str, writes: &[Write], cids: &[Option<String>]) -> Ve
 
 async fn apply_writes(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
@@ -567,7 +603,12 @@ async fn apply_writes(
         return Err(ApiError::bad("InvalidRequest", "writes is required"));
     }
     let collections: Vec<&str> = writes.iter().map(|w| w.collection.as_str()).collect();
-    let (group, _) = writer(&state, &headers, str_field(&body, "repo")?, &collections).await?;
+    let scopes: Vec<String> = writes
+        .iter()
+        .map(|w| repo_scope(&w.collection, write_action(w)))
+        .collect();
+    let repo = str_field(&body, "repo")?;
+    let (group, _) = writer(&state, &xrpc, &headers, repo, &collections, &scopes).await?;
     let done = commit(&state, &group, writes.clone()).await?;
     Ok(Json(json!({
         "commit": commit_view(&done),
@@ -578,15 +619,6 @@ async fn apply_writes(
 #[derive(Deserialize)]
 struct UploadParams {
     repo: Option<String>,
-}
-
-/// The group a token acts for: its subject, when a member acts as it.
-fn acting_group(headers: &HeaderMap) -> Option<String> {
-    let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let token = auth.split_whitespace().nth(1)?;
-    let claims = super::jwt_claims(token).ok()?;
-    claims.get("act")?;
-    claims["sub"].as_str().map(str::to_string)
 }
 
 pub fn blob_ref(cid: &str, mime: &str, size: usize) -> Value {
@@ -603,19 +635,25 @@ pub fn content_type(headers: &HeaderMap) -> String {
 
 async fn upload_blob(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     Query(p): Query<UploadParams>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
-    let repo = p
-        .repo
-        .or_else(|| acting_group(&headers))
-        .ok_or_else(|| GroupHostError::BadRequest("repo is required".into()))?;
-    let (group, _) = writer(&state, &headers, &repo, &["com.atproto.repo.uploadBlob"]).await?;
+    let mime = content_type(&headers);
+    let repo = match p.repo {
+        Some(repo) => repo,
+        None if crate::auth::presents_group_token(&headers) => {
+            xrpc.acting(&state, &headers).await?.group_did
+        }
+        None => return Err(GroupHostError::BadRequest("repo is required".into()).into()),
+    };
+    let scopes = [format!("blob:{mime}")];
+    let uploading = ["com.atproto.repo.uploadBlob"];
+    let (group, _) = writer(&state, &xrpc, &headers, &repo, &uploading, &scopes).await?;
     if body.len() > MAX_BLOB_BYTES {
         return Err(ApiError::bad("BlobTooLarge", "the blob is too large"));
     }
-    let mime = content_type(&headers);
     let cid = raw_cid(&body);
     state
         .lifecycle_store

@@ -3,7 +3,7 @@
 use super::group_tokens::ensure_configures;
 use super::provider::{build_provider, keyed_hash, PolicyScopeNarrower, APP_PASSWORD_CLIENT};
 use super::OAuthDeps;
-use super::{authorization, now_secs, request_url, signed_in, verify_group_request, xrpc_error};
+use super::{authorization, now_secs, request_url, verify_group_request, xrpc_error};
 use crate::error::{GroupHostError, Result};
 use crate::state::AppState;
 use crate::store::auth::{AppPassword, SessionRotation};
@@ -73,11 +73,10 @@ fn session_scope(privileged: bool) -> String {
 
 pub async fn create_app_password(
     State(state): State<AppState>,
-    Extension(deps): Extension<OAuthDeps>,
     headers: HeaderMap,
     Json(input): Json<CreateAppPasswordInput>,
 ) -> Result<Json<CreateAppPasswordOutput>> {
-    let me = signed_in(&state, &deps, "POST", &headers, CREATE_APP_PASSWORD).await?;
+    let me = crate::auth::member(&state, "POST", &headers, CREATE_APP_PASSWORD).await?;
     ensure_configures(&state, &input.group, &me).await?;
     if !valid_name(&input.name) {
         return Err(GroupHostError::BadRequest(format!(
@@ -127,11 +126,10 @@ pub async fn create_app_password(
 
 pub async fn list_app_passwords(
     State(state): State<AppState>,
-    Extension(deps): Extension<OAuthDeps>,
     headers: HeaderMap,
     Query(params): Query<GroupParams>,
 ) -> Result<Json<ListAppPasswordsOutput>> {
-    let me = signed_in(&state, &deps, "GET", &headers, LIST_APP_PASSWORDS).await?;
+    let me = crate::auth::member(&state, "GET", &headers, LIST_APP_PASSWORDS).await?;
     ensure_configures(&state, &params.group, &me).await?;
     let passwords = state
         .auth_store
@@ -155,11 +153,10 @@ pub async fn list_app_passwords(
 
 pub async fn revoke_app_password(
     State(state): State<AppState>,
-    Extension(deps): Extension<OAuthDeps>,
     headers: HeaderMap,
     Json(input): Json<RevokeAppPasswordInput>,
 ) -> Result<Json<Value>> {
-    let me = signed_in(&state, &deps, "POST", &headers, REVOKE_APP_PASSWORD).await?;
+    let me = crate::auth::member(&state, "POST", &headers, REVOKE_APP_PASSWORD).await?;
     ensure_configures(&state, &input.group, &me).await?;
     if !state
         .auth_store

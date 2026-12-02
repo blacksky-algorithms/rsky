@@ -13,6 +13,11 @@ use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 pub fn router(state: AppState) -> Router {
+    router_with(state, oauth::OAuthDeps::default())
+}
+
+/// The router, with the OAuth routes' collaborators `oauth_deps`.
+pub fn router_with(state: AppState, oauth_deps: oauth::OAuthDeps) -> Router {
     let space_host = state
         .space_host_state
         .clone()
@@ -21,7 +26,7 @@ pub fn router(state: AppState) -> Router {
         .route("/xrpc/_health", get(health))
         .merge(lifecycle::routes())
         .merge(spaces::routes())
-        .merge(oauth::routes())
+        .merge(oauth::routes_with(oauth_deps))
         .merge(members::routes())
         .merge(moderation::routes())
         .with_state(state)

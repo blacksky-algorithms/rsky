@@ -7,9 +7,10 @@ use super::identity::{name_taken, normalize_handle};
 use super::outbound;
 use super::repo::{initial_commit, next_rev, Write};
 use super::{
-    audit, did_rkey, extract_actor_did, group_detail, plc, random_token, require, str_field,
-    timestamp_in, ApiError, ApiResult, HostKey, KemKey, NS,
+    audit, did_rkey, group_detail, plc, random_token, require, str_field, timestamp_in, ApiError,
+    ApiResult, HostKey, KemKey, NS,
 };
+use crate::auth::Xrpc;
 use crate::policy::GroupAction;
 use crate::spaces::{self, Hosted};
 use crate::state::AppState;
@@ -121,10 +122,11 @@ pub fn space_from_meta(
 
 async fn migrate_prepare(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let actor = extract_actor_did(&headers)?;
+    let actor = xrpc.member(&state, &headers).await?;
     let group = group_detail(&state, str_field(&body, "group")?).await?;
     let did = group.record.did.clone();
     require(&state, &did, &actor, GroupAction::ManageLifecycle).await?;
@@ -439,10 +441,11 @@ pub fn recommended_creds(
 
 async fn migrate_receive(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let actor = extract_actor_did(&headers)?;
+    let actor = xrpc.member(&state, &headers).await?;
     let did = str_field(&body, "did")?.to_string();
     if state
         .lifecycle_store
@@ -594,10 +597,11 @@ async fn migrate_receive(
 
 async fn migrate_complete(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let actor = extract_actor_did(&headers)?;
+    let actor = xrpc.member(&state, &headers).await?;
     let group = group_detail(&state, str_field(&body, "group")?).await?;
     let did = group.record.did.clone();
     require(&state, &did, &actor, GroupAction::ManageLifecycle).await?;
@@ -678,10 +682,11 @@ pub async fn activate_arrived(state: &AppState, did: &str) -> ApiResult<usize> {
 
 async fn migrate_activate(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let actor = extract_actor_did(&headers)?;
+    let actor = xrpc.member(&state, &headers).await?;
     let did = str_field(&body, "did")?;
     let job_id = format!("{MIGRATE_IN}:{did}");
     let job = state

@@ -2,9 +2,8 @@
 //! host signs on a group's behalf.
 
 use super::identity::update_plc;
-use super::{
-    audit, extract_actor_did, group_detail, require, rotation_key, str_field, ApiError, ApiResult,
-};
+use super::{audit, group_detail, require, rotation_key, str_field, ApiError, ApiResult};
+use crate::auth::Xrpc;
 use crate::policy::GroupAction;
 use crate::state::AppState;
 use crate::store::lifecycle::GroupDetail;
@@ -43,10 +42,11 @@ pub fn max_keys(state: &AppState) -> usize {
 
 async fn steward(
     state: &AppState,
+    xrpc: &Xrpc,
     headers: &HeaderMap,
     group: &str,
 ) -> ApiResult<(GroupDetail, String)> {
-    let actor = extract_actor_did(headers)?;
+    let actor = xrpc.member(state, headers).await?;
     let detail = group_detail(state, group).await?;
     require(state, group, &actor, GroupAction::ManageRecoveryKeys).await?;
     Ok((detail, actor))
@@ -77,13 +77,29 @@ pub async fn steward_keys(state: &AppState, group: &GroupDetail) -> ApiResult<Ve
             .collect());
     }
     let host = rotation_key(group)?.did_key();
-    let op = super::plc::last_op(state, &group.record.did).await?;
+    Ok(current_rotation_keys(state, group)
+        .await?
+        .into_iter()
+        .filter(|k| *k != host)
+        .collect())
+}
+
+/// The rotation keys of the group's latest operation: the directory's, or
+/// the one kept here when identities stay on this host.
+async fn current_rotation_keys(state: &AppState, group: &GroupDetail) -> ApiResult<Vec<String>> {
+    let op = match state.config.plc_url == super::plc::LOCAL_PLC {
+        true => group
+            .plc_op
+            .as_deref()
+            .and_then(|op| serde_json::from_str::<Value>(op).ok())
+            .unwrap_or_default(),
+        false => super::plc::last_op(state, &group.record.did).await?,
+    };
     Ok(op["rotationKeys"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .filter(|k| *k != host)
         .map(str::to_string)
         .collect())
 }
@@ -97,10 +113,11 @@ async fn rotation_keys(state: &AppState, group: &GroupDetail) -> ApiResult<Vec<S
 
 async fn add_recovery_key(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let (group, actor) = steward(&state, &headers, str_field(&body, "group")?).await?;
+    let (group, actor) = steward(&state, &xrpc, &headers, str_field(&body, "group")?).await?;
     let did = &group.record.did;
     let key = str_field(&body, "key")?;
     check_did_key(key)?;
@@ -142,10 +159,11 @@ async fn add_recovery_key(
 
 async fn remove_recovery_key(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let (group, actor) = steward(&state, &headers, str_field(&body, "group")?).await?;
+    let (group, actor) = steward(&state, &xrpc, &headers, str_field(&body, "group")?).await?;
     let did = &group.record.did;
     let key = str_field(&body, "key")?;
     if key == rotation_key(&group)?.did_key() {
@@ -183,32 +201,30 @@ struct GroupParams {
 
 async fn list_recovery_keys(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<GroupParams>,
 ) -> ApiResult<Json<Value>> {
-    let (group, _) = steward(&state, &headers, &p.group).await?;
+    let (group, _) = steward(&state, &xrpc, &headers, &p.group).await?;
     let host = rotation_key(&group)?.did_key();
-    let on_plc: Vec<String> = group
-        .plc_op
-        .as_deref()
-        .and_then(|op| serde_json::from_str::<Value>(op).ok())
-        .and_then(|op| serde_json::from_value(op["rotationKeys"].clone()).ok())
-        .unwrap_or_default();
-    let mut keys: Vec<Value> = state
+    let details = state
         .lifecycle_store
         .list_recovery_key_details(&group.record.did)
+        .await?;
+    let mut keys: Vec<Value> = steward_keys(&state, &group)
         .await?
         .into_iter()
-        .map(|k| {
-            json!({
-                "key": k.key.key_did,
-                "holder": "steward",
-                "addedBy": k.added_by,
-                "addedAt": k.key.added_at,
-            })
+        .map(|key| {
+            let detail = details.iter().find(|d| d.key.key_did == key);
+            let mut view = json!({ "key": key, "holder": "steward" });
+            if let Some(d) = detail {
+                view["addedBy"] = json!(d.added_by);
+                view["addedAt"] = json!(d.key.added_at);
+            }
+            view
         })
         .collect();
-    let host_holds = on_plc.contains(&host);
+    let host_holds = current_rotation_keys(&state, &group).await?.contains(&host);
     if host_holds {
         keys.push(json!({ "key": host, "holder": "host" }));
     }
@@ -370,6 +386,30 @@ mod tests {
                 .len(),
             3
         );
+    }
+
+    #[tokio::test]
+    async fn listed_keys_are_the_directorys() {
+        let plc = MockPlc::default();
+        let url = plc.serve().await;
+        let h = harness_with(config("groups.test", &url));
+        let did = create_group(&h.state, "riders").await;
+        let outside = HostKey::generate().did_key();
+        let mut op = plc.last(&did).unwrap();
+        let host = op["rotationKeys"][0].clone();
+        op["rotationKeys"] = json!([outside, host]);
+        plc.ops.lock().unwrap().get_mut(&did).unwrap().push(op);
+        let list = format!("/xrpc/org.atgrp.internal.listRecoveryKeys?group={did}");
+        let (status, out) = send(&h.state, "GET", &list, Some(FOUNDER), None).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        assert_eq!(
+            out["keys"],
+            json!([
+                { "key": outside, "holder": "steward" },
+                { "key": host, "holder": "host" },
+            ])
+        );
+        assert_eq!(out["hostHolds"], true);
     }
 
     #[tokio::test]

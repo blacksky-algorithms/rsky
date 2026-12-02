@@ -3,14 +3,15 @@
 //! policy, so long as the one who wrote it may still invite.
 
 use super::{
-    actor_view, ensure_active_group, extract_actor_did, future_datetime, member_roles, next_tid,
-    page_limit, require, ApiError, ApiResult,
+    actor_view, ensure_active_group, future_datetime, member_roles, next_tid, page_limit, require,
+    ApiError, ApiResult,
 };
+use crate::auth::Xrpc;
 use crate::policy::{actions_for, NS};
 use crate::state::AppState;
 use crate::store::membership::Invite;
 use axum::extract::{Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use rsky_lexicon::org::atgrp::common::{EmptyOutput, GroupInput, GroupPageParams, GroupViewBasic};
 use rsky_lexicon::org::atgrp::membership::{
@@ -44,10 +45,13 @@ fn view(invite: Invite) -> InviteView {
     }
 }
 
-/// Whether `inviter` may still invite to the group.
+/// Whether `inviter` may still invite to the group: one no longer in it,
+/// or banned, may not; any other failure is the caller's.
 async fn still_invites(state: &AppState, group_did: &str, inviter: &str) -> ApiResult<bool> {
-    let Ok(roles) = member_roles(state, group_did, inviter).await else {
-        return Ok(false);
+    let roles = match member_roles(state, group_did, inviter).await {
+        Ok(roles) => roles,
+        Err(e) if e.status == StatusCode::FORBIDDEN => return Ok(false),
+        Err(e) => return Err(e),
     };
     let grants = state.membership_store.grants(group_did).await?;
     Ok(actions_for(&grants, &roles).contains("invite"))
@@ -146,10 +150,11 @@ pub async fn take_back_invite(
 
 pub async fn list_invites(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<GroupPageParams>,
 ) -> ApiResult<Json<ListInvitesOutput>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     require(&state, &p.group, &me, "invite").await?;
     let page = state
         .membership_store
@@ -177,10 +182,11 @@ pub async fn list_invites(
 
 pub async fn get_actor_invites(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<GetActorInvitesParams>,
 ) -> ApiResult<Json<GetActorInvitesOutput>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     let mut invites = Vec::new();
     for invite in state.membership_store.invites_to(&me).await? {
         if p.group.as_ref().is_some_and(|g| *g != invite.group_did) {
@@ -214,10 +220,11 @@ pub async fn get_actor_invites(
 /// again.
 pub async fn decline_invite(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(input): Json<GroupInput>,
 ) -> ApiResult<Json<EmptyOutput>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     ensure_active_group(&state, &input.group).await?;
     match state
         .membership_store
@@ -235,7 +242,6 @@ mod tests {
     use crate::members::test_support::{Fixture, G};
     use crate::members::writes::{write_members, MemberWrite};
     use crate::store::membership::{ADMIN_ROLE, MEMBER_ROLE};
-    use axum::http::StatusCode;
     use serde_json::json;
 
     const ADMIN: &str = "did:plc:admin";
@@ -257,6 +263,24 @@ mod tests {
             expires_at: expires_at.map(String::from),
             created_at: rsky_common::now(),
         }
+    }
+
+    #[tokio::test]
+    async fn store_failures_keep_the_invite() {
+        use crate::store::testing::Faulty;
+        use crate::store::MembershipStore;
+        let mut f = fixture().await;
+        write_invite(&f.state, G, ADMIN, ALICE, record(None))
+            .await
+            .unwrap();
+        let healthy = f.state.membership_store.clone();
+        let failing: Faulty<dyn MembershipStore> =
+            Faulty::new(healthy.clone()).failing("get_member");
+        f.state.membership_store = std::sync::Arc::new(failing);
+        let err = waiting_invite(&f.state, G, ALICE).await.unwrap_err();
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        f.state.membership_store = healthy;
+        assert!(waiting_invite(&f.state, G, ALICE).await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -416,7 +440,7 @@ mod tests {
     #[tokio::test]
     async fn listing_seeing_and_declining() {
         let f = fixture().await;
-        f.lifecycle.add("did:plc:off", "off.test");
+        f.add_group("did:plc:off", "off.test").await;
         f.member_of("did:plc:off", ADMIN, &[ADMIN_ROLE, MEMBER_ROLE])
             .await;
         write_invite(&f.state, G, MODERATOR, ALICE, record(None))
@@ -428,7 +452,7 @@ mod tests {
         write_invite(&f.state, "did:plc:off", ADMIN, ALICE, record(None))
             .await
             .unwrap();
-        f.deactivate("did:plc:off");
+        f.deactivate("did:plc:off").await;
 
         let list = format!("/xrpc/org.atgrp.internal.listInvites?group={G}&limit=1");
         let (_, page) = f.get(&list, MODERATOR).await;

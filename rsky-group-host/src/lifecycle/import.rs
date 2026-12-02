@@ -7,9 +7,10 @@ use super::identity::{domain_did, name_taken, normalize_handle};
 use super::migration::{arriving_address, recommended_creds};
 use super::repo::{initial_commit, next_rev, Write};
 use super::{
-    audit, extract_actor_did, members_space, meta_space, outbound, plc, str_field, ApiError,
-    ApiResult, HostKey, KemKey,
+    audit, members_space, meta_space, outbound, plc, str_field, ApiError, ApiResult, HostKey,
+    KemKey,
 };
+use crate::auth::Xrpc;
 use crate::spaces;
 use crate::state::AppState;
 use crate::store::lifecycle::{
@@ -341,6 +342,7 @@ async fn stage(
 
 async fn import_account(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
@@ -352,7 +354,10 @@ async fn import_account(
     let acct = account(&state, &did).await?;
     let key = plc::doc_key(&acct.doc, "atproto").unwrap_or_default();
     super::verify_service_jwt(jwt, &key, &state.config.service_did, IMPORT_LXM)?;
-    let steward = extract_actor_did(&headers).unwrap_or_else(|_| did.clone());
+    let steward = xrpc
+        .optional_member(&state, &headers)
+        .await?
+        .unwrap_or_else(|| did.clone());
     Ok(Json(
         stage(&state, &acct, &steward, body["address"].as_str(), IMPORT).await?,
     ))
@@ -377,11 +382,12 @@ struct SpaceParams {
 
 async fn import_account_space(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<SpaceParams>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
-    let actor = extract_actor_did(&headers)?;
+    let actor = xrpc.member(&state, &headers).await?;
     staged(&state, &p.did, &actor).await?;
     let group = state
         .lifecycle_store
@@ -503,10 +509,11 @@ async fn finish(state: &AppState, job: &MigrationJob, op: &Value) -> ApiResult<V
 
 async fn complete_import(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let actor = extract_actor_did(&headers)?;
+    let actor = xrpc.member(&state, &headers).await?;
     let job = staged(&state, str_field(&body, "did")?, &actor).await?;
     Ok(Json(finish(&state, &job, &body["operation"]).await?))
 }
@@ -569,10 +576,11 @@ async fn as_account(pds: &str, session: &str, nsid: &str, body: &Value) -> ApiRe
 
 async fn start_account_move(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<MoveBody>,
 ) -> ApiResult<Json<Value>> {
-    let did = extract_actor_did(&headers)?;
+    let did = xrpc.member(&state, &headers).await?;
     let session = move_session(&state, &did).await?;
     let acct = account(&state, &did).await?;
     let staged = stage(&state, &acct, &did, body.address.as_deref(), "account_move").await?;
@@ -588,10 +596,11 @@ async fn start_account_move(
 
 async fn finish_account_move(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let did = extract_actor_did(&headers)?;
+    let did = xrpc.member(&state, &headers).await?;
     let job = staged(&state, &did, &did)
         .await
         .map_err(|_| ApiError::bad("NotStarted", "the move is not started (startAccountMove)"))?;
@@ -618,9 +627,10 @@ async fn finish_account_move(
 
 async fn cancel_account_move(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    let did = extract_actor_did(&headers)?;
+    let did = xrpc.member(&state, &headers).await?;
     if let Ok(job) = staged(&state, &did, &did).await {
         state.lifecycle_store.delete_job(&job.id).await?;
         let pending = state
@@ -641,9 +651,10 @@ async fn cancel_account_move(
 
 async fn get_account_move(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    let did = extract_actor_did(&headers)?;
+    let did = xrpc.member(&state, &headers).await?;
     let started = staged(&state, &did, &did).await.is_ok();
     let acct = account(&state, &did).await?;
     Ok(Json(json!({

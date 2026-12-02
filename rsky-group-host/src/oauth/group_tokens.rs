@@ -1,7 +1,7 @@
 //! `getGroupAuth`, `listGroupTokens`, and `revokeGroupToken`.
 
 use super::provider::{build_provider, PolicyScopeNarrower, GROUP_AUTH_CLIENT};
-use super::{dpop_headers, now_secs, request_url, scopes, signed_in, xrpc_error, OAuthDeps};
+use super::{dpop_headers, now_secs, request_url, scopes, xrpc_error, OAuthDeps};
 use crate::error::{GroupHostError, Result};
 use crate::policy::{GroupAction, PolicyDecision};
 use crate::state::AppState;
@@ -60,7 +60,7 @@ pub async fn get_group_auth(
     headers: HeaderMap,
     Json(input): Json<GetGroupAuthInput>,
 ) -> Result<Json<GetGroupAuthOutput>> {
-    let actor = signed_in(&state, &deps, "POST", &headers, GET_GROUP_AUTH).await?;
+    let actor = crate::auth::member(&state, "POST", &headers, GET_GROUP_AUTH).await?;
     if space_authority(&input.space) != Some(input.group.as_str()) {
         return Err(GroupHostError::BadRequest(
             "not one of this group's spaces".into(),
@@ -145,11 +145,10 @@ pub async fn ensure_configures(state: &AppState, group_did: &str, actor_did: &st
 
 pub async fn list_group_tokens(
     State(state): State<AppState>,
-    Extension(deps): Extension<OAuthDeps>,
     headers: HeaderMap,
     Query(params): Query<GroupParams>,
 ) -> Result<Json<ListGroupTokensOutput>> {
-    let me = signed_in(&state, &deps, "GET", &headers, LIST_GROUP_TOKENS).await?;
+    let me = crate::auth::member(&state, "GET", &headers, LIST_GROUP_TOKENS).await?;
     ensure_configures(&state, &params.group, &me).await?;
     let sessions = state
         .auth_store
@@ -180,11 +179,10 @@ pub async fn list_group_tokens(
 
 pub async fn revoke_group_token(
     State(state): State<AppState>,
-    Extension(deps): Extension<OAuthDeps>,
     headers: HeaderMap,
     Json(input): Json<RevokeGroupTokenInput>,
 ) -> Result<Json<Value>> {
-    let me = signed_in(&state, &deps, "POST", &headers, REVOKE_GROUP_TOKEN).await?;
+    let me = crate::auth::member(&state, "POST", &headers, REVOKE_GROUP_TOKEN).await?;
     ensure_configures(&state, &input.group, &me).await?;
     let token = state.auth_store.get_token(&input.token_id).await?;
     if !token.is_some_and(|t| t.group_did == input.group && t.revoked_at.is_none()) {

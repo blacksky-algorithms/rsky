@@ -1,21 +1,23 @@
 //! Group-scoped permissioned spaces: the group as their authority, and the
 //! group's own repo in each.
 
+pub mod control;
 pub mod credential;
+pub mod mac;
 pub mod repo;
 pub mod wire_compat;
 
+use crate::auth::Xrpc;
 use crate::error::GroupHostError;
-use crate::lifecycle::repo::{next_rev, parse_writes, write_results};
-use crate::lifecycle::{
-    active_group, audit, extract_actor_did, str_field, ApiError, ApiResult, HostKey,
-};
+use crate::lifecycle::repo::{next_rev, parse_writes, write_action, write_results};
+use crate::lifecycle::{active_group, audit, str_field, ApiError, ApiResult, HostKey};
+use crate::oauth::VerifiedGroupCaller;
 use crate::policy::{GroupAction, PolicyDecision};
 use crate::state::AppState;
 use crate::store::lifecycle::{GroupDetail, GroupSpace, SpaceDetail, StoredRecord};
 use axum::body::{Body, Bytes};
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, Method, Request, StatusCode};
+use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -129,27 +131,105 @@ fn deny(decision: PolicyDecision) -> ApiResult<()> {
     }
 }
 
-/// Reads are open for a `publicRead` space, otherwise for who may read the group.
-pub async fn require_read(state: &AppState, space: &Hosted, headers: &HeaderMap) -> ApiResult<()> {
+/// Reads are open for a `publicRead` space, otherwise for who may read the
+/// group: a member by their own credentials, or by a group token for it.
+/// True when the read is made with a space credential.
+pub async fn require_read(
+    state: &AppState,
+    xrpc: &Xrpc,
+    space: &Hosted,
+    headers: &HeaderMap,
+) -> ApiResult<bool> {
     if credential::presented(state, space, headers, space.did()).await? {
-        return Ok(());
+        return Ok(true);
     }
     if space.public_read() {
-        return Ok(());
+        return Ok(false);
     }
-    let actor = extract_actor_did(headers)?;
-    deny(state.policy.can_read_as_group(space.did(), &actor).await?)
+    let (actor, token) = xrpc.any(state, headers).await?;
+    if let Some(token) = token {
+        for_space(&token, space, "read")?;
+    }
+    deny(state.policy.can_read_as_group(space.did(), &actor).await?)?;
+    Ok(false)
 }
 
-async fn require_manage(state: &AppState, group: &str, headers: &HeaderMap) -> ApiResult<String> {
-    let actor = extract_actor_did(headers)?;
+/// The MAC a credentialed read must answer with, for `profile`.
+fn mac_for(
+    space: &Hosted,
+    headers: &HeaderMap,
+    credentialed: bool,
+    profile: &'static str,
+) -> ApiResult<Option<mac::MacRequest>> {
+    if !credentialed {
+        return Ok(None);
+    }
+    let kem = space.group.kem_key.as_deref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalServerError",
+            "the group has no KEM key",
+        )
+    })?;
+    mac::requested(headers, profile, kem).map(Some)
+}
+
+/// Fails unless a group token is for `space`'s group and grants `action`
+/// in it, on `collection` when one is named.
+fn token_grants(
+    token: &VerifiedGroupCaller,
+    space: &Hosted,
+    action: &str,
+    collection: Option<&str>,
+) -> ApiResult<()> {
+    if token.group_did != space.did() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "NotAuthorized",
+            "the token is for another group",
+        ));
+    }
+    let mut wanted = format!("space:{}?action={action}", space.uri());
+    if let Some(collection) = collection {
+        wanted.push_str(&format!("&collection={collection}"));
+    }
+    if !token.has_scope(&wanted) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "NotAuthorized",
+            format!("the token does not grant {wanted}"),
+        ));
+    }
+    Ok(())
+}
+
+fn for_space(token: &VerifiedGroupCaller, space: &Hosted, action: &str) -> ApiResult<()> {
+    token_grants(token, space, action, None)
+}
+
+/// The member acting as `group` through a group token, once they may manage
+/// its spaces.
+async fn require_manage(
+    state: &AppState,
+    xrpc: &Xrpc,
+    group: &str,
+    headers: &HeaderMap,
+) -> ApiResult<String> {
+    let caller = xrpc.acting(state, headers).await?;
+    if caller.group_did != group {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "NotAuthorized",
+            "the token is for another group",
+        ));
+    }
     deny(
         state
             .policy
-            .can_perform_action(group, &actor, &GroupAction::ManageSpaces)
+            .can_perform_action(group, &caller.actor_did, &GroupAction::ManageSpaces)
             .await?,
     )?;
-    Ok(actor)
+    Ok(caller.actor_did)
 }
 
 /// Hands the request to the mounted space host, if there is one.
@@ -186,29 +266,31 @@ fn validate_policy(policy: &Value) -> ApiResult<()> {
     }
 }
 
-/// The group a request acts for: `group` in its body, else the token's subject.
-fn group_of(body: &Value, headers: &HeaderMap) -> ApiResult<String> {
+/// The group a request acts for: `group` in its body, else the token's.
+async fn group_of(
+    state: &AppState,
+    xrpc: &Xrpc,
+    body: &Value,
+    headers: &HeaderMap,
+) -> ApiResult<String> {
     if let Some(g) = body["group"].as_str() {
         return Ok(g.to_string());
     }
-    let auth = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|a| a.split_whitespace().nth(1))
-        .and_then(|t| crate::lifecycle::jwt_claims(t).ok());
-    auth.filter(|c| c.get("act").is_some())
-        .and_then(|c| c["sub"].as_str().map(str::to_string))
-        .ok_or_else(|| ApiError::bad("InvalidRequest", "group is required"))
+    if !crate::auth::presents_group_token(headers) {
+        return Err(ApiError::bad("InvalidRequest", "group is required"));
+    }
+    Ok(xrpc.acting(state, headers).await?.group_did)
 }
 
 async fn create_space(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let group = group_of(&body, &headers)?;
+    let group = group_of(&state, &xrpc, &body, &headers).await?;
     let detail = active_group(&state, &group).await?;
-    let actor = require_manage(&state, &group, &headers).await?;
+    let actor = require_manage(&state, &xrpc, &group, &headers).await?;
     let space_type = str_field(&body, "spaceType")?;
     rsky_syntax::nsid::ensure_valid_nsid(space_type)
         .map_err(|_| ApiError::bad("InvalidRequest", "spaceType is not an NSID"))?;
@@ -259,11 +341,12 @@ async fn create_space(
 
 async fn update_space(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let space = hosted(&state, str_field(&body, "space")?).await?;
-    let actor = require_manage(&state, space.did(), &headers).await?;
+    let actor = require_manage(&state, &xrpc, space.did(), &headers).await?;
     let policy = body.get("policy").cloned().unwrap_or(Value::Null);
     validate_policy(&policy)?;
     let mut detail = space.detail.clone();
@@ -282,11 +365,12 @@ async fn update_space(
 
 async fn delete_space(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let space = hosted(&state, str_field(&body, "space")?).await?;
-    let actor = require_manage(&state, space.did(), &headers).await?;
+    let actor = require_manage(&state, &xrpc, space.did(), &headers).await?;
     state
         .lifecycle_store
         .delete_space(space.did(), &space.id.space_type, &space.id.skey)
@@ -304,6 +388,7 @@ async fn delete_space(
 
 async fn get_space(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     req: Request<Body>,
 ) -> ApiResult<Response> {
@@ -319,7 +404,7 @@ async fn get_space(
         };
     };
     active_group(&state, space.did()).await?;
-    require_read(&state, &space, &headers).await?;
+    require_read(&state, &xrpc, &space, &headers).await?;
     let uri = space.uri();
     Ok(Json(json!({ "space": uri, "uri": uri, "policy": space.policy() })).into_response())
 }
@@ -373,23 +458,28 @@ pub async fn commit_space(
     Ok((rev, cids))
 }
 
+/// The hosted space a body names, once a group token for it grants each of
+/// `writes` (collection and action) and the policy lets its member write
+/// there.
 async fn writable(
     state: &AppState,
+    xrpc: &Xrpc,
     headers: &HeaderMap,
     body: &Value,
-    collections: &[&str],
-) -> ApiResult<Hosted> {
-    let actor = extract_actor_did(headers)?;
+    writes: &[(&str, &str)],
+) -> ApiResult<(Hosted, String)> {
+    let caller = xrpc.acting(state, headers).await?;
     let space = hosted(state, str_field(body, "space")?).await?;
-    for collection in collections {
+    for (collection, action) in writes {
+        token_grants(&caller, &space, action, Some(collection))?;
         deny(
             state
                 .policy
-                .can_write_as_group(space.did(), &actor, collection)
+                .can_write_as_group(space.did(), &caller.actor_did, collection)
                 .await?,
         )?;
     }
-    Ok(space)
+    Ok((space, caller.actor_did))
 }
 
 fn record_value(body: &Value, collection: &str) -> ApiResult<Value> {
@@ -403,6 +493,7 @@ fn record_value(body: &Value, collection: &str) -> ApiResult<Value> {
 
 async fn write_one(
     state: &AppState,
+    xrpc: &Xrpc,
     headers: &HeaderMap,
     body: &Value,
     create: bool,
@@ -410,7 +501,8 @@ async fn write_one(
     let collection = str_field(body, "collection")?;
     rsky_syntax::nsid::ensure_valid_nsid(collection)
         .map_err(|_| ApiError::bad("InvalidRequest", "collection is not an NSID"))?;
-    let space = writable(state, headers, body, &[collection]).await?;
+    let action = if create { "create" } else { "update" };
+    let (space, actor) = writable(state, xrpc, headers, body, &[(collection, action)]).await?;
     let rkey = match body["rkey"].as_str() {
         Some(r) => r.to_string(),
         None if create => next_rev(None)?,
@@ -419,13 +511,9 @@ async fn write_one(
     rsky_syntax::record_key::ensure_valid_record_key(rkey.as_str())
         .map_err(|_| ApiError::bad("InvalidRequest", "rkey is not a record key"))?;
     let value = record_value(body, collection)?;
-    let (rev, cids) = commit_space(
-        state,
-        &space,
-        &[(collection.to_string(), rkey.clone(), Some(value))],
-        &[create],
-    )
-    .await?;
+    let writes = [(collection.to_string(), rkey.clone(), Some(value))];
+    control::enact(state, &space, &actor, &writes).await?;
+    let (rev, cids) = commit_space(state, &space, &writes, &[create]).await?;
     Ok(Json(json!({
         "uri": space.id.record_uri(space.did(), collection, &rkey),
         "cid": cids[0],
@@ -435,40 +523,41 @@ async fn write_one(
 
 async fn create_record(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    write_one(&state, &headers, &body, true).await
+    write_one(&state, &xrpc, &headers, &body, true).await
 }
 
 async fn put_record(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    write_one(&state, &headers, &body, false).await
+    write_one(&state, &xrpc, &headers, &body, false).await
 }
 
 async fn delete_record(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let collection = str_field(&body, "collection")?;
     let rkey = str_field(&body, "rkey")?;
-    let space = writable(&state, &headers, &body, &[collection]).await?;
-    let (rev, _) = commit_space(
-        &state,
-        &space,
-        &[(collection.to_string(), rkey.to_string(), None)],
-        &[false],
-    )
-    .await?;
+    let (space, actor) =
+        writable(&state, &xrpc, &headers, &body, &[(collection, "delete")]).await?;
+    let writes = [(collection.to_string(), rkey.to_string(), None)];
+    control::enact(&state, &space, &actor, &writes).await?;
+    let (rev, _) = commit_space(&state, &space, &writes, &[false]).await?;
     Ok(Json(json!({ "commit": { "rev": rev } })))
 }
 
 async fn apply_writes(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
@@ -481,12 +570,16 @@ async fn apply_writes(
     if writes.is_empty() {
         return Err(ApiError::bad("InvalidRequest", "writes is required"));
     }
-    let collections: Vec<&str> = writes.iter().map(|w| w.collection.as_str()).collect();
-    let space = writable(&state, &headers, &body, &collections).await?;
-    let tuples: Vec<(String, String, Option<Value>)> = writes
+    let wanted: Vec<(&str, &str)> = writes
+        .iter()
+        .map(|w| (w.collection.as_str(), write_action(w)))
+        .collect();
+    let (space, actor) = writable(&state, &xrpc, &headers, &body, &wanted).await?;
+    let tuples: Vec<control::SpaceWrite> = writes
         .iter()
         .map(|w| (w.collection.clone(), w.rkey.clone(), w.value.clone()))
         .collect();
+    control::enact(&state, &space, &actor, &tuples).await?;
     let creates: Vec<bool> = writes.iter().map(|w| w.create).collect();
     let (rev, cids) = commit_space(&state, &space, &tuples, &creates).await?;
     let mut results = write_results(space.did(), &writes, &cids);
@@ -509,19 +602,20 @@ struct RepoParams {
 /// A readable hosted space and the group's repo in it.
 async fn readable(
     state: &AppState,
+    xrpc: &Xrpc,
     headers: &HeaderMap,
     space: &str,
     repo: &str,
-) -> ApiResult<Hosted> {
+) -> ApiResult<(Hosted, bool)> {
     let space = hosted(state, space).await?;
-    require_read(state, &space, headers).await?;
+    let credentialed = require_read(state, xrpc, &space, headers).await?;
     if repo != space.did() {
         return Err(ApiError::not_found(
             "RepoNotFound",
             format!("{repo} keeps no repo here"),
         ));
     }
-    Ok(space)
+    Ok((space, credentialed))
 }
 
 fn parse_value(r: &StoredRecord) -> ApiResult<Value> {
@@ -539,10 +633,12 @@ struct RecordParams {
 
 async fn get_record(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<RecordParams>,
-) -> ApiResult<Json<Value>> {
-    let space = readable(&state, &headers, &p.space, &p.repo).await?;
+) -> ApiResult<Response> {
+    let (space, credentialed) = readable(&state, &xrpc, &headers, &p.space, &p.repo).await?;
+    let mac = mac_for(&space, &headers, credentialed, mac::RECORD_PROFILE)?;
     let record = state
         .lifecycle_store
         .get_record(space.did(), &space.key(), &p.collection, &p.rkey)
@@ -550,11 +646,17 @@ async fn get_record(
         .ok_or_else(|| {
             ApiError::not_found("RecordNotFound", format!("{}/{}", p.collection, p.rkey))
         })?;
-    Ok(Json(json!({
-        "uri": space.id.record_uri(space.did(), &p.collection, &p.rkey),
+    let uri = space.id.record_uri(space.did(), &p.collection, &p.rkey);
+    let mut res = Json(json!({
+        "uri": uri,
         "cid": record.cid,
         "value": parse_value(&record)?,
-    })))
+    }))
+    .into_response();
+    if let Some(mac) = mac {
+        mac.sign(&mut res, &mac::record_header(&uri, &record.cid));
+    }
+    Ok(res)
 }
 
 #[derive(Deserialize)]
@@ -570,10 +672,11 @@ struct ListParams {
 
 async fn list_records(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<ListParams>,
 ) -> ApiResult<Json<Value>> {
-    let space = readable(&state, &headers, &p.space, &p.repo).await?;
+    let (space, _) = readable(&state, &xrpc, &headers, &p.space, &p.repo).await?;
     let page = state
         .lifecycle_store
         .list_records(
@@ -601,10 +704,12 @@ async fn list_records(
 
 async fn get_repo(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<RepoParams>,
 ) -> ApiResult<Response> {
-    let space = readable(&state, &headers, &p.space, &p.repo).await?;
+    let (space, credentialed) = readable(&state, &xrpc, &headers, &p.space, &p.repo).await?;
+    let mac = mac_for(&space, &headers, credentialed, mac::COMMIT_PROFILE)?;
     let records = state
         .lifecycle_store
         .all_records(space.did(), &space.key())
@@ -612,15 +717,25 @@ async fn get_repo(
     let key = HostKey::from_bytes(&space.group.signing_key)?;
     let rev = space.detail.rev.clone().unwrap_or_default();
     let car = repo::car(&space.id, space.did(), &key, &rev, &records).await?;
-    Ok(crate::lifecycle::repo::car_response(car))
+    let mut res = crate::lifecycle::repo::car_response(car);
+    if let Some(mac) = mac {
+        let data = repo::records_digest(&records);
+        mac.sign(
+            &mut res,
+            &mac::commit_header(space.did(), &space.uri(), &rev, &data),
+        );
+    }
+    Ok(res)
 }
 
 async fn get_latest_commit(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<RepoParams>,
-) -> ApiResult<Json<Value>> {
-    let space = readable(&state, &headers, &p.space, &p.repo).await?;
+) -> ApiResult<Response> {
+    let (space, credentialed) = readable(&state, &xrpc, &headers, &p.space, &p.repo).await?;
+    let mac = mac_for(&space, &headers, credentialed, mac::COMMIT_PROFILE)?;
     let rev = space
         .detail
         .rev
@@ -631,13 +746,8 @@ async fn get_latest_commit(
         .all_records(space.did(), &space.key())
         .await?;
     let key = HostKey::from_bytes(&space.group.signing_key)?;
-    let signed = repo::signed_commit(
-        &space.id,
-        space.did(),
-        &key,
-        &rev,
-        repo::records_digest(&records),
-    )?;
+    let data = repo::records_digest(&records);
+    let signed = repo::signed_commit(&space.id, space.did(), &key, &rev, data)?;
     let commit = rsky_lexicon::com::atproto::space::SignedCommit {
         ver: i64::from(signed.ver),
         hash: signed.hash.to_vec(),
@@ -646,7 +756,14 @@ async fn get_latest_commit(
         mac: signed.mac.to_vec(),
         rev: signed.rev,
     };
-    Ok(Json(json!({ "commit": commit })))
+    let mut res = Json(json!({ "commit": commit })).into_response();
+    if let Some(mac) = mac {
+        mac.sign(
+            &mut res,
+            &mac::commit_header(space.did(), &space.uri(), &rev, &data),
+        );
+    }
+    Ok(res)
 }
 
 #[derive(Deserialize)]
@@ -659,10 +776,11 @@ struct OpsParams {
 
 async fn list_repo_ops(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<OpsParams>,
 ) -> ApiResult<Json<Value>> {
-    let space = readable(&state, &headers, &p.space, &p.repo).await?;
+    let (space, _) = readable(&state, &xrpc, &headers, &p.space, &p.repo).await?;
     let since = match p.cursor.as_deref() {
         Some(c) => Some(
             c.parse::<i64>()
@@ -694,10 +812,11 @@ struct BlobParams {
 
 async fn get_blob(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<BlobParams>,
 ) -> ApiResult<Response> {
-    let space = readable(&state, &headers, &p.space, &p.repo).await?;
+    let (space, _) = readable(&state, &xrpc, &headers, &p.space, &p.repo).await?;
     blob(&state, &space, &p.cid).await
 }
 
@@ -720,10 +839,11 @@ struct ListBlobsParams {
 
 async fn list_blobs(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<ListBlobsParams>,
 ) -> ApiResult<Json<Value>> {
-    let space = readable(&state, &headers, &p.space, &p.repo).await?;
+    let (space, _) = readable(&state, &xrpc, &headers, &p.space, &p.repo).await?;
     let page = state
         .lifecycle_store
         .list_blobs(
@@ -759,6 +879,7 @@ fn field_matches(value: &Value, field: &str, equals: &str) -> bool {
 
 async fn list_space_records(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<SpaceRecordsParams>,
 ) -> ApiResult<Json<Value>> {
@@ -766,7 +887,7 @@ async fn list_space_records(
     if space.did() != p.group {
         return Err(space_not_found(&p.space));
     }
-    require_read(&state, &space, &headers).await?;
+    require_read(&state, &xrpc, &space, &headers).await?;
     let view = |r: &StoredRecord| -> ApiResult<Value> {
         Ok(json!({
             "uri": space.id.record_uri(space.did(), &r.collection, &r.rkey),
@@ -821,6 +942,7 @@ struct SpaceBlobParams {
 
 async fn get_space_blob(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<SpaceBlobParams>,
 ) -> ApiResult<Response> {
@@ -828,7 +950,7 @@ async fn get_space_blob(
     if space.did() != p.group {
         return Err(space_not_found(&p.space));
     }
-    if let Err(e) = require_read(&state, &space, &headers).await {
+    if let Err(e) = require_read(&state, &xrpc, &space, &headers).await {
         return Err(ApiError::new(e.status, "NotAuthorized", e.message));
     }
     if p.repo != space.did() {

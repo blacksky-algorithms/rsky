@@ -6,7 +6,8 @@
 use super::invites::{invite_uri, waiting_invite};
 use super::rules::{admits, ActorFacts};
 use super::writes::admit;
-use super::{ensure_active_group, extract_actor_did, page_limit, require, ApiError, ApiResult};
+use super::{ensure_active_group, page_limit, require, ApiError, ApiResult};
+use crate::auth::Xrpc;
 use crate::error::GroupHostError;
 use crate::state::AppState;
 use crate::store::membership::{JoinRequest, JOIN_CANCELLED, JOIN_DENIED};
@@ -56,10 +57,11 @@ async fn local_facts(state: &AppState, did: &str) -> ApiResult<ActorFacts> {
 
 pub async fn request_join(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(input): Json<RequestJoinInput>,
 ) -> ApiResult<Json<RequestJoinOutput>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     let group = input.group.as_str();
     ensure_active_group(&state, group).await?;
     if state.policy.is_banned(group, &me).await? {
@@ -117,10 +119,11 @@ pub async fn request_join(
 
 pub async fn get_join_request(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<GroupInput>,
 ) -> ApiResult<Json<GetJoinRequestOutput>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     ensure_active_group(&state, &p.group).await?;
     let request = state
         .membership_store
@@ -132,10 +135,11 @@ pub async fn get_join_request(
 
 pub async fn list_join_requests(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<GroupPageParams>,
 ) -> ApiResult<Json<ListJoinRequestsOutput>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     require(&state, &p.group, &me, "admit").await?;
     let page = state
         .membership_store
@@ -150,10 +154,11 @@ pub async fn list_join_requests(
 
 pub async fn deny_join_request(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(input): Json<GroupMemberInput>,
 ) -> ApiResult<Json<EmptyOutput>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     require(&state, &input.group, &me, "admit").await?;
     if !state
         .membership_store
@@ -167,10 +172,11 @@ pub async fn deny_join_request(
 
 pub async fn cancel_join_request(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(input): Json<GroupInput>,
 ) -> ApiResult<Json<EmptyOutput>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     ensure_active_group(&state, &input.group).await?;
     if !state
         .membership_store
@@ -308,7 +314,7 @@ mod tests {
             )
             .await;
         assert_eq!(body["error"], "GroupNotFound");
-        f.deactivate(G);
+        f.deactivate(G).await;
         let (_, body) = f
             .post("org.atgrp.requestJoin", BOB, json!({"group": G}))
             .await;
@@ -318,7 +324,7 @@ mod tests {
     #[tokio::test]
     async fn membership_rules_admit_without_review() {
         let f = fixture().await;
-        f.lifecycle.add("did:plc:partner", "partner.test");
+        f.add_group("did:plc:partner", "partner.test").await;
         f.stores
             .membership
             .put_membership_rule(MembershipRuleEntry {

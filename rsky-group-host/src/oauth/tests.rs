@@ -5,11 +5,9 @@ use super::provider::{console_jwks, PolicyScopeNarrower};
 use super::*;
 use crate::config::GroupHostConfig;
 use crate::policy::{GroupAction, GroupPolicy, PolicyDecision};
-use crate::store::lifecycle::{
-    GroupRecord, GroupSpace, GroupStatus, LifecycleStore, NewGroup, RecoveryKey,
-};
-use crate::store::membership::{Invite, JoinRequest, Member, MembershipStore, RoleDefinition};
-use crate::store::{auth::ConsoleSession, Page, SqliteStores, Stores};
+use crate::store::lifecycle::NewGroup;
+use crate::store::membership::Member;
+use crate::store::{auth::ConsoleSession, SqliteStores, Stores};
 use crate::sync_hook::NoopSyncHook;
 use async_trait::async_trait;
 use axum::body::Body;
@@ -104,142 +102,41 @@ impl GroupPolicy for FakePolicy {
     }
 }
 
-/// Groups and memberships for the methods the OAuth surface reads.
-struct FakeGroups;
-
-fn fake() -> GroupHostError {
-    GroupHostError::not_implemented("fake")
-}
-
-fn group_record(did: &str) -> GroupRecord {
-    GroupRecord {
-        did: did.to_string(),
-        handle: "group.groups.test".to_string(),
-        status: GroupStatus::Active,
-        created_at: rsky_common::now(),
-        updated_at: rsky_common::now(),
+/// Hosts `GROUP` and another group, with `ADMIN` and `MEMBER` in both and
+/// `BANNED` in `GROUP`.
+async fn seed_groups(stores: &Stores) {
+    for (did, handle) in [
+        (GROUP, "group.groups.test"),
+        ("did:plc:elsewhere", "elsewhere.groups.test"),
+    ] {
+        stores
+            .lifecycle
+            .create_group(NewGroup {
+                did: did.to_string(),
+                handle: handle.to_string(),
+                signing_key: crate::test_util::account_key(did).secret().to_vec(),
+                created_by: did.to_string(),
+            })
+            .await
+            .unwrap();
     }
-}
-
-#[async_trait]
-impl LifecycleStore for FakeGroups {
-    async fn create_group(&self, _group: NewGroup) -> Result<GroupRecord> {
-        Err(fake())
-    }
-    async fn get_group(&self, did: &str) -> Result<Option<GroupRecord>> {
-        Ok((did == GROUP).then(|| group_record(did)))
-    }
-    async fn get_group_by_handle(&self, handle: &str) -> Result<Option<GroupRecord>> {
-        Ok((handle == "group.groups.test").then(|| group_record(GROUP)))
-    }
-    async fn list_groups(&self, _c: Option<&str>, _l: usize) -> Result<Page<GroupRecord>> {
-        Err(fake())
-    }
-    async fn set_status(&self, _did: &str, _status: GroupStatus) -> Result<()> {
-        Err(fake())
-    }
-    async fn update_handle(&self, _did: &str, _handle: &str) -> Result<()> {
-        Err(fake())
-    }
-    async fn signing_key(&self, _did: &str) -> Result<Option<Vec<u8>>> {
-        Err(fake())
-    }
-    async fn list_recovery_keys(&self, _g: &str) -> Result<Vec<RecoveryKey>> {
-        Err(fake())
-    }
-    async fn add_recovery_key(&self, _g: &str, _k: &str) -> Result<RecoveryKey> {
-        Err(fake())
-    }
-    async fn remove_recovery_key(&self, _g: &str, _k: &str) -> Result<bool> {
-        Err(fake())
-    }
-    async fn put_space(&self, _space: GroupSpace) -> Result<()> {
-        Err(fake())
-    }
-    async fn get_space(&self, _g: &str, _t: &str, _s: &str) -> Result<Option<GroupSpace>> {
-        Err(fake())
-    }
-    async fn list_spaces(&self, _g: &str) -> Result<Vec<GroupSpace>> {
-        Err(fake())
-    }
-    async fn delete_space(&self, _g: &str, _t: &str, _s: &str) -> Result<bool> {
-        Err(fake())
-    }
-}
-
-#[async_trait]
-impl MembershipStore for FakeGroups {
-    async fn get_member(&self, group_did: &str, actor_did: &str) -> Result<Option<Member>> {
-        let roles = match actor_did {
-            ADMIN => vec!["owner".to_string()],
-            MEMBER | BANNED => vec!["member".to_string()],
-            _ => return Ok(None),
-        };
-        Ok(Some(Member {
-            group_did: group_did.to_string(),
-            actor_did: actor_did.to_string(),
-            roles,
-            joined_at: rsky_common::now(),
-        }))
-    }
-    async fn put_member(&self, _m: Member) -> Result<()> {
-        Err(fake())
-    }
-    async fn remove_member(&self, _g: &str, _a: &str) -> Result<bool> {
-        Err(fake())
-    }
-    async fn list_members(&self, _g: &str, _c: Option<&str>, _l: usize) -> Result<Page<Member>> {
-        Err(fake())
-    }
-    async fn count_members_with_role(&self, _g: &str, _r: &str) -> Result<u64> {
-        Err(fake())
-    }
-    async fn actor_groups(&self, actor_did: &str) -> Result<Vec<String>> {
-        Ok(match actor_did {
-            ADMIN | MEMBER => vec![GROUP.to_string(), "did:plc:elsewhere".to_string()],
-            _ => Vec::new(),
-        })
-    }
-    async fn list_roles(&self, _g: &str) -> Result<Vec<RoleDefinition>> {
-        Err(fake())
-    }
-    async fn put_role(&self, _r: RoleDefinition) -> Result<()> {
-        Err(fake())
-    }
-    async fn delete_role(&self, _g: &str, _n: &str) -> Result<bool> {
-        Err(fake())
-    }
-    async fn put_invite(&self, _i: Invite) -> Result<()> {
-        Err(fake())
-    }
-    async fn get_invite(&self, _g: &str, _c: &str) -> Result<Option<Invite>> {
-        Err(fake())
-    }
-    async fn list_invites(&self, _g: &str) -> Result<Vec<Invite>> {
-        Err(fake())
-    }
-    async fn redeem_invite(&self, _g: &str, _c: &str) -> Result<Option<Invite>> {
-        Err(fake())
-    }
-    async fn delete_invite(&self, _g: &str, _c: &str) -> Result<bool> {
-        Err(fake())
-    }
-    async fn put_join_request(&self, _r: JoinRequest) -> Result<()> {
-        Err(fake())
-    }
-    async fn get_join_request(&self, _g: &str, _a: &str) -> Result<Option<JoinRequest>> {
-        Err(fake())
-    }
-    async fn list_join_requests(
-        &self,
-        _g: &str,
-        _c: Option<&str>,
-        _l: usize,
-    ) -> Result<Page<JoinRequest>> {
-        Err(fake())
-    }
-    async fn delete_join_request(&self, _g: &str, _a: &str) -> Result<bool> {
-        Err(fake())
+    for (group, actor, role) in [
+        (GROUP, ADMIN, "owner"),
+        (GROUP, MEMBER, "member"),
+        (GROUP, BANNED, "member"),
+        ("did:plc:elsewhere", ADMIN, "member"),
+        ("did:plc:elsewhere", MEMBER, "member"),
+    ] {
+        stores
+            .membership
+            .put_member(Member {
+                group_did: group.to_string(),
+                actor_did: actor.to_string(),
+                roles: vec![role.to_string()],
+                joined_at: rsky_common::now(),
+            })
+            .await
+            .unwrap();
     }
 }
 
@@ -293,6 +190,10 @@ impl GroupProvisioner for FakeProvisioner {
             meta: format!("at://{NEW_GROUP}/space/org.atgrp.meta/self"),
             members: format!("at://{NEW_GROUP}/space/org.atgrp.members/self"),
         })
+    }
+
+    async fn undo_group(&self, _state: &AppState, _group: &ProvisionedGroup) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -362,17 +263,16 @@ fn identity(pds: Option<String>) -> FakeIdentity {
 
 async fn harness_with(pds: Option<String>) -> Harness {
     let sqlite = SqliteStores::open_in_memory().unwrap();
-    let mut stores: Stores = sqlite.into();
-    stores.lifecycle = Arc::new(FakeGroups);
-    stores.membership = Arc::new(FakeGroups);
+    let stores: Stores = sqlite.into();
+    seed_groups(&stores).await;
     let state = AppState::with_components(
         GroupHostConfig::for_test("groups.test"),
         stores,
         Arc::new(FakePolicy),
         Arc::new(NoopSyncHook),
-    );
+    )
+    .with_identity(Arc::new(identity(pds)));
     let deps = OAuthDeps {
-        identity: Some(Arc::new(identity(pds))),
         provisioner: Some(Arc::new(FakeProvisioner)),
         fetcher: Some(Arc::new(FakeFetcher(vec![
             client_metadata(APP, false),
@@ -1613,10 +1513,10 @@ async fn provision_group_issues_a_refreshable_confidential_session() {
 }
 
 #[tokio::test]
-async fn unwired_provisioning_is_not_implemented() {
+async fn default_provisioning_founds_and_undoes_groups() {
     let h = harness().await;
-    let err = OAuthDeps::default()
-        .provisioner()
+    let provisioner = OAuthDeps::default().provisioner();
+    let made = provisioner
         .create_group(
             &h.state,
             &NewGroupRequest {
@@ -1631,8 +1531,22 @@ async fn unwired_provisioning_is_not_implemented() {
             },
         )
         .await
-        .unwrap_err();
-    assert!(matches!(err, GroupHostError::NotImplemented(_)));
+        .unwrap();
+    assert_eq!(
+        made.meta,
+        format!("at://{}/space/org.atgrp.meta/self", made.did)
+    );
+    let held = h.state.lifecycle_store.get_group(&made.did).await.unwrap();
+    assert_eq!(held.unwrap().handle, "x.groups.test");
+    provisioner.undo_group(&h.state, &made).await.unwrap();
+    assert!(h
+        .state
+        .lifecycle_store
+        .get_group(&made.did)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(provisioner.undo_group(&h.state, &made).await.is_err());
 }
 
 #[tokio::test]
@@ -2170,13 +2084,11 @@ async fn console_login_verifies_the_account_and_gives_the_grant_back() {
             pds: Some(pds.base.clone()),
         },
     );
-    let deps = OAuthDeps {
-        identity: Some(Arc::new(alice)),
-        ..h.deps.clone()
-    };
+    let deps = h.deps.clone();
+    let state = h.state.with_identity(Arc::new(alice));
     let h = Harness {
-        app: routes_with(deps.clone()).with_state(h.state.clone()),
-        state: h.state,
+        app: routes_with(deps.clone()).with_state(state.clone()),
+        state,
         deps,
     };
 
@@ -2475,10 +2387,13 @@ async fn console_login_does_not_echo_upstream_failures() {
     ] {
         let deps = OAuthDeps {
             outbound: None,
-            identity: Some(Arc::new(identity(Some(pds.into())))),
             ..guarded.deps.clone()
         };
-        let app = routes_with(deps).with_state(guarded.state.clone());
+        let state = guarded
+            .state
+            .clone()
+            .with_identity(Arc::new(identity(Some(pds.into()))));
+        let app = routes_with(deps).with_state(state);
         let reply = send(&app, get("/console/login?handle=admin.test", &[])).await;
         assert_eq!(reply.status, StatusCode::BAD_GATEWAY, "{pds}");
         assert_eq!(

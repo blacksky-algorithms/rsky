@@ -6,7 +6,8 @@
 
 use super::credential::{self, REVOKED_JOB};
 use super::{find, forward, rebuild, require_read, Hosted};
-use crate::lifecycle::{active_group, extract_actor_did, plc, str_field, ApiError, ApiResult};
+use crate::auth::Xrpc;
+use crate::lifecycle::{active_group, plc, str_field, ApiError, ApiResult};
 use crate::policy::{GroupAction, PolicyDecision};
 use crate::state::AppState;
 use crate::store::lifecycle::MigrationJob;
@@ -267,6 +268,7 @@ fn writers_of(space: &Hosted) -> Value {
 
 async fn list_writers(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     req: Request<Body>,
 ) -> ApiResult<Response> {
@@ -289,7 +291,7 @@ async fn list_writers(
         .await;
     };
     active_group(&state, space.did()).await?;
-    require_read(&state, &space, &headers).await?;
+    require_read(&state, &xrpc, &space, &headers).await?;
     Ok(Json(writers_of(&space)).into_response())
 }
 
@@ -297,6 +299,7 @@ async fn list_writers(
 /// group space keeps here is the group's own.
 async fn notify_repo_update(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
@@ -318,7 +321,7 @@ async fn notify_repo_update(
                     "the repo does not write in this space",
                 ));
             }
-            if extract_actor_did(&headers)? != repo {
+            if xrpc.member(&state, &headers).await? != repo {
                 return Err(ApiError::new(
                     StatusCode::FORBIDDEN,
                     "Forbidden",
@@ -349,12 +352,13 @@ async fn notify_repo_update(
 
 async fn notify_credentials_revoked(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(input): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let uri = str_field(&input, "space")?;
     let id = super::parse_space(uri)?;
-    let actor = extract_actor_did(&headers)?;
+    let actor = xrpc.member(&state, &headers).await?;
     let revoked: Vec<String> = input["credentials"]
         .as_array()
         .or_else(|| input["dids"].as_array())

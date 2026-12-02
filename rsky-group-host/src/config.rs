@@ -105,7 +105,7 @@ impl GroupHostConfig {
             service_did: format!("did:web:{hostname}"),
             hostname: hostname.to_string(),
             handle_domains: vec![format!(".{hostname}")],
-            plc_url: DEFAULT_PLC_URL.into(),
+            plc_url: crate::lifecycle::plc::LOCAL_PLC.into(),
             sqlite_path: PathBuf::from(":memory:"),
             data_dir: std::env::temp_dir(),
             max_recovery_keys: DEFAULT_MAX_RECOVERY_KEYS,

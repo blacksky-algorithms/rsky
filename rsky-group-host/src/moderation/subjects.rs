@@ -2,9 +2,12 @@
 //! the records and blobs they name.
 
 use super::fetch::{get, get_json, reach, safe_media_type, MAX_BLOB_BYTES};
-use super::{audit, event_view, extract_actor_did, public_of, subject_of, subject_view};
+use super::{audit, event_view, public_of, subject_of, subject_view};
+use crate::auth::Xrpc;
 use crate::members::{page_limit, require, ApiError, ApiResult};
+use crate::spaces::repo::space_key;
 use crate::state::AppState;
+use crate::store::lifecycle::{StoredBlob, PUBLIC_REPO};
 use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::http::header::{
@@ -32,10 +35,11 @@ fn subject_not_found() -> ApiError {
 
 pub async fn list_mod_subjects(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<ListModSubjectsParams>,
 ) -> ApiResult<Json<ListModSubjectsOutput>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     require(&state, &p.group, &me, "mod.read").await?;
     let status = p.status.as_deref().unwrap_or(STATUS_OPEN);
     if ![STATUS_OPEN, STATUS_ESCALATED, STATUS_RESOLVED].contains(&status) {
@@ -149,10 +153,11 @@ pub fn is_cid(cid: &str) -> bool {
 
 pub async fn get_mod_subject_history(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<GetModSubjectHistoryParams>,
 ) -> ApiResult<Json<GetModSubjectHistoryOutput>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     require(&state, &p.group, &me, "mod.read").await?;
     subject_of(&p.group, &p.subject)?;
     let page = state
@@ -203,10 +208,11 @@ async fn review(state: &AppState, group: &str, subject: &str) -> Option<ModRecor
 
 pub async fn resolve_mod_subject(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(input): Json<ResolveModSubjectInput>,
 ) -> ApiResult<Json<ModSubjectView>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     let group = input.group.as_str();
     require(&state, group, &me, "mod.resolve").await?;
     subject_of(group, &input.subject)?;
@@ -250,21 +256,26 @@ fn no_file() -> ApiError {
 /// one the record names, served so a browser neither runs nor sniffs it.
 pub async fn get_mod_subject_blob(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<GetModSubjectBlobParams>,
 ) -> ApiResult<Response> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     require(&state, &p.group, &me, "mod.read").await?;
     subject_of(&p.group, &p.subject)?;
     if !is_cid(&p.cid) {
         return Err(ApiError::invalid("cid is not a CID"));
     }
-    let did = public_of(&p.subject).ok_or_else(no_file)?;
     state
         .moderation_store
         .get_subject(&p.group, &p.subject)
         .await?
         .ok_or_else(no_file)?;
+    if let Some(kept) = local_blob(&state, &p.subject, &p.cid).await? {
+        let blob = kept.ok_or_else(no_file)?;
+        return Ok(served(safe_media_type(Some(&blob.mime_type)), blob.bytes));
+    }
+    let did = public_of(&p.subject).ok_or_else(no_file)?;
     let (_, record) = fetch_record(&state, &p.subject)
         .await
         .map_err(|_| no_file())?;
@@ -281,6 +292,51 @@ pub async fn get_mod_subject_blob(
         .await
         .map_err(|_| no_file())?;
     Ok(served(safe_media_type(claimed.as_deref()), bytes))
+}
+
+/// Where a record subject is kept here, in a group's public repo or one of
+/// its spaces: the group, the repo's key, the collection, and the record key.
+fn kept_at(subject: &str) -> Option<(String, String, String, String)> {
+    if let Some(did) = public_of(subject) {
+        let mut parts = subject.rsplit('/');
+        let rkey = parts.next()?.to_string();
+        let collection = parts.next()?.to_string();
+        return Some((did.to_string(), PUBLIC_REPO.to_string(), collection, rkey));
+    }
+    let id = rsky_space::RecordId::parse(subject).ok()?;
+    (id.author == id.space.authority).then(|| {
+        let key = space_key(&id.space);
+        (id.space.authority, key, id.collection, id.rkey)
+    })
+}
+
+/// A blob `cid` a record subject kept here references: `None` when the
+/// subject is kept elsewhere, `Some(None)` when it is here but names no
+/// such blob.
+async fn local_blob(
+    state: &AppState,
+    subject: &str,
+    cid: &str,
+) -> ApiResult<Option<Option<StoredBlob>>> {
+    let Some((group, repo, collection, rkey)) = kept_at(subject) else {
+        return Ok(None);
+    };
+    if state.lifecycle_store.get_group(&group).await?.is_none() {
+        return Ok(None);
+    }
+    let record = state
+        .lifecycle_store
+        .get_record(&group, &repo, &collection, &rkey)
+        .await?;
+    let referenced = record
+        .and_then(|r| serde_json::from_str::<Value>(&r.value_json).ok())
+        .is_some_and(|value| blob_refs(&value).iter().any(|c| c == cid));
+    if !referenced {
+        return Ok(Some(None));
+    }
+    Ok(Some(
+        state.lifecycle_store.get_blob(&group, &repo, cid).await?,
+    ))
 }
 
 /// Bytes served so a browser shows, never runs, them.
@@ -324,6 +380,65 @@ mod tests {
             {"image": {"$type": "notblob", "ref": {"$link": "bafyc"}}}
         ]}});
         assert_eq!(blob_refs(&record), ["bafya", "bafyb"]);
+    }
+
+    #[tokio::test]
+    async fn a_groups_own_blobs_are_served_from_here() {
+        use crate::lifecycle::testkit::*;
+        let h = harness();
+        let did = create_group(&h.state, "riders").await;
+        let upload = format!("/xrpc/com.atproto.repo.uploadBlob?repo={did}");
+        let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
+        let (status, out, _) = send_raw(
+            &h.state,
+            "POST",
+            &upload,
+            Some(FOUNDER),
+            Some(("image/png", png.clone())),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let blob: Value = serde_json::from_slice(&out).unwrap();
+        let cid = blob["blob"]["ref"]["$link"].as_str().unwrap().to_string();
+        let record = json!({ "text": "look", "embed": { "image": blob["blob"] } });
+        let (status, out) = send(
+            &h.state,
+            "POST",
+            "/xrpc/com.atproto.repo.createRecord",
+            Some(FOUNDER),
+            Some(json!({ "repo": did, "collection": "org.atgrp.post", "rkey": "p1", "record": record })),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{out}");
+        let subject = format!("at://{did}/org.atgrp.post/p1");
+        h.state
+            .moderation_store
+            .ensure_subject(&did, &subject)
+            .await
+            .unwrap();
+        let ask = |cid: &str| {
+            format!("/xrpc/org.atgrp.internal.getModSubjectBlob?group={did}&subject={subject}&cid={cid}")
+        };
+        let (status, bytes, headers) =
+            send_raw(&h.state, "GET", &ask(&cid), Some(FOUNDER), None).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(bytes, png);
+        assert_eq!(headers["content-type"], "image/png");
+        let other = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        let (status, _, _) = send_raw(&h.state, "GET", &ask(other), Some(FOUNDER), None).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(kept_at("at://did:plc:a/space/x.y/s/did:plc:b/x.y/1").is_none());
+        assert_eq!(
+            kept_at(&format!(
+                "at://{did}/space/org.atgrp.forum/main/{did}/org.atgrp.post/1"
+            )),
+            Some((
+                did.clone(),
+                "org.atgrp.forum/main".into(),
+                "org.atgrp.post".into(),
+                "1".into()
+            ))
+        );
     }
 
     #[test]

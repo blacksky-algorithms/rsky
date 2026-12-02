@@ -2,9 +2,8 @@
 //! its members' alone to know: lookups show only the caller and those who
 //! share a group with them.
 
-use super::{
-    actor_view, extract_actor_did, member_roles, member_view, page_limit, ApiError, ApiResult,
-};
+use super::{actor_view, member_roles, member_view, page_limit, ApiError, ApiResult};
+use crate::auth::Xrpc;
 use crate::moderation::revocation::leave;
 use crate::state::AppState;
 use crate::store::lifecycle::GroupStatus;
@@ -27,10 +26,11 @@ fn actor_not_found(actor: &str) -> ApiError {
 
 pub async fn list_members(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<ListMembersParams>,
 ) -> ApiResult<Json<ListMembersOutput>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     member_roles(&state, &p.group, &me).await?;
     let page = state
         .membership_store
@@ -51,10 +51,11 @@ pub async fn list_members(
 /// else's only those the caller is in too.
 pub async fn get_actor_groups(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<GetActorGroupsParams>,
 ) -> ApiResult<Json<GetActorGroupsOutput>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     let actor = p.actor.trim_start_matches('@').to_lowercase();
     if !actor.starts_with("did:") {
         return Err(actor_not_found(&p.actor));
@@ -98,10 +99,11 @@ pub async fn get_actor_groups(
 /// group with them.
 pub async fn get_actor(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<GetActorParams>,
 ) -> ApiResult<Json<ActorView>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     if p.actor != me && !state.membership_store.share_a_group(&me, &p.actor).await? {
         return Err(actor_not_found(&p.actor));
     }
@@ -116,10 +118,11 @@ pub async fn get_actor(
 /// People by handle among those the caller may see.
 pub async fn search_actors(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<SearchActorsParams>,
 ) -> ApiResult<Json<SearchActorsOutput>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     let q = p.q.trim().trim_start_matches('@').to_ascii_lowercase();
     let limit = p
         .limit
@@ -147,10 +150,11 @@ pub async fn search_actors(
 
 pub async fn leave_group(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(input): Json<GroupInput>,
 ) -> ApiResult<Json<EmptyOutput>> {
-    let me = extract_actor_did(&headers)?;
+    let me = xrpc.member(&state, &headers).await?;
     leave(&state, &input.group, &me).await?;
     Ok(Json(EmptyOutput {}))
 }
@@ -171,7 +175,7 @@ mod tests {
         let f = Fixture::new().await;
         f.member(ADMIN, &[ADMIN_ROLE, MEMBER_ROLE]).await;
         f.member(MEMBER, &[MEMBER_ROLE]).await;
-        f.lifecycle.add(OTHER, "other.test");
+        f.add_group(OTHER, "other.test").await;
         f.member_of(OTHER, OUTSIDER, &[ADMIN_ROLE, MEMBER_ROLE])
             .await;
         f.member_of(OTHER, MEMBER, &[MEMBER_ROLE]).await;

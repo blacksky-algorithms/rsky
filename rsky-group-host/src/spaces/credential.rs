@@ -67,12 +67,6 @@ pub async fn presented(
     let Some(jwt) = http_signature::credential_from_authorization(authorization) else {
         return Ok(false);
     };
-    if headers.contains_key("accept-signature") {
-        return Err(ApiError::bad(
-            "InvalidSpaceMac",
-            "this host does not sign its answers with a MAC",
-        ));
-    }
     let decoded =
         credential::decode(jwt).map_err(|e| unauthorized("InvalidCredential", e.to_string()))?;
     if decoded.claims.sub != space.uri() {

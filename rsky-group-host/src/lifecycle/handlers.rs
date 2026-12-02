@@ -3,9 +3,10 @@
 use super::identity::{check_new_address, domain_did, host_domain, name_taken, normalize_handle};
 use super::repo::{initial_commit, next_rev, Write};
 use super::{
-    audit, extract_actor_did, group_detail, members_space, meta_space, optional_actor, plc,
-    require, str_field, ApiError, ApiResult, HostKey, KemKey, NS,
+    audit, group_detail, members_space, meta_space, plc, require, rotation_key, str_field,
+    ApiError, ApiResult, HostKey, KemKey, NS,
 };
+use crate::auth::Xrpc;
 use crate::error::GroupHostError;
 use crate::policy::{GroupAction, PolicyDecision};
 use crate::spaces;
@@ -243,13 +244,32 @@ pub async fn abandon_identity(state: &AppState, did: &str, op: &Value, key: &Hos
 
 async fn create_group_handler(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let founder = extract_actor_did(&headers)?;
-    let handle = check_new_address(&state, str_field(&body, "handle")?)?;
-    let founding = Founding::from_body(&body, &founder)?;
-    if name_taken(&state, &handle).await? {
+    let founder = xrpc.member(&state, &headers).await?;
+    let made = found_group(&state, &founder, &body).await?;
+    Ok(Json(
+        json!({ "did": made.did, "meta": made.meta, "members": made.members }),
+    ))
+}
+
+/// A group just founded: its DID and its meta and members spaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Founded {
+    pub did: String,
+    pub meta: String,
+    pub members: String,
+}
+
+/// Founds the group a `createGroup` body describes, `founder` its first
+/// admin: its identity, keys, and spaces all made, or none of them.
+pub async fn found_group(state: &AppState, founder: &str, body: &Value) -> ApiResult<Founded> {
+    let founder = founder.to_string();
+    let handle = check_new_address(state, str_field(body, "handle")?)?;
+    let founding = Founding::from_body(body, &founder)?;
+    if name_taken(state, &handle).await? {
         return Err(ApiError::bad(
             "HandleNotAvailable",
             format!("{handle} is taken"),
@@ -268,7 +288,7 @@ async fn create_group_handler(
     let did = plc::did_for(&op)?;
     let (spaces, commits) = founding_state(&did, &signing, &founding).await?;
 
-    plc::submit(&state, &did, &op).await?;
+    plc::submit(state, &did, &op).await?;
     let bootstrap = GroupBootstrap {
         group: NewGroup {
             did: did.clone(),
@@ -285,14 +305,14 @@ async fn create_group_handler(
         commits,
     };
     if let Err(e) = state.lifecycle_store.bootstrap_group(bootstrap).await {
-        abandon_identity(&state, &did, &op, &rotation).await;
+        abandon_identity(state, &did, &op, &rotation).await;
         return Err(e.into());
     }
-    if let Err(e) = seat_stewards(&state, &did, &founding.stewards).await {
+    if let Err(e) = seat_stewards(state, &did, &founding.stewards).await {
         if let Err(purge) = state.lifecycle_store.purge_group(&did).await {
             tracing::warn!(did, error = %purge, "could not undo a group half made");
         }
-        abandon_identity(&state, &did, &op, &rotation).await;
+        abandon_identity(state, &did, &op, &rotation).await;
         return Err(e);
     }
     let (meta, members) = (meta_space(&did), members_space(&did));
@@ -305,10 +325,10 @@ async fn create_group_handler(
         .and_then(|g| g.rev)
         .unwrap_or_default();
     for space in [&meta, &members] {
-        announce(&state, &did, space, &rev).await;
+        announce(state, &did, space, &rev).await;
     }
     audit(
-        &state,
+        state,
         &did,
         Some(&founder),
         "createGroup",
@@ -316,9 +336,23 @@ async fn create_group_handler(
     )
     .await;
     tracing::info!(did, handle, founder, "group created");
-    Ok(Json(
-        json!({ "did": did, "meta": meta, "members": members }),
-    ))
+    Ok(Founded { did, meta, members })
+}
+
+/// Undoes a group [`found_group`] made: its state is purged and its
+/// identity ended.
+pub async fn unfound_group(state: &AppState, did: &str) -> ApiResult<()> {
+    let detail = group_detail(state, did).await?;
+    state.lifecycle_store.purge_group(did).await?;
+    let op = detail
+        .plc_op
+        .as_deref()
+        .and_then(|op| serde_json::from_str::<Value>(op).ok());
+    if let (Some(op), Ok(rotation)) = (op, rotation_key(&detail)) {
+        abandon_identity(state, did, &op, &rotation).await;
+    }
+    tracing::info!(did, "group undone");
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -343,13 +377,14 @@ async fn profile(state: &AppState, did: &str) -> ApiResult<Value> {
 
 async fn get_group(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<GroupParams>,
 ) -> ApiResult<Json<Value>> {
     let group = group_detail(&state, &p.group).await?;
     let did = &group.record.did;
     let mut view = json!({ "did": did, "handle": group.record.handle });
-    let Some(viewer) = optional_actor(&headers) else {
+    let Some(viewer) = xrpc.optional_member(&state, &headers).await? else {
         return Ok(Json(json!({ "group": view })));
     };
     let may_read = matches!(
@@ -398,10 +433,11 @@ struct StatsParams {
 
 async fn get_stats(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<StatsParams>,
 ) -> ApiResult<Json<Value>> {
-    extract_actor_did(&headers)?;
+    xrpc.member(&state, &headers).await?;
     let days = p.days.unwrap_or(7).clamp(1, 400);
     let held = state.lifecycle_store.host_counts().await?;
     let today = chrono::Utc::now().date_naive();
@@ -442,10 +478,11 @@ const LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
 /// nothing, so a request for a trace or a duration finds none.
 async fn get_logs(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Query(p): Query<LogsParams>,
 ) -> ApiResult<Json<Value>> {
-    let actor = extract_actor_did(&headers)?;
+    let actor = xrpc.member(&state, &headers).await?;
     if actor != state.config.service_did {
         return Err(GroupHostError::Forbidden(
             "only this host's operators may read its logs".into(),
@@ -497,10 +534,11 @@ async fn get_logs(
 
 async fn asked(
     state: &AppState,
+    xrpc: &Xrpc,
     headers: &HeaderMap,
     body: &Value,
 ) -> ApiResult<(GroupDetail, String)> {
-    let actor = extract_actor_did(headers)?;
+    let actor = xrpc.member(state, headers).await?;
     let group = group_detail(state, str_field(body, "group")?).await?;
     Ok((group, actor))
 }
@@ -537,10 +575,11 @@ async fn steward(state: &AppState, group: &str, actor: &str) -> ApiResult<()> {
 
 async fn deactivate_group(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let (group, actor) = asked(&state, &headers, &body).await?;
+    let (group, actor) = asked(&state, &xrpc, &headers, &body).await?;
     let did = &group.record.did;
     if group.record.status != GroupStatus::Active {
         return Err(ApiError::bad(
@@ -575,10 +614,11 @@ async fn deactivate_group(
 
 async fn activate_group(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let (group, actor) = asked(&state, &headers, &body).await?;
+    let (group, actor) = asked(&state, &xrpc, &headers, &body).await?;
     let did = &group.record.did;
     if group.record.status != GroupStatus::Deactivated {
         return Err(ApiError::bad("NotDeactivated", "the group is switched on"));
@@ -598,10 +638,11 @@ async fn activate_group(
 
 async fn delete_group(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let (group, actor) = asked(&state, &headers, &body).await?;
+    let (group, actor) = asked(&state, &xrpc, &headers, &body).await?;
     let did = &group.record.did;
     steward(&state, did, &actor).await?;
     let recoverable = !state
@@ -635,10 +676,11 @@ async fn delete_group(
 
 async fn put_group_domain(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let (group, actor) = asked(&state, &headers, &body).await?;
+    let (group, actor) = asked(&state, &xrpc, &headers, &body).await?;
     let did = &group.record.did;
     require(&state, did, &actor, GroupAction::ManageSettings).await?;
     let domain = normalize_handle(&group.record.handle)?;
@@ -668,10 +710,11 @@ async fn put_group_domain(
 
 async fn delete_group_domain(
     State(state): State<AppState>,
+    xrpc: Xrpc,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let (group, actor) = asked(&state, &headers, &body).await?;
+    let (group, actor) = asked(&state, &xrpc, &headers, &body).await?;
     let did = &group.record.did;
     require(&state, did, &actor, GroupAction::ManageSettings).await?;
     state.lifecycle_store.delete_domains(did).await?;
@@ -890,12 +933,12 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
             )
             .unwrap();
-        let state = AppState::with_components(
+        let state = crate::test_util::with_test_identity(AppState::with_components(
             config("groups.test", &url),
             stores.into(),
             std::sync::Arc::new(TestPolicy),
             std::sync::Arc::new(RecordingHook::default()),
-        );
+        ));
         let (status, body) = send(
             &state,
             "POST",
@@ -1223,95 +1266,16 @@ mod tests {
 
     #[tokio::test]
     async fn seat_stewards_surfaces_store_failures() {
-        use crate::store::membership::{Invite, JoinRequest, MembershipStore, RoleDefinition};
-        use crate::store::Page;
-        use async_trait::async_trait;
-        struct Failing(bool);
-        #[async_trait]
-        impl MembershipStore for Failing {
-            async fn get_member(&self, _: &str, _: &str) -> crate::error::Result<Option<Member>> {
-                Ok(None)
-            }
-            async fn put_member(&self, _: Member) -> crate::error::Result<()> {
-                if self.0 {
-                    Err(GroupHostError::Storage("disk".into()))
-                } else {
-                    Ok(())
-                }
-            }
-            async fn remove_member(&self, _: &str, _: &str) -> crate::error::Result<bool> {
-                Ok(false)
-            }
-            async fn list_members(
-                &self,
-                _: &str,
-                _: Option<&str>,
-                _: usize,
-            ) -> crate::error::Result<Page<Member>> {
-                Ok(Page::default())
-            }
-            async fn count_members_with_role(&self, _: &str, _: &str) -> crate::error::Result<u64> {
-                Ok(0)
-            }
-            async fn actor_groups(&self, _: &str) -> crate::error::Result<Vec<String>> {
-                Ok(vec![])
-            }
-            async fn list_roles(&self, _: &str) -> crate::error::Result<Vec<RoleDefinition>> {
-                Ok(vec![])
-            }
-            async fn put_role(&self, _: RoleDefinition) -> crate::error::Result<()> {
-                Ok(())
-            }
-            async fn delete_role(&self, _: &str, _: &str) -> crate::error::Result<bool> {
-                Ok(false)
-            }
-            async fn put_invite(&self, _: Invite) -> crate::error::Result<()> {
-                Ok(())
-            }
-            async fn get_invite(&self, _: &str, _: &str) -> crate::error::Result<Option<Invite>> {
-                Ok(None)
-            }
-            async fn list_invites(&self, _: &str) -> crate::error::Result<Vec<Invite>> {
-                Ok(vec![])
-            }
-            async fn redeem_invite(
-                &self,
-                _: &str,
-                _: &str,
-            ) -> crate::error::Result<Option<Invite>> {
-                Ok(None)
-            }
-            async fn delete_invite(&self, _: &str, _: &str) -> crate::error::Result<bool> {
-                Ok(false)
-            }
-            async fn put_join_request(&self, _: JoinRequest) -> crate::error::Result<()> {
-                Ok(())
-            }
-            async fn get_join_request(
-                &self,
-                _: &str,
-                _: &str,
-            ) -> crate::error::Result<Option<JoinRequest>> {
-                Ok(None)
-            }
-            async fn list_join_requests(
-                &self,
-                _: &str,
-                _: Option<&str>,
-                _: usize,
-            ) -> crate::error::Result<Page<JoinRequest>> {
-                Ok(Page::default())
-            }
-            async fn delete_join_request(&self, _: &str, _: &str) -> crate::error::Result<bool> {
-                Ok(false)
-            }
-        }
+        use crate::store::testing::Faulty;
+        use crate::store::MembershipStore;
         let plc = MockPlc::default();
         let url = plc.serve().await;
         let mut h = harness_with(config("groups.test", &url));
-        h.state.membership_store = std::sync::Arc::new(Failing(false));
         create_group(&h.state, "riders").await;
-        h.state.membership_store = std::sync::Arc::new(Failing(true));
+        let failing: Faulty<dyn MembershipStore> = Faulty::new(h.state.membership_store.clone())
+            .failing("put_member")
+            .failing("apply_member_writes");
+        h.state.membership_store = std::sync::Arc::new(failing);
         let (status, _) = send(
             &h.state,
             "POST",

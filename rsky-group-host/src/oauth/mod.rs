@@ -17,7 +17,7 @@ pub use provider::{
     build_provider, HttpClientMetadataFetcher, PolicyScopeNarrower, APP_PASSWORD_CLIENT,
     GROUP_AUTH_CLIENT,
 };
-pub use provision::{GroupProvisioner, NewGroupRequest, ProvisionedGroup};
+pub use provision::{GroupProvisioner, LifecycleProvisioner, NewGroupRequest, ProvisionedGroup};
 pub use service_auth::{
     verify_pds_service_auth, IdentityResolver, NetworkIdentityResolver, ResolvedIdentity,
 };
@@ -34,23 +34,16 @@ use std::sync::Arc;
 /// network-backed default built from [`AppState`].
 #[derive(Clone, Default)]
 pub struct OAuthDeps {
-    pub identity: Option<Arc<dyn IdentityResolver>>,
     pub provisioner: Option<Arc<dyn GroupProvisioner>>,
     pub fetcher: Option<Arc<dyn ClientMetadataFetcher>>,
     pub outbound: Option<outbound::Outbound>,
 }
 
 impl OAuthDeps {
-    pub fn identity(&self, state: &AppState) -> Arc<dyn IdentityResolver> {
-        self.identity
-            .clone()
-            .unwrap_or_else(|| Arc::new(NetworkIdentityResolver::new(&state.config.plc_url)))
-    }
-
     pub fn provisioner(&self) -> Arc<dyn GroupProvisioner> {
         self.provisioner
             .clone()
-            .unwrap_or_else(|| Arc::new(provision::UnavailableProvisioner))
+            .unwrap_or_else(|| Arc::new(provision::LifecycleProvisioner))
     }
 
     pub fn fetcher(&self) -> Arc<dyn ClientMetadataFetcher> {
@@ -289,21 +282,4 @@ pub async fn verify_group_request(
         scopes: verified.scopes,
         token_id: Some(verified.token_id),
     })
-}
-
-/// The member calling a console method.
-pub async fn signed_in(
-    state: &AppState,
-    deps: &OAuthDeps,
-    method: &str,
-    headers: &HeaderMap,
-    nsid: &str,
-) -> Result<String> {
-    if let Some(did) = console_login::console_caller(state, method, headers).await? {
-        return Ok(did);
-    }
-    if authorization(headers).is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer")) {
-        return verify_pds_service_auth(state, deps.identity(state).as_ref(), headers, nsid).await;
-    }
-    Err(GroupHostError::Unauthorized("sign in first".into()))
 }

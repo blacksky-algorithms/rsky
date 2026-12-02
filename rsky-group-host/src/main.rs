@@ -1,4 +1,4 @@
-use rsky_group_host::{build_router, AppState, GroupHostConfig};
+use rsky_group_host::{build_router, spawn_background_tasks, AppState, GroupHostConfig};
 
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -39,10 +39,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = GroupHostConfig::from_env()?;
     let bind_addr = config.bind_addr;
     let state = AppState::new_sqlite(config)?;
+    let upkeep = spawn_background_tasks(state.clone());
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     tracing::info!(addr = %bind_addr, version = env!("CARGO_PKG_VERSION"), "group host listening");
     axum::serve(listener, build_router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    upkeep.abort();
     Ok(())
 }

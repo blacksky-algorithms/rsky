@@ -96,10 +96,8 @@ pub async fn leave(state: &AppState, group_did: &str, me: &str) -> ApiResult<Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::members::test_support::{Fixture, HookCall, RecordingAuth, G};
+    use crate::members::test_support::{failing_auth, Fixture, HookCall, G};
     use crate::store::membership::{ADMIN_ROLE, MEMBER_ROLE};
-    use crate::store::{SqliteStores, Stores};
-    use std::sync::Arc;
 
     #[tokio::test]
     async fn leaving_revokes_then_records_then_removes() {
@@ -165,9 +163,8 @@ mod tests {
 
     #[tokio::test]
     async fn revocation_fails_closed_on_any_token_store_error() {
-        let sqlite: Stores = SqliteStores::open_in_memory().unwrap().into();
-        for auth in [sqlite.auth.clone(), Arc::new(RecordingAuth::failing()) as _] {
-            let f = Fixture::with_auth(auth).await;
+        {
+            let f = Fixture::with_auth(failing_auth()).await;
             f.member("did:plc:t", &[MEMBER_ROLE]).await;
             assert!(leave(&f.state, G, "did:plc:t").await.is_err());
             assert!(f

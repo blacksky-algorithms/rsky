@@ -111,6 +111,23 @@ pub fn token_meta(data: &TokenData) -> TokenMeta {
 
 /// The provider over this host's state; `with_nonce` enables DPoP nonces.
 pub fn build_provider(state: &AppState, deps: &OAuthDeps, with_nonce: bool) -> OAuthProvider {
+    let narrower = Arc::new(PolicyScopeNarrower::new(state.policy.clone()));
+    provider_with(state, deps, with_nonce, Some(narrower))
+}
+
+/// A provider that issues what it is asked, as a token issued before the
+/// policy changed would hold.
+#[cfg(test)]
+pub fn build_unnarrowed_provider(state: &AppState) -> OAuthProvider {
+    provider_with(state, &OAuthDeps::default(), false, None)
+}
+
+fn provider_with(
+    state: &AppState,
+    deps: &OAuthDeps,
+    with_nonce: bool,
+    scope_narrower: Option<Arc<dyn ScopeNarrower>>,
+) -> OAuthProvider {
     let nonce = with_nonce.then(|| {
         DpopNonce::new(
             derive(state, "group-host dpop nonce", 0),
@@ -133,7 +150,7 @@ pub fn build_provider(state: &AppState, deps: &OAuthDeps, with_nonce: bool) -> O
         ),
         trusted_clients: Vec::new(),
         scope_expander: None,
-        scope_narrower: Some(Arc::new(PolicyScopeNarrower::new(state.policy.clone()))),
+        scope_narrower,
         allow_bearer: true,
         sessions_since: None,
     })
