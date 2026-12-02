@@ -1301,7 +1301,6 @@ async fn put_and_apply_writes() {
 /// `managingApp` and the rest are not for other accounts on the host to
 /// read, members or not (reference `getSpace.ts`: `assertSpaceAuthority`).
 #[tokio::test]
-#[ignore = "bug: getSpace answers any full-access session on the host"]
 async fn get_space_answers_only_the_authority_s_session() {
     let s = setup().await;
     let path = format!("/xrpc/com.atproto.space.getSpace?space={}", s.space);
@@ -1345,11 +1344,12 @@ async fn host_methods_and_notifications() {
         "com.atproto.simplespace.defs#config"
     );
     assert_eq!(body["config"]["policy"], "member-list");
-    // an OAuth read_self session is also accepted (spec §XRPC API)
+    // so is the authority's own session with read_self (spec §XRPC API);
+    // other accounts' sessions are not (`get_space_answers_only_the_authority_s_session`)
     let (status, _) = get_json(
         &s.client,
         &format!("/xrpc/com.atproto.space.getSpace?space={}", s.space),
-        &s.member_token,
+        &s.author_token,
     )
     .await;
     assert_eq!(status, Status::Ok);

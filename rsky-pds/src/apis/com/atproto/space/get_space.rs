@@ -10,8 +10,9 @@ use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::GetSpaceOutput;
 
-/// Describe a space anchored on a local account (space-host role). Accepts an
-/// OAuth `read_self` grant or a space credential (spec §XRPC API).
+/// Describe a space anchored on a local account (space-host role). Accepts
+/// the authority's own session with a `read_self` grant, or a space
+/// credential (spec §XRPC API).
 #[tracing::instrument(skip_all)]
 #[rocket::get("/xrpc/com.atproto.space.getSpace?<space>")]
 pub async fn space_get_space(
@@ -28,6 +29,13 @@ pub async fn space_get_space(
             }
         }
         SpaceReadAuth::Session { did, credentials } => {
+            // The policy is the authority's own state, not for other accounts
+            // on this host (reference `getSpace.ts`: `assertSpaceAuthority`).
+            if *did != space_id.authority {
+                return Err(ApiError::AuthRequiredError(
+                    "only the space authority may read its policy".to_string(),
+                ));
+            }
             if !session_permits(
                 credentials,
                 did,
