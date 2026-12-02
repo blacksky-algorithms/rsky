@@ -69,8 +69,7 @@ pub fn compute_response_commit_mac(
     let mut input = ctx;
     input.extend_from_slice(data);
 
-    let mut mac =
-        HmacSha256::new_from_slice(shared_secret).expect("HMAC can take key of any size");
+    let mut mac = HmacSha256::new_from_slice(shared_secret).expect("HMAC can take key of any size");
     mac.update(&input);
     mac.finalize().into_bytes().into()
 }
@@ -108,8 +107,7 @@ pub fn compute_response_record_mac(
     let mut input = ctx;
     input.extend_from_slice(cid_bytes);
 
-    let mut mac =
-        HmacSha256::new_from_slice(shared_secret).expect("HMAC can take key of any size");
+    let mut mac = HmacSha256::new_from_slice(shared_secret).expect("HMAC can take key of any size");
     mac.update(&input);
     mac.finalize().into_bytes().into()
 }
@@ -152,7 +150,10 @@ mod tests {
 
         assert!(ctx.starts_with(RESPONSE_RECORD_TAG));
         let tag_len = RESPONSE_RECORD_TAG.len();
-        assert_eq!(&ctx[tag_len..tag_len + 2], &(uri.len() as u16).to_be_bytes());
+        assert_eq!(
+            &ctx[tag_len..tag_len + 2],
+            &(uri.len() as u16).to_be_bytes()
+        );
         assert_eq!(&ctx[tag_len + 2..], uri.as_bytes());
     }
 
