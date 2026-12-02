@@ -17,13 +17,13 @@ use iroh_car::CarReader;
 use rsky_repo::parse::get_and_parse_record;
 use rsky_repo::readable_repo::ReadableRepo;
 use rsky_repo::storage::memory_blockstore::MemoryBlockstore;
-use rsky_syntax::aturi::AtUri;
 use rusqlite::OpenFlags;
 
 use rsky_wintermute::backfiller::convert_record_to_ipld;
 use rsky_wintermute::config::ingest_collection_allowed;
 use rsky_wintermute::indexer::IndexerManager;
-use rsky_wintermute::types::{IndexJob, WriteAction};
+use rsky_wintermute::indexer::tables::{tables_for, uri_collection};
+use rsky_wintermute::types::{IndexJob, WriteAction, checked_path_uri};
 
 #[derive(Debug, Parser)]
 #[command(name = "car_loader")]
@@ -229,7 +229,7 @@ async fn parse_repo_to_jobs(
     let mut record_failures = Vec::new();
 
     for entry in &leaves {
-        let Ok(uri) = AtUri::new(format!("at://{did}/{}", entry.key), None) else {
+        let Some(uri) = checked_path_uri(&did, &entry.key) else {
             continue;
         };
         let collection = uri.get_collection();
@@ -501,41 +501,6 @@ fn spawn_repo_enqueuer(args: &Arc<Args>, work_tx: tokio::sync::mpsc::Sender<Mani
     });
 }
 
-/// Tables holding rows keyed by a record's URI, per collection ("uri column", table).
-fn collection_tables(collection: &str) -> &'static [(&'static str, &'static str)] {
-    match collection {
-        "app.bsky.feed.post" => &[
-            ("post", "uri"),
-            ("feed_item", "uri"),
-            ("quote", "uri"),
-            ("post_embed_image", "\"postUri\""),
-            ("post_embed_video", "\"postUri\""),
-        ],
-        "app.bsky.feed.repost" => &[("repost", "uri"), ("feed_item", "uri")],
-        "app.bsky.feed.like" => &[("\"like\"", "uri")],
-        "app.bsky.graph.follow" => &[("follow", "uri")],
-        "app.bsky.graph.block" => &[("actor_block", "uri")],
-        "app.bsky.actor.profile" => &[("profile", "uri")],
-        "app.bsky.graph.list" => &[("list", "uri")],
-        "app.bsky.graph.listitem" => &[("list_item", "uri")],
-        "app.bsky.graph.listblock" => &[("list_block", "uri")],
-        "app.bsky.feed.threadgate" => &[("thread_gate", "uri")],
-        "app.bsky.feed.postgate" => &[("post_gate", "uri")],
-        "app.bsky.feed.generator" => &[("feed_generator", "uri")],
-        "app.bsky.labeler.service" => &[("labeler", "uri")],
-        "app.bsky.graph.starterpack" => &[("starter_pack", "uri")],
-        "app.bsky.graph.verification" => &[("verification", "uri")],
-        "community.lexicon.calendar.event" => &[("calendar_event", "uri")],
-        "community.lexicon.calendar.rsvp" => &[("calendar_rsvp", "uri")],
-        _ => &[],
-    }
-}
-
-/// The collection segment of `at://did/collection/rkey`.
-fn uri_collection(uri: &str) -> Option<&str> {
-    uri.split('/').nth(3)
-}
-
 /// Delete this repo's DB records that are absent from the freshly parsed CAR. Safe to run
 /// before the repo's inserts: the stale and incoming URI sets are disjoint.
 async fn reconcile_stale_records(pool: &Pool, parsed: &ParsedRepo) -> Result<()> {
@@ -556,7 +521,7 @@ async fn reconcile_stale_records(pool: &Pool, parsed: &ParsedRepo) -> Result<()>
     client
         .execute("DELETE FROM record WHERE uri = ANY($1)", &[&stale])
         .await?;
-    let mut by_collection: std::collections::HashMap<&str, Vec<String>> =
+    let mut by_collection: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     for uri in &stale {
         if let Some(c) = uri_collection(uri) {
@@ -564,13 +529,15 @@ async fn reconcile_stale_records(pool: &Pool, parsed: &ParsedRepo) -> Result<()>
         }
     }
     for (collection, uris) in by_collection {
-        for (table, col) in collection_tables(collection) {
-            client
-                .execute(
-                    &format!("DELETE FROM {table} WHERE {col} = ANY($1)"),
-                    &[&uris],
-                )
-                .await?;
+        let Some(tables) = tables_for(&collection) else {
+            continue;
+        };
+        for table in tables.all() {
+            let sql = format!(
+                "DELETE FROM {} WHERE {} = ANY($1)",
+                table.name, table.uri_column
+            );
+            client.execute(&sql, &[&uris]).await?;
         }
     }
     tracing::debug!(
@@ -836,7 +803,7 @@ async fn load_single_repo(args: &Args, pool: &Pool, did: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{collection_tables, manifest_rev_is_newer, uri_collection};
+    use super::manifest_rev_is_newer;
 
     #[test]
     fn rev_compare_decides_delta_load() {
@@ -845,29 +812,5 @@ mod tests {
         assert!(!manifest_rev_is_newer(Some(&loaded), "3lb2aaaaaaa2a"));
         assert!(!manifest_rev_is_newer(Some(&loaded), "3lb19999999zz"));
         assert!(manifest_rev_is_newer(None, "3lb2aaaaaaa2a"));
-    }
-
-    #[test]
-    fn uri_collection_extracts_segment() {
-        assert_eq!(
-            uri_collection("at://did:plc:abc/app.bsky.feed.post/3kabc"),
-            Some("app.bsky.feed.post")
-        );
-        assert_eq!(uri_collection("at://did:plc:abc"), None);
-    }
-
-    #[test]
-    fn post_deletes_cover_dependent_tables() {
-        let tables: Vec<&str> = collection_tables("app.bsky.feed.post")
-            .iter()
-            .map(|(t, _)| *t)
-            .collect();
-        assert!(tables.contains(&"post"));
-        assert!(tables.contains(&"feed_item"));
-        assert!(tables.contains(&"post_embed_image"));
-        assert_eq!(
-            collection_tables("com.example.custom"),
-            &[] as &[(&str, &str)]
-        );
     }
 }

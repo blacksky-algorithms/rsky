@@ -1,3 +1,4 @@
+use rsky_syntax::aturi::AtUri;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -121,6 +122,39 @@ pub enum WriteAction {
     /// recorded even when the commit changed no record. `uri` is the
     /// actor's `at://` URI and `cid` the commit's.
     Commit,
+}
+
+/// The AT URI of the record at `collection/rkey` in an actor's repo.
+pub fn record_uri(did: &str, collection: &str, rkey: &str) -> Result<AtUri, WintermuteError> {
+    AtUri::make(
+        did.to_owned(),
+        Some(collection.to_owned()),
+        Some(rkey.to_owned()),
+    )
+    .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))
+}
+
+/// The AT URI of the record at a repo path (`collection/rkey`), unchecked.
+///
+/// For a path already known to be well formed, such as a firehose op path.
+/// A key read from a repo export goes through [`checked_path_uri`].
+#[must_use]
+pub fn path_uri(did: &str, path: &str) -> AtUri {
+    AtUri::from_parts(did.to_owned(), format!("/{path}"))
+}
+
+/// The AT URI of the record at a repo path (`collection/rkey`), or `None`
+/// when the path does not form a valid one.
+#[must_use]
+pub fn checked_path_uri(did: &str, path: &str) -> Option<AtUri> {
+    let (collection, rkey) = path.split_once('/')?;
+    record_uri(did, collection, rkey).ok()
+}
+
+/// The AT URI of an actor's repo, which a commit job carries.
+#[must_use]
+pub fn actor_uri(did: &str) -> String {
+    AtUri::from_parts(did.to_owned(), String::new()).get_origin()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

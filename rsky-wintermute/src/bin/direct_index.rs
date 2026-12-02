@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -32,6 +31,10 @@ struct Args {
     /// Delete indexed records the repo no longer holds
     #[arg(long)]
     prune: bool,
+
+    /// Index only records missing from a table they belong in, or changed
+    #[arg(long)]
+    missing_only: bool,
 }
 
 #[tokio::main]
@@ -63,7 +66,7 @@ async fn main() -> Result<()> {
     )?;
     for did in &dids {
         println!("\n=== Processing {} ===", did);
-        match process_did(&pool, did, args.prune).await {
+        match process_did(&pool, did, &args).await {
             Ok(count) => println!("Successfully indexed {} records for {}", count, did),
             Err(e) => eprintln!("Failed to index {}: {}", did, e),
         }
@@ -73,7 +76,10 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn process_did(pool: &deadpool_postgres::Pool, did: &str, prune: bool) -> Result<usize> {
+async fn process_did(pool: &deadpool_postgres::Pool, did: &str, args: &Args) -> Result<usize> {
+    use rsky_wintermute::reconcile::prune::{self, Diff, Indexed};
+
+    let skip_boilerplate = *rsky_wintermute::config::RECORD_SKIP_BOILERPLATE;
     let prune_cutoff = (chrono::Utc::now() - chrono::Duration::seconds(60))
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string();
@@ -180,21 +186,65 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, prune: bool) -> 
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string();
 
+    // One read of what is indexed, compared with the repo, decides both what
+    // to delete and what to leave alone.
+    let uris: Vec<Option<AtUri>> = leaves
+        .iter()
+        .map(|entry| rsky_wintermute::types::checked_path_uri(did, &entry.key))
+        .collect();
+    let repo_records: Vec<(String, String)> = leaves
+        .iter()
+        .zip(&uris)
+        .filter_map(|(entry, uri)| Some((uri.as_ref()?.to_string(), entry.value.to_string())))
+        .collect();
+    let diff = if args.prune || args.missing_only {
+        let uris = repo_records.iter().map(|(uri, _)| uri.as_str());
+        Indexed::load(pool, did, uris)
+            .await?
+            .diff(&repo_records, &prune_cutoff, skip_boilerplate)
+    } else {
+        Diff::default()
+    };
+
+    // Pruning comes first: a stale row can hold the unique key of a record
+    // the repo re-created, and that record only indexes once the row is gone.
+    if args.prune {
+        if prune::export_is_behind(pool, did, &rev).await? {
+            println!("  Prune skipped: the repo at {rev} is older than what is indexed");
+        } else {
+            let pruned = prune::prune(
+                pool,
+                did,
+                &diff.delete,
+                &rev,
+                &prune_cutoff,
+                skip_boilerplate,
+            )
+            .await?;
+            println!(
+                "  Pruned: {} absent from the repo, {} still indexed",
+                pruned.absent, pruned.remaining
+            );
+        }
+    }
+
     let mut indexed_count = 0;
     let mut skipped_count = 0;
+    let mut unchanged_count = 0;
 
-    for entry in &leaves {
-        let uri_string = format!("at://{did}/{}", entry.key);
-        let Ok(uri) = AtUri::new(uri_string, None) else {
+    for (entry, uri) in leaves.iter().zip(&uris) {
+        let Some(uri) = uri else {
             skipped_count += 1;
             continue;
         };
 
-        let collection = uri.get_collection();
-        let rkey = uri.get_rkey();
-
-        if !rsky_wintermute::config::ingest_collection_allowed(&collection) {
+        if !rsky_wintermute::config::ingest_collection_allowed(&uri.get_collection()) {
             skipped_count += 1;
+            continue;
+        }
+
+        if args.missing_only && !diff.write.contains(&uri.to_string()) {
+            unchanged_count += 1;
             continue;
         }
 
@@ -202,9 +252,6 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, prune: bool) -> 
             let record_json_raw = serde_json::to_value(&parsed.record)?;
             let record_json = convert_record_to_ipld(&record_json_raw);
 
-            let uri_string = format!("at://{did}/{collection}/{rkey}");
-            let uri = AtUri::new(uri_string.clone(), None)
-                .map_err(|e| color_eyre::eyre::eyre!("Invalid URI {}: {}", uri_string, e))?;
             let cid = entry.value.to_string();
 
             let job = IndexJob {
@@ -221,13 +268,7 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, prune: bool) -> 
             };
 
             // Index directly to PostgreSQL
-            if let Err(e) = IndexerManager::process_job(
-                pool,
-                &job,
-                *rsky_wintermute::config::RECORD_SKIP_BOILERPLATE,
-            )
-            .await
-            {
+            if let Err(e) = IndexerManager::process_job(pool, &job, skip_boilerplate).await {
                 eprintln!("  Warning: failed to index {}: {}", job.uri, e);
             } else {
                 indexed_count += 1;
@@ -242,25 +283,8 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, prune: bool) -> 
     }
 
     println!("\r  Indexed: {}, Skipped: {}", indexed_count, skipped_count);
-
-    if prune {
-        let present: HashSet<String> = leaves
-            .iter()
-            .map(|entry| format!("at://{did}/{}", entry.key))
-            .collect();
-        let pruned = rsky_wintermute::reconcile::prune::prune_absent(
-            pool,
-            did,
-            &present,
-            &rev,
-            &prune_cutoff,
-            *rsky_wintermute::config::RECORD_SKIP_BOILERPLATE,
-        )
-        .await?;
-        println!(
-            "  Pruned: {} absent from the repo, {} still indexed",
-            pruned.absent, pruned.remaining
-        );
+    if args.missing_only {
+        println!("  Already indexed: {unchanged_count}");
     }
 
     // Update profile_agg

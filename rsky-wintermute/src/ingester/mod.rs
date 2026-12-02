@@ -8,7 +8,9 @@ use crate::SHUTDOWN;
 use crate::backfiller::convert_record_to_ipld;
 use crate::config::{CURSOR_SAVE_INTERVAL, DB_POOL_SIZE, FIREHOSE_PING_INTERVAL, WORKERS_INGESTER};
 use crate::storage::Storage;
-use crate::types::{CommitData, FirehoseEvent, IndexJob, WintermuteError, WriteAction};
+use crate::types::{
+    CommitData, FirehoseEvent, IndexJob, WintermuteError, WriteAction, actor_uri, path_uri,
+};
 use deadpool_postgres::{Config, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use futures::FutureExt;
 use futures::SinkExt;
@@ -870,8 +872,7 @@ impl IngesterManager {
                 continue;
             }
 
-            // Build AT-URI from repo DID + record path
-            let uri = format!("at://{}/{}", event.did, op.path);
+            let uri = path_uri(&event.did, &op.path).to_string();
 
             // Use CID from operation, or empty string for deletes
             let cid_str = op.cid.clone().unwrap_or_default();
@@ -915,7 +916,7 @@ impl IngesterManager {
         // the commit itself, so progress names every commit even one that
         // changed no record
         jobs.push(IndexJob {
-            uri: format!("at://{}", event.did),
+            uri: actor_uri(&event.did),
             cid: commit.cid.clone().unwrap_or_default(),
             action: WriteAction::Commit,
             record: None,
@@ -984,8 +985,7 @@ impl IngesterManager {
                 continue;
             }
 
-            // Build AT-URI from repo DID + record path
-            let uri = format!("at://{}/{}", event.did, op.path);
+            let uri = path_uri(&event.did, &op.path).to_string();
 
             // Use CID from operation, or empty string for deletes
             let cid_str = op.cid.clone().unwrap_or_default();
@@ -1028,7 +1028,7 @@ impl IngesterManager {
             storage.enqueue_firehose_live(&job)?;
         }
         storage.enqueue_firehose_live(&IndexJob {
-            uri: format!("at://{}", event.did),
+            uri: actor_uri(&event.did),
             cid: commit.cid.clone().unwrap_or_default(),
             action: WriteAction::Commit,
             record: None,
@@ -1069,12 +1069,7 @@ impl IngesterManager {
 
             match resolver.did.resolve(did.to_owned(), None).await {
                 Ok(Some(doc)) => {
-                    // Extract handle from alsoKnownAs (at:// URIs)
-                    let handle = doc.also_known_as.as_ref().and_then(|akas| {
-                        akas.iter()
-                            .find(|aka| aka.starts_with("at://"))
-                            .map(|aka| aka.strip_prefix("at://").unwrap_or(aka).to_lowercase())
-                    });
+                    let handle = rsky_common::get_handle(&doc).map(|handle| handle.to_lowercase());
 
                     if let Some(ref h) = handle {
                         // Verify handle resolves back to this DID
@@ -1121,7 +1116,7 @@ impl IngesterManager {
         Ok(())
     }
 
-    /// Process an account event by updating the actor's upstream status
+    /// Process an account event by writing the actor's upstream status
     async fn process_account_event(
         pool: &Pool,
         did: &str,
@@ -1162,6 +1157,13 @@ impl IngesterManager {
         };
 
         let client = pool.get().await?;
+        // An account event can arrive before the account's first indexed
+        // commit, and an update alone would drop the status it carries. A
+        // deletion is the exception: a row made for an account that is gone
+        // would never get a handle and never leave the resolution queue.
+        if upstream_status != Some("deleted") {
+            crate::actor_handle::ensure_actor(&client, did).await?;
+        }
         let result = client
             .execute(
                 "UPDATE actor
@@ -1181,7 +1183,7 @@ impl IngesterManager {
             );
         } else {
             tracing::debug!(
-                "skipped account event for {} (stale or actor missing); time={}",
+                "skipped account event for {} (stale, or a deletion of an unknown account); time={}",
                 did,
                 event_at
             );

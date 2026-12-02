@@ -8,7 +8,7 @@
 use super::frontier::{Frontier, FrontierClient};
 use super::{GateMode, progress_of};
 use crate::indexer::IndexerManager;
-use crate::types::{IndexJob, WintermuteError, WriteAction};
+use crate::types::{IndexJob, WintermuteError, WriteAction, path_uri};
 use deadpool_postgres::{Client, Pool};
 use lexicon_cid::Cid;
 use rsky_repo::readable_repo::ReadableRepo;
@@ -147,7 +147,7 @@ pub async fn car_contents(car_bytes: &[u8], did: &str) -> Result<CarContents, Wi
             .map_err(|e| WintermuteError::Serialization(format!("json failed: {e}")))?;
         let json = crate::backfiller::convert_record_to_ipld(&json);
         records.insert(
-            format!("at://{did}/{}", entry.key),
+            path_uri(did, &entry.key).to_string(),
             (entry.value.to_string(), json),
         );
     }
