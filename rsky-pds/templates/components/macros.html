@@ -32,9 +32,10 @@
 <span class="avatar {{ size_class }}">{% if !picture.is_empty() %}<img src="{{ picture }}" alt="">{% else %}{% include "icons/user.svg.html" %}{% endif %}</span>
 {% endmacro %}
 
-{% macro account_card(session, action, csrf, label) %}
+{% macro account_card(session, action, csrf, client_id, request_uri, label) %}
 <form method="post" action="{{ action }}">
   {% call csrf_fields(csrf) %}
+  {% call request_fields(client_id, request_uri) %}
   <input type="hidden" name="did" value="{{ session.did }}">
   <button type="submit" class="item item-outline" aria-label="{{ label }} {{ session.handle }}">
     <span class="item-media">{% call avatar("avatar-sm", session.picture) %}</span>

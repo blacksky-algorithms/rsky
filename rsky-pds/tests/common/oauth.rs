@@ -191,6 +191,25 @@ pub fn extract_csrf(html: &str) -> String {
     html[start..end].to_string()
 }
 
+/// The hidden fields the page's form for `action` submits, in order.
+pub fn hidden_fields(html: &str, action: &str) -> Vec<(String, String)> {
+    let start = html
+        .find(&format!("action=\"{action}\""))
+        .expect("form in page");
+    let form = &html[start..start + html[start..].find("</form>").expect("form end")];
+    form.split("<input type=\"hidden\" name=\"")
+        .skip(1)
+        .map(|field| {
+            let (name, rest) = field.split_once("\" value=\"").expect("hidden value");
+            let value = rest[..rest.find('"').expect("value end")]
+                .replace("&#x2f;", "/")
+                .replace("&quot;", "\"")
+                .replace("&amp;", "&");
+            (name.to_string(), value)
+        })
+        .collect()
+}
+
 pub fn authorize_path(client_id: &str, request_uri: &str) -> String {
     format!(
         "/oauth/authorize?{}",
