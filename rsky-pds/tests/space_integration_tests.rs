@@ -1297,6 +1297,69 @@ async fn put_and_apply_writes() {
     assert_eq!(status, Status::Ok, "{body}");
 }
 
+/// Turn `did`'s actor store back into the schema an account created under an
+/// older rsky-pds still has until its next write: before migration 006 the
+/// policy is a bare word (`member-list`) and members have no `read`/`write`.
+async fn downgrade_store_before_json_policies(client: &Client, did: &str) {
+    let location = client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .get_location(did)
+        .unwrap();
+    rusqlite::Connection::open(&location.db_location)
+        .unwrap()
+        .execute_batch(
+            "UPDATE space_def SET policy = 'member-list';\
+             ALTER TABLE space_member DROP COLUMN read;\
+             ALTER TABLE space_member DROP COLUMN write;\
+             DROP TABLE space_revoked;\
+             DROP INDEX space_writer_space_rev_idx;\
+             ALTER TABLE space_writer DROP COLUMN space_rev;\
+             DELETE FROM migrations WHERE name IN ('006', '007', '008');",
+        )
+        .unwrap();
+}
+
+/// A space created before the upgrade answers reads before its owner next
+/// writes: reads bring the store's policies to the current schema first, as
+/// the writer-set reads already do (Rudy's review of #360, #4).
+#[tokio::test]
+#[ignore = "bug: a space created before migration 006 answers reads with 500 until its owner writes"]
+async fn a_space_from_before_json_policies_answers_reads() {
+    let s = setup().await;
+    downgrade_store_before_json_policies(&s.client, AUTHOR_DID).await;
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.getSpace?space={}", s.space),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "getSpace: {body}");
+    assert_eq!(body["policy"]["$type"], "com.atproto.memberspace.policy");
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.memberspace.listMembers?space={}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "listMembers: {body}");
+    assert!(body.to_string().contains(MEMBER_DID), "listMembers: {body}");
+
+    // A member's credential, which checks the policy and the member's access.
+    let credential = mint_credential(&s).await;
+    assert_eq!(
+        credential_claims(&credential)["sub"],
+        s.space.as_str(),
+        "getSpaceCredential"
+    );
+}
+
 /// A space's policy is its authority's own state: `allowedApps`,
 /// `managingApp` and the rest are not for other accounts on the host to
 /// read, members or not (reference `getSpace.ts`: `assertSpaceAuthority`).
