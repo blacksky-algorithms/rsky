@@ -117,10 +117,6 @@ impl LocalViewer {
         )
     }
 
-    pub fn get_image_url(&self, pattern: String, cid: String) -> String {
-        self.images.build(&pattern, &self.did, &cid)
-    }
-
     fn blob_url(&self, pattern: &str, blob: &Blob) -> Option<String> {
         self.images.build_for(pattern, &self.did, blob)
     }
@@ -154,31 +150,20 @@ impl LocalViewer {
     }
 
     pub async fn get_profile_basic(&self) -> Result<Option<ProfileViewBasic>> {
-        let profile_res = self.actor_store.record.get_profile_record().await?;
+        let profile = self.actor_store.record.get_shown_profile().await?;
+        let profile = profile.unwrap_or_default();
         let account_res = self.account_manager.get_account(&self.did, None).await?;
         match account_res {
             None => Ok(None),
             Some(account_res) => {
-                let record: Option<Profile> = match profile_res {
-                    Some(content) => serde_ipld_dagcbor::from_slice(content.as_slice())?,
-                    None => None,
-                };
+                let avatar = profile.avatar.as_ref();
                 Ok(Some(ProfileViewBasic {
                     did: self.did.clone(),
                     handle: account_res
                         .handle
                         .unwrap_or_else(|| INVALID_HANDLE.to_string()),
-                    display_name: match record.clone() {
-                        Some(record) => record.display_name,
-                        None => None,
-                    },
-                    avatar: match record {
-                        Some(record) => match record.avatar {
-                            Some(avatar) => self.blob_url("avatar", &avatar),
-                            None => None,
-                        },
-                        None => None,
-                    },
+                    display_name: profile.display_name,
+                    avatar: avatar.and_then(|avatar| self.blob_url("avatar", avatar)),
                     associated: None,
                     viewer: None,
                     labels: None,

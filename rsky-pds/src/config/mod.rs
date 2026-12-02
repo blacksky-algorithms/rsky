@@ -241,6 +241,18 @@ fn sessions_since_from(value: Option<String>) -> Option<u64> {
     })
 }
 
+/// The pattern takes `%s` for the image kind, the DID and the CID, as the reference PDS reads
+/// it. One written with the `{}` this server read before is still understood, and an empty one
+/// is no pattern.
+fn cdn_url_pattern_from(value: Option<String>) -> Option<String> {
+    let pattern = value.filter(|pattern| !pattern.is_empty())?;
+    if pattern.contains("%s") || !pattern.contains("{}") {
+        return Some(pattern);
+    }
+    tracing::warn!("PDS_BSKY_APP_VIEW_CDN_URL_PATTERN uses {{}} placeholders; write them as %s");
+    Some(pattern.replace("{}", "%s"))
+}
+
 pub fn env_to_cfg() -> ServerConfig {
     let port = env_int("PDS_PORT").unwrap_or(2583);
     let hostname = env_str("PDS_HOSTNAME").unwrap_or("localhost".to_string());
@@ -301,7 +313,7 @@ pub fn env_to_cfg() -> ServerConfig {
             did: env_str("PDS_BSKY_APP_VIEW_DID").expect(
                 "if bsky appview service url is configured, must configure its did as well.",
             ),
-            cdn_url_pattern: env_str("PDS_BSKY_APP_VIEW_CDN_URL_PATTERN"),
+            cdn_url_pattern: cdn_url_pattern_from(env_str("PDS_BSKY_APP_VIEW_CDN_URL_PATTERN")),
         });
     let mod_service_cfg: Option<ServiceConfig> =
         env_str("PDS_MOD_SERVICE_URL").map(|mod_service_url| ServiceConfig {
@@ -440,6 +452,19 @@ mod tests {
     #[should_panic(expected = "RFC 3339")]
     fn sessions_since_rejects_other_formats() {
         sessions_since_from(Some("yesterday".to_string()));
+    }
+
+    #[test]
+    fn the_cdn_url_pattern_takes_the_references_placeholders() {
+        let read = |value: &str| cdn_url_pattern_from(Some(value.to_owned()));
+        let pattern = "https://cdn.test/img/%s/plain/%s/%s@jpeg";
+        assert_eq!(read(pattern).as_deref(), Some(pattern));
+        let earlier = "https://cdn.test/img/{}/plain/{}/{}@jpeg";
+        assert_eq!(read(earlier).as_deref(), Some(pattern));
+        let fixed = "https://cdn.test/one.jpeg";
+        assert_eq!(read(fixed).as_deref(), Some(fixed));
+        assert_eq!(read(""), None);
+        assert_eq!(cdn_url_pattern_from(None), None);
     }
 
     #[test]

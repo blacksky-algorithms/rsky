@@ -56,6 +56,15 @@ pub struct Blob {
     pub original: Option<OriginalBlob>,
 }
 
+impl Blob {
+    /// The CID of the blob's content: its `ref`, or the `cid` of a blob written before blob
+    /// refs existed.
+    pub fn cid_string(&self) -> Option<String> {
+        let cid = self.r#ref.map(|cid| cid.to_string());
+        cid.or_else(|| self.cid.clone())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct OriginalBlob {
     #[serde(
@@ -304,4 +313,27 @@ pub struct RefWriteUpdate {
 pub struct RefWriteDelete {
     pub collection: String,
     pub rkey: String,
+}
+
+#[cfg(test)]
+mod blob_tests {
+    use super::Blob;
+
+    #[test]
+    fn a_blob_names_its_content_by_ref_or_legacy_cid() {
+        let cid = "bafkreibjfgx2gprinfvicegelk5kosd6y2frmqpqzwqkg7usac74l3t2v4";
+        let mut blob = Blob {
+            r#type: None,
+            r#ref: None,
+            cid: Some("bafkreilegacy".to_owned()),
+            mime_type: "image/jpeg".to_owned(),
+            size: None,
+            original: None,
+        };
+        assert_eq!(blob.cid_string().as_deref(), Some("bafkreilegacy"));
+        blob.r#ref = Some(cid.parse().unwrap());
+        assert_eq!(blob.cid_string().as_deref(), Some(cid));
+        (blob.r#ref, blob.cid) = (None, None);
+        assert_eq!(blob.cid_string(), None);
+    }
 }

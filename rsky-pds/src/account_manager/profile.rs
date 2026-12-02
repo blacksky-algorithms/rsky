@@ -4,26 +4,12 @@ use crate::actor_store::blobstore::unavailable;
 use crate::actor_store::ActorStore;
 use crate::image::url::ImageUrlBuilder;
 use anyhow::Result;
-use rsky_lexicon::com::atproto::repo::Blob;
-use serde::Deserialize;
 
 /// A display name and an avatar URL, as far as the profile gives them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Shown {
     pub name: Option<String>,
     pub picture: Option<String>,
-}
-
-// Each field is read on its own, so one the record got wrong does not hide the other.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NameOf {
-    display_name: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct AvatarOf {
-    avatar: Option<Blob>,
 }
 
 #[derive(Clone)]
@@ -53,15 +39,12 @@ impl Profiles {
             return Ok(Shown::default());
         }
         let reader = self.actor_store.read(did.to_owned(), unavailable()).await?;
-        let Some(content) = reader.record.get_profile_record().await? else {
-            return Ok(Shown::default());
-        };
-        let name = serde_ipld_dagcbor::from_slice::<NameOf>(&content);
-        let avatar = serde_ipld_dagcbor::from_slice::<AvatarOf>(&content);
-        let avatar = avatar.ok().and_then(|profile| profile.avatar);
+        let profile = reader.record.get_shown_profile().await?;
+        let profile = profile.unwrap_or_default();
+        let avatar = profile.avatar.as_ref();
         Ok(Shown {
-            name: name.ok().and_then(|profile| profile.display_name),
-            picture: avatar.and_then(|blob| self.images.build_for("avatar", did, &blob)),
+            name: profile.display_name,
+            picture: avatar.and_then(|blob| self.images.build_for("avatar", did, blob)),
         })
     }
 }

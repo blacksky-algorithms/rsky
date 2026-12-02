@@ -320,6 +320,36 @@ async fn profile_munge_overlays_record_fields_and_counts_local_posts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_basic_profile_comes_from_the_stored_record() {
+    let (_dir, viewer) = test_viewer().await;
+    let basic = viewer.get_profile_basic().await.unwrap().unwrap();
+    assert_eq!((basic.display_name, basic.avatar), (None, None));
+
+    let record = json!({
+        "$type": "app.bsky.actor.profile",
+        "displayName": "Alice",
+        "avatar": { "cid": "bafkreilegacy", "mimeType": "image/jpeg" },
+    });
+    let content = serde_ipld_dagcbor::to_vec(&record).unwrap();
+    let stored = viewer.actor_store.record.db.run(move |conn| {
+        conn.execute(
+            "INSERT INTO repo_block (cid, \"repoRev\", size, content) VALUES ('cid', 'rev', ?1, ?2)",
+            rusqlite::params![content.len() as i64, content],
+        )?;
+        conn.execute(
+            "INSERT INTO record (uri, cid, collection, rkey, \"repoRev\", \"indexedAt\") \
+             VALUES ('at://x/app.bsky.actor.profile/self', 'cid', 'app.bsky.actor.profile', 'self', 'rev', 'now')",
+            [],
+        )?;
+        Ok(())
+    });
+    stored.await.unwrap();
+    let basic = viewer.get_profile_basic().await.unwrap().unwrap();
+    assert_eq!(basic.display_name.as_deref(), Some("Alice"));
+    assert!(basic.avatar.unwrap().contains("bafkreilegacy"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn profile_munge_shows_an_avatar_written_before_blob_refs() {
     let (_dir, viewer) = test_viewer().await;
     let mut record = profile_record("New Name", "new bio");
