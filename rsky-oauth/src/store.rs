@@ -673,6 +673,7 @@ mod tests {
 
     fn token(did: &str) -> TokenData {
         TokenData {
+            actor_did: None,
             created_at: 0,
             updated_at: 0,
             expires_at: 1,
@@ -1049,6 +1050,7 @@ mod tests {
     async fn request_and_token_error_branches() {
         let store = MemoryOAuthStore::new();
         let request = RequestData {
+            actor_did: None,
             client_id: "client-1".to_string(),
             client_auth: ClientAuth::None,
             parameters: parameters(),

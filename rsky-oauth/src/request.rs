@@ -63,6 +63,9 @@ pub struct RequestData {
     pub device_id: Option<String>,
     pub did: Option<String>,
     pub code: Option<String>,
+    /// The member who approved the request on behalf of `did`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_did: Option<String>,
 }
 
 impl RequestData {
@@ -128,6 +131,7 @@ mod tests {
     #[test]
     fn request_data_lifecycle_flags() {
         let mut data = RequestData {
+            actor_did: None,
             client_id: "https://app.example.com/client".to_string(),
             client_auth: ClientAuth::None,
             parameters: parameters(),

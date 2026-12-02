@@ -18,7 +18,7 @@ rsky-identity = { workspace = true }
 rsky-lexicon = { workspace = true }
 rsky-repo = { workspace = true }
 rsky-syntax = { workspace = true }
-rsky-oauth = { path = "../rsky-oauth", version = "1.0.0" }
+rsky-oauth = { path = "../rsky-oauth", version = "2.0.0" }
 rsky-space = { path = "../rsky-space", version = "0.4.0" }
 rsky-space-host = { path = "../rsky-space-host", version = "0.5.4" }
 async-trait = "0.1"

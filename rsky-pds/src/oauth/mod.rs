@@ -139,6 +139,8 @@ impl SharedOAuthProvider {
         }
         .expect("valid DPoP nonce rotation interval");
         let provider = OAuthProvider::new(OAuthProviderConfig {
+            scope_narrower: None,
+            allow_bearer: false,
             issuer,
             audience,
             signing_key,
