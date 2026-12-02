@@ -8326,6 +8326,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsky-group-host"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum 0.7.9",
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "http-body-util",
+ "rand 0.8.5",
+ "reqwest 0.12.23",
+ "rsky-common",
+ "rsky-crypto",
+ "rsky-identity",
+ "rsky-lexicon",
+ "rsky-oauth",
+ "rsky-repo",
+ "rsky-space",
+ "rsky-space-host",
+ "rsky-syntax",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tower 0.4.13",
+ "tower-http 0.5.2",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "rsky-identity"
 version = "0.3.0"
 dependencies = [
@@ -8400,7 +8435,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-lexicon"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
