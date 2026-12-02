@@ -393,7 +393,14 @@ mod tests {
         }
     }
 
+    /// A client for the app at `endpoint`, with no method remembered for it:
+    /// wiremock reuses its servers across tests, so an endpoint may come with
+    /// the method an earlier test's app answered on.
     fn client(endpoint: &str, timeout: Duration) -> HttpManagingApp {
+        answered_by()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(endpoint);
         HttpManagingApp::with_timeout(
             format!("{APP_DID}#managing_app"),
             "did:plc:auth".to_string(),
