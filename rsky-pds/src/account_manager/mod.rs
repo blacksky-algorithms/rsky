@@ -75,6 +75,8 @@ pub struct DisableInviteCodesOpts {
 pub struct AccountManager {
     pub db: Db,
     admission: std::sync::Arc<crate::admission::Admission>,
+    /// Signalled each time an account is activated.
+    pub activated: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl std::fmt::Debug for AccountManager {
@@ -88,6 +90,7 @@ impl AccountManager {
         Self {
             db,
             admission: std::sync::Arc::new(crate::admission::Admission::unrestricted()),
+            activated: std::sync::Arc::default(),
         }
     }
 
@@ -278,7 +281,9 @@ impl AccountManager {
 
     pub async fn activate_account(&self, did: &str) -> Result<()> {
         self.admit(did)?;
-        account::activate_account(did, &self.db).await
+        account::activate_account(did, &self.db).await?;
+        self.activated.notify_one();
+        Ok(())
     }
 
     pub async fn get_account_status(&self, handle_or_did: &str) -> Result<AccountStatus> {

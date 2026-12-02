@@ -354,7 +354,7 @@ is lost cannot be used until a new one is published.
   and followed by an `#identity` event. It pauses
   `PDS_SPACES_MIGRATION_PUBLISH_INTERVAL_MS` between accounts, backs off from
   30 seconds up to an hour when the directory answers 429 or 5xx, and looks
-  for new work every hour. Taken-down and deactivated accounts are left until
+  for new work every hour and whenever an account is activated. Taken-down and deactivated accounts are left until
   they are active again.
 - Publishing counts as a client write. An account the write allowlist does
   not mark `active` is skipped, and an account being published shows in

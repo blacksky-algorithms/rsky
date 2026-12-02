@@ -741,6 +741,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
             plc: plc::Client::new(cfg.identity.plc_url.clone()),
             rotation_key: *apis::com::atproto::server::PDS_PLC_ROTATION_KEYPAIR,
             stop: tokio_util::sync::CancellationToken::new(),
+            wake: account_manager.activated.clone(),
         };
         Some(publisher.spawn())
     } else {

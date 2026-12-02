@@ -18,8 +18,9 @@ use anyhow::Result;
 use rsky_common::env::{env_int, env_str};
 use rsky_crypto::utils::encode_did_key;
 use secp256k1::Keypair;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -202,6 +203,8 @@ pub struct Publisher {
     pub plc: plc::Client,
     pub rotation_key: Keypair,
     pub stop: CancellationToken,
+    /// Signalled when an account may have become publishable, so the next pass starts now.
+    pub wake: Arc<Notify>,
 }
 
 impl Publisher {
@@ -218,11 +221,21 @@ impl Publisher {
                 Ok(report) => tracing::info!(?report, "spaces migration pass complete"),
                 Err(error) => tracing::error!(%error, "spaces migration pass failed"),
             }
-            if !self.pause(self.pacing.rescan_interval).await {
+            if !self.rest().await {
                 break;
             }
         }
         tracing::info!("spaces migration publisher stopped");
+    }
+
+    /// Waits for the next pass: the rescan interval, or less when woken. False once stopped.
+    async fn rest(&self) -> bool {
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => false,
+            () = self.wake.notified() => true,
+            () = tokio::time::sleep(self.pacing.rescan_interval) => true,
+        }
     }
 
     /// Waits, unless the publisher is stopped first. False once it is stopped.
@@ -396,6 +409,7 @@ impl Publisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account_manager::AccountManager;
     use crate::admission::{Admission, NotAdmitted};
     use crate::config::ActorStoreConfig;
     use crate::crawlers::Crawlers;
@@ -407,7 +421,6 @@ mod tests {
     use secp256k1::{Secp256k1, SecretKey};
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     const ALICE: &str = "did:plc:alice";
     const BOB: &str = "did:plc:bob";
@@ -542,6 +555,7 @@ mod tests {
             plc: plc::Client::new(plc.url.clone()),
             rotation_key,
             stop: CancellationToken::new(),
+            wake: Arc::default(),
         };
         World {
             _dir: dir,
@@ -1108,6 +1122,36 @@ mod tests {
         assert!(running.stop(HOUR).await);
         assert!(running.stop(HOUR).await);
         assert_eq!(plc.posted().len(), 1);
+    }
+
+    /// A migrated-in account is deactivated until its owner activates it, which is when its
+    /// key can first be published.
+    #[tokio::test]
+    async fn an_activation_starts_the_next_pass() {
+        let mut world = world().await;
+        world.publisher.pacing.rescan_interval = HOUR;
+        world
+            .account(ALICE, "2026-01-01T00:00:00.000Z", (true, false), Some(0x22))
+            .await;
+        world
+            .account(BOB, "2026-01-02T00:00:00.000Z", (false, false), Some(0x23))
+            .await;
+        world.serve(ALICE, &keypair(0x11), &keypair(0x22));
+        world.serve(BOB, &keypair(0x11), &keypair(0x23));
+        let mut account_manager = AccountManager::new(world.publisher.account_db.clone());
+        account_manager.activated = world.publisher.wake.clone();
+        let World {
+            _dir,
+            plc,
+            publisher,
+        } = world;
+        let running = publisher.spawn();
+
+        // The first pass has gone by the deactivated account once the later one is published.
+        assert_eq!(posted_count(&plc, 1).await, 1);
+        account_manager.activate_account(ALICE).await.unwrap();
+        assert_eq!(posted_count(&plc, 2).await, 2);
+        assert!(running.stop(HOUR).await);
     }
 
     #[tokio::test]
