@@ -367,52 +367,13 @@ async fn live_migration_roundtrip() {
 }
 
 #[tokio::test]
-async fn space_meta_export_and_import() {
+async fn space_meta_methods_are_not_served() {
     let h = harness();
-    let did = create_group(&h.state, "riders").await;
-    let space = seed(&h.state, &did).await;
-    let export = format!("/xrpc/org.atgrp.internal.exportSpaceMeta?space={space}");
-    assert_eq!(
-        send(&h.state, "GET", &export, Some(STRANGER), None).await.0,
-        StatusCode::FORBIDDEN
-    );
-    let (status, meta) = send(&h.state, "GET", &export, Some(FOUNDER), None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(meta["spaceType"], FORUM);
-    let other = create_group(&h.state, "walkers").await;
-    let import = "/xrpc/org.atgrp.internal.importSpaceMeta";
-    let body = json!({ "group": other, "meta": meta });
-    assert_eq!(
-        send(&h.state, "POST", import, Some(STRANGER), Some(body.clone()))
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
-    h.hook.0.lock().unwrap().clear();
-    let (status, out) = send(&h.state, "POST", import, Some(FOUNDER), Some(body.clone())).await;
-    assert_eq!(status, StatusCode::OK, "{out}");
-    assert_eq!(out["records"], 1);
-    assert_eq!(h.hook.0.lock().unwrap().len(), 1);
-    let copied = h
-        .state
-        .lifecycle_store
-        .all_records(&other, &format!("{FORUM}/main"))
-        .await
-        .unwrap();
-    assert_eq!(copied[0].rkey, "s1");
-    assert_eq!(
-        send(&h.state, "POST", import, Some(FOUNDER), Some(body))
-            .await
-            .1["error"],
-        "SpaceAlreadyExists"
-    );
-    let bad = json!({ "group": other, "meta": { "spaceType": FORUM, "skey": "x", "records": [{ "rkey": "1" }] } });
-    assert_eq!(
-        send(&h.state, "POST", import, Some(FOUNDER), Some(bad))
-            .await
-            .0,
-        StatusCode::BAD_REQUEST
-    );
+    for (method, nsid) in [("GET", "exportSpaceMeta"), ("POST", "importSpaceMeta")] {
+        let uri = format!("/xrpc/org.atgrp.internal.{nsid}");
+        let (status, _) = send(&h.state, method, &uri, Some(FOUNDER), Some(json!({}))).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{nsid}");
+    }
 }
 
 #[tokio::test]

@@ -53,14 +53,6 @@ pub fn routes() -> Router<AppState> {
             "/xrpc/org.atgrp.internal.migrateComplete",
             post(migrate_complete),
         )
-        .route(
-            "/xrpc/org.atgrp.internal.exportSpaceMeta",
-            get(export_space_meta),
-        )
-        .route(
-            "/xrpc/org.atgrp.internal.importSpaceMeta",
-            post(import_space_meta),
-        )
 }
 
 /// What this host keeps of a space as its authority, with the group's
@@ -303,14 +295,13 @@ struct Source<'a> {
 
 impl Source<'_> {
     async fn get(&self, query: &[(&str, &str)]) -> ApiResult<reqwest::Response> {
-        let mut all = vec![("group", self.group)];
+        let mut all = vec![("group", self.group), ("token", self.token)];
         all.extend_from_slice(query);
         let url = format!("{}/xrpc/org.atgrp.internal.migrateExport", self.url);
         let url = outbound::checked(&url)?;
         let res = outbound::client()
             .get(url)
             .query(&all)
-            .bearer_auth(self.token)
             .send()
             .await
             .map_err(outbound::upstream)?;
@@ -624,12 +615,10 @@ async fn migrate_complete(
         .ok_or_else(|| ApiError::bad("InvalidRequest", "recommendedCreds names no host"))?
         .to_string();
     let mut changes = creds.clone();
-    let mut keys: Vec<Value> = state
-        .lifecycle_store
-        .list_recovery_keys(&did)
+    let mut keys: Vec<Value> = super::recovery::steward_keys(&state, &group)
         .await?
         .into_iter()
-        .map(|k| json!(k.key_did))
+        .map(Value::String)
         .collect();
     keys.extend(
         creds["rotationKeys"]
@@ -719,54 +708,6 @@ async fn migrate_activate(
     )
     .await;
     Ok(Json(json!({ "spaces": spaces })))
-}
-
-#[derive(Deserialize)]
-struct SpaceMetaParams {
-    space: String,
-}
-
-async fn export_space_meta(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(p): Query<SpaceMetaParams>,
-) -> ApiResult<Json<Value>> {
-    let actor = extract_actor_did(&headers)?;
-    let space = spaces::hosted(&state, &p.space).await?;
-    require(&state, space.did(), &actor, GroupAction::ManageSpaces).await?;
-    Ok(Json(space_meta(&state, &space).await?))
-}
-
-async fn import_space_meta(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> ApiResult<Json<Value>> {
-    let actor = extract_actor_did(&headers)?;
-    let group = super::active_group(&state, str_field(&body, "group")?).await?;
-    let did = group.record.did.clone();
-    require(&state, &did, &actor, GroupAction::ManageSpaces).await?;
-    let meta = &body["meta"];
-    let (space_type, skey) = (str_field(meta, "spaceType")?, str_field(meta, "skey")?);
-    let key = HostKey::from_bytes(&group.signing_key)?;
-    let (detail, commit) = space_from_meta(&did, &key, meta)?;
-    let uri = SpaceId::new(did.as_str(), space_type, skey).uri();
-    let rev = commit.rev.clone();
-    let records = commit.writes.len();
-    state
-        .lifecycle_store
-        .create_space_with_commit(detail, commit)
-        .await?;
-    super::handlers::announce(&state, &did, &uri, &rev).await;
-    audit(
-        &state,
-        &did,
-        Some(&actor),
-        "importSpaceMeta",
-        json!({ "space": uri }),
-    )
-    .await;
-    Ok(Json(json!({ "space": uri, "records": records })))
 }
 
 #[cfg(test)]

@@ -63,17 +63,35 @@ pub fn check_did_key(key: &str) -> ApiResult<()> {
         })
 }
 
+/// The stewards' recovery keys as the group's identity has them: the
+/// directory's last operation's rotation keys other than this host's, or
+/// those kept here when identities stay on this host.
+pub async fn steward_keys(state: &AppState, group: &GroupDetail) -> ApiResult<Vec<String>> {
+    if state.config.plc_url == super::plc::LOCAL_PLC {
+        return Ok(state
+            .lifecycle_store
+            .list_recovery_keys(&group.record.did)
+            .await?
+            .into_iter()
+            .map(|k| k.key_did)
+            .collect());
+    }
+    let host = rotation_key(group)?.did_key();
+    let op = super::plc::last_op(state, &group.record.did).await?;
+    Ok(op["rotationKeys"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|k| *k != host)
+        .map(str::to_string)
+        .collect())
+}
+
 /// Rotation keys, stewards' first, ahead of the host's.
 async fn rotation_keys(state: &AppState, group: &GroupDetail) -> ApiResult<Vec<String>> {
-    let host = rotation_key(group)?.did_key();
-    let mut keys: Vec<String> = state
-        .lifecycle_store
-        .list_recovery_keys(&group.record.did)
-        .await?
-        .into_iter()
-        .map(|k| k.key_did)
-        .collect();
-    keys.push(host);
+    let mut keys = steward_keys(state, group).await?;
+    keys.push(rotation_key(group)?.did_key());
     Ok(keys)
 }
 
@@ -86,8 +104,8 @@ async fn add_recovery_key(
     let did = &group.record.did;
     let key = str_field(&body, "key")?;
     check_did_key(key)?;
-    let held = state.lifecycle_store.list_recovery_keys(did).await?;
-    if held.iter().any(|k| k.key_did == key) {
+    let held = steward_keys(&state, &group).await?;
+    if held.iter().any(|k| k == key) {
         return Err(ApiError::bad(
             "AlreadyAdded",
             format!("{key} is already a recovery key"),
@@ -99,14 +117,18 @@ async fn add_recovery_key(
             format!("a group holds at most {} recovery keys", max_keys(&state)),
         ));
     }
-    let mut keys: Vec<String> = held.into_iter().map(|k| k.key_did).collect();
+    let mut keys = held;
     keys.push(key.to_string());
     keys.push(rotation_key(&group)?.did_key());
     update_plc(&state, &group, |op| op["rotationKeys"] = json!(keys)).await?;
-    state
+    let kept = state
         .lifecycle_store
         .add_recovery_key_detail(did, key, body["label"].as_str(), Some(&actor))
-        .await?;
+        .await;
+    match kept {
+        Ok(_) | Err(crate::error::GroupHostError::Conflict(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
     audit(
         &state,
         did,
@@ -132,18 +154,14 @@ async fn remove_recovery_key(
             "this host's own key cannot be removed",
         ));
     }
-    let held = state.lifecycle_store.list_recovery_keys(did).await?;
-    if !held.iter().any(|k| k.key_did == key) {
+    let held = steward_keys(&state, &group).await?;
+    if !held.iter().any(|k| k == key) {
         return Err(ApiError::bad(
             "UnknownKey",
             format!("{key} is not a recovery key"),
         ));
     }
-    let mut keys: Vec<String> = held
-        .into_iter()
-        .map(|k| k.key_did)
-        .filter(|k| k != key)
-        .collect();
+    let mut keys: Vec<String> = held.into_iter().filter(|k| k != key).collect();
     keys.push(rotation_key(&group)?.did_key());
     update_plc(&state, &group, |op| op["rotationKeys"] = json!(keys)).await?;
     state.lifecycle_store.remove_recovery_key(did, key).await?;

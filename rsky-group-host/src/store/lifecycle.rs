@@ -428,6 +428,8 @@ pub trait LifecycleStore: Send + Sync {
     ) -> Result<Page<String>>;
 
     async fn put_job(&self, job: MigrationJob) -> Result<()>;
+    /// Inserts the job unless one with its id exists; returns whether it did.
+    async fn insert_job(&self, job: MigrationJob) -> Result<bool>;
     async fn get_job(&self, id: &str) -> Result<Option<MigrationJob>>;
     async fn find_job(&self, kind: &str, group_did: &str) -> Result<Option<MigrationJob>>;
     async fn delete_job(&self, id: &str) -> Result<bool>;
@@ -1419,29 +1421,13 @@ impl LifecycleStore for SqliteLifecycleStore {
     }
 
     async fn put_job(&self, job: MigrationJob) -> Result<()> {
-        self.db
-            .with_conn(move |c| {
-                c.execute(
-                    &format!(
-                        "INSERT OR REPLACE INTO migration_jobs ({JOB_COLUMNS}) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
-                    ),
-                    params![
-                        job.id,
-                        job.kind,
-                        job.group_did,
-                        job.actor_did,
-                        job.state,
-                        job.token,
-                        job.detail_json,
-                        job.expires_at,
-                        job.created_at,
-                        job.updated_at
-                    ],
-                )?;
-                Ok(())
-            })
+        write_job(&self.db, job, "INSERT OR REPLACE")
             .await
+            .map(|_| ())
+    }
+
+    async fn insert_job(&self, job: MigrationJob) -> Result<bool> {
+        write_job(&self.db, job, "INSERT OR IGNORE").await
     }
 
     async fn get_job(&self, id: &str) -> Result<Option<MigrationJob>> {
@@ -1533,6 +1519,31 @@ impl LifecycleStore for SqliteLifecycleStore {
             })
             .await
     }
+}
+
+async fn write_job(db: &SqliteDb, job: MigrationJob, verb: &'static str) -> Result<bool> {
+    db.with_conn(move |c| {
+        let n = c.execute(
+            &format!(
+                "{verb} INTO migration_jobs ({JOB_COLUMNS}) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+            ),
+            params![
+                job.id,
+                job.kind,
+                job.group_did,
+                job.actor_did,
+                job.state,
+                job.token,
+                job.detail_json,
+                job.expires_at,
+                job.created_at,
+                job.updated_at
+            ],
+        )?;
+        Ok(n > 0)
+    })
+    .await
 }
 
 fn domain_row(r: &Row) -> rusqlite::Result<GroupDomain> {
@@ -1677,6 +1688,43 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(sp.rev.as_deref(), Some("r1"));
+    }
+
+    #[tokio::test]
+    async fn space_and_first_commit_are_one_step() {
+        let s = store();
+        s.create_group(new_group("did:plc:g", "g.test"))
+            .await
+            .unwrap();
+        let commit = |prev: Option<&str>| RepoCommit {
+            group_did: "did:plc:g".into(),
+            space_key: "org.atgrp.space/forum".into(),
+            rev: "r1".into(),
+            prev_rev: prev.map(str::to_string),
+            head: "h".into(),
+            writes: vec![write("a.b.c", "1", Some("x"))],
+            blocks: vec![],
+        };
+        let failed = s
+            .create_space_with_commit(space("did:plc:g", "forum"), commit(Some("stale")))
+            .await;
+        assert!(matches!(failed, Err(GroupHostError::Conflict(_))));
+        assert!(s.list_spaces("did:plc:g").await.unwrap().is_empty());
+        s.create_space_with_commit(space("did:plc:g", "forum"), commit(None))
+            .await
+            .unwrap();
+        assert_eq!(
+            s.all_records("did:plc:g", "org.atgrp.space/forum")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let again = s
+            .create_space_with_commit(space("did:plc:g", "forum"), commit(None))
+            .await
+            .unwrap_err();
+        assert!(again.to_string().starts_with("SpaceAlreadyExists"));
     }
 
     #[tokio::test]
@@ -1868,8 +1916,11 @@ mod tests {
         assert_eq!(s.get_job("j1").await.unwrap(), Some(job.clone()));
         assert_eq!(
             s.find_job("migrate_out", "did:plc:g").await.unwrap(),
-            Some(job)
+            Some(job.clone())
         );
+        assert!(!s.insert_job(job.clone()).await.unwrap());
+        assert!(s.delete_job("j1").await.unwrap());
+        assert!(s.insert_job(job).await.unwrap());
         assert!(s.delete_job("j1").await.unwrap());
 
         for i in 0..3 {

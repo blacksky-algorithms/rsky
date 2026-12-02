@@ -115,31 +115,30 @@ async fn delegated(
     Ok((user, decoded.claims.jti, decoded.claims.exp))
 }
 
+/// Spends the delegation token: the first insert of its id wins, so two
+/// requests presenting it at once cannot both buy a credential.
 async fn spend(state: &AppState, user: &str, jti: &str, exp: u64) -> ApiResult<()> {
     let id = format!("{DELEGATION_JOB}:{user}:{jti}");
-    if state.lifecycle_store.get_job(&id).await?.is_some() {
+    let now = rsky_common::now();
+    let until = chrono::DateTime::from_timestamp(exp as i64, 0)
+        .map(|t| t.format(rsky_common::RFC3339_VARIANT).to_string());
+    let spent = job(
+        id,
+        DELEGATION_JOB,
+        user,
+        Some(user),
+        "spent",
+        None,
+        json!({}),
+        until,
+        &now,
+    );
+    if !state.lifecycle_store.insert_job(spent).await? {
         return Err(ApiError::bad(
             "InvalidDelegationToken",
             "the delegation token was used already",
         ));
     }
-    let now = rsky_common::now();
-    let until = chrono::DateTime::from_timestamp(exp as i64, 0)
-        .map(|t| t.format(rsky_common::RFC3339_VARIANT).to_string());
-    state
-        .lifecycle_store
-        .put_job(job(
-            id,
-            DELEGATION_JOB,
-            user,
-            Some(user),
-            "spent",
-            None,
-            json!({}),
-            until,
-            &now,
-        ))
-        .await?;
     Ok(())
 }
 

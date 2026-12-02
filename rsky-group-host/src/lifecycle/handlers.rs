@@ -426,39 +426,72 @@ async fn get_stats(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct LogsParams {
-    group: Option<String>,
+    trace: Option<String>,
+    message: Option<String>,
+    level: Option<String>,
+    min_ms: Option<u64>,
     limit: Option<usize>,
 }
 
+const LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
+
+/// The host's own lines, for the accounts it names as its operators: its
+/// service identity. Lines are its audit log, each at `info` and timed at
+/// nothing, so a request for a trace or a duration finds none.
 async fn get_logs(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(p): Query<LogsParams>,
 ) -> ApiResult<Json<Value>> {
     let actor = extract_actor_did(&headers)?;
-    let group = p
-        .group
-        .ok_or_else(|| ApiError::bad("InvalidRequest", "group is required"))?;
-    group_detail(&state, &group).await?;
-    steward(&state, &group, &actor).await?;
-    let entries = state
-        .lifecycle_store
-        .list_audit(Some(&group), p.limit.unwrap_or(100).clamp(1, 500))
-        .await?;
-    let lines: Vec<Value> = entries
+    if actor != state.config.service_did {
+        return Err(GroupHostError::Forbidden(
+            "only this host's operators may read its logs".into(),
+        )
+        .into());
+    }
+    let level = p.level.as_deref().unwrap_or("trace");
+    let rank = LEVELS
+        .iter()
+        .position(|l| *l == level)
+        .ok_or_else(|| ApiError::bad("InvalidRequest", format!("unknown level {level}")))?;
+    if p.trace.as_ref().is_some_and(|t| t.len() > 64)
+        || p.message.as_ref().is_some_and(|m| m.len() > 200)
+    {
+        return Err(ApiError::bad(
+            "InvalidRequest",
+            "trace or message is too long",
+        ));
+    }
+    let info = LEVELS.iter().position(|l| *l == "info").unwrap_or_default();
+    let limit = p
+        .limit
+        .unwrap_or(if p.trace.is_some() { 500 } else { 100 })
+        .clamp(1, 500);
+    if p.trace.is_some() || p.min_ms.unwrap_or(0) > 0 || rank > info {
+        return Ok(Json(json!({ "lines": [] })));
+    }
+    let entries = state.lifecycle_store.list_audit(None, 1000).await?;
+    let mut lines: Vec<Value> = entries
         .into_iter()
+        .filter(|e| p.message.as_ref().is_none_or(|m| *m == e.action))
         .map(|e| {
             json!({ "line": {
                 "timestamp": e.created_at,
                 "level": "info",
                 "message": e.action,
-                "group": e.group_did,
-                "actor": e.actor_did,
-                "detail": serde_json::from_str::<Value>(&e.detail_json).unwrap_or(Value::Null),
+                "fields": {
+                    "group": e.group_did,
+                    "actor": e.actor_did,
+                    "detail": serde_json::from_str::<Value>(&e.detail_json).unwrap_or(Value::Null),
+                },
             }})
         })
         .collect();
+    let skip = lines.len().saturating_sub(limit);
+    lines.drain(..skip);
     Ok(Json(json!({ "lines": lines })))
 }
 
@@ -993,14 +1026,9 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
 
-        let (status, out) = send(
-            &h.state,
-            "GET",
-            &format!("/xrpc/org.atgrp.internal.getLogs?group={did}"),
-            Some(FOUNDER),
-            None,
-        )
-        .await;
+        let operator = h.state.config.service_did.clone();
+        let logs = |q: &str| format!("/xrpc/org.atgrp.internal.getLogs{q}");
+        let (status, out) = send(&h.state, "GET", &logs(""), Some(&operator), None).await;
         assert_eq!(status, StatusCode::OK);
         let actions: Vec<&str> = out["lines"]
             .as_array()
@@ -1012,29 +1040,48 @@ mod tests {
             actions,
             vec!["createGroup", "deactivateGroup", "activateGroup"]
         );
+        let (_, out) = send(
+            &h.state,
+            "GET",
+            &logs("?message=deactivateGroup&level=info"),
+            Some(&operator),
+            None,
+        )
+        .await;
+        assert_eq!(out["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(out["lines"][0]["line"]["fields"]["group"], json!(did));
+        let (_, out) = send(&h.state, "GET", &logs("?limit=1"), Some(&operator), None).await;
+        assert_eq!(out["lines"][0]["line"]["message"], "activateGroup");
+        for q in ["?level=warn", "?minMs=5", "?trace=abc"] {
+            let (status, out) = send(&h.state, "GET", &logs(q), Some(&operator), None).await;
+            assert_eq!(
+                (status, out["lines"].clone()),
+                (StatusCode::OK, json!([])),
+                "{q}"
+            );
+        }
         assert_eq!(
-            send(
-                &h.state,
-                "GET",
-                "/xrpc/org.atgrp.internal.getLogs",
-                Some(FOUNDER),
-                None
-            )
-            .await
-            .0,
+            send(&h.state, "GET", &logs("?level=loud"), Some(&operator), None)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let long = format!("?trace={}", "x".repeat(65));
+        assert_eq!(
+            send(&h.state, "GET", &logs(&long), Some(&operator), None)
+                .await
+                .0,
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            send(
-                &h.state,
-                "GET",
-                &format!("/xrpc/org.atgrp.internal.getLogs?group={did}"),
-                Some(STRANGER),
-                None
-            )
-            .await
-            .0,
+            send(&h.state, "GET", &logs(""), Some(FOUNDER), None)
+                .await
+                .0,
             StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(&h.state, "GET", &logs(""), None, None).await.0,
+            StatusCode::UNAUTHORIZED
         );
 
         let (status, out) = send(
