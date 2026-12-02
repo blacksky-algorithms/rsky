@@ -1984,6 +1984,15 @@ async fn blob_upload_and_space_get_blob() {
 }
 
 fn craft_credential_jwt(iss: &str, sub: &str, keypair: Option<&secp256k1::Keypair>) -> String {
+    craft_credential_jwt_with_jti(iss, sub, "crafted", keypair)
+}
+
+fn craft_credential_jwt_with_jti(
+    iss: &str,
+    sub: &str,
+    jti: &str,
+    keypair: Option<&secp256k1::Keypair>,
+) -> String {
     use rsky_space::credential::{encode, JwtHeader, SpaceClaims, CREDENTIAL_TYP};
     let header = JwtHeader {
         typ: CREDENTIAL_TYP.to_string(),
@@ -2000,7 +2009,7 @@ fn craft_credential_jwt(iss: &str, sub: &str, keypair: Option<&secp256k1::Keypai
         aud: None,
         iat: now,
         exp: now + 3600,
-        jti: "crafted".to_string(),
+        jti: jti.to_string(),
         cnf: Some(rsky_space::credential::Confirmation::jkt(
             dpop_key().thumbprint(),
         )),
@@ -3330,6 +3339,138 @@ async fn notify_credential_revoked_rejects_revoked_credentials() {
         .credential_revoked(&s.space, "jti-for-member")
         .await
         .unwrap());
+}
+
+const REMOTE_AUTHORITY: &str = "did:plc:remoteauthorityzzzzzzzz";
+
+/// A keypair for an account on another host, and its DID document in this
+/// host's resolver cache, so credentials and service tokens it signs verify
+/// here without a network.
+async fn remote_account(client: &Client, did: &str) -> secp256k1::Keypair {
+    use rsky_identity::types::{DidCache, DidDocument, VerificationMethod};
+    let secp = secp256k1::Secp256k1::new();
+    let keypair = secp256k1::Keypair::from_secret_key(
+        &secp,
+        &secp256k1::SecretKey::from_slice(&[0x5au8; 32]).unwrap(),
+    );
+    let did_key = encode_did_key(&keypair.public_key());
+    let multibase = did_key.strip_prefix("did:key:").unwrap().to_string();
+    let method = |fragment: &str| VerificationMethod {
+        id: format!("{did}#{fragment}"),
+        r#type: "Multikey".to_string(),
+        controller: did.to_string(),
+        public_key_multibase: Some(multibase.clone()),
+    };
+    let doc = DidDocument {
+        context: None,
+        id: did.to_string(),
+        also_known_as: None,
+        verification_method: Some(vec![method("atproto"), method("atproto_space")]),
+        service: None,
+    };
+    let resolver = client
+        .rocket()
+        .state::<rsky_pds::SharedIdResolver>()
+        .unwrap();
+    let lock = resolver.id_resolver.read().await;
+    lock.did
+        .cache
+        .as_ref()
+        .expect("a DID cache")
+        .cache_did(did.to_string(), doc)
+        .await
+        .unwrap();
+    keypair
+}
+
+/// The case `notifyCredentialRevoked` exists for: the space's authority is
+/// on another host and a member's repo is here. Once the authority says a
+/// credential is revoked, every method that accepts the credential refuses
+/// it: the reads of the repo already did, a registration for its write
+/// notifications did not.
+#[tokio::test]
+#[ignore = "bug: a revoked credential from a remote authority is still accepted"]
+async fn a_revoked_credential_from_a_remote_authority_is_refused() {
+    use rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM;
+    let (_dir, client) = common::get_client().await;
+    let author_token = create_active_account(&client, AUTHOR_DID, "spcremoterev").await;
+    let authority = remote_account(&client, REMOTE_AUTHORITY).await;
+    let space = format!("at://{REMOTE_AUTHORITY}/space/{SPACE_TYPE}/main");
+
+    // The local account's repo in the remote space.
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.createRecord",
+        &author_token,
+        json!({
+            "space": space,
+            "repo": AUTHOR_DID,
+            "collection": COLLECTION,
+            "rkey": "3kremote",
+            "record": {"text": "in a remote space"}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let credential =
+        craft_credential_jwt_with_jti(REMOTE_AUTHORITY, &space, "remote-jti", Some(&authority));
+    // Each method that takes the credential for the local repo: the reads,
+    // and a syncer's registration for the repo's write notifications.
+    let notify =
+        json!({"space": space, "repo": AUTHOR_DID, "endpoint": "https://syncer.example.com"});
+    let calls = [
+        (
+            "GET",
+            format!(
+                "/xrpc/com.atproto.space.getRecord?space={space}&repo={AUTHOR_DID}\
+                 &collection={COLLECTION}&rkey=3kremote"
+            ),
+        ),
+        (
+            "GET",
+            format!("/xrpc/com.atproto.space.getRepoState?space={space}&repo={AUTHOR_DID}"),
+        ),
+        ("POST", "/xrpc/com.atproto.space.registerNotify".to_string()),
+        (
+            "POST",
+            "/xrpc/com.atproto.space.unregisterNotify".to_string(),
+        ),
+    ];
+    let call = |method: &'static str, path: String| {
+        let (client, credential, notify) = (&client, &credential, &notify);
+        async move {
+            match method {
+                "GET" => get_json(client, &path, credential).await,
+                _ => post_json(client, &path, credential, notify.clone()).await,
+            }
+        }
+    };
+    for (method, path) in &calls {
+        let (status, body) = call(method, path.clone()).await;
+        assert_eq!(status, Status::Ok, "{path} before revocation: {body}");
+    }
+
+    let token = mint_space_service_token(
+        &authority,
+        REMOTE_AUTHORITY,
+        AUTHOR_DID,
+        NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &token,
+        json!({"space": space, "credentials": ["remote-jti"]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    for (method, path) in &calls {
+        let (status, body) = call(method, path.clone()).await;
+        assert_ne!(status, Status::Ok, "{path} after revocation: {body}");
+    }
 }
 
 #[tokio::test]
