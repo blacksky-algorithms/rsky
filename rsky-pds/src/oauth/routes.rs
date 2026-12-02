@@ -1428,6 +1428,7 @@ pub async fn oauth_authorize_reactivate(
     blobstore_factory: &State<BlobstoreFactory>,
     actor_store: &State<ActorStore>,
     account_manager: &State<AccountManager>,
+    cfg: &State<ServerConfig>,
 ) -> Result<Redirect, HtmlPage> {
     let shell = &ui.shell;
     let now = now_secs();
@@ -1494,6 +1495,7 @@ pub async fn oauth_authorize_reactivate(
             blobstore_factory,
             actor_store,
             account_manager,
+            cfg,
         )
         .await
         {

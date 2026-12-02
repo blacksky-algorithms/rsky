@@ -1,6 +1,6 @@
 [package]
 name = "rsky-pds"
-version = "1.14.22"
+version = "1.15.0"
 authors = ["Rudy Fraser <him@rudyfraser.com>"]
 description = "Rust reference implementation of an atproto PDS."
 license = "Apache-2.0"
@@ -51,6 +51,7 @@ opentelemetry-otlp = { version = "0.32", default-features = false, features = [
 ] }
 opentelemetry_sdk = { version = "0.32", features = ["rt-tokio"] }
 tracing-opentelemetry = "0.33"
+p256 = { version = "0.13.2", features = ["ecdh"] }
 rand = { workspace = true }
 rsky-oauth = { path = "../rsky-oauth", version = "1.0.0" }
 rand_core = { workspace = true }
@@ -79,6 +80,7 @@ sha2 = { workspace = true }
 thiserror = "1.0.40"
 time = "^0.3.36"
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 urlencoding = "2.1.3"
 toml = "0.8.12"
 tracing = "0.1.41"

@@ -5,6 +5,7 @@ use crate::apis::com::atproto::server::PDS_PLC_ROTATION_KEYPAIR;
 use crate::apis::ApiError;
 use crate::auth_verifier::scope::{NoScopeRequired, Scoped};
 use crate::config::ServerConfig;
+use crate::kem::{kem_did_key, KEM_KEY_ID};
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_crypto::utils::encode_did_key;
@@ -44,9 +45,12 @@ pub async fn get_recommended_did_credentials(
             return Err(ApiError::RuntimeError);
         }
     };
-    let verification_methods = json!({
+    let mut verification_methods = json!({
         "atproto": signing_key
     });
+    if let Some(kem_key) = actor_store.kem_key(&requester).await? {
+        verification_methods[KEM_KEY_ID] = json!(kem_did_key(&kem_key)?);
+    }
 
     let rotation_key = encode_did_key(&PDS_PLC_ROTATION_KEYPAIR.public_key());
     let rotation_keys = vec![rotation_key];

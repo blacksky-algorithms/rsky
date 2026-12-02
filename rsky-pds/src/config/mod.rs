@@ -1,4 +1,5 @@
 use crate::account_manager::helpers::auth::ServiceJwtParams;
+use crate::spaces_migration::MigrationConfig;
 use crate::xrpc_server::auth::create_service_auth_headers;
 use anyhow::{bail, Result};
 use reqwest::header::HeaderMap;
@@ -19,6 +20,7 @@ pub struct ServerConfig {
     pub actor_store: ActorStoreConfig,
     pub service_db: ServiceDbConfig,
     pub blobstore: BlobstoreConfig,
+    pub spaces_migration: MigrationConfig,
 }
 
 /// S3-compatible object storage, configured the way the reference PDS is.
@@ -380,6 +382,7 @@ pub fn env_to_cfg() -> ServerConfig {
         actor_store: actor_store_cfg,
         service_db: service_db_cfg,
         blobstore: blobstore_cfg,
+        spaces_migration: MigrationConfig::from_env(),
     }
 }
 
@@ -414,6 +417,7 @@ impl ServerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spaces_migration::MigrationState;
 
     #[test]
     fn sessions_since_parses_rfc3339_into_unix_seconds() {
@@ -448,6 +452,7 @@ mod tests {
             .account_db_location
             .ends_with("account.sqlite"));
         assert!(cfg.invites.required);
+        assert_eq!(cfg.spaces_migration.state, MigrationState::Disabled);
 
         // configured variant: exercises hostname/appview/mod-service/invite branches
         let vars = [
@@ -460,6 +465,8 @@ mod tests {
             ("PDS_REPORT_SERVICE_URL", "https://report.example.com"),
             ("PDS_REPORT_SERVICE_DID", "did:web:report.example.com"),
             ("PDS_INVITE_REQUIRED", "false"),
+            ("PDS_SPACES_MIGRATION", "complete"),
+            ("PDS_SPACES_MIGRATION_PUBLISH_INTERVAL_MS", "250"),
         ];
         for (key, value) in vars {
             std::env::set_var(key, value);
@@ -483,6 +490,13 @@ mod tests {
             "did:web:report.example.com"
         );
         assert!(!cfg.invites.required);
+        assert_eq!(
+            cfg.spaces_migration,
+            MigrationConfig {
+                state: MigrationState::Complete,
+                publish_interval: std::time::Duration::from_millis(250),
+            }
+        );
 
         // a mod service without an explicit report service is used for reports,
         // and a non-localhost hostname derives its own handle domain

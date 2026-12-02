@@ -2226,6 +2226,10 @@ async fn oauth_form_origin_stale_tokens_and_device_touch() {
             .rocket()
             .state::<rsky_pds::account_manager::AccountManager>()
             .unwrap(),
+        client
+            .rocket()
+            .state::<rsky_pds::config::ServerConfig>()
+            .unwrap(),
     )
     .await
     .unwrap_err();

@@ -8,6 +8,7 @@ use crate::auth_verifier::UserDidAuthOptional;
 use crate::com::atproto::server::PDS_PLC_ROTATION_KEYPAIR;
 use crate::config::ServerConfig;
 use crate::handle::{normalize_and_validate_handle, HandleValidationContext, HandleValidationOpts};
+use crate::kem::kem_did_key;
 use crate::metrics::record_account_created;
 use crate::plc::operations::{create_op, CreateAtprotoOpInput};
 use crate::plc::types::{OpOrTombstone, Operation};
@@ -34,6 +35,8 @@ pub struct TransformedCreateAccountInput {
     pub deactivated: bool,
     /// Generated per account, and already named by `plc_op` when there is one.
     pub signing_key: Keypair,
+    /// The `#atproto_kem` key `plc_op` names. An account that brings its own DID has none yet.
+    pub kem_key: Option<p256::SecretKey>,
 }
 
 //TODO: Potential for taking advantage of async better
@@ -114,6 +117,7 @@ pub async fn create_account_for(
         deactivated,
         plc_op,
         signing_key,
+        kem_key,
     } = validate_inputs_for_local_pds(
         cfg,
         id_resolver,
@@ -126,7 +130,8 @@ pub async fn create_account_for(
 
     // Create new actor repo TODO: Proper rollback
     let blobstore = blobstore_factory.blobstore(did.clone());
-    if let Err(error) = actor_store.create(&did, &signing_key).await {
+    let created = actor_store.create_with_kem_key(&did, &signing_key, kem_key.as_ref());
+    if let Err(error) = created.await {
         tracing::error!("Failed to create actor store\n{:?}", error);
         return Err(ApiError::from(error));
     }
@@ -363,6 +368,7 @@ pub async fn validate_inputs_for_local_pds(
     // One key per account, generated before the PLC create op so the op and
     // the actor store's key file name the same key.
     let signing_key = Keypair::new(&Secp256k1::new(), &mut rand::thread_rng());
+    let kem_key;
 
     match input.did {
         Some(input_did) => {
@@ -374,12 +380,16 @@ pub async fn validate_inputs_for_local_pds(
             did = input_did;
             plc_op = None;
             deactivated = true;
+            kem_key = None;
         }
         None => {
-            let res = format_did_and_plc_op(input, &signing_key).await?;
+            // In the genesis operation, so the DID document never lacks the key.
+            let key = p256::SecretKey::random(&mut rand::thread_rng());
+            let res = format_did_and_plc_op(input, &signing_key, &key).await?;
             did = res.0;
             plc_op = Some(res.1);
             deactivated = false;
+            kem_key = Some(key);
         }
     };
 
@@ -392,6 +402,7 @@ pub async fn validate_inputs_for_local_pds(
         plc_op,
         deactivated,
         signing_key,
+        kem_key,
     })
 }
 
@@ -399,7 +410,9 @@ pub async fn validate_inputs_for_local_pds(
 async fn format_did_and_plc_op(
     input: CreateAccountInput,
     signing_key: &Keypair,
+    kem_key: &p256::SecretKey,
 ) -> Result<(String, Operation), ApiError> {
+    let kem_key = kem_did_key(kem_key)?;
     let mut rotation_keys: Vec<String> = Vec::new();
 
     //Add user provided rotation key
@@ -420,6 +433,7 @@ async fn format_did_and_plc_op(
             env::var("PDS_HOSTNAME").unwrap_or("localhost".to_owned())
         ),
         rotation_keys,
+        kem_key: Some(kem_key),
     };
     let response = match create_op(create_op_input, PDS_PLC_ROTATION_KEYPAIR.secret_key()).await {
         Ok(res) => res,

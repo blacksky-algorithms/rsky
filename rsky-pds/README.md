@@ -112,6 +112,8 @@ Mount a volume at `PDS_DATA_DIRECTORY` to persist data.
 | `PDS_ID_RESOLVER_TIMEOUT` | DID/handle resolution timeout (ms) |
 | `PDS_DID_CACHE_STALE_TTL`, `PDS_DID_CACHE_MAX_TTL` | DID cache TTLs (ms) |
 | `PDS_ENABLE_DID_DOC_WITH_SESSION` | Include DID doc in session responses |
+| `PDS_SPACES_MIGRATION` | `disabled` (default), `enabled` or `complete`: whether the KEM key publisher runs (see below) |
+| `PDS_SPACES_MIGRATION_PUBLISH_INTERVAL_MS` | Pause between publishing one account's KEM key and the next (default `4500`) |
 
 ### Upstream services
 
@@ -336,6 +338,45 @@ Moderation mail from `com.atproto.admin.sendEmail` uses
 `PDS_MODERATION_EMAIL_SMTP_URL` and `PDS_MODERATION_EMAIL_ADDRESS` when
 set. Without an SMTP URL, Mailgun is used when `PDS_MAILGUN_API_KEY` is
 set; without either, messages are logged and the token flows complete.
+
+### Publishing KEM keys
+
+Each account has a P-256 `#atproto_kem` key for
+[permissioned spaces](https://github.com/bluesky-social/proposals/tree/main/0016-permissioned-data),
+stored as `kem_key` beside its signing key and never overwritten. Back it up
+with the rest of the account's directory: a published key whose private half
+is lost cannot be used until a new one is published.
+
+- An account whose `did:plc` is created here names the key in its genesis
+  operation.
+- `PDS_SPACES_MIGRATION=enabled` publishes the key of every other active
+  `did:plc` account, one PLC operation each, signed with the PLC rotation key
+  and followed by an `#identity` event. It pauses
+  `PDS_SPACES_MIGRATION_PUBLISH_INTERVAL_MS` between accounts, backs off from
+  30 seconds up to an hour when the directory answers 429 or 5xx, and looks
+  for new work every hour and whenever an account is activated. Taken-down and deactivated accounts are left until
+  they are active again.
+- Publishing counts as a client write. An account the write allowlist does
+  not mark `active` is skipped, and an account being published shows in
+  `inflightMutations` and holds its lock shared, so a drain waits for it.
+- An account is skipped, and counted as unpublishable, when its document does
+  not list this server's rotation key or signing key, or is tombstoned. Its
+  owner publishes the key from `getRecommendedDidCredentials`. The same goes
+  for `did:web` accounts.
+- An account that is unpublishable, or whose attempt failed, gets a
+  `kem_retry` file beside its key with the reason and the time it is looked
+  at again: a minute later, doubling with each attempt up to a day. The file
+  is removed when the key is published.
+- The publisher stops when the server shuts down. A publish in progress has
+  three seconds to finish and is otherwise completed after the next start.
+- `pds_spaces_migration_kem_keys_total{outcome}` counts each attempt.
+- `submitPlcOperation` refuses an operation that names another KEM key, or
+  that omits a published one. Once every account is published,
+  `PDS_SPACES_MIGRATION=complete` refuses any operation that omits it without
+  asking the directory.
+- With `PDS_SPACES_MIGRATION=complete` the publisher no longer runs, so a
+  `did:plc` account cannot be activated until its document names the key held
+  for it here, and `checkAccountStatus` reports `validDid: false` until then.
 
 ### After decommission: the blob collector
 

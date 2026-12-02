@@ -6,6 +6,7 @@ use crate::apis::com::atproto::server::assert_valid_did_documents_for_service;
 use crate::apis::ApiError;
 use crate::auth_verifier::scope::{OAuthForbidden, Scoped};
 use crate::auth_verifier::AccessFull;
+use crate::config::ServerConfig;
 use crate::SharedSequencer;
 use rocket::State;
 use rsky_syntax::handle::INVALID_HANDLE;
@@ -16,6 +17,7 @@ async fn inner_activate_account(
     sequencer: &State<SharedSequencer>,
     blobstore_factory: &State<BlobstoreFactory>,
     actor_store: &State<ActorStore>,
+    cfg: &State<ServerConfig>,
     account_manager: AccountManager,
 ) -> Result<(), ApiError> {
     let requester = auth.did().await?;
@@ -25,6 +27,7 @@ async fn inner_activate_account(
         blobstore_factory,
         actor_store,
         &account_manager,
+        cfg,
     )
     .await
 }
@@ -37,6 +40,7 @@ pub async fn activate_account_for(
     blobstore_factory: &BlobstoreFactory,
     actor_store: &ActorStore,
     account_manager: &AccountManager,
+    cfg: &ServerConfig,
 ) -> Result<(), ApiError> {
     let account = account_manager
         .get_account(
@@ -49,7 +53,7 @@ pub async fn activate_account_for(
         .await?;
 
     if let Some(account) = account {
-        assert_valid_did_documents_for_service(actor_store, requester.clone()).await?;
+        assert_valid_did_documents_for_service(actor_store, requester.clone(), cfg).await?;
         account_manager.activate_account(&requester).await?;
 
         let actor_store = actor_store
@@ -85,6 +89,7 @@ pub async fn activate_account(
     sequencer: &State<SharedSequencer>,
     blobstore_factory: &State<BlobstoreFactory>,
     actor_store: &State<ActorStore>,
+    cfg: &State<ServerConfig>,
     account_manager: AccountManager,
 ) -> Result<(), ApiError> {
     match inner_activate_account(
@@ -92,6 +97,7 @@ pub async fn activate_account(
         sequencer,
         blobstore_factory,
         actor_store,
+        cfg,
         account_manager,
     )
     .await

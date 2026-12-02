@@ -6,6 +6,7 @@ use rsky_pds::config::ServerConfig;
 use rsky_pds::context::PDS_REPO_SIGNING_KEYPAIR;
 use rsky_pds::xrpc_server::auth::verify_jwt;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 mod common;
 
@@ -70,6 +71,136 @@ async fn recommended_signing_key(client: &Client, token: &str) -> String {
         .as_str()
         .unwrap()
         .to_string()
+}
+
+async fn recommended_credentials(client: &Client, token: &str) -> serde_json::Value {
+    let response = client
+        .get("/xrpc/com.atproto.identity.getRecommendedDidCredentials")
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    response.into_json().await.unwrap()
+}
+
+async fn recommended_kem_key(client: &Client, token: &str) -> String {
+    recommended_credentials(client, token).await["verificationMethods"]["atproto_kem"]
+        .as_str()
+        .expect("recommended credentials name an atproto_kem key")
+        .to_string()
+}
+
+async fn submit_plc_operation(
+    client: &Client,
+    token: &str,
+    verification_methods: serde_json::Value,
+) -> (Status, serde_json::Value) {
+    let recommended = recommended_credentials(client, token).await;
+    let operation = json!({
+        "type": "plc_operation",
+        "rotationKeys": recommended["rotationKeys"],
+        "verificationMethods": verification_methods,
+        "alsoKnownAs": recommended["alsoKnownAs"],
+        "services": recommended["services"],
+        "prev": null,
+        "sig": "c2ln",
+    });
+    let response = client
+        .post("/xrpc/com.atproto.identity.submitPlcOperation")
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .body(json!({ "operation": operation }).to_string())
+        .dispatch()
+        .await;
+    let status = response.status();
+    (status, response.into_json().await.unwrap_or_default())
+}
+
+/// An account migrating here signs its PLC operation from the recommended
+/// credentials, so they carry its `#atproto_kem` key beside `atproto`: the
+/// account's own P-256 key, and the same one on every call.
+#[tokio::test]
+async fn recommended_credentials_carry_the_accounts_kem_key() {
+    let (_dir, client) = common::get_client().await;
+    let dora = account(&client, "did:plc:dddddddddddddddddddddddd", "dora").await;
+    let emil = account(&client, "did:plc:eeeeeeeeeeeeeeeeeeeeeeee", "emil").await;
+
+    let dora_kem = recommended_kem_key(&client, &dora).await;
+    let parsed = rsky_crypto::did::parse_did_key(&dora_kem).unwrap();
+    assert_eq!(parsed.jwt_alg, rsky_crypto::constants::P256_JWT_ALG);
+    assert_eq!(recommended_kem_key(&client, &dora).await, dora_kem);
+    assert_ne!(recommended_kem_key(&client, &emil).await, dora_kem);
+    assert_ne!(recommended_signing_key(&client, &dora).await, dora_kem);
+}
+
+/// An account whose DID this server creates has its KEM key from the genesis
+/// operation on, it is the key the server goes on to recommend, and it is
+/// recorded as published from the start.
+#[tokio::test]
+async fn an_account_created_here_has_a_kem_key_from_its_first_operation() {
+    let (dir, client) = common::get_client().await;
+    let domain = client
+        .rocket()
+        .state::<ServerConfig>()
+        .unwrap()
+        .identity
+        .service_handle_domains
+        .first()
+        .unwrap()
+        .clone();
+    let invite = invite_code(&client).await;
+    let response = client
+        .post("/xrpc/com.atproto.server.createAccount")
+        .header(ContentType::JSON)
+        .body(
+            json!({
+                "email": "fern@example.com",
+                "handle": format!("foo{domain}"),
+                "password": "password",
+                "inviteCode": invite,
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let body: serde_json::Value = response.into_json().await.unwrap();
+    let did = body["did"].as_str().unwrap();
+    assert!(did.starts_with("did:plc:"));
+
+    let kem_key = recommended_kem_key(&client, body["accessJwt"].as_str().unwrap()).await;
+    let parsed = rsky_crypto::did::parse_did_key(&kem_key).unwrap();
+    assert_eq!(parsed.jwt_alg, rsky_crypto::constants::P256_JWT_ALG);
+
+    let shard = hex::encode(Sha256::digest(did.as_bytes()));
+    let store = dir.path().join("actors").join(&shard[0..2]).join(did);
+    let published = std::fs::read_to_string(store.join("kem_published")).unwrap();
+    assert_eq!(published, kem_key);
+}
+
+/// A PLC operation submitted through this server keeps the account's KEM key:
+/// naming another is refused, and omitting it is allowed only while the
+/// directory does not list it.
+#[tokio::test]
+async fn a_plc_operation_must_keep_the_accounts_kem_key() {
+    let (_dir, client) = common::get_client().await;
+    let gail = account(&client, "did:plc:gggggggggggggggggggggggg", "gail").await;
+    let signing_key = recommended_signing_key(&client, &gail).await;
+    let kem_key = recommended_kem_key(&client, &gail).await;
+
+    let keeps = json!({ "atproto": signing_key, "atproto_kem": kem_key });
+    let (status, body) = submit_plc_operation(&client, &gail, keeps).await;
+    assert_eq!(status, Status::Ok, "body was {body}");
+
+    let replaces = json!({ "atproto": signing_key, "atproto_kem": "did:key:zOther" });
+    let (status, body) = submit_plc_operation(&client, &gail, replaces).await;
+    assert_eq!(status, Status::BadRequest, "body was {body}");
+    assert_eq!(body["error"], "IncorrectKemKey", "body was {body}");
+    assert_eq!(body["message"], "Incorrect KEM key", "body was {body}");
+
+    let omits = json!({ "atproto": signing_key });
+    let (status, body) = submit_plc_operation(&client, &gail, omits).await;
+    assert_eq!(status, Status::Ok, "body was {body}");
 }
 
 /// Two accounts must not share a signing key, and neither may be the
