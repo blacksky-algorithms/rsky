@@ -156,13 +156,31 @@ async fn resolve_handle(
     Query(p): Query<HandleParams>,
 ) -> ApiResult<Json<Value>> {
     let handle = normalize_handle(&p.handle)?;
-    match group_for_name(&state, &handle).await? {
-        Some(did) => Ok(Json(json!({ "did": did }))),
-        None => Err(ApiError::bad(
-            "HandleNotFound",
-            format!("no group here has the handle {handle}"),
-        )),
+    if let Some(did) = group_for_name(&state, &handle).await? {
+        return Ok(Json(json!({ "did": did })));
     }
+    for resolver in &state.config.handle_resolvers {
+        let url = format!("{resolver}/xrpc/com.atproto.identity.resolveHandle");
+        if let Ok(res) = super::outbound::get(&url, &[("handle", handle.as_str())]).await {
+            if let Ok(body) = super::outbound::json(res).await {
+                if let Some(did) = body["did"].as_str().filter(|d| d.starts_with("did:")) {
+                    return Ok(Json(json!({ "did": did })));
+                }
+            }
+        }
+    }
+    if state.config.plc_url != plc::LOCAL_PLC {
+        let resolver = crate::oauth::NetworkIdentityResolver::new(&state.config.plc_url);
+        if let Ok(Some(did)) =
+            crate::oauth::IdentityResolver::resolve_handle(&resolver, &handle).await
+        {
+            return Ok(Json(json!({ "did": did })));
+        }
+    }
+    Err(ApiError::bad(
+        "HandleNotFound",
+        format!("no group here has the handle {handle}"),
+    ))
 }
 
 #[derive(Deserialize)]

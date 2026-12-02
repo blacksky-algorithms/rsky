@@ -41,9 +41,25 @@ pub async fn list_members(
             page_limit(p.limit),
         )
         .await?;
+    let mut members = Vec::with_capacity(page.items.len());
+    for mut entry in page.items {
+        if entry.handle.is_none() && state.config.plc_url != crate::lifecycle::plc::LOCAL_PLC {
+            if let Ok(doc) =
+                crate::lifecycle::plc::resolve(&state, &entry.member.actor_did, None).await
+            {
+                entry.handle = doc["alsoKnownAs"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.strip_prefix("at://"))
+                    .map(String::from);
+            }
+        }
+        members.push(member_view(entry));
+    }
     Ok(Json(ListMembersOutput {
         cursor: page.cursor,
-        members: page.items.into_iter().map(member_view).collect(),
+        members,
     }))
 }
 

@@ -252,34 +252,20 @@ pub fn rebuild(method: Method, uri: &str, headers: &HeaderMap, body: Bytes) -> R
 }
 
 fn validate_policy(policy: &Value) -> ApiResult<()> {
-    const KNOWN: [&str; 3] = [
+    const KNOWN: [&str; 4] = [
         "com.atproto.personalspace.policy",
         "com.atproto.memberspace.policy",
         "com.atproto.managedspace.policy",
+        "org.atgrp.policy",
     ];
     match policy["$type"].as_str() {
         Some(t) if KNOWN.contains(&t) => Ok(()),
+        None if policy.get("grants").is_some_and(Value::is_array) => Ok(()),
         _ => Err(ApiError::bad(
             "UnsupportedPolicy",
             "the policy is not one this host supports",
         )),
     }
-}
-
-/// The group a request acts for: `group` in its body, else the token's.
-async fn group_of(
-    state: &AppState,
-    xrpc: &Xrpc,
-    body: &Value,
-    headers: &HeaderMap,
-) -> ApiResult<String> {
-    if let Some(g) = body["group"].as_str() {
-        return Ok(g.to_string());
-    }
-    if !crate::auth::presents_group_token(headers) {
-        return Err(ApiError::bad("InvalidRequest", "group is required"));
-    }
-    Ok(xrpc.acting(state, headers).await?.group_did)
 }
 
 async fn create_space(
@@ -288,9 +274,30 @@ async fn create_space(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let group = group_of(&state, &xrpc, &body, &headers).await?;
+    let (actor, token) = xrpc.any(&state, &headers).await?;
+    let group = match body["group"].as_str() {
+        Some(g) => g.to_string(),
+        None => token
+            .as_ref()
+            .map(|c| c.group_did.clone())
+            .ok_or_else(|| ApiError::bad("InvalidRequest", "group is required"))?,
+    };
+    if let Some(caller) = &token {
+        if caller.group_did != group {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "NotAuthorized",
+                "the token is for another group",
+            ));
+        }
+    }
     let detail = active_group(&state, &group).await?;
-    let actor = require_manage(&state, &xrpc, &group, &headers).await?;
+    deny(
+        state
+            .policy
+            .can_perform_action(&group, &actor, &GroupAction::ManageSpaces)
+            .await?,
+    )?;
     let space_type = str_field(&body, "spaceType")?;
     rsky_syntax::nsid::ensure_valid_nsid(space_type)
         .map_err(|_| ApiError::bad("InvalidRequest", "spaceType is not an NSID"))?;

@@ -57,11 +57,34 @@ pub fn routes() -> Router<AppState> {
 }
 
 pub fn meta_policy(public: bool) -> Value {
-    json!({ "$type": "com.atproto.memberspace.policy", "publicRead": public })
+    let write = format!("space:{NS}.meta?collection={NS}.profile&collection={NS}.rule");
+    let mut policy = json!({
+        "$type": format!("{NS}.policy"),
+        "grants": [
+            { "role": "member", "read": true },
+            { "role": "admin", "read": true, "scopes": [write] },
+        ],
+    });
+    if public {
+        policy["publicRead"] = json!(true);
+    }
+    policy
 }
 
 pub fn members_policy() -> Value {
-    json!({ "$type": "com.atproto.memberspace.policy", "publicRead": false })
+    json!({
+        "$type": format!("{NS}.policy"),
+        "grants": [{ "role": "member", "read": true, "write": true }],
+    })
+}
+
+fn default_labeler() -> Value {
+    json!({
+        "$type": format!("{NS}.labeler"),
+        "policies": { "labelValues": ["!hide", "!takedown"] },
+        "reasonTypes": ["spam", "violation", "misleading", "nsfw", "rude", "other", "appeal"],
+        "subjectTypes": ["account", "record"],
+    })
 }
 
 fn space_detail(did: &str, space_type: &str, policy: &Value, at: &str) -> SpaceDetail {
@@ -151,14 +174,22 @@ pub async fn founding_state(
     }
     let meta = SpaceId::new(did, c("meta"), "self");
     let members = SpaceId::new(did, c("members"), "self");
-    let meta_writes = vec![(c("profile"), "self".to_string(), Some(profile))];
+    let meta_writes = vec![
+        (c("profile"), "self".to_string(), Some(profile)),
+        (c("labeler"), "self".to_string(), Some(default_labeler())),
+    ];
     let mut member_writes = vec![
         (
             c("role"),
             "admin".to_string(),
-            Some(
-                json!({ "$type": c("role"), "displayName": "Admin", "description": "Runs the group.", "createdAt": at }),
-            ),
+            Some(json!({
+                "$type": c("role"),
+                "displayName": "Admin",
+                "description": "Runs the group.",
+                "scopes": crate::store::membership::ADMIN_SCOPES,
+                "assignable": [crate::policy::EVERY_ROLE],
+                "createdAt": at,
+            })),
         ),
         (
             c("role"),
@@ -423,7 +454,105 @@ async fn get_group(
             })
         })
         .collect();
-    Ok(Json(json!({ "group": view, "spaces": spaces })))
+    let meta_records = state
+        .lifecycle_store
+        .all_records(did, &format!("{NS}.meta/self"))
+        .await?;
+    let mut rules: Vec<Value> = meta_records
+        .iter()
+        .filter(|r| r.collection == format!("{NS}.rule"))
+        .filter_map(|r| {
+            let mut val = serde_json::from_str::<Value>(&r.value_json).ok()?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("key".into(), json!(r.rkey));
+            }
+            Some(val)
+        })
+        .collect();
+    rules.sort_by_key(|r| r["order"].as_i64().unwrap_or(i64::MAX));
+    view["rules"] = json!(rules);
+    let labels = meta_records
+        .iter()
+        .find(|r| r.collection == format!("{NS}.labeler") && r.rkey == "self")
+        .and_then(|r| serde_json::from_str::<Value>(&r.value_json).ok())
+        .and_then(|v| v.pointer("/policies/labelValueDefinitions").cloned())
+        .filter(Value::is_array)
+        .unwrap_or_else(|| json!([]));
+    view["labels"] = labels;
+
+    let member_records = state
+        .lifecycle_store
+        .all_records(did, &format!("{NS}.members/self"))
+        .await?;
+    let mut roles: Vec<Value> = member_records
+        .iter()
+        .filter(|r| r.collection == format!("{NS}.role"))
+        .filter_map(|r| {
+            let val = serde_json::from_str::<Value>(&r.value_json).ok()?;
+            let mut role = json!({ "key": r.rkey });
+            for (from, to) in [
+                ("displayName", "name"),
+                ("description", "description"),
+                ("bot", "bot"),
+                ("default", "default"),
+            ] {
+                if let Some(v) = val.get(from) {
+                    role[to] = v.clone();
+                }
+            }
+            Some(role)
+        })
+        .collect();
+    roles.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+
+    let member_count = member_records
+        .iter()
+        .filter(|r| r.collection == format!("{NS}.membership"))
+        .count();
+    view["memberCount"] = json!(member_count);
+
+    let grants = state.membership_store.grants(did).await.unwrap_or_default();
+    let viewer_roles = state
+        .membership_store
+        .get_member(did, &viewer)
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.roles)
+        .unwrap_or_default();
+    let viewer_actions: Vec<&str> = crate::policy::actions_for(&grants, &viewer_roles)
+        .into_iter()
+        .collect();
+    view["viewer"] = json!({
+        "member": !viewer_roles.is_empty(),
+        "roles": viewer_roles.iter().map(|r| json!({ "role": r })).collect::<Vec<_>>(),
+        "actions": viewer_actions,
+    });
+    let bindings: Vec<Value> = grants
+        .iter()
+        .map(|g| {
+            let one = std::slice::from_ref(&g.role);
+            let acts: Vec<&str> = crate::policy::actions_for(&grants, one)
+                .into_iter()
+                .collect();
+            json!({
+                "role": g.role,
+                "actions": acts,
+                "assignable": g.assignable.iter().map(|r| json!({ "role": r })).collect::<Vec<_>>(),
+                "scopes": g.scopes.iter().map(|s| json!({
+                    "scope": s,
+                    "actions": crate::policy::actions_of(std::slice::from_ref(s)).into_iter().collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "group": view,
+        "roles": roles,
+        "bindings": bindings,
+        "spaces": spaces,
+    })))
 }
 
 #[derive(Deserialize)]

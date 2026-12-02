@@ -18,6 +18,7 @@ pub fn router(state: AppState) -> Router {
 
 /// The router, with the OAuth routes' collaborators `oauth_deps`.
 pub fn router_with(state: AppState, oauth_deps: oauth::OAuthDeps) -> Router {
+    lifecycle::outbound::set_allow_local_http(state.config.allow_local_http);
     let space_host = state
         .space_host_state
         .clone()

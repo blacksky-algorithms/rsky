@@ -132,11 +132,21 @@ pub fn meta_space(group: &str) -> String {
 
 /// `did` as a view names them: with the handle this host knows, if any.
 pub async fn actor_of(state: &AppState, did: &str) -> ApiResult<ActorView> {
-    let handle = state
+    let mut handle = state
         .membership_store
         .find_actor(did)
         .await?
         .and_then(|a| a.handle);
+    if handle.is_none() && state.config.plc_url != crate::lifecycle::plc::LOCAL_PLC {
+        if let Ok(doc) = crate::lifecycle::plc::resolve(state, did, None).await {
+            handle = doc["alsoKnownAs"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.strip_prefix("at://"))
+                .map(String::from);
+        }
+    }
     Ok(actor_view(did.into(), handle))
 }
 

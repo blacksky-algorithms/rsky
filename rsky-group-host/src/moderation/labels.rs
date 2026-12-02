@@ -5,6 +5,7 @@
 use super::{audit, members_space, subject_of};
 use crate::auth::Xrpc;
 use crate::members::{ensure_active_group, next_tid, require, ApiError, ApiResult};
+use crate::policy::NS;
 use crate::state::AppState;
 use crate::store::moderation::{Label, LabelDefinition, LabelerPolicy, ModSubject};
 use axum::extract::State;
@@ -21,6 +22,65 @@ use serde_json::json;
 /// never one of the values atproto defines, which start with `!`.
 pub fn is_own_label(label: &str) -> bool {
     !label.is_empty() && label.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+}
+
+async fn sync_labeler_record(state: &AppState, group_did: &str) {
+    let Ok(Some(group)) = state.lifecycle_store.get_group_detail(group_did).await else {
+        return;
+    };
+    let Ok(key) = crate::lifecycle::HostKey::from_bytes(&group.signing_key) else {
+        return;
+    };
+    let meta = rsky_space::SpaceId::new(group_did, format!("{NS}.meta"), "self");
+    let space_key = crate::spaces::repo::space_key(&meta);
+    let Ok(Some(detail)) = state
+        .lifecycle_store
+        .get_space_detail(group_did, &meta.space_type, &meta.skey)
+        .await
+    else {
+        return;
+    };
+    let defs = state
+        .moderation_store
+        .list_label_definitions(group_did)
+        .await
+        .unwrap_or_default();
+    let mut vals: Vec<String> = vec!["!hide".into(), "!takedown".into()];
+    let mut val_defs = Vec::with_capacity(defs.len());
+    for d in defs {
+        if !vals.contains(&d.definition.identifier) {
+            vals.push(d.definition.identifier.clone());
+        }
+        if let Ok(v) = serde_json::to_value(&d.definition) {
+            val_defs.push(v);
+        }
+    }
+    let labeler = serde_json::json!({
+        "$type": format!("{NS}.labeler"),
+        "policies": {
+            "labelValues": vals,
+            "labelValueDefinitions": val_defs,
+        },
+        "reasonTypes": ["spam", "violation", "misleading", "nsfw", "rude", "other", "appeal"],
+        "subjectTypes": ["account", "record"],
+    });
+    let Ok(current) = state
+        .lifecycle_store
+        .all_records(group_did, &space_key)
+        .await
+    else {
+        return;
+    };
+    let Ok(rev) = crate::lifecycle::repo::next_rev(detail.rev.as_deref()) else {
+        return;
+    };
+    let writes = vec![(format!("{NS}.labeler"), "self".to_string(), Some(labeler))];
+    if let Ok((mut commit, _)) =
+        crate::spaces::repo::commit(group_did, &meta, &key, &rev, &current, &writes)
+    {
+        commit.prev_rev = detail.rev;
+        let _ = state.lifecycle_store.apply_commit(commit).await;
+    }
 }
 
 /// Defines one of the group's own labels, or changes one, replacing only
@@ -60,6 +120,7 @@ pub async fn put_label_definition(
         adult_only: input.adult_only.filter(|a| *a),
         locales,
     };
+    let group_did = input.group.clone();
     state
         .moderation_store
         .put_label_definition(LabelDefinition {
@@ -68,6 +129,7 @@ pub async fn put_label_definition(
             created_at: rsky_common::now(),
         })
         .await?;
+    sync_labeler_record(&state, &group_did).await;
     Ok(Json(definition))
 }
 
@@ -87,6 +149,7 @@ pub async fn delete_label_definition(
         .moderation_store
         .delete_label_definition(&input.group, &input.label)
         .await?;
+    sync_labeler_record(&state, &input.group).await;
     Ok(Json(EmptyOutput {}))
 }
 

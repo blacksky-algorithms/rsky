@@ -8,8 +8,19 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::Url;
 use serde_json::Value;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+static ALLOW_LOCAL_HTTP: AtomicBool = AtomicBool::new(false);
+
+pub fn set_allow_local_http(allow: bool) {
+    ALLOW_LOCAL_HTTP.store(allow, Ordering::Relaxed);
+}
+
+fn local_http_allowed() -> bool {
+    cfg!(test) || ALLOW_LOCAL_HTTP.load(Ordering::Relaxed)
+}
 
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 pub const JSON_AT_MOST: usize = 5 * 1024 * 1024;
@@ -26,7 +37,7 @@ pub fn upstream(e: impl std::fmt::Display) -> ApiError {
 
 /// Whether `ip` is reachable on the public internet.
 pub fn is_public(ip: IpAddr) -> bool {
-    if cfg!(test) && ip.is_loopback() {
+    if local_http_allowed() && ip.is_loopback() {
         return true;
     }
     match ip {
@@ -64,7 +75,7 @@ pub fn is_public(ip: IpAddr) -> bool {
 /// an address on a private network.
 pub fn checked(url: &str) -> ApiResult<Url> {
     let url = Url::parse(url).map_err(|e| refused(format!("{url} is not a URL: {e}")))?;
-    let secure = url.scheme() == "https" || (cfg!(test) && url.scheme() == "http");
+    let secure = url.scheme() == "https" || (local_http_allowed() && url.scheme() == "http");
     if !secure {
         return Err(refused(format!("{url} is not https")));
     }

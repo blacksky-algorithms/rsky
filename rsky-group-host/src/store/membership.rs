@@ -80,7 +80,7 @@ pub const JOIN_APPROVED: &str = "approved";
 pub const JOIN_DENIED: &str = "denied";
 pub const JOIN_CANCELLED: &str = "cancelled";
 
-const ADMIN_SCOPES: [&str; 6] = [
+pub const ADMIN_SCOPES: [&str; 6] = [
     "include:org.atgrp.authManageGroup",
     "space:*?collection=com.atproto.label.record",
     "space:*?manage=update",

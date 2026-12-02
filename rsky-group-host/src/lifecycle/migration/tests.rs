@@ -86,7 +86,7 @@ async fn live_migration_roundtrip() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(meta["address"], "riders.groups-a.test");
-    let (_, meta) = send(
+    let (status, meta_star, _) = send_raw(
         &a.state,
         "GET",
         &export(format!("token={token}&part=meta&space={space}")),
@@ -94,8 +94,10 @@ async fn live_migration_roundtrip() {
         None,
     )
     .await;
-    assert_eq!(meta["records"][0]["value"]["text"], "private");
-    let (status, car, _) = send_raw(
+    assert_eq!(status, StatusCode::OK);
+    let policy = decode_space_meta_star(&meta_star, &space).unwrap();
+    assert_eq!(policy["$type"], "com.atproto.memberspace.policy");
+    let (status, repo_star, _) = send_raw(
         &a.state,
         "GET",
         &export(format!("token={token}&part=repo&space={space}")),
@@ -104,9 +106,8 @@ async fn live_migration_roundtrip() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(rsky_space::RepoCarValidator::new(std::io::Cursor::new(car))
-        .await
-        .is_ok());
+    let (_, space_writes) = decode_space_repo_star(&repo_star, &did, &space).unwrap();
+    assert_eq!(space_writes[0].2.as_ref().unwrap()["text"], "private");
     assert_eq!(
         send(
             &a.state,
@@ -212,7 +213,7 @@ async fn live_migration_roundtrip() {
     assert_eq!(status, StatusCode::OK, "{received}");
     assert_eq!(received["spaces"], 3);
     assert_eq!(received["blobs"], 2);
-    assert_eq!(received["records"].as_u64().unwrap(), 2 + 1 + 3 + 1);
+    assert_eq!(received["records"].as_u64().unwrap(), 2 + 2 + 3 + 1);
     let arrived = b
         .state
         .lifecycle_store

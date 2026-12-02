@@ -23,6 +23,8 @@ pub struct GroupHostConfig {
     pub service_key_hex: Option<String>,
     pub oauth_issuer_url: Option<String>,
     pub sync_ack_timeout_ms: Option<u64>,
+    pub handle_resolvers: Vec<String>,
+    pub allow_local_http: bool,
 }
 
 impl GroupHostConfig {
@@ -85,6 +87,20 @@ impl GroupHostConfig {
             })
             .transpose()?;
 
+        let handle_resolvers = match get("HANDLE_RESOLVERS") {
+            Some(list) => list
+                .split(',')
+                .map(|r| r.trim().trim_end_matches('/').to_string())
+                .filter(|r| !r.is_empty())
+                .collect(),
+            None => Vec::new(),
+        };
+        let allow_local_http = matches!(get("DID_WEB_SCHEME").as_deref(), Some("http"))
+            || matches!(
+                get("ALLOW_LOCAL_HTTP").as_deref(),
+                Some("1" | "true" | "TRUE" | "yes")
+            );
+
         Ok(Self {
             bind_addr,
             public_url,
@@ -98,6 +114,8 @@ impl GroupHostConfig {
             service_key_hex: get("SERVICE_KEY_HEX"),
             oauth_issuer_url: get("OAUTH_ISSUER_URL"),
             sync_ack_timeout_ms,
+            handle_resolvers,
+            allow_local_http,
         })
     }
 
@@ -115,6 +133,8 @@ impl GroupHostConfig {
             service_key_hex: None,
             oauth_issuer_url: None,
             sync_ack_timeout_ms: None,
+            handle_resolvers: Vec::new(),
+            allow_local_http: false,
         }
     }
 }
