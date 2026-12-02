@@ -21,7 +21,7 @@ pub struct ListSpaceRecordsOutput {
     pub cursor: Option<String>,
 }
 
-/// `org.atgrp.internal.exportSpaceMeta#spaceMetaRecord`
+/// One of the group's records in a space meta archive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpaceMetaRecord {
     pub collection: String,
@@ -29,7 +29,7 @@ pub struct SpaceMetaRecord {
     pub value: Value,
 }
 
-/// `org.atgrp.internal.exportSpaceMeta#spaceMeta`
+/// A space meta archive: a space's policy and the group's records in it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpaceMeta {
@@ -45,39 +45,54 @@ pub struct SpaceMeta {
     pub records: Vec<SpaceMetaRecord>,
 }
 
-/// `org.atgrp.internal.importSpaceMeta` input.
+/// The input that makes a space of a group from a space meta archive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportSpaceMetaInput {
     pub group: String,
     pub meta: SpaceMeta,
 }
 
-/// `com.atproto.space.authorizeSpaceSync` input: authorize a syncer and
-/// register where writes are announced, in one call.
+/// Where a syncer asks to be told of a space's changes, and the token it
+/// is told with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncNotify {
+    pub endpoint: String,
+    pub token: String,
+}
+
+/// `com.atproto.space.authorizeSpaceSync` input: a credential bound to
+/// `credentialKey` (a P-256 did:key), and optionally a registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AuthorizeSpaceSyncInput {
     pub space: String,
+    pub credential_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint: Option<String>,
+    pub delegation_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service: Option<String>,
+    pub client_attestation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<SyncNotify>,
 }
 
 /// `com.atproto.space.authorizeSpaceSync` output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthorizeSpaceSyncOutput {
-    pub space: String,
-    pub authorized: bool,
-    pub expires_at: String,
+    pub credential: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_rev: Option<String>,
 }
 
 /// `com.atproto.space.notifyRepoUpdate` input (`notifyWrite` before).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NotifyRepoUpdateInput {
     pub space: String,
     pub repo: String,
-    pub rev: String,
+    pub repo_rev: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 /// `com.atproto.space.notifyCredentialsRevoked` input
@@ -122,23 +137,25 @@ mod tests {
     #[test]
     fn sync_inputs_and_outputs() {
         let out = AuthorizeSpaceSyncOutput {
-            space: "s".into(),
-            authorized: true,
-            expires_at: "2026-12-01T00:00:00.000Z".into(),
+            credential: "a.b.c".into(),
+            space_rev: None,
         };
-        assert_eq!(
-            serde_json::to_value(&out).unwrap()["expiresAt"],
-            "2026-12-01T00:00:00.000Z"
-        );
+        let v = serde_json::to_value(&out).unwrap();
+        assert_eq!(v, json!({ "credential": "a.b.c" }));
         let revoked: NotifyCredentialsRevokedInput =
             serde_json::from_value(json!({ "space": "s" })).unwrap();
         assert!(revoked.credentials.is_empty());
-        let sync: AuthorizeSpaceSyncInput =
-            serde_json::from_value(json!({ "space": "s", "endpoint": "https://x" })).unwrap();
-        assert_eq!(sync.service, None);
+        let sync: AuthorizeSpaceSyncInput = serde_json::from_value(json!({
+            "space": "s",
+            "credentialKey": "did:key:zDn",
+            "notify": { "endpoint": "https://x", "token": "t" },
+        }))
+        .unwrap();
+        assert_eq!(sync.notify.unwrap().token, "t");
+        assert!(sync.delegation_token.is_none());
         let note: NotifyRepoUpdateInput =
-            serde_json::from_value(json!({ "space": "s", "repo": "r", "rev": "v" })).unwrap();
-        assert_eq!(note.rev, "v");
+            serde_json::from_value(json!({ "space": "s", "repo": "r", "repoRev": "v" })).unwrap();
+        assert_eq!(note.repo_rev, "v");
         let list: ListSpaceRecordsOutput =
             serde_json::from_value(json!({ "records": [{ "uri": "u", "cid": "c", "value": {} }] }))
                 .unwrap();

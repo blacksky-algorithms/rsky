@@ -40,11 +40,6 @@
             "minimum": 1,
             "maximum": 500,
             "description": "How many lines, the last of them: 100 unless asked, or for a trace, 500."
-          },
-          "group": {
-            "type": "string",
-            "format": "did",
-            "description": "Only lines about this group: its audit log, for one who may run it."
           }
         }
       },
