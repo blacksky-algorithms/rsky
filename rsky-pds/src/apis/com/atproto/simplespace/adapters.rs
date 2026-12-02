@@ -81,13 +81,15 @@ pub fn policy_to_config(policy: &SpacePolicy) -> simplespace::Config {
         SpacePolicy::Memberspace(policy) => {
             let is_public =
                 policy.public_read.unwrap_or(false) && policy.public_write.unwrap_or(false);
+            // Any list is an allow-list, the empty one included: it admits no
+            // app (reference `isAppAuthorized`), and `open` would admit all.
             let app_access = match &policy.allowed_apps {
-                Some(allowed) if !allowed.is_empty() => Some(simplespace::AppAccess::AllowList(
+                Some(allowed) => Some(simplespace::AppAccess::AllowList(
                     simplespace::AppAccessAllowList {
                         allowed: allowed.clone(),
                     },
                 )),
-                _ => Some(simplespace::AppAccess::Open(simplespace::AppAccessOpen {})),
+                None => Some(simplespace::AppAccess::Open(simplespace::AppAccessOpen {})),
             };
 
             simplespace::Config {
@@ -329,7 +331,6 @@ mod tests {
     /// legacy `config` it must stay an empty allow-list: reported as `Open`,
     /// a client sending the config back would open the space to every app.
     #[test]
-    #[ignore = "bug: an empty allowedApps is reported to legacy clients as Open"]
     fn test_policy_to_config_keeps_an_empty_allow_list() {
         let policy = SpacePolicy::Memberspace(memberspace::Policy {
             public_read: Some(false),
