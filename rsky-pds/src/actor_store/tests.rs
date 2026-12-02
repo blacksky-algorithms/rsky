@@ -1356,6 +1356,44 @@ async fn a_queued_transaction_rechecks_its_authority_under_the_lock() {
     assert!(refused.to_string().contains("delet"), "{refused}");
 }
 
+/// Identity work is held as a client write is: a drain counts it and waits
+/// for it, while repository writes carry on.
+#[tokio::test]
+async fn identity_work_is_held_like_a_client_write() {
+    let (dir, store) = admitted_store().await;
+    store.create(TEST_DID, &test_keypair()).await.unwrap();
+    let locks = crate::locks::LockDir::new(dir.path().join("locks")).unwrap();
+
+    let held = store.hold_mutation(TEST_DID).await.unwrap();
+    assert_eq!(store.inflight_mutations(TEST_DID), 1);
+    assert!(locks.try_exclusive(TEST_DID).unwrap().is_none());
+    let txn = store
+        .transact(TEST_DID.to_owned(), blobstore())
+        .await
+        .unwrap();
+    assert_eq!(store.inflight_mutations(TEST_DID), 2);
+    drop(txn);
+    drop(held);
+    assert_eq!(store.inflight_mutations(TEST_DID), 0);
+    assert!(locks.try_exclusive(TEST_DID).unwrap().is_some());
+
+    let refused = store
+        .hold_mutation("did:example:draining")
+        .await
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(not_admitted(&refused).unwrap().state, "draining");
+    assert_eq!(store.inflight_mutations("did:example:draining"), 0);
+
+    // a clone is a handle on the same counts and locks
+    let handle = store.clone();
+    let held = handle.hold_mutation(TEST_DID).await.unwrap();
+    assert_eq!(store.inflight_mutations(TEST_DID), 1);
+    assert!(locks.try_exclusive(TEST_DID).unwrap().is_none());
+    drop(held);
+    assert_eq!(handle.inflight_mutations(TEST_DID), 0);
+}
+
 #[test]
 fn a_store_without_the_publication_journal_owes_no_intents() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();

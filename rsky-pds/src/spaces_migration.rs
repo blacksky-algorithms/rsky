@@ -97,7 +97,7 @@ pub struct PassReport {
     pub already_published: usize,
     pub unpublishable: usize,
     pub failed: usize,
-    /// Accounts left alone: taken down, deactivated, or not a `did:plc`.
+    /// Accounts left alone: taken down, deactivated, not a `did:plc`, or not accepting writes here.
     pub skipped: usize,
     pub backoffs: usize,
 }
@@ -170,7 +170,7 @@ impl Publisher {
                 .collect();
             for row in rows {
                 let inactive = row.deactivated_at.is_some() || row.takedown_ref.is_some();
-                let admitted = self.actor_store.admission.admit_worker(&row.did).is_ok();
+                let admitted = self.actor_store.admission.admit_mutation(&row.did).is_ok();
                 if inactive || !admitted || !row.did.starts_with("did:plc:") {
                     report.skipped += 1;
                 } else if self.is_recorded(&row.did).await {
@@ -238,8 +238,9 @@ impl Publisher {
 
     /// Every step is idempotent, so a run cut short is completed by the next: the key is on
     /// disk before it is published, and the account is recorded only after `#identity` is out.
+    /// The account is held as a client mutation holds it, so a drain waits for the run to end.
     pub async fn publish(&mut self, did: &str) -> Result<Outcome> {
-        self.actor_store.admission.admit_worker(did)?;
+        let _held = self.actor_store.hold_mutation(did).await?;
         let kem_key = kem_did_key(&self.actor_store.ensure_kem_key(did).await?)?;
         let signing_key = encode_did_key(&self.actor_store.keypair(did).await?.public_key());
         let plc_did = did.to_owned();
@@ -286,6 +287,7 @@ mod tests {
     use crate::config::ActorStoreConfig;
     use crate::crawlers::Crawlers;
     use crate::lifecycle::LifecycleStore;
+    use crate::locks::LockDir;
     use crate::plc::test_support::MockPlc;
     use crate::plc::DirectoryError;
     use rusqlite::params;
@@ -433,9 +435,9 @@ mod tests {
     }
 
     #[test]
-    fn the_migration_is_configured_from_the_environment() {
+    fn the_migration_settings_are_parsed() {
         assert_eq!(
-            MigrationConfig::from_env(),
+            MigrationConfig::parse(None, None),
             MigrationConfig {
                 state: MigrationState::Disabled,
                 publish_interval: DEFAULT_PUBLISH_INTERVAL,
@@ -829,8 +831,67 @@ mod tests {
         running.abort();
         assert_eq!(plc.posted().len(), 2);
     }
+
     #[tokio::test]
-    async fn an_actor_the_allowlist_does_not_name_is_left_alone() {
+    async fn only_an_actor_accepting_writes_here_is_published() {
+        let mut world = world().await;
+        let others = [
+            (BOB, "absent"),
+            ("did:plc:carol", "draining"),
+            ("did:plc:dave", "maintenance"),
+        ];
+        world
+            .account(
+                ALICE,
+                "2026-01-01T00:00:00.000Z",
+                (false, false),
+                Some(0x22),
+            )
+            .await;
+        world.serve(ALICE, &keypair(0x11), &keypair(0x22));
+        for (index, (did, _)) in others.into_iter().enumerate() {
+            let created_at = format!("2026-01-0{}T00:00:00.000Z", index + 2);
+            let key = 0x23 + index as u8;
+            world
+                .account(did, &created_at, (false, false), Some(key))
+                .await;
+            world.serve(did, &keypair(0x11), &keypair(key));
+        }
+        let allowlist = world._dir.path().join("allowlist.toml");
+        let entries = format!(
+            "version = 1\ndefault = \"absent\"\n\n[entries]\n\"{ALICE}\" = \"active\"\n\
+             \"did:plc:carol\" = \"draining\"\n\
+             \"did:plc:dave\" = {{ state = \"maintenance\", workflow_id = \"repair-7\" }}\n"
+        );
+        std::fs::write(&allowlist, entries).unwrap();
+        world.publisher.actor_store.admission = Arc::new(Admission::from_file(&allowlist).unwrap());
+
+        let report = world.publisher.pass().await.unwrap();
+        assert_eq!(
+            report,
+            PassReport {
+                published: 1,
+                skipped: 3,
+                ..PassReport::default()
+            }
+        );
+
+        for (did, state) in others {
+            let refused = world.publisher.publish(did).await.unwrap_err();
+            let refused = refused.downcast_ref::<NotAdmitted>().unwrap();
+            assert_eq!(refused.state, state);
+            let store = &world.publisher.actor_store;
+            assert!(store.kem_key(did).await.unwrap().is_none());
+            assert_eq!(store.inflight_mutations(did), 0);
+        }
+        assert_eq!(world.plc.posted().len(), 1);
+        assert_eq!(world.identity_events().await, vec![ALICE]);
+    }
+
+    /// A drain holds the account's lock exclusively. A publish that arrives meanwhile is
+    /// counted in flight, and does nothing once the drain has stopped the account's writes.
+    #[tokio::test]
+    async fn a_publish_waits_for_a_drain_and_honours_it() {
         let mut world = world().await;
         world
             .account(
@@ -840,35 +901,44 @@ mod tests {
                 Some(0x22),
             )
             .await;
-        world
-            .account(BOB, "2026-01-02T00:00:00.000Z", (false, false), Some(0x23))
-            .await;
         world.serve(ALICE, &keypair(0x11), &keypair(0x22));
-        world.serve(BOB, &keypair(0x11), &keypair(0x23));
         let allowlist = world._dir.path().join("allowlist.toml");
         let entries =
-            format!("version = 1\ndefault = \"absent\"\n\n[entries]\n\"{ALICE}\" = \"active\"\n");
-        std::fs::write(&allowlist, entries).unwrap();
-        world.publisher.actor_store.admission = Arc::new(Admission::from_file(&allowlist).unwrap());
+            |state: &str| format!("version = 1\n\n[entries]\n\"{ALICE}\" = \"{state}\"\n");
+        std::fs::write(&allowlist, entries("active")).unwrap();
+        let locks = LockDir::new(world._dir.path().join("locks")).unwrap();
+        let store = world
+            .publisher
+            .actor_store
+            .clone()
+            .with_admission(Arc::new(Admission::from_file(&allowlist).unwrap()))
+            .with_lock_dir(locks.clone());
+        world.publisher.actor_store = store.clone();
+        let World {
+            _dir,
+            plc,
+            mut publisher,
+        } = world;
 
-        let report = world.publisher.pass().await.unwrap();
-        assert_eq!(
-            report,
-            PassReport {
-                published: 1,
-                skipped: 1,
-                ..PassReport::default()
+        let draining = locks.try_exclusive(ALICE).unwrap().unwrap();
+        let queued = tokio::spawn(async move { publisher.publish(ALICE).await });
+        for _ in 0..400 {
+            if store.inflight_mutations(ALICE) == 1 {
+                break;
             }
-        );
-        assert_eq!(world.plc.posted().len(), 1);
-        assert_eq!(world.identity_events().await, vec![ALICE]);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(store.inflight_mutations(ALICE), 1);
 
-        let refused = world.publisher.publish(BOB).await.unwrap_err();
-        assert!(refused.downcast_ref::<NotAdmitted>().is_some(), "{refused}");
-        let store = &world.publisher.actor_store;
-        assert!(store.kem_key(BOB).await.unwrap().is_none());
-        assert_eq!(world.plc.posted().len(), 1);
-        assert_eq!(world.identity_events().await, vec![ALICE]);
+        std::fs::write(&allowlist, entries("draining")).unwrap();
+        assert!(store.admission.reload().unwrap());
+        drop(draining);
+        let refused = queued.await.unwrap().unwrap_err();
+        let refused = refused.downcast_ref::<NotAdmitted>().unwrap();
+        assert_eq!(refused.state, "draining");
+        assert_eq!(store.inflight_mutations(ALICE), 0);
+        assert!(store.kem_key(ALICE).await.unwrap().is_none());
+        assert!(plc.posted().is_empty());
     }
 
     #[tokio::test]

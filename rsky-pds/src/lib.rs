@@ -698,7 +698,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
     let actor_store = ActorStore::new(&cfg.actor_store, background_queue, lifecycle.clone())
         .with_coexistence(cfg.service.coexistence)
         .with_admission(admission.clone())
-        .with_lock_dir(lock_dir.clone())
+        .with_lock_dir(lock_dir)
         .with_read_only(read_only);
     if !read_only {
         let resumed = lifecycle::resume_deletions(&lifecycle::DeletionContext {
@@ -727,18 +727,10 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         }
     }
     if !read_only && cfg.spaces_migration.state == spaces_migration::MigrationState::Enabled {
-        let publisher_store = ActorStore::new(
-            &cfg.actor_store,
-            BackgroundQueue::default(),
-            lifecycle.clone(),
-        )
-        .with_coexistence(cfg.service.coexistence)
-        .with_admission(admission.clone())
-        .with_lock_dir(lock_dir);
         let publisher = spaces_migration::Publisher {
             config: cfg.spaces_migration.clone(),
             pacing: spaces_migration::Pacing::default(),
-            actor_store: publisher_store,
+            actor_store: actor_store.clone(),
             account_db: account_manager.db.clone(),
             sequencer: sequencer.sequencer.read().await.clone(),
             plc: plc::Client::new(cfg.identity.plc_url.clone()),

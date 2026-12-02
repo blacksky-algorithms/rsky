@@ -355,8 +355,10 @@ is lost cannot be used until a new one is published.
   `PDS_SPACES_MIGRATION_PUBLISH_INTERVAL_MS` between accounts, backs off from
   30 seconds up to an hour when the directory answers 429 or 5xx, and looks
   for new work every hour. Taken-down and deactivated accounts are left until
-  they are active again, and so is an account the write allowlist does not
-  name.
+  they are active again.
+- Publishing counts as a client write. An account the write allowlist does
+  not mark `active` is skipped, and an account being published shows in
+  `inflightMutations` and holds its lock shared, so a drain waits for it.
 - An account is skipped, and counted as unpublishable, when its document does
   not list this server's rotation key or signing key, or is tombstoned. Its
   owner publishes the key from `getRecommendedDidCredentials`. The same goes

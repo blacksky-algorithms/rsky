@@ -315,7 +315,9 @@ pub struct ActorLocation {
     pub kem_published_location: PathBuf,
 }
 
-/// Service managing per-actor sqlite stores under a root directory.
+/// Service managing per-actor sqlite stores under a root directory. A clone
+/// is another handle on the same stores, locks, and in-flight counts.
+#[derive(Clone)]
 pub struct ActorStore {
     pub directory: PathBuf,
     pub reserved_key_dir: PathBuf,
@@ -325,9 +327,9 @@ pub struct ActorStore {
     /// Another implementation shares the stores and may still serve their
     /// objects, so nothing is deleted from object storage.
     pub coexistence: bool,
-    cache: Mutex<LruCache<String, CachedDb>>,
-    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    publish_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    cache: Arc<Mutex<LruCache<String, CachedDb>>>,
+    locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    publish_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// Cross-process locks, when a directory for them is configured.
     lock_dir: Option<LockDir>,
     /// Every store opens read-only and no write is admitted.
@@ -335,6 +337,13 @@ pub struct ActorStore {
     inflight: Arc<Mutex<HashMap<String, usize>>>,
     /// DIDs whose deletion is in progress; no write is admitted for them.
     tombstones: crate::lifecycle::Tombstones,
+}
+
+/// What identity work holds for its actor while it runs: the in-flight count
+/// a drain reads and the shared lock a drain waits on.
+pub struct MutationHold {
+    _inflight: InflightGuard,
+    _file_lock: Option<FileLock>,
 }
 
 /// Counts a write for its actor while the transactor lives.
@@ -411,9 +420,9 @@ impl ActorStore {
             lifecycle,
             admission: Arc::new(Admission::unrestricted()),
             coexistence: false,
-            cache: Mutex::new(LruCache::new(cache_size)),
-            locks: Mutex::new(HashMap::new()),
-            publish_locks: Mutex::new(HashMap::new()),
+            cache: Arc::new(Mutex::new(LruCache::new(cache_size))),
+            locks: Arc::default(),
+            publish_locks: Arc::default(),
             lock_dir: None,
             read_only: false,
             inflight: Arc::new(Mutex::new(HashMap::new())),
@@ -757,6 +766,25 @@ impl ActorStore {
             _inflight: inflight,
             _file_lock: file_lock,
             _guard: guard,
+        })
+    }
+
+    /// Admits identity work that touches no repository data as a client
+    /// mutation, checked again once the shared lock is held. The actor's
+    /// write lock is left alone, so repository writes carry on meanwhile.
+    pub async fn hold_mutation(&self, did: &str) -> Result<MutationHold> {
+        self.admission.admit_mutation(did)?;
+        crate::lifecycle::assert_not_deleting(&self.tombstones, did)?;
+        let inflight = InflightGuard::new(did, &self.inflight);
+        let file_lock = match &self.lock_dir {
+            Some(lock_dir) => Some(lock_dir.shared(did).await?),
+            None => None,
+        };
+        self.admission.admit_mutation(did)?;
+        crate::lifecycle::assert_not_deleting(&self.tombstones, did)?;
+        Ok(MutationHold {
+            _inflight: inflight,
+            _file_lock: file_lock,
         })
     }
 
