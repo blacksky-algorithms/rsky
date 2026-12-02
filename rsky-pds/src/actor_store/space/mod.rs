@@ -752,6 +752,9 @@ impl SpaceStore {
     }
 
     pub async fn get_space_def(&self, space_uri: &str) -> Result<Option<SpaceDefRow>> {
+        // Reads parse the policy as JSON, which a store from before
+        // migration 006 does not hold until it is migrated.
+        self.ensure_json_policies().await?;
         let space_uri = space_uri.to_string();
         self.db
             .run(move |conn| {
@@ -863,6 +866,7 @@ impl SpaceStore {
 
     /// A member's `read`/`write` booleans, `None` for a non-member.
     pub async fn member_access(&self, space_uri: &str, did: &str) -> Result<Option<(bool, bool)>> {
+        self.ensure_json_policies().await?;
         let (space_uri, did) = (space_uri.to_string(), did.to_string());
         self.db
             .run(move |conn| {
@@ -1136,6 +1140,7 @@ impl SpaceStore {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Vec<MemberRow>> {
+        self.ensure_json_policies().await?;
         let space_uri = space_uri.to_string();
         self.db
             .run(move |conn| {

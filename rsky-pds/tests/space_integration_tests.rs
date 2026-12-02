@@ -1325,7 +1325,6 @@ async fn downgrade_store_before_json_policies(client: &Client, did: &str) {
 /// writes: reads bring the store's policies to the current schema first, as
 /// the writer-set reads already do (Rudy's review of #360, #4).
 #[tokio::test]
-#[ignore = "bug: a space created before migration 006 answers reads with 500 until its owner writes"]
 async fn a_space_from_before_json_policies_answers_reads() {
     let s = setup().await;
     downgrade_store_before_json_policies(&s.client, AUTHOR_DID).await;
