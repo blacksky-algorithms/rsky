@@ -7,9 +7,7 @@
       "description": "Get the groups on this host the actor is in. For the caller, all of theirs; for anyone else, only those the caller is in too, since a group's members are only its members' to know.",
       "parameters": {
         "type": "params",
-        "required": [
-          "actor"
-        ],
+        "required": ["actor"],
         "properties": {
           "actor": {
             "type": "string",
@@ -30,9 +28,7 @@
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": [
-            "groups"
-          ],
+          "required": ["groups"],
           "properties": {
             "cursor": {
               "type": "string"
@@ -41,7 +37,7 @@
               "type": "array",
               "items": {
                 "type": "ref",
-                "ref": "org.atgrp.internal.membershipDefs#groupViewBasic"
+                "ref": "org.atgrp.internal.defs#groupViewBasic"
               }
             }
           }

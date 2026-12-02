@@ -1,6 +1,49 @@
-//! Membership, role, rule, invite, and join request DTOs for `org.atgrp.*`.
+//! Membership, role, invite, and join request DTOs for `org.atgrp.*`.
 
-use super::common::{ActorView, GroupViewBasic, MemberView};
+use super::common::{ActorView, GroupViewBasic, MemberView, StrongRef};
+
+pub const ROLE_COLLECTION: &str = "org.atgrp.role";
+pub const MEMBERSHIP_COLLECTION: &str = "org.atgrp.membership";
+pub const INVITE_COLLECTION: &str = "org.atgrp.invite";
+
+/// An `org.atgrp.role` record: a role's group-wide grant.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleRecord {
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bot: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// Keys of roles holders may assign, or `*` for every role.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignable: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+/// An `org.atgrp.membership` record, keyed by the member's DID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MembershipRecord {
+    pub roles: Vec<String>,
+    pub created_at: String,
+}
+
+/// An `org.atgrp.invite` record, written in the invitee's inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteRecord {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    pub created_at: String,
+}
 
 /// `org.atgrp.defs#joinRequest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,6 +53,8 @@ pub struct JoinRequestView {
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<ActorView>,
 }
 
 /// `org.atgrp.requestJoin` input.
@@ -17,7 +62,6 @@ pub struct JoinRequestView {
 #[serde(rename_all = "camelCase")]
 pub struct RequestJoinInput {
     pub group: String,
-    /// An invite code, or the `at://` URI whose record key is one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invite: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -27,7 +71,7 @@ pub struct RequestJoinInput {
 pub const JOIN_PENDING: &str = "pending";
 pub const JOIN_ADMITTED: &str = "admitted";
 
-/// `org.atgrp.requestJoin` output; `status` is `pending` or `admitted`.
+/// `org.atgrp.requestJoin` output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestJoinOutput {
@@ -35,11 +79,10 @@ pub struct RequestJoinOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<JoinRequestView>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub member: Option<MemberView>,
+    pub membership: Option<StrongRef>,
 }
 
-/// Input naming a group and one account in it: `denyJoinRequest`,
-/// `approveJoinRequest`, `removeMember`.
+/// `org.atgrp.denyJoinRequest` input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupMemberInput {
@@ -122,56 +165,57 @@ pub struct SearchActorsParams {
     pub limit: Option<usize>,
 }
 
+/// `org.atgrp.internal.searchActors#actor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchActor {
+    pub did: String,
+    pub handle: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+}
+
 /// `org.atgrp.internal.searchActors` output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchActorsOutput {
-    pub actors: Vec<ActorView>,
+    pub actors: Vec<SearchActor>,
 }
 
-/// `org.atgrp.internal.membershipDefs#inviteView`.
+/// `org.atgrp.internal.defs#inviteView`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InviteView {
-    pub code: String,
-    pub group: String,
-    pub inviter: String,
+    pub uri: String,
+    pub invitee: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub invitee: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_uses: Option<u32>,
-    pub uses: u32,
-    pub status: String,
+    pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
     pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<ActorView>,
 }
 
-/// `org.atgrp.internal.createInvite` input.
+/// `org.atgrp.internal.listInvites` output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CreateInviteInput {
-    pub group: String,
+pub struct ListInvitesOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub invitee: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_uses: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<String>,
+    pub cursor: Option<String>,
+    pub invites: Vec<InviteView>,
 }
 
-/// `org.atgrp.internal.redeemInvite` and `declineInvite` input. `declineInvite`
-/// without a code declines every invite addressed to the caller.
+/// `org.atgrp.internal.getActorInvites#actorInvite`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct InviteCodeInput {
-    pub group: String,
+pub struct ActorInvite {
+    pub group: GroupViewBasic,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
+    pub message: Option<String>,
+    pub created_at: String,
 }
 
 /// `org.atgrp.internal.getActorInvites` parameters.
@@ -182,138 +226,11 @@ pub struct GetActorInvitesParams {
     pub group: Option<String>,
 }
 
-/// `org.atgrp.internal.listInvites` and `getActorInvites` output.
+/// `org.atgrp.internal.getActorInvites` output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ListInvitesOutput {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
-    pub invites: Vec<InviteView>,
-}
-
-/// `org.atgrp.internal.putMember` input.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PutMemberInput {
-    pub group: String,
-    pub member: String,
-    pub roles: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub handle: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-}
-
-/// `org.atgrp.internal.membershipDefs#roleView`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RoleView {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub permissions: Vec<String>,
-    #[serde(default)]
-    pub scopes: Vec<String>,
-    #[serde(default)]
-    pub assignable: bool,
-    #[serde(default)]
-    pub is_configurer: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<String>,
-}
-
-/// `org.atgrp.internal.putRole` input.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PutRoleInput {
-    pub group: String,
-    pub role: RoleView,
-}
-
-/// `org.atgrp.internal.deleteRole` input.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeleteRoleInput {
-    pub group: String,
-    pub id: String,
-}
-
-/// `org.atgrp.internal.listRoles` output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ListRolesOutput {
-    pub roles: Vec<RoleView>,
-}
-
-/// A declarative condition an account must meet to be admitted without
-/// review. Combinators nest at most four deep.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum MembershipRule {
-    /// The account's PDS host is one of `hosts`.
-    PdsHost {
-        hosts: Vec<String>,
-    },
-    /// The account is on the list at `list`.
-    ListMembership {
-        list: String,
-    },
-    /// The account is a member of the group `group`.
-    GroupMembership {
-        group: String,
-    },
-    /// The account's handle is `domain` or a subdomain of it.
-    VerifiedDomain {
-        domain: String,
-    },
-    /// The account is at least `min_days` old.
-    AccountAge {
-        #[serde(rename = "minDays")]
-        min_days: u32,
-    },
-    AllOf {
-        rules: Vec<MembershipRule>,
-    },
-    AnyOf {
-        rules: Vec<MembershipRule>,
-    },
-    Not {
-        rule: Box<MembershipRule>,
-    },
-}
-
-/// `org.atgrp.internal.membershipDefs#membershipRuleView`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MembershipRuleView {
-    pub id: String,
-    pub rule: MembershipRule,
-    pub created_at: String,
-}
-
-/// `org.atgrp.internal.putMembershipRule` input.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PutMembershipRuleInput {
-    pub group: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    pub rule: MembershipRule,
-}
-
-/// `org.atgrp.internal.deleteMembershipRule` input.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeleteMembershipRuleInput {
-    pub group: String,
-    pub id: String,
-}
-
-/// `org.atgrp.internal.listMembershipRules` output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ListMembershipRulesOutput {
-    pub rules: Vec<MembershipRuleView>,
+pub struct GetActorInvitesOutput {
+    pub invites: Vec<ActorInvite>,
 }
 
 #[cfg(test)]
@@ -322,62 +239,72 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn membership_rules_are_tagged_by_type() {
-        let rule = MembershipRule::AllOf {
-            rules: vec![
-                MembershipRule::AccountAge { min_days: 30 },
-                MembershipRule::Not {
-                    rule: Box::new(MembershipRule::PdsHost {
-                        hosts: vec!["bad.example".into()],
-                    }),
-                },
-            ],
-        };
-        let value = serde_json::to_value(&rule).unwrap();
+    fn role_records_match_the_lexicon() {
+        let role: RoleRecord = serde_json::from_value(json!({
+            "$type": "org.atgrp.role", "displayName": "Admin", "scopes": ["repo:*"],
+            "assignable": ["*"], "createdAt": "2026-01-01T00:00:00.000Z"
+        }))
+        .unwrap();
+        assert_eq!(role.assignable, ["*"]);
+        assert!(!role.default && !role.bot);
         assert_eq!(
-            value,
-            json!({"type": "all_of", "rules": [
-                {"type": "account_age", "minDays": 30},
-                {"type": "not", "rule": {"type": "pds_host", "hosts": ["bad.example"]}}
-            ]})
+            serde_json::to_value(&role).unwrap(),
+            json!({"displayName": "Admin", "scopes": ["repo:*"], "assignable": ["*"],
+                   "createdAt": "2026-01-01T00:00:00.000Z"})
         );
-        assert_eq!(
-            serde_json::from_value::<MembershipRule>(value).unwrap(),
-            rule
-        );
-        assert!(serde_json::from_value::<MembershipRule>(json!({"type": "nope"})).is_err());
+        let member: RoleRecord =
+            serde_json::from_value(json!({"displayName": "Member", "default": true})).unwrap();
+        assert!(member.default && member.scopes.is_empty());
     }
 
     #[test]
-    fn role_view_defaults_missing_lists() {
-        let r: RoleView = serde_json::from_value(json!({"id": "mod", "name": "Mod"})).unwrap();
-        assert!(r.permissions.is_empty() && r.scopes.is_empty());
-        assert!(!r.assignable && !r.is_configurer);
-        assert_eq!(
-            serde_json::to_value(&r).unwrap(),
-            json!({"id": "mod", "name": "Mod", "permissions": [], "scopes": [],
-                   "assignable": false, "isConfigurer": false})
-        );
-    }
-
-    #[test]
-    fn join_outputs_skip_absent_parts() {
+    fn join_outputs_match_the_lexicon() {
         let out = RequestJoinOutput {
+            status: JOIN_ADMITTED.into(),
+            request: None,
+            membership: Some(StrongRef {
+                uri: "at://g".into(),
+                cid: "bafy".into(),
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&out).unwrap(),
+            json!({"status": "admitted", "membership": {"uri": "at://g", "cid": "bafy"}})
+        );
+        let pending = RequestJoinOutput {
             status: JOIN_PENDING.into(),
             request: Some(JoinRequestView {
                 member: "did:plc:a".into(),
                 created_at: "t".into(),
                 message: None,
+                actor: None,
             }),
-            member: None,
+            membership: None,
         };
         assert_eq!(
-            serde_json::to_value(&out).unwrap(),
+            serde_json::to_value(&pending).unwrap(),
             json!({"status": "pending", "request": {"member": "did:plc:a", "createdAt": "t"}})
         );
-        assert_eq!(JOIN_ADMITTED, "admitted");
-        let invite: CreateInviteInput =
-            serde_json::from_value(json!({"group": "g", "maxUses": 2})).unwrap();
-        assert_eq!(invite.max_uses, Some(2));
+        let invite: InviteRecord =
+            serde_json::from_value(json!({"createdAt": "t", "expiresAt": "u"})).unwrap();
+        assert_eq!(invite.expires_at.as_deref(), Some("u"));
+        let shown = ActorInvite {
+            group: GroupViewBasic {
+                did: "did:plc:g".into(),
+                handle: "g.test".into(),
+                address: None,
+                display_name: None,
+                avatar: None,
+                url: None,
+                member_count: None,
+                sample_members: None,
+            },
+            message: None,
+            created_at: "t".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&shown).unwrap(),
+            json!({"group": {"did": "did:plc:g", "handle": "g.test"}, "createdAt": "t"})
+        );
     }
 }

@@ -22,6 +22,11 @@
           "type": "string",
           "maxGraphemes": 2000,
           "maxLength": 20000
+        },
+        "actor": {
+          "type": "ref",
+          "ref": "org.atgrp.internal.defs#actorView",
+          "description": "Who is asking, as a view names them."
         }
       }
     },
@@ -46,6 +51,11 @@
           "format": "cid",
           "description": "If set, a specific version of the record."
         },
+        "actor": {
+          "type": "ref",
+          "ref": "org.atgrp.internal.defs#actorView",
+          "description": "The account the subject is, or whose record it is, as a view names them."
+        },
         "status": {
           "type": "string",
           "enum": [
@@ -65,21 +75,6 @@
         "reportCount": {
           "type": "integer",
           "minimum": 0
-        },
-        "subjectType": {
-          "type": "string",
-          "knownValues": [
-            "account",
-            "record"
-          ]
-        },
-        "takedown": {
-          "type": "boolean",
-          "description": "Whether the subject is taken down in the group."
-        },
-        "appealed": {
-          "type": "boolean",
-          "description": "Whether a decision about the subject is under appeal."
         }
       }
     },
@@ -106,6 +101,11 @@
           "format": "did",
           "description": "Hosts may withhold this to protect reporters and moderators."
         },
+        "creator": {
+          "type": "ref",
+          "ref": "org.atgrp.internal.defs#actorView",
+          "description": "Who did it, as a view names them, when createdBy is given."
+        },
         "cid": {
           "type": "string",
           "format": "cid",
@@ -117,11 +117,8 @@
             "org.atgrp.defs#reportEvent",
             "org.atgrp.defs#statusEvent",
             "org.atgrp.defs#labelEvent",
-            "org.atgrp.defs#ejectEvent",
-            "org.atgrp.internal.moderationDefs#banEvent",
-            "org.atgrp.internal.moderationDefs#unbanEvent"
-          ],
-          "closed": false
+            "org.atgrp.defs#ejectEvent"
+          ]
         }
       }
     },

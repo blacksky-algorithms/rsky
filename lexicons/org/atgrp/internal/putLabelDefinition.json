@@ -9,12 +9,7 @@
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": [
-            "group",
-            "label",
-            "name",
-            "description"
-          ],
+          "required": ["group", "label", "name", "description"],
           "properties": {
             "group": {
               "type": "string",
@@ -46,29 +41,17 @@
             },
             "severity": {
               "type": "string",
-              "knownValues": [
-                "inform",
-                "alert",
-                "none"
-              ],
+              "knownValues": ["inform", "alert", "none"],
               "description": "How apps should convey it: inform, alert, or none. inform unless given."
             },
             "blurs": {
               "type": "string",
-              "knownValues": [
-                "content",
-                "media",
-                "none"
-              ],
+              "knownValues": ["content", "media", "none"],
               "description": "What apps should hide behind it: content, media, or none. none unless given."
             },
             "defaultSetting": {
               "type": "string",
-              "knownValues": [
-                "ignore",
-                "warn",
-                "hide"
-              ],
+              "knownValues": ["ignore", "warn", "hide"],
               "description": "How apps should show it to someone who has not chosen: ignore, warn, or hide. warn unless given."
             },
             "adultOnly": {

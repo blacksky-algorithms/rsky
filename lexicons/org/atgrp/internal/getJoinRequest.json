@@ -7,9 +7,7 @@
       "description": "The caller's own pending request to join, if they have one. Requires no action: listJoinRequests is the moderator's queue and needs `admit`, which leaves a requester unable to see the request they themselves made. Returns nothing once a request has been decided, so a denial is not disclosed.",
       "parameters": {
         "type": "params",
-        "required": [
-          "group"
-        ],
+        "required": ["group"],
         "properties": {
           "group": {
             "type": "string",

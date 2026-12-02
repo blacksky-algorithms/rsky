@@ -8,10 +8,7 @@
       "description": "One group rule, with a stable URI a moderation action can cite.",
       "record": {
         "type": "object",
-        "required": [
-          "title",
-          "text"
-        ],
+        "required": ["title", "text"],
         "properties": {
           "title": {
             "type": "string",

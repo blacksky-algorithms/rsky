@@ -7,9 +7,7 @@
       "description": "Get a person as a view names them. Requires auth. Answers for the caller themselves, or for anyone the host shows \u2014 a member of a group it runs, or someone asking to join one.",
       "parameters": {
         "type": "params",
-        "required": [
-          "actor"
-        ],
+        "required": ["actor"],
         "properties": {
           "actor": {
             "type": "string",
@@ -22,7 +20,7 @@
         "encoding": "application/json",
         "schema": {
           "type": "ref",
-          "ref": "org.atgrp.internal.membershipDefs#actorView"
+          "ref": "org.atgrp.internal.defs#actorView"
         }
       },
       "errors": [

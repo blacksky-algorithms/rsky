@@ -33,14 +33,6 @@
           },
           "cursor": {
             "type": "string"
-          },
-          "takedown": {
-            "type": "boolean",
-            "description": "Only subjects taken down, or only those not."
-          },
-          "appealed": {
-            "type": "boolean",
-            "description": "Only subjects under appeal, or only those not."
           }
         }
       },

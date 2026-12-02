@@ -41,25 +41,6 @@
               "type": "string",
               "maxGraphemes": 2000,
               "maxLength": 20000
-            },
-            "action": {
-              "type": "string",
-              "default": "acknowledge",
-              "knownValues": [
-                "acknowledge",
-                "label",
-                "takedown",
-                "restore",
-                "ban",
-                "appealResolve"
-              ],
-              "description": "What to do beyond setting the status. takedown applies the !takedown label, restore negates it, ban bans an account subject, appealResolve closes its appeal."
-            },
-            "label": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128,
-              "description": "The label value, for action label."
             }
           }
         }

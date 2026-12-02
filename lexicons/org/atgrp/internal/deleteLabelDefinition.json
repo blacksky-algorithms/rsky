@@ -9,10 +9,7 @@
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": [
-            "group",
-            "label"
-          ],
+          "required": ["group", "label"],
           "properties": {
             "group": {
               "type": "string",
@@ -30,10 +27,7 @@
       },
       "output": {
         "encoding": "application/json",
-        "schema": {
-          "type": "object",
-          "properties": {}
-        }
+        "schema": { "type": "object", "properties": {} }
       }
     }
   }

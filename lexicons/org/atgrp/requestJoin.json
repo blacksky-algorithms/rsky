@@ -21,7 +21,7 @@
             "invite": {
               "type": "string",
               "format": "at-uri",
-              "description": "An invitation from this group to the caller: its code, or an at:// URI whose record key is the code."
+              "description": "An invitation from this group to the caller."
             },
             "message": {
               "type": "string",
@@ -51,9 +51,9 @@
               "ref": "org.atgrp.defs#joinRequest",
               "description": "Present when pending."
             },
-            "member": {
+            "membership": {
               "type": "ref",
-              "ref": "org.atgrp.internal.membershipDefs#memberView",
+              "ref": "com.atproto.repo.strongRef",
               "description": "Present when admitted."
             }
           }

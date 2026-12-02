@@ -7,9 +7,7 @@
       "description": "The pending-requests queue. Requires admit.",
       "parameters": {
         "type": "params",
-        "required": [
-          "group"
-        ],
+        "required": ["group"],
         "properties": {
           "group": {
             "type": "string",
@@ -30,9 +28,7 @@
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": [
-            "requests"
-          ],
+          "required": ["requests"],
           "properties": {
             "cursor": {
               "type": "string"

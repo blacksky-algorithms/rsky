@@ -7,9 +7,7 @@
       "description": "A group's members, each with their roles, a page at a time in the order of their DIDs, for a caller who may read its members space. With `q`, only those whose handle or DID holds it.",
       "parameters": {
         "type": "params",
-        "required": [
-          "group"
-        ],
+        "required": ["group"],
         "properties": {
           "group": {
             "type": "string",
@@ -19,7 +17,7 @@
           "q": {
             "type": "string",
             "maxLength": 256,
-            "description": "Only members whose DID, handle, or display name contains this."
+            "description": "Part of a member's handle or DID, in any case."
           },
           "limit": {
             "type": "integer",
@@ -37,9 +35,7 @@
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": [
-            "members"
-          ],
+          "required": ["members"],
           "properties": {
             "cursor": {
               "type": "string",
@@ -49,7 +45,7 @@
               "type": "array",
               "items": {
                 "type": "ref",
-                "ref": "org.atgrp.internal.membershipDefs#memberView"
+                "ref": "org.atgrp.internal.defs#memberView"
               }
             }
           }
