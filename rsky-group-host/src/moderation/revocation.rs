@@ -1,125 +1,96 @@
-//! Taking an account out of a group at once: its membership and tokens go
-//! together, and co-located syncers hear of it before the call returns.
+//! Taking an account's access to a group away at once: its tokens are
+//! revoked and co-located syncers told before its membership goes, and the
+//! event is recorded before anything is removed, so a failure part way
+//! leaves the account still in, with nothing lost from the audit trail.
 
-use crate::error::{GroupHostError, Result};
-use crate::members::invariants::ensure_not_last_configurer;
-use crate::members::{commit, next_tid, MEMBERS_SPACE};
+use crate::members::writes::{apply, MemberWrite};
+use crate::members::{ensure_active_group, next_tid, ApiError, ApiResult};
 use crate::state::AppState;
-use crate::store::membership::JOIN_DENIED;
 use crate::store::moderation::{Ban, ModerationEvent};
-use rsky_lexicon::org::atgrp::moderation::{BAN_EVENT, EJECT_EVENT};
+use rsky_lexicon::org::atgrp::moderation::EJECT_EVENT;
 use serde_json::json;
 
 /// Every space the group hosts.
 pub const ALL_SPACES: &str = "*";
 
+pub const EJECT: &str = "eject";
+pub const BAN: &str = "ban";
+
+/// One account leaving or being put out, with the ban that keeps them out.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Revocation {
-    /// The member left.
-    Leave,
-    /// A steward removed the member.
-    Remove,
-    /// A moderator banned the account, until `expires_at` if given.
-    Ban {
-        reason: Option<String>,
-        expires_at: Option<String>,
-    },
+pub struct Removal {
+    pub target: String,
+    pub ban: Option<Ban>,
 }
 
-/// Removes `target_did` from `group_did` (banning them first, for a ban),
-/// revokes their tokens, tells the sync hook, and records who did it.
-/// Returns the members-space revision.
-pub async fn revoke_member(
-    state: &AppState,
-    group_did: &str,
-    target_did: &str,
-    actor_did: &str,
-    revocation: Revocation,
-) -> Result<String> {
-    ensure_not_last_configurer(state, group_did, target_did).await?;
-
-    let now = rsky_common::now();
-    let (event_type, detail) = match &revocation {
-        Revocation::Ban { reason, expires_at } => {
-            state
-                .moderation_store
-                .put_ban(Ban {
-                    group_did: group_did.to_string(),
-                    actor_did: target_did.to_string(),
-                    reason: reason.clone(),
-                    created_by: actor_did.to_string(),
-                    created_at: now.clone(),
-                    expires_at: expires_at.clone(),
-                })
-                .await?;
-            state
-                .membership_store
-                .resolve_join_request(group_did, target_did, JOIN_DENIED, actor_did)
-                .await?;
-            (
-                BAN_EVENT,
-                json!({"$type": BAN_EVENT, "reason": reason, "expiresAt": expires_at}),
-            )
-        }
-        Revocation::Leave | Revocation::Remove => (EJECT_EVENT, json!({"$type": EJECT_EVENT})),
-    };
-    let removed = state
-        .membership_store
-        .remove_member(group_did, target_did)
+/// Revokes every token `member` holds for the group and tells the sync
+/// hook. Fails closed: if the tokens cannot be revoked, nothing else is
+/// done.
+pub async fn revoke_access(state: &AppState, group_did: &str, member: &str) -> ApiResult<()> {
+    let revoked = state
+        .auth_store
+        .revoke_actor_tokens(group_did, member)
         .await?;
-
-    revoke_tokens(state, group_did, target_did).await?;
     state
         .sync_hook
-        .on_credentials_revoked(group_did, ALL_SPACES, &[target_did.to_string()])
-        .await?;
-    let rev = commit(state, group_did, MEMBERS_SPACE).await?;
-
-    state
-        .moderation_store
-        .append_event(ModerationEvent {
-            id: next_tid(),
-            group_did: group_did.to_string(),
-            subject: target_did.to_string(),
-            actor_did: actor_did.to_string(),
-            event_type: event_type.to_string(),
-            detail,
-            created_at: now,
-        })
+        .on_credentials_revoked(group_did, ALL_SPACES, &[member.to_string()])
         .await?;
     tracing::info!(
         group = group_did,
-        target = target_did,
-        actor = actor_did,
-        kind = ?revocation,
-        removed,
-        rev = %rev,
-        "revoked group access"
+        member,
+        tokens = revoked.len(),
+        "revoked access"
     );
-    Ok(rev)
+    Ok(())
 }
 
-async fn revoke_tokens(state: &AppState, group_did: &str, target_did: &str) -> Result<()> {
-    match state
-        .auth_store
-        .revoke_actor_tokens(group_did, target_did)
-        .await
+/// Records `member`'s ejection by `actor_did`, with `removal`'s ban if it
+/// has one, in one write.
+pub async fn record(
+    state: &AppState,
+    group_did: &str,
+    member: &str,
+    actor_did: &str,
+    removal: Option<&Removal>,
+) -> ApiResult<()> {
+    let ban = removal.and_then(|r| r.ban.clone());
+    let kind = if ban.is_some() { BAN } else { EJECT };
+    let event = ModerationEvent {
+        id: next_tid(),
+        group_did: group_did.into(),
+        subject: member.into(),
+        actor_did: actor_did.into(),
+        event_type: kind.into(),
+        detail: json!({"$type": EJECT_EVENT}),
+        cid: None,
+        created_at: rsky_common::now(),
+    };
+    state.moderation_store.record_revocation(ban, event).await?;
+    Ok(())
+}
+
+/// The caller leaves the group; its last member able to configure it may
+/// not.
+pub async fn leave(state: &AppState, group_did: &str, me: &str) -> ApiResult<String> {
+    ensure_active_group(state, group_did).await?;
+    if state
+        .membership_store
+        .get_member(group_did, me)
+        .await?
+        .is_none()
     {
-        Ok(ids) => {
-            tracing::info!(
-                group = group_did,
-                target = target_did,
-                revoked = ids.len(),
-                "revoked tokens"
-            );
-            Ok(())
-        }
-        Err(GroupHostError::NotImplemented(what)) => {
-            tracing::warn!(group = group_did, target = target_did, store = %what, "token store cannot revoke tokens");
-            Ok(())
-        }
-        Err(e) => Err(e),
+        return Err(ApiError::bad("NotAMember", "you are not a member"));
     }
+    let write = MemberWrite::DeleteMembership { member: me.into() };
+    let removal = Removal {
+        target: me.into(),
+        ban: None,
+    };
+    Ok(
+        apply(state, group_did, None, me, vec![write], Some(removal))
+            .await?
+            .rev,
+    )
 }
 
 #[cfg(test)]
@@ -131,23 +102,11 @@ mod tests {
     use std::sync::Arc;
 
     #[tokio::test]
-    async fn ban_runs_the_whole_pipeline() {
+    async fn leaving_revokes_then_records_then_removes() {
         let f = Fixture::new().await;
-        f.member("did:plc:admin", &[ADMIN_ROLE]).await;
+        f.member("did:plc:admin", &[ADMIN_ROLE, MEMBER_ROLE]).await;
         f.member("did:plc:t", &[MEMBER_ROLE]).await;
-        let rev = revoke_member(
-            &f.state,
-            G,
-            "did:plc:t",
-            "did:plc:admin",
-            Revocation::Ban {
-                reason: Some("spam".into()),
-                expires_at: None,
-            },
-        )
-        .await
-        .unwrap();
-
+        let rev = leave(&f.state, G, "did:plc:t").await.unwrap();
         assert_eq!(
             f.auth.revoked(),
             vec![(G.to_string(), "did:plc:t".to_string())]
@@ -156,82 +115,76 @@ mod tests {
             f.hook.calls(),
             vec![
                 HookCall::Revoked(G.into(), ALL_SPACES.into(), vec!["did:plc:t".into()]),
-                HookCall::Commit(G.into(), MEMBERS_SPACE.into(), rev),
+                HookCall::Commit(G.into(), "members".into(), rev),
             ]
         );
-        let s = &f.stores;
-        assert!(s
+        assert!(f
+            .stores
             .membership
             .get_member(G, "did:plc:t")
             .await
             .unwrap()
             .is_none());
-        assert_eq!(
-            s.moderation
-                .get_ban(G, "did:plc:t")
-                .await
-                .unwrap()
-                .unwrap()
-                .reason
-                .as_deref(),
-            Some("spam")
-        );
-        let history = s
+        let h = f
+            .stores
             .moderation
-            .subject_history(G, "did:plc:t", None, 10)
+            .subject_history(G, "did:plc:t", None, None, 5)
             .await
             .unwrap();
-        assert_eq!(history.items[0].event_type, BAN_EVENT);
-        assert_eq!(history.items[0].actor_did, "did:plc:admin");
+        assert_eq!(
+            (
+                h.items[0].event_type.as_str(),
+                h.items[0].actor_did.as_str()
+            ),
+            (EJECT, "did:plc:t")
+        );
+        assert_eq!(
+            leave(&f.state, G, "did:plc:t").await.unwrap_err().error,
+            "NotAMember"
+        );
     }
 
     #[tokio::test]
-    async fn last_configurer_stops_the_pipeline_before_anything_changes() {
+    async fn the_last_configurer_stays_and_nothing_happens() {
         let f = Fixture::new().await;
-        f.member("did:plc:admin", &[ADMIN_ROLE]).await;
-        let err = revoke_member(
-            &f.state,
-            G,
-            "did:plc:admin",
-            "did:plc:admin",
-            Revocation::Leave,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, GroupHostError::LastConfigurer));
+        f.member("did:plc:admin", &[ADMIN_ROLE, MEMBER_ROLE]).await;
+        assert_eq!(
+            leave(&f.state, G, "did:plc:admin").await.unwrap_err().error,
+            "LastConfigurer"
+        );
         assert!(f.auth.revoked().is_empty());
         assert!(f.hook.calls().is_empty());
-        assert!(f
+        let h = f
             .stores
-            .membership
-            .get_member(G, "did:plc:admin")
+            .moderation
+            .subject_history(G, "did:plc:admin", None, None, 5)
             .await
-            .unwrap()
-            .is_some());
+            .unwrap();
+        assert!(h.items.is_empty());
     }
 
     #[tokio::test]
-    async fn unimplemented_token_store_is_tolerated_and_other_errors_are_not() {
+    async fn revocation_fails_closed_on_any_token_store_error() {
         let sqlite: Stores = SqliteStores::open_in_memory().unwrap().into();
-        let f = Fixture::with_auth(sqlite.auth.clone()).await;
-        f.member("did:plc:t", &[MEMBER_ROLE]).await;
-        revoke_member(&f.state, G, "did:plc:t", "did:plc:m", Revocation::Remove)
-            .await
-            .unwrap();
-        assert_eq!(f.hook.calls().len(), 2);
-
-        let failing = Fixture::with_auth(Arc::new(RecordingAuth::failing())).await;
-        failing.member("did:plc:t", &[MEMBER_ROLE]).await;
-        assert!(matches!(
-            revoke_member(
-                &failing.state,
-                G,
-                "did:plc:t",
-                "did:plc:m",
-                Revocation::Remove
-            )
-            .await,
-            Err(GroupHostError::Storage(_))
-        ));
+        for auth in [sqlite.auth.clone(), Arc::new(RecordingAuth::failing()) as _] {
+            let f = Fixture::with_auth(auth).await;
+            f.member("did:plc:t", &[MEMBER_ROLE]).await;
+            assert!(leave(&f.state, G, "did:plc:t").await.is_err());
+            assert!(f
+                .stores
+                .membership
+                .get_member(G, "did:plc:t")
+                .await
+                .unwrap()
+                .is_some());
+            assert!(f.hook.calls().is_empty());
+            let h = f
+                .stores
+                .moderation
+                .subject_history(G, "did:plc:t", None, None, 5)
+                .await
+                .unwrap();
+            assert!(h.items.is_empty());
+        }
     }
 }

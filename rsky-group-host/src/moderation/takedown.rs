@@ -1,137 +1,90 @@
-//! Bans, which revoke an account's access at once.
+//! Bans: host state that keeps an account out of a group, taking its
+//! access away at once. Taking a subject down or restoring it is a
+//! `!takedown` label written or negated ([`super::labels::write_label`]).
 
-use super::revocation::{revoke_member, Revocation};
-use super::{audit, extract_actor_did};
-use crate::error::{GroupHostError, Result};
-use crate::members::invariants::{actor_roles, ensure_assignable};
-use crate::members::{authorize, page_limit};
-use crate::policy::GroupAction;
+use super::audit;
+use super::revocation::Removal;
+use crate::members::writes::{apply, MemberWrite};
+use crate::members::{future_datetime, require, ApiError, ApiResult};
 use crate::state::AppState;
+use crate::store::membership::JOIN_DENIED;
 use crate::store::moderation::Ban;
-use axum::extract::{Query, State};
-use axum::http::HeaderMap;
-use axum::Json;
-use rsky_lexicon::org::atgrp::common::{EmptyOutput, GroupPageParams};
-use rsky_lexicon::org::atgrp::moderation::{
-    BanMemberInput, BanView, ListBansOutput, UnbanMemberInput, UNBAN_EVENT,
-};
-use serde_json::json;
 
-pub fn ban_view(b: Ban) -> BanView {
-    BanView {
-        subject: b.actor_did,
-        reason: b.reason,
-        banned_by: b.created_by,
-        created_at: b.created_at,
-        expires_at: b.expires_at,
-    }
-}
-
-/// Bans `subject` from `group_did` and revokes their access. A moderator
-/// may not ban someone holding a role they could not assign.
-pub async fn ban(
+/// Bans `target` from the group, for a writer holding `eject` who may take
+/// each of `target`'s roles: their access is revoked and the ban recorded
+/// before their membership, any request to join, and any invite go.
+pub async fn ban_member(
     state: &AppState,
     group_did: &str,
-    subject: &str,
-    actor_did: &str,
+    writer_did: &str,
+    target: &str,
     reason: Option<String>,
-    expires_at: Option<String>,
-) -> Result<String> {
-    if !subject.starts_with("did:") {
-        return Err(GroupHostError::BadRequest(
-            "only accounts can be banned".into(),
-        ));
+    expires_at: Option<&str>,
+) -> ApiResult<String> {
+    let roles = require(state, group_did, writer_did, "eject").await?;
+    if rsky_syntax::did::ensure_valid_did(target).is_err() {
+        return Err(ApiError::invalid("only accounts can be banned"));
     }
-    if let Some(target) = state
-        .membership_store
-        .get_member(group_did, subject)
-        .await?
-    {
-        let steward = actor_roles(state, group_did, actor_did).await?;
-        for id in &target.roles {
-            if let Some(role) = state.membership_store.get_role(group_did, id).await? {
-                ensure_assignable(&steward, &role)?;
-            }
-        }
-    }
-    revoke_member(
+    let expires_at = expires_at.map(future_datetime).transpose()?;
+    let member = state.membership_store.get_member(group_did, target).await?;
+    let writes = match member {
+        Some(_) => vec![MemberWrite::DeleteMembership {
+            member: target.into(),
+        }],
+        None => Vec::new(),
+    };
+    let removal = Removal {
+        target: target.into(),
+        ban: Some(Ban {
+            group_did: group_did.into(),
+            actor_did: target.into(),
+            reason,
+            created_by: writer_did.into(),
+            created_at: rsky_common::now(),
+            expires_at,
+        }),
+    };
+    let out = apply(
         state,
         group_did,
-        subject,
-        actor_did,
-        Revocation::Ban { reason, expires_at },
-    )
-    .await
-}
-
-pub async fn ban_member(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<BanMemberInput>,
-) -> Result<Json<BanView>> {
-    let actor = extract_actor_did(&headers)?;
-    let group = input.group.as_str();
-    authorize(&state, group, &actor, GroupAction::ManageModeration).await?;
-    ban(
-        &state,
-        group,
-        &input.subject,
-        &actor,
-        input.reason,
-        input.expires_at,
+        Some(roles),
+        writer_did,
+        writes,
+        Some(removal),
     )
     .await?;
-    let stored = state
-        .moderation_store
-        .get_ban(group, &input.subject)
-        .await?
-        .ok_or_else(|| GroupHostError::Internal("ban was not stored".into()))?;
-    Ok(Json(ban_view(stored)))
+    state
+        .membership_store
+        .resolve_join_request(group_did, target, JOIN_DENIED, writer_did)
+        .await?;
+    state
+        .membership_store
+        .delete_invite(group_did, target)
+        .await?;
+    Ok(out.rev)
 }
 
+/// Lifts a ban, for a writer holding `eject`.
 pub async fn unban_member(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<UnbanMemberInput>,
-) -> Result<Json<EmptyOutput>> {
-    let actor = extract_actor_did(&headers)?;
-    let group = input.group.as_str();
-    authorize(&state, group, &actor, GroupAction::ManageModeration).await?;
-    if !state
-        .moderation_store
-        .remove_ban(group, &input.subject)
-        .await?
-    {
-        return Err(GroupHostError::NotFound(format!(
-            "{} is not banned",
-            input.subject
-        )));
+    state: &AppState,
+    group_did: &str,
+    writer_did: &str,
+    target: &str,
+) -> ApiResult<()> {
+    require(state, group_did, writer_did, "eject").await?;
+    if !state.moderation_store.remove_ban(group_did, target).await? {
+        return Err(ApiError::invalid(format!("{target} is not banned")));
     }
     audit(
-        &state,
-        group,
-        &input.subject,
-        &actor,
-        json!({"$type": UNBAN_EVENT}),
+        state,
+        group_did,
+        target,
+        writer_did,
+        "unban",
+        serde_json::Value::Null,
+        None,
     )
     .await?;
-    tracing::info!(group, subject = %input.subject, by = %actor, "ban lifted");
-    Ok(Json(EmptyOutput {}))
-}
-
-pub async fn list_bans(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(p): Query<GroupPageParams>,
-) -> Result<Json<ListBansOutput>> {
-    let actor = extract_actor_did(&headers)?;
-    authorize(&state, &p.group, &actor, GroupAction::ManageModeration).await?;
-    let page = state
-        .moderation_store
-        .list_bans(&p.group, p.cursor.as_deref(), page_limit(p.limit))
-        .await?;
-    Ok(Json(ListBansOutput {
-        cursor: page.cursor,
-        bans: page.items.into_iter().map(ban_view).collect(),
-    }))
+    tracing::info!(group = group_did, target, by = writer_did, "ban lifted");
+    Ok(())
 }

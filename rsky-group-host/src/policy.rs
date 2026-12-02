@@ -3,9 +3,9 @@
 
 use crate::error::{GroupHostError, Result};
 use crate::store::lifecycle::GroupStatus;
-use crate::store::membership::Role;
 use crate::store::{LifecycleStore, MembershipStore, ModerationStore};
 use async_trait::async_trait;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,92 +90,234 @@ pub trait GroupPolicy: Send + Sync {
     }
 }
 
-/// The group actions a role may permit, one per [`GroupAction`]. A
-/// permission ending in `*` covers every permission it prefixes.
-pub mod permissions {
-    pub const READ: &str = "group.read";
-    pub const WRITE_RECORD: &str = "record.write:";
-    pub const PROXY: &str = "proxy:";
-    pub const MEMBERS: &str = "members.manage";
-    pub const ROLES: &str = "roles.manage";
-    pub const MODERATION: &str = "mod.manage";
-    pub const SPACES: &str = "spaces.manage";
-    pub const SETTINGS: &str = "settings.manage";
-    pub const RECOVERY_KEYS: &str = "recovery.manage";
-    pub const LIFECYCLE: &str = "lifecycle.manage";
-    pub const ISSUE_TOKEN: &str = "token.issue";
+pub const NS: &str = "org.atgrp";
 
-    pub const MEMBER: &[&str] = &[READ, ISSUE_TOKEN];
-    pub const MODERATOR: &[&str] = &[READ, ISSUE_TOKEN, MODERATION, MEMBERS];
-}
+/// Every role, as a role's `assignable` names them: those made later too.
+pub const EVERY_ROLE: &str = "*";
 
-/// The permission that allows `action`.
-pub fn permission_for(action: &GroupAction) -> String {
-    use permissions::*;
-    match action {
-        GroupAction::ReadGroup => READ.into(),
-        GroupAction::WriteRecord { collection } => format!("{WRITE_RECORD}{collection}"),
-        GroupAction::ProxyAsGroup { nsid } => format!("{PROXY}{nsid}"),
-        GroupAction::ManageMembers => MEMBERS.into(),
-        GroupAction::ManageRoles => ROLES.into(),
-        GroupAction::ManageModeration => MODERATION.into(),
-        GroupAction::ManageSpaces => SPACES.into(),
-        GroupAction::ManageSettings => SETTINGS.into(),
-        GroupAction::ManageRecoveryKeys => RECOVERY_KEYS.into(),
-        GroupAction::ManageLifecycle => LIFECYCLE.into(),
-        GroupAction::IssueGroupToken { .. } => ISSUE_TOKEN.into(),
-    }
-}
+/// The actions the host's methods ask about.
+pub const ACTIONS: [&str; 11] = [
+    "mod.read",
+    "mod.resolve",
+    "label",
+    "invite",
+    "admit",
+    "eject",
+    "role.assign",
+    "space.create",
+    "space.configure",
+    "space.delete",
+    "group.configure",
+];
 
-/// Whether holding `held` (a scope or permission) grants `wanted`.
-pub fn covers(held: &str, wanted: &str) -> bool {
-    match held.strip_suffix('*') {
-        Some(prefix) => wanted.starts_with(prefix),
-        None => held == wanted,
-    }
-}
+/// The actions `org.atgrp.authModerate` gives.
+pub const MODERATES: [&str; 6] = [
+    "mod.read",
+    "mod.resolve",
+    "invite",
+    "admit",
+    "eject",
+    "role.assign",
+];
 
-/// The roles `actor_did` holds in `group_did`, or `None` if not a member.
-/// A role id with no definition grants nothing.
-pub async fn held_roles(
-    membership: &dyn MembershipStore,
-    group_did: &str,
-    actor_did: &str,
-) -> Result<Option<Vec<Role>>> {
-    let Some(member) = membership.get_member(group_did, actor_did).await? else {
-        return Ok(None);
+const LABEL: &str = "com.atproto.label.record";
+
+/// The actions a host method's `rpc:` scope grants, by method.
+const BY_METHOD: [(&str, &str); 2] = [
+    ("listModSubjects", "mod.read"),
+    ("resolveModSubject", "mod.resolve"),
+];
+
+/// The scope that grants each action.
+pub fn scope_of(action: &str) -> Option<String> {
+    let rpc = |method: &str| format!("rpc:{NS}.{method}?aud=*");
+    let membership = |write: &str| {
+        format!("space:{NS}.members?skey=self&collection={NS}.membership&action={write}")
     };
-    let mut roles = Vec::with_capacity(member.roles.len());
-    for id in &member.roles {
-        roles.extend(membership.get_role(group_did, id).await?);
+    Some(match action {
+        "group.configure" => format!("include:{NS}.authManageGroup"),
+        "space.create" => "space:*?manage=create".into(),
+        "space.delete" => "space:*?manage=delete".into(),
+        "space.configure" => "space:*?manage=update".into(),
+        "admit" => membership("create"),
+        "role.assign" => membership("update"),
+        "eject" => membership("delete"),
+        "invite" => format!(
+            "space:{NS}.invites?authority=*&skey=self&collection={NS}.invite&action=read_self&action=create&action=update&action=delete"
+        ),
+        "mod.read" => rpc("listModSubjects"),
+        "mod.resolve" => rpc("resolveModSubject"),
+        "label" => format!("space:*?collection={LABEL}"),
+        _ => return None,
+    })
+}
+
+/// The values of `name` in a scope's query.
+fn query<'a>(scope: &'a str, name: &str) -> Vec<&'a str> {
+    let q = scope.split_once('?').map_or("", |(_, q)| q);
+    q.split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .filter(|(k, _)| *k == name)
+        .map(|(_, v)| v)
+        .collect()
+}
+
+/// What a space scope lets its holder do of writing memberships.
+fn membership_actions(scope: &str, out: &mut BTreeSet<&'static str>) {
+    let Some(rest) = scope.strip_prefix("space:") else {
+        return;
+    };
+    let kind = rest.split('?').next().unwrap_or_default();
+    let members = kind == "*" || kind == format!("{NS}.members");
+    if !members || !query(scope, "manage").is_empty() {
+        return;
     }
-    Ok(Some(roles))
+    let collections = query(scope, "collection");
+    let membership = format!("{NS}.membership");
+    let any = collections.is_empty() || collections.contains(&"*");
+    if !any && !collections.contains(&membership.as_str()) {
+        return;
+    }
+    let named = query(scope, "action");
+    for (write, action) in [
+        ("create", "admit"),
+        ("update", "role.assign"),
+        ("delete", "eject"),
+    ] {
+        if named.is_empty() || named.contains(&write) {
+            out.insert(action);
+        }
+    }
 }
 
-pub fn is_configurer(roles: &[Role]) -> bool {
-    roles.iter().any(|r| r.is_configurer)
+/// What these scopes let their holder do. A scope that is none of the
+/// host's grants nothing.
+pub fn actions_of(scopes: &[String]) -> BTreeSet<&'static str> {
+    let mut out = BTreeSet::new();
+    for scope in scopes {
+        membership_actions(scope, &mut out);
+        if *scope == format!("include:{NS}.authManageGroup") {
+            out.extend(MODERATES);
+            out.insert("group.configure");
+        } else if *scope == format!("include:{NS}.authModerate") {
+            out.extend(MODERATES);
+        } else if let Some(rpc) = scope.strip_prefix("rpc:") {
+            let method = rpc.split('?').next().unwrap_or_default();
+            if let Some((_, action)) = BY_METHOD
+                .iter()
+                .find(|(m, _)| method == format!("{NS}.{m}"))
+            {
+                out.insert(*action);
+            }
+        } else if scope.starts_with(&format!("space:{NS}.invites?")) {
+            if query(scope, "collection").contains(&format!("{NS}.invite").as_str()) {
+                out.insert("invite");
+            }
+        } else if scope.starts_with("space:*") {
+            let manage = query(scope, "manage");
+            for (op, action) in [
+                ("create", "space.create"),
+                ("update", "space.configure"),
+                ("delete", "space.delete"),
+            ] {
+                if manage.contains(&op) {
+                    out.insert(action);
+                }
+            }
+            if !manage.is_empty() {
+                continue;
+            }
+            let collections = query(scope, "collection");
+            if collections.is_empty() || collections.contains(&"*") || collections.contains(&LABEL)
+            {
+                out.insert("label");
+            }
+        }
+    }
+    out
 }
 
-/// Whether `roles` together permit `permission`.
-pub fn roles_permit(roles: &[Role], permission: &str) -> bool {
-    is_configurer(roles)
-        || roles
-            .iter()
-            .flat_map(|r| &r.permissions)
-            .any(|p| covers(p, permission))
+/// A role's group-wide grant: its scopes and the roles its holders may
+/// assign.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    pub role: String,
+    pub scopes: Vec<String>,
+    pub assignable: Vec<String>,
 }
 
-/// Whether `roles` together hold `scope`.
-pub fn roles_hold_scope(roles: &[Role], scope: &str) -> bool {
-    roles
-        .iter()
-        .flat_map(|r| &r.scopes)
-        .any(|h| covers(h, scope))
+impl Grant {
+    /// A grant of `actions` and the public-repo `collections`.
+    pub fn with(role: &str, actions: &[&str], assignable: &[&str], collections: &[&str]) -> Grant {
+        let mut scopes: Vec<String> = actions.iter().filter_map(|a| scope_of(a)).collect();
+        scopes.extend(collections.iter().map(|c| format!("repo:{c}")));
+        Grant {
+            role: role.into(),
+            scopes,
+            assignable: assignable.iter().map(|r| r.to_string()).collect(),
+        }
+    }
 }
 
-/// Each requested scope the roles hold, and for each they hold only in part,
-/// the narrower scopes they do hold within it.
-pub fn narrow_scopes(roles: &[Role], requested: &[String]) -> Vec<String> {
+/// Whether `assignable`, a union of roles' lists, covers `role`.
+pub fn assigns(assignable: &BTreeSet<String>, role: &str) -> bool {
+    assignable.contains(EVERY_ROLE) || assignable.contains(role)
+}
+
+fn theirs<'a>(grants: &'a [Grant], roles: &'a [String]) -> impl Iterator<Item = &'a Grant> {
+    grants.iter().filter(|g| roles.contains(&g.role))
+}
+
+/// Every action a holder of `roles` has, by union.
+pub fn actions_for(grants: &[Grant], roles: &[String]) -> BTreeSet<&'static str> {
+    let scopes: Vec<String> = theirs(grants, roles)
+        .flat_map(|g| g.scopes.clone())
+        .collect();
+    actions_of(&scopes)
+}
+
+/// The scopes holders of `roles` hold across the group, by union.
+pub fn held_scopes(grants: &[Grant], roles: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in theirs(grants, roles).flat_map(|g| &g.scopes) {
+        if !out.contains(s) {
+            out.push(s.clone());
+        }
+    }
+    out
+}
+
+/// The roles holders of `roles` may give or take, for `action`, or for
+/// any if none is named.
+pub fn assignable(grants: &[Grant], roles: &[String], action: Option<&str>) -> BTreeSet<String> {
+    theirs(grants, roles)
+        .filter(|g| action.is_none_or(|a| actions_of(&g.scopes).contains(a)))
+        .flat_map(|g| g.assignable.iter().cloned())
+        .collect()
+}
+
+const SEGMENT_ENDS: [char; 7] = ['.', ':', '/', '?', '&', '=', '*'];
+
+/// Whether holding `held` (a scope, a collection, or a label value)
+/// grants `wanted`. A trailing `*` covers what it prefixes, but only at a
+/// segment boundary: `app.bsky*` covers `app.bsky` and `app.bsky.feed`,
+/// never `app.bskyevil`.
+pub fn covers(held: &str, wanted: &str) -> bool {
+    let Some(prefix) = held.strip_suffix('*') else {
+        return held == wanted;
+    };
+    let Some(rest) = wanted.strip_prefix(prefix) else {
+        return false;
+    };
+    prefix.is_empty()
+        || prefix.ends_with(SEGMENT_ENDS)
+        || rest.is_empty()
+        || rest.starts_with(SEGMENT_ENDS)
+}
+
+/// Each requested scope `held` covers, and for each it covers only in
+/// part, the narrower held scopes within it.
+pub fn narrow_scopes(held: &[String], requested: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |s: &String| {
         if !out.contains(s) {
@@ -183,22 +325,70 @@ pub fn narrow_scopes(roles: &[Role], requested: &[String]) -> Vec<String> {
         }
     };
     for want in requested {
-        if roles_hold_scope(roles, want) {
+        if held.iter().any(|h| covers(h, want)) {
             push(want);
             continue;
         }
-        roles
-            .iter()
-            .flat_map(|r| &r.scopes)
-            .filter(|held| covers(want, held))
-            .for_each(&mut push);
+        held.iter().filter(|h| covers(want, h)).for_each(&mut push);
     }
     out
 }
 
-/// Evaluates against the group's stored state. Fails closed: a member is
-/// denied every action until a role grants it, and a banned account is
-/// denied everything.
+/// The part of a scope before its query, after its resource prefix.
+fn resource<'a>(scope: &'a str, prefix: &str) -> Option<&'a str> {
+    scope
+        .strip_prefix(prefix)
+        .map(|r| r.split('?').next().unwrap_or_default())
+}
+
+/// The actions any of which allow `action`; empty for one membership
+/// alone allows.
+fn actions_allowing(action: &GroupAction) -> &'static [&'static str] {
+    match action {
+        GroupAction::ManageMembers => &["admit", "eject", "role.assign", "invite"],
+        GroupAction::ManageModeration => &["mod.resolve"],
+        GroupAction::ManageSpaces => &["space.create", "space.configure", "space.delete"],
+        GroupAction::ManageRoles
+        | GroupAction::ManageSettings
+        | GroupAction::ManageRecoveryKeys
+        | GroupAction::ManageLifecycle => &["group.configure"],
+        GroupAction::ReadGroup
+        | GroupAction::IssueGroupToken { .. }
+        | GroupAction::WriteRecord { .. }
+        | GroupAction::ProxyAsGroup { .. } => &[],
+    }
+}
+
+/// Whether a member holding `roles` under `grants` may do `action`.
+pub fn permits(grants: &[Grant], roles: &[String], action: &GroupAction) -> bool {
+    let held = held_scopes(grants, roles);
+    let by_resource = |prefix: &str, wanted: &str| {
+        held.iter()
+            .filter_map(|s| resource(s, prefix))
+            .any(|r| covers(r, wanted))
+    };
+    match action {
+        GroupAction::ReadGroup | GroupAction::IssueGroupToken { .. } => true,
+        GroupAction::WriteRecord { collection } => by_resource("repo:", collection),
+        GroupAction::ProxyAsGroup { nsid } => by_resource("rpc:", nsid),
+        other => {
+            let have = actions_for(grants, roles);
+            actions_allowing(other).iter().any(|a| have.contains(a))
+        }
+    }
+}
+
+/// Whether `expires_at`, an RFC 3339 time, has not yet passed; one that
+/// cannot be read has.
+pub fn still_running(expires_at: Option<&str>) -> bool {
+    expires_at.is_none_or(|end| {
+        chrono::DateTime::parse_from_rfc3339(end).is_ok_and(|end| end > chrono::Utc::now())
+    })
+}
+
+/// Evaluates against the group's stored state. Fails closed: a banned
+/// account, or one not a member, is denied everything, and a member is
+/// denied what no role of theirs grants.
 pub struct DefaultGroupPolicy {
     pub lifecycle: Arc<dyn LifecycleStore>,
     pub membership: Arc<dyn MembershipStore>,
@@ -230,22 +420,22 @@ impl DefaultGroupPolicy {
         }
     }
 
-    /// The roles of an active, unbanned member, or why there are none.
+    /// The grants and roles of an active, unbanned member, or why there
+    /// are none.
     async fn standing(
         &self,
         group_did: &str,
         actor_did: &str,
-    ) -> Result<std::result::Result<Vec<Role>, PolicyDecision>> {
+    ) -> Result<std::result::Result<(Vec<Grant>, Vec<String>), PolicyDecision>> {
         self.ensure_active(group_did).await?;
         if self.is_banned(group_did, actor_did).await? {
             return Ok(Err(PolicyDecision::deny("actor is banned")));
         }
-        Ok(
-            match held_roles(self.membership.as_ref(), group_did, actor_did).await? {
-                Some(roles) => Ok(roles),
-                None => Err(PolicyDecision::deny("actor is not a member")),
-            },
-        )
+        let Some(member) = self.membership.get_member(group_did, actor_did).await? else {
+            return Ok(Err(PolicyDecision::deny("actor is not a member")));
+        };
+        let grants = self.membership.grants(group_did).await?;
+        Ok(Ok((grants, member.roles)))
     }
 }
 
@@ -257,11 +447,11 @@ impl GroupPolicy for DefaultGroupPolicy {
         actor_did: &str,
         action: &GroupAction,
     ) -> Result<PolicyDecision> {
-        let roles = match self.standing(group_did, actor_did).await? {
-            Ok(roles) => roles,
+        let (grants, roles) = match self.standing(group_did, actor_did).await? {
+            Ok(standing) => standing,
             Err(denied) => return Ok(denied),
         };
-        Ok(if roles_permit(&roles, &permission_for(action)) {
+        Ok(if permits(&grants, &roles, action) {
             PolicyDecision::Allow
         } else {
             PolicyDecision::deny(format!("no role grants {action:?}"))
@@ -269,12 +459,11 @@ impl GroupPolicy for DefaultGroupPolicy {
     }
 
     async fn is_banned(&self, group_did: &str, actor_did: &str) -> Result<bool> {
-        let now = rsky_common::now();
         Ok(self
             .moderation
             .get_ban(group_did, actor_did)
             .await?
-            .is_some_and(|ban| ban.expires_at.is_none_or(|end| end > now)))
+            .is_some_and(|ban| still_running(ban.expires_at.as_deref())))
     }
 
     async fn grantable_scopes(
@@ -283,25 +472,18 @@ impl GroupPolicy for DefaultGroupPolicy {
         actor_did: &str,
         requested: &[String],
     ) -> Result<Vec<String>> {
-        let roles = match self.standing(group_did, actor_did).await? {
-            Ok(roles) => roles,
-            Err(_) => return Ok(Vec::new()),
-        };
-        if is_configurer(&roles) {
-            return Ok(requested.to_vec());
-        }
-        if !roles_permit(&roles, permissions::ISSUE_TOKEN) {
-            return Ok(Vec::new());
-        }
-        Ok(narrow_scopes(&roles, requested))
+        Ok(match self.standing(group_did, actor_did).await? {
+            Ok((grants, roles)) => narrow_scopes(&held_scopes(&grants, &roles), requested),
+            Err(_) => Vec::new(),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::members::test_support::{groups_with, Fixture};
-    use crate::store::membership::{ADMIN_ROLE, MEMBER_ROLE, MODERATOR_ROLE};
+    use crate::members::test_support::{Fixture, G};
+    use crate::store::membership::{ADMIN_ROLE, MEMBER_ROLE};
     use crate::store::moderation::Ban;
     use crate::store::{SqliteStores, Stores};
 
@@ -366,7 +548,6 @@ mod tests {
         assert!(p.grantable_scopes("g", "a", &[]).await.is_err());
     }
 
-    const G: &str = "did:plc:group";
     const ADMIN: &str = "did:plc:admin";
     const MODERATOR: &str = "did:plc:moderator";
     const MEMBER: &str = "did:plc:member";
@@ -374,40 +555,39 @@ mod tests {
     const BANNED: &str = "did:plc:banned";
     const POSTER: &str = "did:plc:poster";
 
+    fn ban(did: &str, expires_at: Option<&str>) -> Ban {
+        Ban {
+            group_did: G.into(),
+            actor_did: did.into(),
+            reason: None,
+            created_by: ADMIN.into(),
+            created_at: rsky_common::now(),
+            expires_at: expires_at.map(String::from),
+        }
+    }
+
     async fn policy() -> (Fixture, DefaultGroupPolicy) {
         let f = Fixture::new().await;
-        f.member(ADMIN, &[ADMIN_ROLE]).await;
-        f.member(MODERATOR, &[MODERATOR_ROLE]).await;
+        f.moderator_role().await;
+        f.role(
+            "poster",
+            &[
+                "repo:app.bsky.feed.post",
+                "rpc:app.bsky.*?aud=*",
+                "repo:app.bsky.graph*",
+            ],
+            &[],
+        )
+        .await;
+        f.member(ADMIN, &[ADMIN_ROLE, MEMBER_ROLE]).await;
+        f.member(MODERATOR, &["moderator", MEMBER_ROLE]).await;
         f.member(MEMBER, &[MEMBER_ROLE]).await;
-        f.member(BANNED, &[ADMIN_ROLE]).await;
-        f.member(POSTER, &["poster", "undefined"]).await;
-        f.stores
-            .membership
-            .save_role(Role {
-                group_did: G.into(),
-                id: "poster".into(),
-                name: "Poster".into(),
-                permissions: vec![
-                    permissions::ISSUE_TOKEN.into(),
-                    format!("{}app.bsky.feed.*", permissions::WRITE_RECORD),
-                ],
-                scopes: vec!["repo:app.bsky.feed.post".into(), "rpc:app.bsky.*".into()],
-                assignable: true,
-                is_configurer: false,
-                created_at: rsky_common::now(),
-            })
-            .await
-            .unwrap();
+        f.member(BANNED, &[ADMIN_ROLE, MEMBER_ROLE]).await;
+        f.member(POSTER, &["poster", MEMBER_ROLE, "undefined"])
+            .await;
         f.stores
             .moderation
-            .put_ban(Ban {
-                group_did: G.into(),
-                actor_did: BANNED.into(),
-                reason: None,
-                created_by: ADMIN.into(),
-                created_at: rsky_common::now(),
-                expires_at: None,
-            })
+            .put_ban(ban(BANNED, None))
             .await
             .unwrap();
         let p = DefaultGroupPolicy::new(
@@ -421,31 +601,39 @@ mod tests {
     #[tokio::test]
     async fn allow_deny_matrix() {
         let (_f, p) = policy().await;
-        let write = GroupAction::WriteRecord {
-            collection: "app.bsky.feed.post".into(),
+        let write = |c: &str| GroupAction::WriteRecord {
+            collection: c.into(),
         };
+        let proxy = |n: &str| GroupAction::ProxyAsGroup { nsid: n.into() };
         let token = GroupAction::IssueGroupToken { space_id: None };
-        let cases: &[(&str, &GroupAction, bool)] = &[
-            (ADMIN, &GroupAction::ManageLifecycle, true),
-            (ADMIN, &GroupAction::ManageRoles, true),
-            (ADMIN, &write, true),
-            (MODERATOR, &GroupAction::ManageModeration, true),
-            (MODERATOR, &GroupAction::ManageMembers, true),
-            (MODERATOR, &GroupAction::ReadGroup, true),
-            (MODERATOR, &GroupAction::ManageRoles, false),
-            (MODERATOR, &GroupAction::ManageSettings, false),
-            (MEMBER, &GroupAction::ReadGroup, true),
-            (MEMBER, &token, true),
-            (MEMBER, &write, false),
-            (MEMBER, &GroupAction::ManageModeration, false),
-            (POSTER, &write, true),
-            (POSTER, &GroupAction::ReadGroup, false),
-            (STRANGER, &GroupAction::ReadGroup, false),
-            (BANNED, &GroupAction::ReadGroup, false),
+        let cases: Vec<(&str, GroupAction, bool)> = vec![
+            (ADMIN, GroupAction::ManageLifecycle, true),
+            (ADMIN, GroupAction::ManageRoles, true),
+            (ADMIN, GroupAction::ManageSpaces, true),
+            (ADMIN, write("app.bsky.feed.post"), true),
+            (MODERATOR, GroupAction::ManageModeration, true),
+            (MODERATOR, GroupAction::ManageMembers, true),
+            (MODERATOR, GroupAction::ReadGroup, true),
+            (MODERATOR, GroupAction::ManageRoles, false),
+            (MODERATOR, GroupAction::ManageSettings, false),
+            (MODERATOR, GroupAction::ManageSpaces, false),
+            (MEMBER, GroupAction::ReadGroup, true),
+            (MEMBER, token.clone(), true),
+            (MEMBER, write("app.bsky.feed.post"), false),
+            (MEMBER, GroupAction::ManageModeration, false),
+            (POSTER, write("app.bsky.feed.post"), true),
+            (POSTER, write("app.bsky.feed.like"), false),
+            (POSTER, write("app.bsky.graph.follow"), true),
+            (POSTER, write("app.bsky.graphevil"), false),
+            (POSTER, proxy("app.bsky.feed.getTimeline"), true),
+            (POSTER, proxy("app.bskyevil.getTimeline"), false),
+            (STRANGER, GroupAction::ReadGroup, false),
+            (BANNED, GroupAction::ReadGroup, false),
+            (BANNED, GroupAction::ManageRoles, false),
         ];
         for (actor, action, allowed) in cases {
-            let d = p.can_perform_action(G, actor, action).await.unwrap();
-            assert_eq!(d.is_allowed(), *allowed, "{actor} {action:?}: {d:?}");
+            let d = p.can_perform_action(G, actor, &action).await.unwrap();
+            assert_eq!(d.is_allowed(), allowed, "{actor} {action:?}: {d:?}");
         }
         assert_eq!(
             p.can_read_as_group(G, BANNED).await.unwrap(),
@@ -476,22 +664,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expired_bans_lapse() {
+    async fn expired_bans_lapse_and_unreadable_ones_hold() {
         let (f, p) = policy().await;
-        f.stores
-            .moderation
-            .put_ban(Ban {
-                group_did: G.into(),
-                actor_did: MEMBER.into(),
-                reason: None,
-                created_by: ADMIN.into(),
-                created_at: rsky_common::now(),
-                expires_at: Some("2000-01-01T00:00:00.000Z".into()),
-            })
+        let m = &f.stores.moderation;
+        m.put_ban(ban(MEMBER, Some("2000-01-01T00:00:00.000Z")))
             .await
             .unwrap();
         assert!(!p.is_banned(G, MEMBER).await.unwrap());
         assert!(p.can_read_as_group(G, MEMBER).await.unwrap().is_allowed());
+        m.put_ban(ban(MEMBER, Some("2999-01-01T00:00:00.000Z")))
+            .await
+            .unwrap();
+        assert!(p.is_banned(G, MEMBER).await.unwrap());
+        m.put_ban(ban(MEMBER, Some("garbage"))).await.unwrap();
+        assert!(!p.is_banned(G, MEMBER).await.unwrap());
     }
 
     #[tokio::test]
@@ -499,34 +685,29 @@ mod tests {
         let (_f, p) = policy().await;
         let req = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
+            p.grantable_scopes(G, POSTER, &req(&["repo:*", "blob:*/*"]))
+                .await
+                .unwrap(),
+            req(&["repo:app.bsky.feed.post", "repo:app.bsky.graph*"])
+        );
+        assert_eq!(
             p.grantable_scopes(
                 G,
                 POSTER,
-                &req(&["repo:*", "rpc:app.bsky.feed.getTimeline", "blob:*/*"])
+                &req(&["repo:app.bsky.graph.follow", "repo:app.bsky.graphevil"])
             )
             .await
             .unwrap(),
-            req(&["repo:app.bsky.feed.post", "rpc:app.bsky.feed.getTimeline"])
+            req(&["repo:app.bsky.graph.follow"])
         );
         assert_eq!(
-            p.grantable_scopes(G, POSTER, &req(&["repo:*", "repo:app.bsky.feed.post"]))
+            p.grantable_scopes(G, ADMIN, &req(&["repo:app.bsky.feed.post"]))
                 .await
                 .unwrap(),
             req(&["repo:app.bsky.feed.post"])
         );
-        assert_eq!(
-            p.grantable_scopes(G, ADMIN, &req(&["anything"]))
-                .await
-                .unwrap(),
-            req(&["anything"])
-        );
         assert!(p
             .grantable_scopes(G, MEMBER, &req(&["repo:*"]))
-            .await
-            .unwrap()
-            .is_empty());
-        assert!(p
-            .grantable_scopes(G, MODERATOR, &req(&["repo:*"]))
             .await
             .unwrap()
             .is_empty());
@@ -539,51 +720,39 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn roles_without_token_permission_grant_no_scopes() {
-        let f = Fixture::new().await;
-        f.member(MEMBER, &["scoped"]).await;
-        f.stores
-            .membership
-            .save_role(Role {
-                group_did: G.into(),
-                id: "scoped".into(),
-                name: "Scoped".into(),
-                permissions: vec![],
-                scopes: vec!["repo:*".into()],
-                assignable: true,
-                is_configurer: false,
-                created_at: rsky_common::now(),
-            })
-            .await
-            .unwrap();
-        let p = DefaultGroupPolicy::new(
-            groups_with(&[G]),
-            f.stores.membership.clone(),
-            f.stores.moderation.clone(),
-        );
-        assert!(p
-            .grantable_scopes(G, MEMBER, &["repo:*".into()])
-            .await
-            .unwrap()
-            .is_empty());
+    #[test]
+    fn wildcards_stop_at_segment_boundaries() {
+        assert!(covers("repo:*", "repo:app.bsky.feed.post"));
+        assert!(covers("*", "anything"));
+        assert!(covers("app.bsky*", "app.bsky"));
+        assert!(covers("app.bsky*", "app.bsky.feed"));
+        assert!(!covers("app.bsky*", "app.bskyevil"));
+        assert!(covers("app.bsky.*", "app.bsky.feed"));
+        assert!(!covers("app.bsky.*", "app.bskyevil"));
+        assert!(covers("space:*?collection=*", "space:*?collection=app.x"));
+        assert!(!covers("repo:app", "repo:app.bsky"));
+        assert!(!covers("nsfw*", "nsfwx"));
+        assert!(covers("nsfw*", "nsfw:graphic"));
     }
 
     #[test]
-    fn coverage_and_permission_names() {
-        assert!(covers("repo:*", "repo:app.bsky.feed.post"));
-        assert!(covers("*", "anything"));
-        assert!(!covers("repo:app", "repo:app.bsky"));
-        assert_eq!(
-            permission_for(&GroupAction::ProxyAsGroup { nsid: "a.b".into() }),
-            "proxy:a.b"
-        );
-        for (action, perm) in [
-            (GroupAction::ManageSpaces, permissions::SPACES),
-            (GroupAction::ManageRecoveryKeys, permissions::RECOVERY_KEYS),
-            (GroupAction::ManageSettings, permissions::SETTINGS),
-        ] {
-            assert_eq!(permission_for(&action), perm);
+    fn scopes_map_to_upstream_actions() {
+        for action in ACTIONS {
+            let scope = scope_of(action).unwrap();
+            assert!(actions_of(&[scope]).contains(action), "{action}");
         }
+        assert!(scope_of("nope").is_none());
+        let manage = actions_of(&["include:org.atgrp.authManageGroup".into()]);
+        assert!(manage.contains("group.configure") && manage.contains("mod.read"));
+        let moderate = actions_of(&["include:org.atgrp.authModerate".into()]);
+        assert!(!moderate.contains("group.configure") && moderate.contains("eject"));
+        let every = actions_of(&["space:*".into()]);
+        assert!(every.contains("label") && every.contains("admit"));
+        assert!(actions_of(&["space:org.atgrp.members?collection=other".into()]).is_empty());
+        assert!(actions_of(&["rpc:other.method".into()]).is_empty());
+        assert!(actions_of(&["space:org.atgrp.invites?collection=x".into()]).is_empty());
+        let g = Grant::with("r", &["admit"], &["member"], &["app.bsky.feed.post"]);
+        assert_eq!(g.scopes.len(), 2);
+        assert!(assigns(&BTreeSet::from(["*".to_string()]), "x"));
     }
 }

@@ -1,146 +1,55 @@
-//! Asking to join, and deciding who waits.
+//! Joining a group: at once with an invite, or when the group's
+//! declarative membership rules admit the asker; otherwise by a request
+//! that someone holding `admit` decides on by writing the membership
+//! ([`super::writes`]), or turns down with `denyJoinRequest`.
 
-use super::handlers::entry;
+use super::invites::{invite_uri, waiting_invite};
 use super::rules::{admits, ActorFacts};
-use super::{
-    authorize, commit, ensure_active_group, extract_actor_did, member_view, page_limit,
-    MEMBERS_SPACE,
-};
-use crate::error::{GroupHostError, Result};
-use crate::policy::GroupAction;
+use super::writes::admit;
+use super::{ensure_active_group, extract_actor_did, page_limit, require, ApiError, ApiResult};
+use crate::error::GroupHostError;
 use crate::state::AppState;
-use crate::store::membership::{
-    Invite, JoinRequest, Member, JOIN_APPROVED, JOIN_CANCELLED, JOIN_DENIED, MEMBER_ROLE,
-};
+use crate::store::membership::{JoinRequest, JOIN_CANCELLED, JOIN_DENIED};
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
-use rsky_lexicon::org::atgrp::common::{EmptyOutput, GroupInput, GroupPageParams, MemberView};
+use rsky_lexicon::org::atgrp::common::{EmptyOutput, GroupInput, GroupPageParams, StrongRef};
 use rsky_lexicon::org::atgrp::membership::{
     GetJoinRequestOutput, GroupMemberInput, JoinRequestView, ListJoinRequestsOutput,
     RequestJoinInput, RequestJoinOutput, JOIN_ADMITTED, JOIN_PENDING,
 };
-use rsky_syntax::aturi::AtUri;
 
-pub fn join_request_view(r: JoinRequest) -> JoinRequestView {
+pub fn request_view(r: JoinRequest) -> JoinRequestView {
     JoinRequestView {
         member: r.actor_did,
         created_at: r.created_at,
         message: r.message,
+        actor: None,
     }
 }
 
-/// Makes `member_did` a member with `roles`, closes any request they had
-/// waiting, and announces the change.
-pub async fn admit(
-    state: &AppState,
-    group_did: &str,
-    member_did: &str,
-    roles: Vec<String>,
-    decided_by: &str,
-) -> Result<MemberView> {
-    state
-        .membership_store
-        .put_member(Member {
-            group_did: group_did.to_string(),
-            actor_did: member_did.to_string(),
-            roles,
-            joined_at: rsky_common::now(),
-        })
-        .await?;
-    state
-        .membership_store
-        .resolve_join_request(group_did, member_did, JOIN_APPROVED, decided_by)
-        .await?;
-    commit(state, group_did, MEMBERS_SPACE).await?;
-    tracing::info!(
-        group = group_did,
-        member = member_did,
-        by = decided_by,
-        "admitted member"
-    );
-    Ok(member_view(entry(state, group_did, member_did).await?))
+fn no_request() -> ApiError {
+    ApiError::bad("JoinRequestNotFound", "no request from them is waiting")
 }
 
-/// Fails unless `actor_did` may join at all: active group, not banned, not
-/// already a member.
-pub async fn ensure_may_join(state: &AppState, group_did: &str, actor_did: &str) -> Result<()> {
-    ensure_active_group(state, group_did).await?;
-    if state.policy.is_banned(group_did, actor_did).await? {
-        return Err(GroupHostError::Banned(actor_did.to_string()));
-    }
-    if state
-        .membership_store
-        .get_member(group_did, actor_did)
-        .await?
-        .is_some()
-    {
-        return Err(GroupHostError::Conflict(format!(
-            "{actor_did} is a member already"
-        )));
-    }
-    Ok(())
-}
-
-/// The invite code in `invite`, which is a code or an `at://` URI whose
-/// record key is one.
-fn invite_code(invite: &str) -> Result<String> {
-    if !invite.starts_with("at://") {
-        return Ok(invite.to_string());
-    }
-    let uri = AtUri::new(invite.to_string(), None)
-        .map_err(|e| GroupHostError::InvalidInvite(format!("bad invite URI: {e}")))?;
-    match uri.get_rkey() {
-        rkey if rkey.is_empty() => Err(GroupHostError::InvalidInvite(
-            "invite URI has no record key".into(),
-        )),
-        rkey => Ok(rkey),
+fn admitted(membership: StrongRef) -> RequestJoinOutput {
+    RequestJoinOutput {
+        status: JOIN_ADMITTED.into(),
+        request: None,
+        membership: Some(membership),
     }
 }
 
-/// Spends one use of the invite `code` for `actor_did` and admits them
-/// with its role.
-pub async fn redeem(
-    state: &AppState,
-    group_did: &str,
-    actor_did: &str,
-    code: &str,
-) -> Result<MemberView> {
-    let invite = state
-        .membership_store
-        .get_invite(group_did, code)
-        .await?
-        .ok_or_else(|| GroupHostError::InvalidInvite("no such invite".into()))?;
-    if invite
-        .invitee_did
-        .as_deref()
-        .is_some_and(|d| d != actor_did)
-    {
-        return Err(GroupHostError::InvalidInvite(
-            "invite is addressed to another account".into(),
-        ));
-    }
-    let Invite { role, .. } = state
-        .membership_store
-        .redeem_invite(group_did, code)
-        .await?
-        .ok_or_else(|| {
-            GroupHostError::InvalidInvite("invite is expired, used, or revoked".into())
-        })?;
-    let roles = vec![role.unwrap_or_else(|| MEMBER_ROLE.to_string())];
-    admit(state, group_did, actor_did, roles, &invite.created_by).await
-}
-
-/// What the host knows of `actor_did` without asking the network.
-async fn local_facts(state: &AppState, actor_did: &str) -> Result<ActorFacts> {
+/// What the host knows of `did` without asking the network.
+async fn local_facts(state: &AppState, did: &str) -> ApiResult<ActorFacts> {
     Ok(ActorFacts {
-        did: actor_did.to_string(),
+        did: did.into(),
         handle: state
             .membership_store
-            .find_actor(actor_did)
+            .find_actor(did)
             .await?
             .and_then(|a| a.handle),
-        groups: state.membership_store.actor_groups(actor_did).await?,
+        groups: state.membership_store.actor_groups(did).await?,
         ..Default::default()
     })
 }
@@ -149,21 +58,35 @@ pub async fn request_join(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(input): Json<RequestJoinInput>,
-) -> Result<Json<RequestJoinOutput>> {
-    let actor = extract_actor_did(&headers)?;
+) -> ApiResult<Json<RequestJoinOutput>> {
+    let me = extract_actor_did(&headers)?;
     let group = input.group.as_str();
-    ensure_may_join(&state, group, &actor).await?;
-
-    let named = input.invite.as_deref().map(invite_code).transpose()?;
-    let waiting = state
-        .membership_store
-        .invites_for(&actor, Some(group))
-        .await?;
-    if let Some(code) = named.or_else(|| waiting.first().map(|i| i.code.clone())) {
-        let member = redeem(&state, group, &actor, &code).await?;
-        return Ok(Json(admitted(member)));
+    ensure_active_group(&state, group).await?;
+    if state.policy.is_banned(group, &me).await? {
+        return Err(GroupHostError::Banned(me).into());
     }
-
+    if state
+        .membership_store
+        .get_member(group, &me)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::bad("AlreadyMember", "you are a member already"));
+    }
+    let waiting = waiting_invite(&state, group, &me).await?;
+    if let Some(named) = &input.invite {
+        if waiting.as_ref().is_none_or(|w| invite_uri(w) != *named) {
+            return Err(ApiError::bad(
+                "InvalidInvite",
+                "that invite is not one from this group to you, waiting",
+            ));
+        }
+    }
+    if waiting.is_some() {
+        let membership = admit(&state, group, &me).await?;
+        state.membership_store.delete_invite(group, &me).await?;
+        return Ok(Json(admitted(membership)));
+    }
     let rules: Vec<_> = state
         .membership_store
         .list_membership_rules(group)
@@ -171,18 +94,12 @@ pub async fn request_join(
         .into_iter()
         .map(|r| r.rule)
         .collect();
-    if admits(
-        &rules,
-        &local_facts(&state, &actor).await?,
-        chrono::Utc::now(),
-    ) {
-        let member = admit(&state, group, &actor, vec![MEMBER_ROLE.into()], group).await?;
-        return Ok(Json(admitted(member)));
+    if admits(&rules, &local_facts(&state, &me).await?, chrono::Utc::now()) {
+        return Ok(Json(admitted(admit(&state, group, &me).await?)));
     }
-
     let request = JoinRequest {
-        group_did: group.to_string(),
-        actor_did: actor.clone(),
+        group_did: group.into(),
+        actor_did: me.clone(),
         message: input.message,
         created_at: rsky_common::now(),
     };
@@ -190,102 +107,11 @@ pub async fn request_join(
         .membership_store
         .put_join_request(request.clone())
         .await?;
-    tracing::info!(group, member = %actor, "join request pending");
+    tracing::info!(group, member = %me, "join request pending");
     Ok(Json(RequestJoinOutput {
         status: JOIN_PENDING.into(),
-        request: Some(join_request_view(request)),
-        member: None,
-    }))
-}
-
-fn admitted(member: MemberView) -> RequestJoinOutput {
-    RequestJoinOutput {
-        status: JOIN_ADMITTED.into(),
-        request: None,
-        member: Some(member),
-    }
-}
-
-fn no_request(did: &str) -> GroupHostError {
-    GroupHostError::NotFound(format!("no pending join request from {did}"))
-}
-
-pub async fn cancel_join_request(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<GroupInput>,
-) -> Result<Json<EmptyOutput>> {
-    let actor = extract_actor_did(&headers)?;
-    if !state
-        .membership_store
-        .resolve_join_request(&input.group, &actor, JOIN_CANCELLED, &actor)
-        .await?
-    {
-        return Err(no_request(&actor));
-    }
-    Ok(Json(EmptyOutput {}))
-}
-
-pub async fn deny_join_request(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<GroupMemberInput>,
-) -> Result<Json<EmptyOutput>> {
-    let actor = extract_actor_did(&headers)?;
-    authorize(&state, &input.group, &actor, GroupAction::ManageMembers).await?;
-    if !state
-        .membership_store
-        .resolve_join_request(&input.group, &input.member, JOIN_DENIED, &actor)
-        .await?
-    {
-        return Err(no_request(&input.member));
-    }
-    tracing::info!(group = %input.group, member = %input.member, by = %actor, "join request denied");
-    Ok(Json(EmptyOutput {}))
-}
-
-pub async fn approve_join_request(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<GroupMemberInput>,
-) -> Result<Json<MemberView>> {
-    let actor = extract_actor_did(&headers)?;
-    let group = input.group.as_str();
-    authorize(&state, group, &actor, GroupAction::ManageMembers).await?;
-    if state
-        .membership_store
-        .get_join_request(group, &input.member)
-        .await?
-        .is_none()
-    {
-        return Err(no_request(&input.member));
-    }
-    ensure_may_join(&state, group, &input.member).await?;
-    let member = admit(
-        &state,
-        group,
-        &input.member,
-        vec![MEMBER_ROLE.into()],
-        &actor,
-    )
-    .await?;
-    Ok(Json(member))
-}
-
-pub async fn list_join_requests(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(p): Query<GroupPageParams>,
-) -> Result<Json<ListJoinRequestsOutput>> {
-    let actor = extract_actor_did(&headers)?;
-    authorize(&state, &p.group, &actor, GroupAction::ManageMembers).await?;
-    let page = state
-        .membership_store
-        .list_join_requests(&p.group, p.cursor.as_deref(), page_limit(p.limit))
-        .await?;
-    Ok(Json(ListJoinRequestsOutput {
-        cursor: page.cursor,
-        requests: page.items.into_iter().map(join_request_view).collect(),
+        request: Some(request_view(request)),
+        membership: None,
     }))
 }
 
@@ -293,22 +119,76 @@ pub async fn get_join_request(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(p): Query<GroupInput>,
-) -> Result<Json<GetJoinRequestOutput>> {
-    let actor = extract_actor_did(&headers)?;
+) -> ApiResult<Json<GetJoinRequestOutput>> {
+    let me = extract_actor_did(&headers)?;
+    ensure_active_group(&state, &p.group).await?;
     let request = state
         .membership_store
-        .get_join_request(&p.group, &actor)
+        .get_join_request(&p.group, &me)
         .await?
-        .map(join_request_view);
+        .map(request_view);
     Ok(Json(GetJoinRequestOutput { request }))
+}
+
+pub async fn list_join_requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(p): Query<GroupPageParams>,
+) -> ApiResult<Json<ListJoinRequestsOutput>> {
+    let me = extract_actor_did(&headers)?;
+    require(&state, &p.group, &me, "admit").await?;
+    let page = state
+        .membership_store
+        .list_join_requests(&p.group, p.cursor.as_deref(), page_limit(p.limit))
+        .await
+        .map_err(|_| ApiError::bad("InvalidCursor", "the cursor isn't one this host gave"))?;
+    Ok(Json(ListJoinRequestsOutput {
+        cursor: page.cursor,
+        requests: page.items.into_iter().map(request_view).collect(),
+    }))
+}
+
+pub async fn deny_join_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<GroupMemberInput>,
+) -> ApiResult<Json<EmptyOutput>> {
+    let me = extract_actor_did(&headers)?;
+    require(&state, &input.group, &me, "admit").await?;
+    if !state
+        .membership_store
+        .resolve_join_request(&input.group, &input.member, JOIN_DENIED, &me)
+        .await?
+    {
+        return Err(no_request());
+    }
+    Ok(Json(EmptyOutput {}))
+}
+
+pub async fn cancel_join_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<GroupInput>,
+) -> ApiResult<Json<EmptyOutput>> {
+    let me = extract_actor_did(&headers)?;
+    ensure_active_group(&state, &input.group).await?;
+    if !state
+        .membership_store
+        .resolve_join_request(&input.group, &me, JOIN_CANCELLED, &me)
+        .await?
+    {
+        return Err(no_request());
+    }
+    Ok(Json(EmptyOutput {}))
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::members::rules::MembershipRule;
     use crate::members::test_support::{Fixture, HookCall, G};
-    use crate::store::membership::{MembershipRuleEntry, ADMIN_ROLE, MEMBER_ROLE, MODERATOR_ROLE};
+    use crate::members::writes::{write_members, MemberWrite};
+    use crate::store::membership::{MembershipRuleEntry, ADMIN_ROLE, MEMBER_ROLE};
     use axum::http::StatusCode;
-    use rsky_lexicon::org::atgrp::membership::MembershipRule;
     use serde_json::json;
 
     const ADMIN: &str = "did:plc:admin";
@@ -318,13 +198,14 @@ mod tests {
 
     async fn fixture() -> Fixture {
         let f = Fixture::new().await;
-        f.member(ADMIN, &[ADMIN_ROLE]).await;
-        f.member(MODERATOR, &[MODERATOR_ROLE]).await;
+        f.moderator_role().await;
+        f.member(ADMIN, &[ADMIN_ROLE, MEMBER_ROLE]).await;
+        f.member(MODERATOR, &["moderator", MEMBER_ROLE]).await;
         f
     }
 
     #[tokio::test]
-    async fn request_list_approve_deny_cancel() {
+    async fn request_list_admit_deny_cancel() {
         let f = fixture().await;
         let (status, body) = f
             .post(
@@ -334,10 +215,12 @@ mod tests {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["status"], "pending");
-        assert_eq!(body["request"]["member"], ALICE);
-        assert_eq!(body["request"]["message"], "hi");
-        f.post("org.atgrp.group.requestJoin", BOB, json!({"group": G}))
+        assert_eq!(
+            body,
+            json!({"status": "pending", "request": {
+            "member": ALICE, "createdAt": body["request"]["createdAt"], "message": "hi"}})
+        );
+        f.post("org.atgrp.requestJoin", BOB, json!({"group": G}))
             .await;
 
         let (_, mine) = f
@@ -353,18 +236,24 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, page) = f.get(&list, MODERATOR).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(page["requests"][0]["member"], ALICE);
-        assert_eq!(page["cursor"], ALICE);
-
-        let (status, member) = f
-            .post(
-                "org.atgrp.approveJoinRequest",
+        assert_eq!(page["requests"][0]["member"], BOB);
+        let (_, rest) = f
+            .get(
+                &format!("{list}&cursor={}", page["cursor"].as_str().unwrap()),
                 MODERATOR,
-                json!({"group": G, "member": ALICE}),
             )
             .await;
-        assert_eq!(status, StatusCode::OK, "{member}");
-        assert_eq!(member["roles"], json!([{"role": "member"}]));
+        assert_eq!(rest["requests"][0]["member"], ALICE);
+        let (_, body) = f.get(&format!("{list}&cursor=nope"), MODERATOR).await;
+        assert_eq!(body["error"], "InvalidCursor");
+
+        let write = MemberWrite::PutMembership {
+            member: ALICE.into(),
+            roles: vec![MEMBER_ROLE.into()],
+        };
+        write_members(&f.state, G, MODERATOR, vec![write])
+            .await
+            .unwrap();
         assert!(matches!(&f.hook.calls()[..], [HookCall::Commit(_, s, _)] if s == "members"));
         let (_, mine) = f
             .get(
@@ -376,21 +265,15 @@ mod tests {
         let (_, again) = f
             .post("org.atgrp.requestJoin", ALICE, json!({"group": G}))
             .await;
-        assert_eq!(again["error"], "Conflict");
+        assert_eq!(again["error"], "AlreadyMember");
 
         let deny = json!({"group": G, "member": BOB});
         let (status, _) = f
             .post("org.atgrp.denyJoinRequest", MODERATOR, deny.clone())
             .await;
         assert_eq!(status, StatusCode::OK);
-        let (status, _) = f
-            .post("org.atgrp.denyJoinRequest", MODERATOR, deny.clone())
-            .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _) = f
-            .post("org.atgrp.approveJoinRequest", MODERATOR, deny)
-            .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, body) = f.post("org.atgrp.denyJoinRequest", MODERATOR, deny).await;
+        assert_eq!(body["error"], "JoinRequestNotFound");
 
         f.post("org.atgrp.requestJoin", BOB, json!({"group": G}))
             .await;
@@ -398,21 +281,18 @@ mod tests {
             .post("org.atgrp.cancelJoinRequest", BOB, json!({"group": G}))
             .await;
         assert_eq!(status, StatusCode::OK);
-        let (status, body) = f
+        let (_, body) = f
             .post("org.atgrp.cancelJoinRequest", BOB, json!({"group": G}))
             .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "JoinRequestNotFound");
     }
 
     #[tokio::test]
-    async fn banned_and_unknown_groups_cannot_be_joined() {
+    async fn banned_unknown_and_deactivated() {
         let f = fixture().await;
-        f.post(
-            "org.atgrp.internal.banMember",
-            ADMIN,
-            json!({"group": G, "subject": ALICE}),
-        )
-        .await;
+        crate::moderation::takedown::ban_member(&f.state, G, ADMIN, ALICE, None, None)
+            .await
+            .unwrap();
         let (status, body) = f
             .post("org.atgrp.requestJoin", ALICE, json!({"group": G}))
             .await;
@@ -423,7 +303,7 @@ mod tests {
         let (_, body) = f
             .post(
                 "org.atgrp.requestJoin",
-                ALICE,
+                BOB,
                 json!({"group": "did:plc:nope"}),
             )
             .await;
@@ -438,7 +318,7 @@ mod tests {
     #[tokio::test]
     async fn membership_rules_admit_without_review() {
         let f = fixture().await;
-        f.lifecycle.add("did:plc:partner", "partner.groups.test");
+        f.lifecycle.add("did:plc:partner", "partner.test");
         f.stores
             .membership
             .put_membership_rule(MembershipRuleEntry {
@@ -451,33 +331,15 @@ mod tests {
             })
             .await
             .unwrap();
-        f.stores
-            .membership
-            .put_member(crate::store::membership::Member {
-                group_did: "did:plc:partner".into(),
-                actor_did: ALICE.into(),
-                roles: vec![MEMBER_ROLE.into()],
-                joined_at: rsky_common::now(),
-            })
-            .await
-            .unwrap();
+        f.member_of("did:plc:partner", ALICE, &[MEMBER_ROLE]).await;
         let (_, body) = f
             .post("org.atgrp.requestJoin", ALICE, json!({"group": G}))
             .await;
         assert_eq!(body["status"], "admitted", "{body}");
+        assert!(body["membership"]["uri"].as_str().unwrap().ends_with(ALICE));
         let (_, body) = f
             .post("org.atgrp.requestJoin", BOB, json!({"group": G}))
             .await;
         assert_eq!(body["status"], "pending");
-    }
-
-    #[test]
-    fn invite_codes_come_from_uris_or_stand_alone() {
-        assert_eq!(super::invite_code("abc").unwrap(), "abc");
-        assert_eq!(
-            super::invite_code("at://did:plc:g/org.atgrp.invite/xyz").unwrap(),
-            "xyz"
-        );
-        assert!(super::invite_code("at://").is_err());
     }
 }

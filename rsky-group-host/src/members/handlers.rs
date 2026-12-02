@@ -1,35 +1,37 @@
-//! Member listing, lookup, assignment, removal, and leaving.
+//! Listing members, looking people up, and leaving. A group's members are
+//! its members' alone to know: lookups show only the caller and those who
+//! share a group with them.
 
-use super::invariants::{
-    actor_roles, ensure_assignable, ensure_may_grant, ensure_not_last_configurer,
+use super::{
+    actor_view, extract_actor_did, member_roles, member_view, page_limit, ApiError, ApiResult,
 };
-use super::{authorize, commit, extract_actor_did, member_view, page_limit, MEMBERS_SPACE};
-use crate::error::{GroupHostError, Result};
-use crate::moderation::revocation::{revoke_member, Revocation};
-use crate::policy::{is_configurer, GroupAction};
+use crate::moderation::revocation::leave;
 use crate::state::AppState;
-use crate::store::membership::{MemberEntry, JOIN_APPROVED};
+use crate::store::lifecycle::GroupStatus;
+use crate::store::membership::paginate;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
-use rsky_lexicon::org::atgrp::common::{
-    ActorView, EmptyOutput, GroupInput, GroupViewBasic, MemberView,
-};
+use rsky_lexicon::org::atgrp::common::{ActorView, EmptyOutput, GroupInput, GroupViewBasic};
 use rsky_lexicon::org::atgrp::membership::{
-    GetActorGroupsParams, GetActorParams, GroupMemberInput, ListMembersOutput, ListMembersParams,
-    PutMemberInput, SearchActorsOutput, SearchActorsParams,
+    GetActorGroupsOutput, GetActorGroupsParams, GetActorParams, ListMembersOutput,
+    ListMembersParams, SearchActor, SearchActorsOutput, SearchActorsParams,
 };
 
 const SEARCH_DEFAULT_LIMIT: usize = 6;
 const SEARCH_MAX_LIMIT: usize = 25;
 
+fn actor_not_found(actor: &str) -> ApiError {
+    ApiError::bad("ActorNotFound", format!("no one here by {actor}"))
+}
+
 pub async fn list_members(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(p): Query<ListMembersParams>,
-) -> Result<Json<ListMembersOutput>> {
-    let actor = extract_actor_did(&headers)?;
-    authorize(&state, &p.group, &actor, GroupAction::ReadGroup).await?;
+) -> ApiResult<Json<ListMembersOutput>> {
+    let me = extract_actor_did(&headers)?;
+    member_roles(&state, &p.group, &me).await?;
     let page = state
         .membership_store
         .list_member_entries(
@@ -45,280 +47,185 @@ pub async fn list_members(
     }))
 }
 
+/// The groups someone is in: every one of the caller's own, and of anyone
+/// else's only those the caller is in too.
 pub async fn get_actor_groups(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(p): Query<GetActorGroupsParams>,
-) -> Result<Json<rsky_lexicon::org::atgrp::membership::GetActorGroupsOutput>> {
-    extract_actor_did(&headers)?;
-    let limit = page_limit(p.limit);
+) -> ApiResult<Json<GetActorGroupsOutput>> {
+    let me = extract_actor_did(&headers)?;
+    let actor = p.actor.trim_start_matches('@').to_lowercase();
+    if !actor.starts_with("did:") {
+        return Err(actor_not_found(&p.actor));
+    }
+    let mine = state.membership_store.actor_groups(&me).await?;
     let after = p.cursor.unwrap_or_default();
+    let shown: Vec<String> = state
+        .membership_store
+        .actor_groups(&actor)
+        .await?
+        .into_iter()
+        .filter(|g| (actor == me || mine.contains(g)) && *g > after)
+        .collect();
     let mut groups = Vec::new();
-    for did in state.membership_store.actor_groups(&p.actor).await? {
-        if did <= after {
+    for did in shown {
+        let Some(group) = state.lifecycle_store.get_group(&did).await? else {
+            continue;
+        };
+        if group.status != GroupStatus::Active {
             continue;
         }
-        if let Some(g) = state.lifecycle_store.get_group(&did).await? {
-            groups.push(GroupViewBasic {
-                did: g.did,
-                handle: g.handle,
-            });
-        }
-        if groups.len() > limit {
-            break;
-        }
+        groups.push(GroupViewBasic {
+            member_count: Some(state.membership_store.count_members(&did).await?),
+            did: group.did,
+            handle: group.handle,
+            address: None,
+            display_name: None,
+            avatar: None,
+            url: None,
+            sample_members: None,
+        });
     }
-    let page = crate::store::membership::paginate(groups, limit, |g| g.did.clone());
-    Ok(Json(
-        rsky_lexicon::org::atgrp::membership::GetActorGroupsOutput {
-            cursor: page.cursor,
-            groups: page.items,
-        },
-    ))
+    let page = paginate(groups, page_limit(p.limit), |g| g.did.clone());
+    Ok(Json(GetActorGroupsOutput {
+        cursor: page.cursor,
+        groups: page.items,
+    }))
 }
 
+/// A person, for someone signed in: themselves, or anyone who shares a
+/// group with them.
 pub async fn get_actor(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(p): Query<GetActorParams>,
-) -> Result<Json<ActorView>> {
-    extract_actor_did(&headers)?;
-    let found = state
+) -> ApiResult<Json<ActorView>> {
+    let me = extract_actor_did(&headers)?;
+    if p.actor != me && !state.membership_store.share_a_group(&me, &p.actor).await? {
+        return Err(actor_not_found(&p.actor));
+    }
+    let handle = state
         .membership_store
         .find_actor(&p.actor)
         .await?
-        .ok_or_else(|| GroupHostError::NotFound(format!("actor not found: {}", p.actor)))?;
-    Ok(Json(ActorView {
-        did: found.did,
-        handle: found.handle,
-        display_name: found.display_name,
-    }))
+        .and_then(|a| a.handle);
+    Ok(Json(actor_view(p.actor, handle)))
 }
 
+/// People by handle among those the caller may see.
 pub async fn search_actors(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(p): Query<SearchActorsParams>,
-) -> Result<Json<SearchActorsOutput>> {
-    extract_actor_did(&headers)?;
+) -> ApiResult<Json<SearchActorsOutput>> {
+    let me = extract_actor_did(&headers)?;
+    let q = p.q.trim().trim_start_matches('@').to_ascii_lowercase();
     let limit = p
         .limit
         .unwrap_or(SEARCH_DEFAULT_LIMIT)
         .clamp(1, SEARCH_MAX_LIMIT);
+    if q.chars().count() < 2 {
+        return Ok(Json(SearchActorsOutput { actors: Vec::new() }));
+    }
     let actors = state
         .membership_store
-        .search_actors(&p.q, limit)
+        .search_visible_actors(&me, &q, limit)
         .await?
         .into_iter()
-        .map(|a| ActorView {
-            did: a.did,
-            handle: a.handle,
-            display_name: a.display_name,
+        .filter_map(|a| {
+            Some(SearchActor {
+                did: a.did,
+                handle: a.handle?,
+                display_name: a.display_name,
+                avatar: None,
+            })
         })
         .collect();
     Ok(Json(SearchActorsOutput { actors }))
-}
-
-/// Sets a member's roles, admitting them if they were not one. The caller
-/// must be able to grant each role added and revoke each role removed.
-pub async fn put_member(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<PutMemberInput>,
-) -> Result<Json<MemberView>> {
-    let actor = extract_actor_did(&headers)?;
-    let group = input.group.as_str();
-    authorize(&state, group, &actor, GroupAction::ManageMembers).await?;
-    if state.policy.is_banned(group, &input.member).await? {
-        return Err(GroupHostError::Banned(input.member));
-    }
-    let steward = actor_roles(&state, group, &actor).await?;
-    let current = state
-        .membership_store
-        .get_member(group, &input.member)
-        .await?;
-    let old_ids = current
-        .as_ref()
-        .map(|m| m.roles.clone())
-        .unwrap_or_default();
-
-    let mut new_roles = Vec::with_capacity(input.roles.len());
-    for id in &input.roles {
-        let role = state
-            .membership_store
-            .get_role(group, id)
-            .await?
-            .ok_or_else(|| GroupHostError::BadRequest(format!("unknown role: {id}")))?;
-        if !old_ids.contains(id) {
-            ensure_may_grant(&steward, &role)?;
-        }
-        new_roles.push(role);
-    }
-    for id in old_ids.iter().filter(|id| !input.roles.contains(id)) {
-        if let Some(role) = state.membership_store.get_role(group, id).await? {
-            ensure_assignable(&steward, &role)?;
-        }
-    }
-    if !is_configurer(&new_roles) {
-        ensure_not_last_configurer(&state, group, &input.member).await?;
-    }
-
-    let joined_at = current.map_or_else(rsky_common::now, |m| m.joined_at);
-    state
-        .membership_store
-        .put_member(crate::store::membership::Member {
-            group_did: group.to_string(),
-            actor_did: input.member.clone(),
-            roles: input.roles.clone(),
-            joined_at,
-        })
-        .await?;
-    if input.handle.is_some() || input.display_name.is_some() {
-        state
-            .membership_store
-            .set_member_profile(group, &input.member, input.handle, input.display_name)
-            .await?;
-    }
-    state
-        .membership_store
-        .resolve_join_request(group, &input.member, JOIN_APPROVED, &actor)
-        .await?;
-    commit(&state, group, MEMBERS_SPACE).await?;
-    Ok(Json(member_view(
-        entry(&state, group, &input.member).await?,
-    )))
-}
-
-/// The member as listed, with their profile.
-pub(crate) async fn entry(
-    state: &AppState,
-    group_did: &str,
-    member_did: &str,
-) -> Result<MemberEntry> {
-    state
-        .membership_store
-        .get_member_entry(group_did, member_did)
-        .await?
-        .ok_or_else(|| GroupHostError::NotMember(member_did.to_string()))
-}
-
-/// Removes a member against their will; the caller must be able to revoke
-/// each of their roles.
-pub async fn remove_member(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<GroupMemberInput>,
-) -> Result<Json<EmptyOutput>> {
-    let actor = extract_actor_did(&headers)?;
-    let group = input.group.as_str();
-    authorize(&state, group, &actor, GroupAction::ManageMembers).await?;
-    let target = state
-        .membership_store
-        .get_member(group, &input.member)
-        .await?
-        .ok_or_else(|| GroupHostError::NotMember(input.member.clone()))?;
-    let steward = actor_roles(&state, group, &actor).await?;
-    for id in &target.roles {
-        if let Some(role) = state.membership_store.get_role(group, id).await? {
-            ensure_assignable(&steward, &role)?;
-        }
-    }
-    revoke_member(&state, group, &input.member, &actor, Revocation::Remove).await?;
-    Ok(Json(EmptyOutput {}))
 }
 
 pub async fn leave_group(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(input): Json<GroupInput>,
-) -> Result<Json<EmptyOutput>> {
-    let actor = extract_actor_did(&headers)?;
-    super::ensure_active_group(&state, &input.group).await?;
-    if state
-        .membership_store
-        .get_member(&input.group, &actor)
-        .await?
-        .is_none()
-    {
-        return Err(GroupHostError::NotMember(actor));
-    }
-    revoke_member(&state, &input.group, &actor, &actor, Revocation::Leave).await?;
+) -> ApiResult<Json<EmptyOutput>> {
+    let me = extract_actor_did(&headers)?;
+    leave(&state, &input.group, &me).await?;
     Ok(Json(EmptyOutput {}))
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::error::GroupHostError;
-    use crate::members::test_support::{Fixture, HookCall, G};
-    use crate::store::membership::{Role, ADMIN_ROLE, MEMBER_ROLE, MODERATOR_ROLE};
+    use crate::members::test_support::{Fixture, G};
+    use crate::store::membership::{ADMIN_ROLE, MEMBER_ROLE};
     use axum::http::StatusCode;
     use serde_json::json;
 
     const ADMIN: &str = "did:plc:admin";
-    const ADMIN2: &str = "did:plc:admin2";
-    const MODERATOR: &str = "did:plc:mod";
     const MEMBER: &str = "did:plc:member";
+    const OUTSIDER: &str = "did:plc:outsider";
+    const OTHER: &str = "did:plc:other";
 
     async fn fixture() -> Fixture {
         let f = Fixture::new().await;
         f.member(ADMIN, &[ADMIN_ROLE, MEMBER_ROLE]).await;
-        f.member(MODERATOR, &[MODERATOR_ROLE]).await;
         f.member(MEMBER, &[MEMBER_ROLE]).await;
+        f.lifecycle.add(OTHER, "other.test");
+        f.member_of(OTHER, OUTSIDER, &[ADMIN_ROLE, MEMBER_ROLE])
+            .await;
+        f.member_of(OTHER, MEMBER, &[MEMBER_ROLE]).await;
+        f.stores
+            .membership
+            .set_member_profile(G, MEMBER, Some("member.test".into()), None)
+            .await
+            .unwrap();
+        f.stores
+            .membership
+            .set_member_profile(OTHER, OUTSIDER, Some("membrane.test".into()), None)
+            .await
+            .unwrap();
         f
     }
 
     #[tokio::test]
     async fn list_members_pages_and_searches() {
         let f = fixture().await;
-        for i in 0..4 {
+        for i in 0..3 {
             f.member(&format!("did:plc:z{i}"), &[MEMBER_ROLE]).await;
         }
-        f.stores
-            .membership
-            .set_member_profile(G, "did:plc:z2", Some("zed.test".into()), Some("Zed".into()))
-            .await
-            .unwrap();
-        let (status, body) = f
-            .get(
-                &format!("/xrpc/org.atgrp.internal.listMembers?group={G}&limit=3"),
-                MEMBER,
-            )
-            .await;
+        let uri = format!("/xrpc/org.atgrp.internal.listMembers?group={G}&limit=2");
+        let (status, body) = f.get(&uri, MEMBER).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["members"].as_array().unwrap().len(), 3);
-        let cursor = body["cursor"].as_str().unwrap().to_string();
+        assert_eq!(body["members"].as_array().unwrap().len(), 2);
         let (_, rest) = f
             .get(
-                &format!("/xrpc/org.atgrp.internal.listMembers?group={G}&cursor={cursor}"),
+                &format!(
+                    "/xrpc/org.atgrp.internal.listMembers?group={G}&cursor={}",
+                    body["cursor"].as_str().unwrap()
+                ),
                 MEMBER,
             )
             .await;
-        assert_eq!(rest["members"].as_array().unwrap().len(), 4);
-        assert!(rest.get("cursor").is_none());
-
+        assert_eq!(rest["members"].as_array().unwrap().len(), 3);
         let (_, found) = f
             .get(
-                &format!("/xrpc/org.atgrp.internal.listMembers?group={G}&q=zed"),
+                &format!("/xrpc/org.atgrp.internal.listMembers?group={G}&q=member.t"),
                 MEMBER,
             )
             .await;
         assert_eq!(
             found["members"],
-            json!([{
-                "actor": {"did": "did:plc:z2", "handle": "zed.test", "displayName": "Zed"},
-                "roles": [{"role": "member"}],
-                "joinedAt": found["members"][0]["joinedAt"]
-            }])
+            json!([{"actor": {"did": MEMBER, "handle": "member.test"}, "roles": [{"role": "member"}]}])
         );
-
         let (status, _) = f
             .get(
                 &format!("/xrpc/org.atgrp.internal.listMembers?group={G}"),
-                "did:plc:stranger",
+                OUTSIDER,
             )
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        let (status, body) = f
+        let (status, _) = f
             .call(
                 "GET",
                 &format!("/xrpc/org.atgrp.internal.listMembers?group={G}"),
@@ -326,289 +233,93 @@ mod tests {
                 None,
             )
             .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
-    async fn actor_groups_lookup_and_search() {
+    async fn actor_groups_are_cross_tenant_isolated() {
         let f = fixture().await;
-        f.lifecycle.add("did:plc:other", "other.groups.test");
-        f.lifecycle.add("did:plc:third", "third.groups.test");
-        for g in ["did:plc:other", "did:plc:third", "did:plc:gone"] {
-            f.stores
-                .membership
-                .put_member(crate::store::membership::Member {
-                    group_did: g.into(),
-                    actor_did: MEMBER.into(),
-                    roles: vec![MEMBER_ROLE.into()],
-                    joined_at: rsky_common::now(),
-                })
-                .await
-                .unwrap();
-        }
-        f.stores
-            .membership
-            .set_member_profile(G, MEMBER, Some("member.test".into()), None)
-            .await
-            .unwrap();
-
-        let uri = format!("/xrpc/org.atgrp.internal.getActorGroups?actor={MEMBER}&limit=2");
-        let (status, body) = f.get(&uri, ADMIN).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        let uri = |actor: &str| format!("/xrpc/org.atgrp.internal.getActorGroups?actor={actor}");
+        let (_, own) = f.get(&uri(MEMBER), MEMBER).await;
+        let dids: Vec<_> = own["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["did"].clone())
+            .collect();
+        assert_eq!(dids, [json!(G), json!(OTHER)]);
+        assert_eq!(own["groups"][0]["memberCount"], 2);
+        let (_, seen_by_admin) = f.get(&uri(MEMBER), ADMIN).await;
         assert_eq!(
-            body["groups"],
-            json!([{"did": G, "handle": "group.groups.test"},
-                   {"did": "did:plc:other", "handle": "other.groups.test"}])
+            seen_by_admin["groups"],
+            json!([{"did": G, "handle": "group.groups.test", "memberCount": 2}])
         );
-        let (_, rest) = f
-            .get(
-                &format!("{uri}&cursor={}", body["cursor"].as_str().unwrap()),
-                ADMIN,
-            )
-            .await;
-        assert_eq!(
-            rest["groups"],
-            json!([{"did": "did:plc:third", "handle": "third.groups.test"}])
-        );
-
-        let (_, actor) = f
-            .get(
-                &format!("/xrpc/org.atgrp.internal.getActor?actor={MEMBER}"),
-                ADMIN,
-            )
-            .await;
-        assert_eq!(actor, json!({"did": MEMBER, "handle": "member.test"}));
-        let (status, _) = f
-            .get(
-                "/xrpc/org.atgrp.internal.getActor?actor=did:plc:nobody",
-                ADMIN,
-            )
-            .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        let (_, found) = f
-            .get(
-                "/xrpc/org.atgrp.internal.searchActors?q=member&limit=99",
-                ADMIN,
-            )
-            .await;
-        assert_eq!(
-            found["actors"],
-            json!([{"did": MEMBER, "handle": "member.test"}])
-        );
+        let (_, seen_by_outsider) = f.get(&uri(MEMBER), OUTSIDER).await;
+        assert_eq!(seen_by_outsider["groups"][0]["did"], OTHER);
+        assert_eq!(seen_by_outsider["groups"].as_array().unwrap().len(), 1);
+        let (_, nothing) = f.get(&uri(OUTSIDER), ADMIN).await;
+        assert_eq!(nothing["groups"], json!([]));
+        let (_, page) = f.get(&format!("{}&limit=1", uri(MEMBER)), MEMBER).await;
+        assert_eq!(page["cursor"], G);
+        let (_, rest) = f.get(&format!("{}&cursor={G}", uri(MEMBER)), MEMBER).await;
+        assert_eq!(rest["groups"][0]["did"], OTHER);
+        let (_, body) = f.get(&uri("member.test"), MEMBER).await;
+        assert_eq!(body["error"], "ActorNotFound");
     }
 
     #[tokio::test]
-    async fn put_member_assigns_and_syncs() {
+    async fn actor_lookup_and_search_are_scoped_to_shared_groups() {
         let f = fixture().await;
-        let (status, body) = f
-            .post(
-                "org.atgrp.internal.putMember",
-                ADMIN,
-                json!({"group": G, "member": "did:plc:new", "roles": [MODERATOR_ROLE],
-                       "handle": "new.test"}),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(
-            body["actor"],
-            json!({"did": "did:plc:new", "handle": "new.test"})
-        );
-        assert_eq!(body["roles"], json!([{"role": "moderator"}]));
-        assert!(
-            matches!(&f.hook.calls()[..], [HookCall::Commit(g, s, _)] if g == G && s == "members")
-        );
-
-        let (status, body) = f
-            .post(
-                "org.atgrp.internal.putMember",
-                ADMIN,
-                json!({"group": G, "member": "did:plc:new", "roles": ["ghost"]}),
-            )
-            .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    }
-
-    #[tokio::test]
-    async fn put_member_enforces_assignable_and_scopes() {
-        let f = fixture().await;
-        f.stores
-            .membership
-            .save_role(Role {
-                group_did: G.into(),
-                id: "poster".into(),
-                name: "Poster".into(),
-                permissions: vec![],
-                scopes: vec!["repo:*".into()],
-                assignable: true,
-                is_configurer: false,
-                created_at: rsky_common::now(),
-            })
-            .await
-            .unwrap();
-        let put = |roles: serde_json::Value| json!({"group": G, "member": MEMBER, "roles": roles});
-        let (status, body) = f
-            .post(
-                "org.atgrp.internal.putMember",
-                MODERATOR,
-                put(json!([ADMIN_ROLE])),
-            )
-            .await;
+        let get = |actor: &str| format!("/xrpc/org.atgrp.internal.getActor?actor={actor}");
+        let (_, me) = f.get(&get(ADMIN), ADMIN).await;
+        assert_eq!(me, json!({"did": ADMIN}));
+        let (_, shared) = f.get(&get(MEMBER), ADMIN).await;
+        assert_eq!(shared, json!({"did": MEMBER, "handle": "member.test"}));
+        let (status, body) = f.get(&get(OUTSIDER), ADMIN).await;
         assert_eq!(
             (status, body["error"].as_str()),
-            (StatusCode::FORBIDDEN, Some("Forbidden"))
+            (StatusCode::BAD_REQUEST, Some("ActorNotFound"))
         );
-        let (status, body) = f
-            .post(
-                "org.atgrp.internal.putMember",
-                MODERATOR,
-                put(json!(["poster"])),
+        let (_, seen) = f.get(&get(OUTSIDER), MEMBER).await;
+        assert_eq!(seen["handle"], "membrane.test");
+
+        let search = "/xrpc/org.atgrp.internal.searchActors?q=@MEM&limit=99";
+        let (_, admin_sees) = f.get(search, ADMIN).await;
+        assert_eq!(
+            admin_sees,
+            json!({"actors": [{"did": MEMBER, "handle": "member.test"}]})
+        );
+        let (_, member_sees) = f.get(search, MEMBER).await;
+        assert_eq!(member_sees["actors"].as_array().unwrap().len(), 2);
+        let (_, short) = f
+            .get("/xrpc/org.atgrp.internal.searchActors?q=m", MEMBER)
+            .await;
+        assert_eq!(short, json!({"actors": []}));
+        let (status, _) = f
+            .call(
+                "GET",
+                "/xrpc/org.atgrp.internal.searchActors?q=mem",
+                None,
+                None,
             )
             .await;
-        assert_eq!(
-            (status, body["error"].as_str()),
-            (StatusCode::FORBIDDEN, Some("ScopeMissing"))
-        );
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn leaving_over_http() {
+        let f = fixture().await;
         let (status, _) = f
-            .post(
-                "org.atgrp.internal.putMember",
-                MODERATOR,
-                put(json!([MEMBER_ROLE, MODERATOR_ROLE])),
-            )
+            .post("org.atgrp.leaveGroup", MEMBER, json!({"group": G}))
             .await;
         assert_eq!(status, StatusCode::OK);
-        let (status, body) = f
-            .post(
-                "org.atgrp.internal.putMember",
-                MODERATOR,
-                json!({"group": G, "member": ADMIN, "roles": [MEMBER_ROLE]}),
-            )
+        let (_, body) = f
+            .post("org.atgrp.leaveGroup", MEMBER, json!({"group": G}))
             .await;
-        assert_eq!(
-            (status, body["error"].as_str()),
-            (StatusCode::FORBIDDEN, Some("Forbidden"))
-        );
-        let (status, _) = f
-            .post(
-                "org.atgrp.internal.putMember",
-                "did:plc:stranger",
-                put(json!([MEMBER_ROLE])),
-            )
-            .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test]
-    async fn last_configurer_cannot_be_demoted_removed_or_leave() {
-        let f = fixture().await;
-        let demote = |who: &str| json!({"group": G, "member": who, "roles": [MEMBER_ROLE]});
-        let (status, body) = f
-            .post("org.atgrp.internal.putMember", ADMIN, demote(ADMIN))
-            .await;
-        assert_eq!(
-            (status, body["error"].as_str()),
-            (StatusCode::BAD_REQUEST, Some("LastConfigurer"))
-        );
+        assert_eq!(body["error"], "NotAMember");
         let (_, body) = f
             .post("org.atgrp.leaveGroup", ADMIN, json!({"group": G}))
             .await;
         assert_eq!(body["error"], "LastConfigurer");
-        let (_, body) = f
-            .post(
-                "org.atgrp.internal.removeMember",
-                ADMIN,
-                json!({"group": G, "member": ADMIN}),
-            )
-            .await;
-        assert_eq!(body["error"], "LastConfigurer");
-
-        f.member(ADMIN2, &[ADMIN_ROLE]).await;
-        let (status, _) = f
-            .post("org.atgrp.internal.putMember", ADMIN, demote(ADMIN2))
-            .await;
-        assert_eq!(status, StatusCode::OK);
-        let (_, body) = f
-            .post("org.atgrp.internal.putMember", ADMIN, demote(ADMIN))
-            .await;
-        assert_eq!(body["error"], "LastConfigurer");
-
-        f.member(ADMIN2, &[ADMIN_ROLE]).await;
-        let (status, body) = f
-            .post(
-                "org.atgrp.internal.removeMember",
-                ADMIN,
-                json!({"group": G, "member": ADMIN2}),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(f.auth.revoked(), vec![(G.to_string(), ADMIN2.to_string())]);
-        let (_, body) = f
-            .post(
-                "org.atgrp.internal.removeMember",
-                ADMIN,
-                json!({"group": G, "member": ADMIN2}),
-            )
-            .await;
-        assert_eq!(body["error"], "NotMember");
-    }
-
-    #[tokio::test]
-    async fn moderator_cannot_remove_admin_but_member_can_leave() {
-        let f = fixture().await;
-        let (status, _) = f
-            .post(
-                "org.atgrp.internal.removeMember",
-                MODERATOR,
-                json!({"group": G, "member": ADMIN}),
-            )
-            .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        let (status, body) = f
-            .post("org.atgrp.group.leaveGroup", MEMBER, json!({"group": G}))
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(f
-            .stores
-            .membership
-            .get_member(G, MEMBER)
-            .await
-            .unwrap()
-            .is_none());
-        assert_eq!(
-            f.hook.calls()[0],
-            HookCall::Revoked(G.into(), "*".into(), vec![MEMBER.into()])
-        );
-        let (_, body) = f
-            .post("org.atgrp.leaveGroup", MEMBER, json!({"group": G}))
-            .await;
-        assert_eq!(body["error"], "NotMember");
-    }
-
-    #[tokio::test]
-    async fn banned_accounts_cannot_be_put() {
-        let f = fixture().await;
-        crate::moderation::revocation::revoke_member(
-            &f.state,
-            G,
-            MEMBER,
-            ADMIN,
-            crate::moderation::revocation::Revocation::Ban {
-                reason: None,
-                expires_at: None,
-            },
-        )
-        .await
-        .unwrap();
-        let (_, body) = f
-            .post(
-                "org.atgrp.internal.putMember",
-                ADMIN,
-                json!({"group": G, "member": MEMBER, "roles": [MEMBER_ROLE]}),
-            )
-            .await;
-        assert_eq!(body["error"], "Banned");
-        assert!(matches!(
-            super::entry(&f.state, G, MEMBER).await,
-            Err(GroupHostError::NotMember(_))
-        ));
     }
 }

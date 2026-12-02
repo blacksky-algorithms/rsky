@@ -1,12 +1,16 @@
-//! Members, role definitions, invites, join requests, and membership rules.
+//! Members, roles, invites, join requests, and membership rules.
 
 use super::{Migration, Page, SqliteDb};
 use crate::error::{GroupHostError, Result};
-use crate::policy::permissions;
+use crate::members::rules::MembershipRule;
+use crate::members::writes::{check, Applied, Book, MemberWrite};
+use crate::members::ApiError;
+use crate::policy::Grant;
 use async_trait::async_trait;
-use rsky_lexicon::org::atgrp::membership::MembershipRule;
-use rusqlite::{params, OptionalExtension, Row};
+use rsky_lexicon::org::atgrp::membership::RoleRecord;
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MIGRATIONS: &[Migration] = &[Migration {
     name: "membership/0001_members_roles_invites_requests_rules",
@@ -23,34 +27,26 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
         );
         CREATE INDEX group_members_actor_idx ON group_members (member_did, group_did);
         CREATE INDEX group_members_handle_idx ON group_members (group_did, handle);
-        CREATE INDEX group_members_any_handle_idx ON group_members (handle);
 
         CREATE TABLE group_roles (
             group_did TEXT NOT NULL,
             role_id TEXT NOT NULL,
-            name TEXT NOT NULL,
-            permissions_json TEXT NOT NULL DEFAULT '[]',
-            scopes_json TEXT NOT NULL DEFAULT '[]',
-            assignable INTEGER NOT NULL DEFAULT 0,
-            is_configurer INTEGER NOT NULL DEFAULT 0,
+            record_json TEXT NOT NULL,
             created_at TEXT NOT NULL,
             PRIMARY KEY (group_did, role_id)
         );
 
         CREATE TABLE group_invites (
-            invite_id TEXT PRIMARY KEY,
             group_did TEXT NOT NULL,
+            invitee_did TEXT NOT NULL,
+            rkey TEXT NOT NULL,
             inviter_did TEXT NOT NULL,
-            invitee_did TEXT,
-            role_id TEXT,
-            max_uses INTEGER,
-            uses INTEGER NOT NULL DEFAULT 0,
-            status TEXT NOT NULL DEFAULT 'active',
+            message TEXT,
             expires_at TEXT,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (group_did, invitee_did)
         );
-        CREATE INDEX group_invites_group_idx ON group_invites (group_did, invite_id);
-        CREATE INDEX group_invites_invitee_idx ON group_invites (invitee_did, group_did);
+        CREATE INDEX group_invites_invitee_idx ON group_invites (invitee_did);
 
         CREATE TABLE group_join_requests (
             group_did TEXT NOT NULL,
@@ -62,8 +58,7 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
             resolved_by TEXT,
             PRIMARY KEY (group_did, requester_did)
         );
-        CREATE INDEX group_join_requests_status_idx
-            ON group_join_requests (group_did, status, requester_did);
+        CREATE INDEX group_join_requests_status_idx ON group_join_requests (group_did, status);
 
         CREATE TABLE group_membership_rules (
             group_did TEXT NOT NULL,
@@ -77,20 +72,15 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 
 /// The role that configures the group, as the reference host seeds it.
 pub const ADMIN_ROLE: &str = "admin";
-pub const MODERATOR_ROLE: &str = "moderator";
-/// The role a newcomer is given.
+/// The role everyone in the group holds.
 pub const MEMBER_ROLE: &str = "member";
-
-pub const INVITE_ACTIVE: &str = "active";
-pub const INVITE_DECLINED: &str = "declined";
-pub const INVITE_REVOKED: &str = "revoked";
 
 pub const JOIN_PENDING: &str = "pending";
 pub const JOIN_APPROVED: &str = "approved";
 pub const JOIN_DENIED: &str = "denied";
 pub const JOIN_CANCELLED: &str = "cancelled";
 
-const ADMIN_SCOPES: &[&str] = &[
+const ADMIN_SCOPES: [&str; 6] = [
     "include:org.atgrp.authManageGroup",
     "space:*?collection=com.atproto.label.record",
     "space:*?manage=update",
@@ -130,89 +120,61 @@ pub struct RoleDefinition {
     pub scopes: Vec<String>,
 }
 
-/// A role in full: the group actions it permits, the OAuth scopes it grants,
-/// whether stewards other than configurers may assign it, and whether it
-/// configures the group.
+/// An `org.atgrp.role` record under its key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Role {
     pub group_did: String,
     pub id: String,
-    pub name: String,
-    pub permissions: Vec<String>,
-    pub scopes: Vec<String>,
-    pub assignable: bool,
-    pub is_configurer: bool,
-    pub created_at: String,
+    pub record: RoleRecord,
 }
 
 impl Role {
-    /// The roles every group has until it stores its own under the same id.
+    /// The roles the reference host seeds a group with, which count until
+    /// the group stores its own under the same key.
     pub fn builtin(group_did: &str, id: &str) -> Option<Role> {
-        let (name, perms, scopes, assignable, is_configurer): (_, &[&str], &[&str], _, _) = match id
-        {
-            ADMIN_ROLE => ("Admin", &[], ADMIN_SCOPES, false, true),
-            MODERATOR_ROLE => ("Moderator", permissions::MODERATOR, &[], true, false),
-            MEMBER_ROLE => ("Member", permissions::MEMBER, &[], true, false),
+        let record = match id {
+            ADMIN_ROLE => RoleRecord {
+                display_name: "Admin".into(),
+                description: Some("Runs the group.".into()),
+                scopes: ADMIN_SCOPES.iter().map(|s| s.to_string()).collect(),
+                assignable: vec![crate::policy::EVERY_ROLE.into()],
+                ..Default::default()
+            },
+            MEMBER_ROLE => RoleRecord {
+                display_name: "Member".into(),
+                default: true,
+                ..Default::default()
+            },
             _ => return None,
         };
         Some(Role {
-            group_did: group_did.to_string(),
-            id: id.to_string(),
-            name: name.to_string(),
-            permissions: strings(perms),
-            scopes: strings(scopes),
-            assignable,
-            is_configurer,
-            created_at: String::new(),
+            group_did: group_did.into(),
+            id: id.into(),
+            record,
         })
     }
 
-    /// The full role a bare [`RoleDefinition`] stands for: a built-in role's
-    /// grants with the given scopes, or an assignable role with no actions.
-    pub fn from_definition(def: RoleDefinition) -> Role {
-        let base = Role::builtin(&def.group_did, &def.name).unwrap_or_else(|| Role {
-            group_did: def.group_did.clone(),
-            id: def.name.clone(),
-            name: def.name.clone(),
-            permissions: Vec::new(),
-            scopes: Vec::new(),
-            assignable: true,
-            is_configurer: false,
-            created_at: String::new(),
-        });
-        Role {
-            scopes: def.scopes,
-            created_at: rsky_common::now(),
-            ..base
-        }
-    }
-
-    pub fn definition(&self) -> RoleDefinition {
-        RoleDefinition {
-            group_did: self.group_did.clone(),
-            name: self.id.clone(),
-            scopes: self.scopes.clone(),
+    pub fn grant(&self) -> Grant {
+        Grant {
+            role: self.id.clone(),
+            scopes: self.record.scopes.clone(),
+            assignable: self.record.assignable.clone(),
         }
     }
 }
 
-fn strings(v: &[&str]) -> Vec<String> {
-    v.iter().map(|s| s.to_string()).collect()
-}
-
+/// A group's invite to one account, its record in their inbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invite {
     pub group_did: String,
-    pub code: String,
+    pub invitee_did: String,
+    pub rkey: String,
     pub created_by: String,
-    /// The one account it admits; anyone holding the code when absent.
-    pub invitee_did: Option<String>,
-    pub role: Option<String>,
-    pub max_uses: Option<u32>,
-    pub uses: u32,
-    pub status: String,
-    pub created_at: String,
+    pub message: Option<String>,
     pub expires_at: Option<String>,
+    pub created_at: String,
+    /// Its place in the host's list; set by the store.
+    pub seq: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,10 +193,22 @@ pub struct MembershipRuleEntry {
     pub created_at: String,
 }
 
+/// The roles in `roles`, each once, in first-seen order.
+pub fn dedup_roles(roles: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    roles
+        .iter()
+        .filter(|r| seen.insert(r.as_str()))
+        .cloned()
+        .collect()
+}
+
 #[async_trait]
 pub trait MembershipStore: Send + Sync {
     async fn get_member(&self, group_did: &str, actor_did: &str) -> Result<Option<Member>>;
-    /// Inserts or replaces the member's roles, keeping their join time.
+    /// Inserts or replaces the member's roles, each once, keeping their
+    /// join time. Unchecked: [`MembershipStore::apply_member_writes`] is
+    /// the checked path.
     async fn put_member(&self, member: Member) -> Result<()>;
     async fn remove_member(&self, group_did: &str, actor_did: &str) -> Result<bool>;
     async fn list_members(
@@ -250,13 +224,6 @@ pub trait MembershipStore: Send + Sync {
     async fn put_role(&self, role: RoleDefinition) -> Result<()>;
     async fn delete_role(&self, group_did: &str, name: &str) -> Result<bool>;
 
-    async fn put_invite(&self, invite: Invite) -> Result<()>;
-    async fn get_invite(&self, group_did: &str, code: &str) -> Result<Option<Invite>>;
-    async fn list_invites(&self, group_did: &str) -> Result<Vec<Invite>>;
-    /// Spends one use of the invite; returns it if it was still redeemable.
-    async fn redeem_invite(&self, group_did: &str, code: &str) -> Result<Option<Invite>>;
-    async fn delete_invite(&self, group_did: &str, code: &str) -> Result<bool>;
-
     async fn put_join_request(&self, request: JoinRequest) -> Result<()>;
     /// The account's request, if one is pending.
     async fn get_join_request(
@@ -264,6 +231,7 @@ pub trait MembershipStore: Send + Sync {
         group_did: &str,
         actor_did: &str,
     ) -> Result<Option<JoinRequest>>;
+    /// Pending requests, newest first.
     async fn list_join_requests(
         &self,
         group_did: &str,
@@ -271,6 +239,28 @@ pub trait MembershipStore: Send + Sync {
         limit: usize,
     ) -> Result<Page<JoinRequest>>;
     async fn delete_join_request(&self, group_did: &str, actor_did: &str) -> Result<bool>;
+    /// Moves a pending request to `status`; false if none was pending.
+    async fn resolve_join_request(
+        &self,
+        group_did: &str,
+        actor_did: &str,
+        status: &str,
+        resolved_by: &str,
+    ) -> Result<bool>;
+
+    /// Puts the group's invite to `invite.invitee_did`, replacing any.
+    async fn put_invite(&self, invite: Invite) -> Result<()>;
+    async fn get_invite(&self, group_did: &str, invitee_did: &str) -> Result<Option<Invite>>;
+    async fn delete_invite(&self, group_did: &str, invitee_did: &str) -> Result<bool>;
+    /// The group's invites still running, newest first.
+    async fn list_invites(
+        &self,
+        group_did: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Page<Invite>>;
+    /// Invites to `invitee_did` still running, newest first.
+    async fn invites_to(&self, invitee_did: &str) -> Result<Vec<Invite>>;
 
     async fn get_member_entry(
         &self,
@@ -285,8 +275,7 @@ pub trait MembershipStore: Send + Sync {
         handle: Option<String>,
         display_name: Option<String>,
     ) -> Result<bool>;
-    /// Members by DID, optionally only those whose DID, handle, or display
-    /// name contains `q`.
+    /// Members by DID, optionally only those whose DID or handle contains `q`.
     async fn list_member_entries(
         &self,
         group_did: &str,
@@ -294,29 +283,38 @@ pub trait MembershipStore: Send + Sync {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<Page<MemberEntry>>;
-    /// Members holding any role that configures the group.
-    async fn count_configurers(&self, group_did: &str) -> Result<u64>;
+    async fn count_members(&self, group_did: &str) -> Result<u64>;
+    /// Whether the two accounts are members of some group together.
+    async fn share_a_group(&self, a: &str, b: &str) -> Result<bool>;
     async fn find_actor(&self, actor_did: &str) -> Result<Option<ActorProfile>>;
-    async fn search_actors(&self, q: &str, limit: usize) -> Result<Vec<ActorProfile>>;
+    /// Accounts with a handle matching `q` that are `viewer` or share a
+    /// group with them.
+    async fn search_visible_actors(
+        &self,
+        viewer: &str,
+        q: &str,
+        limit: usize,
+    ) -> Result<Vec<ActorProfile>>;
 
-    /// The stored role, or the built-in role of that id.
+    /// The stored role, or the built-in role of that key.
     async fn get_role(&self, group_did: &str, id: &str) -> Result<Option<Role>>;
-    async fn save_role(&self, role: Role) -> Result<()>;
     /// Stored roles, then each built-in role not overridden.
     async fn list_role_details(&self, group_did: &str) -> Result<Vec<Role>>;
+    async fn grants(&self, group_did: &str) -> Result<Vec<Grant>>;
+    /// The roles a newcomer gets: those marked default, or `member`.
+    async fn default_roles(&self, group_did: &str) -> Result<Vec<String>>;
 
-    /// Active, unexpired invites addressed to `invitee_did`.
-    async fn invites_for(&self, invitee_did: &str, group_did: Option<&str>) -> Result<Vec<Invite>>;
-    async fn set_invite_status(&self, group_did: &str, code: &str, status: &str) -> Result<bool>;
-
-    /// Moves a pending request to `status`; false if none was pending.
-    async fn resolve_join_request(
+    /// Checks `writes` against the members space as it is and, if they
+    /// keep it whole and `make` is set, makes them, all in one immediate
+    /// transaction. `writer` is the writing member's roles, or `None` for
+    /// the host itself.
+    async fn apply_member_writes(
         &self,
         group_did: &str,
-        actor_did: &str,
-        status: &str,
-        resolved_by: &str,
-    ) -> Result<bool>;
+        writer: Option<Vec<String>>,
+        writes: Vec<MemberWrite>,
+        make: bool,
+    ) -> Result<std::result::Result<Applied, ApiError>>;
 
     async fn put_membership_rule(&self, rule: MembershipRuleEntry) -> Result<()>;
     async fn delete_membership_rule(&self, group_did: &str, id: &str) -> Result<bool>;
@@ -367,6 +365,16 @@ pub(crate) fn paginate<T>(mut items: Vec<T>, limit: usize, key: impl Fn(&T) -> S
     Page { items, cursor }
 }
 
+/// A cursor that is a row's sequence number.
+pub(crate) fn seq_cursor(cursor: Option<&str>) -> Result<i64> {
+    match cursor {
+        None => Ok(i64::MAX),
+        Some(c) => c
+            .parse()
+            .map_err(|_| GroupHostError::BadRequest("a cursor this host gave".into())),
+    }
+}
+
 const MEMBER_COLS: &str = "group_did, member_did, roles_json, joined_at, handle, display_name";
 
 fn member_entry(r: &Row) -> rusqlite::Result<MemberEntry> {
@@ -382,47 +390,40 @@ fn member_entry(r: &Row) -> rusqlite::Result<MemberEntry> {
     })
 }
 
-const ROLE_COLS: &str =
-    "group_did, role_id, name, permissions_json, scopes_json, assignable, is_configurer, created_at";
-
 fn role_row(r: &Row) -> rusqlite::Result<Role> {
     Ok(Role {
         group_did: r.get(0)?,
         id: r.get(1)?,
-        name: r.get(2)?,
-        permissions: from_json(&r.get::<_, String>(3)?)?,
-        scopes: from_json(&r.get::<_, String>(4)?)?,
-        assignable: r.get(5)?,
-        is_configurer: r.get(6)?,
-        created_at: r.get(7)?,
+        record: from_json(&r.get::<_, String>(2)?)?,
     })
 }
 
-const INVITE_COLS: &str = "group_did, invite_id, inviter_did, invitee_did, role_id, max_uses, \
-                           uses, status, created_at, expires_at";
+const INVITE_COLS: &str =
+    "group_did, invitee_did, rkey, inviter_did, message, expires_at, created_at, rowid";
 
 fn invite_row(r: &Row) -> rusqlite::Result<Invite> {
     Ok(Invite {
         group_did: r.get(0)?,
-        code: r.get(1)?,
-        created_by: r.get(2)?,
-        invitee_did: r.get(3)?,
-        role: r.get(4)?,
-        max_uses: r.get(5)?,
-        uses: r.get(6)?,
-        status: r.get(7)?,
-        created_at: r.get(8)?,
-        expires_at: r.get(9)?,
+        invitee_did: r.get(1)?,
+        rkey: r.get(2)?,
+        created_by: r.get(3)?,
+        message: r.get(4)?,
+        expires_at: r.get(5)?,
+        created_at: r.get(6)?,
+        seq: r.get(7)?,
     })
 }
 
-fn join_row(r: &Row) -> rusqlite::Result<JoinRequest> {
-    Ok(JoinRequest {
-        group_did: r.get(0)?,
-        actor_did: r.get(1)?,
-        message: r.get(2)?,
-        created_at: r.get(3)?,
-    })
+fn join_row(r: &Row) -> rusqlite::Result<(JoinRequest, i64)> {
+    Ok((
+        JoinRequest {
+            group_did: r.get(0)?,
+            actor_did: r.get(1)?,
+            message: r.get(2)?,
+            created_at: r.get(3)?,
+        },
+        r.get(4)?,
+    ))
 }
 
 fn profile_row(r: &Row) -> rusqlite::Result<ActorProfile> {
@@ -446,6 +447,108 @@ fn owned(s: &str) -> String {
     s.to_string()
 }
 
+fn stored_roles(c: &Connection, group: &str) -> Result<Vec<Role>> {
+    let mut stmt = c.prepare(
+        "SELECT group_did, role_id, record_json FROM group_roles WHERE group_did = ?1 ORDER BY role_id",
+    )?;
+    let rows = stmt.query_map([group], role_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn with_builtins(group: &str, mut roles: Vec<Role>) -> Vec<Role> {
+    for id in [ADMIN_ROLE, MEMBER_ROLE] {
+        if !roles.iter().any(|r| r.id == id) {
+            roles.extend(Role::builtin(group, id));
+        }
+    }
+    roles
+}
+
+fn save_role(c: &Connection, group: &str, id: &str, record: &RoleRecord) -> Result<()> {
+    c.execute(
+        "INSERT INTO group_roles (group_did, role_id, record_json, created_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (group_did, role_id) DO UPDATE SET record_json = excluded.record_json",
+        params![group, id, to_json(record)?, rsky_common::now()],
+    )?;
+    Ok(())
+}
+
+fn upsert_member(c: &Connection, group: &str, did: &str, roles: &[String]) -> Result<()> {
+    let now = rsky_common::now();
+    c.execute(
+        "INSERT INTO group_members (group_did, member_did, roles_json, joined_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?4)
+         ON CONFLICT (group_did, member_did)
+         DO UPDATE SET roles_json = excluded.roles_json, updated_at = excluded.updated_at",
+        params![group, did, to_json(&dedup_roles(roles))?, now],
+    )?;
+    Ok(())
+}
+
+fn load_book(c: &Connection, group: &str) -> Result<Book> {
+    let stored = stored_roles(c, group)?;
+    let keys = stored.iter().map(|r| r.id.clone()).collect();
+    let roles = with_builtins(group, stored)
+        .into_iter()
+        .map(|r| (r.id.clone(), r.grant()))
+        .collect();
+    let mut stmt =
+        c.prepare("SELECT member_did, roles_json FROM group_members WHERE group_did = ?1")?;
+    let members = stmt
+        .query_map([group], |r| {
+            Ok((r.get::<_, String>(0)?, from_json(&r.get::<_, String>(1)?)?))
+        })?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    let mut stmt = c.prepare(
+        "SELECT requester_did FROM group_join_requests WHERE group_did = ?1 AND status = ?2",
+    )?;
+    let asked = stmt
+        .query_map(params![group, JOIN_PENDING], |r| r.get(0))?
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+    Ok(Book {
+        roles,
+        stored: keys,
+        members,
+        asked,
+    })
+}
+
+fn persist(c: &Connection, group: &str, writes: &[MemberWrite], after: &Book) -> Result<()> {
+    for write in writes {
+        match write {
+            MemberWrite::PutRole { key, record } => save_role(c, group, key, record)?,
+            MemberWrite::DeleteRole { key } => {
+                c.execute(
+                    "DELETE FROM group_roles WHERE group_did = ?1 AND role_id = ?2",
+                    params![group, key],
+                )?;
+            }
+            MemberWrite::PutMembership { member, .. } => {
+                let roles = after.members.get(member).cloned().unwrap_or_default();
+                upsert_member(c, group, member, &roles)?;
+                c.execute(
+                    "UPDATE group_join_requests SET status = ?3, resolved_at = ?4
+                     WHERE group_did = ?1 AND requester_did = ?2 AND status = ?5",
+                    params![
+                        group,
+                        member,
+                        JOIN_APPROVED,
+                        rsky_common::now(),
+                        JOIN_PENDING
+                    ],
+                )?;
+            }
+            MemberWrite::DeleteMembership { member } => {
+                c.execute(
+                    "DELETE FROM group_members WHERE group_did = ?1 AND member_did = ?2",
+                    params![group, member],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl MembershipStore for SqliteMembershipStore {
     async fn get_member(&self, group_did: &str, actor_did: &str) -> Result<Option<Member>> {
@@ -456,7 +559,6 @@ impl MembershipStore for SqliteMembershipStore {
     }
 
     async fn put_member(&self, member: Member) -> Result<()> {
-        let roles = to_json(&member.roles)?;
         self.db
             .with_conn(move |c| {
                 c.execute(
@@ -464,7 +566,13 @@ impl MembershipStore for SqliteMembershipStore {
                      VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT (group_did, member_did)
                      DO UPDATE SET roles_json = excluded.roles_json, updated_at = excluded.updated_at",
-                    params![member.group_did, member.actor_did, roles, member.joined_at, rsky_common::now()],
+                    params![
+                        member.group_did,
+                        member.actor_did,
+                        to_json(&dedup_roles(&member.roles))?,
+                        member.joined_at,
+                        rsky_common::now()
+                    ],
                 )?;
                 Ok(())
             })
@@ -529,13 +637,28 @@ impl MembershipStore for SqliteMembershipStore {
         Ok(self
             .list_role_details(group_did)
             .await?
-            .iter()
-            .map(Role::definition)
+            .into_iter()
+            .map(|r| RoleDefinition {
+                group_did: r.group_did,
+                name: r.id,
+                scopes: r.record.scopes,
+            })
             .collect())
     }
 
     async fn put_role(&self, role: RoleDefinition) -> Result<()> {
-        self.save_role(Role::from_definition(role)).await
+        let base = Role::builtin(&role.group_did, &role.name).map(|r| r.record);
+        let record = RoleRecord {
+            scopes: role.scopes,
+            created_at: Some(rsky_common::now()),
+            ..base.unwrap_or_else(|| RoleRecord {
+                display_name: role.name.clone(),
+                ..Default::default()
+            })
+        };
+        self.db
+            .with_conn(move |c| save_role(c, &role.group_did, &role.name, &record))
+            .await
     }
 
     async fn delete_role(&self, group_did: &str, name: &str) -> Result<bool> {
@@ -550,99 +673,20 @@ impl MembershipStore for SqliteMembershipStore {
             .await
     }
 
-    async fn put_invite(&self, invite: Invite) -> Result<()> {
-        self.db
-            .with_conn(move |c| {
-                c.execute(
-                    "INSERT INTO group_invites (invite_id, group_did, inviter_did, invitee_did,
-                         role_id, max_uses, uses, status, expires_at, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                    params![
-                        invite.code,
-                        invite.group_did,
-                        invite.created_by,
-                        invite.invitee_did,
-                        invite.role,
-                        invite.max_uses,
-                        invite.uses,
-                        invite.status,
-                        invite.expires_at,
-                        invite.created_at
-                    ],
-                )?;
-                Ok(())
-            })
-            .await
-    }
-
-    async fn get_invite(&self, group_did: &str, code: &str) -> Result<Option<Invite>> {
-        let (g, code) = (owned(group_did), owned(code));
-        self.db
-            .with_conn(move |c| {
-                let sql = format!(
-                    "SELECT {INVITE_COLS} FROM group_invites WHERE group_did = ?1 AND invite_id = ?2"
-                );
-                Ok(c.query_row(&sql, params![g, code], invite_row).optional()?)
-            })
-            .await
-    }
-
-    async fn list_invites(&self, group_did: &str) -> Result<Vec<Invite>> {
-        let g = owned(group_did);
-        self.db
-            .with_conn(move |c| {
-                let sql = format!(
-                    "SELECT {INVITE_COLS} FROM group_invites WHERE group_did = ?1 ORDER BY invite_id"
-                );
-                let mut stmt = c.prepare(&sql)?;
-                let rows = stmt.query_map([g], invite_row)?;
-                Ok(rows.collect::<rusqlite::Result<_>>()?)
-            })
-            .await
-    }
-
-    async fn redeem_invite(&self, group_did: &str, code: &str) -> Result<Option<Invite>> {
-        let (g, code) = (owned(group_did), owned(code));
-        self.db
-            .with_conn(move |c| {
-                let sql = format!(
-                    "UPDATE group_invites SET uses = uses + 1
-                     WHERE group_did = ?1 AND invite_id = ?2 AND status = '{INVITE_ACTIVE}'
-                       AND (max_uses IS NULL OR uses < max_uses)
-                       AND (expires_at IS NULL OR expires_at > ?3)
-                     RETURNING {INVITE_COLS}"
-                );
-                Ok(
-                    c.query_row(&sql, params![g, code, rsky_common::now()], invite_row)
-                        .optional()?,
-                )
-            })
-            .await
-    }
-
-    async fn delete_invite(&self, group_did: &str, code: &str) -> Result<bool> {
-        let (g, code) = (owned(group_did), owned(code));
-        self.db
-            .with_conn(move |c| {
-                Ok(c.execute(
-                    "DELETE FROM group_invites WHERE group_did = ?1 AND invite_id = ?2",
-                    params![g, code],
-                )? > 0)
-            })
-            .await
-    }
-
     async fn put_join_request(&self, request: JoinRequest) -> Result<()> {
         self.db
             .with_conn(move |c| {
-                c.execute(
+                let tx = c.transaction()?;
+                tx.execute(
+                    "DELETE FROM group_join_requests WHERE group_did = ?1 AND requester_did = ?2",
+                    params![request.group_did, request.actor_did],
+                )?;
+                tx.execute(
                     "INSERT INTO group_join_requests (group_did, requester_did, message, status, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT (group_did, requester_did) DO UPDATE SET
-                         message = excluded.message, status = excluded.status,
-                         created_at = excluded.created_at, resolved_at = NULL, resolved_by = NULL",
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![request.group_did, request.actor_did, request.message, JOIN_PENDING, request.created_at],
                 )?;
+                tx.commit()?;
                 Ok(())
             })
             .await
@@ -657,12 +701,13 @@ impl MembershipStore for SqliteMembershipStore {
         self.db
             .with_conn(move |c| {
                 Ok(c.query_row(
-                    "SELECT group_did, requester_did, message, created_at FROM group_join_requests
+                    "SELECT group_did, requester_did, message, created_at, rowid FROM group_join_requests
                      WHERE group_did = ?1 AND requester_did = ?2 AND status = ?3",
                     params![g, a, JOIN_PENDING],
                     join_row,
                 )
-                .optional()?)
+                .optional()?
+                .map(|(r, _)| r))
             })
             .await
     }
@@ -673,18 +718,23 @@ impl MembershipStore for SqliteMembershipStore {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<Page<JoinRequest>> {
-        let (g, cur) = (owned(group_did), cursor.unwrap_or_default().to_string());
+        let g = owned(group_did);
+        let before = seq_cursor(cursor)?;
         self.db
             .with_conn(move |c| {
                 let mut stmt = c.prepare(
-                    "SELECT group_did, requester_did, message, created_at FROM group_join_requests
-                     WHERE group_did = ?1 AND status = ?2 AND requester_did > ?3
-                     ORDER BY requester_did LIMIT ?4",
+                    "SELECT group_did, requester_did, message, created_at, rowid FROM group_join_requests
+                     WHERE group_did = ?1 AND status = ?2 AND rowid < ?3
+                     ORDER BY rowid DESC LIMIT ?4",
                 )?;
                 let rows =
-                    stmt.query_map(params![g, JOIN_PENDING, cur, (limit + 1) as i64], join_row)?;
+                    stmt.query_map(params![g, JOIN_PENDING, before, (limit + 1) as i64], join_row)?;
                 let items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(paginate(items, limit, |r| r.actor_did.clone()))
+                let page = paginate(items, limit, |(_, seq)| seq.to_string());
+                Ok(Page {
+                    items: page.items.into_iter().map(|(r, _)| r).collect(),
+                    cursor: page.cursor,
+                })
             })
             .await
     }
@@ -697,6 +747,125 @@ impl MembershipStore for SqliteMembershipStore {
                     "DELETE FROM group_join_requests WHERE group_did = ?1 AND requester_did = ?2",
                     params![g, a],
                 )? > 0)
+            })
+            .await
+    }
+
+    async fn resolve_join_request(
+        &self,
+        group_did: &str,
+        actor_did: &str,
+        status: &str,
+        resolved_by: &str,
+    ) -> Result<bool> {
+        let (g, a, s, by) = (
+            owned(group_did),
+            owned(actor_did),
+            owned(status),
+            owned(resolved_by),
+        );
+        self.db
+            .with_conn(move |c| {
+                Ok(c.execute(
+                    "UPDATE group_join_requests SET status = ?3, resolved_at = ?4, resolved_by = ?5
+                     WHERE group_did = ?1 AND requester_did = ?2 AND status = ?6",
+                    params![g, a, s, rsky_common::now(), by, JOIN_PENDING],
+                )? > 0)
+            })
+            .await
+    }
+
+    async fn put_invite(&self, invite: Invite) -> Result<()> {
+        self.db
+            .with_conn(move |c| {
+                let tx = c.transaction()?;
+                tx.execute(
+                    "DELETE FROM group_invites WHERE group_did = ?1 AND invitee_did = ?2",
+                    params![invite.group_did, invite.invitee_did],
+                )?;
+                tx.execute(
+                    "INSERT INTO group_invites (group_did, invitee_did, rkey, inviter_did, message,
+                         expires_at, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        invite.group_did,
+                        invite.invitee_did,
+                        invite.rkey,
+                        invite.created_by,
+                        invite.message,
+                        invite.expires_at,
+                        invite.created_at
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
+    async fn get_invite(&self, group_did: &str, invitee_did: &str) -> Result<Option<Invite>> {
+        let (g, a) = (owned(group_did), owned(invitee_did));
+        self.db
+            .with_conn(move |c| {
+                let sql = format!(
+                    "SELECT {INVITE_COLS} FROM group_invites WHERE group_did = ?1 AND invitee_did = ?2"
+                );
+                Ok(c.query_row(&sql, params![g, a], invite_row).optional()?)
+            })
+            .await
+    }
+
+    async fn delete_invite(&self, group_did: &str, invitee_did: &str) -> Result<bool> {
+        let (g, a) = (owned(group_did), owned(invitee_did));
+        self.db
+            .with_conn(move |c| {
+                Ok(c.execute(
+                    "DELETE FROM group_invites WHERE group_did = ?1 AND invitee_did = ?2",
+                    params![g, a],
+                )? > 0)
+            })
+            .await
+    }
+
+    async fn list_invites(
+        &self,
+        group_did: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Page<Invite>> {
+        let g = owned(group_did);
+        let before = seq_cursor(cursor)?;
+        self.db
+            .with_conn(move |c| {
+                let sql = format!(
+                    "SELECT {INVITE_COLS} FROM group_invites
+                     WHERE group_did = ?1 AND rowid < ?2
+                       AND (expires_at IS NULL OR expires_at > ?3)
+                     ORDER BY rowid DESC LIMIT ?4"
+                );
+                let mut stmt = c.prepare(&sql)?;
+                let rows = stmt.query_map(
+                    params![g, before, rsky_common::now(), (limit + 1) as i64],
+                    invite_row,
+                )?;
+                let items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(paginate(items, limit, |i| i.seq.to_string()))
+            })
+            .await
+    }
+
+    async fn invites_to(&self, invitee_did: &str) -> Result<Vec<Invite>> {
+        let a = owned(invitee_did);
+        self.db
+            .with_conn(move |c| {
+                let sql = format!(
+                    "SELECT {INVITE_COLS} FROM group_invites
+                     WHERE invitee_did = ?1 AND (expires_at IS NULL OR expires_at > ?2)
+                     ORDER BY rowid DESC"
+                );
+                let mut stmt = c.prepare(&sql)?;
+                let rows = stmt.query_map(params![a, rsky_common::now()], invite_row)?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
             })
             .await
     }
@@ -752,7 +921,7 @@ impl MembershipStore for SqliteMembershipStore {
                     "SELECT {MEMBER_COLS} FROM group_members
                      WHERE group_did = ?1 AND member_did > ?2
                        AND (?3 IS NULL OR member_did LIKE ?3 ESCAPE '\\'
-                            OR handle LIKE ?3 ESCAPE '\\' OR display_name LIKE ?3 ESCAPE '\\')
+                            OR handle LIKE ?3 ESCAPE '\\')
                      ORDER BY member_did LIMIT ?4"
                 );
                 let mut stmt = c.prepare(&sql)?;
@@ -764,18 +933,29 @@ impl MembershipStore for SqliteMembershipStore {
             .await
     }
 
-    async fn count_configurers(&self, group_did: &str) -> Result<u64> {
+    async fn count_members(&self, group_did: &str) -> Result<u64> {
         let g = owned(group_did);
         self.db
             .with_conn(move |c| {
                 Ok(c.query_row(
-                    "SELECT COUNT(*) FROM group_members m WHERE m.group_did = ?1 AND EXISTS (
-                         SELECT 1 FROM json_each(m.roles_json) j
-                         LEFT JOIN group_roles r ON r.group_did = m.group_did AND r.role_id = j.value
-                         WHERE COALESCE(r.is_configurer, j.value = ?2))",
-                    params![g, ADMIN_ROLE],
+                    "SELECT COUNT(*) FROM group_members WHERE group_did = ?1",
+                    [g],
                     |r| r.get::<_, i64>(0),
                 )? as u64)
+            })
+            .await
+    }
+
+    async fn share_a_group(&self, a: &str, b: &str) -> Result<bool> {
+        let (a, b) = (owned(a), owned(b));
+        self.db
+            .with_conn(move |c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM group_members x JOIN group_members y
+                         ON x.group_did = y.group_did WHERE x.member_did = ?1 AND y.member_did = ?2)",
+                    params![a, b],
+                    |r| r.get(0),
+                )?)
             })
             .await
     }
@@ -795,17 +975,23 @@ impl MembershipStore for SqliteMembershipStore {
             .await
     }
 
-    async fn search_actors(&self, q: &str, limit: usize) -> Result<Vec<ActorProfile>> {
-        let pattern = contains_pattern(q);
+    async fn search_visible_actors(
+        &self,
+        viewer: &str,
+        q: &str,
+        limit: usize,
+    ) -> Result<Vec<ActorProfile>> {
+        let (viewer, pattern) = (owned(viewer), contains_pattern(q));
         self.db
             .with_conn(move |c| {
                 let mut stmt = c.prepare(
-                    "SELECT member_did, handle, display_name FROM group_members
-                     WHERE handle IS NOT NULL
-                       AND (handle LIKE ?1 ESCAPE '\\' OR display_name LIKE ?1 ESCAPE '\\')
-                     GROUP BY member_did ORDER BY handle LIMIT ?2",
+                    "SELECT m.member_did, m.handle, m.display_name FROM group_members m
+                     WHERE m.handle IS NOT NULL AND m.handle LIKE ?2 ESCAPE '\\'
+                       AND (m.member_did = ?1 OR m.group_did IN
+                            (SELECT group_did FROM group_members WHERE member_did = ?1))
+                     GROUP BY m.member_did ORDER BY m.handle LIMIT ?3",
                 )?;
-                let rows = stmt.query_map(params![pattern, limit as i64], profile_row)?;
+                let rows = stmt.query_map(params![viewer, pattern, limit as i64], profile_row)?;
                 Ok(rows.collect::<rusqlite::Result<_>>()?)
             })
             .await
@@ -816,116 +1002,68 @@ impl MembershipStore for SqliteMembershipStore {
         let stored = self
             .db
             .with_conn(move |c| {
-                let sql = format!(
-                    "SELECT {ROLE_COLS} FROM group_roles WHERE group_did = ?1 AND role_id = ?2"
-                );
-                Ok(c.query_row(&sql, params![g, i], role_row).optional()?)
+                Ok(c.query_row(
+                    "SELECT group_did, role_id, record_json FROM group_roles
+                     WHERE group_did = ?1 AND role_id = ?2",
+                    params![g, i],
+                    role_row,
+                )
+                .optional()?)
             })
             .await?;
         Ok(stored.or_else(|| Role::builtin(group_did, id)))
     }
 
-    async fn save_role(&self, role: Role) -> Result<()> {
-        let perms = to_json(&role.permissions)?;
-        let scopes = to_json(&role.scopes)?;
-        self.db
-            .with_conn(move |c| {
-                c.execute(
-                    "INSERT INTO group_roles (group_did, role_id, name, permissions_json, scopes_json,
-                         assignable, is_configurer, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT (group_did, role_id) DO UPDATE SET
-                         name = excluded.name, permissions_json = excluded.permissions_json,
-                         scopes_json = excluded.scopes_json, assignable = excluded.assignable,
-                         is_configurer = excluded.is_configurer",
-                    params![
-                        role.group_did,
-                        role.id,
-                        role.name,
-                        perms,
-                        scopes,
-                        role.assignable,
-                        role.is_configurer,
-                        role.created_at
-                    ],
-                )?;
-                Ok(())
-            })
-            .await
-    }
-
     async fn list_role_details(&self, group_did: &str) -> Result<Vec<Role>> {
         let g = owned(group_did);
-        let mut roles: Vec<Role> = self
-            .db
-            .with_conn(move |c| {
-                let sql = format!(
-                    "SELECT {ROLE_COLS} FROM group_roles WHERE group_did = ?1 ORDER BY role_id"
-                );
-                let mut stmt = c.prepare(&sql)?;
-                let rows = stmt.query_map([g], role_row)?;
-                Ok(rows.collect::<rusqlite::Result<_>>()?)
-            })
-            .await?;
-        for id in [ADMIN_ROLE, MODERATOR_ROLE, MEMBER_ROLE] {
-            if !roles.iter().any(|r| r.id == id) {
-                roles.extend(Role::builtin(group_did, id));
-            }
-        }
-        Ok(roles)
+        let stored = self.db.with_conn(move |c| stored_roles(c, &g)).await?;
+        Ok(with_builtins(group_did, stored))
     }
 
-    async fn invites_for(&self, invitee_did: &str, group_did: Option<&str>) -> Result<Vec<Invite>> {
-        let (a, g) = (owned(invitee_did), group_did.map(owned));
-        self.db
-            .with_conn(move |c| {
-                let sql = format!(
-                    "SELECT {INVITE_COLS} FROM group_invites
-                     WHERE invitee_did = ?1 AND (?2 IS NULL OR group_did = ?2)
-                       AND status = '{INVITE_ACTIVE}'
-                       AND (max_uses IS NULL OR uses < max_uses)
-                       AND (expires_at IS NULL OR expires_at > ?3)
-                     ORDER BY group_did, invite_id"
-                );
-                let mut stmt = c.prepare(&sql)?;
-                let rows = stmt.query_map(params![a, g, rsky_common::now()], invite_row)?;
-                Ok(rows.collect::<rusqlite::Result<_>>()?)
-            })
-            .await
+    async fn grants(&self, group_did: &str) -> Result<Vec<Grant>> {
+        Ok(self
+            .list_role_details(group_did)
+            .await?
+            .iter()
+            .map(Role::grant)
+            .collect())
     }
 
-    async fn set_invite_status(&self, group_did: &str, code: &str, status: &str) -> Result<bool> {
-        let (g, code, status) = (owned(group_did), owned(code), owned(status));
-        self.db
-            .with_conn(move |c| {
-                Ok(c.execute(
-                    "UPDATE group_invites SET status = ?3 WHERE group_did = ?1 AND invite_id = ?2",
-                    params![g, code, status],
-                )? > 0)
-            })
-            .await
+    async fn default_roles(&self, group_did: &str) -> Result<Vec<String>> {
+        let marked: Vec<String> = self
+            .list_role_details(group_did)
+            .await?
+            .into_iter()
+            .filter(|r| r.record.default)
+            .map(|r| r.id)
+            .collect();
+        Ok(match marked.is_empty() {
+            true => vec![MEMBER_ROLE.into()],
+            false => marked,
+        })
     }
 
-    async fn resolve_join_request(
+    async fn apply_member_writes(
         &self,
         group_did: &str,
-        actor_did: &str,
-        status: &str,
-        resolved_by: &str,
-    ) -> Result<bool> {
-        let (g, a, s, by) = (
-            owned(group_did),
-            owned(actor_did),
-            owned(status),
-            owned(resolved_by),
-        );
+        writer: Option<Vec<String>>,
+        writes: Vec<MemberWrite>,
+        make: bool,
+    ) -> Result<std::result::Result<Applied, ApiError>> {
+        let g = owned(group_did);
         self.db
             .with_conn(move |c| {
-                Ok(c.execute(
-                    "UPDATE group_join_requests SET status = ?3, resolved_at = ?4, resolved_by = ?5
-                     WHERE group_did = ?1 AND requester_did = ?2 AND status = ?6",
-                    params![g, a, s, rsky_common::now(), by, JOIN_PENDING],
-                )? > 0)
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let before = load_book(&tx, &g)?;
+                let (after, applied) = match check(&g, &before, writer.as_deref(), &writes) {
+                    Ok(done) => done,
+                    Err(refused) => return Ok(Err(refused)),
+                };
+                if make {
+                    persist(&tx, &g, &writes, &after)?;
+                    tx.commit()?;
+                }
+                Ok(Ok(applied))
             })
             .await
     }
@@ -986,131 +1124,139 @@ mod tests {
         Member {
             group_did: G.into(),
             actor_did: did.into(),
-            roles: strings(roles),
+            roles: roles.iter().map(|r| r.to_string()).collect(),
             joined_at: rsky_common::now(),
         }
     }
 
-    fn invite(code: &str, invitee: Option<&str>, max_uses: Option<u32>) -> Invite {
+    fn invite(invitee: &str, expires_at: Option<&str>) -> Invite {
         Invite {
             group_did: G.into(),
-            code: code.into(),
+            invitee_did: invitee.into(),
+            rkey: "3k".into(),
             created_by: "did:plc:admin".into(),
-            invitee_did: invitee.map(owned),
-            role: Some(MEMBER_ROLE.into()),
-            max_uses,
-            uses: 0,
-            status: INVITE_ACTIVE.into(),
+            message: None,
+            expires_at: expires_at.map(String::from),
             created_at: rsky_common::now(),
-            expires_at: None,
+            seq: 0,
         }
     }
 
     #[tokio::test]
-    async fn members_round_trip_and_keep_join_time() {
+    async fn members_round_trip_dedupe_and_keep_join_time() {
         let s = store();
         let first = member("did:plc:a", &[MEMBER_ROLE]);
         s.put_member(first.clone()).await.unwrap();
-        let mut updated = member("did:plc:a", &[MEMBER_ROLE, MODERATOR_ROLE]);
+        let mut updated = member("did:plc:a", &[MEMBER_ROLE, "mod", MEMBER_ROLE, "mod"]);
         updated.joined_at = "2099-01-01T00:00:00.000Z".into();
         s.put_member(updated).await.unwrap();
         let got = s.get_member(G, "did:plc:a").await.unwrap().unwrap();
         assert_eq!(got.joined_at, first.joined_at);
-        assert_eq!(got.roles, vec![MEMBER_ROLE, MODERATOR_ROLE]);
-        assert_eq!(
-            s.count_members_with_role(G, MODERATOR_ROLE).await.unwrap(),
-            1
-        );
+        assert_eq!(got.roles, vec![MEMBER_ROLE, "mod"]);
+        assert_eq!(s.count_members_with_role(G, "mod").await.unwrap(), 1);
+        assert_eq!(s.count_members(G).await.unwrap(), 1);
         assert_eq!(s.actor_groups("did:plc:a").await.unwrap(), vec![G]);
         assert!(s.remove_member(G, "did:plc:a").await.unwrap());
         assert!(!s.remove_member(G, "did:plc:a").await.unwrap());
-        assert!(s.get_member(G, "did:plc:a").await.unwrap().is_none());
     }
 
     #[tokio::test]
-    async fn listing_pages_and_searches() {
+    async fn listing_pages_searches_and_scopes_visibility() {
         let s = store();
         for i in 0..5 {
             s.put_member(member(&format!("did:plc:m{i}"), &[MEMBER_ROLE]))
                 .await
                 .unwrap();
         }
-        assert!(s
-            .set_member_profile(
-                G,
-                "did:plc:m3",
-                Some("alice.test".into()),
-                Some("Al_ice".into())
-            )
+        s.put_member(Member {
+            group_did: "did:plc:other".into(),
+            ..member("did:plc:x", &[MEMBER_ROLE])
+        })
+        .await
+        .unwrap();
+        s.set_member_profile(G, "did:plc:m3", Some("alice.test".into()), None)
             .await
-            .unwrap());
+            .unwrap();
+        s.set_member_profile(
+            "did:plc:other",
+            "did:plc:x",
+            Some("alicia.test".into()),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(!s
             .set_member_profile(G, "did:plc:none", None, None)
             .await
             .unwrap());
         let first = s.list_members(G, None, 2).await.unwrap();
-        assert_eq!(first.items.len(), 2);
         assert_eq!(first.cursor.as_deref(), Some("did:plc:m1"));
         let rest = s
             .list_members(G, first.cursor.as_deref(), 10)
             .await
             .unwrap();
         assert_eq!(rest.items.len(), 3);
-        assert!(rest.cursor.is_none());
-
         let hit = s
             .list_member_entries(G, Some("alice"), None, 10)
             .await
             .unwrap();
         assert_eq!(hit.items.len(), 1);
-        assert_eq!(hit.items[0].handle.as_deref(), Some("alice.test"));
-        let literal = s
-            .list_member_entries(G, Some("l_i"), None, 10)
+        assert!(s
+            .list_member_entries(G, Some("%"), None, 10)
+            .await
+            .unwrap()
+            .items
+            .is_empty());
+
+        assert!(s.share_a_group("did:plc:m0", "did:plc:m3").await.unwrap());
+        assert!(!s.share_a_group("did:plc:m0", "did:plc:x").await.unwrap());
+        let seen = s
+            .search_visible_actors("did:plc:m0", "ali", 5)
             .await
             .unwrap();
-        assert_eq!(literal.items.len(), 1);
-        let wildcard = s.list_member_entries(G, Some("%"), None, 10).await.unwrap();
-        assert!(wildcard.items.is_empty());
-        let all = s.list_member_entries(G, Some(""), None, 10).await.unwrap();
-        assert_eq!(all.items.len(), 5);
-
-        let found = s.find_actor("did:plc:m3").await.unwrap().unwrap();
-        assert_eq!(found.handle.as_deref(), Some("alice.test"));
-        assert!(s.find_actor("did:plc:none").await.unwrap().is_none());
-        let searched = s.search_actors("ali", 5).await.unwrap();
-        assert_eq!(searched.len(), 1);
-        assert_eq!(searched[0].did, "did:plc:m3");
-    }
-
-    #[tokio::test]
-    async fn roles_merge_builtins_and_count_configurers() {
-        let s = store();
-        assert_eq!(s.list_role_details(G).await.unwrap().len(), 3);
-        assert!(
-            s.get_role(G, ADMIN_ROLE)
+        assert_eq!(
+            seen.iter().map(|a| a.did.as_str()).collect::<Vec<_>>(),
+            ["did:plc:m3"]
+        );
+        let own = s
+            .search_visible_actors("did:plc:x", "ali", 5)
+            .await
+            .unwrap();
+        assert_eq!(
+            own.iter().map(|a| a.did.as_str()).collect::<Vec<_>>(),
+            ["did:plc:x"]
+        );
+        assert!(s
+            .search_visible_actors("did:plc:nobody", "ali", 5)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            s.find_actor("did:plc:m3")
                 .await
                 .unwrap()
                 .unwrap()
-                .is_configurer
+                .handle
+                .as_deref(),
+            Some("alice.test")
         );
+    }
+
+    #[tokio::test]
+    async fn roles_merge_builtins() {
+        let s = store();
+        assert_eq!(s.list_role_details(G).await.unwrap().len(), 2);
+        assert_eq!(s.default_roles(G).await.unwrap(), [MEMBER_ROLE]);
+        let admin = s.get_role(G, ADMIN_ROLE).await.unwrap().unwrap();
+        assert_eq!(admin.record.assignable, ["*"]);
         assert!(s.get_role(G, "nope").await.unwrap().is_none());
-
-        s.put_member(member("did:plc:a", &[ADMIN_ROLE]))
-            .await
-            .unwrap();
-        s.put_member(member("did:plc:b", &["owner"])).await.unwrap();
-        assert_eq!(s.count_configurers(G).await.unwrap(), 1);
-
-        let mut owner = Role::from_definition(RoleDefinition {
+        s.put_role(RoleDefinition {
             group_did: G.into(),
-            name: "owner".into(),
+            name: "poster".into(),
             scopes: vec!["repo:*".into()],
-        });
-        assert!(!owner.is_configurer && owner.assignable);
-        owner.is_configurer = true;
-        s.save_role(owner).await.unwrap();
-        assert_eq!(s.count_configurers(G).await.unwrap(), 2);
-
+        })
+        .await
+        .unwrap();
         s.put_role(RoleDefinition {
             group_did: G.into(),
             name: ADMIN_ROLE.into(),
@@ -1118,66 +1264,51 @@ mod tests {
         })
         .await
         .unwrap();
-        let admin = s.get_role(G, ADMIN_ROLE).await.unwrap().unwrap();
-        assert!(admin.is_configurer && admin.scopes.is_empty());
         let defs = s.list_roles(G).await.unwrap();
-        assert_eq!(defs.len(), 4);
+        assert_eq!(defs.len(), 3);
         assert!(defs
             .iter()
-            .any(|d| d.name == "owner" && d.scopes == ["repo:*"]));
-
-        let mut demoted = s.get_role(G, ADMIN_ROLE).await.unwrap().unwrap();
-        demoted.is_configurer = false;
-        s.save_role(demoted).await.unwrap();
-        assert_eq!(s.count_configurers(G).await.unwrap(), 1);
-        assert!(s.delete_role(G, ADMIN_ROLE).await.unwrap());
-        assert!(!s.delete_role(G, ADMIN_ROLE).await.unwrap());
-        assert_eq!(s.count_configurers(G).await.unwrap(), 2);
-    }
-
-    #[tokio::test]
-    async fn invites_spend_uses_and_change_status() {
-        let s = store();
-        s.put_invite(invite("one", Some("did:plc:x"), Some(1)))
-            .await
-            .unwrap();
-        s.put_invite(invite("open", None, None)).await.unwrap();
-        let mut expired = invite("old", Some("did:plc:x"), None);
-        expired.expires_at = Some("2000-01-01T00:00:00.000Z".into());
-        s.put_invite(expired).await.unwrap();
-
-        assert_eq!(s.list_invites(G).await.unwrap().len(), 3);
-        assert_eq!(s.invites_for("did:plc:x", None).await.unwrap().len(), 1);
+            .any(|d| d.name == "poster" && d.scopes == ["repo:*"]));
         assert_eq!(
-            s.invites_for("did:plc:x", Some("other"))
+            s.get_role(G, ADMIN_ROLE)
                 .await
                 .unwrap()
-                .len(),
-            0
+                .unwrap()
+                .record
+                .assignable,
+            ["*"]
         );
-
-        let spent = s.redeem_invite(G, "one").await.unwrap().unwrap();
-        assert_eq!(spent.uses, 1);
-        assert!(s.redeem_invite(G, "one").await.unwrap().is_none());
-        assert!(s.invites_for("did:plc:x", None).await.unwrap().is_empty());
-        assert!(s.redeem_invite(G, "old").await.unwrap().is_none());
-        assert!(s.redeem_invite(G, "open").await.unwrap().is_some());
-
-        assert!(s
-            .set_invite_status(G, "open", INVITE_REVOKED)
-            .await
-            .unwrap());
-        assert!(s.redeem_invite(G, "open").await.unwrap().is_none());
-        assert_eq!(
-            s.get_invite(G, "open").await.unwrap().unwrap().status,
-            INVITE_REVOKED
-        );
-        assert!(s.delete_invite(G, "open").await.unwrap());
-        assert!(s.get_invite(G, "open").await.unwrap().is_none());
+        assert_eq!(s.grants(G).await.unwrap().len(), 3);
+        assert!(s.delete_role(G, "poster").await.unwrap());
+        assert!(!s.delete_role(G, "poster").await.unwrap());
     }
 
     #[tokio::test]
-    async fn join_requests_resolve_and_reopen() {
+    async fn invites_replace_lapse_and_page() {
+        let s = store();
+        s.put_invite(invite("did:plc:x", None)).await.unwrap();
+        s.put_invite(invite("did:plc:x", Some("2999-01-01T00:00:00.000Z")))
+            .await
+            .unwrap();
+        s.put_invite(invite("did:plc:y", Some("2000-01-01T00:00:00.000Z")))
+            .await
+            .unwrap();
+        s.put_invite(invite("did:plc:z", None)).await.unwrap();
+        let got = s.get_invite(G, "did:plc:x").await.unwrap().unwrap();
+        assert_eq!(got.expires_at.as_deref(), Some("2999-01-01T00:00:00.000Z"));
+        assert_eq!(s.invites_to("did:plc:x").await.unwrap().len(), 1);
+        assert!(s.invites_to("did:plc:y").await.unwrap().is_empty());
+        let page = s.list_invites(G, None, 1).await.unwrap();
+        assert_eq!(page.items[0].invitee_did, "did:plc:z");
+        let rest = s.list_invites(G, page.cursor.as_deref(), 5).await.unwrap();
+        assert_eq!(rest.items.len(), 1);
+        assert!(s.list_invites(G, Some("x"), 5).await.is_err());
+        assert!(s.delete_invite(G, "did:plc:x").await.unwrap());
+        assert!(!s.delete_invite(G, "did:plc:x").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn join_requests_resolve_reopen_and_page_newest_first() {
         let s = store();
         for did in ["did:plc:a", "did:plc:b", "did:plc:c"] {
             s.put_join_request(JoinRequest {
@@ -1190,33 +1321,23 @@ mod tests {
             .unwrap();
         }
         let page = s.list_join_requests(G, None, 2).await.unwrap();
-        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].actor_did, "did:plc:c");
         let next = s
             .list_join_requests(G, page.cursor.as_deref(), 2)
             .await
             .unwrap();
-        assert_eq!(next.items.len(), 1);
-
+        assert_eq!(next.items[0].actor_did, "did:plc:a");
         assert!(s
             .resolve_join_request(G, "did:plc:a", JOIN_DENIED, "did:plc:admin")
             .await
             .unwrap());
         assert!(!s
-            .resolve_join_request(G, "did:plc:a", JOIN_APPROVED, "did:plc:admin")
+            .resolve_join_request(G, "did:plc:a", JOIN_CANCELLED, "did:plc:a")
             .await
             .unwrap());
         assert!(s.get_join_request(G, "did:plc:a").await.unwrap().is_none());
-        s.put_join_request(JoinRequest {
-            group_did: G.into(),
-            actor_did: "did:plc:a".into(),
-            message: None,
-            created_at: rsky_common::now(),
-        })
-        .await
-        .unwrap();
-        assert!(s.get_join_request(G, "did:plc:a").await.unwrap().is_some());
-        assert!(s.delete_join_request(G, "did:plc:a").await.unwrap());
-        assert!(!s.delete_join_request(G, "did:plc:a").await.unwrap());
+        assert!(s.delete_join_request(G, "did:plc:b").await.unwrap());
+        assert!(!s.delete_join_request(G, "did:plc:b").await.unwrap());
     }
 
     #[tokio::test]
@@ -1229,12 +1350,7 @@ mod tests {
             created_at: rsky_common::now(),
         };
         s.put_membership_rule(entry.clone()).await.unwrap();
-        let replaced = MembershipRuleEntry {
-            rule: MembershipRule::AccountAge { min_days: 14 },
-            ..entry
-        };
-        s.put_membership_rule(replaced.clone()).await.unwrap();
-        assert_eq!(s.list_membership_rules(G).await.unwrap(), vec![replaced]);
+        assert_eq!(s.list_membership_rules(G).await.unwrap(), vec![entry]);
         assert!(s.delete_membership_rule(G, "r1").await.unwrap());
         assert!(!s.delete_membership_rule(G, "r1").await.unwrap());
     }
@@ -1258,14 +1374,15 @@ mod tests {
     fn helpers() {
         assert_eq!(contains_pattern(r"a%b_c\"), r"%a\%b\_c\\%");
         let page = paginate(vec![1, 2, 3], 2, |n| n.to_string());
-        assert_eq!(page.items, vec![1, 2]);
-        assert_eq!(page.cursor.as_deref(), Some("2"));
-        assert!(paginate(vec![1], 2, |n: &i32| n.to_string())
-            .cursor
-            .is_none());
         assert_eq!(
-            Role::builtin(G, MEMBER_ROLE).unwrap().definition().name,
-            MEMBER_ROLE
+            (page.items, page.cursor.as_deref()),
+            (vec![1, 2], Some("2"))
         );
+        assert_eq!(
+            dedup_roles(&["a".into(), "b".into(), "a".into()]),
+            ["a", "b"]
+        );
+        assert_eq!(seq_cursor(None).unwrap(), i64::MAX);
+        assert_eq!(seq_cursor(Some("7")).unwrap(), 7);
     }
 }

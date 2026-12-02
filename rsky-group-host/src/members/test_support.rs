@@ -259,13 +259,60 @@ impl Fixture {
     }
 
     pub async fn member(&self, did: &str, roles: &[&str]) {
+        self.member_of(G, did, roles).await;
+    }
+
+    pub async fn member_of(&self, group: &str, did: &str, roles: &[&str]) {
         self.stores
             .membership
             .put_member(Member {
-                group_did: G.into(),
+                group_did: group.into(),
                 actor_did: did.into(),
                 roles: roles.iter().map(|r| r.to_string()).collect(),
                 joined_at: rsky_common::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Stores a role record in `G`, unchecked.
+    pub async fn role(&self, key: &str, scopes: &[&str], assignable: &[&str]) {
+        let write = crate::members::writes::MemberWrite::PutRole {
+            key: key.into(),
+            record: rsky_lexicon::org::atgrp::membership::RoleRecord {
+                display_name: key.into(),
+                scopes: scopes.iter().map(|s| s.to_string()).collect(),
+                assignable: assignable.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            },
+        };
+        self.stores
+            .membership
+            .apply_member_writes(G, None, vec![write], true)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A `moderator` role as `org.atgrp.authModerate` grants it, able to
+    /// assign `member`.
+    pub async fn moderator_role(&self) {
+        self.role(
+            "moderator",
+            &["include:org.atgrp.authModerate"],
+            &["member"],
+        )
+        .await;
+    }
+
+    pub async fn ask(&self, did: &str) {
+        self.stores
+            .membership
+            .put_join_request(crate::store::membership::JoinRequest {
+                group_did: G.into(),
+                actor_did: did.into(),
+                message: None,
+                created_at: rsky_common::now(),
             })
             .await
             .unwrap();

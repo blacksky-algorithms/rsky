@@ -1,167 +1,235 @@
-//! Rules every membership and role change keeps: the group always has a
-//! member able to configure it, stewards assign only the roles they may,
-//! and no one hands out a scope or permission they do not hold.
+//! What keeps the members space whole, as pure checks over its records:
+//! someone always configures the group, a writer gives or takes only the
+//! roles theirs may assign, and grants no scope theirs do not hold.
 
-use crate::error::{GroupHostError, Result};
-use crate::policy::{held_roles, is_configurer, roles_hold_scope, roles_permit};
-use crate::state::AppState;
-use crate::store::membership::Role;
+use super::{ApiError, ApiResult};
+use crate::policy::{
+    actions_for, actions_of, assignable, assigns, covers, held_scopes, Grant, EVERY_ROLE,
+};
+use std::collections::BTreeMap;
 
-/// The acting steward's roles; `NotMember` if they hold none.
-pub async fn actor_roles(state: &AppState, group_did: &str, actor_did: &str) -> Result<Vec<Role>> {
-    held_roles(state.membership_store.as_ref(), group_did, actor_did)
-        .await?
-        .ok_or_else(|| GroupHostError::NotMember(actor_did.to_string()))
+/// Whether anyone in `members` holds a role that configures the group.
+pub fn runs(roles: &BTreeMap<String, Grant>, members: &BTreeMap<String, Vec<String>>) -> bool {
+    members.values().flatten().any(|r| {
+        roles
+            .get(r)
+            .is_some_and(|g| actions_of(&g.scopes).contains("group.configure"))
+    })
 }
 
-/// Fails with `LastConfigurer` if `target_did` is a configurer and no other
-/// member is.
-pub async fn ensure_not_last_configurer(
-    state: &AppState,
-    group_did: &str,
-    target_did: &str,
-) -> Result<()> {
-    let Some(roles) = held_roles(state.membership_store.as_ref(), group_did, target_did).await?
-    else {
-        return Ok(());
-    };
-    if is_configurer(&roles) && state.membership_store.count_configurers(group_did).await? <= 1 {
-        return Err(GroupHostError::LastConfigurer);
-    }
-    Ok(())
+pub fn last_configurer() -> ApiError {
+    ApiError::bad(
+        "LastConfigurer",
+        "nobody would be left who can run this group: give that to someone else first",
+    )
 }
 
-/// Fails with `Forbidden` unless `actor` may assign or revoke `role`: a
-/// configurer may assign any role, other stewards only assignable roles
-/// that do not configure the group.
-pub fn ensure_assignable(actor: &[Role], role: &Role) -> Result<()> {
-    if is_configurer(actor) || (role.assignable && !role.is_configurer) {
-        return Ok(());
-    }
-    Err(GroupHostError::Forbidden(format!(
-        "role {} is not assignable by the caller",
-        role.id
-    )))
+/// Who writes, as the group: their roles and the group's grants, as they
+/// were before the writes.
+pub struct Writer<'a> {
+    pub group: &'a str,
+    pub roles: &'a [String],
+    pub grants: &'a [Grant],
 }
 
-/// Fails with `ScopeNotHeld` naming the first of `scopes` `actor` does not hold.
-pub fn ensure_scopes_held(actor: &[Role], scopes: &[String]) -> Result<()> {
-    if is_configurer(actor) {
-        return Ok(());
+impl Writer<'_> {
+    /// Refuses unless the writer's roles grant `action`.
+    pub fn holds(&self, action: &str) -> ApiResult<()> {
+        match actions_for(self.grants, self.roles).contains(action) {
+            true => Ok(()),
+            false => Err(ApiError::forbidden(format!("missing {action}"))),
+        }
     }
-    match scopes.iter().find(|s| !roles_hold_scope(actor, s)) {
-        Some(missing) => Err(GroupHostError::ScopeNotHeld(missing.clone())),
-        None => Ok(()),
-    }
-}
 
-/// Fails with `Forbidden` naming the first of `permissions` `actor` lacks.
-pub fn ensure_permissions_held(actor: &[Role], permissions: &[String]) -> Result<()> {
-    match permissions.iter().find(|p| !roles_permit(actor, p)) {
-        Some(missing) => Err(GroupHostError::Forbidden(format!(
-            "caller does not hold permission {missing}"
-        ))),
-        None => Ok(()),
+    /// Refuses `changed` unless the writer's grants for `action` may give
+    /// or take each.
+    pub fn may_give<'a>(
+        &self,
+        changed: impl IntoIterator<Item = &'a String>,
+        action: &str,
+    ) -> ApiResult<()> {
+        let mine = assignable(self.grants, self.roles, Some(action));
+        let blocked: Vec<&String> = changed.into_iter().filter(|r| !assigns(&mine, r)).collect();
+        if !blocked.is_empty() {
+            return Err(ApiError::bad(
+                "NotAssignable",
+                format!("not yours to give or take: {blocked:?}"),
+            ));
+        }
+        Ok(())
     }
-}
 
-/// Everything `ensure_assignable` and `ensure_scopes_held` ask of granting
-/// `role`.
-pub fn ensure_may_grant(actor: &[Role], role: &Role) -> Result<()> {
-    ensure_assignable(actor, role)?;
-    ensure_scopes_held(actor, &role.scopes)
+    /// Refuses a write of the role `key`, its grant `was` before and `now`
+    /// after, that changes the grant of a role the writer may not assign
+    /// unless the batch makes it (`new`), adds a scope their roles do not
+    /// hold, or lets the role assign one they may not. The roles it lets
+    /// the role assign anew.
+    pub fn role(
+        &self,
+        key: &str,
+        was: Option<&Grant>,
+        now: Option<&Grant>,
+        new: bool,
+    ) -> ApiResult<Vec<String>> {
+        let none = Grant {
+            role: key.into(),
+            scopes: Vec::new(),
+            assignable: Vec::new(),
+        };
+        let (before, after) = (was.unwrap_or(&none), now.unwrap_or(&none));
+        if (&before.scopes, &before.assignable) == (&after.scopes, &after.assignable) {
+            return Ok(Vec::new());
+        }
+        let union = assignable(self.grants, self.roles, None);
+        if !new && !assigns(&union, key) {
+            return Err(ApiError::bad(
+                "NotAssignable",
+                format!("not yours to change: {key}'s grant"),
+            ));
+        }
+        let held = held_scopes(self.grants, self.roles);
+        for scope in after.scopes.iter().filter(|s| !before.scopes.contains(s)) {
+            if !held.iter().any(|h| covers(h, scope)) {
+                return Err(ApiError::bad(
+                    "ScopeNotHeld",
+                    format!("your roles do not hold {scope}, to give it"),
+                ));
+            }
+        }
+        let listed: Vec<&String> = after
+            .assignable
+            .iter()
+            .filter(|r| !before.assignable.contains(r))
+            .collect();
+        let mine = |r: &&String| match r.as_str() {
+            EVERY_ROLE => union.contains(EVERY_ROLE),
+            _ => assigns(&union, r),
+        };
+        if let Some(r) = listed.iter().find(|r| !mine(r)) {
+            return Err(ApiError::bad(
+                "NotAssignable",
+                format!("not yours to give: {r}"),
+            ));
+        }
+        Ok(listed
+            .into_iter()
+            .filter(|r| *r != EVERY_ROLE)
+            .cloned()
+            .collect())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::members::test_support::{Fixture, G};
-    use crate::store::membership::{ADMIN_ROLE, MEMBER_ROLE, MODERATOR_ROLE};
+    use crate::policy::{scope_of, Grant};
 
-    fn role(id: &str, scopes: &[&str], assignable: bool, is_configurer: bool) -> Role {
-        Role {
-            group_did: G.into(),
-            id: id.into(),
-            name: id.into(),
-            permissions: vec!["members.manage".into()],
+    fn grant(role: &str, scopes: &[&str], assignable: &[&str]) -> Grant {
+        Grant {
+            role: role.into(),
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
-            assignable,
-            is_configurer,
-            created_at: String::new(),
+            assignable: assignable.iter().map(|s| s.to_string()).collect(),
         }
     }
 
-    #[test]
-    fn assignable_rules() {
-        let admin = [role(ADMIN_ROLE, &[], false, true)];
-        let steward = [role("steward", &["repo:app.bsky.*"], true, false)];
-        let locked = role("locked", &[], false, false);
-        let owner = role("owner", &[], true, true);
-        let open = role("open", &[], true, false);
-        assert!(ensure_assignable(&admin, &locked).is_ok());
-        assert!(ensure_assignable(&admin, &owner).is_ok());
-        assert!(ensure_assignable(&steward, &open).is_ok());
-        assert!(matches!(
-            ensure_assignable(&steward, &locked),
-            Err(GroupHostError::Forbidden(_))
-        ));
-        assert!(matches!(
-            ensure_assignable(&steward, &owner),
-            Err(GroupHostError::Forbidden(_))
-        ));
+    fn admit() -> String {
+        scope_of("admit").unwrap()
     }
 
     #[test]
-    fn scope_and_permission_rules() {
-        let admin = [role(ADMIN_ROLE, &[], false, true)];
-        let steward = [role("steward", &["repo:app.bsky.*"], true, false)];
-        let wide = vec!["repo:*".to_string()];
-        let narrow = vec!["repo:app.bsky.feed.post".to_string()];
-        assert!(ensure_scopes_held(&admin, &wide).is_ok());
-        assert!(ensure_scopes_held(&steward, &narrow).is_ok());
-        assert!(matches!(
-            ensure_scopes_held(&steward, &wide),
-            Err(GroupHostError::ScopeNotHeld(s)) if s == "repo:*"
-        ));
-        assert!(ensure_permissions_held(&steward, &["members.manage".into()]).is_ok());
-        assert!(matches!(
-            ensure_permissions_held(&steward, &["roles.manage".into()]),
-            Err(GroupHostError::Forbidden(_))
-        ));
-        let grant = role("grant", &["repo:*"], true, false);
-        assert!(matches!(
-            ensure_may_grant(&steward, &grant),
-            Err(GroupHostError::ScopeNotHeld(_))
-        ));
-        assert!(ensure_may_grant(&admin, &grant).is_ok());
+    fn runs_needs_a_configuring_holder() {
+        let roles = BTreeMap::from([
+            (
+                "admin".to_string(),
+                grant("admin", &["include:org.atgrp.authManageGroup"], &["*"]),
+            ),
+            ("member".to_string(), grant("member", &[], &[])),
+        ]);
+        let mut members = BTreeMap::from([("did:plc:a".to_string(), vec!["member".to_string()])]);
+        assert!(!runs(&roles, &members));
+        members.insert("did:plc:b".into(), vec!["admin".into()]);
+        assert!(runs(&roles, &members));
+        assert_eq!(last_configurer().error, "LastConfigurer");
     }
 
-    #[tokio::test]
-    async fn last_configurer_is_kept() {
-        let f = Fixture::new().await;
-        f.member("did:plc:a1", &[ADMIN_ROLE, MEMBER_ROLE]).await;
-        f.member("did:plc:mod", &[MODERATOR_ROLE]).await;
-        assert!(matches!(
-            ensure_not_last_configurer(&f.state, G, "did:plc:a1").await,
-            Err(GroupHostError::LastConfigurer)
-        ));
-        ensure_not_last_configurer(&f.state, G, "did:plc:mod")
-            .await
-            .unwrap();
-        ensure_not_last_configurer(&f.state, G, "did:plc:nobody")
-            .await
-            .unwrap();
-        f.member("did:plc:a2", &[ADMIN_ROLE]).await;
-        ensure_not_last_configurer(&f.state, G, "did:plc:a1")
-            .await
-            .unwrap();
-        assert!(matches!(
-            actor_roles(&f.state, G, "did:plc:nobody").await,
-            Err(GroupHostError::NotMember(_))
-        ));
+    #[test]
+    fn assignability_follows_the_action() {
+        let grants = [
+            grant(
+                "steward",
+                &[&admit(), "repo:app.bsky.*"],
+                &["member", "poster"],
+            ),
+            grant("member", &[], &[]),
+        ];
+        let roles = ["steward".to_string()];
+        let w = Writer {
+            group: "did:plc:g",
+            roles: &roles,
+            grants: &grants,
+        };
+        w.holds("admit").unwrap();
+        assert_eq!(w.holds("eject").unwrap_err().error, "Forbidden");
+        w.may_give(&["member".to_string()], "admit").unwrap();
         assert_eq!(
-            actor_roles(&f.state, G, "did:plc:mod").await.unwrap()[0].id,
-            MODERATOR_ROLE
+            w.may_give(&["admin".to_string()], "admit")
+                .unwrap_err()
+                .error,
+            "NotAssignable"
         );
+        assert_eq!(
+            w.may_give(&["member".to_string()], "eject")
+                .unwrap_err()
+                .error,
+            "NotAssignable"
+        );
+    }
+
+    #[test]
+    fn role_changes_stay_within_what_the_writer_holds() {
+        let grants = [grant("steward", &["repo:app.bsky.*"], &["poster"])];
+        let roles = ["steward".to_string()];
+        let w = Writer {
+            group: "did:plc:g",
+            roles: &roles,
+            grants: &grants,
+        };
+        let narrow = grant("poster", &["repo:app.bsky.feed.post"], &[]);
+        assert!(w
+            .role("poster", None, Some(&narrow), false)
+            .unwrap()
+            .is_empty());
+        let wide = grant("poster", &["repo:*"], &[]);
+        assert_eq!(
+            w.role("poster", None, Some(&wide), true).unwrap_err().error,
+            "ScopeNotHeld"
+        );
+        let evil = grant("poster", &["repo:app.bskyevil"], &[]);
+        assert_eq!(
+            w.role("poster", None, Some(&evil), true).unwrap_err().error,
+            "ScopeNotHeld"
+        );
+        assert_eq!(
+            w.role("other", None, Some(&narrow), false)
+                .unwrap_err()
+                .error,
+            "NotAssignable"
+        );
+        let gives_all = grant("new", &[], &["*"]);
+        assert_eq!(
+            w.role("new", None, Some(&gives_all), true)
+                .unwrap_err()
+                .error,
+            "NotAssignable"
+        );
+        let gives_poster = grant("new", &[], &["poster"]);
+        assert_eq!(
+            w.role("new", None, Some(&gives_poster), true).unwrap(),
+            ["poster"]
+        );
+        assert!(w
+            .role("same", Some(&narrow), Some(&narrow), false)
+            .unwrap()
+            .is_empty());
     }
 }
