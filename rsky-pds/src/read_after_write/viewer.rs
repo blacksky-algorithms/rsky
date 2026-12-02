@@ -40,6 +40,7 @@ use rsky_lexicon::app::bsky::embed::record_with_media::{
 use rsky_lexicon::app::bsky::embed::{record, EmbedViews, Embeds, MediaUnion, MediaViewUnion};
 use rsky_lexicon::app::bsky::feed::{GeneratorView, Post, PostView};
 use rsky_lexicon::app::bsky::graph::ListView;
+use rsky_lexicon::com::atproto::repo::Blob;
 use rsky_repo::types::Ids;
 use rsky_syntax::aturi::AtUri;
 use rsky_syntax::handle::INVALID_HANDLE;
@@ -120,6 +121,10 @@ impl LocalViewer {
         self.images.build(&pattern, &self.did, &cid)
     }
 
+    fn blob_url(&self, pattern: &str, blob: &Blob) -> Option<String> {
+        self.images.build_for(pattern, &self.did, blob)
+    }
+
     pub async fn service_auth_headers(&self, did: &str, lxm: &str) -> Result<HeaderMap> {
         // the token is signed by this viewer's actor key, so it can only be
         // issued on that actor's behalf
@@ -169,9 +174,7 @@ impl LocalViewer {
                     },
                     avatar: match record {
                         Some(record) => match record.avatar {
-                            Some(avatar) => avatar.r#ref.map(|r#ref| {
-                                self.get_image_url("avatar".to_string(), r#ref.to_string())
-                            }),
+                            Some(avatar) => self.blob_url("avatar", &avatar),
                             None => None,
                         },
                         None => None,
@@ -219,12 +222,8 @@ impl LocalViewer {
     /// Refresh the author of a feed item from a pending profile write, touching
     /// only the two keys that write can change.
     pub fn overlay_profile_basic(&self, item: &mut Value, record: &Profile) {
-        let avatar = record.avatar.as_ref().and_then(|avatar| {
-            avatar
-                .r#ref
-                .as_ref()
-                .map(|r#ref| self.get_image_url("avatar".to_string(), r#ref.to_string()))
-        });
+        let avatar = record.avatar.as_ref();
+        let avatar = avatar.and_then(|avatar| self.blob_url("avatar", avatar));
         feed_json::overlay_author(item, record.display_name.as_deref(), avatar.as_deref());
     }
 
@@ -287,14 +286,12 @@ impl LocalViewer {
                     .images
                     .into_iter()
                     .map(|img| ViewImage {
-                        thumb: self.get_image_url(
-                            "feed_thumbnail".to_string(),
-                            img.image.r#ref.unwrap().to_string(),
-                        ),
-                        fullsize: self.get_image_url(
-                            "feed_fullsize".to_string(),
-                            img.image.r#ref.unwrap().to_string(),
-                        ),
+                        thumb: self
+                            .blob_url("feed_thumbnail", &img.image)
+                            .unwrap_or_default(),
+                        fullsize: self
+                            .blob_url("feed_fullsize", &img.image)
+                            .unwrap_or_default(),
                         alt: img.alt,
                         aspect_ratio: img.aspect_ratio,
                     })
@@ -315,10 +312,7 @@ impl LocalViewer {
                         description,
                         thumb: match thumb {
                             None => None,
-                            Some(thumb) => Some(self.get_image_url(
-                                "feed_thumbnail".to_string(),
-                                thumb.r#ref.unwrap().to_string(),
-                            )),
+                            Some(thumb) => self.blob_url("feed_thumbnail", &thumb),
                         },
                     },
                 }))
@@ -457,9 +451,7 @@ impl LocalViewer {
             display_name: record.display_name,
             avatar: match record.avatar {
                 None => None,
-                Some(avatar) => avatar
-                    .r#ref
-                    .map(|r#ref| self.get_image_url("avatar".to_string(), r#ref.to_string())),
+                Some(avatar) => self.blob_url("avatar", &avatar),
             },
             associated,
             viewer,
@@ -560,9 +552,7 @@ impl LocalViewer {
             avatar,
             banner: match record.banner {
                 None => None,
-                Some(record_banner) => record_banner
-                    .r#ref
-                    .map(|r#ref| self.get_image_url("banner".to_string(), r#ref.to_string())),
+                Some(record_banner) => self.blob_url("banner", &record_banner),
             },
             followers_count,
             follows_count,

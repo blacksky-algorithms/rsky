@@ -58,12 +58,10 @@ impl Profiles {
         };
         let name = serde_ipld_dagcbor::from_slice::<NameOf>(&content);
         let avatar = serde_ipld_dagcbor::from_slice::<AvatarOf>(&content);
-        // A blob written before blob refs existed names its content by `cid`.
         let avatar = avatar.ok().and_then(|profile| profile.avatar);
-        let cid = avatar.and_then(|blob| blob.r#ref.map(|cid| cid.to_string()).or(blob.cid));
         Ok(Shown {
             name: name.ok().and_then(|profile| profile.display_name),
-            picture: cid.map(|cid| self.images.build("avatar", did, &cid)),
+            picture: avatar.and_then(|blob| self.images.build_for("avatar", did, &blob)),
         })
     }
 }
@@ -139,8 +137,9 @@ mod tests {
         assert_eq!(shown.shown(DID).await, Shown::default());
 
         // A store that cannot be read does not fail the lookup either.
-        let location = actor_store.get_location(DID).unwrap().db_location;
-        std::fs::write(location, b"not a database").unwrap();
+        let location = actor_store.get_location(DID).unwrap();
+        std::fs::remove_dir_all(&location.directory).unwrap();
+        std::fs::create_dir_all(&location.db_location).unwrap();
         let unread = profiles(store(dir.path()).await);
         assert_eq!(unread.shown(DID).await, Shown::default());
     }

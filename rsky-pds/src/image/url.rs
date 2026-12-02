@@ -1,7 +1,14 @@
 //! Where the images an account's records name are served from.
 
 use crate::read_after_write::util::nodejs_format;
+use rsky_lexicon::com::atproto::repo::Blob;
 use rsky_repo::types::Ids;
+
+/// The CID a blob names: its `ref`, or `cid` on one written before blob refs existed.
+pub fn blob_cid(blob: &Blob) -> Option<String> {
+    let cid = blob.r#ref.map(|cid| cid.to_string());
+    cid.or_else(|| blob.cid.clone())
+}
 
 /// Builds an image's URL: on the AppView's CDN when it has a pattern, otherwise the blob as
 /// this server serves it.
@@ -26,6 +33,11 @@ impl ImageUrlBuilder {
             pds_hostname,
             cdn_url_pattern,
         }
+    }
+
+    /// The URL of an image blob, when the blob names its content.
+    pub fn build_for(&self, pattern: &str, did: &str, blob: &Blob) -> Option<String> {
+        blob_cid(blob).map(|cid| self.build(pattern, did, &cid))
     }
 
     pub fn build(&self, pattern: &str, did: &str, cid: &str) -> String {
@@ -65,6 +77,26 @@ mod tests {
         }
         assert_eq!(nodejs_format("%s/%s", &[&"only"]), "only/%s");
         let fixed = images(Some("https://cdn.test/one.jpeg"));
+
+        // A blob is named by its ref, or by the cid one from before blob refs carries.
+        let cid = "bafkreibjfgx2gprinfvicegelk5kosd6y2frmqpqzwqkg7usac74l3t2v4";
+        let mut blob = Blob {
+            r#type: None,
+            r#ref: None,
+            cid: Some("bafkreilegacy".to_owned()),
+            mime_type: "image/jpeg".to_owned(),
+            size: None,
+            original: None,
+        };
+        assert_eq!(blob_cid(&blob).as_deref(), Some("bafkreilegacy"));
+        assert_eq!(
+            fixed.build_for("avatar", "did:plc:alice", &blob).as_deref(),
+            Some("https://cdn.test/one.jpeg")
+        );
+        blob.r#ref = Some(cid.parse().unwrap());
+        assert_eq!(blob_cid(&blob).as_deref(), Some(cid));
+        (blob.r#ref, blob.cid) = (None, None);
+        assert_eq!(fixed.build_for("avatar", "did:plc:alice", &blob), None);
         assert_eq!(
             fixed.build("avatar", "did:plc:alice", "bafkreicid"),
             "https://cdn.test/one.jpeg"

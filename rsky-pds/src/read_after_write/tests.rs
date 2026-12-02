@@ -320,6 +320,25 @@ async fn profile_munge_overlays_record_fields_and_counts_local_posts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn profile_munge_shows_an_avatar_written_before_blob_refs() {
+    let (_dir, viewer) = test_viewer().await;
+    let mut record = profile_record("New Name", "new bio");
+    record.avatar = Some(Blob {
+        r#type: None,
+        r#ref: None,
+        cid: Some("bafkreilegacy".to_owned()),
+        mime_type: "image/jpeg".to_owned(),
+        size: None,
+        original: None,
+    });
+    let local = local_records(Some(profile_descript(record)), vec![]);
+    let munged = get_profile_munge(viewer, detailed_view(TEST_DID), local, TEST_DID.to_owned())
+        .await
+        .unwrap();
+    assert!(munged.avatar.expect("avatar url").contains("bafkreilegacy"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn profile_munge_clears_fields_missing_from_local_record() {
     let (_dir, viewer) = test_viewer().await;
     let mut original = detailed_view(TEST_DID);
