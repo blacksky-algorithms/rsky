@@ -6,7 +6,9 @@ use crate::apis::com::atproto::space::host::parse_policy;
 use crate::apis::com::atproto::space::kem::ensure_kem_key_published;
 use crate::apis::com::atproto::space::publish::reconcile_published;
 use crate::apis::com::atproto::space::repo_not_found;
-use crate::apis::com::atproto::space::{require_manage, space_def_error, valid_key_part};
+use crate::apis::com::atproto::space::{
+    internal_error, require_manage, space_def_error, valid_key_part,
+};
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
 use crate::config::ServerConfig;
@@ -50,7 +52,7 @@ pub async fn space_create_space(
     let skey = match skey {
         Some(skey) if valid_key_part(&skey, 512) => skey,
         Some(skey) => return Err(ApiError::InvalidRequest(format!("invalid skey: {skey}"))),
-        None => TID::next_str(None).map_err(|_| ApiError::RuntimeError)?,
+        None => TID::next_str(None).map_err(internal_error("skey generation"))?,
     };
     let space = SpaceId::new(did.clone(), space_type.clone(), skey.clone());
     require_manage(&credentials, &did, &space, ManageOp::Create)?;

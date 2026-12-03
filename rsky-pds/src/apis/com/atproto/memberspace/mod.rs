@@ -54,9 +54,7 @@ pub async fn index_membership(
     member: &str,
     joined: bool,
 ) {
-    if !actor_store.exists(member).await.unwrap_or(false) {
-        return;
-    }
+    // A member hosted elsewhere has no store here.
     let Ok(member_reader) = actor_store
         .read(
             member.to_string(),
@@ -71,7 +69,25 @@ pub async fn index_membership(
     } else {
         member_reader.space.remove_joined(&space.uri()).await
     };
-    if let Err(error) = result {
-        tracing::warn!(%error, joined, "failed to index membership on the member's store");
+    warn_unindexed(result, joined);
+}
+
+/// Indexing is best effort: the member list has already changed.
+fn warn_unindexed(result: anyhow::Result<()>, joined: bool) -> bool {
+    let Err(error) = result else {
+        return false;
+    };
+    tracing::warn!(%error, joined, "failed to index membership on the member's store");
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_failed_index_is_warned_about() {
+        assert!(!warn_unindexed(Ok(()), true));
+        assert!(warn_unindexed(Err(anyhow::anyhow!("disk full")), false));
     }
 }

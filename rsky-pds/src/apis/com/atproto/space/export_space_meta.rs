@@ -2,7 +2,9 @@ use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::SpacePolicy;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::repo_not_found;
-use crate::apis::com::atproto::space::{parse_space_uri, require_read_self, space_def_error};
+use crate::apis::com::atproto::space::{
+    internal_error, parse_space_uri, require_read_self, space_def_error,
+};
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
 use rocket::http::Header;
@@ -49,7 +51,7 @@ pub async fn space_export_space_meta(
     let mut pairs: Vec<(String, Vec<u8>)> = vec![(
         "policy".to_string(),
         Drisl::from_json(&serde_json::to_value(&def.policy).expect("policy serializes"))
-            .map_err(|_| ApiError::RuntimeError)?
+            .map_err(internal_error("space-meta encoding"))?
             .encode_to_vec(),
     )];
     if let SpacePolicy::Memberspace(_) = def.policy {
@@ -69,7 +71,7 @@ pub async fn space_export_space_meta(
                         "read": row.read,
                         "write": row.write,
                     }))
-                    .map_err(|_| ApiError::RuntimeError)?
+                    .map_err(internal_error("space-meta encoding"))?
                     .encode_to_vec(),
                 ));
             }
@@ -121,7 +123,7 @@ pub async fn space_export_space_meta(
         "ver": 1,
         "space": space_id.display_uri(),
     }))
-    .map_err(|_| ApiError::RuntimeError)?;
+    .map_err(internal_error("space-meta encoding"))?;
     Ok(OctetResponder(
         encode_star_as(
             match space_id.form {
