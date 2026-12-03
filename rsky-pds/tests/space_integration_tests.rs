@@ -878,6 +878,67 @@ async fn a_space_is_addressed_by_its_at_space_uri() {
     assert_eq!(status, Status::BadRequest);
 }
 
+/// putRecord and applyWrites answer record URIs in the form the caller used,
+/// like createRecord. createSpace is given no space URI, so it answers both:
+/// the alpha `uri`, for alpha clients, and the beta `space` the reference
+/// lexicon defines (`com.atproto.space.createSpace`, format `space-ref`).
+#[tokio::test]
+#[ignore = "beta: putRecord, applyWrites and createSpace answer only the alpha form"]
+async fn writes_and_create_space_answer_the_beta_form() {
+    let s = setup().await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.putRecord",
+        &s.author_token,
+        json!({
+            "space": beta, "repo": AUTHOR_DID, "collection": COLLECTION,
+            "rkey": "3kbetaput", "record": {"text": "put"}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        body["uri"],
+        format!("{beta}/{AUTHOR_DID}/{COLLECTION}/3kbetaput")
+    );
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.applyWrites",
+        &s.author_token,
+        json!({
+            "space": beta, "repo": AUTHOR_DID,
+            "writes": [{"action": "create", "collection": COLLECTION,
+                        "rkey": "3kbetabatch", "value": {"text": "batch"}}]
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        body["results"][0]["uri"],
+        format!("{beta}/{AUTHOR_DID}/{COLLECTION}/3kbetabatch")
+    );
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": "second", "policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        body["uri"],
+        format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/second")
+    );
+    assert_eq!(
+        body["space"],
+        format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/second")
+    );
+}
+
 #[tokio::test]
 async fn record_write_and_read_flow() {
     let s = setup().await;
