@@ -2867,7 +2867,6 @@ const WRITER_NULL_DID: &str = "did:plc:writernulleeeeeeeeeeeeee";
 /// listWriters reads the same after a migration. The alpha form exports as
 /// before (`rev`, `data`).
 #[tokio::test]
-#[ignore = "beta: space meta archives have only the alpha writer fields"]
 async fn space_meta_round_trips_in_the_beta_form() {
     use rsky_space::star::{decode_star, Drisl};
     let s = setup().await;

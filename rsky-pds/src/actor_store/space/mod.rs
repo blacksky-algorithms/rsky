@@ -203,6 +203,17 @@ pub struct SpaceWriterRow {
     pub space_rev: String,
 }
 
+/// A writer read from a space meta archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedWriter {
+    pub did: String,
+    /// The writer's repo revision (`repoRev` in the 0016 beta, `rev` before).
+    pub rev: String,
+    pub hash: Option<String>,
+    /// Its space revision, when the archive carries one (`spaceRev`).
+    pub space_rev: Option<String>,
+}
+
 /// Where an accepted writer-set update sits in the space's sequence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriterAdvance {
@@ -914,11 +925,16 @@ impl SpaceStore {
     /// `importSpaceMeta` archive, in one transaction (reference `manager.ts`
     /// `importSpaceMeta`): a failure partway leaves the space as it was. A
     /// deleted space is not brought back.
+    ///
+    /// A writer that comes with its space revision (the 0016 beta archive's
+    /// `spaceRev`) keeps it, so listWriters reads the same after a migration;
+    /// the others take the next revisions after them, as an accepted update
+    /// would.
     pub async fn import_meta(
         &self,
         def: SpaceDefRow,
         members: Vec<(String, bool, bool)>,
-        writers: Vec<(String, String, Option<String>)>,
+        writers: Vec<ImportedWriter>,
     ) -> Result<()> {
         self.ensure_json_policies().await?;
         self.ensure_sequenced_writer_set().await?;
@@ -963,8 +979,27 @@ impl SpaceStore {
                     "DELETE FROM space_writer WHERE space_uri = ?1",
                     params![def.space_uri],
                 )?;
-                for (did, rev, hash) in &writers {
-                    upsert_writer_row(tx, &def.space_uri, did, rev, hash.clone())?;
+                for writer in writers.iter().filter(|w| w.space_rev.is_some()) {
+                    tx.execute(
+                        "INSERT INTO space_writer (space_uri, did, rev, hash, space_rev) \
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            def.space_uri,
+                            writer.did,
+                            writer.rev,
+                            writer.hash,
+                            writer.space_rev
+                        ],
+                    )?;
+                }
+                for writer in writers.iter().filter(|w| w.space_rev.is_none()) {
+                    upsert_writer_row(
+                        tx,
+                        &def.space_uri,
+                        &writer.did,
+                        &writer.rev,
+                        writer.hash.clone(),
+                    )?;
                 }
                 Ok(())
             })

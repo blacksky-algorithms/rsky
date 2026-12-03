@@ -1,5 +1,5 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
-use crate::actor_store::space::{SpaceDefRow, SpacePolicy};
+use crate::actor_store::space::{ImportedWriter, SpaceDefRow, SpacePolicy};
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::host::parse_policy;
 use crate::apis::com::atproto::space::{
@@ -49,7 +49,7 @@ pub async fn space_import_space_meta(
     // implements before the stored state is touched.
     let mut policy: Option<SpacePolicy> = None;
     let mut members: Vec<(String, bool, bool)> = Vec::new();
-    let mut writers: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut writers: Vec<ImportedWriter> = Vec::new();
     for (key, value) in &archive.pairs {
         let mut pos = 0;
         let decoded = Drisl::decode(value, &mut pos)
@@ -81,17 +81,40 @@ pub async fn space_import_space_meta(
                     "malformed writer key: {key}"
                 )));
             }
-            let Some(rev) = value_json["rev"].as_str() else {
+            // The 0016 beta names the repo revision `repoRev` and adds the
+            // writer's `spaceRev`; the alpha named it `rev`.
+            let Some(rev) = value_json["repoRev"]
+                .as_str()
+                .or_else(|| value_json["rev"].as_str())
+            else {
                 return Err(ApiError::InvalidRequest(format!(
                     "malformed writer value: {key}"
                 )));
+            };
+            let space_rev = match &value_json["spaceRev"] {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(space_rev)
+                    if rsky_syntax::tid::is_valid_tid(space_rev.as_str()) =>
+                {
+                    Some(space_rev.clone())
+                }
+                _ => {
+                    return Err(ApiError::InvalidRequest(format!(
+                        "malformed writer spaceRev: {key}"
+                    )))
+                }
             };
             let hash = match decoded.get("data") {
                 Some(Drisl::Bytes(bytes)) => Some(hex::encode(bytes)),
                 Some(Drisl::Str(hash)) => Some(hash.clone()),
                 _ => None,
             };
-            writers.push((writer.to_string(), rev.to_string(), hash));
+            writers.push(ImportedWriter {
+                did: writer.to_string(),
+                rev: rev.to_string(),
+                hash,
+                space_rev,
+            });
         } else {
             return Err(ApiError::BadRequest(
                 "UnsupportedPolicy".to_string(),

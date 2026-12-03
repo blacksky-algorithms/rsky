@@ -6,7 +6,8 @@ use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
 use rocket::http::Header;
 use rocket::{Responder, State};
-use rsky_space::star::{encode_star, Drisl, PROFILE_SPACE_META};
+use rsky_space::space_id::UriForm;
+use rsky_space::star::{encode_star_as, Drisl, StarFraming, PROFILE_SPACE_META};
 use serde_json::json;
 
 #[derive(Responder)]
@@ -95,24 +96,40 @@ pub async fn space_export_space_meta(
                     .map(|h| Drisl::Str(h.to_string()))
                     .unwrap_or(Drisl::Null)
             });
-        pairs.push((
-            format!("writer/{}", writer.did),
-            Drisl::Map(vec![
+        // The 0016 beta carries what listWriters needs after a migration:
+        // `repoRev`, `data` and `spaceRev`. The alpha carried `rev` and `data`.
+        let entry = match space_id.form {
+            UriForm::Beta => vec![
+                ("repoRev".to_string(), Drisl::Str(writer.rev)),
+                ("data".to_string(), data),
+                ("spaceRev".to_string(), Drisl::Str(writer.space_rev)),
+            ],
+            UriForm::Alpha => vec![
                 ("rev".to_string(), Drisl::Str(writer.rev)),
                 ("data".to_string(), data),
-            ])
-            .encode_to_vec(),
+            ],
+        };
+        pairs.push((
+            format!("writer/{}", writer.did),
+            Drisl::Map(entry).encode_to_vec(),
         ));
     }
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     let metadata = Drisl::from_json(&json!({
         "$type": PROFILE_SPACE_META,
         "ver": 1,
-        "space": space_id.uri(),
+        "space": space_id.display_uri(),
     }))
     .map_err(|_| ApiError::RuntimeError)?;
     Ok(OctetResponder(
-        encode_star(&metadata, &pairs),
+        encode_star_as(
+            match space_id.form {
+                UriForm::Beta => StarFraming::Framed,
+                UriForm::Alpha => StarFraming::Unframed,
+            },
+            &metadata,
+            &pairs,
+        ),
         Header::new("content-type", "application/octet-stream"),
     ))
 }
