@@ -3300,6 +3300,30 @@ async fn delete_space_notifies_remote_writers() {
         .upsert_writer(&s.space, "did:plc:remotewriterxyz", "3krev", None)
         .await
         .unwrap();
+    // and one whose host cannot be found, which is skipped
+    reader
+        .space
+        .upsert_writer(&s.space, "did:web:nowhere.invalid", "3krev", None)
+        .await
+        .unwrap();
+    // two syncers registered at the host level each get the notice once
+    for endpoint in [
+        "https://b.sync.example.invalid",
+        "https://a.sync.example.invalid",
+    ] {
+        reader
+            .space
+            .register_host_notify(
+                &s.space,
+                &rsky_pds::actor_store::space::Subscriber {
+                    endpoint: endpoint.to_string(),
+                    service: None,
+                },
+                "2999-01-01T00:00:00.000Z",
+            )
+            .await
+            .unwrap();
+    }
 
     let (status, _) = post_json(
         &s.client,
