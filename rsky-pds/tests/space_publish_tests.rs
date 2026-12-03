@@ -197,3 +197,118 @@ async fn put_members_and_remove_members_keep_the_published_records_in_sync() {
     assert_eq!(status, Status::Ok, "{body}");
     assert_eq!(member_records(&client, &token).await, vec![]);
 }
+
+/// The published records in the account's repo in the space, of
+/// `collection`, as `(rkey, value)`.
+async fn records(client: &Client, token: &str, collection: &str) -> Vec<(String, Value)> {
+    let response = client
+        .get(format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={DID}&collection={collection}",
+            space_uri()
+        ))
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .dispatch()
+        .await;
+    let body: Value = response.into_json().await.unwrap_or(Value::Null);
+    body["records"]
+        .as_array()
+        .map(|records| {
+            records
+                .iter()
+                .map(|r| (r["rkey"].as_str().unwrap().to_string(), r["value"].clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The policy record follows `publishPolicy`: published, rewritten in place
+/// when the policy changes, and taken down when the flag goes off. A member
+/// record is rewritten in place when the member's access changes. The
+/// authority, even on its own member list, is never published as a member.
+/// The authority cannot write the managed collections directly.
+#[tokio::test]
+async fn published_records_are_rewritten_in_place_and_taken_down() {
+    const POLICY_COLLECTION: &str = "com.atproto.space.policy";
+    let (_dir, client, token) = setup(json!({
+        "$type": "com.atproto.memberspace.policy",
+        "publishPolicy": true,
+    }))
+    .await;
+    let policy = records(&client, &token, POLICY_COLLECTION).await;
+    assert_eq!(policy.len(), 1);
+    assert_eq!(policy[0].1["policy"]["publicRead"], Value::Null);
+
+    // Rewritten in place.
+    update_space(
+        &client,
+        &token,
+        json!({"$type": "com.atproto.memberspace.policy", "publishPolicy": true, "publicRead": true}),
+    )
+    .await;
+    let policy = records(&client, &token, POLICY_COLLECTION).await;
+    assert_eq!(policy.len(), 1);
+    assert_eq!(policy[0].1["policy"]["publicRead"], true);
+
+    // The authority on its own member list, and a member, before members
+    // are published.
+    for did in [DID, MEMBER] {
+        let (status, body) = post_json(
+            &client,
+            "/xrpc/com.atproto.memberspace.putMember",
+            &token,
+            json!({"space": space_uri(), "did": did, "read": true, "write": false}),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+    }
+    // publishMembers on, publishPolicy off: the policy record comes down,
+    // and only the member is published.
+    update_space(
+        &client,
+        &token,
+        json!({"$type": "com.atproto.memberspace.policy", "publishMembers": true}),
+    )
+    .await;
+    assert_eq!(records(&client, &token, POLICY_COLLECTION).await, vec![]);
+    assert_eq!(
+        member_records(&client, &token).await,
+        vec![(
+            MEMBER.to_string(),
+            json!({"$type": MEMBER_COLLECTION, "read": true, "write": false}),
+        )]
+    );
+
+    // The member's access changes: the record is rewritten in place.
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.memberspace.putMember",
+        &token,
+        json!({"space": space_uri(), "did": MEMBER, "read": true, "write": true}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        member_records(&client, &token).await,
+        vec![(
+            MEMBER.to_string(),
+            json!({"$type": MEMBER_COLLECTION, "read": true, "write": true}),
+        )]
+    );
+
+    // The authority cannot write a managed record itself.
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.createRecord",
+        &token,
+        json!({
+            "space": space_uri(),
+            "repo": DID,
+            "collection": MEMBER_COLLECTION,
+            "rkey": "did:plc:forged",
+            "record": {"$type": MEMBER_COLLECTION, "read": true, "write": true}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRequest", "{body}");
+}

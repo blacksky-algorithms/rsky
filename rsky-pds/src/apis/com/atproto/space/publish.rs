@@ -291,10 +291,6 @@ pub async fn reconcile_published(
         writes,
     )
     .await
-    .map_err(|error| {
-        tracing::warn!(%error, "failed to publish space records");
-        error
-    })
 }
 
 /// `putMember`/`putMembers` keep the published member records in sync, all
@@ -340,10 +336,6 @@ pub async fn publish_members(
         writes,
     )
     .await
-    .map_err(|error| {
-        tracing::warn!(%error, "failed to publish member records");
-        error
-    })
 }
 
 /// `removeMember`/`removeMembers` drop the published member records, in one
@@ -391,10 +383,6 @@ pub async fn unpublish_members(
         writes,
     )
     .await
-    .map_err(|error| {
-        tracing::warn!(%error, "failed to unpublish member records");
-        error
-    })
 }
 
 /// A memberspace's member DID list (for `dropped_members` on a policy change).
