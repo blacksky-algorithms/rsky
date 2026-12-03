@@ -873,6 +873,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
                 com::atproto::server::reset_password::reset_password,
                 com::atproto::server::revoke_app_password::revoke_app_password,
                 com::atproto::server::update_email::update_email,
+                com::atproto::server::reserve_kem_key::reserve_kem_key,
                 com::atproto::server::reserve_signing_key::reserve_signing_key,
                 com::atproto::memberspace::list_members::memberspace_list_members,
                 com::atproto::memberspace::put_member::memberspace_put_member,

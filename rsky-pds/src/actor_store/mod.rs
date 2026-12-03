@@ -933,6 +933,30 @@ impl ActorStore {
         Ok(key_did)
     }
 
+    /// `reserveKemKey`: a P-256 key kept beside the signing-key reservations,
+    /// under `{did}.kem` when a DID is given (so asking again answers the
+    /// same key) or else under the key's own did:key. Answers its did:key.
+    pub async fn reserve_kem_key(&self, did: Option<&str>) -> Result<String> {
+        let location = match did {
+            Some(did) => {
+                assert_safe_path_part(did)?;
+                let location = self.reserved_key_dir.join(format!("{did}.kem"));
+                if let Some(key) = read_kem_key(&location).await? {
+                    return crate::kem::kem_did_key(&key);
+                }
+                Some(location)
+            }
+            None => None,
+        };
+        // Bound first: a `thread_rng` temporary held across an await would make the future `!Send`.
+        let key = p256::SecretKey::random(&mut rand::thread_rng());
+        let key_did = crate::kem::kem_did_key(&key)?;
+        let location = location.unwrap_or_else(|| self.reserved_key_dir.join(&key_did));
+        tokio::fs::create_dir_all(&self.reserved_key_dir).await?;
+        atomic_write_key(&location, &key.to_bytes()).await?;
+        Ok(key_did)
+    }
+
     pub async fn get_reserved_keypair(&self, signing_key_or_did: &str) -> Result<Option<Keypair>> {
         assert_safe_path_part(signing_key_or_did)?;
         load_key(&self.reserved_key_dir.join(signing_key_or_did)).await

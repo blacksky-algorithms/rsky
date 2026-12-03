@@ -24,7 +24,6 @@ async fn reserve(client: &Client, path: &str, body: Value) -> (Status, Value) {
 /// asked for, and not the DID's signing-key reservation. A reservation
 /// without a DID is a fresh key.
 #[tokio::test]
-#[ignore = "beta: reserveKemKey"]
 async fn reserve_kem_key_reserves_a_p256_key_per_did() {
     const KEM: &str = "/xrpc/com.atproto.server.reserveKemKey";
     let (_dir, client) = common::get_client().await;
