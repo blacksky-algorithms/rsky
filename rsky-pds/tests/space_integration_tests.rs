@@ -1870,6 +1870,82 @@ async fn get_space_answers_only_the_authority_s_session() {
     }
 }
 
+/// The 0016 beta's notifyRepoUpdate (proposal §Write notifications): a repo
+/// host tells the space host that one of its accounts' repos advanced, with
+/// service auth from that account. The writer set advances as for the
+/// alpha's notifyWrite, an older revision is ignored, a revision too far in
+/// the future is `FutureRev`, and a token from another account is refused.
+#[tokio::test]
+#[ignore = "beta: notifyRepoUpdate is not served yet"]
+async fn notify_repo_update_advances_the_writer_set() {
+    use rsky_common::tid::TID;
+    const LXM: &str = "com.atproto.space.notifyRepoUpdate";
+    let s = setup().await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let member_keypair = actor_keypair(&s.client, MEMBER_DID).await;
+    let notify = |issuer: &'static str, rev: String| {
+        let (client, keypair, beta) = (&s.client, &member_keypair, &beta);
+        async move {
+            let token = mint_space_service_token(keypair, issuer, AUTHOR_DID, LXM).unwrap();
+            post_json(
+                client,
+                "/xrpc/com.atproto.space.notifyRepoUpdate",
+                &token,
+                json!({
+                    "space": beta,
+                    "repo": MEMBER_DID,
+                    "repoRev": rev,
+                    "data": {"$bytes": "q83vEjRWeJCrze8SNFZ4kKvN7xI0VniQq83vEjRWeJA"}
+                }),
+            )
+            .await
+        }
+    };
+    let now_micros = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as usize
+    };
+    let writer_rev = || async {
+        let (status, body) = get_json(
+            &s.client,
+            &format!("/xrpc/com.atproto.space.listRepos?space={}", s.space),
+            &s.author_token,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        body["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|repo| repo["did"] == MEMBER_DID)
+            .map(|repo| repo["repoRev"].as_str().unwrap().to_string())
+    };
+
+    let rev = TID::from_time(now_micros(), 0).to_string();
+    let (status, body) = notify(MEMBER_DID, rev.clone()).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(writer_rev().await, Some(rev.clone()));
+
+    // An older revision is ignored.
+    let older = TID::from_time(now_micros() - 60_000_000, 0).to_string();
+    let (status, body) = notify(MEMBER_DID, older).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(writer_rev().await, Some(rev.clone()));
+
+    // A revision a day ahead is too far in the future.
+    let future = TID::from_time(now_micros() + 86_400_000_000, 0).to_string();
+    let (status, body) = notify(MEMBER_DID, future).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "FutureRev", "{body}");
+    assert_eq!(writer_rev().await, Some(rev));
+
+    // Only the repo's own account may report it.
+    let (status, _) = notify(AUTHOR_DID, TID::from_time(now_micros(), 0).to_string()).await;
+    assert_ne!(status, Status::Ok);
+}
+
 #[tokio::test]
 async fn host_methods_and_notifications() {
     let s = setup().await;
