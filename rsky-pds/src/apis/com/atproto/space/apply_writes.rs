@@ -136,7 +136,7 @@ pub async fn space_apply_writes(
         .results
         .iter()
         .map(|result| {
-            let uri = space_id.record_uri(&did, &result.collection, &result.rkey);
+            let uri = space_id.display_record_uri(&did, &result.collection, &result.rkey);
             match (&result.cid, &result.prev) {
                 (Some(cid), None) => ApplyWritesResult::Create(CreateResult {
                     uri,

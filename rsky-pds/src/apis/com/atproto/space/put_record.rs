@@ -112,7 +112,7 @@ pub async fn space_put_record(
     .await?;
     let cid = commit.results[0].cid.clone().expect("put has a cid");
     Ok(Json(PutRecordOutput {
-        uri: space_id.record_uri(&did, &collection, &rkey),
+        uri: space_id.display_record_uri(&did, &collection, &rkey),
         cid,
         commit: Some(commit_meta(&commit)),
     }))

@@ -883,7 +883,6 @@ async fn a_space_is_addressed_by_its_at_space_uri() {
 /// the alpha `uri`, for alpha clients, and the beta `space` the reference
 /// lexicon defines (`com.atproto.space.createSpace`, format `space-ref`).
 #[tokio::test]
-#[ignore = "beta: putRecord, applyWrites and createSpace answer only the alpha form"]
 async fn writes_and_create_space_answer_the_beta_form() {
     let s = setup().await;
     let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");

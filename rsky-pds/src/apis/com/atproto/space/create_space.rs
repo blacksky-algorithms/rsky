@@ -96,5 +96,8 @@ pub async fn space_create_space(
         Vec::new(),
     )
     .await?;
-    Ok(Json(CreateSpaceOutput { uri: space.uri() }))
+    Ok(Json(CreateSpaceOutput {
+        uri: space.uri(),
+        space: space.space_ref(),
+    }))
 }

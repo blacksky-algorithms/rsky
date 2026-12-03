@@ -222,7 +222,11 @@ pub struct CreateSpaceInput {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateSpaceOutput {
+    /// The space in the alpha form, `at://{did}/space/{type}/{skey}`.
     pub uri: String,
+    /// The space in the 0016 beta form, `at:space/{did}/{type}/{skey}`
+    /// (the reference lexicon's only output field).
+    pub space: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
