@@ -345,3 +345,43 @@ async fn registered_syncers_are_told_of_updates_and_of_their_lapse() {
         "com.atproto.space.notifySpaceUpdate#spaceDeleted"
     );
 }
+
+/// A removal from the writer set reaches registered syncers as a
+/// `repoRemoved` (proposal §The sync boundary).
+#[tokio::test]
+#[ignore = "beta: writer removals are not sequenced or sent to syncers"]
+async fn registered_syncers_are_told_of_a_removed_writer() {
+    let (_dir, client, token) = setup_with_token().await;
+    let server = syncer(true).await;
+    let (status, body) = authorize(
+        &client,
+        json!({"endpoint": server.uri(), "token": "token-one"}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    create_post(&client, &token, "3kwritten").await;
+    let written = space_updates(&server, 1).await;
+    assert_eq!(written.len(), 1, "{written:?}");
+
+    let response = client
+        .post("/xrpc/com.atproto.space.removeWriter")
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .body(json!({"space": space(), "repo": DID}).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let updates = space_updates(&server, 2).await;
+    assert_eq!(updates.len(), 2, "{updates:?}");
+    let update = &updates[1]["update"];
+    assert_eq!(
+        update["$type"], "com.atproto.space.defs#repoRemoved",
+        "{update}"
+    );
+    assert_eq!(update["repo"], DID);
+    assert_eq!(update["prevSpaceRev"], written[0]["update"]["spaceRev"]);
+    assert!(
+        update["spaceRev"].as_str() > update["prevSpaceRev"].as_str(),
+        "{update}"
+    );
+}

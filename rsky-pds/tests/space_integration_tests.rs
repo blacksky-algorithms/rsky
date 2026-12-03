@@ -1946,6 +1946,123 @@ async fn notify_repo_update_advances_the_writer_set() {
     assert_ne!(status, Status::Ok);
 }
 
+/// The 0016 beta's writer set (proposal §The sync boundary): listWriters
+/// gives each repo's latest state as a `repoWrite`, ordered by spaceRev, with
+/// a cursor; removeWriter (taking `repo`) is sequenced like a write, so
+/// listWriters then gives a `repoRemoved` at a later spaceRev, while the
+/// alpha's listRepos leaves the account out. An authorized write adds it back.
+#[tokio::test]
+#[ignore = "beta: listWriters is not served and removals are not sequenced"]
+async fn the_writer_set_lists_writes_and_sequenced_removals() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    create_post(&s, "3kauthorpost", "author").await;
+    let member_post = |rkey: &'static str| {
+        let s = &s;
+        async move {
+            let (status, body) = post_json(
+                &s.client,
+                "/xrpc/com.atproto.space.createRecord",
+                &s.member_token,
+                json!({"space": s.space, "repo": MEMBER_DID, "collection": COLLECTION, "rkey": rkey, "record": {"text": rkey}}),
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+        }
+    };
+    member_post("3kmemberpost").await;
+    let list = |query: String| {
+        let (s, credential) = (&s, &credential);
+        async move {
+            let (status, body) = get_json(
+                &s.client,
+                &format!("/xrpc/com.atproto.space.listWriters?{query}"),
+                credential,
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+            body
+        }
+    };
+
+    let body = list(format!("space={beta}")).await;
+    let repos = body["repos"].as_array().unwrap().clone();
+    assert_eq!(repos.len(), 2, "{body}");
+    for repo in &repos {
+        assert_eq!(repo["$type"], "com.atproto.space.defs#repoWrite", "{repo}");
+        assert!(
+            repo["repoRev"].is_string() && repo["data"].is_object(),
+            "{repo}"
+        );
+        assert!(repo.get("prevSpaceRev").is_none(), "{repo}");
+    }
+    assert!(repos[0]["spaceRev"].as_str() < repos[1]["spaceRev"].as_str());
+    assert_eq!(repos[1]["repo"], MEMBER_DID);
+    let member_rev = repos[1]["spaceRev"].as_str().unwrap().to_string();
+
+    // A page at a time.
+    let first = list(format!("space={beta}&limit=1")).await;
+    assert_eq!(first["repos"].as_array().unwrap().len(), 1);
+    let cursor = first["cursor"].as_str().unwrap();
+    let next = list(format!("space={beta}&cursor={cursor}")).await;
+    assert_eq!(next["repos"].as_array().unwrap().len(), 1);
+    assert_eq!(next["repos"][0]["repo"], MEMBER_DID);
+
+    // A removal is sequenced.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.removeWriter",
+        &s.author_token,
+        json!({"space": beta, "repo": MEMBER_DID}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let body = list(format!("space={beta}")).await;
+    let removed = body["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|repo| repo["repo"] == MEMBER_DID)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        removed["$type"], "com.atproto.space.defs#repoRemoved",
+        "{body}"
+    );
+    assert!(
+        removed["spaceRev"].as_str().unwrap() > member_rev.as_str(),
+        "{body}"
+    );
+    assert!(removed.get("repoRev").is_none(), "{removed}");
+    let (status, body) = get_json(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.listRepos?space={}", s.space),
+        &credential,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let listed: Vec<&str> = body["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|repo| repo["did"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, vec![AUTHOR_DID], "{body}");
+
+    // An authorized write adds the account back.
+    member_post("3kmemberagain").await;
+    let body = list(format!("space={beta}")).await;
+    let back = body["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|repo| repo["repo"] == MEMBER_DID)
+        .unwrap()
+        .clone();
+    assert_eq!(back["$type"], "com.atproto.space.defs#repoWrite", "{body}");
+}
+
 #[tokio::test]
 async fn host_methods_and_notifications() {
     let s = setup().await;
