@@ -55,6 +55,6 @@ pub async fn space_get_space(
     // `config` is for simplespace clients; see `GetSpaceOutput::config`.
     let config = policy_to_config(&policy);
     Ok(Json(
-        GetSpaceOutput::new(space_id.uri(), policy).with_legacy_config(config),
+        GetSpaceOutput::new(space_id.display_uri(), policy).with_legacy_config(config),
     ))
 }

@@ -112,7 +112,7 @@ pub async fn space_get_record(
 
     Ok(MacResponse::new(
         Json(GetRecordOutput {
-            uri: space_id.record_uri(&repo, &collection, &rkey),
+            uri: space_id.display_record_uri(&repo, &collection, &rkey),
             cid: Some(record.cid),
             value,
         }),

@@ -80,7 +80,7 @@ pub async fn space_create_record(
     .await?;
     let cid = commit.results[0].cid.clone().expect("create has a cid");
     Ok(Json(CreateRecordOutput {
-        uri: space_id.record_uri(&did, &collection, &rkey),
+        uri: space_id.display_record_uri(&did, &collection, &rkey),
         cid,
         commit: Some(commit_meta(&commit)),
     }))

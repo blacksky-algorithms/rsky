@@ -804,7 +804,6 @@ async fn signed_credential_presentation() {
 /// same space under the beta form, and each caller gets URIs back in the form
 /// it used, so alpha clients keep working.
 #[tokio::test]
-#[ignore = "beta: at:space/ URIs are not accepted yet"]
 async fn a_space_is_addressed_by_its_at_space_uri() {
     let s = setup().await;
     let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
@@ -837,7 +836,8 @@ async fn a_space_is_addressed_by_its_at_space_uri() {
         format!("{beta}/{AUTHOR_DID}/{COLLECTION}/3kbeta")
     );
 
-    // The record is in the same space, whichever form reads it.
+    // The record is in the same space, whichever form reads it, and getRecord
+    // answers its URI in the form the caller used.
     for (space, prefix) in [(&beta, "at:space/"), (&s.space, "at://")] {
         let (status, body) = get_json(
             &s.client,
@@ -850,9 +850,20 @@ async fn a_space_is_addressed_by_its_at_space_uri() {
         assert_eq!(status, Status::Ok, "{body}");
         let records = body["records"].as_array().unwrap();
         assert_eq!(records.len(), 1, "{body}");
-        let uri = records[0]["uri"].as_str().unwrap();
-        assert!(uri.starts_with(prefix), "{uri} answered to {space}");
         assert_eq!(records[0]["value"]["text"], "written with the beta uri");
+
+        let (status, body) = get_json(
+            &s.client,
+            &format!(
+                "/xrpc/com.atproto.space.getRecord?space={space}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kbeta"
+            ),
+            &s.author_token,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        let uri = body["uri"].as_str().unwrap();
+        assert_eq!(uri, format!("{space}/{AUTHOR_DID}/{COLLECTION}/3kbeta"));
+        assert!(uri.starts_with(prefix), "{uri} answered to {space}");
     }
 
     // A handle is not a space authority.
