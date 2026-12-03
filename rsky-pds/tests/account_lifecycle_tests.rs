@@ -111,6 +111,82 @@ fn publish_signing_key(client: &Client) {
     )));
 }
 
+/// The pages show the display name and avatar the account's own profile
+/// record gives.
+#[tokio::test]
+async fn the_pages_show_the_accounts_profile() {
+    let (_dir, client) = get_oauth_client().await;
+    create_active_account(&client).await;
+    let manager = sign_in(&client).await;
+    let home = "/account/u/foo.rsky.com";
+    let html = get(&client, home, &manager.cookie).await;
+    assert!(!html.into_string().await.unwrap().contains("getBlob"));
+
+    let session: serde_json::Value = client
+        .post("/xrpc/com.atproto.server.createSession")
+        .header(ContentType::JSON)
+        .body(json!({"identifier": "foo@example.com", "password": "password"}).to_string())
+        .dispatch()
+        .await
+        .into_json()
+        .await
+        .unwrap();
+    let token = format!("Bearer {}", session["accessJwt"].as_str().unwrap());
+    let authorization = || rocket::http::Header::new("Authorization", token.clone());
+    // a one-pixel PNG
+    let png: Vec<u8> = vec![
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let upload = client
+        .post("/xrpc/com.atproto.repo.uploadBlob")
+        .header(ContentType::PNG)
+        .header(authorization())
+        .body(png)
+        .dispatch()
+        .await;
+    assert_eq!(upload.status(), Status::Ok);
+    let blob: serde_json::Value = upload.into_json().await.unwrap();
+    let cid = blob["blob"]["ref"]["$link"].as_str().unwrap().to_owned();
+    let put = client
+        .post("/xrpc/com.atproto.repo.putRecord")
+        .header(ContentType::JSON)
+        .header(authorization())
+        .body(
+            json!({
+                "repo": TEST_DID,
+                "collection": "app.bsky.actor.profile",
+                "rkey": "self",
+                "record": {
+                    "$type": "app.bsky.actor.profile",
+                    "displayName": "Foo of Rsky",
+                    "avatar": blob["blob"],
+                },
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    assert_eq!(put.status(), Status::Ok);
+
+    let html = get(&client, home, &manager.cookie).await;
+    let html = html.into_string().await.unwrap();
+    let served = format!("/xrpc/com.atproto.sync.getBlob?did={TEST_DID}");
+    assert!(html.contains("<img src=\"https://"), "{html}");
+    assert!(html.contains(&served), "{html}");
+    assert!(html.contains(&cid), "{html}");
+
+    // the picker names the account as its profile does
+    let html = get(&client, "/account/sign-in", &manager.cookie).await;
+    let html = html.into_string().await.unwrap();
+    assert!(html.contains("Sign in as..."), "{html}");
+    assert!(html.contains("Foo of Rsky"), "{html}");
+    assert!(html.contains(&cid), "{html}");
+}
+
 #[tokio::test]
 async fn deactivate_then_reactivate_from_the_pages() {
     std::env::set_var("PDS_INVITE_REQUIRED", "false");

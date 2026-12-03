@@ -697,13 +697,19 @@ mod tests {
     fn account_card_view_from_account_info() {
         let info = rsky_oauth::store::AccountInfo {
             did: "did:plc:x".into(),
+            pds: "did:web:pds.test".into(),
+            deactivated: true,
+            locale: None,
             handle: Some("x.test".into()),
             email: None,
-            email_verified: false,
-            deactivated: true,
+            email_verified: None,
+            email_auth_factor: None,
+            name: Some("X".into()),
+            picture: None,
         };
         let view = AccountCardView::from_account(&info, true);
         assert_eq!(view.handle, "@x.test");
+        assert_eq!((view.name.as_str(), view.picture.as_str()), ("X", ""));
         assert!(view.login_required && view.deactivated);
         let info = rsky_oauth::store::AccountInfo {
             handle: None,

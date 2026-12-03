@@ -582,13 +582,6 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .expect("Failed to open lifecycle database");
 
     let background_queue = BackgroundQueue::default();
-    let shared_oauth_provider = oauth::SharedOAuthProvider::new(
-        account_db.clone(),
-        cfg.service.public_url.clone(),
-        cfg.service.did.clone(),
-        cfg.service.account_ui_sessions_since,
-    )
-    .await;
     let account_manager = AccountManager::new(account_db);
     let branding = ui::branding::Branding::from_env(&cfg.service.hostname)
         .expect("the branding environment must parse");
@@ -697,9 +690,15 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
             }
         }
     };
+    let images = image::url::ImageUrlBuilder::new(
+        cfg.service.hostname.clone(),
+        cfg.bsky_app_view
+            .as_ref()
+            .and_then(|bsky_app_view| bsky_app_view.cdn_url_pattern.clone()),
+    );
     let local_viewer = SharedLocalViewer {
         local_viewer: RwLock::new(LocalViewer::creator(LocalViewerCreatorParams {
-            pds_hostname: cfg.service.hostname.clone(),
+            images: images.clone(),
             appview_agent: cfg
                 .bsky_app_view
                 .as_ref()
@@ -708,10 +707,6 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
                 .bsky_app_view
                 .as_ref()
                 .map(|bsky_app_view| bsky_app_view.did.clone()),
-            appview_cdn_url_pattern: match cfg.bsky_app_view {
-                None => None,
-                Some(ref bsky_app_view) => bsky_app_view.cdn_url_pattern.clone(),
-            },
         })),
     };
     let repairs = repair::RepairStore::open(&cfg.service_db.repair_db_location)
@@ -732,6 +727,17 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .with_admission(admission.clone())
         .with_lock_dir(lock_dir)
         .with_read_only(read_only);
+    let shared_oauth_provider = oauth::SharedOAuthProvider::new(
+        account_manager::oauth_store::PdsOAuthStore::new(
+            account_manager.db.clone(),
+            cfg.service.did.clone(),
+            account_manager::profile::Profiles::new(actor_store.clone(), images),
+        ),
+        cfg.service.public_url.clone(),
+        cfg.service.did.clone(),
+        cfg.service.account_ui_sessions_since,
+    )
+    .await;
     if !read_only {
         let resumed = lifecycle::resume_deletions(&lifecycle::DeletionContext {
             lifecycle: &lifecycle,

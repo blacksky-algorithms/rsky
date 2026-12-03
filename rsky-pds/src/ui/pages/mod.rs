@@ -25,8 +25,8 @@ impl AccountCardView {
                 .clone()
                 .map(|h| format!("@{h}"))
                 .unwrap_or_else(|| account.did.clone()),
-            name: String::new(),
-            picture: String::new(),
+            name: account.name.clone().unwrap_or_default(),
+            picture: account.picture.clone().unwrap_or_default(),
             login_required,
             deactivated: account.deactivated,
         }

@@ -1516,10 +1516,15 @@ mod tests {
     fn account(did: &str, handle: &str, email: Option<&str>) -> AccountInfo {
         AccountInfo {
             did: did.to_string(),
+            pds: "did:web:pds.example.com".to_string(),
+            deactivated: false,
+            locale: None,
             handle: Some(handle.to_string()),
             email: email.map(String::from),
-            email_verified: false,
-            deactivated: false,
+            email_verified: email.map(|_| false),
+            email_auth_factor: None,
+            name: None,
+            picture: None,
         }
     }
 

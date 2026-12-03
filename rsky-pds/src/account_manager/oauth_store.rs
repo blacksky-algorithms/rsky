@@ -1,5 +1,6 @@
 use crate::account_manager::helpers::account::AvailabilityFlags;
 use crate::account_manager::helpers::{account, password};
+use crate::account_manager::profile::Profiles;
 use crate::db::sqlite::Db;
 use anyhow::Result;
 use rsky_common::time::from_str_to_micros;
@@ -13,14 +14,37 @@ use rusqlite::{params, OptionalExtension, Row};
 
 /// [`OAuthStore`] implementation over the PDS account database, mirroring
 /// the upstream `oauth-store.ts` semantics.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PdsOAuthStore {
     db: Db,
+    service_did: String,
+    profiles: Profiles,
 }
 
 impl PdsOAuthStore {
-    pub fn new(db: Db) -> Self {
-        Self { db }
+    pub fn new(db: Db, service_did: String, profiles: Profiles) -> Self {
+        Self {
+            db,
+            service_did,
+            profiles,
+        }
+    }
+
+    async fn account_info(&self, actor: account::ActorAccount) -> AccountInfo {
+        let shown = self.profiles.shown(&actor.did).await;
+        let email_verified = actor.email_confirmed_at.is_some();
+        AccountInfo {
+            did: actor.did,
+            pds: self.service_did.clone(),
+            deactivated: actor.deactivated_at.is_some(),
+            locale: None,
+            handle: actor.handle,
+            email_verified: actor.email.as_ref().map(|_| email_verified),
+            email: actor.email,
+            email_auth_factor: None,
+            name: shown.name,
+            picture: shown.picture,
+        }
     }
 }
 
@@ -48,16 +72,6 @@ fn to_json<T: serde::Serialize>(value: &T) -> Result<String, OAuthError> {
 
 fn from_json<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, OAuthError> {
     serde_json::from_str(json).map_err(server_error)
-}
-
-fn actor_to_account_info(actor: account::ActorAccount) -> AccountInfo {
-    AccountInfo {
-        did: actor.did,
-        handle: actor.handle,
-        email: actor.email,
-        email_verified: actor.email_confirmed_at.is_some(),
-        deactivated: actor.deactivated_at.is_some(),
-    }
 }
 
 fn device_session_changed() -> OAuthError {
@@ -592,7 +606,10 @@ impl OAuthStore for PdsOAuthStore {
             password::verify_account_password(&actor.did, &password_str.to_string(), &self.db)
                 .await
                 .map_err(server_error)?;
-        Ok(valid.then(|| actor_to_account_info(actor)))
+        Ok(match valid {
+            true => Some(self.account_info(actor).await),
+            false => None,
+        })
     }
 
     async fn get_account(&self, did: &str) -> Result<Option<AccountInfo>, OAuthError> {
@@ -606,7 +623,10 @@ impl OAuthStore for PdsOAuthStore {
         )
         .await
         .map_err(server_error)?;
-        Ok(found.map(actor_to_account_info))
+        Ok(match found {
+            Some(actor) => Some(self.account_info(actor).await),
+            None => None,
+        })
     }
 
     async fn create_device(&self, device_id: &str, data: &DeviceData) -> Result<(), OAuthError> {
@@ -939,6 +959,7 @@ mod tests {
     const NOW: u64 = 1_700_000_000;
     const DID: &str = "did:plc:oauthstoretest";
     const HANDLE: &str = "alice.test";
+    const SERVICE_DID: &str = "did:web:pds.test";
 
     async fn test_store() -> (tempfile::TempDir, PdsOAuthStore) {
         init_env();
@@ -963,7 +984,24 @@ mod tests {
             })
             .await
             .unwrap();
-        (dir, PdsOAuthStore::new(db))
+        let lifecycle =
+            crate::lifecycle::LifecycleStore::open(dir.path().join("rsky/lifecycle.sqlite"))
+                .await
+                .unwrap();
+        let actor_store = crate::actor_store::ActorStore::new(
+            &crate::config::ActorStoreConfig {
+                directory: dir.path().join("actors").to_str().unwrap().to_owned(),
+                cache_size: 10,
+            },
+            crate::background::BackgroundQueue::default(),
+            lifecycle,
+        );
+        let images = crate::image::url::ImageUrlBuilder::new("pds.test".to_owned(), None);
+        let profiles = Profiles::new(actor_store, images);
+        (
+            dir,
+            PdsOAuthStore::new(db, SERVICE_DID.to_owned(), profiles),
+        )
     }
 
     fn parameters() -> AuthorizationRequestParameters {
@@ -1216,7 +1254,7 @@ mod tests {
             .unwrap();
         assert_eq!(linked.account.did, DID);
         assert_eq!(linked.account.handle.as_deref(), Some(HANDLE));
-        assert!(!linked.account.email_verified);
+        assert_eq!(linked.account.email_verified, Some(false));
         assert_eq!(linked.device_id, "dev-1");
         assert_eq!(linked.device, updated);
         assert_eq!(linked.created_at, NOW);
@@ -1449,7 +1487,12 @@ mod tests {
             .unwrap();
         assert_eq!(by_handle.did, DID);
         assert!(!by_handle.deactivated);
-        assert!(!by_handle.email_verified);
+        assert_eq!(by_handle.pds, SERVICE_DID);
+        assert_eq!(by_handle.email_verified, Some(false));
+        assert_eq!(
+            (by_handle.locale, by_handle.email_auth_factor),
+            (None, None)
+        );
         let by_email = store
             .authenticate_account("ALICE@example.com", "password123")
             .await
@@ -1529,14 +1572,8 @@ mod tests {
     #[tokio::test]
     async fn email_verification_is_reported() {
         let (_dir, store) = test_store().await;
-        assert!(
-            !store
-                .get_account(DID)
-                .await
-                .unwrap()
-                .unwrap()
-                .email_verified
-        );
+        let account = store.get_account(DID).await.unwrap().unwrap();
+        assert_eq!(account.email_verified, Some(false));
         store
             .db
             .run(|conn| {
@@ -1548,13 +1585,16 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(
-            store
-                .get_account(DID)
-                .await
-                .unwrap()
-                .unwrap()
-                .email_verified
-        );
+        let account = store.get_account(DID).await.unwrap().unwrap();
+        assert_eq!(account.email_verified, Some(true));
+
+        // An actor without an email has nothing to verify.
+        store
+            .db
+            .run(|conn| Ok(conn.execute("DELETE FROM account", [])?))
+            .await
+            .unwrap();
+        let account = store.get_account(DID).await.unwrap().unwrap();
+        assert_eq!((account.email, account.email_verified), (None, None));
     }
 }

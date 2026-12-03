@@ -898,10 +898,15 @@ mod tests {
         );
         let account = AccountInfo {
             did: "did:plc:a".into(),
+            pds: "did:web:pds.test".into(),
+            deactivated: false,
+            locale: None,
             handle: None,
             email: None,
-            email_verified: false,
-            deactivated: false,
+            email_verified: None,
+            email_auth_factor: None,
+            name: None,
+            picture: None,
         };
         assert_eq!(account_id(&account), "did:plc:a");
         assert!(matches_filter("", &["anything"]));
