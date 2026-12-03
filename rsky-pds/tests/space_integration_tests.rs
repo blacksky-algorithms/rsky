@@ -2860,6 +2860,107 @@ const WRITER_BYTES_DID: &str = "did:plc:writerbytesccccccccccccc";
 const WRITER_STR_DID: &str = "did:plc:writerstrddddddddddddddd";
 const WRITER_NULL_DID: &str = "did:plc:writernulleeeeeeeeeeeeee";
 
+/// The 0016 beta's space meta archive (proposal §Space meta archive): asked
+/// for with an at:space/ space, the export is framed, names the space
+/// at:space/, and each writer entry carries `repoRev`, `data` and `spaceRev`.
+/// Imported on a fresh host, the writers keep their `spaceRev`, so
+/// listWriters reads the same after a migration. The alpha form exports as
+/// before (`rev`, `data`).
+#[tokio::test]
+#[ignore = "beta: space meta archives have only the alpha writer fields"]
+async fn space_meta_round_trips_in_the_beta_form() {
+    use rsky_space::star::{decode_star, Drisl};
+    let s = setup().await;
+    let reader = store_reader(&s.client, AUTHOR_DID).await;
+    let hex_hash = "ab".repeat(32);
+    reader
+        .space
+        .upsert_writer(
+            &s.space,
+            WRITER_BYTES_DID,
+            "3kwriterrev",
+            Some(hex_hash.clone()),
+        )
+        .await
+        .unwrap();
+    let space_rev = reader
+        .space
+        .list_writers(&s.space, 10, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.did == WRITER_BYTES_DID)
+        .unwrap()
+        .space_rev;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let export = |space: &str| format!("/xrpc/com.atproto.space.exportSpaceMeta?space={space}");
+    let writer_key = format!("writer/{WRITER_BYTES_DID}");
+
+    let (status, archive) = get_bytes(&s.client, &export(&beta), &s.author_token, None).await;
+    assert_eq!(status, Status::Ok);
+    assert_eq!(byte_after_star_metadata(&archive), Some(0x01));
+    assert_eq!(archive.last(), Some(&0x00));
+    let decoded = decode_star(&archive).unwrap();
+    assert_eq!(
+        decoded.metadata.get("space"),
+        Some(&Drisl::Str(beta.clone()))
+    );
+    let (_, value) = decoded
+        .pairs
+        .iter()
+        .find(|(key, _)| key == &writer_key)
+        .unwrap();
+    let writer = Drisl::decode(value, &mut 0).unwrap();
+    assert_eq!(
+        writer.get("repoRev"),
+        Some(&Drisl::Str("3kwriterrev".to_string()))
+    );
+    assert_eq!(writer.get("spaceRev"), Some(&Drisl::Str(space_rev.clone())));
+    assert_eq!(
+        writer.get("data"),
+        Some(&Drisl::Bytes(hex::decode(&hex_hash).unwrap()))
+    );
+    assert_eq!(writer.get("rev"), None);
+
+    // The alpha form is as it was.
+    let (status, alpha) = get_bytes(&s.client, &export(&s.space), &s.author_token, None).await;
+    assert_eq!(status, Status::Ok);
+    let decoded = decode_star(&alpha).unwrap();
+    let (_, value) = decoded
+        .pairs
+        .iter()
+        .find(|(key, _)| key == &writer_key)
+        .unwrap();
+    let writer = Drisl::decode(value, &mut 0).unwrap();
+    assert_eq!(
+        writer.get("rev"),
+        Some(&Drisl::Str("3kwriterrev".to_string()))
+    );
+    assert_eq!(writer.get("repoRev"), None);
+
+    // Imported on a fresh host, the writer keeps its revisions.
+    let (_target_dir, target) = common::get_client().await;
+    let target_token = create_active_account(&target, AUTHOR_DID, "spcbetameta").await;
+    let (status, body) = post_bytes(
+        &target,
+        "/xrpc/com.atproto.space.importSpaceMeta",
+        &target_token,
+        archive,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let restored = store_reader(&target, AUTHOR_DID).await;
+    let writers = restored
+        .space
+        .list_writers(&s.space, 10, None)
+        .await
+        .unwrap();
+    assert_eq!(writers.len(), 1);
+    assert_eq!(writers[0].did, WRITER_BYTES_DID);
+    assert_eq!(writers[0].rev, "3kwriterrev");
+    assert_eq!(writers[0].space_rev, space_rev);
+}
+
 #[tokio::test]
 async fn space_meta_export_import_round_trip() {
     use rsky_space::star::{decode_star, Drisl};
