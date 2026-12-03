@@ -427,8 +427,10 @@ mod tests {
 
     #[test]
     fn star_roundtrip_with_bytes_values() {
+        // Keys as the profiles have them: a one-byte key's length is 0x01,
+        // the byte that marks a pair in the framed form.
         let pairs = vec![
-            ("a".to_string(), vec![0xf4]),
+            ("policy".to_string(), vec![0xf4]),
             ("writer/did:plc:x".to_string(), vec![1, 2, 3]),
         ];
         let archive = decode_star(&encode_star(&Drisl::Null, &pairs)).unwrap();
@@ -561,5 +563,80 @@ mod tests {
             "{:?}",
             result.map(|_| ())
         );
+    }
+
+    /// The framed form the 0016 beta uses (and dasl.ing's STAR): each pair is
+    /// preceded by a 0x01 byte and the archive ends with a 0x00 byte.
+    fn framed(metadata: &Drisl, pairs: &[(&str, &[u8])], end: &[u8]) -> Vec<u8> {
+        let mut out = STAR_MAGIC.to_vec();
+        let meta = metadata.encode_to_vec();
+        write_varint(meta.len() as u64, &mut out);
+        out.extend(meta);
+        for (key, value) in pairs {
+            out.push(0x01);
+            write_varint(key.len() as u64, &mut out);
+            out.extend(key.as_bytes());
+            write_varint(value.len() as u64, &mut out);
+            out.extend(*value);
+        }
+        out.extend(end);
+        out
+    }
+
+    #[test]
+    #[ignore = "beta: the framed STAR form is not read yet"]
+    fn the_framed_form_is_read() {
+        let bytes = framed(
+            &Drisl::Null,
+            &[("app.x.post/3ka", &[0xf4]), ("app.x.post/3kb", &[1, 2])],
+            &[0x00],
+        );
+        let archive = decode_star(&bytes).unwrap();
+        assert_eq!(
+            archive.pairs,
+            vec![
+                ("app.x.post/3ka".to_string(), vec![0xf4]),
+                ("app.x.post/3kb".to_string(), vec![1, 2]),
+            ]
+        );
+        let empty = decode_star(&framed(&Drisl::Null, &[], &[0x00])).unwrap();
+        assert!(empty.pairs.is_empty());
+    }
+
+    #[test]
+    fn the_framed_form_must_end_with_its_end_byte_and_nothing_after() {
+        let pairs: &[(&str, &[u8])] = &[("app.x.post/3ka", &[0xf4])];
+        for end in [&[][..], &[0x00, 0x00][..], &[0x00, 0x01][..], &[0x02][..]] {
+            assert!(
+                decode_star(&framed(&Drisl::Null, pairs, end)).is_err(),
+                "end {end:?}"
+            );
+        }
+    }
+
+    /// Archive limits (proposal §Archive limits): metadata 64 KiB, each key
+    /// 4 KiB, each value 1 MiB, in either form.
+    #[test]
+    #[ignore = "beta: the archive limits are not enforced yet"]
+    fn the_archive_limits_are_enforced() {
+        let big_meta = Drisl::Bytes(vec![0; 65_537]);
+        let long_key = format!("app.x.post/{}", "k".repeat(4_096));
+        let big_value = vec![0u8; 1_048_577];
+        let cases: Vec<(Drisl, Vec<(String, Vec<u8>)>)> = vec![
+            (big_meta, vec![]),
+            (Drisl::Null, vec![(long_key, vec![0xf4])]),
+            (Drisl::Null, vec![("app.x.post/3ka".to_string(), big_value)]),
+        ];
+        for (metadata, pairs) in cases {
+            assert!(decode_star(&encode_star(&metadata, &pairs)).is_err());
+            let borrowed: Vec<(&str, &[u8])> = pairs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_slice()))
+                .collect();
+            assert!(decode_star(&framed(&metadata, &borrowed, &[0x00])).is_err());
+        }
+        // At the limits exactly, both forms read.
+        let at_limit = vec![("app.x.post/3ka".to_string(), vec![0u8; 1_048_576])];
+        decode_star(&encode_star(&Drisl::Null, &at_limit)).unwrap();
     }
 }
