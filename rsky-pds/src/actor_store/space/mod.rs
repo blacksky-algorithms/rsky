@@ -1525,12 +1525,14 @@ impl SpaceStore {
         endpoint: &str,
         token: &str,
         expires_at: &str,
+        jti: &str,
     ) -> Result<()> {
-        let (space_uri, endpoint, token, expires_at) = (
+        let (space_uri, endpoint, token, expires_at, jti) = (
             space_uri.to_string(),
             endpoint.to_string(),
             token.to_string(),
             expires_at.to_string(),
+            jti.to_string(),
         );
         let created_at = rsky_common::now();
         self.db
@@ -1543,6 +1545,7 @@ impl SpaceStore {
                      expires_at TEXT NOT NULL, \
                      created_at TEXT NOT NULL, \
                      expiry_notified INTEGER NOT NULL DEFAULT 0, \
+                     jti TEXT NOT NULL DEFAULT '', \
                      PRIMARY KEY (space_uri, endpoint, token))",
                     [],
                 )?;
@@ -1550,12 +1553,64 @@ impl SpaceStore {
                 // again.
                 conn.execute(
                     "INSERT INTO space_sync_registration \
-                     (space_uri, endpoint, token, expires_at, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5) \
+                     (space_uri, endpoint, token, expires_at, created_at, jti) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
                      ON CONFLICT (space_uri, endpoint, token) DO UPDATE SET \
-                     expires_at = excluded.expires_at, expiry_notified = 0",
-                    params![space_uri, endpoint, token, expires_at, created_at],
+                     expires_at = excluded.expires_at, expiry_notified = 0, jti = excluded.jti",
+                    params![space_uri, endpoint, token, expires_at, created_at, jti],
                 )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Drop the registration for `endpoint` and `token`: its syncer was
+    /// denied when it reauthorized with it (0016 beta, §Registering for
+    /// notifications).
+    pub async fn drop_sync_registration(
+        &self,
+        space_uri: &str,
+        endpoint: &str,
+        token: &str,
+    ) -> Result<()> {
+        let (space_uri, endpoint, token) = (
+            space_uri.to_string(),
+            endpoint.to_string(),
+            token.to_string(),
+        );
+        self.db
+            .run(move |conn| {
+                if has_sync_registration_table(conn)? {
+                    conn.execute(
+                        "DELETE FROM space_sync_registration \
+                         WHERE space_uri = ?1 AND endpoint = ?2 AND token = ?3",
+                        params![space_uri, endpoint, token],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Drop the registrations whose latest authorization issued one of
+    /// `jtis`, now revoked (0016 beta, §Registering for notifications).
+    pub async fn drop_sync_registrations_for(
+        &self,
+        space_uri: &str,
+        jtis: Vec<String>,
+    ) -> Result<()> {
+        let space_uri = space_uri.to_string();
+        self.db
+            .run(move |conn| {
+                if has_sync_registration_table(conn)? {
+                    for jti in &jtis {
+                        conn.execute(
+                            "DELETE FROM space_sync_registration \
+                             WHERE space_uri = ?1 AND jti = ?2",
+                            params![space_uri, jti],
+                        )?;
+                    }
+                }
                 Ok(())
             })
             .await
@@ -1772,6 +1827,19 @@ fn put_member_row(
 }
 
 /// [`SpaceStore::upsert_writer`] on a connection or transaction.
+/// Whether the store has made its registration table (made by the first
+/// registration).
+fn has_sync_registration_table(conn: &rusqlite::Connection) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [SYNC_REGISTRATION_TABLE],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
 /// How long a removed repo stays in the writer set before it may be
 /// collected (0016 beta, §The sync boundary: "at least 72 hrs"). A syncer
 /// whose last space revision is older lists the whole writer set instead.

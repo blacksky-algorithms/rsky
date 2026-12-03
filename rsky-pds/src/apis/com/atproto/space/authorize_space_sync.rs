@@ -66,7 +66,7 @@ pub async fn space_authorize_space_sync(
     if let Some(notify) = &notify {
         check_notify(notify)?;
     }
-    let (credential, space_store) = issue_credential(
+    let issued = issue_credential(
         &space_id,
         &binding,
         delegation_token,
@@ -76,7 +76,18 @@ pub async fn space_authorize_space_sync(
         server_config,
         id_resolver,
     )
-    .await?;
+    .await;
+    let (credential, space_store) = match issued {
+        Ok(issued) => issued,
+        Err(error) => {
+            // A syncer denied as it reauthorizes loses the registration it
+            // reauthorized with (§Registering for notifications).
+            if let (Some(notify), true) = (&notify, denies_access(&error)) {
+                drop_registration(actor_store, blobstore_factory, &space_id, notify).await;
+            }
+            return Err(error);
+        }
+    };
     if let Some(notify) = notify {
         register(&space_store, &space_id, &notify, &credential).await?;
     }
@@ -88,6 +99,37 @@ pub async fn space_authorize_space_sync(
         credential,
         space_rev,
     }))
+}
+
+/// Whether a refused authorization denies the syncer access, as opposed to
+/// a request it could put right or a managing app that could not be asked
+/// (`NotAuthorized`, undecided: the syncer retries).
+fn denies_access(error: &ApiError) -> bool {
+    match error {
+        ApiError::BadRequest(name, _) => name == "SpaceNotFound",
+        ApiError::UpstreamResponse(403, name, _) => name == "AppNotAuthorized",
+        _ => false,
+    }
+}
+
+/// Best effort: the refusal is the answer either way.
+async fn drop_registration(
+    actor_store: &State<ActorStore>,
+    blobstore_factory: &State<BlobstoreFactory>,
+    space_id: &SpaceId,
+    notify: &SpaceSyncNotify,
+) {
+    let authority = space_id.authority.clone();
+    if let Ok(reader) = actor_store
+        .read(authority.clone(), blobstore_factory.blobstore(authority))
+        .await
+    {
+        let _ = reader
+            .space
+            .drop_sync_registration(&space_id.uri(), &notify.endpoint, &notify.token)
+            .await
+            .inspect_err(crate::apis::com::atproto::space::space_update::warn_store_fault);
+    }
 }
 
 fn not_confirmed(reason: impl std::fmt::Display) -> ApiError {
@@ -125,10 +167,10 @@ async fn register(
     notify: &SpaceSyncNotify,
     credential: &str,
 ) -> Result<(), ApiError> {
-    let exp = decode(credential)
+    let claims = decode(credential)
         .map_err(|error| ApiError::InvalidRequest(error.to_string()))?
-        .claims
-        .exp;
+        .claims;
+    let exp = claims.exp;
     let expires_at = chrono::DateTime::from_timestamp(exp as i64, 0)
         .ok_or(ApiError::RuntimeError)?
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -141,7 +183,13 @@ async fn register(
         confirm(space_id, notify).await?;
     }
     space_store
-        .put_sync_registration(&space_uri, &notify.endpoint, &notify.token, &expires_at)
+        .put_sync_registration(
+            &space_uri,
+            &notify.endpoint,
+            &notify.token,
+            &expires_at,
+            &claims.jti,
+        )
         .await
         .map_err(internal_error("could not store the registration"))
 }
@@ -185,4 +233,22 @@ async fn confirm(space_id: &SpaceId, notify: &SpaceSyncNotify) -> Result<(), Api
         return Err(not_confirmed("the endpoint did not echo the challenge"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_definite_refusal_denies_access() {
+        let not_found = ApiError::BadRequest("SpaceNotFound".to_string(), String::new());
+        let app = ApiError::UpstreamResponse(403, "AppNotAuthorized".to_string(), String::new());
+        let undecided = ApiError::UpstreamResponse(403, "NotAuthorized".to_string(), String::new());
+        let bad_token = ApiError::BadRequest("InvalidRequest".to_string(), String::new());
+        assert!(denies_access(&not_found));
+        assert!(denies_access(&app));
+        assert!(!denies_access(&undecided));
+        assert!(!denies_access(&bad_token));
+        assert!(!denies_access(&ApiError::RuntimeError));
+    }
 }

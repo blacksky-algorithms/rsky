@@ -1,4 +1,5 @@
 use crate::account_manager::AccountManager;
+use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::{parse_space_uri, space_error};
 use crate::apis::ApiError;
@@ -46,6 +47,7 @@ pub async fn space_notify_credential_revoked(
     body: Json<NotifyCredentialRevokedInput>,
     token: BearerToken,
     actor_store: &State<ActorStore>,
+    blobstore_factory: &State<BlobstoreFactory>,
     account_manager: AccountManager,
     id_resolver: &State<SharedIdResolver>,
 ) -> Result<(), ApiError> {
@@ -53,6 +55,7 @@ pub async fn space_notify_credential_revoked(
         body.into_inner(),
         token,
         actor_store,
+        blobstore_factory,
         account_manager,
         id_resolver,
         NOTIFY_CREDENTIAL_REVOKED_LXM,
@@ -73,6 +76,7 @@ pub async fn space_notify_credentials_revoked(
     body: Json<NotifyCredentialRevokedInput>,
     token: BearerToken,
     actor_store: &State<ActorStore>,
+    blobstore_factory: &State<BlobstoreFactory>,
     account_manager: AccountManager,
     id_resolver: &State<SharedIdResolver>,
 ) -> Result<(), ApiError> {
@@ -80,6 +84,7 @@ pub async fn space_notify_credentials_revoked(
         body.into_inner(),
         token,
         actor_store,
+        blobstore_factory,
         account_manager,
         id_resolver,
         NOTIFY_CREDENTIALS_REVOKED_LXM,
@@ -91,6 +96,7 @@ async fn accept_revocation(
     input: NotifyCredentialRevokedInput,
     token: BearerToken,
     actor_store: &State<ActorStore>,
+    blobstore_factory: &State<BlobstoreFactory>,
     account_manager: AccountManager,
     id_resolver: &State<SharedIdResolver>,
     lxm: &str,
@@ -121,5 +127,19 @@ async fn accept_revocation(
         .add_revoked_space_credentials(&space_id.uri(), &credentials)
         .await
         .map_err(space_error)?;
+    // An authority hosted here drops the registrations whose latest
+    // authorization issued a revoked credential (0016 beta, §Registering for
+    // notifications).
+    let authority = space_id.authority.clone();
+    if let Ok(reader) = actor_store
+        .read(authority.clone(), blobstore_factory.blobstore(authority))
+        .await
+    {
+        let _ = reader
+            .space
+            .drop_sync_registrations_for(&space_id.uri(), credentials)
+            .await
+            .inspect_err(crate::apis::com::atproto::space::space_update::warn_store_fault);
+    }
     Ok(())
 }

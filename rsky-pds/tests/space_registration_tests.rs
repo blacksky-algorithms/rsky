@@ -314,6 +314,7 @@ async fn registered_syncers_are_told_of_updates_and_of_their_lapse() {
             &server.uri(),
             "token-one",
             "2000-01-01T00:00:00.000Z",
+            "jti-lapsed",
         )
         .await
         .unwrap();
@@ -673,7 +674,6 @@ async fn registrations(client: &Client) -> Vec<(String, String)> {
 /// revocation of another credential, or a refusal for another registration,
 /// leaves it.
 #[tokio::test]
-#[ignore = "beta: drop registrations on revocation or denial"]
 async fn a_revoked_or_denied_registration_is_dropped() {
     use rsky_pds::actor_store::ActorStore;
     let (_dir, client, token) = setup_with_token().await;
