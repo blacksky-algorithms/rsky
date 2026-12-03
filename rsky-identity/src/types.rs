@@ -222,6 +222,38 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "bug: the default TTLs read millisecond constants as seconds (stale after ~42 days, expired after ~2.7 years)"]
+    async fn memory_cache_defaults_are_stale_after_an_hour_and_expired_after_a_day() {
+        let cache = MemoryCache::new(None, None);
+        let did = "did:example:dave".to_owned();
+        cache.cache_did(did.clone(), doc(&did)).await.unwrap();
+        let backdate = |age: Duration| {
+            let mut entries = cache.cache.write().unwrap();
+            let entry = entries.get_mut(&did).unwrap();
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_micros();
+            entry.updated_at = now - age.as_micros();
+        };
+
+        backdate(Duration::from_secs(2 * 60 * 60));
+        let result = cache.check_cache(did.clone()).await.unwrap().unwrap();
+        assert!(
+            result.stale,
+            "a two-hour-old entry is past the one-hour stale TTL"
+        );
+        assert!(!result.expired);
+
+        backdate(Duration::from_secs(2 * 24 * 60 * 60));
+        let result = cache.check_cache(did.clone()).await.unwrap().unwrap();
+        assert!(
+            result.expired,
+            "a two-day-old entry is past the one-day max TTL"
+        );
+    }
+
+    #[tokio::test]
     async fn memory_cache_refreshes_and_clears() {
         let cache = MemoryCache::new(None, None);
         cache
