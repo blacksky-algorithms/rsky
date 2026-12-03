@@ -539,18 +539,24 @@ impl NotifyWriteTask {
             data: Some(self.data.clone()),
             ..Default::default()
         };
-        let body = serde_json::to_value(&notice).expect("NotifyWriteInput serializes");
         // Leg 1: the writing repo's host tells the space host the repo
-        // advanced, issued by the writer.
-        deliver_notifications(
-            &self.keypair,
-            &self.did,
-            &self.space.authority,
-            NOTIFY_WRITE_LXM,
-            &self.repo_subscribers,
-            &body,
-        )
-        .await;
+        // advanced, issued by the writer: the 0016 beta's notifyRepoUpdate,
+        // or notifyWrite to an alpha host, retried with backoff
+        // (`delivery.rs`).
+        for subscriber in &self.repo_subscribers {
+            delivery::spawn_write_notice(
+                self.keypair,
+                self.did.clone(),
+                subscriber
+                    .service
+                    .clone()
+                    .unwrap_or_else(|| self.space.authority.clone()),
+                subscriber.endpoint.clone(),
+                self.space.clone(),
+                self.rev.clone(),
+                self.data.clone(),
+            );
+        }
         // Leg 2: the space host forwards to registered syncers, issued by the
         // authority. Only populated when the authority is hosted here. It also
         // carries the space's sequence, so a syncer can tell when it missed a
