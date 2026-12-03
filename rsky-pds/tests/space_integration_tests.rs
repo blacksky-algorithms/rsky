@@ -1185,7 +1185,7 @@ async fn record_write_and_read_flow() {
     assert!(ops[2].get("cid").is_none());
     check_space_commit(&body["commit"], &s.space, AUTHOR_DID);
 
-    // pagination: non-terminal pages omit the commit
+    // pagination: every page carries the commit (0016 beta)
     let (status, body) = get_json(
         &s.client,
         &format!(
@@ -1196,7 +1196,7 @@ async fn record_write_and_read_flow() {
     )
     .await;
     assert_eq!(status, Status::Ok);
-    assert!(body.get("commit").is_none());
+    check_space_commit(&body["commit"], &s.space, AUTHOR_DID);
     let cursor = body["cursor"].as_str().unwrap().to_string();
     let (status, body) = get_json(
         &s.client,
@@ -5581,7 +5581,6 @@ async fn list_spaces_answers_the_beta_space_view() {
 /// is asked for, not only the last page. The syncer still compares hashes
 /// only after the page without a cursor.
 #[tokio::test]
-#[ignore = "beta: commit on every listRepoOps page"]
 async fn every_list_repo_ops_page_carries_the_commit() {
     use rsky_space::mac::{format_mac_request, verify_commit_mac, MacProfile, ResponseHeaders};
     let s = setup().await;

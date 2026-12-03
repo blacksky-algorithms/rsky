@@ -19,8 +19,9 @@ use rsky_lexicon::com::atproto::space::{RepoOp, SpaceRepoOpsOutput};
 use rsky_space::mac::{commit_mac_headers, MacProfile};
 
 /// A repo's operation log since a revision, inlining current record values by
-/// default. The terminal page carries the current commit, unsigned and vouched
-/// for by the MAC (spec §Incremental sync).
+/// default. Every page carries the repo's current commit, unsigned and
+/// vouched for by the MAC (0016 beta, §Incremental sync); a syncer compares it
+/// with its own set hash after the last page, the one without a cursor.
 #[tracing::instrument(skip_all)]
 #[rocket::get(
     "/xrpc/com.atproto.space.listRepoOps?<space>&<repo>&<since>&<cursor>&<limit>&<excludeValues>"
@@ -96,25 +97,18 @@ pub async fn space_list_repo_ops(
         })
         .collect::<Result<Vec<RepoOp>, ApiError>>()?;
 
-    // Final page includes the commit, unsigned and vouched for by the MAC;
-    // intermediate pages do not
-    let (commit, mac_data) = if has_more {
-        (None, None)
-    } else {
-        let state = reader
-            .space
-            .live_repo_state(&space_id.uri())
-            .await
-            .map_err(space_error)?;
-        let hash = state.hash();
-        let rev = state.rev.clone();
-        // The commit names the space as the caller did, as its MAC does.
-        let commit = space_commit(&space_id.display_uri(), &reader.did, &rev, &hash);
-        (Some(commit), Some((rev, hash)))
-    };
+    // Every page carries the commit, unsigned and vouched for by the MAC.
+    let state = reader
+        .space
+        .live_repo_state(&space_id.uri())
+        .await
+        .map_err(space_error)?;
+    let hash = state.hash();
+    let rev = state.rev.clone();
+    // The commit names the space as the caller did, as its MAC does.
+    let commit = space_commit(&space_id.display_uri(), &reader.did, &rev, &hash);
 
-    // Compute MAC only on final page (when commit is present)
-    let mac = if let (Some(ref want), Some((ref rev, ref hash))) = (&want_mac.0, &mac_data) {
+    let mac = if let Some(ref want) = want_mac.0 {
         // Validate MAC type matches method
         if want.mac_type != MacType::Commit {
             return Err(ApiError::BadRequest(
@@ -135,8 +129,8 @@ pub async fn space_list_repo_ops(
             &repo,
             &space,
             &repo,
-            Some(rev),
-            Some(hash),
+            Some(&rev),
+            Some(&hash),
             None,
             None,
         )
@@ -146,27 +140,22 @@ pub async fn space_list_repo_ops(
         None
     };
 
-    // The 0016 beta MAC covers the commit, which only the final page carries.
-    let beta = match &commit {
-        Some(commit) => {
-            let fields = commit_fields(commit);
-            beta_mac(
-                actor_store,
-                &repo,
-                &accept_signature,
-                MacProfile::Commit,
-                |request, secret| commit_mac_headers(&fields, request, secret),
-            )
-            .await?
-        }
-        None => None,
-    };
+    // The 0016 beta MAC covers the commit.
+    let fields = commit_fields(&commit);
+    let beta = beta_mac(
+        actor_store,
+        &repo,
+        &accept_signature,
+        MacProfile::Commit,
+        |request, secret| commit_mac_headers(&fields, request, secret),
+    )
+    .await?;
 
     Ok(MacResponse::new(
         Json(SpaceRepoOpsOutput {
             cursor: next_cursor,
             ops,
-            commit,
+            commit: Some(commit),
         }),
         mac,
         &want_mac,
