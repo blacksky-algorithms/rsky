@@ -5438,3 +5438,88 @@ async fn a_local_write_the_policy_does_not_admit_is_not_tracked() {
         );
     }
 }
+
+/// Space repo sync names an unavailable account as public sync does
+/// (0016 beta, §Takedowns): a taken-down writer's repo answers
+/// `RepoTakendown`, not `RepoNotFound`, until it is reinstated. A suspended
+/// authority's spaces answer `authorizeSpaceSync` and `listWriters` with
+/// `RepoDeactivated` (§Deactivation & deletion), while credentials already
+/// issued still read members' repos.
+#[tokio::test]
+#[ignore = "beta: RepoTakendown and RepoDeactivated in space sync"]
+async fn space_sync_names_a_taken_down_or_deactivated_account() {
+    use rsky_lexicon::com::atproto::admin::StatusAttr;
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.member_token,
+        json!({"space": s.space, "repo": MEMBER_DID, "collection": COLLECTION, "rkey": "3kmemberpost", "record": {"text": "member"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let account_manager = s.client.rocket().state::<AccountManager>().unwrap();
+    let get_record = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={MEMBER_DID}&collection={COLLECTION}&rkey=3kmemberpost",
+        s.space
+    );
+    let latest = format!(
+        "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={MEMBER_DID}",
+        s.space
+    );
+
+    account_manager
+        .takedown_account(
+            MEMBER_DID,
+            StatusAttr {
+                applied: true,
+                r#ref: Some("test-takedown".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    for path in [&get_record, &latest] {
+        let (status, body) = get_json(&s.client, path, &credential).await;
+        assert_eq!(status, Status::BadRequest, "{path}: {body}");
+        assert_eq!(body["error"], "RepoTakendown", "{path}: {body}");
+    }
+    account_manager
+        .takedown_account(
+            MEMBER_DID,
+            StatusAttr {
+                applied: false,
+                r#ref: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (status, body) = get_json(&s.client, &get_record, &credential).await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    account_manager
+        .deactivate_account(AUTHOR_DID, None)
+        .await
+        .unwrap();
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let (status, body) = get_json(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.listWriters?space={beta}"),
+        &credential,
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "RepoDeactivated", "{body}");
+    let (status, body) = post_unauthenticated(
+        &s.client,
+        "/xrpc/com.atproto.space.authorizeSpaceSync",
+        json!({"space": beta, "credentialKey": p256_did_key(0x41)}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "RepoDeactivated", "{body}");
+    // Members' repos are unaffected, and the credential already issued still
+    // reads them.
+    let (status, body) = get_json(&s.client, &get_record, &credential).await;
+    assert_eq!(status, Status::Ok, "{body}");
+}
