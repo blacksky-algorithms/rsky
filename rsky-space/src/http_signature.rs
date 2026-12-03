@@ -6,14 +6,16 @@
 //! `Atproto-Space-Audience` header and an [RFC 9421] signature by the bound key
 //! over both. The proposal fixes the profile:
 //!
-//! - the signature label is `atproto-space-credential`, in both the
-//!   `Signature-Input` and `Signature` dictionaries; other labels are ignored,
-//!   and a label named twice is refused rather than resolved;
+//! - the signature is the one `Signature-Input` member whose parameters carry
+//!   `tag="atproto-space-credential"`, under whatever label (the 0016 beta finds
+//!   it by tag, "since intermediaries may relabel signatures"); none, or more
+//!   than one, is refused, and so is that label named twice in either header;
+//!   members with other tags are ignored;
 //! - the covered components are exactly `("authorization"
 //!   "atproto-space-audience")`, in that order;
-//! - the parameters carry `tag="atproto-space-credential"`; an `alg` parameter
-//!   is optional and must name `ecdsa-p256-sha256`, and a `keyid` parameter is
-//!   optional and must equal `cnf.kid`;
+//! - a `keyid` parameter is optional and must equal `cnf.kid`; any other
+//!   parameter is ignored, as the 0016 beta says (the alpha profile refused an
+//!   `alg` other than `ecdsa-p256-sha256`);
 //! - the signature is the 64-byte `r || s` of `ecdsa-p256-sha256`, verified
 //!   against `cnf.kid`, which must be a P-256 `did:key`. High-S is accepted.
 //!
@@ -52,6 +54,8 @@ use sfv::{BareItem, FieldType as _, InnerList, Item, ListEntry, Parameters, Pars
 
 use crate::error::{Result, SpaceError};
 
+/// The label this module signs under. Verifiers find the signature by its tag,
+/// but alpha verifiers look for this label, so signing under it suits both.
 pub const SIGNATURE_LABEL: &str = "atproto-space-credential";
 pub const SIGNATURE_TAG: &str = "atproto-space-credential";
 pub const SIGNATURE_ALG: &str = "ecdsa-p256-sha256";
@@ -146,11 +150,12 @@ pub fn verify_credential_use(request: &SignedRequest<'_>, cnf_kid: &str) -> Resu
         return Err(refused("missing atproto-space-audience"));
     }
     let key = p256_verifying_key(cnf_kid)?;
-    let input = match member(SIGNATURE_INPUT_HEADER, request.signature_input)? {
+    let label = tagged_label(request.signature_input)?;
+    let input = match member(SIGNATURE_INPUT_HEADER, request.signature_input, &label)? {
         ListEntry::InnerList(input) => input,
         ListEntry::Item(_) => return Err(refused("signature-input member is not an inner list")),
     };
-    let signature = match member(SIGNATURE_HEADER, request.signature)? {
+    let signature = match member(SIGNATURE_HEADER, request.signature, &label)? {
         ListEntry::Item(Item {
             bare_item: BareItem::ByteSequence(bytes),
             params,
@@ -171,11 +176,6 @@ pub fn verify_credential_use(request: &SignedRequest<'_>, cnf_kid: &str) -> Resu
     match input.params.get("tag") {
         Some(BareItem::String(tag)) if tag.as_str() == SIGNATURE_TAG => {}
         _ => return Err(refused("tag must be \"atproto-space-credential\"")),
-    }
-    match input.params.get("alg") {
-        None => {}
-        Some(BareItem::String(alg)) if alg.as_str() == SIGNATURE_ALG => {}
-        Some(_) => return Err(refused("alg must be \"ecdsa-p256-sha256\"")),
     }
     match input.params.get("keyid") {
         None => {}
@@ -239,31 +239,58 @@ fn serialize_inner_list(input: &InnerList) -> String {
         .unwrap_or_default()
 }
 
-/// The `atproto-space-credential` member of the dictionary in header `name`.
-/// Two members under that label are refused: RFC 8941 keeps the last, which
-/// leaves open which one the client signed.
-fn member(name: &str, value: &str) -> Result<ListEntry> {
+/// The label of the one `Signature-Input` member tagged
+/// [`SIGNATURE_TAG`]. None, or more than one, is refused.
+fn tagged_label(signature_input: &str) -> Result<String> {
+    if signature_input.trim().is_empty() {
+        return Err(refused(&format!("missing {SIGNATURE_INPUT_HEADER}")));
+    }
+    let dictionary: sfv::Dictionary = Parser::new(signature_input)
+        .parse()
+        .map_err(|error| refused(&format!("malformed {SIGNATURE_INPUT_HEADER}: {error}")))?;
+    let mut tagged = dictionary.iter().filter(|(_, entry)| {
+        matches!(entry, ListEntry::InnerList(input)
+            if matches!(input.params.get("tag"), Some(BareItem::String(tag)) if tag.as_str() == SIGNATURE_TAG))
+    });
+    let (label, _) = tagged
+        .next()
+        .ok_or_else(|| refused("no signature is tagged \"atproto-space-credential\""))?;
+    if tagged.next().is_some() {
+        return Err(refused(
+            "more than one signature is tagged \"atproto-space-credential\"",
+        ));
+    }
+    Ok(label.as_str().to_string())
+}
+
+/// The `label` member of the dictionary in header `name`. Two members under
+/// that label are refused: RFC 8941 keeps the last, which leaves open which
+/// one the client signed.
+fn member(name: &str, value: &str, label: &str) -> Result<ListEntry> {
     if value.trim().is_empty() {
         return Err(refused(&format!("missing {name}")));
     }
     let malformed = |error: sfv::Error| refused(&format!("malformed {name}: {error}"));
     let mut dictionary: sfv::Dictionary = Parser::new(value).parse().map_err(malformed)?;
     let labelled = Parser::new(value)
-        .parse_dictionary_with_visitor(LabelCount(0))
+        .parse_dictionary_with_visitor(LabelCount { label, count: 0 })
         .map_err(malformed)?;
     if labelled > 1 {
-        return Err(refused(&format!("{name} names {SIGNATURE_LABEL} twice")));
+        return Err(refused(&format!("{name} names {label} twice")));
     }
     dictionary
-        .shift_remove(SIGNATURE_LABEL)
-        .ok_or_else(|| refused(&format!("{name} has no {SIGNATURE_LABEL} member")))
+        .shift_remove(label)
+        .ok_or_else(|| refused(&format!("{name} has no {label} member")))
 }
 
-/// Counts dictionary members keyed [`SIGNATURE_LABEL`], which
-/// [`sfv::Dictionary`] cannot: it keeps only the last.
-struct LabelCount(usize);
+/// Counts dictionary members keyed `label`, which [`sfv::Dictionary`] cannot:
+/// it keeps only the last.
+struct LabelCount<'a> {
+    label: &'a str,
+    count: usize,
+}
 
-impl<'de> sfv::visitor::DictionaryVisitor<'de> for LabelCount {
+impl<'de> sfv::visitor::DictionaryVisitor<'de> for LabelCount<'_> {
     type Out = usize;
     type Error = std::convert::Infallible;
 
@@ -271,14 +298,14 @@ impl<'de> sfv::visitor::DictionaryVisitor<'de> for LabelCount {
         &mut self,
         key: &'de sfv::KeyRef,
     ) -> std::result::Result<impl sfv::visitor::EntryVisitor<'de>, Self::Error> {
-        if key.as_str() == SIGNATURE_LABEL {
-            self.0 += 1;
+        if key.as_str() == self.label {
+            self.count += 1;
         }
         Ok(sfv::visitor::Ignored)
     }
 
     fn finish(self) -> std::result::Result<usize, Self::Error> {
-        Ok(self.0)
+        Ok(self.count)
     }
 }
 
@@ -402,7 +429,6 @@ mod tests {
     /// intermediaries may relabel signatures (proposal §Presenting a space
     /// credential); its example uses `sig`.
     #[test]
-    #[ignore = "beta: the signature is found by its label, not its tag"]
     fn a_signature_under_another_label_is_found_by_its_tag() {
         let key = signing_key(1);
         let headers = relabelled(sign_credential_use(CREDENTIAL, AUDIENCE, &key), "sig");
@@ -413,7 +439,6 @@ mod tests {
     /// "require exactly one signature with `tag` set to
     /// `atproto-space-credential`": a second, under another label, is refused.
     #[test]
-    #[ignore = "beta: the signature is found by its label, not its tag"]
     fn two_signatures_with_the_tag_are_refused() {
         let key = signing_key(1);
         let headers = sign_credential_use(CREDENTIAL, AUDIENCE, &key);
@@ -428,7 +453,6 @@ mod tests {
 
     /// "Any other signature parameters are ignored", an `alg` among them.
     #[test]
-    #[ignore = "beta: an alg other than ecdsa-p256-sha256 is refused"]
     fn other_signature_parameters_are_ignored() {
         let key = signing_key(1);
         let kid = did_key(&key);
