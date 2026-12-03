@@ -10,11 +10,12 @@
 //! The method has been named three ways, and managing apps in the wild answer
 //! each, so the authority tries them in [`CheckMethod::CHAIN`] order:
 //!
-//! 1. `com.atproto.managedspace.checkUserAccess` -- the 2026-10-29 spaces
-//!    alpha this server implements: `{space, user, access, clientId}`,
-//!    answering `{authorized}`.
-//! 2. `com.atproto.managedspace.checkAccess` -- the reference since
-//!    2026-11-04: `{space, repo, clientId}`, answering both `{read, write}`.
+//! 1. `com.atproto.managedspace.checkAccess` -- the 0016 beta (and the
+//!    reference since 2026-11-04): `{space, repo, clientId}`, answering both
+//!    `{read, write}`. Its `space` is a `space-ref`, so it is sent in the
+//!    beta's `at:space/` form.
+//! 2. `com.atproto.managedspace.checkUserAccess` -- the 2026-10-29 spaces
+//!    alpha: `{space, user, access, clientId}`, answering `{authorized}`.
 //! 3. `com.atproto.simplespace.checkUserAccess` -- the API before the
 //!    alphas, which Acorn's feed service still serves: `{space, did,
 //!    clientId}`, answering `{allowed}`. It has no access kind, so one answer
@@ -56,11 +57,11 @@ pub enum CheckMethod {
 }
 
 impl CheckMethod {
-    /// The order the methods are tried in: the one this server implements,
-    /// then the newer, then the older.
+    /// The order the methods are tried in: the 0016 beta's, then the
+    /// alpha's, then the one from before the alphas.
     pub const CHAIN: [CheckMethod; 3] = [
-        CheckMethod::CheckUserAccess,
         CheckMethod::CheckAccess,
+        CheckMethod::CheckUserAccess,
         CheckMethod::LegacySimplespace,
     ];
 
@@ -253,6 +254,12 @@ impl HttpManagingApp {
             Access::Read => "read",
             Access::Write => "write",
         };
+        // The beta's `checkAccess` takes a `space-ref`, which has no `at://`
+        // form; the older methods take the space as they always have.
+        let space_ref = match rsky_space::space_id::SpaceId::parse(space) {
+            Ok(id) => id.space_ref(),
+            Err(_) => space.to_string(),
+        };
         let mut query: Vec<(&str, &str)> = match method {
             // `user` is the alpha's name for the user. `did`, the name rsky
             // sent before, rides beside it for managing apps built to that.
@@ -263,7 +270,7 @@ impl HttpManagingApp {
                 ("access", access_str),
             ],
             // One call answers both kinds of access.
-            CheckMethod::CheckAccess => vec![("space", space), ("repo", user_did)],
+            CheckMethod::CheckAccess => vec![("space", &space_ref), ("repo", user_did)],
             CheckMethod::LegacySimplespace => vec![("space", space), ("did", user_did)],
         };
         if let Some(client_id) = client_id {
@@ -412,6 +419,8 @@ mod tests {
         )
     }
 
+    /// An app on the alpha's `checkUserAccess` only: `checkAccess`, asked
+    /// first, is not served, and the alpha method decides.
     #[tokio::test]
     async fn allow_path_sends_service_auth_jwt_with_expected_claims() {
         let server = MockServer::start().await;
@@ -450,8 +459,9 @@ mod tests {
         assert!(allowed);
 
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 1);
-        let auth = requests[0].headers.get("authorization").unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].url.path(), format!("/xrpc/{CHECK_ACCESS_LXM}"));
+        let auth = requests[1].headers.get("authorization").unwrap();
         let jwt = auth.to_str().unwrap().strip_prefix("Bearer ").unwrap();
         let claims = crate::service_jwt::verify(
             jwt,
@@ -477,10 +487,9 @@ mod tests {
     async fn deny_path_returns_false_without_client_id() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"allowed": false, "reason": "not a member"})),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"read": false, "write": false, "reason": "not a member"}),
+            ))
             .mount(&server)
             .await;
         let app = client(&server.uri(), DEFAULT_TIMEOUT);
@@ -584,7 +593,6 @@ mod tests {
     /// `at://` form of a space). An app that answers it is asked nothing
     /// else, whatever else it serves.
     #[tokio::test]
-    #[ignore = "beta: checkAccess first"]
     async fn check_access_is_asked_first_with_the_beta_space_ref() {
         let server = MockServer::start().await;
         Mock::given(path(format!("/xrpc/{CHECK_ACCESS_LXM}")))
@@ -618,26 +626,32 @@ mod tests {
         assert_eq!(lxms(&server).await, [CHECK_ACCESS_LXM, CHECK_ACCESS_LXM]);
     }
 
-    /// An app on the reference's newer `checkAccess`: the alpha method is not
-    /// implemented, so the authority asks `checkAccess` with `repo`, signed
-    /// for it, and reads the access kind it wants from `{read, write}`. The
-    /// second check goes straight there.
+    /// An app on the alpha's `checkUserAccess`: `checkAccess` is not
+    /// implemented, so the authority asks the alpha method with `user` and
+    /// the access kind, signed for it. The second check goes straight there.
     #[tokio::test]
-    async fn falls_back_to_check_access_and_remembers_it() {
+    async fn falls_back_to_check_user_access_and_remembers_it() {
         let server = MockServer::start().await;
-        Mock::given(path(format!("/xrpc/{CHECK_USER_ACCESS_LXM}")))
+        Mock::given(path(format!("/xrpc/{CHECK_ACCESS_LXM}")))
             .respond_with(
                 ResponseTemplate::new(501)
                     .set_body_json(serde_json::json!({"error": "MethodNotImplemented"})),
             )
             .mount(&server)
             .await;
-        Mock::given(path(format!("/xrpc/{CHECK_ACCESS_LXM}")))
+        Mock::given(path(format!("/xrpc/{CHECK_USER_ACCESS_LXM}")))
             .and(query_param("space", SPACE))
-            .and(query_param("repo", "did:plc:member"))
+            .and(query_param("user", "did:plc:member"))
+            .and(query_param("access", "read"))
             .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"read": true, "write": false})),
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"authorized": true})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path(format!("/xrpc/{CHECK_USER_ACCESS_LXM}")))
+            .and(query_param("access", "write"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"authorized": false})),
             )
             .mount(&server)
             .await;
@@ -654,7 +668,11 @@ mod tests {
         assert!(!write);
         assert_eq!(
             lxms(&server).await,
-            [CHECK_USER_ACCESS_LXM, CHECK_ACCESS_LXM, CHECK_ACCESS_LXM]
+            [
+                CHECK_ACCESS_LXM,
+                CHECK_USER_ACCESS_LXM,
+                CHECK_USER_ACCESS_LXM
+            ]
         );
     }
 
@@ -689,8 +707,8 @@ mod tests {
         assert_eq!(
             lxms(&server).await,
             [
-                CHECK_USER_ACCESS_LXM,
                 CHECK_ACCESS_LXM,
+                CHECK_USER_ACCESS_LXM,
                 LEGACY_CHECK_USER_ACCESS_LXM
             ]
         );
@@ -711,19 +729,21 @@ mod tests {
     #[tokio::test]
     async fn an_answer_or_an_error_never_falls_back() {
         for response in [
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({"authorized": false})),
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"read": false, "write": false})),
             ResponseTemplate::new(404).set_body_json(serde_json::json!({"error": "SpaceNotFound"})),
             ResponseTemplate::new(403).set_body_json(serde_json::json!({"error": "Forbidden"})),
         ] {
             let server = MockServer::start().await;
-            Mock::given(path(format!("/xrpc/{CHECK_USER_ACCESS_LXM}")))
+            Mock::given(path(format!("/xrpc/{CHECK_ACCESS_LXM}")))
                 .respond_with(response)
                 .mount(&server)
                 .await;
             Mock::given(method("GET"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(
-                    serde_json::json!({"read": true, "write": true, "allowed": true}),
-                ))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"authorized": true, "allowed": true})),
+                )
                 .mount(&server)
                 .await;
             let app = client(&server.uri(), DEFAULT_TIMEOUT);
@@ -731,7 +751,7 @@ mod tests {
                 .check_user_access(SPACE, "did:plc:member", Access::Read, None)
                 .await;
             assert!(!matches!(res, Ok(true)), "{res:?}");
-            assert_eq!(lxms(&server).await, [CHECK_USER_ACCESS_LXM]);
+            assert_eq!(lxms(&server).await, [CHECK_ACCESS_LXM]);
         }
     }
 
