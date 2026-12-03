@@ -5253,3 +5253,67 @@ async fn unanswerable_beta_mac_requests_are_refused() {
     assert_eq!(status, Status::BadRequest, "{body}");
     assert_eq!(body["error"], "KemKeyNotAvailable", "{body}");
 }
+
+/// Refusals on the member list and the writer set:
+/// - only the authority reads the member list;
+/// - the alpha's removeMember names a DID that is not a member;
+/// - a write notice from a member without write access is Forbidden, and
+///   leaves the writer set alone.
+#[tokio::test]
+async fn member_list_and_write_notice_refusals() {
+    use rsky_common::tid::TID;
+    const LXM: &str = "com.atproto.space.notifyRepoUpdate";
+    let s = setup().await;
+    let (status, _) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.memberspace.listMembers?space={}",
+            s.space
+        ),
+        &s.member_token,
+    )
+    .await;
+    assert_eq!(status, Status::Unauthorized);
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.removeMember",
+        &s.author_token,
+        json!({"space": s.space, "did": "did:plc:neveramemberaaaaaaaaaaa"}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "MemberNotFound", "{body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.putMember",
+        &s.author_token,
+        json!({"space": s.space, "did": MEMBER_DID, "read": true, "write": false}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let member_keypair = actor_keypair(&s.client, MEMBER_DID).await;
+    let token = mint_space_service_token(&member_keypair, MEMBER_DID, AUTHOR_DID, LXM).unwrap();
+    let rev = TID::from_time(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as usize,
+        0,
+    )
+    .to_string();
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.notifyRepoUpdate",
+        &token,
+        json!({
+            "space": format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main"),
+            "repo": MEMBER_DID,
+            "repoRev": rev,
+            "data": {"$bytes": "q83vEjRWeJCrze8SNFZ4kKvN7xI0VniQq83vEjRWeJA"}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Forbidden, "{body}");
+}

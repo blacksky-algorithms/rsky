@@ -59,6 +59,12 @@ impl SpaceUpdate {
     }
 }
 
+/// Notices are best effort: a store fault is logged, and the notice it
+/// would have produced is skipped.
+fn warn_store_fault(error: &anyhow::Error) {
+    tracing::warn!(%error, "space update notice skipped on a store fault");
+}
+
 fn active(registration: &SyncRegistration) -> bool {
     chrono::DateTime::parse_from_rfc3339(&registration.expires_at)
         .map(|expires_at| expires_at > chrono::Utc::now())
@@ -72,13 +78,11 @@ pub async fn notify_registered_syncers(
     space: &SpaceId,
     update: SpaceUpdate,
 ) {
-    let registrations = match space_store.sync_registrations(&space.uri()).await {
-        Ok(registrations) => registrations,
-        Err(error) => {
-            tracing::warn!(%error, space = %space.uri(), "could not read registrations");
-            return;
-        }
-    };
+    let registrations = space_store
+        .sync_registrations(&space.uri())
+        .await
+        .inspect_err(warn_store_fault)
+        .unwrap_or_default();
     for registration in registrations {
         let (body, backoff) = match &update {
             SpaceUpdate::SpaceDeleted => (
@@ -125,6 +129,7 @@ pub async fn notify_registered_syncers(
                 match space_store
                     .mark_expiry_notified(&space.uri(), &registration.endpoint, &registration.token)
                     .await
+                    .inspect_err(warn_store_fault)
                 {
                     Ok(true) => (
                         json!({
@@ -133,11 +138,7 @@ pub async fn notify_registered_syncers(
                         }),
                         WRITE_NOTICE_BACKOFF,
                     ),
-                    Ok(false) => continue,
-                    Err(error) => {
-                        tracing::warn!(%error, "could not record an expiry notice");
-                        continue;
-                    }
+                    _ => continue,
                 }
             }
         };
@@ -202,4 +203,21 @@ pub async fn remove_writer_and_notify(
     )
     .await;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_sequenced_update_has_a_space_rev() {
+        assert_eq!(SpaceUpdate::SpaceDeleted.space_rev(), None);
+        let removed = SpaceUpdate::RepoRemoved {
+            repo: "did:plc:writer".to_string(),
+            space_rev: "3kspacerev".to_string(),
+            prev_space_rev: None,
+        };
+        assert_eq!(removed.space_rev(), Some("3kspacerev"));
+        warn_store_fault(&anyhow::anyhow!("database is locked"));
+    }
 }
