@@ -1133,7 +1133,6 @@ async fn an_imported_repo_keeps_its_records_blob_references() {
 /// removal's age is its space revision, a TID. Collection happens as the
 /// writer set is next written to; live writers, and recent removals, stay.
 #[tokio::test]
-#[ignore = "beta: collect removed writers after 72 hours"]
 async fn removed_writers_are_collected_after_72_hours() {
     let (_dir, store) = store().await;
     let uri = space().uri();

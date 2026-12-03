@@ -996,6 +996,7 @@ impl SpaceStore {
         let (space_uri, did) = (space_uri.to_string(), did.to_string());
         self.db
             .run(move |conn| {
+                collect_removed_writers(conn, &space_uri)?;
                 let latest: Option<String> = conn.query_row(
                     "SELECT MAX(space_rev) FROM space_writer WHERE space_uri = ?1",
                     params![space_uri],
@@ -1771,6 +1772,27 @@ fn put_member_row(
 }
 
 /// [`SpaceStore::upsert_writer`] on a connection or transaction.
+/// How long a removed repo stays in the writer set before it may be
+/// collected (0016 beta, §The sync boundary: "at least 72 hrs"). A syncer
+/// whose last space revision is older lists the whole writer set instead.
+const REMOVED_WRITER_RETENTION: std::time::Duration = std::time::Duration::from_secs(72 * 3600);
+
+/// Collect `space_uri`'s removed writers whose removal, read from its space
+/// revision (a TID), is older than [`REMOVED_WRITER_RETENTION`]. Run as the
+/// writer set is written to; no notification is sent.
+fn collect_removed_writers(conn: &rusqlite::Connection, space_uri: &str) -> Result<()> {
+    let micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .saturating_sub(REMOVED_WRITER_RETENTION)
+        .as_micros() as usize;
+    let cutoff = TID::from_time(micros, 0).to_string();
+    conn.execute(
+        "DELETE FROM space_writer WHERE space_uri = ?1 AND removed = 1 AND space_rev < ?2",
+        params![space_uri, cutoff],
+    )?;
+    Ok(())
+}
+
 fn upsert_writer_row(
     conn: &rusqlite::Connection,
     space_uri: &str,
@@ -1778,6 +1800,7 @@ fn upsert_writer_row(
     rev: &str,
     hash: Option<String>,
 ) -> Result<Option<WriterAdvance>> {
+    collect_removed_writers(conn, space_uri)?;
     // Each accepted update takes the next space revision: a TID after the
     // space's latest, so the writer set reads as a feed.
     let latest: Option<String> = conn.query_row(
