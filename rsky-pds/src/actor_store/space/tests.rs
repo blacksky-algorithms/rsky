@@ -1087,3 +1087,43 @@ async fn oplog_window_env_override() {
     assert_eq!(oplog_window(), 1);
     std::env::remove_var("PDS_SPACE_OPLOG_WINDOW");
 }
+
+/// clearRecords on a space the account has not written in yet starts its
+/// repo at the fresh rev, over no records.
+#[tokio::test]
+async fn clearing_a_repo_that_does_not_exist_yet_starts_it() {
+    let (_dir, store) = store().await;
+    let space = space();
+    assert!(store.repo_state(&space.uri()).await.unwrap().is_none());
+    let commit = store.clear_repo(&space, &[]).await.unwrap();
+    let state = store.repo_state(&space.uri()).await.unwrap().unwrap();
+    assert_eq!(state.rev, commit.rev);
+    assert_eq!(commit.hash, LtHash::new().hash());
+}
+
+/// An imported repo's records keep their blob references, so the blobs stay
+/// listed and served.
+#[tokio::test]
+async fn an_imported_repo_keeps_its_records_blob_references() {
+    let (_dir, store) = store().await;
+    let space = space();
+    let records = vec![ImportedRecord {
+        collection: "com.example.post".to_string(),
+        rkey: "a".to_string(),
+        cid: "bafyreiimportedrecord".to_string(),
+        bytes: vec![0xa0],
+        blob_cids: vec!["bafkreiimportedblob".to_string()],
+    }];
+    store
+        .replace_repo(&space, records, vec![], 100)
+        .await
+        .unwrap();
+    assert!(store
+        .space_references_blob(&space.uri(), "bafkreiimportedblob")
+        .await
+        .unwrap());
+    assert!(!store
+        .space_references_blob(&space.uri(), "bafkreisomethingelse")
+        .await
+        .unwrap());
+}

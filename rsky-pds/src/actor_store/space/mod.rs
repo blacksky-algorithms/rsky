@@ -1545,17 +1545,6 @@ impl SpaceStore {
                      PRIMARY KEY (space_uri, endpoint, token))",
                     [],
                 )?;
-                // A table made before expiry notices were tracked.
-                let has_flag = conn
-                    .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = 'expiry_notified'")?
-                    .exists([SYNC_REGISTRATION_TABLE])?;
-                if !has_flag {
-                    conn.execute(
-                        "ALTER TABLE space_sync_registration \
-                         ADD COLUMN expiry_notified INTEGER NOT NULL DEFAULT 0",
-                        [],
-                    )?;
-                }
                 // A renewal is a fresh registration: its next lapse is told
                 // again.
                 conn.execute(
