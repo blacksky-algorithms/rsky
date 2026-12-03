@@ -115,7 +115,9 @@ jobs:
     needs: [determine-workspace-members, check]
     runs-on: ubuntu-latest
     # A test that hangs otherwise burns the 6-hour runner cap before failing.
-    timeout-minutes: 45
+    # rsky-pds alone takes about 45 minutes (a 16-minute release build, then
+    # 29 minutes of tests), so the limit leaves it room to grow.
+    timeout-minutes: 75
     if: ${{ needs.determine-workspace-members.outputs.workspace_members != '[]' }}
     strategy:
       fail-fast: false
