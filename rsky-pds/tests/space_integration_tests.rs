@@ -1357,6 +1357,201 @@ async fn get_repo_answers_the_beta_star_to_a_beta_request() {
     }
 }
 
+/// GET `path` with a credential and an `Accept-Signature` request, answering
+/// the status, the response's headers (lower-cased names) and its body.
+async fn get_with_accept_signature(
+    client: &Client,
+    path: &str,
+    credential: &str,
+    accept_signature: &str,
+) -> (Status, std::collections::HashMap<String, String>, Vec<u8>) {
+    let mut request = client.get(path.to_string()).header(Header::new(
+        "Accept-Signature",
+        accept_signature.to_string(),
+    ));
+    for header in auth_headers(client, "GET", path, credential) {
+        request = request.header(header);
+    }
+    let response = request.dispatch().await;
+    let status = response.status();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|header| {
+            (
+                header.name().as_str().to_ascii_lowercase(),
+                header.value().to_string(),
+            )
+        })
+        .collect();
+    (
+        status,
+        headers,
+        response.into_bytes().await.unwrap_or_default(),
+    )
+}
+
+/// A commit's fields from a response body's `commit`.
+fn commit_fields(commit: &Value) -> rsky_space::mac::CommitFields {
+    use base64::engine::general_purpose::STANDARD_NO_PAD;
+    use base64::Engine;
+    let data = STANDARD_NO_PAD
+        .decode(
+            commit["data"]["$bytes"]
+                .as_str()
+                .unwrap()
+                .trim_end_matches('='),
+        )
+        .unwrap();
+    rsky_space::mac::CommitFields {
+        ver: commit["ver"].as_i64().unwrap(),
+        repo: commit["repo"].as_str().unwrap().to_string(),
+        space: commit["space"].as_str().unwrap().to_string(),
+        rev: commit["rev"].as_str().unwrap().to_string(),
+        data: data.try_into().unwrap(),
+    }
+}
+
+/// The 0016 beta's response MACs (proposal §Requesting a MAC): a syncer
+/// encapsulates against the author's `#atproto_kem` key, asks with
+/// `Accept-Signature`, and gets the covered header and an `hmac-sha256`
+/// signature it verifies under its shared secret. getRecord answers the
+/// record profile; getLatestCommit, listRepoOps and getRepo the commit
+/// profile, the commit as the caller named the space. A request the host
+/// cannot fulfill is refused. (Atproto-Space-Want-Mac, the alpha's, is
+/// covered by the tests above.)
+#[tokio::test]
+#[ignore = "beta: Accept-Signature MACs are not served yet"]
+async fn responses_carry_a_beta_mac_when_asked_with_accept_signature() {
+    use rsky_space::mac::{
+        format_mac_request, verify_commit_mac, verify_record_mac, MacProfile, ResponseHeaders,
+    };
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kmac", "mac me").await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let kem = s
+        .client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .ensure_kem_key(AUTHOR_DID)
+        .await
+        .unwrap();
+    let author_kem_key = rsky_pds::kem::kem_did_key(&kem).unwrap();
+    let headers_of = |h: &std::collections::HashMap<String, String>,
+                      covered: &str|
+     -> (Option<String>, Option<String>, Option<String>) {
+        (
+            h.get(covered).cloned(),
+            h.get("signature-input").cloned(),
+            h.get("signature").cloned(),
+        )
+    };
+
+    // getRecord: the record profile.
+    let sent = rsky_space::kem::encapsulate(&author_kem_key).unwrap();
+    let path = format!(
+        "/xrpc/com.atproto.space.getRecord?space={beta}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kmac"
+    );
+    let (status, headers, body) = get_with_accept_signature(
+        &s.client,
+        &path,
+        &credential,
+        &format_mac_request(MacProfile::Record, &sent.key_share),
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    assert!(
+        headers
+            .get("vary")
+            .is_some_and(|v| v.contains("Accept-Signature")),
+        "{headers:?}"
+    );
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let (covered, input, signature) = headers_of(&headers, "atproto-space-record");
+    verify_record_mac(
+        body["uri"].as_str().unwrap(),
+        body["cid"].as_str().unwrap(),
+        &sent.key_share,
+        &sent.shared_secret,
+        ResponseHeaders {
+            covered: covered.as_deref(),
+            signature_input: input.as_deref(),
+            signature: signature.as_deref(),
+        },
+    )
+    .unwrap();
+
+    // getLatestCommit and listRepoOps: the commit profile, over the commit in
+    // the body, named as the caller named the space.
+    for method in ["getLatestCommit", "listRepoOps"] {
+        let sent = rsky_space::kem::encapsulate(&author_kem_key).unwrap();
+        let path = format!("/xrpc/com.atproto.space.{method}?space={beta}&repo={AUTHOR_DID}");
+        let (status, headers, body) = get_with_accept_signature(
+            &s.client,
+            &path,
+            &credential,
+            &format_mac_request(MacProfile::Commit, &sent.key_share),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{method}");
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let commit = commit_fields(&body["commit"]);
+        assert_eq!(commit.space, beta, "{method}");
+        let (covered, input, signature) = headers_of(&headers, "atproto-space-commit");
+        verify_commit_mac(
+            &commit,
+            &sent.key_share,
+            &sent.shared_secret,
+            ResponseHeaders {
+                covered: covered.as_deref(),
+                signature_input: input.as_deref(),
+                signature: signature.as_deref(),
+            },
+        )
+        .unwrap_or_else(|error| panic!("{method}: {error}"));
+    }
+
+    // getRepo: the commit profile, over the archive's metadata.
+    let sent = rsky_space::kem::encapsulate(&author_kem_key).unwrap();
+    let path = format!("/xrpc/com.atproto.space.getRepo?space={beta}&repo={AUTHOR_DID}");
+    let (status, headers, bytes) = get_with_accept_signature(
+        &s.client,
+        &path,
+        &credential,
+        &format_mac_request(MacProfile::Commit, &sent.key_share),
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    let archive = rsky_space::star::decode_star(&bytes).unwrap();
+    let meta = archive.metadata.to_json();
+    let commit = commit_fields(&json!({
+        "ver": meta["ver"], "repo": meta["repo"], "space": meta["space"], "rev": meta["rev"],
+        "data": meta["data"],
+    }));
+    let (covered, input, signature) = headers_of(&headers, "atproto-space-commit");
+    verify_commit_mac(
+        &commit,
+        &sent.key_share,
+        &sent.shared_secret,
+        ResponseHeaders {
+            covered: covered.as_deref(),
+            signature_input: input.as_deref(),
+            signature: signature.as_deref(),
+        },
+    )
+    .unwrap();
+
+    // A request the host cannot fulfill: a keyid that is not a DID.
+    let bad = "mac=(\"atproto-space-record\";sf);keyid=\"key-1\";tag=\"atproto-space-record\"";
+    let path = format!(
+        "/xrpc/com.atproto.space.getRecord?space={beta}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kmac"
+    );
+    let (status, _, _) = get_with_accept_signature(&s.client, &path, &credential, bad).await;
+    assert_eq!(status, Status::BadRequest);
+}
+
 #[tokio::test]
 async fn put_and_apply_writes() {
     let s = setup().await;
