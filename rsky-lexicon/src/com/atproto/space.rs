@@ -632,9 +632,28 @@ pub struct ListSpacesOutput {
     pub spaces: Vec<SpaceInfo>,
 }
 
-/// One entry in `listSpaces`: the space and the viewer's relationship to it.
+/// One entry in `listSpaces`: the 0016 beta's `spaceView` (`space`, and
+/// `repoRev`/`data`/`spaceRev` when they apply) beside the alpha's `uri` and
+/// the viewer's relationship to the space.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceInfo {
+    /// The space as a `space-ref` (`at:space/`).
+    pub space: String,
+    /// The current revision of the viewer's repo in the space, if it has one.
+    #[serde(rename = "repoRev", default, skip_serializing_if = "Option::is_none")]
+    pub repo_rev: Option<String>,
+    /// The current commit `data` of the viewer's repo in the space, if it has
+    /// one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::atproto_bytes::option"
+    )]
+    pub data: Option<Vec<u8>>,
+    /// The space's current revision; only for its authority.
+    #[serde(rename = "spaceRev", default, skip_serializing_if = "Option::is_none")]
+    pub space_rev: Option<String>,
+    /// The alpha's name for the space, `at://`.
     pub uri: String,
     #[serde(rename = "isOwner")]
     pub is_owner: bool,
@@ -1307,13 +1326,17 @@ mod tests {
             &ListSpacesOutput {
                 cursor: None,
                 spaces: vec![SpaceInfo {
+                    space: "at:space/did:plc:auth/com.example.forum/self".to_string(),
+                    repo_rev: Some("3jzfcijpj2z2a".to_string()),
+                    data: Some(vec![0xab; 4]),
+                    space_rev: Some("3jzfcijpj2z2b".to_string()),
                     uri: SPACE.to_string(),
                     is_owner: true,
                     is_member: true,
                     created_at: "2026-01-01T00:00:00.000Z".to_string(),
                 }],
             },
-            r#"{"spaces":[{"uri":"at://did:plc:auth/space/com.example.forum/self","isOwner":true,"isMember":true,"createdAt":"2026-01-01T00:00:00.000Z"}]}"#,
+            r#"{"spaces":[{"space":"at:space/did:plc:auth/com.example.forum/self","repoRev":"3jzfcijpj2z2a","data":{"$bytes":"q6urqw"},"spaceRev":"3jzfcijpj2z2b","uri":"at://did:plc:auth/space/com.example.forum/self","isOwner":true,"isMember":true,"createdAt":"2026-01-01T00:00:00.000Z"}]}"#,
         );
     }
 

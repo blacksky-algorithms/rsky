@@ -5529,7 +5529,6 @@ async fn space_sync_names_a_taken_down_or_deactivated_account() {
 /// authority. The alpha's `uri`, `isOwner`, `isMember` and `createdAt` stay
 /// beside them for the clients that read those.
 #[tokio::test]
-#[ignore = "beta: listSpaces spaceView"]
 async fn list_spaces_answers_the_beta_space_view() {
     let s = setup().await;
     let credential = mint_credential(&s).await;

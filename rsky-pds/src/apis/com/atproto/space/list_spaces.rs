@@ -66,20 +66,32 @@ pub async fn space_list_spaces(
     // Everything listed is a space the viewer holds a repo in, so `isMember`
     // is always true; `isOwner` distinguishes the ones the viewer anchors.
     // The authority is preferred from the row, with the URI as a fallback.
-    let spaces = rows
-        .into_iter()
-        .map(|(uri, authority, created_at)| {
-            let is_owner = authority == did
-                || SpaceId::parse(&uri)
-                    .map(|s| s.authority == did)
-                    .unwrap_or(false);
-            SpaceInfo {
-                uri,
-                is_owner,
-                is_member: true,
-                created_at,
-            }
-        })
-        .collect();
+    let mut spaces = Vec::with_capacity(rows.len());
+    for (uri, authority, created_at) in rows {
+        let space_id = SpaceId::parse(&uri).ok();
+        let is_owner = authority == did || space_id.as_ref().is_some_and(|s| s.authority == did);
+        // The 0016 beta's spaceView: the viewer's repo in the space, if it
+        // has one, and the space's revision for its authority.
+        let repo = reader.space.repo_state(&uri).await.map_err(space_error)?;
+        let space_rev = if is_owner {
+            reader
+                .space
+                .latest_space_rev(&uri)
+                .await
+                .map_err(space_error)?
+        } else {
+            None
+        };
+        spaces.push(SpaceInfo {
+            space: space_id.as_ref().map_or(uri.clone(), SpaceId::space_ref),
+            repo_rev: repo.as_ref().map(|state| state.rev.clone()),
+            data: repo.as_ref().map(|state| state.hash().to_vec()),
+            space_rev,
+            uri,
+            is_owner,
+            is_member: true,
+            created_at,
+        });
+    }
     Ok(Json(ListSpacesOutput { cursor, spaces }))
 }
