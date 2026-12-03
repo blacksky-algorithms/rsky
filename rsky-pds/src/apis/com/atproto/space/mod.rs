@@ -29,6 +29,7 @@ pub mod create_record;
 pub mod create_space;
 pub mod delete_record;
 pub mod delete_space;
+pub mod delivery;
 pub mod export_space_meta;
 pub mod get_blob;
 pub mod get_delegation_token;
