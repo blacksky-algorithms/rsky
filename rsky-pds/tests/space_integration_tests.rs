@@ -4394,6 +4394,87 @@ async fn notify_credential_revoked_rejects_revoked_credentials() {
     assert!(credential_revoked(&s.client, &s.space, "jti-for-member").await);
 }
 
+const NOTIFY_CREDENTIALS_REVOKED: &str = "/xrpc/com.atproto.space.notifyCredentialsRevoked";
+const NOTIFY_CREDENTIALS_REVOKED_LXM: &str = "com.atproto.space.notifyCredentialsRevoked";
+
+/// The 0016 beta renames notifyCredentialRevoked to notifyCredentialsRevoked
+/// (same input; service auth bound to the new `lxm`). It takes the space in
+/// either form, and the revoked credential no longer reads. The alpha method
+/// stays. A token bound to the alpha `lxm` is refused here, and 1 to 100
+/// jtis are required.
+#[tokio::test]
+#[ignore = "beta: notifyCredentialsRevoked"]
+async fn notify_credentials_revoked_is_the_beta_name_for_revocation() {
+    let s = setup().await;
+    create_post(&s, "3kfirst", "hello").await;
+    let credential = mint_credential(&s).await;
+    let jti = credential_claims(&credential)["jti"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let get_record = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kfirst",
+        s.space
+    );
+    let (status, body) = get_json(&s.client, &get_record, &credential).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let author_keypair = actor_keypair(&s.client, AUTHOR_DID).await;
+    let token =
+        |lxm: &str| mint_space_service_token(&author_keypair, AUTHOR_DID, AUTHOR_DID, lxm).unwrap();
+
+    // A token for the alpha method does not authorize the beta one.
+    let (status, _) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIALS_REVOKED,
+        &token(
+            rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM,
+        ),
+        json!({"space": beta, "credentials": [jti]}),
+    )
+    .await;
+    assert_ne!(status, Status::Ok);
+    assert!(!credential_revoked(&s.client, &s.space, &jti).await);
+
+    // 1 to 100 jtis.
+    for credentials in [vec![], (0..101).map(|i| format!("jti-{i}")).collect()] {
+        let (status, body) = post_json(
+            &s.client,
+            NOTIFY_CREDENTIALS_REVOKED,
+            &token(NOTIFY_CREDENTIALS_REVOKED_LXM),
+            json!({"space": beta, "credentials": credentials}),
+        )
+        .await;
+        assert_eq!(status, Status::BadRequest, "{body}");
+        assert_eq!(body["error"], "InvalidRequest", "{body}");
+    }
+
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIALS_REVOKED,
+        &token(NOTIFY_CREDENTIALS_REVOKED_LXM),
+        json!({"space": beta, "credentials": [jti]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert!(credential_revoked(&s.client, &s.space, &jti).await);
+    let (status, _) = get_json(&s.client, &get_record, &credential).await;
+    assert_ne!(status, Status::Ok);
+
+    // The alpha method still answers, with its own lxm.
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &token(
+            rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM,
+        ),
+        json!({"space": s.space, "credentials": ["jti-alpha"]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert!(credential_revoked(&s.client, &s.space, "jti-alpha").await);
+}
+
 const REMOTE_AUTHORITY: &str = "did:plc:remoteauthorityzzzzzzzz";
 
 /// A keypair for an account on another host, and its DID document in this
