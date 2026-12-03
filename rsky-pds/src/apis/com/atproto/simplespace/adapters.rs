@@ -38,10 +38,7 @@ pub fn config_to_policy(config: &simplespace::Config) -> Result<SpacePolicy, Api
         }
         "managing-app" => {
             let managing_app = config.managing_app.clone().ok_or_else(|| {
-                tracing::warn!(
-                    policy = %policy_type,
-                    "Translation failed: managingApp required for managing-app policy"
-                );
+                tracing::warn!(policy = %policy_type, "managing-app policy without managingApp");
                 ApiError::InvalidRequest(
                     "managingApp field is required when policy is 'managing-app'".to_string(),
                 )
@@ -52,10 +49,7 @@ pub fn config_to_policy(config: &simplespace::Config) -> Result<SpacePolicy, Api
             }))
         }
         other => {
-            tracing::warn!(
-                policy = %other,
-                "Translation failed: unknown policy type"
-            );
+            tracing::warn!(policy = %other, "Translation failed: unknown policy type");
             Err(ApiError::InvalidRequest(format!(
                 "Unknown policy type '{}'. Valid values: public, member-list, managing-app",
                 other
@@ -176,13 +170,12 @@ mod tests {
             "SpaceAlreadyExists".to_string(),
             "a space with this type and key already exists".to_string(),
         ));
-        match error {
-            ApiError::BadRequest(name, message) => {
-                assert_eq!(name, "SpaceExists");
-                assert_eq!(message, "a space with this type and key already exists");
-            }
-            other => panic!("expected BadRequest, got {other:?}"),
-        }
+        assert!(matches!(
+            error,
+            ApiError::BadRequest(name, message)
+                if name == "SpaceExists"
+                    && message == "a space with this type and key already exists"
+        ));
     }
 
     #[test]
@@ -191,10 +184,7 @@ mod tests {
             "SpaceNotFound".to_string(),
             "no such space".to_string(),
         ));
-        match error {
-            ApiError::BadRequest(name, _) => assert_eq!(name, "SpaceNotFound"),
-            other => panic!("expected BadRequest, got {other:?}"),
-        }
+        assert!(matches!(error, ApiError::BadRequest(name, _) if name == "SpaceNotFound"));
         assert!(matches!(
             new_create_error_to_old(ApiError::RuntimeError),
             ApiError::RuntimeError
@@ -320,11 +310,30 @@ mod tests {
 
         let config = policy_to_config(&policy);
         assert_eq!(config.policy, Some("member-list".to_string()));
-        if let Some(simplespace::AppAccess::AllowList(list)) = config.app_access {
-            assert_eq!(list.allowed, vec!["https://app.example.com".to_string()]);
-        } else {
-            panic!("Expected AllowList app_access");
-        }
+        assert_eq!(
+            config.app_access,
+            Some(simplespace::AppAccess::AllowList(
+                simplespace::AppAccessAllowList {
+                    allowed: vec!["https://app.example.com".to_string()],
+                }
+            ))
+        );
+    }
+
+    /// The legacy API has no personal space; one reads as a member-list
+    /// space open to any app.
+    #[test]
+    fn test_policy_to_config_maps_a_personal_space_to_member_list() {
+        let policy =
+            SpacePolicy::Personalspace(rsky_lexicon::com::atproto::personalspace::Policy {});
+        assert_eq!(
+            policy_to_config(&policy),
+            simplespace::Config {
+                policy: Some("member-list".to_string()),
+                app_access: Some(simplespace::AppAccess::Open(simplespace::AppAccessOpen {})),
+                managing_app: None,
+            }
+        );
     }
 
     /// `allowedApps: []` admits no app (reference `isAppAuthorized`). As a
@@ -341,15 +350,14 @@ mod tests {
         });
 
         let config = policy_to_config(&policy);
-        match &config.app_access {
-            Some(simplespace::AppAccess::AllowList(list)) => assert!(list.allowed.is_empty()),
-            other => panic!("expected an empty AllowList, got {other:?}"),
-        }
+        assert_eq!(
+            config.app_access,
+            Some(simplespace::AppAccess::AllowList(
+                simplespace::AppAccessAllowList { allowed: vec![] }
+            ))
+        );
         // Sent back through the legacy API, it still admits no app.
-        match config_to_policy(&config).unwrap() {
-            SpacePolicy::Memberspace(policy) => assert_eq!(policy.allowed_apps, Some(vec![])),
-            other => panic!("expected a memberspace policy, got {other:?}"),
-        }
+        assert_eq!(config_to_policy(&config).unwrap(), policy);
     }
 
     #[test]
