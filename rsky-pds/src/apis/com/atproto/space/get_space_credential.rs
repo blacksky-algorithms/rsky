@@ -242,3 +242,35 @@ fn mint_denial(error: HostError) -> ApiError {
         other => ApiError::InvalidRequest(other.to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_mint_is_named_for_the_client() {
+        let named = |error| match mint_denial(error) {
+            ApiError::BadRequest(name, _) => (400, name),
+            ApiError::UpstreamResponse(status, name, _) => (status, name),
+            other => (0, format!("{other:?}")),
+        };
+        assert_eq!(
+            named(HostError::NotAuthorized),
+            (400, "SpaceNotFound".to_string())
+        );
+        assert_eq!(
+            named(HostError::AttestationRequired),
+            (403, "AppNotAuthorized".to_string())
+        );
+        assert_eq!(
+            named(HostError::Attestation("bad signature".to_string())),
+            (400, "InvalidClientAttestation".to_string())
+        );
+        assert_eq!(
+            named(HostError::Resolution("no answer".to_string())),
+            (403, "NotAuthorized".to_string())
+        );
+        // Anything else is the request's fault.
+        assert_eq!(named(HostError::Key("short".to_string())).0, 0);
+    }
+}

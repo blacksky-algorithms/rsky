@@ -2163,6 +2163,31 @@ async fn put_members_and_remove_members_change_the_member_list_in_one_call() {
         Some("com.atproto.space.defs#repoRemoved"),
         "revoking write takes the account out of the writer set"
     );
+    // A full page carries a cursor to the rest.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.memberspace.listMembers?space={}&limit=2",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["members"].as_array().unwrap().len(), 2, "{body}");
+    let cursor = body["cursor"].as_str().expect("a cursor").to_string();
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.memberspace.listMembers?space={}&limit=2&cursor={cursor}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["members"].as_array().unwrap().len(), 1, "{body}");
+    assert!(body.get("cursor").is_none(), "{body}");
 
     // Two members dropped; a DID that is not a member is ignored.
     let (status, body) = post_json(
@@ -4460,6 +4485,24 @@ async fn notify_credentials_revoked_is_the_beta_name_for_revocation() {
     let (status, _) = get_json(&s.client, &get_record, &credential).await;
     assert_ne!(status, Status::Ok);
 
+    // Addressed to a repo this host does not keep, the notice is refused.
+    let elsewhere = mint_space_service_token(
+        &author_keypair,
+        AUTHOR_DID,
+        "did:plc:notheldhereaaaaaaaaaaaaa",
+        NOTIFY_CREDENTIALS_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, _) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIALS_REVOKED,
+        &elsewhere,
+        json!({"space": beta, "credentials": ["jti-elsewhere"]}),
+    )
+    .await;
+    assert_ne!(status, Status::Ok);
+    assert!(!credential_revoked(&s.client, &s.space, "jti-elsewhere").await);
+
     // The alpha method still answers, with its own lxm.
     let (status, body) = post_json(
         &s.client,
@@ -5078,4 +5121,80 @@ async fn legacy_simplespace_methods_forward_to_their_successors() {
     .await;
     assert_eq!(status, Status::Ok, "{body}");
     assert_eq!(members().await, json!([]));
+}
+
+/// The alpha's response MACs (spec §Requesting a MAC): a syncer names an
+/// ephemeral P-256 key in `Atproto-Space-Want-Mac`, and the host answers
+/// with `Atproto-Space-Mac` under the secret it shares with the author's
+/// `#atproto_kem` key: getRecord the record MAC over the record's URI and
+/// CID, getRepo a commit MAC.
+#[tokio::test]
+async fn responses_carry_an_alpha_mac_when_asked_with_want_mac() {
+    use rsky_pds::space_mac::{
+        build_record_uri, derive_shared_secret_syncer, encode_p256_did_key, parse_mac_from_header,
+        MAC_HEADER_NAME, WANT_MAC_HEADER_NAME,
+    };
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kalphamac", "alpha mac").await;
+    let author_kem = s
+        .client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .ensure_kem_key(AUTHOR_DID)
+        .await
+        .unwrap();
+    let syncer = p256::SecretKey::random(&mut rand::thread_rng());
+    let key_share = encode_p256_did_key(&syncer.public_key());
+    let get = |path: String, mac_type: &'static str| {
+        let (s, credential, key_share) = (&s, &credential, &key_share);
+        async move {
+            let mut request = s.client.get(path.clone()).header(Header::new(
+                WANT_MAC_HEADER_NAME,
+                format!("type=\"{mac_type}\", ver=1, key_share=\"{key_share}\""),
+            ));
+            for header in auth_headers(&s.client, "GET", &path, credential) {
+                request = request.header(header);
+            }
+            let response = request.dispatch().await;
+            assert_eq!(response.status(), Status::Ok, "{path}");
+            let mac = response
+                .headers()
+                .get_one(MAC_HEADER_NAME)
+                .map(str::to_string);
+            (mac, response.into_bytes().await.unwrap_or_default())
+        }
+    };
+
+    let (mac, body) = get(
+        format!(
+            "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kalphamac",
+            s.space
+        ),
+        "atproto-space-record",
+    )
+    .await;
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let mac = parse_mac_from_header(&mac.expect("a record MAC")).unwrap();
+    let secret = derive_shared_secret_syncer(&syncer, &author_kem.public_key()).unwrap();
+    let cid: lexicon_cid::Cid = body["cid"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        mac,
+        rsky_space::compute_response_record_mac(
+            &secret,
+            &build_record_uri(&s.space, AUTHOR_DID, COLLECTION, "3kalphamac"),
+            &cid.to_bytes(),
+        )
+    );
+
+    let (mac, _) = get(
+        format!(
+            "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        "atproto-space-repo",
+    )
+    .await;
+    parse_mac_from_header(&mac.expect("a commit MAC")).unwrap();
 }

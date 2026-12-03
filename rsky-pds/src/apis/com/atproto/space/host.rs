@@ -262,10 +262,7 @@ mod tests {
             serde_json::json!({"publicRead": true}),
         ] {
             let err = parse_policy(bad).unwrap_err();
-            assert!(
-                matches!(&err, ApiError::BadRequest(name, _) if name == "UnsupportedPolicy"),
-                "{err:?}"
-            );
+            assert!(matches!(&err, ApiError::BadRequest(name, _) if name == "UnsupportedPolicy"));
         }
         // A managedspace service identifier must be did#fragment.
         assert!(parse_policy(serde_json::json!({

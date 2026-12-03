@@ -384,3 +384,57 @@ async fn registered_syncers_are_told_of_a_removed_writer() {
         "{update}"
     );
 }
+
+/// Requests the host can refuse without consuming a delegation token: a
+/// `credentialKey` that is not a key, a notify token outside the lexicon's 1
+/// to 512 characters, and a delegation token that does not decode. A space whose authority is not hosted here
+/// is not one this host deleted, and goes on to be refused for want of a
+/// grant.
+#[tokio::test]
+async fn malformed_authorizations_are_refused_up_front() {
+    let (_dir, client) = setup().await;
+    let post = |body: Value| {
+        let client = &client;
+        async move {
+            let response = client
+                .post(AUTHORIZE)
+                .header(ContentType::JSON)
+                .body(body.to_string())
+                .dispatch()
+                .await;
+            let status = response.status();
+            (
+                status,
+                response.into_json::<Value>().await.unwrap_or(Value::Null),
+            )
+        }
+    };
+    let (status, body) = post(json!({"space": space(), "credentialKey": "not-a-key"})).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRequest", "{body}");
+    for token in [String::new(), "t".repeat(513)] {
+        let (status, body) = post(json!({
+            "space": space(),
+            "credentialKey": credential_key(),
+            "notify": {"endpoint": "https://syncer.example", "token": token},
+        }))
+        .await;
+        assert_eq!(status, Status::BadRequest, "{body}");
+        assert_eq!(body["error"], "InvalidRequest", "{body}");
+    }
+    let (status, body) = post(json!({
+        "space": space(),
+        "credentialKey": credential_key(),
+        "delegationToken": "not-a-jwt",
+    }))
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRequest", "{body}");
+    let (status, body) = post(json!({
+        "space": "at://did:plc:notheldhereaaaaaaaaaaaaa/space/com.example.forum/main",
+        "credentialKey": credential_key(),
+    }))
+    .await;
+    assert_ne!(status, Status::Ok, "{body}");
+    assert_ne!(body["error"], "SpaceDeleted", "{body}");
+}
