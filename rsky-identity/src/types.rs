@@ -104,8 +104,9 @@ pub struct MemoryCache {
 impl MemoryCache {
     pub fn new(stale_ttl: Option<Duration>, max_ttl: Option<Duration>) -> Self {
         Self {
-            stale_ttl: stale_ttl.unwrap_or_else(|| Duration::new(HOUR as u64, 0)),
-            max_ttl: max_ttl.unwrap_or_else(|| Duration::new(DAY as u64, 0)),
+            // HOUR and DAY are in milliseconds.
+            stale_ttl: stale_ttl.unwrap_or_else(|| Duration::from_millis(HOUR as u64)),
+            max_ttl: max_ttl.unwrap_or_else(|| Duration::from_millis(DAY as u64)),
             cache: RwLock::new(BTreeMap::new()),
         }
     }
@@ -222,7 +223,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "bug: the default TTLs read millisecond constants as seconds (stale after ~42 days, expired after ~2.7 years)"]
     async fn memory_cache_defaults_are_stale_after_an_hour_and_expired_after_a_day() {
         let cache = MemoryCache::new(None, None);
         let did = "did:example:dave".to_owned();
