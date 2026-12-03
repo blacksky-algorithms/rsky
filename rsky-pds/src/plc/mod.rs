@@ -205,7 +205,7 @@ impl Client {
         signer: &SecretKey,
         kem_key: &str,
     ) -> Result<bool> {
-        let last_op: CompatibleOp = match self.ensure_last_op(did).await? {
+        let last_op: CompatibleOp = match self.get_last_op(did).await? {
             CompatibleOpOrTombstone::CreateOpV1(last_op) => CompatibleOp::CreateOpV1(last_op),
             CompatibleOpOrTombstone::Operation(last_op) => {
                 if last_op
@@ -218,9 +218,7 @@ impl Client {
                 }
                 CompatibleOp::Operation(last_op)
             }
-            CompatibleOpOrTombstone::Tombstone(_) => {
-                panic!("ensure_last_op() didn't prevent tombstone")
-            }
+            CompatibleOpOrTombstone::Tombstone(_) => bail!("Cannot apply op to tombstone"),
         };
         let op = update_kem_key_op(last_op, signer, kem_key.to_owned()).await?;
         self.send_operation(did, &OpOrTombstone::Operation(op))
@@ -246,6 +244,56 @@ mod tests {
     fn keypair(byte: u8) -> Keypair {
         let secret = secp256k1::SecretKey::from_slice(&[byte; 32]).unwrap();
         Keypair::from_secret_key(&Secp256k1::new(), &secret)
+    }
+
+    /// update_kem_key sends nothing when the directory already serves the
+    /// key, builds on a legacy create operation, and refuses a tombstone.
+    #[tokio::test]
+    async fn update_kem_key_skips_a_published_key_and_refuses_a_tombstone() {
+        let rotation = keypair(0x11);
+        let kem_key = encode_did_key(&keypair(0x44).public_key());
+        let did = "did:plc:alice".to_owned();
+        let plc = MockPlc::start(&encode_did_key(&rotation.public_key()), BTreeMap::new());
+        let client = Client::new(plc.url.clone());
+
+        let mut published = genesis_op();
+        published
+            .verification_methods
+            .insert("atproto_kem".to_owned(), kem_key.clone());
+        plc.set_last_op(&did, serde_json::to_value(&published).unwrap());
+        assert!(!client
+            .update_kem_key(&did, &rotation.secret_key(), &kem_key)
+            .await
+            .unwrap());
+        assert!(plc.posted().is_empty());
+
+        plc.set_last_op(
+            &did,
+            serde_json::json!({
+                "type": "create",
+                "signingKey": encode_did_key(&keypair(0x22).public_key()),
+                "recoveryKey": encode_did_key(&rotation.public_key()),
+                "handle": "alice.test",
+                "service": "https://pds.test",
+                "prev": null,
+                "sig": "c2ln",
+            }),
+        );
+        assert!(client
+            .update_kem_key(&did, &rotation.secret_key(), &kem_key)
+            .await
+            .unwrap());
+        let op: Operation = serde_json::from_value(plc.posted()[0].clone()).unwrap();
+        assert_eq!(op.verification_methods.get("atproto_kem"), Some(&kem_key));
+
+        plc.set_last_op(
+            &did,
+            serde_json::json!({"type": "plc_tombstone", "prev": "bafyprev", "sig": "c2ln"}),
+        );
+        assert!(client
+            .update_kem_key(&did, &rotation.secret_key(), &kem_key)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
