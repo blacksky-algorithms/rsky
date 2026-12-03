@@ -84,10 +84,11 @@ pub async fn notify_registered_syncers(
         .inspect_err(warn_store_fault)
         .unwrap_or_default();
     for registration in registrations {
-        let (body, backoff) = match &update {
+        // Each notice, and whether it is one to deliver reliably.
+        let (body, reliable) = match &update {
             SpaceUpdate::SpaceDeleted => (
                 json!({"$type": "com.atproto.space.notifySpaceUpdate#spaceDeleted"}),
-                WRITE_NOTICE_BACKOFF,
+                true,
             ),
             SpaceUpdate::RepoWrite {
                 repo,
@@ -106,7 +107,7 @@ pub async fn notify_registered_syncers(
                 if let Some(prev) = prev_space_rev {
                     write["prevSpaceRev"] = json!(prev);
                 }
-                (write, ONCE)
+                (write, false)
             }
             SpaceUpdate::RepoRemoved {
                 repo,
@@ -121,7 +122,7 @@ pub async fn notify_registered_syncers(
                 if let Some(prev) = prev_space_rev {
                     removed["prevSpaceRev"] = json!(prev);
                 }
-                (removed, ONCE)
+                (removed, false)
             }
             SpaceUpdate::RepoWrite { .. } | SpaceUpdate::RepoRemoved { .. } => {
                 let space_rev = update.space_rev().unwrap_or_default();
@@ -136,21 +137,30 @@ pub async fn notify_registered_syncers(
                             "$type": "com.atproto.space.notifySpaceUpdate#registrationExpired",
                             "spaceRev": space_rev,
                         }),
-                        WRITE_NOTICE_BACKOFF,
+                        true,
                     ),
                     _ => continue,
                 }
             }
         };
-        spawn_space_update(
-            registration.endpoint,
-            json!({
-                "space": space.space_ref(),
-                "token": registration.token,
-                "update": body,
-            }),
-            backoff,
-        );
+        let notice = json!({
+            "space": space.space_ref(),
+            "token": registration.token,
+            "update": body,
+        });
+        // An expiry or deletion notice is to be delivered reliably, for 72
+        // hours: through the outbox, which survives a restart, when the
+        // server has one.
+        match (space_store.outbox(), reliable) {
+            (Some(outbox), true) => {
+                let _ = outbox
+                    .enqueue_and_send(&registration.endpoint, notice)
+                    .await
+                    .inspect_err(warn_store_fault);
+            }
+            (_, true) => spawn_space_update(registration.endpoint, notice, WRITE_NOTICE_BACKOFF),
+            (_, false) => spawn_space_update(registration.endpoint, notice, ONCE),
+        }
     }
 }
 

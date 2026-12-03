@@ -585,6 +585,18 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
 
     let background_queue = BackgroundQueue::default();
     let notice_outbox = notice_outbox::NoticeOutbox::new(account_db.clone());
+    if !read_only {
+        let outbox = notice_outbox.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(notice_outbox::PASS_INTERVAL).await;
+                let _ = outbox
+                    .deliver_due(chrono::Utc::now())
+                    .await
+                    .inspect_err(notice_outbox::warn_pass_failed);
+            }
+        });
+    }
     let account_manager = AccountManager::new(account_db);
     let branding = ui::branding::Branding::from_env(&cfg.service.hostname)
         .expect("the branding environment must parse");

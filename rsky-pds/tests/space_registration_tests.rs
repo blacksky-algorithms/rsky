@@ -802,7 +802,6 @@ async fn first_attempt(server: &MockServer) {
 /// syncer could not take is delivered on a later pass, so neither a
 /// failing syncer nor a restart loses it.
 #[tokio::test]
-#[ignore = "beta: a persistent outbox for expiry and deletion notices"]
 async fn an_expiry_notice_is_kept_until_the_syncer_takes_it() {
     use rsky_pds::notice_outbox::NoticeOutbox;
     let (_dir, client, token) = setup_with_token().await;
@@ -840,7 +839,6 @@ async fn an_expiry_notice_is_kept_until_the_syncer_takes_it() {
 /// A notice the syncer refuses outright (a 4xx) is dropped at once; one it
 /// still cannot take after 72 hours is dropped then.
 #[tokio::test]
-#[ignore = "beta: a persistent outbox for expiry and deletion notices"]
 async fn a_notice_is_dropped_when_refused_or_72_hours_old() {
     use rsky_pds::notice_outbox::NoticeOutbox;
     let (_dir, client, token) = setup_with_token().await;
@@ -881,7 +879,6 @@ async fn a_notice_is_dropped_when_refused_or_72_hours_old() {
 
 /// A space's deletion notice goes through the outbox too.
 #[tokio::test]
-#[ignore = "beta: a persistent outbox for expiry and deletion notices"]
 async fn a_deletion_notice_is_kept_until_the_syncer_takes_it() {
     use rsky_pds::notice_outbox::NoticeOutbox;
     let (_dir, client, token) = setup_with_token().await;
