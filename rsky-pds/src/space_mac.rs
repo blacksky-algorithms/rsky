@@ -477,11 +477,119 @@ pub async fn compute_response_mac<K: KemKeyProvider>(
 
 /// Helper to append to the Vary header without overwriting existing values.
 pub fn append_vary_header(existing: Option<&str>) -> String {
-    const WANT_MAC_HEADER: &str = "Atproto-Space-Want-Mac";
+    // The alpha's MAC request header and the 0016 beta's.
+    const MAC_REQUEST_HEADERS: &str = "Atproto-Space-Want-Mac, Accept-Signature";
     match existing {
-        Some(v) if !v.is_empty() => format!("{}, {}", v, WANT_MAC_HEADER),
-        _ => WANT_MAC_HEADER.to_string(),
+        Some(v) if !v.is_empty() => format!("{}, {}", v, MAC_REQUEST_HEADERS),
+        _ => MAC_REQUEST_HEADERS.to_string(),
     }
+}
+
+// =============================================================================
+// 0016 beta: Accept-Signature MACs (rsky_space::mac)
+// =============================================================================
+
+/// The 0016 beta's MAC request header.
+pub const ACCEPT_SIGNATURE_HEADER_NAME: &str = "Accept-Signature";
+
+/// The request's `Accept-Signature` header.
+#[derive(Debug, Clone)]
+pub enum AcceptSignatureHeader {
+    Absent,
+    One(String),
+    /// More than one value, which a host refuses.
+    Several,
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for AcceptSignatureHeader {
+    type Error = std::convert::Infallible;
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        let mut values = req.headers().get(ACCEPT_SIGNATURE_HEADER_NAME);
+        let header = match (values.next(), values.next()) {
+            (None, _) => AcceptSignatureHeader::Absent,
+            (Some(value), None) => AcceptSignatureHeader::One(value.to_string()),
+            (Some(_), Some(_)) => AcceptSignatureHeader::Several,
+        };
+        Outcome::Success(header)
+    }
+}
+
+fn invalid_mac_request(message: impl std::fmt::Display) -> crate::apis::ApiError {
+    crate::apis::ApiError::BadRequest("InvalidMacRequest".to_string(), message.to_string())
+}
+
+/// The 0016 beta MAC `accept` asks for, built by `build` under the secret
+/// the syncer shares with `author_did`'s `#atproto_kem` key (proposal
+/// §Requesting a MAC). `None` when there is no `Accept-Signature`, so alpha
+/// syncers are answered as before. A request that names no `profile` MAC, or
+/// one the host cannot fulfill, is refused, and so is a MAC for an author
+/// without a KEM key.
+pub async fn beta_mac<F>(
+    actor_store: &crate::actor_store::ActorStore,
+    author_did: &str,
+    accept: &AcceptSignatureHeader,
+    profile: rsky_space::mac::MacProfile,
+    build: F,
+) -> Result<Option<rsky_space::mac::MacHeaders>, crate::apis::ApiError>
+where
+    F: FnOnce(
+        &rsky_space::mac::MacRequest,
+        &[u8; 32],
+    ) -> rsky_space::Result<rsky_space::mac::MacHeaders>,
+{
+    let value = match accept {
+        AcceptSignatureHeader::Absent => return Ok(None),
+        AcceptSignatureHeader::Several => {
+            return Err(invalid_mac_request(
+                "missing or malformed Accept-Signature header",
+            ))
+        }
+        AcceptSignatureHeader::One(value) => value,
+    };
+    let request = rsky_space::mac::parse_mac_request(value, profile)
+        .map_err(invalid_mac_request)?
+        .ok_or_else(|| {
+            invalid_mac_request(format!("no MAC requested with tag \"{}\"", profile.tag()))
+        })?;
+    let kem_key = actor_store
+        .kem_key(author_did)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, did = author_did, "could not read a KEM key");
+            crate::apis::ApiError::RuntimeError
+        })?
+        .ok_or_else(|| {
+            crate::apis::ApiError::BadRequest(
+                "KemKeyNotAvailable".to_string(),
+                format!("{author_did} has no #atproto_kem key"),
+            )
+        })?;
+    let secret =
+        rsky_space::kem::decapsulate(&kem_key, &request.key_share).map_err(invalid_mac_request)?;
+    build(&request, &secret)
+        .map(Some)
+        .map_err(invalid_mac_request)
+}
+
+/// Set the 0016 beta MAC headers on `response`.
+pub fn set_beta_mac_headers(
+    response: &mut rocket::Response<'_>,
+    mac: &rsky_space::mac::MacHeaders,
+) {
+    response.set_header(rocket::http::Header::new(
+        mac.covered_name,
+        mac.covered.clone(),
+    ));
+    response.set_header(rocket::http::Header::new(
+        "Signature-Input",
+        mac.signature_input.clone(),
+    ));
+    response.set_header(rocket::http::Header::new(
+        "Signature",
+        mac.signature.clone(),
+    ));
 }
 
 // =============================================================================
@@ -549,7 +657,7 @@ impl<'r> FromRequest<'r> for WantMacHeader {
 ///
 /// This wraps any response type and adds:
 /// - `Atproto-Space-Mac` header with the MAC value (if provided)
-/// - `Vary: Atproto-Space-Want-Mac` header (always)
+/// - `Vary: Atproto-Space-Want-Mac, Accept-Signature` header (always)
 ///
 /// Usage:
 /// ```ignore
@@ -560,6 +668,8 @@ pub struct MacResponse<R> {
     inner: R,
     mac: Option<([u8; 32], MacType)>,
     version: u32,
+    /// The 0016 beta's Accept-Signature MAC, when one was asked for.
+    beta: Option<rsky_space::mac::MacHeaders>,
 }
 
 impl<R> MacResponse<R> {
@@ -577,7 +687,14 @@ impl<R> MacResponse<R> {
             inner,
             mac: mac_with_type,
             version,
+            beta: None,
         }
+    }
+
+    /// Answer with the 0016 beta MAC too, when one was asked for.
+    pub fn with_beta(mut self, beta: Option<rsky_space::mac::MacHeaders>) -> Self {
+        self.beta = beta;
+        self
     }
 
     /// Create a response without MAC (when MAC wasn't requested or computation failed).
@@ -586,6 +703,7 @@ impl<R> MacResponse<R> {
             inner,
             mac: None,
             version: 1,
+            beta: None,
         }
     }
 }
@@ -608,6 +726,9 @@ impl<'r, 'o: 'r, R: rocket::response::Responder<'r, 'o>> rocket::response::Respo
                 MAC_HEADER_NAME,
                 format_mac_header(mac_type, self.version, &mac),
             ));
+        }
+        if let Some(beta) = &self.beta {
+            set_beta_mac_headers(&mut response, beta);
         }
 
         Ok(response)
@@ -937,17 +1058,16 @@ mod tests {
     #[test]
     fn vary_header_appends_correctly() {
         // Empty existing header
-        assert_eq!(append_vary_header(None), "Atproto-Space-Want-Mac");
-        assert_eq!(append_vary_header(Some("")), "Atproto-Space-Want-Mac");
+        // The alpha's MAC request header and the 0016 beta's.
+        let mac = "Atproto-Space-Want-Mac, Accept-Signature";
+        assert_eq!(append_vary_header(None), mac);
+        assert_eq!(append_vary_header(Some("")), mac);
 
         // With existing header
-        assert_eq!(
-            append_vary_header(Some("Accept")),
-            "Accept, Atproto-Space-Want-Mac"
-        );
+        assert_eq!(append_vary_header(Some("Accept")), format!("Accept, {mac}"));
         assert_eq!(
             append_vary_header(Some("Accept, Content-Type")),
-            "Accept, Content-Type, Atproto-Space-Want-Mac"
+            format!("Accept, Content-Type, {mac}")
         );
     }
 

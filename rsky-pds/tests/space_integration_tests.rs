@@ -1421,7 +1421,6 @@ fn commit_fields(commit: &Value) -> rsky_space::mac::CommitFields {
 /// cannot fulfill is refused. (Atproto-Space-Want-Mac, the alpha's, is
 /// covered by the tests above.)
 #[tokio::test]
-#[ignore = "beta: Accept-Signature MACs are not served yet"]
 async fn responses_carry_a_beta_mac_when_asked_with_accept_signature() {
     use rsky_space::mac::{
         format_mac_request, verify_commit_mac, verify_record_mac, MacProfile, ResponseHeaders,
@@ -1525,11 +1524,19 @@ async fn responses_carry_a_beta_mac_when_asked_with_accept_signature() {
     .await;
     assert_eq!(status, Status::Ok);
     let archive = rsky_space::star::decode_star(&bytes).unwrap();
-    let meta = archive.metadata.to_json();
-    let commit = commit_fields(&json!({
-        "ver": meta["ver"], "repo": meta["repo"], "space": meta["space"], "rev": meta["rev"],
-        "data": meta["data"],
-    }));
+    use rsky_space::star::Drisl;
+    let meta = &archive.metadata;
+    let text = |key: &str| meta.get(key).and_then(Drisl::as_str).unwrap().to_string();
+    let commit = rsky_space::mac::CommitFields {
+        ver: meta.get("ver").and_then(Drisl::as_int).unwrap(),
+        repo: text("repo"),
+        space: text("space"),
+        rev: text("rev"),
+        data: match meta.get("data") {
+            Some(Drisl::Bytes(data)) => data.as_slice().try_into().unwrap(),
+            other => panic!("data: {other:?}"),
+        },
+    };
     let (covered, input, signature) = headers_of(&headers, "atproto-space-commit");
     verify_commit_mac(
         &commit,

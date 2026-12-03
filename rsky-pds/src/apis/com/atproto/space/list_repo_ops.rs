@@ -2,18 +2,21 @@ use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::decode_record;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::space::get_latest_commit::space_commit;
+use crate::apis::com::atproto::space::get_latest_commit::{commit_fields, space_commit};
 use crate::apis::com::atproto::space::kem::ActorKemKeys;
 use crate::apis::com::atproto::space::{
     internal_error, open_local_repo, parse_space_uri, space_error,
 };
 use crate::apis::ApiError;
 use crate::space_auth::{authorize_space_read, SpaceReadAuth};
-use crate::space_mac::{compute_response_mac, MacResponse, MacType, WantMacHeader};
+use crate::space_mac::{
+    beta_mac, compute_response_mac, AcceptSignatureHeader, MacResponse, MacType, WantMacHeader,
+};
 use crate::space_scope::SpaceRequest;
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::{RepoOp, SpaceRepoOpsOutput};
+use rsky_space::mac::{commit_mac_headers, MacProfile};
 
 /// A repo's operation log since a revision, inlining current record values by
 /// default. The terminal page carries the current commit, unsigned and vouched
@@ -32,6 +35,7 @@ pub async fn space_list_repo_ops(
     excludeValues: Option<bool>,
     auth: SpaceReadAuth,
     want_mac: WantMacHeader,
+    accept_signature: AcceptSignatureHeader,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     account_manager: AccountManager,
@@ -104,7 +108,8 @@ pub async fn space_list_repo_ops(
             .map_err(space_error)?;
         let hash = state.hash();
         let rev = state.rev.clone();
-        let commit = space_commit(&space_id.uri(), &reader.did, &rev, &hash);
+        // The commit names the space as the caller did, as its MAC does.
+        let commit = space_commit(&space_id.display_uri(), &reader.did, &rev, &hash);
         (Some(commit), Some((rev, hash)))
     };
 
@@ -141,6 +146,22 @@ pub async fn space_list_repo_ops(
         None
     };
 
+    // The 0016 beta MAC covers the commit, which only the final page carries.
+    let beta = match &commit {
+        Some(commit) => {
+            let fields = commit_fields(commit);
+            beta_mac(
+                actor_store,
+                &repo,
+                &accept_signature,
+                MacProfile::Commit,
+                |request, secret| commit_mac_headers(&fields, request, secret),
+            )
+            .await?
+        }
+        None => None,
+    };
+
     Ok(MacResponse::new(
         Json(SpaceRepoOpsOutput {
             cursor: next_cursor,
@@ -149,5 +170,6 @@ pub async fn space_list_repo_ops(
         }),
         mac,
         &want_mac,
-    ))
+    )
+    .with_beta(beta))
 }

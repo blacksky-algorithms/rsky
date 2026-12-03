@@ -9,13 +9,15 @@ use crate::apis::com::atproto::space::{
 use crate::apis::ApiError;
 use crate::space_auth::{authorize_space_read, SpaceReadAuth};
 use crate::space_mac::{
-    build_record_uri, compute_response_mac, MacResponse, MacType, WantMacHeader,
+    beta_mac, build_record_uri, compute_response_mac, AcceptSignatureHeader, MacResponse, MacType,
+    WantMacHeader,
 };
 use crate::space_scope::SpaceRequest;
 use lexicon_cid::Cid;
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::GetRecordOutput;
+use rsky_space::mac::{record_mac_headers, MacProfile};
 use std::str::FromStr;
 
 #[tracing::instrument(skip_all)]
@@ -29,6 +31,7 @@ pub async fn space_get_record(
     cid: Option<String>,
     auth: SpaceReadAuth,
     want_mac: WantMacHeader,
+    accept_signature: AcceptSignatureHeader,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     account_manager: AccountManager,
@@ -110,13 +113,24 @@ pub async fn space_get_record(
         None
     };
 
+    let uri = space_id.display_record_uri(&repo, &collection, &rkey);
+    let beta = beta_mac(
+        actor_store,
+        &repo,
+        &accept_signature,
+        MacProfile::Record,
+        |request, secret| record_mac_headers(&uri, &record.cid, request, secret),
+    )
+    .await?;
+
     Ok(MacResponse::new(
         Json(GetRecordOutput {
-            uri: space_id.display_record_uri(&repo, &collection, &rkey),
+            uri,
             cid: Some(record.cid),
             value,
         }),
         mac,
         &want_mac,
-    ))
+    )
+    .with_beta(beta))
 }

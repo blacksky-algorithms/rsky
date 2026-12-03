@@ -1,6 +1,6 @@
 use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
-use crate::actor_store::space::commit::sign_commit;
+use crate::actor_store::space::commit::{sign_commit, COMMIT_VERSION};
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::kem::ActorKemKeys;
 use crate::apis::com::atproto::space::{
@@ -9,8 +9,8 @@ use crate::apis::com::atproto::space::{
 use crate::apis::ApiError;
 use crate::space_auth::{authorize_space_read, SpaceReadAuth};
 use crate::space_mac::{
-    append_vary_header, compute_response_mac, format_mac_header, MacType, WantMacHeader,
-    MAC_HEADER_NAME,
+    append_vary_header, beta_mac, compute_response_mac, format_mac_header, set_beta_mac_headers,
+    AcceptSignatureHeader, MacType, WantMacHeader, MAC_HEADER_NAME,
 };
 use crate::space_scope::SpaceRequest;
 use lexicon_cid::Cid;
@@ -18,6 +18,7 @@ use rocket::http::Header;
 use rocket::response::{self, Responder, Response};
 use rocket::{Request, State};
 use rsky_space::car::repo_car_bytes;
+use rsky_space::mac::{commit_mac_headers, CommitFields, MacProfile};
 use rsky_space::space_id::UriForm;
 use rsky_space::star::{encode_repo_star, StarFraming};
 use std::collections::{BTreeMap, HashMap};
@@ -34,6 +35,8 @@ pub struct CarResponder {
     data: Vec<u8>,
     content_type: &'static str,
     mac: Option<([u8; 32], MacType, u32)>,
+    /// The 0016 beta's Accept-Signature MAC, when one was asked for.
+    beta: Option<rsky_space::mac::MacHeaders>,
 }
 
 impl CarResponder {
@@ -46,7 +49,14 @@ impl CarResponder {
             data,
             content_type,
             mac: None,
+            beta: None,
         }
+    }
+
+    /// Answer with the 0016 beta MAC too, when one was asked for.
+    pub fn with_beta(mut self, beta: Option<rsky_space::mac::MacHeaders>) -> Self {
+        self.beta = beta;
+        self
     }
 
     pub fn with_mac(mut self, mac: [u8; 32], mac_type: MacType, version: u32) -> Self {
@@ -63,7 +73,7 @@ impl<'r> Responder<'r, 'static> for CarResponder {
             .finalize();
 
         // Always add Vary header for caching: the archive format follows
-        // `Accept`, and the MAC follows `Atproto-Space-Want-Mac`.
+        // `Accept`, and the MAC `Atproto-Space-Want-Mac` or `Accept-Signature`.
         response.set_header(Header::new("Vary", append_vary_header(Some("Accept"))));
 
         // Add MAC header if computed
@@ -72,6 +82,9 @@ impl<'r> Responder<'r, 'static> for CarResponder {
                 MAC_HEADER_NAME,
                 format_mac_header(mac_type, version, &mac),
             ));
+        }
+        if let Some(beta) = &self.beta {
+            set_beta_mac_headers(&mut response, beta);
         }
 
         Ok(response)
@@ -93,6 +106,7 @@ pub async fn space_get_repo(
     repo: String,
     auth: SpaceReadAuth,
     want_mac: WantMacHeader,
+    accept_signature: AcceptSignatureHeader,
     accept: Option<&rocket::http::Accept>,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
@@ -224,6 +238,25 @@ pub async fn space_get_repo(
             responder = responder.with_mac(mac, want.mac_type, want.version);
         }
     }
+
+    // The 0016 beta MAC covers the commit, named as the caller named the
+    // space, as the STAR archive's metadata names it.
+    let fields = CommitFields {
+        ver: i64::from(COMMIT_VERSION),
+        repo: repo.clone(),
+        space: space_id.display_uri(),
+        rev: rev.clone(),
+        data: hash,
+    };
+    let beta = beta_mac(
+        actor_store,
+        &repo,
+        &accept_signature,
+        MacProfile::Commit,
+        |request, secret| commit_mac_headers(&fields, request, secret),
+    )
+    .await?;
+    responder = responder.with_beta(beta);
 
     Ok(responder)
 }

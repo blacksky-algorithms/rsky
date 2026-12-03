@@ -5,11 +5,14 @@ use crate::apis::com::atproto::space::kem::ActorKemKeys;
 use crate::apis::com::atproto::space::{open_local_repo, parse_space_uri, space_error};
 use crate::apis::ApiError;
 use crate::space_auth::{authorize_space_read, SpaceReadAuth};
-use crate::space_mac::{compute_response_mac, MacResponse, MacType, WantMacHeader};
+use crate::space_mac::{
+    beta_mac, compute_response_mac, AcceptSignatureHeader, MacResponse, MacType, WantMacHeader,
+};
 use crate::space_scope::SpaceRequest;
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::{LatestSpaceCommitOutput, SpaceCommit};
+use rsky_space::mac::{commit_mac_headers, CommitFields, MacProfile};
 
 use crate::actor_store::space::commit::{sign_commit, to_lexicon, COMMIT_VERSION};
 use crate::apis::com::atproto::space::internal_error;
@@ -93,8 +96,22 @@ pub async fn serve_latest_space_commit(
         .await
         .map_err(space_error)?;
     let hash = state.hash();
-    let commit = space_commit(&space_id.uri(), &reader.did, &state.rev, &hash);
+    // The commit names the space as the caller did, as its MAC does.
+    let commit = space_commit(&space_id.display_uri(), &reader.did, &state.rev, &hash);
     Ok((commit, state.rev, hash))
+}
+
+/// A commit's fields, as the 0016 beta's `Atproto-Space-Commit` MAC covers them.
+pub fn commit_fields(commit: &SpaceCommit) -> CommitFields {
+    let mut data = [0u8; 32];
+    data.copy_from_slice(&commit.data);
+    CommitFields {
+        ver: commit.ver,
+        repo: commit.repo.clone(),
+        space: commit.space.clone(),
+        rev: commit.rev.clone(),
+        data,
+    }
 }
 
 /// The unsigned commit for a repo state.
@@ -115,6 +132,7 @@ pub async fn space_get_latest_commit(
     repo: String,
     auth: SpaceReadAuth,
     want_mac: WantMacHeader,
+    accept_signature: AcceptSignatureHeader,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     account_manager: AccountManager,
@@ -162,9 +180,15 @@ pub async fn space_get_latest_commit(
         None
     };
 
-    Ok(MacResponse::new(
-        Json(LatestSpaceCommitOutput { commit }),
-        mac,
-        &want_mac,
-    ))
+    let fields = commit_fields(&commit);
+    let beta = beta_mac(
+        actor_store,
+        &repo,
+        &accept_signature,
+        MacProfile::Commit,
+        |request, secret| commit_mac_headers(&fields, request, secret),
+    )
+    .await?;
+
+    Ok(MacResponse::new(Json(LatestSpaceCommitOutput { commit }), mac, &want_mac).with_beta(beta))
 }
