@@ -1127,3 +1127,70 @@ async fn an_imported_repo_keeps_its_records_blob_references() {
         .await
         .unwrap());
 }
+
+/// The authority may collect removed repos from the writer set once their
+/// removal is at least 72 hours old (0016 beta, §The sync boundary). A
+/// removal's age is its space revision, a TID. Collection happens as the
+/// writer set is next written to; live writers, and recent removals, stay.
+#[tokio::test]
+#[ignore = "beta: collect removed writers after 72 hours"]
+async fn removed_writers_are_collected_after_72_hours() {
+    let (_dir, store) = store().await;
+    let uri = space().uri();
+    for did in ["did:plc:old", "did:plc:live", "did:plc:recent"] {
+        store
+            .upsert_writer(&uri, did, "3kwriterrev", None)
+            .await
+            .unwrap();
+    }
+    store
+        .remove_writer(&uri, "did:plc:old")
+        .await
+        .unwrap()
+        .unwrap();
+    // The removal took place 73 hours ago.
+    let micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as usize
+        - 73 * 3600 * 1_000_000;
+    let old_rev = TID::from_time(micros, 0).to_string();
+    let aged_uri = uri.clone();
+    store
+        .db
+        .run(move |conn| {
+            conn.execute(
+                "UPDATE space_writer SET space_rev = ?2 WHERE space_uri = ?1 AND did = 'did:plc:old'",
+                params![aged_uri, old_rev],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    store
+        .remove_writer(&uri, "did:plc:recent")
+        .await
+        .unwrap()
+        .unwrap();
+
+    // The next write to the writer set collects the old removal only.
+    store
+        .upsert_writer(&uri, "did:plc:live", "3kwriterrev2", None)
+        .await
+        .unwrap();
+    let mut feed: Vec<(String, bool)> = store
+        .list_writer_feed(&uri, 100, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.writer.did, row.removed))
+        .collect();
+    feed.sort();
+    assert_eq!(
+        feed,
+        vec![
+            ("did:plc:live".to_string(), false),
+            ("did:plc:recent".to_string(), true),
+        ]
+    );
+}
