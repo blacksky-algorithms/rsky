@@ -259,7 +259,6 @@ async fn an_unconfirmed_registration_is_refused() {
 /// lapses, the next update brings a `registrationExpired` in its place, once,
 /// and then nothing until it reauthorizes, other than the space's deletion.
 #[tokio::test]
-#[ignore = "beta: registered syncers are not sent notifySpaceUpdate"]
 async fn registered_syncers_are_told_of_updates_and_of_their_lapse() {
     let (_dir, client, token) = setup_with_token().await;
     let server = syncer(true).await;

@@ -55,6 +55,7 @@ pub mod publish;
 pub mod put_record;
 pub mod register_notify;
 pub mod remove_writer;
+pub mod space_update;
 pub mod unregister_notify;
 pub mod update_space;
 
@@ -426,6 +427,20 @@ pub async fn notify_after_write(
                     {
                         Ok(update) => advance = update,
                         Err(error) => tracing::warn!(%error, "failed to update writer set"),
+                    }
+                    if let Some(advance) = &advance {
+                        space_update::notify_registered_syncers(
+                            &authority_reader.space,
+                            space,
+                            space_update::SpaceUpdate::RepoWrite {
+                                repo: did.to_string(),
+                                repo_rev: commit.rev.clone(),
+                                data: commit.hash.to_vec(),
+                                space_rev: advance.space_rev.clone(),
+                                prev_space_rev: advance.prev_space_rev.clone(),
+                            },
+                        )
+                        .await;
                     }
                     match authority_reader
                         .space

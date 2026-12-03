@@ -1,6 +1,7 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::host::{def_policy, local_space_def};
+use crate::apis::com::atproto::space::space_update::{notify_registered_syncers, SpaceUpdate};
 use crate::apis::com::atproto::space::{
     deliver_notifications, parse_space_uri, space_error, syncer_notice_body,
 };
@@ -225,6 +226,22 @@ async fn accept_write_notice(
         tracing::debug!(space = %space, %repo, %rev, "write notice does not advance the writer; ignored");
         return Ok(());
     };
+    // The 0016 beta's registered syncers, told with notifySpaceUpdate. A
+    // notice without its data (allowed by the alpha) cannot make a repoWrite.
+    if let Some(data) = &data {
+        notify_registered_syncers(
+            &space_store,
+            &space_id,
+            SpaceUpdate::RepoWrite {
+                repo: repo.clone(),
+                repo_rev: rev.clone(),
+                data: data.clone(),
+                space_rev: advance.space_rev.clone(),
+                prev_space_rev: advance.prev_space_rev.clone(),
+            },
+        )
+        .await;
+    }
     let endpoints = space_store
         .host_notify_endpoints(&space_id.uri(), &rsky_common::now())
         .await

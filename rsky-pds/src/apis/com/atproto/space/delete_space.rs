@@ -51,6 +51,13 @@ pub async fn space_delete_space(
         .flag_repo_deleted(&space_id.uri())
         .await
         .map_err(space_def_error)?;
+    // Every syncer registered through authorizeSpaceSync, lapsed or not.
+    crate::apis::com::atproto::space::space_update::notify_registered_syncers(
+        &reader.space,
+        &space_id,
+        crate::apis::com::atproto::space::space_update::SpaceUpdate::SpaceDeleted,
+    )
+    .await;
 
     let now = rsky_common::now();
     let mut endpoints = reader

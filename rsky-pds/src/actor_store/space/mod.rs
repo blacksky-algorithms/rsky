@@ -203,6 +203,17 @@ pub struct SpaceWriterRow {
     pub space_rev: String,
 }
 
+/// A syncer's 0016 beta registration for a space's notifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncRegistration {
+    pub endpoint: String,
+    pub token: String,
+    /// When the credential from its latest authorization expires.
+    pub expires_at: String,
+    /// Whether its lapse has been told.
+    pub expiry_notified: bool,
+}
+
 /// Where a space's 0016 beta notification registrations are kept.
 const SYNC_REGISTRATION_TABLE: &str = "space_sync_registration";
 
@@ -1425,18 +1436,95 @@ impl SpaceStore {
                      token TEXT NOT NULL, \
                      expires_at TEXT NOT NULL, \
                      created_at TEXT NOT NULL, \
+                     expiry_notified INTEGER NOT NULL DEFAULT 0, \
                      PRIMARY KEY (space_uri, endpoint, token))",
                     [],
                 )?;
+                // A table made before expiry notices were tracked.
+                let has_flag = conn
+                    .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = 'expiry_notified'")?
+                    .exists([SYNC_REGISTRATION_TABLE])?;
+                if !has_flag {
+                    conn.execute(
+                        "ALTER TABLE space_sync_registration \
+                         ADD COLUMN expiry_notified INTEGER NOT NULL DEFAULT 0",
+                        [],
+                    )?;
+                }
+                // A renewal is a fresh registration: its next lapse is told
+                // again.
                 conn.execute(
                     "INSERT INTO space_sync_registration \
                      (space_uri, endpoint, token, expires_at, created_at) \
                      VALUES (?1, ?2, ?3, ?4, ?5) \
                      ON CONFLICT (space_uri, endpoint, token) DO UPDATE SET \
-                     expires_at = excluded.expires_at",
+                     expires_at = excluded.expires_at, expiry_notified = 0",
                     params![space_uri, endpoint, token, expires_at, created_at],
                 )?;
                 Ok(())
+            })
+            .await
+    }
+
+    /// Every 0016 beta registration for the space, active or lapsed. None
+    /// when the store never registered one.
+    pub async fn sync_registrations(&self, space_uri: &str) -> Result<Vec<SyncRegistration>> {
+        let space_uri = space_uri.to_string();
+        self.db
+            .run(move |conn| {
+                let has_table = conn
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                        [SYNC_REGISTRATION_TABLE],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if !has_table {
+                    return Ok(Vec::new());
+                }
+                let mut stmt = conn.prepare(
+                    "SELECT endpoint, token, expires_at, expiry_notified \
+                     FROM space_sync_registration WHERE space_uri = ?1 \
+                     ORDER BY endpoint, token",
+                )?;
+                let rows = stmt
+                    .query_map([&space_uri], |row| {
+                        Ok(SyncRegistration {
+                            endpoint: row.get(0)?,
+                            token: row.get(1)?,
+                            expires_at: row.get(2)?,
+                            expiry_notified: row.get::<_, i64>(3)? != 0,
+                        })
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    /// Record that a lapsed registration was sent its expiry notice; answers
+    /// whether this call recorded it (and so should send it).
+    pub async fn mark_expiry_notified(
+        &self,
+        space_uri: &str,
+        endpoint: &str,
+        token: &str,
+    ) -> Result<bool> {
+        let (space_uri, endpoint, token) = (
+            space_uri.to_string(),
+            endpoint.to_string(),
+            token.to_string(),
+        );
+        self.db
+            .run(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE space_sync_registration SET expiry_notified = 1 \
+                     WHERE space_uri = ?1 AND endpoint = ?2 AND token = ?3 \
+                     AND expiry_notified = 0",
+                    params![space_uri, endpoint, token],
+                )?;
+                Ok(changed == 1)
             })
             .await
     }
