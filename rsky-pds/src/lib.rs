@@ -915,6 +915,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
                 com::atproto::space::notify_space_deleted::space_notify_space_deleted,
                 com::atproto::space::notify_write::space_notify_write,
                 com::atproto::space::notify_write::space_notify_repo_update,
+                com::atproto::space::list_writers::space_list_writers,
                 com::atproto::space::put_record::space_put_record,
                 com::atproto::space::register_notify::space_register_notify,
                 com::atproto::space::unregister_notify::space_unregister_notify,

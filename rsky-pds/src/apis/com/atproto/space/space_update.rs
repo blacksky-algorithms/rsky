@@ -40,7 +40,23 @@ pub enum SpaceUpdate {
         space_rev: String,
         prev_space_rev: Option<String>,
     },
+    RepoRemoved {
+        repo: String,
+        space_rev: String,
+        prev_space_rev: Option<String>,
+    },
     SpaceDeleted,
+}
+
+impl SpaceUpdate {
+    /// The space revision the update was sequenced at, if it was.
+    fn space_rev(&self) -> Option<&str> {
+        match self {
+            SpaceUpdate::RepoWrite { space_rev, .. }
+            | SpaceUpdate::RepoRemoved { space_rev, .. } => Some(space_rev),
+            SpaceUpdate::SpaceDeleted => None,
+        }
+    }
 }
 
 fn active(registration: &SyncRegistration) -> bool {
@@ -88,7 +104,23 @@ pub async fn notify_registered_syncers(
                 }
                 (write, ONCE)
             }
-            SpaceUpdate::RepoWrite { space_rev, .. } => {
+            SpaceUpdate::RepoRemoved {
+                repo,
+                space_rev,
+                prev_space_rev,
+            } if active(&registration) => {
+                let mut removed = json!({
+                    "$type": "com.atproto.space.defs#repoRemoved",
+                    "repo": repo,
+                    "spaceRev": space_rev,
+                });
+                if let Some(prev) = prev_space_rev {
+                    removed["prevSpaceRev"] = json!(prev);
+                }
+                (removed, ONCE)
+            }
+            SpaceUpdate::RepoWrite { .. } | SpaceUpdate::RepoRemoved { .. } => {
+                let space_rev = update.space_rev().unwrap_or_default();
                 // Lapsed: tell it once, and nothing more until it reauthorizes.
                 match space_store
                     .mark_expiry_notified(&space.uri(), &registration.endpoint, &registration.token)
@@ -146,4 +178,28 @@ fn spawn_space_update(endpoint: String, body: Value, backoff: Backoff) {
         .await;
         tracing::debug!(%endpoint, ?outcome, "notifySpaceUpdate");
     });
+}
+
+/// Remove `did` from the space's writer set, sequenced (proposal §The sync
+/// boundary), and tell registered syncers with a `repoRemoved`. Answers
+/// whether it was in the writer set.
+pub async fn remove_writer_and_notify(
+    space_store: &SpaceStore,
+    space: &SpaceId,
+    did: &str,
+) -> anyhow::Result<bool> {
+    let Some(advance) = space_store.remove_writer(&space.uri(), did).await? else {
+        return Ok(false);
+    };
+    notify_registered_syncers(
+        space_store,
+        space,
+        SpaceUpdate::RepoRemoved {
+            repo: did.to_string(),
+            space_rev: advance.space_rev,
+            prev_space_rev: advance.prev_space_rev,
+        },
+    )
+    .await;
+    Ok(true)
 }

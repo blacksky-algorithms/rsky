@@ -217,6 +217,13 @@ pub struct SyncRegistration {
 /// Where a space's 0016 beta notification registrations are kept.
 const SYNC_REGISTRATION_TABLE: &str = "space_sync_registration";
 
+/// A repo's latest update in the writer set: a write, or its removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriterFeedRow {
+    pub writer: SpaceWriterRow,
+    pub removed: bool,
+}
+
 /// A writer read from a space meta archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedWriter {
@@ -940,14 +947,34 @@ impl SpaceStore {
 
     /// Drop an account from the writer set (`com.atproto.space.removeWriter`,
     /// and the `removeMember`/`putMember` write-revocation SHOULD).
-    pub async fn remove_writer(&self, space_uri: &str, did: &str) -> Result<bool> {
+    /// Remove `did` from the writer set, sequenced like a write (0016 beta,
+    /// proposal §The sync boundary): its row is marked removed and takes the
+    /// space's next revision, which is answered. `None` when it was not in the
+    /// writer set. An authorized write adds it back.
+    pub async fn remove_writer(&self, space_uri: &str, did: &str) -> Result<Option<WriterAdvance>> {
+        self.ensure_sequenced_writer_set().await?;
         let (space_uri, did) = (space_uri.to_string(), did.to_string());
         self.db
             .run(move |conn| {
-                Ok(conn.execute(
-                    "DELETE FROM space_writer WHERE space_uri = ?1 AND did = ?2",
-                    params![space_uri, did],
-                )? > 0)
+                let latest: Option<String> = conn.query_row(
+                    "SELECT MAX(space_rev) FROM space_writer WHERE space_uri = ?1",
+                    params![space_uri],
+                    |row| row.get(0),
+                )?;
+                let latest = latest.filter(|latest| !latest.is_empty());
+                let space_rev = latest
+                    .clone()
+                    .and_then(|latest| rsky_common::tid::TID::next_str(Some(latest)).ok())
+                    .map_or_else(|| rsky_common::tid::TID::next_str(None), Ok)?;
+                let changed = conn.execute(
+                    "UPDATE space_writer SET removed = 1, space_rev = ?3 \
+                     WHERE space_uri = ?1 AND did = ?2 AND removed = 0",
+                    params![space_uri, did, space_rev],
+                )?;
+                Ok((changed > 0).then_some(WriterAdvance {
+                    space_rev,
+                    prev_space_rev: latest,
+                }))
             })
             .await
     }
@@ -1275,8 +1302,9 @@ impl SpaceStore {
     /// rsky-only table, which no other implementation reads; the migration runs
     /// through the ordinary migrator, so it is recorded as on any write.
     async fn ensure_sequenced_writer_set(&self) -> Result<()> {
-        self.migrate_unless_column("space_writer", "space_rev")
-            .await
+        // 009, sequenced removals, is the latest migration of the writer set:
+        // a store that has it has 008 too.
+        self.migrate_unless_column("space_writer", "removed").await
     }
 
     /// Bring the policy schema up to the JSON one (migration 006) if this
@@ -1353,6 +1381,7 @@ impl SpaceStore {
             .run(move |conn| {
                 let mut stmt = conn.prepare(
                     "SELECT did, rev, hash, space_rev FROM space_writer WHERE space_uri = ?1 \
+                     AND removed = 0 \
                      AND (?2 IS NULL OR space_rev > ?2) ORDER BY space_rev, did LIMIT ?3",
                 )?;
                 let rows = stmt
@@ -1365,6 +1394,42 @@ impl SpaceStore {
                         })
                     })?
                     .collect::<Result<Vec<SpaceWriterRow>, rusqlite::Error>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    /// The writer set as the 0016 beta's listWriters gives it: each repo's
+    /// latest update after space revision `cursor` (exclusive), a write or a
+    /// removal, ordered by space revision.
+    pub async fn list_writer_feed(
+        &self,
+        space_uri: &str,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Result<Vec<WriterFeedRow>> {
+        self.ensure_sequenced_writer_set().await?;
+        let space_uri = space_uri.to_string();
+        self.db
+            .run(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT did, rev, hash, space_rev, removed FROM space_writer \
+                     WHERE space_uri = ?1 AND (?2 IS NULL OR space_rev > ?2) \
+                     ORDER BY space_rev, did LIMIT ?3",
+                )?;
+                let rows = stmt
+                    .query_map(params![space_uri, cursor, limit as i64], |row| {
+                        Ok(WriterFeedRow {
+                            writer: SpaceWriterRow {
+                                did: row.get(0)?,
+                                rev: row.get(1)?,
+                                hash: row.get(2)?,
+                                space_rev: row.get(3)?,
+                            },
+                            removed: row.get::<_, i64>(4)? != 0,
+                        })
+                    })?
+                    .collect::<Result<Vec<WriterFeedRow>, rusqlite::Error>>()?;
                 Ok(rows)
             })
             .await
@@ -1700,7 +1765,8 @@ fn upsert_writer_row(
         "INSERT INTO space_writer (space_uri, did, rev, hash, space_rev) \
          VALUES (?1, ?2, ?3, ?4, ?5) \
          ON CONFLICT (space_uri, did) DO UPDATE \
-         SET rev = excluded.rev, hash = excluded.hash, space_rev = excluded.space_rev \
+         SET rev = excluded.rev, hash = excluded.hash, space_rev = excluded.space_rev, \
+         removed = 0 \
          WHERE excluded.rev > space_writer.rev \
             OR (excluded.rev = space_writer.rev \
                 AND space_writer.hash IS NULL AND excluded.hash IS NOT NULL)",

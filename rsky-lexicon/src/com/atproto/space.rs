@@ -263,6 +263,8 @@ pub struct NotifyCredentialRevokedInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveWriterInput {
     pub space: String,
+    /// The account to remove: the 0016 beta's `repo`, the alpha's `did`.
+    #[serde(rename = "repo", alias = "did")]
     pub did: String,
 }
 

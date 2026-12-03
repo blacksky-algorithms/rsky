@@ -273,6 +273,13 @@ pub const ACTOR_DB_MIGRATIONS: &[Migration] = &[
     UPDATE space_writer SET space_rev = rev WHERE space_rev = '';\
     CREATE INDEX space_writer_space_rev_idx ON space_writer (space_uri, space_rev);",
     },
+    // Sequenced removals (0016 beta): a writer removed from the writer set
+    // keeps its row, marked, with the space revision of its removal, so
+    // listWriters can report it and syncers learn of it.
+    Migration {
+        name: "009",
+        sql: "ALTER TABLE space_writer ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;",
+    },
 ];
 
 /// The first migration is the reference actor-store schema; the rest are

@@ -67,11 +67,13 @@ pub async fn memberspace_put_member(
     )
     .await?;
     if !write {
-        reader
-            .space
-            .remove_writer(&space_id.uri(), &member)
-            .await
-            .map_err(space_def_error)?;
+        crate::apis::com::atproto::space::space_update::remove_writer_and_notify(
+            &reader.space,
+            &space_id,
+            &member,
+        )
+        .await
+        .map_err(space_def_error)?;
     }
     // A membership must be discoverable through the member's own listSpaces
     // before their first write creates a repo row. Only a local member's

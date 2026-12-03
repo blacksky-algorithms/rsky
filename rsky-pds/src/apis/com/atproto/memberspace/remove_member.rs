@@ -45,11 +45,13 @@ pub async fn memberspace_remove_member(
         .remove_member(&space_id.uri(), &member)
         .await
         .map_err(space_def_error)?;
-    reader
-        .space
-        .remove_writer(&space_id.uri(), &member)
-        .await
-        .map_err(space_def_error)?;
+    crate::apis::com::atproto::space::space_update::remove_writer_and_notify(
+        &reader.space,
+        &space_id,
+        &member,
+    )
+    .await
+    .map_err(space_def_error)?;
     unpublish_member(
         actor_store,
         blobstore_factory,

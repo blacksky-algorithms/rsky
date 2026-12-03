@@ -1805,7 +1805,8 @@ async fn downgrade_store_before_json_policies(client: &Client, did: &str) {
              DROP TABLE space_revoked;\
              DROP INDEX space_writer_space_rev_idx;\
              ALTER TABLE space_writer DROP COLUMN space_rev;\
-             DELETE FROM migrations WHERE name IN ('006', '007', '008');",
+             ALTER TABLE space_writer DROP COLUMN removed;\
+             DELETE FROM migrations WHERE name IN ('006', '007', '008', '009');",
         )
         .unwrap();
 }
@@ -1952,7 +1953,6 @@ async fn notify_repo_update_advances_the_writer_set() {
 /// listWriters then gives a `repoRemoved` at a later spaceRev, while the
 /// alpha's listRepos leaves the account out. An authorized write adds it back.
 #[tokio::test]
-#[ignore = "beta: listWriters is not served and removals are not sequenced"]
 async fn the_writer_set_lists_writes_and_sequenced_removals() {
     let s = setup().await;
     let credential = mint_credential(&s).await;

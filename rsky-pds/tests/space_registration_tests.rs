@@ -349,7 +349,6 @@ async fn registered_syncers_are_told_of_updates_and_of_their_lapse() {
 /// A removal from the writer set reaches registered syncers as a
 /// `repoRemoved` (proposal §The sync boundary).
 #[tokio::test]
-#[ignore = "beta: writer removals are not sequenced or sent to syncers"]
 async fn registered_syncers_are_told_of_a_removed_writer() {
     let (_dir, client, token) = setup_with_token().await;
     let server = syncer(true).await;

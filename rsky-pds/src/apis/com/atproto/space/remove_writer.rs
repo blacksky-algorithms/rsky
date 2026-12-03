@@ -8,8 +8,10 @@ use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::RemoveWriterInput;
 
-/// Remove an account from a space's writer set. A removed account is tracked
-/// again if it makes an authorized write (spec §The sync boundary).
+/// Remove an account from a space's writer set, sequenced like a write and
+/// sent to registered syncers as a `repoRemoved` (0016 beta). A removed
+/// account is tracked again if it makes an authorized write (spec §The sync
+/// boundary). Takes the beta's `repo`, or the alpha's `did`.
 #[tracing::instrument(skip_all)]
 #[rocket::post(
     "/xrpc/com.atproto.space.removeWriter",
@@ -36,10 +38,12 @@ pub async fn space_remove_writer(
         .live_space_def(&space_id.uri())
         .await
         .map_err(space_def_error)?;
-    reader
-        .space
-        .remove_writer(&space_id.uri(), &writer)
-        .await
-        .map_err(space_def_error)?;
+    crate::apis::com::atproto::space::space_update::remove_writer_and_notify(
+        &reader.space,
+        &space_id,
+        &writer,
+    )
+    .await
+    .map_err(space_def_error)?;
     Ok(())
 }
