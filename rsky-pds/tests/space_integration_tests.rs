@@ -5198,3 +5198,58 @@ async fn responses_carry_an_alpha_mac_when_asked_with_want_mac() {
     .await;
     parse_mac_from_header(&mac.expect("a commit MAC")).unwrap();
 }
+
+/// Beta MAC requests the host cannot answer are refused: two
+/// `Accept-Signature` headers, a request with no MAC for the method's
+/// profile, and a MAC for an author whose `#atproto_kem` key is gone.
+#[tokio::test]
+async fn unanswerable_beta_mac_requests_are_refused() {
+    use rsky_space::mac::{format_mac_request, MacProfile};
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3knomac", "no mac").await;
+    let actor_store = s.client.rocket().state::<ActorStore>().unwrap();
+    let kem = actor_store.ensure_kem_key(AUTHOR_DID).await.unwrap();
+    let key_share = rsky_space::kem::encapsulate(&rsky_pds::kem::kem_did_key(&kem).unwrap())
+        .unwrap()
+        .key_share;
+    let path = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3knomac",
+        s.space
+    );
+    let get = |accept: Vec<String>| {
+        let (s, credential, path) = (&s, &credential, &path);
+        async move {
+            let mut request = s.client.get(path.clone());
+            for value in accept {
+                request = request.header(Header::new("Accept-Signature", value));
+            }
+            for header in auth_headers(&s.client, "GET", path, credential) {
+                request = request.header(header);
+            }
+            let response = request.dispatch().await;
+            let status = response.status();
+            (
+                status,
+                response.into_json::<Value>().await.unwrap_or(Value::Null),
+            )
+        }
+    };
+    let record = format_mac_request(MacProfile::Record, &key_share);
+
+    let (status, body) = get(vec![record.clone(), record.clone()]).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidMacRequest", "{body}");
+
+    let (status, body) = get(vec![format_mac_request(MacProfile::Commit, &key_share)]).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidMacRequest", "{body}");
+
+    let location = actor_store.get_location(AUTHOR_DID).unwrap();
+    tokio::fs::remove_file(&location.kem_key_location)
+        .await
+        .unwrap();
+    let (status, body) = get(vec![record]).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "KemKeyNotAvailable", "{body}");
+}

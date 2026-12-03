@@ -217,17 +217,9 @@ pub fn parse_p256_did_key(did_key: &str) -> Result<PublicKey, MacError> {
         ));
     }
 
-    // Remaining bytes are compressed P-256 point (33 bytes)
-    let point_bytes = &decoded[2..];
-    if point_bytes.len() != 33 {
-        return Err(MacError::InvalidKeyShare(format!(
-            "Expected 33-byte compressed point, got {} bytes",
-            point_bytes.len()
-        )));
-    }
-
-    // Parse as P-256 public key
-    PublicKey::from_sec1_bytes(point_bytes)
+    // The remaining bytes are the compressed point; a `zDna` key always
+    // decodes to 33 of them, and the parse refuses any other length.
+    PublicKey::from_sec1_bytes(&decoded[2..])
         .map_err(|_| MacError::InvalidKeyShare("Invalid P-256 point".to_string()))
 }
 
@@ -556,10 +548,9 @@ where
     let kem_key = actor_store
         .kem_key(author_did)
         .await
-        .map_err(|error| {
-            tracing::warn!(%error, did = author_did, "could not read a KEM key");
-            crate::apis::ApiError::RuntimeError
-        })?
+        .map_err(crate::apis::com::atproto::space::internal_error(
+            "could not read a KEM key",
+        ))?
         .ok_or_else(|| {
             crate::apis::ApiError::BadRequest(
                 "KemKeyNotAvailable".to_string(),
@@ -696,16 +687,6 @@ impl<R> MacResponse<R> {
         self.beta = beta;
         self
     }
-
-    /// Create a response without MAC (when MAC wasn't requested or computation failed).
-    pub fn without_mac(inner: R) -> Self {
-        Self {
-            inner,
-            mac: None,
-            version: 1,
-            beta: None,
-        }
-    }
 }
 
 impl<'r, 'o: 'r, R: rocket::response::Responder<'r, 'o>> rocket::response::Responder<'r, 'o>
@@ -745,6 +726,38 @@ pub fn build_record_uri(space: &str, repo: &str, collection: &str, rkey: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn want_mac_parsing_edges() {
+        let key = "did:key:zDnaeTiq1PdzvZXUaMdezchcMJQpBdH2VN4pgrrEhMCCbmwSb";
+        // Unknown fields are ignored.
+        let parsed = WantMac::parse(&format!(
+            "type=\"atproto-space-repo\", key_share=\"{key}\", extra=1"
+        ))
+        .unwrap();
+        assert_eq!(parsed.mac_type, MacType::Commit);
+        assert!(matches!(
+            WantMac::parse(&format!("key_share=\"{key}\"")),
+            Err(MacError::InvalidHeader)
+        ));
+        assert!(matches!(
+            WantMac::parse(&format!(
+                "type=\"atproto-space-repo\", ver=2, key_share=\"{key}\""
+            )),
+            Err(MacError::UnsupportedVersion(2))
+        ));
+        // A method without a MAC of its own is given the commit MAC.
+        assert_eq!(MacType::expected_for_method("listRecords"), MacType::Commit);
+    }
+
+    #[test]
+    fn a_did_key_with_the_wrong_multicodec_is_refused() {
+        // `zDna` alone decodes to bytes that are not the P-256 multicodec.
+        assert!(matches!(
+            parse_p256_did_key("did:key:zDna"),
+            Err(MacError::InvalidKeyShare(_))
+        ));
+    }
     use rand::thread_rng;
 
     #[test]
