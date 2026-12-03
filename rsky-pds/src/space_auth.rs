@@ -287,6 +287,11 @@ async fn verify_space_credential_token(
         now_secs(),
     )
     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    // The binding above checks the credential's own `sub` as written. From
+    // here on the space is named by its stored key, so a credential naming it
+    // in either form (the 0016 beta `at:space/` or the alpha `at://`) matches
+    // the space and its revocations.
+    let space_uri = space.uri();
     let jti = decoded.claims.jti.clone();
     // Revocations from every authority, local or not, are kept host-wide
     // (com.atproto.space.notifyCredentialRevoked; reference

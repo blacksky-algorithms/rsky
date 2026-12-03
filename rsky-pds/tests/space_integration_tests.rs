@@ -3636,7 +3636,6 @@ async fn a_revoked_credential_from_a_remote_authority_is_refused() {
 /// `at:space/...`, as the reference PDS issues them) reads the space under
 /// either form, and a revocation holds whichever form named the space.
 #[tokio::test]
-#[ignore = "beta: a credential's at:space/ sub is compared as text"]
 async fn a_credential_naming_its_space_in_the_beta_form_is_accepted() {
     use rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM;
     let (_dir, client) = common::get_client().await;
