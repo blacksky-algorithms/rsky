@@ -890,6 +890,33 @@ async fn signed_credential_presentation() {
     let (status, body) = get_json(&s.client, &get_record, &credential).await;
     assert_eq!(status, Status::BadRequest, "{body}");
     assert_eq!(body["error"], "InvalidToken");
+
+    // A second Authorization, or a second audience, leaves open which one
+    // the signature covers.
+    for extra in [
+        (
+            "authorization",
+            format!("Atproto-Space-Credential {credential}"),
+        ),
+        ("atproto-space-audience", MEMBER_DID.to_string()),
+    ] {
+        let mut headers = signed_headers(&credential, AUTHOR_DID, &key);
+        headers.push((extra.0, extra.1));
+        let (status, _) = get_with_headers(&s.client, &get_record, headers).await;
+        assert_ne!(status, Status::Ok, "a second {}", extra.0);
+    }
+
+    // A credential bound to a DPoP key (cnf.jkt) is not accepted as a signed
+    // presentation.
+    let dpop_bound = mint_credential(&s).await;
+    let (status, body) = get_with_headers(
+        &s.client,
+        &get_record,
+        signed_headers(&dpop_bound, AUTHOR_DID, &key),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidToken");
 }
 
 /// The 0016 beta addresses a space as `at:space/{did}/{type}/{skey}`

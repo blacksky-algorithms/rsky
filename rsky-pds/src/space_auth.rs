@@ -214,11 +214,10 @@ fn signed_space_credential_from_req(req: &Request<'_>) -> Option<String> {
 /// space authority (proposal §Presenting a space credential).
 fn verify_signed_presentation(req: &Request<'_>, cnf_kid: &str, authority: &str) -> Result<()> {
     let headers = req.headers();
-    let mut authorization = headers.get("authorization");
+    // Only called once `signed_space_credential_from_req` has found exactly
+    // one `Authorization`, carrying the credential.
+    let authorization_value = headers.get_one("authorization").unwrap_or_default();
     let mut audience = headers.get(http_signature::AUDIENCE_HEADER);
-    let (Some(authorization_value), None) = (authorization.next(), authorization.next()) else {
-        bail!("exactly one authorization header is required");
-    };
     let (Some(audience_value), None) = (audience.next(), audience.next()) else {
         bail!("exactly one atproto-space-audience header is required");
     };
