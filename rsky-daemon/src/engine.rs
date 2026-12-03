@@ -110,6 +110,12 @@ pub async fn sync_repo(
             last_rev = Some(op.rev.clone());
         }
 
+        // A beta host puts the commit on every page; it describes the repo
+        // after the last one, so it is checked only once there are no more.
+        if let Some(next) = page.cursor {
+            cursor = Some(next);
+            continue;
+        }
         if let Some(commit) = &page.commit {
             let author_key = keys.signing_key(did).await?;
             // Authenticate the commit: signature over ctx + MAC binding its hash.
@@ -136,10 +142,7 @@ pub async fn sync_repo(
                 rev: Some(commit.rev.clone()),
             });
         }
-        match page.cursor {
-            Some(next) => cursor = Some(next),
-            None => break,
-        }
+        break;
     }
 
     // Exhausted the oplog without a terminal commit: advance to the last op's
@@ -487,7 +490,6 @@ mod tests {
     /// checked once, after the last page (the one without a cursor): earlier
     /// pages' ops have not all been applied yet.
     #[tokio::test]
-    #[ignore = "beta: the commit is on every listRepoOps page"]
     async fn a_commit_on_every_page_is_checked_after_the_last() {
         let a = author();
         let coll = "community.blacksky.feed.post";
