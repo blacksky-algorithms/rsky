@@ -317,6 +317,9 @@ pub fn blob_cids_in_record(value: &JsonValue) -> Vec<String> {
 pub struct SpaceStore {
     pub did: String,
     db: ActorDb,
+    /// Where notices that must be delivered reliably are kept, when the
+    /// server has one; without it they are retried in-process.
+    outbox: Option<crate::notice_outbox::NoticeOutbox>,
 }
 
 struct PreparedSpaceWrite {
@@ -337,7 +340,20 @@ enum PreparedAction {
 
 impl SpaceStore {
     pub fn new(did: String, db: ActorDb) -> Self {
-        SpaceStore { did, db }
+        SpaceStore {
+            did,
+            db,
+            outbox: None,
+        }
+    }
+
+    pub fn with_outbox(mut self, outbox: Option<crate::notice_outbox::NoticeOutbox>) -> Self {
+        self.outbox = outbox;
+        self
+    }
+
+    pub fn outbox(&self) -> Option<&crate::notice_outbox::NoticeOutbox> {
+        self.outbox.as_ref()
     }
 
     /// Apply a batch of writes to one space's repo in a single transaction:

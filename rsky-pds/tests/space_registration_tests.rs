@@ -746,3 +746,163 @@ async fn a_revoked_or_denied_registration_is_dropped() {
     assert_eq!(body["error"], "SpaceNotFound", "{body}");
     assert_eq!(registrations(&client).await, vec![]);
 }
+
+/// A syncer at a fresh mock answering every notifySpaceUpdate with `status`.
+async fn syncer_answering(status: u16) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(NOTIFY))
+        .respond_with(ResponseTemplate::new(status))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// Register `endpoint` for the space directly in the authority's store,
+/// active until `expires_at`.
+async fn put_registration(client: &Client, endpoint: &str, token: &str, expires_at: &str) {
+    let store = client
+        .rocket()
+        .state::<rsky_pds::actor_store::ActorStore>()
+        .unwrap()
+        .read(
+            DID.to_string(),
+            client
+                .rocket()
+                .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+                .unwrap()
+                .blobstore(DID.to_string()),
+        )
+        .await
+        .unwrap();
+    store
+        .space
+        .put_sync_registration(
+            &format!("at://{DID}/space/{SPACE_TYPE}/main"),
+            endpoint,
+            token,
+            expires_at,
+            "jti",
+        )
+        .await
+        .unwrap();
+}
+
+/// Wait for `server`'s first notifySpaceUpdate, then a moment more, so the
+/// attempt that made it has settled.
+async fn first_attempt(server: &MockServer) {
+    space_updates(server, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+}
+
+/// The notices the 0016 beta has the space host deliver reliably (a
+/// registration's expiry, a space's deletion) are kept in a host-wide outbox
+/// until the syncer takes them, and retried with backoff for 72 hours
+/// (proposal §Registering for notifications, §Space deletion): a notice a
+/// syncer could not take is delivered on a later pass, so neither a
+/// failing syncer nor a restart loses it.
+#[tokio::test]
+#[ignore = "beta: a persistent outbox for expiry and deletion notices"]
+async fn an_expiry_notice_is_kept_until_the_syncer_takes_it() {
+    use rsky_pds::notice_outbox::NoticeOutbox;
+    let (_dir, client, token) = setup_with_token().await;
+    let outbox = client.rocket().state::<NoticeOutbox>().unwrap();
+    let server = syncer_answering(503).await;
+    put_registration(&client, &server.uri(), "lapsed", "2000-01-01T00:00:00.000Z").await;
+
+    // The registration has lapsed: the next update is its expiry notice,
+    // which the syncer cannot take yet.
+    create_post(&client, &token, "3kexpiry").await;
+    first_attempt(&server).await;
+    assert_eq!(outbox.pending().await.unwrap(), 1);
+
+    // The syncer recovers; a later pass delivers it.
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path(NOTIFY))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let pass = outbox
+        .deliver_due(chrono::Utc::now() + chrono::Duration::hours(2))
+        .await
+        .unwrap();
+    assert_eq!(pass.delivered, 1, "{pass:?}");
+    assert_eq!(outbox.pending().await.unwrap(), 0);
+    let updates = space_updates(&server, 1).await;
+    assert_eq!(
+        updates[0]["update"]["$type"],
+        "com.atproto.space.notifySpaceUpdate#registrationExpired"
+    );
+    assert_eq!(updates[0]["token"], "lapsed");
+}
+
+/// A notice the syncer refuses outright (a 4xx) is dropped at once; one it
+/// still cannot take after 72 hours is dropped then.
+#[tokio::test]
+#[ignore = "beta: a persistent outbox for expiry and deletion notices"]
+async fn a_notice_is_dropped_when_refused_or_72_hours_old() {
+    use rsky_pds::notice_outbox::NoticeOutbox;
+    let (_dir, client, token) = setup_with_token().await;
+    let outbox = client.rocket().state::<NoticeOutbox>().unwrap();
+    let refusing = syncer_answering(400).await;
+    let failing = syncer_answering(503).await;
+    put_registration(
+        &client,
+        &refusing.uri(),
+        "refused",
+        "2000-01-01T00:00:00.000Z",
+    )
+    .await;
+    put_registration(
+        &client,
+        &failing.uri(),
+        "failing",
+        "2000-01-01T00:00:00.000Z",
+    )
+    .await;
+
+    create_post(&client, &token, "3kdropped").await;
+    first_attempt(&refusing).await;
+    first_attempt(&failing).await;
+    assert_eq!(
+        outbox.pending().await.unwrap(),
+        1,
+        "only the failing one is kept"
+    );
+
+    let pass = outbox
+        .deliver_due(chrono::Utc::now() + chrono::Duration::hours(73))
+        .await
+        .unwrap();
+    assert_eq!(pass.dropped, 1, "{pass:?}");
+    assert_eq!(outbox.pending().await.unwrap(), 0);
+}
+
+/// A space's deletion notice goes through the outbox too.
+#[tokio::test]
+#[ignore = "beta: a persistent outbox for expiry and deletion notices"]
+async fn a_deletion_notice_is_kept_until_the_syncer_takes_it() {
+    use rsky_pds::notice_outbox::NoticeOutbox;
+    let (_dir, client, token) = setup_with_token().await;
+    let outbox = client.rocket().state::<NoticeOutbox>().unwrap();
+    let server = syncer_answering(503).await;
+    put_registration(
+        &client,
+        &server.uri(),
+        "deleted",
+        "2999-01-01T00:00:00.000Z",
+    )
+    .await;
+
+    let response = client
+        .post("/xrpc/com.atproto.space.deleteSpace")
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .body(json!({"space": space()}).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    first_attempt(&server).await;
+    assert_eq!(outbox.pending().await.unwrap(), 1);
+}

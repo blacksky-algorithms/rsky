@@ -39,6 +39,7 @@ pub mod logging;
 pub mod mailer;
 pub mod metrics;
 pub mod models;
+pub mod notice_outbox;
 pub mod oauth;
 pub mod oauth_scope;
 pub mod outbound;
@@ -583,6 +584,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .expect("Failed to open lifecycle database");
 
     let background_queue = BackgroundQueue::default();
+    let notice_outbox = notice_outbox::NoticeOutbox::new(account_db.clone());
     let account_manager = AccountManager::new(account_db);
     let branding = ui::branding::Branding::from_env(&cfg.service.hostname)
         .expect("the branding environment must parse");
@@ -727,7 +729,8 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .with_coexistence(cfg.service.coexistence)
         .with_admission(admission.clone())
         .with_lock_dir(lock_dir)
-        .with_read_only(read_only);
+        .with_read_only(read_only)
+        .with_notice_outbox(notice_outbox.clone());
     let shared_oauth_provider = oauth::SharedOAuthProvider::new(
         account_manager::oauth_store::PdsOAuthStore::new(
             account_manager.db.clone(),
@@ -988,6 +991,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .manage(local_viewer)
         .manage(app_view_agent)
         .manage(account_manager)
+        .manage(notice_outbox)
         .manage(shared_oauth_provider)
         .manage(ui_state)
         .manage(crate::space_auth::SharedSpaceDpop::default())

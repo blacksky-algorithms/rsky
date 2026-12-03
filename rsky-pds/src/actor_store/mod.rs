@@ -340,6 +340,8 @@ pub struct ActorStore {
     inflight: Arc<Mutex<HashMap<String, usize>>>,
     /// DIDs whose deletion is in progress; no write is admitted for them.
     tombstones: crate::lifecycle::Tombstones,
+    /// Handed to each space store, for the notices it must deliver reliably.
+    notice_outbox: Option<crate::notice_outbox::NoticeOutbox>,
 }
 
 /// What identity work holds for its actor while it runs: the in-flight count
@@ -429,7 +431,12 @@ impl ActorStore {
             lock_dir: None,
             read_only: false,
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            notice_outbox: None,
         }
+    }
+    pub fn with_notice_outbox(mut self, outbox: crate::notice_outbox::NoticeOutbox) -> Self {
+        self.notice_outbox = Some(outbox);
+        self
     }
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
@@ -717,14 +724,19 @@ impl ActorStore {
     ) -> Result<ActorStoreReader> {
         let db = self.open_db(&did, OpenMode::Read).await?;
         let key_location = self.get_location(&did)?.key_location;
-        Ok(ActorStoreReader::new(
+        Ok(self.with_space_outbox(ActorStoreReader::new(
             did,
             db,
             blobstore,
             self.background_queue.clone(),
             key_location,
             self.coexistence,
-        ))
+        )))
+    }
+
+    fn with_space_outbox(&self, mut reader: ActorStoreReader) -> ActorStoreReader {
+        reader.space = reader.space.with_outbox(self.notice_outbox.clone());
+        reader
     }
 
     pub async fn transact(
@@ -774,14 +786,14 @@ impl ActorStore {
         crate::lifecycle::assert_not_deleting(&self.tombstones, &did)?;
         let db = self.open_db(&did, OpenMode::Write).await?;
         let key_location = self.get_location(&did)?.key_location;
-        let reader = ActorStoreReader::new(
+        let reader = self.with_space_outbox(ActorStoreReader::new(
             did,
             db,
             blobstore,
             self.background_queue.clone(),
             key_location,
             self.coexistence,
-        );
+        ));
         let keypair = reader.keypair().await?;
         Ok(ActorStoreTransactor {
             reader,
