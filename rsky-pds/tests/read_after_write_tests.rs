@@ -93,6 +93,10 @@ fn appview_response(path: &str, query: &str) -> (u16, Value) {
             200,
             json!({ "feed": [reposted_item(), feed_item(OTHER_DID, &other_uri("older"))] }),
         ),
+        // A request that names a filter gets it back as the cursor.
+        "/xrpc/app.bsky.feed.getAuthorFeed" if !param(query, "filter").is_empty() => {
+            (200, json!({ "feed": [], "cursor": param(query, "filter") }))
+        }
         "/xrpc/app.bsky.feed.getAuthorFeed" => (
             200,
             json!({ "feed": [feed_item(&actor, &format!("at://{actor}/app.bsky.feed.post/published"))] }),
@@ -274,6 +278,20 @@ async fn author_feed_inserts_pending_posts_only_into_the_requesters_feed() {
         body,
         json!({ "feed": [feed_item(OTHER_DID, &other_uri("published"))] })
     );
+}
+
+/// The lexicon lists the filter's known values and leaves room for more, so a
+/// value this server has not heard of goes to the AppView like any other.
+#[tokio::test]
+async fn author_feed_passes_any_filter_through_to_the_appview() {
+    let (_dir, client, token, rev) = signed_in_client().await;
+    for filter in ["posts_and_replies_only", "a_filter_added_later"] {
+        let path = format!(
+            "/xrpc/app.bsky.feed.getAuthorFeed?actor={OTHER_DID}&limit=10&filter={filter}&{REV_PARAM}={rev}"
+        );
+        let (_, body) = fetch(&client, &token, &path).await;
+        assert_eq!(body, json!({ "feed": [], "cursor": filter }));
+    }
 }
 
 #[tokio::test]

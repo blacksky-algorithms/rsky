@@ -11,7 +11,6 @@ use crate::read_after_write::viewer::LocalViewer;
 use crate::xrpc_server::types::HandlerPipeThrough;
 use crate::SharedLocalViewer;
 use anyhow::Result;
-use rocket::form::validate::Contains;
 use rocket::State;
 use serde_json::Value;
 
@@ -72,23 +71,6 @@ pub async fn get_author_feed(
             return Err(ApiError::BadRequest(
                 "invalid_limit".to_string(),
                 "invalid_limit".to_string(),
-            ));
-        }
-    }
-    if let Some(ref filter) = filter {
-        if !vec![
-            "posts_with_replies",
-            "posts_no_replies",
-            "posts_with_media",
-            "posts_and_author_threads",
-            "posts_with_video",
-            "posts_and_replies_only",
-        ]
-        .contains(filter.as_str())
-        {
-            return Err(ApiError::BadRequest(
-                "invalid filter".to_string(),
-                "invalid filter".to_string(),
             ));
         }
     }
