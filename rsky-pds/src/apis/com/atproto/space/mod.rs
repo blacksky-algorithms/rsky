@@ -225,9 +225,9 @@ pub async fn open_local_repo(
     did: &str,
     is_user_or_admin: bool,
 ) -> Result<ActorStoreReader, ApiError> {
-    assert_repo_availability(did, is_user_or_admin, account_manager)
-        .await
-        .map_err(repo_not_found)?;
+    // Named as public sync names it: RepoNotFound, RepoTakendown or
+    // RepoDeactivated (0016 beta, §Takedowns).
+    assert_repo_availability(did, is_user_or_admin, account_manager).await?;
     let reader = actor_store
         .read(
             did.to_string(),

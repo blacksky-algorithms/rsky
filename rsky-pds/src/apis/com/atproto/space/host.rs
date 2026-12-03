@@ -3,6 +3,7 @@
 //! `space_def` row. A PDS answers as space host only for spaces anchored on
 //! its own accounts.
 
+use crate::account_manager::AccountManager;
 use crate::actor_store::space::{SpaceDefRow, SpacePolicy, SpaceStore};
 use crate::actor_store::ActorStore;
 use crate::apis::ApiError;
@@ -52,6 +53,28 @@ pub async fn local_space_def(
         .await
         .map_err(super::internal_error("missing authority keypair"))?;
     Ok((def, reader.space.clone(), keypair))
+}
+
+/// A taken-down or deactivated authority's spaces are suspended (0016 beta,
+/// §Deactivation & deletion): the space host answers as the authority's repo
+/// would, `RepoTakendown` or `RepoDeactivated`. An authority not hosted here
+/// is not this host's to suspend.
+pub async fn require_authority_active(
+    account_manager: &AccountManager,
+    space: &SpaceId,
+) -> Result<(), ApiError> {
+    use crate::apis::com::atproto::repo::{assert_repo_availability, RepoUnavailable};
+    match assert_repo_availability(&space.authority, false, account_manager).await {
+        Err(error)
+            if !matches!(
+                error.downcast_ref::<RepoUnavailable>(),
+                Some(RepoUnavailable::NotFound(_))
+            ) =>
+        {
+            Err(error.into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Whether the space is one this host's authority deleted. An authority not

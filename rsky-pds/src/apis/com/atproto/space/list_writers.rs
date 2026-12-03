@@ -1,6 +1,7 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::space::host::local_space_def;
+use crate::apis::com::atproto::space::host::{local_space_def, require_authority_active};
 use crate::apis::com::atproto::space::{parse_space_uri, space_error};
 use crate::apis::ApiError;
 use crate::space_auth::SpaceCredentialAuth;
@@ -29,11 +30,13 @@ pub async fn space_list_writers(
     auth: SpaceCredentialAuth,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
+    account_manager: AccountManager,
 ) -> Result<Json<Value>, ApiError> {
     let space_id = parse_space_uri(&space)?;
     if auth.space_uri != space_id.uri() {
         return Err(ApiError::InvalidToken("Token is invalid".to_string()));
     }
+    require_authority_active(&account_manager, &space_id).await?;
     let limit = limit.unwrap_or(100).clamp(1, 1000) as usize;
     let (_, space_store, _) = local_space_def(actor_store, blobstore_factory, &space_id).await?;
     let rows = space_store

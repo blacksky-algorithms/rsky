@@ -5446,7 +5446,6 @@ async fn a_local_write_the_policy_does_not_admit_is_not_tracked() {
 /// `RepoDeactivated` (§Deactivation & deletion), while credentials already
 /// issued still read members' repos.
 #[tokio::test]
-#[ignore = "beta: RepoTakendown and RepoDeactivated in space sync"]
 async fn space_sync_names_a_taken_down_or_deactivated_account() {
     use rsky_lexicon::com::atproto::admin::StatusAttr;
     let s = setup().await;

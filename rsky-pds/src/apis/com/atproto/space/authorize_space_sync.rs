@@ -1,8 +1,9 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::SpaceStore;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::get_space_credential::issue_credential;
-use crate::apis::com::atproto::space::host::space_is_deleted;
+use crate::apis::com::atproto::space::host::{require_authority_active, space_is_deleted};
 use crate::apis::com::atproto::space::{internal_error, parse_space_uri};
 use crate::apis::ApiError;
 use crate::config::ServerConfig;
@@ -27,7 +28,8 @@ const MAX_CONFIRM_RESPONSE: usize = 4 * 1024;
 /// a credential bound to `credentialKey`, minted under the same policy as
 /// `getSpaceCredential`'s, and the space's current revision. Unauthenticated:
 /// the delegation token and client attestation are in the body. A deleted
-/// space is `SpaceDeleted` whatever the request carries (§Space deletion).
+/// space is `SpaceDeleted` whatever the request carries (§Space deletion);
+/// a suspended authority's is `RepoTakendown` or `RepoDeactivated`.
 #[tracing::instrument(skip_all)]
 #[rocket::post(
     "/xrpc/com.atproto.space.authorizeSpaceSync",
@@ -40,6 +42,7 @@ pub async fn space_authorize_space_sync(
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
     id_resolver: &State<SharedIdResolver>,
+    account_manager: AccountManager,
 ) -> Result<Json<AuthorizeSpaceSyncOutput>, ApiError> {
     let AuthorizeSpaceSyncInput {
         space,
@@ -55,6 +58,7 @@ pub async fn space_authorize_space_sync(
             "the space has been deleted".to_string(),
         ));
     }
+    require_authority_active(&account_manager, &space_id).await?;
     // Settled before the delegation token is consumed, so a request that
     // names no usable key does not burn its single-use grant finding out.
     let binding = Confirmation::kid(&credential_key)
