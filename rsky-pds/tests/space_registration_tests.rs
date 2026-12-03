@@ -643,3 +643,106 @@ async fn write_notices_fall_back_to_the_alpha_and_stop_on_a_refusal() {
     let received = refusing_host.received_requests().await.unwrap_or_default();
     assert_eq!(received.len(), 1, "{received:?}");
 }
+
+/// The registrations the authority's store holds for the space, as
+/// `(endpoint, token)`.
+async fn registrations(client: &Client) -> Vec<(String, String)> {
+    use rsky_pds::actor_store::ActorStore;
+    let actor_store = client.rocket().state::<ActorStore>().unwrap();
+    let blobstore = client
+        .rocket()
+        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+        .unwrap();
+    let authority = actor_store
+        .read(DID.to_string(), blobstore.blobstore(DID.to_string()))
+        .await
+        .unwrap();
+    authority
+        .space
+        .sync_registrations(&format!("at://{DID}/space/{SPACE_TYPE}/main"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.endpoint, r.token))
+        .collect()
+}
+
+/// A space host drops a registration early when it revokes the credential
+/// from the registration's latest authorization, or denies the syncer when
+/// it reauthorizes with it (0016 beta, §Registering for notifications). A
+/// revocation of another credential, or a refusal for another registration,
+/// leaves it.
+#[tokio::test]
+#[ignore = "beta: drop registrations on revocation or denial"]
+async fn a_revoked_or_denied_registration_is_dropped() {
+    use rsky_pds::actor_store::ActorStore;
+    let (_dir, client, token) = setup_with_token().await;
+    let server = syncer(true).await;
+    let kept = json!({"endpoint": server.uri(), "token": "kept"});
+    let revoked = json!({"endpoint": server.uri(), "token": "revoked"});
+    let (status, body) = authorize(&client, kept.clone()).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let (status, body) = authorize(&client, revoked.clone()).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let credential = body["credential"].as_str().unwrap();
+    let payload = credential.split('.').nth(1).unwrap();
+    use base64::Engine;
+    let claims: Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload)
+            .unwrap(),
+    )
+    .unwrap();
+    let jti = claims["jti"].as_str().unwrap().to_string();
+    assert_eq!(registrations(&client).await.len(), 2);
+
+    // The authority, hosted here, revokes the credential the "revoked"
+    // registration was last authorized with.
+    let keypair = client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .keypair(DID)
+        .await
+        .unwrap();
+    let service_token = rsky_pds::space_auth::mint_space_service_token(
+        &keypair,
+        DID,
+        DID,
+        "com.atproto.space.notifyCredentialsRevoked",
+    )
+    .unwrap();
+    let response = client
+        .post("/xrpc/com.atproto.space.notifyCredentialsRevoked")
+        .header(ContentType::JSON)
+        .header(Header::new(
+            "Authorization",
+            format!("Bearer {service_token}"),
+        ))
+        .body(json!({"space": space(), "credentials": [jti, "some-other-jti"]}).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    assert_eq!(
+        registrations(&client).await,
+        vec![(server.uri(), "kept".to_string())]
+    );
+
+    // The space stops admitting anonymous readers, so reauthorizing with the
+    // "kept" registration, which brings no delegation token, is denied.
+    let response = client
+        .post("/xrpc/com.atproto.space.updateSpace")
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .body(
+            json!({"space": space(), "policy": {"$type": "com.atproto.memberspace.policy"}})
+                .to_string(),
+        )
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let (status, body) = authorize(&client, kept).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "SpaceNotFound", "{body}");
+    assert_eq!(registrations(&client).await, vec![]);
+}
