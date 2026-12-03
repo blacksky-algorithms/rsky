@@ -75,23 +75,6 @@ pub async fn get_author_feed(
             ));
         }
     }
-    if let Some(ref filter) = filter {
-        if !vec![
-            "posts_with_replies",
-            "posts_no_replies",
-            "posts_with_media",
-            "posts_and_author_threads",
-            "posts_with_video",
-            "posts_and_replies_only",
-        ]
-        .contains(filter.as_str())
-        {
-            return Err(ApiError::BadRequest(
-                "invalid filter".to_string(),
-                "invalid filter".to_string(),
-            ));
-        }
-    }
     match cfg.bsky_app_view {
         None => {
             return Err(ApiError::BadRequest(
