@@ -15,7 +15,21 @@
 //! The 2026-10-29 alpha's `Atproto-Space-Want-Mac` / `Atproto-Space-Mac`
 //! scheme is [`crate::response_mac`], kept for alpha syncers.
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use hmac::{Hmac, Mac};
+use sfv::{BareItem, Dictionary, FieldType as _, InnerList, Item, ListEntry, Parameters, Parser};
+use subtle::ConstantTimeEq;
+
 use crate::error::{Result, SpaceError};
+
+const MAC_ALG: &str = "hmac-sha256";
+/// The label a syncer here requests its MAC under. A host answers under the
+/// label requested; a syncer finds the MAC by its tag.
+const MAC_LABEL: &str = "mac";
+/// The parameters a host fulfills: the key share, the profile's tag, and
+/// optionally the algorithm.
+const MAC_REQUEST_PARAMS: [&str; 3] = ["keyid", "tag", "alg"];
 
 /// A MAC profile: what the MAC covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,22 +89,132 @@ pub struct ResponseHeaders<'a> {
     pub signature: Option<&'a str>,
 }
 
-fn not_yet() -> SpaceError {
-    SpaceError::BadMac
+fn refused(reason: impl Into<String>) -> SpaceError {
+    SpaceError::BadHttpSignature(reason.into())
+}
+
+fn sf_string(value: &str) -> Result<BareItem> {
+    sfv::String::from_string(value.to_string())
+        .map(BareItem::String)
+        .map_err(|_| refused(format!("not a structured-field string: {value}")))
+}
+
+/// The profile's covered component: its header, flagged `sf`.
+fn components(profile: MacProfile) -> InnerList {
+    let mut params = Parameters::new();
+    params.insert(sfv::key_ref("sf").to_owned(), BareItem::Boolean(true));
+    InnerList::new(vec![Item::with_params(
+        BareItem::String(sfv::string_ref(profile.tag()).to_owned()),
+        params,
+    )])
+}
+
+fn serialize_inner_list(list: &InnerList) -> String {
+    vec![ListEntry::InnerList(list.clone())]
+        .serialize()
+        .unwrap_or_default()
+}
+
+/// The signature base (RFC 9421 §2.5): the covered header, then
+/// `@signature-params`.
+fn signature_base(profile: MacProfile, covered: &str, signature_params: &str) -> Vec<u8> {
+    let component = &components(profile).items[0];
+    format!(
+        "{}: {}\n\"@signature-params\": {signature_params}",
+        component.serialize(),
+        covered.trim()
+    )
+    .into_bytes()
+}
+
+fn hmac_sha256(secret: &[u8; 32], base: &[u8]) -> [u8; 32] {
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).expect("any key length");
+    mac.update(base);
+    mac.finalize().into_bytes().into()
+}
+
+fn parse_dictionary(value: &str, name: &str) -> Result<Dictionary> {
+    Parser::new(value)
+        .parse()
+        .map_err(|_| refused(format!("malformed {name} header")))
+}
+
+/// The one member of `dictionary` that is an inner list tagged `tag`; `None`
+/// if there is none, an error if there are several.
+fn tagged<'a>(dictionary: &'a Dictionary, tag: &str) -> Result<Option<(&'a str, &'a InnerList)>> {
+    let mut found = dictionary.iter().filter_map(|(label, entry)| match entry {
+        ListEntry::InnerList(list)
+            if matches!(list.params.get("tag"), Some(BareItem::String(t)) if t.as_str() == tag) =>
+        {
+            Some((label.as_str(), list))
+        }
+        _ => None,
+    });
+    let first = found.next();
+    if found.next().is_some() {
+        return Err(refused(format!("more than one signature tagged \"{tag}\"")));
+    }
+    Ok(first)
+}
+
+fn covers_exactly(list: &InnerList, profile: MacProfile) -> bool {
+    let bare = InnerList::new(list.items.clone());
+    serialize_inner_list(&bare) == serialize_inner_list(&components(profile))
 }
 
 /// The syncer's `Accept-Signature` value asking for a `profile` MAC keyed by
 /// `key_share`.
 pub fn format_mac_request(profile: MacProfile, key_share: &str) -> String {
-    let _ = (profile, key_share);
-    String::new()
+    let mut list = components(profile);
+    if let Ok(keyid) = sf_string(key_share) {
+        list.params.insert(sfv::key_ref("keyid").to_owned(), keyid);
+    }
+    list.params.insert(
+        sfv::key_ref("tag").to_owned(),
+        BareItem::String(sfv::string_ref(profile.tag()).to_owned()),
+    );
+    format!("{MAC_LABEL}={}", serialize_inner_list(&list))
 }
 
 /// The MAC requested for `profile` in `Accept-Signature`, checked as one the
 /// host can fulfill; `None` when no request has the profile's tag.
 pub fn parse_mac_request(value: &str, profile: MacProfile) -> Result<Option<MacRequest>> {
-    let _ = (value, profile);
-    Err(not_yet())
+    let requests = parse_dictionary(value, "Accept-Signature")?;
+    let Some((label, list)) = tagged(&requests, profile.tag())? else {
+        return Ok(None);
+    };
+    if !covers_exactly(list, profile) {
+        return Err(refused(format!(
+            "MAC must cover exactly {}",
+            serialize_inner_list(&components(profile))
+        )));
+    }
+    for name in list.params.keys() {
+        if !MAC_REQUEST_PARAMS.contains(&name.as_str()) {
+            return Err(refused(format!(
+                "unsupported MAC parameter: {}",
+                name.as_str()
+            )));
+        }
+    }
+    match list.params.get("alg") {
+        None => {}
+        Some(BareItem::String(alg)) if alg.as_str() == MAC_ALG => {}
+        Some(_) => return Err(refused(format!("MAC algorithm must be {MAC_ALG}"))),
+    }
+    let key_share = match list.params.get("keyid") {
+        Some(BareItem::String(keyid))
+            if rsky_syntax::did::ensure_valid_did(keyid.as_str()).is_ok() =>
+        {
+            keyid.as_str().to_string()
+        }
+        _ => return Err(refused("missing or malformed keyid")),
+    };
+    Ok(Some(MacRequest {
+        label: label.to_string(),
+        key_share,
+        signature_params: serialize_inner_list(list),
+    }))
 }
 
 /// The response headers for `commit`, MAC'd as `request` asked.
@@ -98,14 +222,26 @@ pub fn commit_mac_headers(
     commit: &CommitFields,
     request: &MacRequest,
     shared_secret: &[u8; 32],
-) -> MacHeaders {
-    let _ = (commit, request, shared_secret);
-    MacHeaders {
-        covered_name: MacProfile::Commit.tag(),
-        covered: String::new(),
-        signature_input: String::new(),
-        signature: String::new(),
-    }
+) -> Result<MacHeaders> {
+    let mut fields = Dictionary::new();
+    let mut put = |key: &'static str, value: BareItem| {
+        fields.insert(
+            sfv::key_ref(key).to_owned(),
+            ListEntry::Item(Item::new(value)),
+        );
+    };
+    put(
+        "ver",
+        BareItem::Integer(
+            sfv::Integer::try_from(commit.ver)
+                .map_err(|_| refused("commit version out of range"))?,
+        ),
+    );
+    put("repo", sf_string(&commit.repo)?);
+    put("space", sf_string(&commit.space)?);
+    put("rev", sf_string(&commit.rev)?);
+    put("data", BareItem::ByteSequence(commit.data.to_vec()));
+    mac_headers(MacProfile::Commit, &fields, request, shared_secret)
 }
 
 /// The response headers for the record `uri` with `cid`, MAC'd as `request`
@@ -115,14 +251,39 @@ pub fn record_mac_headers(
     cid: &str,
     request: &MacRequest,
     shared_secret: &[u8; 32],
-) -> MacHeaders {
-    let _ = (uri, cid, request, shared_secret);
-    MacHeaders {
-        covered_name: MacProfile::Record.tag(),
-        covered: String::new(),
-        signature_input: String::new(),
-        signature: String::new(),
-    }
+) -> Result<MacHeaders> {
+    let mut fields = Dictionary::new();
+    fields.insert(
+        sfv::key_ref("uri").to_owned(),
+        ListEntry::Item(Item::new(sf_string(uri)?)),
+    );
+    fields.insert(
+        sfv::key_ref("cid").to_owned(),
+        ListEntry::Item(Item::new(sf_string(cid)?)),
+    );
+    mac_headers(MacProfile::Record, &fields, request, shared_secret)
+}
+
+fn mac_headers(
+    profile: MacProfile,
+    fields: &Dictionary,
+    request: &MacRequest,
+    shared_secret: &[u8; 32],
+) -> Result<MacHeaders> {
+    let covered = fields
+        .serialize()
+        .ok_or_else(|| refused("covered header does not serialize"))?;
+    let mac = hmac_sha256(
+        shared_secret,
+        &signature_base(profile, &covered, &request.signature_params),
+    );
+    let label = &request.label;
+    Ok(MacHeaders {
+        covered_name: profile.tag(),
+        covered,
+        signature_input: format!("{label}={}", request.signature_params),
+        signature: format!("{label}=:{}:", STANDARD.encode(mac)),
+    })
 }
 
 /// Verify a response's commit MAC, and that its header describes `commit`.
@@ -132,8 +293,18 @@ pub fn verify_commit_mac(
     shared_secret: &[u8; 32],
     headers: ResponseHeaders<'_>,
 ) -> Result<()> {
-    let _ = (commit, key_share, shared_secret, headers);
-    Err(not_yet())
+    let fields = verify_mac(MacProfile::Commit, key_share, shared_secret, headers)?;
+    let matches = bare_item(&fields, "ver").and_then(BareItem::as_integer)
+        == sfv::Integer::try_from(commit.ver).ok()
+        && string_field(&fields, "repo") == Some(commit.repo.as_str())
+        && string_field(&fields, "space") == Some(commit.space.as_str())
+        && string_field(&fields, "rev") == Some(commit.rev.as_str())
+        && bare_item(&fields, "data").and_then(BareItem::as_byte_sequence)
+            == Some(&commit.data[..]);
+    if !matches {
+        return Err(refused("commit does not match its MAC"));
+    }
+    Ok(())
 }
 
 /// Verify a response's record MAC, and that its header names `uri` and `cid`.
@@ -144,8 +315,86 @@ pub fn verify_record_mac(
     shared_secret: &[u8; 32],
     headers: ResponseHeaders<'_>,
 ) -> Result<()> {
-    let _ = (uri, cid, key_share, shared_secret, headers);
-    Err(not_yet())
+    let fields = verify_mac(MacProfile::Record, key_share, shared_secret, headers)?;
+    if string_field(&fields, "uri") != Some(uri) || string_field(&fields, "cid") != Some(cid) {
+        return Err(refused("record does not match its MAC"));
+    }
+    Ok(())
+}
+
+/// Check the `profile` MAC in `headers`, answering the fields of the header it
+/// covers.
+fn verify_mac(
+    profile: MacProfile,
+    key_share: &str,
+    shared_secret: &[u8; 32],
+    headers: ResponseHeaders<'_>,
+) -> Result<Dictionary> {
+    let (Some(signature_input), Some(signature)) = (headers.signature_input, headers.signature)
+    else {
+        return Err(refused("missing or malformed signature headers"));
+    };
+    let inputs = parse_dictionary(signature_input, "Signature-Input")?;
+    let Some((label, list)) = tagged(&inputs, profile.tag())? else {
+        return Err(refused(format!(
+            "no signature tagged \"{}\"",
+            profile.tag()
+        )));
+    };
+    if !covers_exactly(list, profile) {
+        return Err(refused(format!(
+            "MAC must cover exactly {}",
+            serialize_inner_list(&components(profile))
+        )));
+    }
+    match list.params.get("keyid") {
+        None => {}
+        Some(BareItem::String(keyid)) if keyid.as_str() == key_share => {}
+        Some(_) => return Err(refused("keyid does not match the request")),
+    }
+    match list.params.get("alg") {
+        None => {}
+        Some(BareItem::String(alg)) if alg.as_str() == MAC_ALG => {}
+        Some(_) => return Err(refused(format!("signature algorithm must be {MAC_ALG}"))),
+    }
+    let signatures = parse_dictionary(signature, "Signature")?;
+    let mac = match signatures.get(label) {
+        Some(ListEntry::Item(Item {
+            bare_item: BareItem::ByteSequence(bytes),
+            ..
+        })) => bytes,
+        _ => return Err(refused("missing or malformed signature headers")),
+    };
+    let covered = headers
+        .covered
+        .ok_or_else(|| refused(format!("missing or malformed {} header", profile.tag())))?;
+    let fields = parse_dictionary(covered, profile.tag())?;
+    // The `sf` flag covers the header as re-serialized from its parsed form.
+    let normalized = fields
+        .serialize()
+        .ok_or_else(|| refused(format!("malformed {} header", profile.tag())))?;
+    let expected = hmac_sha256(
+        shared_secret,
+        &signature_base(profile, &normalized, &serialize_inner_list(list)),
+    );
+    if !bool::from(expected.ct_eq(mac.as_slice())) {
+        return Err(refused("MAC does not match"));
+    }
+    Ok(fields)
+}
+
+/// A dictionary member's value, ignoring any parameters.
+fn bare_item<'a>(fields: &'a Dictionary, key: &str) -> Option<&'a BareItem> {
+    match fields.get(key) {
+        Some(ListEntry::Item(item)) => Some(&item.bare_item),
+        _ => None,
+    }
+}
+
+fn string_field<'a>(fields: &'a Dictionary, key: &str) -> Option<&'a str> {
+    bare_item(fields, key)
+        .and_then(BareItem::as_string)
+        .map(|value| value.as_str())
 }
 
 /// Ported from the reference's `mac.test.ts`.
@@ -208,7 +457,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "beta: response MACs are not implemented yet"]
     fn formats_the_accept_signature_header_for_each_profile() {
         assert_eq!(
             format_mac_request(MacProfile::Commit, KEY_SHARE),
@@ -221,7 +469,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "beta: response MACs are not implemented yet"]
     fn parses_a_request_by_its_tag_under_any_label() {
         let expected = |label: &str| MacRequest {
             label: label.to_string(),
@@ -273,12 +520,11 @@ mod tests {
 
     /// The exact header and signature base the reference produces.
     #[test]
-    #[ignore = "beta: response MACs are not implemented yet"]
     fn covers_an_atproto_space_commit_header_under_the_requested_parameters() {
         let request = parse_mac_request(&format!("sig1={}", commit_params()), MacProfile::Commit)
             .unwrap()
             .unwrap();
-        let mac = commit_mac_headers(&commit(), &request, &SECRET);
+        let mac = commit_mac_headers(&commit(), &request, &SECRET).unwrap();
         let covered = format!(
             "ver=1, repo=\"did:example:alice\", space=\"{SPACE}\", rev=\"3kbcq3p7ad400\", data=:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=:"
         );
@@ -298,9 +544,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "beta: response MACs are not implemented yet"]
     fn a_commit_mac_verifies_under_the_same_secret_only() {
-        let mac = commit_mac_headers(&commit(), &request(MacProfile::Commit), &SECRET);
+        let mac = commit_mac_headers(&commit(), &request(MacProfile::Commit), &SECRET).unwrap();
         verify_commit_mac(&commit(), KEY_SHARE, &SECRET, headers(&mac)).unwrap();
         assert!(verify_commit_mac(&commit(), KEY_SHARE, &[8; 32], headers(&mac)).is_err());
         // A commit the header does not describe.
@@ -344,9 +589,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "beta: response MACs are not implemented yet"]
     fn a_record_mac_names_its_uri_and_cid() {
-        let mac = record_mac_headers(&uri(), CID_A, &request(MacProfile::Record), &SECRET);
+        let mac = record_mac_headers(&uri(), CID_A, &request(MacProfile::Record), &SECRET).unwrap();
         assert_eq!(mac.covered_name, "atproto-space-record");
         assert_eq!(mac.covered, format!("uri=\"{}\", cid=\"{CID_A}\"", uri()));
         verify_record_mac(&uri(), CID_A, KEY_SHARE, &SECRET, headers(&mac)).unwrap();
