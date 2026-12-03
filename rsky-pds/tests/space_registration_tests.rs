@@ -438,3 +438,116 @@ async fn malformed_authorizations_are_refused_up_front() {
     assert_ne!(status, Status::Ok, "{body}");
     assert_ne!(body["error"], "SpaceDeleted", "{body}");
 }
+
+const NOTIFY_WRITE: &str = "/xrpc/com.atproto.space.notifyWrite";
+
+/// The notifyWrite calls `server` received, once `count` have arrived or
+/// five seconds have passed.
+async fn write_notices(server: &MockServer, count: usize) -> Vec<Value> {
+    let received = || async {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.url.path() == NOTIFY_WRITE)
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect::<Vec<Value>>()
+    };
+    for _ in 0..50 {
+        let notices = received().await;
+        if notices.len() >= count {
+            return notices;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    received().await
+}
+
+/// A host-level subscriber (the alpha's space-level registerNotify) is
+/// forwarded each advance of the writer set with notifyWrite, carrying the
+/// space's sequence: for a write on this host, and for a write notice
+/// (notifyRepoUpdate) another host sent.
+#[tokio::test]
+async fn host_subscribers_are_forwarded_write_notices_with_the_space_sequence() {
+    use rsky_common::tid::TID;
+    use rsky_pds::actor_store::space::Subscriber;
+    use rsky_pds::actor_store::ActorStore;
+    let (_dir, client, token) = setup_with_token().await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(NOTIFY_WRITE))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let actor_store = client.rocket().state::<ActorStore>().unwrap();
+    let blobstore = client
+        .rocket()
+        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+        .unwrap();
+    let authority = actor_store
+        .read(DID.to_string(), blobstore.blobstore(DID.to_string()))
+        .await
+        .unwrap();
+    let alpha = format!("at://{DID}/space/{SPACE_TYPE}/main");
+    authority
+        .space
+        .register_host_notify(
+            &alpha,
+            &Subscriber {
+                endpoint: server.uri(),
+                service: None,
+            },
+            "2999-01-01T00:00:00.000Z",
+        )
+        .await
+        .unwrap();
+
+    create_post(&client, &token, "3kforwarded").await;
+    let notices = write_notices(&server, 1).await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0]["repo"], DID);
+    assert!(notices[0]["spaceRev"].is_string(), "{notices:?}");
+
+    // A notice of a later rev, as the account's own host would send it.
+    let keypair = actor_store.keypair(DID).await.unwrap();
+    let rev = TID::from_time(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as usize
+            + 1_000,
+        0,
+    )
+    .to_string();
+    let service_token = rsky_pds::space_auth::mint_space_service_token(
+        &keypair,
+        DID,
+        DID,
+        "com.atproto.space.notifyRepoUpdate",
+    )
+    .unwrap();
+    let response = client
+        .post("/xrpc/com.atproto.space.notifyRepoUpdate")
+        .header(ContentType::JSON)
+        .header(Header::new(
+            "Authorization",
+            format!("Bearer {service_token}"),
+        ))
+        .body(
+            json!({
+                "space": space(),
+                "repo": DID,
+                "repoRev": rev,
+                "data": {"$bytes": "q83vEjRWeJCrze8SNFZ4kKvN7xI0VniQq83vEjRWeJA"}
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let notices = write_notices(&server, 2).await;
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert_eq!(notices[1]["rev"], rev.as_str());
+    assert_eq!(notices[1]["prevSpaceRev"], notices[0]["spaceRev"]);
+}
