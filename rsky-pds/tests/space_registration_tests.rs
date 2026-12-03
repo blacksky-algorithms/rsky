@@ -42,7 +42,7 @@ fn credential_key() -> String {
 
 /// A server with the OAuth test account and a memberspace it owns that anyone
 /// may read, so authorizing needs no delegation token.
-async fn setup() -> (tempfile::TempDir, Client) {
+async fn setup_with_token() -> (tempfile::TempDir, Client, String) {
     std::env::set_var("PDS_DEV_MODE", "true");
     let (dir, client) = get_oauth_client().await;
     create_active_account(&client).await;
@@ -71,6 +71,11 @@ async fn setup() -> (tempfile::TempDir, Client) {
         .await
         .status();
     assert_eq!(status, Status::Ok);
+    (dir, client, token)
+}
+
+async fn setup() -> (tempfile::TempDir, Client) {
+    let (dir, client, _) = setup_with_token().await;
     (dir, client)
 }
 
@@ -112,7 +117,62 @@ async fn syncer(echo: bool) -> MockServer {
         .respond_with(Syncer { echo })
         .mount(&server)
         .await;
+    Mock::given(method("POST"))
+        .and(path(NOTIFY))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
     server
+}
+
+const NOTIFY: &str = "/xrpc/com.atproto.space.notifySpaceUpdate";
+
+/// The notifySpaceUpdate calls the syncer received, once `count` have
+/// arrived (deliveries are asynchronous) or five seconds have passed.
+async fn space_updates(server: &MockServer, count: usize) -> Vec<Value> {
+    for _ in 0..50 {
+        let updates: Vec<Value> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.url.path() == NOTIFY)
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect();
+        if updates.len() >= count {
+            return updates;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path() == NOTIFY)
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect()
+}
+
+async fn create_post(client: &Client, token: &str, rkey: &str) -> Value {
+    let response = client
+        .post("/xrpc/com.atproto.space.createRecord")
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .body(
+            json!({
+                "space": space(),
+                "repo": DID,
+                "collection": "com.example.post",
+                "rkey": rkey,
+                "record": {"text": rkey}
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    response.into_json().await.unwrap()
 }
 
 /// The confirmRegistration calls the syncer received.
@@ -190,4 +250,99 @@ async fn an_unconfirmed_registration_is_refused() {
     // Nothing was registered: the right syncer at the first endpoint would be
     // asked to confirm again.
     assert_eq!(confirmations(&wrong).await.len(), 1);
+}
+
+/// A registered syncer is told of each update to the space with
+/// notifySpaceUpdate (proposal §Write notifications, §Registering for
+/// notifications): a `repoWrite` with the repo's and the space's revisions,
+/// the token it registered with, no service auth. Once its registration
+/// lapses, the next update brings a `registrationExpired` in its place, once,
+/// and then nothing until it reauthorizes, other than the space's deletion.
+#[tokio::test]
+#[ignore = "beta: registered syncers are not sent notifySpaceUpdate"]
+async fn registered_syncers_are_told_of_updates_and_of_their_lapse() {
+    let (_dir, client, token) = setup_with_token().await;
+    let server = syncer(true).await;
+    let (status, body) = authorize(
+        &client,
+        json!({"endpoint": server.uri(), "token": "token-one"}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    // A write: a repoWrite.
+    let first = create_post(&client, &token, "3kfirst").await;
+    let updates = space_updates(&server, 1).await;
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    let update = &updates[0];
+    assert_eq!(update["space"], space());
+    assert_eq!(update["token"], "token-one");
+    assert_eq!(
+        update["update"]["$type"],
+        "com.atproto.space.defs#repoWrite"
+    );
+    assert_eq!(update["update"]["repo"], DID);
+    assert_eq!(update["update"]["repoRev"], first["commit"]["rev"]);
+    let space_rev = update["update"]["spaceRev"].as_str().unwrap().to_string();
+    assert!(rsky_syntax::tid::is_valid_tid(&space_rev), "{update}");
+
+    // The next carries the previous space revision.
+    create_post(&client, &token, "3ksecond").await;
+    let updates = space_updates(&server, 2).await;
+    assert_eq!(updates[1]["update"]["prevSpaceRev"], space_rev.as_str());
+
+    // The registration lapses: the next update is a registrationExpired,
+    // once; the one after, nothing.
+    let store = client
+        .rocket()
+        .state::<rsky_pds::actor_store::ActorStore>()
+        .unwrap()
+        .read(
+            DID.to_string(),
+            client
+                .rocket()
+                .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+                .unwrap()
+                .blobstore(DID.to_string()),
+        )
+        .await
+        .unwrap();
+    let alpha = format!("at://{DID}/space/{SPACE_TYPE}/main");
+    store
+        .space
+        .put_sync_registration(
+            &alpha,
+            &server.uri(),
+            "token-one",
+            "2000-01-01T00:00:00.000Z",
+        )
+        .await
+        .unwrap();
+    create_post(&client, &token, "3kthird").await;
+    let updates = space_updates(&server, 3).await;
+    assert_eq!(updates.len(), 3, "{updates:?}");
+    assert_eq!(
+        updates[2]["update"]["$type"],
+        "com.atproto.space.notifySpaceUpdate#registrationExpired"
+    );
+    assert!(updates[2]["update"]["spaceRev"].is_string(), "{updates:?}");
+    create_post(&client, &token, "3kfourth").await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(space_updates(&server, 4).await.len(), 3);
+
+    // The space's deletion reaches it, lapsed as it is.
+    let response = client
+        .post("/xrpc/com.atproto.space.deleteSpace")
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .body(json!({"space": space()}).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let updates = space_updates(&server, 4).await;
+    assert_eq!(updates.len(), 4, "{updates:?}");
+    assert_eq!(
+        updates[3]["update"]["$type"],
+        "com.atproto.space.notifySpaceUpdate#spaceDeleted"
+    );
 }
