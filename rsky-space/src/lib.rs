@@ -31,6 +31,7 @@ pub mod http_signature;
 pub mod jwk;
 pub mod kem;
 pub mod lthash;
+pub mod mac;
 pub mod response_mac;
 pub mod space_id;
 pub mod star;
