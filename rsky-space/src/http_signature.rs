@@ -379,15 +379,70 @@ mod tests {
             format!("{SIGNATURE_LABEL}=(\"atproto-space-audience\" \"authorization\");tag=\"atproto-space-credential\""),
             // missing tag
             format!("{SIGNATURE_LABEL}=(\"authorization\" \"atproto-space-audience\")"),
-            // wrong alg
-            format!("{SIGNATURE_LABEL}=(\"authorization\" \"atproto-space-audience\");tag=\"atproto-space-credential\";alg=\"ed25519\""),
             // keyid naming another key
             format!("{SIGNATURE_LABEL}=(\"authorization\" \"atproto-space-audience\");tag=\"atproto-space-credential\";keyid=\"did:key:zOther\""),
-            // the 2026-10-01 label
+            // a Signature-Input whose label has no member in Signature
             "atproto-space=(\"authorization\" \"atproto-space-audience\");tag=\"atproto-space-credential\"".to_string(),
         ] {
             assert!(verify_credential_use(&request(&signed(&bad)), &kid).is_err(), "{bad}");
         }
+    }
+
+    /// `headers` with the signature moved to `label` in both dictionaries.
+    fn relabelled(mut headers: CredentialHeaders, label: &str) -> CredentialHeaders {
+        let from = format!("{SIGNATURE_LABEL}=");
+        headers.signature_input = headers
+            .signature_input
+            .replacen(&from, &format!("{label}="), 1);
+        headers.signature = headers.signature.replacen(&from, &format!("{label}="), 1);
+        headers
+    }
+
+    /// The 0016 beta finds the signature by its `tag`, under any label, since
+    /// intermediaries may relabel signatures (proposal §Presenting a space
+    /// credential); its example uses `sig`.
+    #[test]
+    #[ignore = "beta: the signature is found by its label, not its tag"]
+    fn a_signature_under_another_label_is_found_by_its_tag() {
+        let key = signing_key(1);
+        let headers = relabelled(sign_credential_use(CREDENTIAL, AUDIENCE, &key), "sig");
+        assert!(headers.signature_input.starts_with("sig=("));
+        verify_credential_use(&request(&headers), &did_key(&key)).unwrap();
+    }
+
+    /// "require exactly one signature with `tag` set to
+    /// `atproto-space-credential`": a second, under another label, is refused.
+    #[test]
+    #[ignore = "beta: the signature is found by its label, not its tag"]
+    fn two_signatures_with_the_tag_are_refused() {
+        let key = signing_key(1);
+        let headers = sign_credential_use(CREDENTIAL, AUDIENCE, &key);
+        let again = relabelled(headers.clone(), "sig");
+        let both = CredentialHeaders {
+            signature_input: format!("{}, {}", headers.signature_input, again.signature_input),
+            signature: format!("{}, {}", headers.signature, again.signature),
+            ..headers
+        };
+        assert!(verify_credential_use(&request(&both), &did_key(&key)).is_err());
+    }
+
+    /// "Any other signature parameters are ignored", an `alg` among them.
+    #[test]
+    #[ignore = "beta: an alg other than ecdsa-p256-sha256 is refused"]
+    fn other_signature_parameters_are_ignored() {
+        let key = signing_key(1);
+        let kid = did_key(&key);
+        let params =
+            "(\"authorization\" \"atproto-space-audience\");tag=\"atproto-space-credential\";alg=\"ed25519\";created=1";
+        let base = signature_base(&format!("{AUTH_SCHEME} {CREDENTIAL}"), AUDIENCE, params);
+        let signature: Signature = key.sign(&base);
+        let headers = CredentialHeaders {
+            authorization: format!("{AUTH_SCHEME} {CREDENTIAL}"),
+            audience: AUDIENCE.to_string(),
+            signature_input: format!("sig={params}"),
+            signature: format!("sig=:{}:", STANDARD.encode(signature.to_bytes())),
+        };
+        verify_credential_use(&request(&headers), &kid).unwrap();
     }
 
     #[test]
