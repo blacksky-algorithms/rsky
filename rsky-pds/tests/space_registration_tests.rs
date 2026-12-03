@@ -551,3 +551,95 @@ async fn host_subscribers_are_forwarded_write_notices_with_the_space_sequence() 
     assert_eq!(notices[1]["rev"], rev.as_str());
     assert_eq!(notices[1]["prevSpaceRev"], notices[0]["spaceRev"]);
 }
+
+/// The requests `server` received at `path`, once `count` have arrived or
+/// five seconds have passed.
+async fn requests_at(server: &MockServer, at: &str, count: usize) -> Vec<Value> {
+    let received = || async {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.url.path() == at)
+            .map(|request| serde_json::from_slice(&request.body).unwrap_or(Value::Null))
+            .collect::<Vec<Value>>()
+    };
+    for _ in 0..50 {
+        let requests = received().await;
+        if requests.len() >= count {
+            return requests;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    received().await
+}
+
+/// A write's notice to a space host goes as the 0016 beta's
+/// notifyRepoUpdate, naming the space `at:space/`; a host that does not
+/// serve it (404) is sent the alpha's notifyWrite, naming the space `at://`.
+/// A host that refuses the notice outright (400) is not retried.
+#[tokio::test]
+async fn write_notices_fall_back_to_the_alpha_and_stop_on_a_refusal() {
+    use rsky_pds::actor_store::space::Subscriber;
+    use rsky_pds::actor_store::ActorStore;
+    const REPO_UPDATE: &str = "/xrpc/com.atproto.space.notifyRepoUpdate";
+    let (_dir, client, token) = setup_with_token().await;
+    let alpha_host = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(REPO_UPDATE))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&alpha_host)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(NOTIFY_WRITE))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&alpha_host)
+        .await;
+    let refusing_host = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&refusing_host)
+        .await;
+    let actor_store = client.rocket().state::<ActorStore>().unwrap();
+    let blobstore = client
+        .rocket()
+        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+        .unwrap();
+    let writer = actor_store
+        .read(DID.to_string(), blobstore.blobstore(DID.to_string()))
+        .await
+        .unwrap();
+    let alpha = format!("at://{DID}/space/{SPACE_TYPE}/main");
+    for host in [&alpha_host, &refusing_host] {
+        writer
+            .space
+            .register_repo_notify(
+                &alpha,
+                &Subscriber {
+                    endpoint: host.uri(),
+                    service: None,
+                },
+                "2999-01-01T00:00:00.000Z",
+            )
+            .await
+            .unwrap();
+    }
+
+    create_post(&client, &token, "3knotice").await;
+    let beta = requests_at(&alpha_host, REPO_UPDATE, 1).await;
+    assert_eq!(beta.len(), 1);
+    assert_eq!(beta[0]["space"], space());
+    let fallback = requests_at(&alpha_host, NOTIFY_WRITE, 1).await;
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0]["space"], alpha.as_str());
+    assert_eq!(fallback[0]["repo"], DID);
+
+    let refused = requests_at(&refusing_host, REPO_UPDATE, 1).await;
+    assert_eq!(refused.len(), 1);
+    // Give the notice task the moment it takes to settle, then check it
+    // neither retried nor fell back.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let received = refusing_host.received_requests().await.unwrap_or_default();
+    assert_eq!(received.len(), 1, "{received:?}");
+}
