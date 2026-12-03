@@ -228,3 +228,79 @@ async fn clear_records_needs_no_grant_for_the_records_the_authority_keeps() {
         vec![format!("{POLICY_COLLECTION}/self")]
     );
 }
+
+/// `method` on `path` under a scoped session holding `scope`, retried once
+/// with the server's DPoP nonce. The DPoP proof's `htu` leaves out the query.
+async fn scoped_request(
+    client: &Client,
+    scope: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (Status, String) {
+    let (access_token, key) = granular_access_token(client, scope).await;
+    let htu = format!("{}{}", public_url(client), path.split('?').next().unwrap());
+    let send = |nonce: Option<String>| {
+        let request = if method == "GET" {
+            client.get(path.to_string())
+        } else {
+            client
+                .post(path.to_string())
+                .header(ContentType::JSON)
+                .body(body.clone().unwrap_or(Value::Null).to_string())
+        };
+        request
+            .header(Header::new("Authorization", format!("DPoP {access_token}")))
+            .header(Header::new(
+                "DPoP",
+                dpop_proof(&key, method, &htu, nonce.as_deref(), Some(&access_token)),
+            ))
+            .dispatch()
+    };
+    let mut response = send(None).await;
+    if response.status() == Status::Unauthorized {
+        if let Some(nonce) = response.headers().get_one("DPoP-Nonce").map(str::to_string) {
+            response = send(Some(nonce)).await;
+        }
+    }
+    let status = response.status();
+    (status, response.into_string().await.unwrap_or_default())
+}
+
+/// A session scoped to writing posts in the space neither manages it nor
+/// reads its member list: both need the authority's own `manage` /
+/// `read_self` grants.
+#[tokio::test]
+async fn a_session_scoped_to_writes_neither_manages_nor_reads_the_member_list() {
+    let (_dir, client, _token) = setup(memberspace()).await;
+    let scope = format!("atproto space:{SPACE_TYPE}?collection={POSTS}&action=create");
+    let status = scoped_request(
+        &client,
+        &scope,
+        "POST",
+        "/xrpc/com.atproto.space.updateSpace",
+        Some(json!({"space": space_uri(), "policy": {"$type": "com.atproto.memberspace.policy", "publicRead": true}})),
+    )
+    .await;
+    assert!(is_refusal(status.0), "updateSpace {status:?}");
+    assert!(
+        status.1.contains("session does not cover managing"),
+        "{status:?}"
+    );
+    let status = scoped_request(
+        &client,
+        &scope,
+        "GET",
+        &format!(
+            "/xrpc/com.atproto.memberspace.listMembers?space={}",
+            space_uri()
+        ),
+        None,
+    )
+    .await;
+    assert!(is_refusal(status.0), "listMembers {status:?}");
+    assert!(
+        status.1.contains("session does not cover reading"),
+        "{status:?}"
+    );
+}
