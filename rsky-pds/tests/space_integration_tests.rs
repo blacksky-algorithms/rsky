@@ -631,6 +631,100 @@ async fn fresh_delegation(s: &Setup) -> String {
     body["token"].as_str().unwrap().to_string()
 }
 
+/// The 0016 beta's `authorizeSpaceSync` (proposal §Authorizing space sync):
+/// unauthenticated, everything in the body, it answers a credential bound to
+/// `credentialKey` and naming the space as the caller did, and the space's
+/// current `spaceRev`, omitted before its first update. The credential reads
+/// the space. A delegation token naming the space at:space/ is accepted; a
+/// deleted space is `SpaceDeleted` whatever the request carries.
+#[tokio::test]
+#[ignore = "beta: authorizeSpaceSync is not served yet"]
+async fn authorize_space_sync_issues_a_credential_and_the_space_rev() {
+    let s = setup().await;
+    let path = "/xrpc/com.atproto.space.authorizeSpaceSync";
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let signing_key = p256::ecdsa::SigningKey::from_slice(&[0x41; 32]).unwrap();
+    let key = p256_did_key(0x41);
+    let beta_delegation = || async {
+        let (status, body) = get_json(
+            &s.client,
+            &format!("/xrpc/com.atproto.space.getDelegationToken?space={beta}"),
+            &s.member_token,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        let token = body["token"].as_str().unwrap().to_string();
+        assert_eq!(credential_claims(&token)["sub"], beta);
+        token
+    };
+
+    // Before the space's first update there is no spaceRev.
+    let (status, body) = post_unauthenticated(
+        &s.client,
+        path,
+        json!({"space": beta, "credentialKey": key, "delegationToken": beta_delegation().await}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert!(body.get("spaceRev").is_none(), "{body}");
+    let claims = credential_claims(body["credential"].as_str().unwrap());
+    assert_eq!(claims["sub"], beta);
+    assert_eq!(claims["iss"], AUTHOR_DID);
+    assert_eq!(claims["cnf"]["kid"], key);
+
+    // After a write, the space's revision.
+    create_post(&s, "3kauthorize", "authorized").await;
+    let (status, body) = post_unauthenticated(
+        &s.client,
+        path,
+        json!({"space": beta, "credentialKey": key, "delegationToken": beta_delegation().await}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let space_rev = body["spaceRev"].as_str().unwrap();
+    assert!(rsky_syntax::tid::is_valid_tid(space_rev), "{space_rev}");
+
+    // The credential reads the space.
+    let credential = body["credential"].as_str().unwrap();
+    let (status, body) = get_with_headers(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getRecord?space={beta}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kauthorize"
+        ),
+        signed_headers(credential, AUTHOR_DID, &signing_key),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["value"]["text"], "authorized");
+
+    // A deleted space is SpaceDeleted, even to a request with no token.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": "gone", "policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let gone = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/gone");
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": gone}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let (status, body) = post_unauthenticated(
+        &s.client,
+        path,
+        json!({"space": gone, "credentialKey": key}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "SpaceDeleted", "{body}");
+}
+
 #[tokio::test]
 async fn body_bound_credential_flow() {
     let s = setup().await;
