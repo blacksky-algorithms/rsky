@@ -3632,6 +3632,77 @@ async fn a_revoked_credential_from_a_remote_authority_is_refused() {
     }
 }
 
+/// A credential that names its space in the 0016 beta form (`sub` is
+/// `at:space/...`, as the reference PDS issues them) reads the space under
+/// either form, and a revocation holds whichever form named the space.
+#[tokio::test]
+#[ignore = "beta: a credential's at:space/ sub is compared as text"]
+async fn a_credential_naming_its_space_in_the_beta_form_is_accepted() {
+    use rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM;
+    let (_dir, client) = common::get_client().await;
+    let author_token = create_active_account(&client, AUTHOR_DID, "spcbetasub").await;
+    let authority = remote_account(&client, REMOTE_AUTHORITY).await;
+    let alpha = format!("at://{REMOTE_AUTHORITY}/space/{SPACE_TYPE}/main");
+    let beta = format!("at:space/{REMOTE_AUTHORITY}/{SPACE_TYPE}/main");
+
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.createRecord",
+        &author_token,
+        json!({
+            "space": alpha,
+            "repo": AUTHOR_DID,
+            "collection": COLLECTION,
+            "rkey": "3kbetasub",
+            "record": {"text": "read with a beta credential"}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let credential =
+        craft_credential_jwt_with_jti(REMOTE_AUTHORITY, &beta, "beta-jti", Some(&authority));
+    let read = |space: String| {
+        let (client, credential) = (&client, &credential);
+        async move {
+            get_json(
+                client,
+                &format!(
+                    "/xrpc/com.atproto.space.getRecord?space={space}&repo={AUTHOR_DID}\
+                     &collection={COLLECTION}&rkey=3kbetasub"
+                ),
+                credential,
+            )
+            .await
+        }
+    };
+    for space in [&alpha, &beta] {
+        let (status, body) = read(space.clone()).await;
+        assert_eq!(status, Status::Ok, "{space} before revocation: {body}");
+    }
+
+    let token = mint_space_service_token(
+        &authority,
+        REMOTE_AUTHORITY,
+        AUTHOR_DID,
+        NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &token,
+        json!({"space": alpha, "credentials": ["beta-jti"]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    for space in [&alpha, &beta] {
+        let (status, body) = read(space.clone()).await;
+        assert_ne!(status, Status::Ok, "{space} after revocation: {body}");
+    }
+}
+
 /// When the host cannot tell whether a credential was revoked, it must not
 /// assume it wasn't: the credential is refused. A revocations table whose
 /// `jti` column is gone stands in for a lookup that fails.
