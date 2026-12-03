@@ -1,4 +1,5 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
+use crate::actor_store::space::SpaceStore;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::host::{
     def_policy, local_space_def, ActorJtiStore, FixedKeyResolver,
@@ -16,6 +17,7 @@ use rocket::State;
 use rsky_common::get_random_str;
 use rsky_lexicon::com::atproto::space::{GetSpaceCredentialInput, GetSpaceCredentialOutput};
 use rsky_space::credential::{decode, Confirmation};
+use rsky_space::space_id::SpaceId;
 use rsky_space_host::attestation::HttpMetadataFetcher;
 use rsky_space_host::authority::Authority;
 use rsky_space_host::error::HostError;
@@ -113,12 +115,40 @@ pub async fn space_get_space_credential(
         }
     };
     let space_id = parse_space_uri(&space)?;
-    let (def, space_store, keypair) =
-        local_space_def(actor_store, blobstore_factory, &space_id).await?;
-
     // The body field wins over the bearer credential (spec §Requesting a
     // space credential); a `publicRead` space requires neither.
-    let delegation_token = body_token.or(bearer_token);
+    let (credential, _) = issue_credential(
+        &space_id,
+        &binding,
+        body_token.or(bearer_token),
+        client_attestation,
+        actor_store,
+        blobstore_factory,
+        server_config,
+        id_resolver,
+    )
+    .await?;
+    Ok(Json(GetSpaceCredentialOutput { credential }))
+}
+
+/// Mint a credential for `space_id`, bound to `binding`, once the delegation
+/// token (consumed here: it is single-use) and client attestation satisfy the
+/// space's policy. Shared by `getSpaceCredential` and the 0016 beta's
+/// `authorizeSpaceSync`. Answers the authority's space store beside it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn issue_credential(
+    space_id: &SpaceId,
+    binding: &Confirmation,
+    delegation_token: Option<String>,
+    client_attestation: Option<String>,
+    actor_store: &State<ActorStore>,
+    blobstore_factory: &State<BlobstoreFactory>,
+    server_config: &State<ServerConfig>,
+    id_resolver: &State<SharedIdResolver>,
+) -> Result<(String, SpaceStore), ApiError> {
+    let (def, space_store, keypair) =
+        local_space_def(actor_store, blobstore_factory, space_id).await?;
+
     let user_key = match &delegation_token {
         Some(token) => {
             // The delegation token is single-use: consume its jti up front.
@@ -169,14 +199,14 @@ pub async fn space_get_space_credential(
             &policy,
             &FixedKeyResolver(user_key.unwrap_or_default()),
             &HttpMetadataFetcher::new(),
-            &ActorJtiStore(space_store),
+            &ActorJtiStore(space_store.clone()),
             now_secs(),
             get_random_str(),
-            &binding,
+            binding,
         )
         .await
         .map_err(mint_denial)?;
-    Ok(Json(GetSpaceCredentialOutput { credential }))
+    Ok((credential, space_store))
 }
 
 /// A refused mint, named as the 2026-10-29 reference and upstream

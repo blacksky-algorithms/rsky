@@ -266,6 +266,40 @@ pub struct RemoveWriterInput {
     pub did: String,
 }
 
+/// `com.atproto.space.authorizeSpaceSync` (0016 beta): a credential for a
+/// space, its current revision, and optionally a notification registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizeSpaceSyncInput {
+    pub space: String,
+    /// The P-256 `did:key` the credential binds to, as its `cnf.kid`.
+    pub credential_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegation_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_attestation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify: Option<SpaceSyncNotify>,
+}
+
+/// Where and how to notify a syncer of updates to a space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceSyncNotify {
+    /// Base HTTPS URL that notification methods are called against.
+    pub endpoint: String,
+    /// Opaque secret included in each request to the endpoint.
+    pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizeSpaceSyncOutput {
+    pub credential: String,
+    /// The space's current revision; absent before its first update.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_rev: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetSpaceCredentialInput {

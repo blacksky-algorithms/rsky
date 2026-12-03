@@ -905,6 +905,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
                 com::atproto::space::get_repo::space_get_repo,
                 com::atproto::space::get_repo_state::space_get_repo_state,
                 com::atproto::space::get_space::space_get_space,
+                com::atproto::space::authorize_space_sync::space_authorize_space_sync,
                 com::atproto::space::get_space_credential::space_get_space_credential,
                 com::atproto::space::list_blobs::space_list_blobs,
                 com::atproto::space::list_records::space_list_records,

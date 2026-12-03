@@ -23,6 +23,7 @@ use rsky_space::space_id::SpaceId;
 use secp256k1::Keypair;
 
 pub mod apply_writes;
+pub mod authorize_space_sync;
 pub mod clear_records;
 pub mod create_record;
 pub mod create_space;

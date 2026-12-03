@@ -762,6 +762,23 @@ impl SpaceStore {
             .await
     }
 
+    /// The space's latest revision: the newest writer-set update's. `None`
+    /// before its first update.
+    pub async fn latest_space_rev(&self, space_uri: &str) -> Result<Option<String>> {
+        self.ensure_sequenced_writer_set().await?;
+        let space_uri = space_uri.to_string();
+        self.db
+            .run(move |conn| {
+                let latest: Option<String> = conn.query_row(
+                    "SELECT MAX(space_rev) FROM space_writer WHERE space_uri = ?1",
+                    params![space_uri],
+                    |row| row.get(0),
+                )?;
+                Ok(latest.filter(|rev| !rev.is_empty()))
+            })
+            .await
+    }
+
     pub async fn get_space_def(&self, space_uri: &str) -> Result<Option<SpaceDefRow>> {
         // Reads parse the policy as JSON, which a store from before
         // migration 006 does not hold until it is migrated.

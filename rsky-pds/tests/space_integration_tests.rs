@@ -638,7 +638,6 @@ async fn fresh_delegation(s: &Setup) -> String {
 /// the space. A delegation token naming the space at:space/ is accepted; a
 /// deleted space is `SpaceDeleted` whatever the request carries.
 #[tokio::test]
-#[ignore = "beta: authorizeSpaceSync is not served yet"]
 async fn authorize_space_sync_issues_a_credential_and_the_space_rev() {
     let s = setup().await;
     let path = "/xrpc/com.atproto.space.authorizeSpaceSync";

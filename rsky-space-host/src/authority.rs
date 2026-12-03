@@ -60,7 +60,9 @@ impl Authority {
         };
         let claims = SpaceClaims {
             iss: self.authority_did().to_string(),
-            sub: self.space_uri(),
+            // The space as the requester named it: the 0016 beta's at:space/
+            // or the alpha's at://.
+            sub: self.space.display_uri(),
             aud: None,
             iat: now,
             exp: now + CREDENTIAL_TTL_SECS,

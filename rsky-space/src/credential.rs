@@ -25,6 +25,16 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
 use crate::error::{Result, SpaceError};
+use crate::space_id::SpaceId;
+
+/// Whether a token's `sub` names the space `space_uri` names, in either form
+/// (the 0016 beta's `at:space/` or the alpha's `at://`).
+fn names_space(sub: &str, space_uri: &str) -> bool {
+    match (SpaceId::parse(sub), SpaceId::parse(space_uri)) {
+        (Ok(sub), Ok(space)) => sub == space,
+        _ => sub == space_uri,
+    }
+}
 
 pub const DELEGATION_TYP: &str = "atproto-space-delegation+jwt";
 pub const CREDENTIAL_TYP: &str = "atproto-space-credential+jwt";
@@ -193,7 +203,7 @@ pub fn verify_delegation_token(
             decoded.header.typ
         )));
     }
-    if decoded.claims.sub != space_uri {
+    if !names_space(&decoded.claims.sub, space_uri) {
         return Err(SpaceError::InvalidClaim("sub != space".into()));
     }
     let want_aud = format!("{authority_did}#atproto_pds");
@@ -253,7 +263,7 @@ pub fn verify_space_credential_binding(
     if decoded.header.typ != CREDENTIAL_TYP {
         return Err(SpaceError::InvalidClaim("wrong typ".into()));
     }
-    if decoded.claims.sub != space_uri {
+    if !names_space(&decoded.claims.sub, space_uri) {
         return Err(SpaceError::InvalidClaim("sub != space".into()));
     }
     if decoded.claims.iss != authority_did {

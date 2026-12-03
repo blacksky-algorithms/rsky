@@ -54,6 +54,33 @@ pub async fn local_space_def(
     Ok((def, reader.space.clone(), keypair))
 }
 
+/// Whether the space is one this host's authority deleted. An authority not
+/// hosted here, or a space it never created, is not deleted.
+pub async fn space_is_deleted(
+    actor_store: &State<ActorStore>,
+    blobstore_factory: &State<crate::actor_store::blobstore::BlobstoreFactory>,
+    space: &SpaceId,
+) -> Result<bool, ApiError> {
+    if !actor_store.exists(&space.authority).await.unwrap_or(false) {
+        return Ok(false);
+    }
+    let reader = actor_store
+        .read(
+            space.authority.clone(),
+            blobstore_factory.blobstore(space.authority.clone()),
+        )
+        .await
+        .map_err(super::internal_error(
+            "could not open the authority's store",
+        ))?;
+    let def = reader
+        .space
+        .get_space_def(&space.uri())
+        .await
+        .map_err(super::internal_error("could not read the space"))?;
+    Ok(def.is_some_and(|def| def.deleted))
+}
+
 /// The policy object a definition row surfaces through `getSpace`.
 pub fn def_to_policy(def: &SpaceDefRow) -> SpacePolicy {
     def.policy.clone()

@@ -519,7 +519,7 @@ pub fn mint_delegation_token(keypair: &Keypair, user_did: &str, space: &SpaceId)
     };
     let claims = SpaceClaims {
         iss: user_did.to_string(),
-        sub: space.uri(),
+        sub: space.display_uri(),
         aud: Some(format!("{}#atproto_pds", space.authority)),
         iat: now,
         exp: now + DELEGATION_TTL_SECS,
