@@ -3,12 +3,12 @@ use crate::account_manager::{AccountManager, CreateAccountOpts};
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::server::safe_resolve_did_doc;
-use crate::apis::com::atproto::space::kem::kem_did_key;
 use crate::apis::ApiError;
 use crate::auth_verifier::UserDidAuthOptional;
 use crate::com::atproto::server::PDS_PLC_ROTATION_KEYPAIR;
 use crate::config::ServerConfig;
 use crate::handle::{normalize_and_validate_handle, HandleValidationContext, HandleValidationOpts};
+use crate::kem::kem_did_key;
 use crate::metrics::record_account_created;
 use crate::plc::operations::{create_op, CreateAtprotoOpInput};
 use crate::plc::types::{OpOrTombstone, Operation};
@@ -35,8 +35,7 @@ pub struct TransformedCreateAccountInput {
     pub deactivated: bool,
     /// Generated per account, and already named by `plc_op` when there is one.
     pub signing_key: Keypair,
-    /// The `#atproto_kem` key `plc_op` names, when there is one. An account
-    /// that brings its own DID gets its key on first use instead.
+    /// The `#atproto_kem` key `plc_op` names. An account that brings its own DID has none yet.
     pub kem_key: Option<p256::SecretKey>,
 }
 
@@ -131,16 +130,10 @@ pub async fn create_account_for(
 
     // Create new actor repo TODO: Proper rollback
     let blobstore = blobstore_factory.blobstore(did.clone());
-    if let Err(error) = actor_store.create(&did, &signing_key).await {
+    let created = actor_store.create_with_kem_key(&did, &signing_key, kem_key.as_ref());
+    if let Err(error) = created.await {
         tracing::error!("Failed to create actor store\n{:?}", error);
         return Err(ApiError::from(error));
-    }
-    if let Some(kem_key) = &kem_key {
-        if let Err(error) = actor_store.install_kem_key(&did, kem_key.clone()).await {
-            tracing::error!("Failed to store the KEM key\n{:?}", error);
-            actor_store.destroy(&did, blobstore.clone()).await?;
-            return Err(ApiError::RuntimeError);
-        }
     }
     let commit = {
         let actor_txn = match actor_store.transact(did.clone(), blobstore.clone()).await {
@@ -172,19 +165,7 @@ pub async fn create_account_for(
                 .await
             {
                 Ok(_) => {
-                    tracing::info!("Succesfully sent PLC Operation");
-                    // The genesis op published the KEM key, so the first space
-                    // write need not (see `space::kem`). If this record is
-                    // lost, that write merely asks the directory again.
-                    if let Some(kem_key) = &kem_key {
-                        let recorded = match kem_did_key(kem_key) {
-                            Ok(did_key) => actor_store.set_kem_published(&did, &did_key).await,
-                            Err(error) => Err(error),
-                        };
-                        if let Err(error) = recorded {
-                            tracing::warn!(%error, %did, "could not record the published KEM key");
-                        }
-                    }
+                    tracing::info!("Succesfully sent PLC Operation")
                 }
                 Err(_) => {
                     tracing::error!("Failed to create did:plc");
@@ -402,10 +383,7 @@ pub async fn validate_inputs_for_local_pds(
             kem_key = None;
         }
         None => {
-            // The `#atproto_kem` key goes in the create op too. Published
-            // later, on the account's first space write, it raced the
-            // notifyWrite that write sends: a syncer could read the repo
-            // before the directory had the key and fail `KemKeyUnavailable`.
+            // In the genesis operation, so the DID document never lacks the key.
             let key = p256::SecretKey::random(&mut rand::thread_rng());
             let res = format_did_and_plc_op(input, &signing_key, &key).await?;
             did = res.0;
@@ -434,10 +412,7 @@ async fn format_did_and_plc_op(
     signing_key: &Keypair,
     kem_key: &p256::SecretKey,
 ) -> Result<(String, Operation), ApiError> {
-    let kem_key = kem_did_key(kem_key).map_err(|error| {
-        tracing::error!("{error}");
-        ApiError::RuntimeError
-    })?;
+    let kem_key = kem_did_key(kem_key)?;
     let mut rotation_keys: Vec<String> = Vec::new();
 
     //Add user provided rotation key

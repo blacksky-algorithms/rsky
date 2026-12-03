@@ -506,6 +506,33 @@ async fn oauth_reject_redirects_with_access_denied() {
     assert!(location.contains("state=state-123"));
 }
 
+/// A form the page could not have produced is the browser's error, answered
+/// on a page; an XRPC method answers a body it cannot read in its own shape.
+#[tokio::test]
+async fn input_the_server_cannot_read_is_refused_as_a_bad_request() {
+    let (_dir, client) = get_oauth_client().await;
+    let response = client
+        .post("/oauth/authorize/select")
+        .header(ContentType::Form)
+        .body(form_encode(&[("csrf", "token"), ("did", "did:plc:nobody")]))
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::BadRequest);
+    let html = response.into_string().await.unwrap();
+    assert!(html.contains("<title>"), "{html}");
+    assert!(html.contains("This request could not be read."), "{html}");
+
+    let response = client
+        .post("/xrpc/com.atproto.server.createSession")
+        .header(ContentType::JSON)
+        .body(r#"{"identifier":7}"#)
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::BadRequest);
+    let body: Value = response.into_json().await.unwrap();
+    assert_eq!(body["error"], "InvalidRequest");
+}
+
 #[tokio::test]
 async fn oauth_account_picker_select_flow() {
     let (_dir, client) = get_oauth_client().await;
@@ -529,16 +556,26 @@ async fn oauth_account_picker_select_flow() {
     let html = response.into_string().await.unwrap();
     assert!(html.contains("Sign in as"));
 
+    // the picker submits everything the select handler reads
+    let fields = hidden_fields(&html, "/oauth/authorize/select");
+    let fields: Vec<(&str, &str)> = fields
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("csrf", session.csrf.as_str()),
+            ("client_id", LOOPBACK_CLIENT_ID),
+            ("request_uri", request_uri.as_str()),
+            ("did", "did:plc:khvyd3oiw46vif5gm7hijslk"),
+        ]
+    );
     let response = client
         .post("/oauth/authorize/select")
         .header(ContentType::Form)
         .cookie(("device-id", session.cookie.clone()))
-        .body(form_encode(&[
-            ("request_uri", &request_uri),
-            ("client_id", LOOPBACK_CLIENT_ID),
-            ("csrf", &session.csrf),
-            ("did", "did:plc:khvyd3oiw46vif5gm7hijslk"),
-        ]))
+        .body(form_encode(&fields))
         .dispatch()
         .await;
     assert_eq!(response.status(), Status::Ok);
@@ -2215,6 +2252,10 @@ async fn oauth_form_origin_stale_tokens_and_device_touch() {
         client
             .rocket()
             .state::<rsky_pds::account_manager::AccountManager>()
+            .unwrap(),
+        client
+            .rocket()
+            .state::<rsky_pds::config::ServerConfig>()
             .unwrap(),
     )
     .await

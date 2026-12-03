@@ -5,6 +5,7 @@ use crate::apis::com::atproto::server::is_valid_did_doc_for_service;
 use crate::apis::ApiError;
 use crate::auth_verifier::scope::{NoScopeRequired, Scoped};
 use crate::auth_verifier::AccessFull;
+use crate::config::ServerConfig;
 use anyhow::Result;
 use futures::try_join;
 use rocket::serde::json::Json;
@@ -15,6 +16,7 @@ async fn inner_check_account_status(
     auth: Scoped<NoScopeRequired, AccessFull>,
     blobstore_factory: &State<BlobstoreFactory>,
     actor_store: &State<ActorStore>,
+    cfg: &State<ServerConfig>,
     account_manager: AccountManager,
 ) -> Result<CheckAccountStatusOutput> {
     let requester = auth.did().await?;
@@ -41,7 +43,7 @@ async fn inner_check_account_status(
 
     let (activated, valid_did) = try_join!(
         account_manager.is_account_activated(&requester),
-        is_valid_did_doc_for_service(actor_store, requester.clone())
+        is_valid_did_doc_for_service(actor_store, requester.clone(), cfg)
     )?;
 
     Ok(CheckAccountStatusOutput {
@@ -63,9 +65,12 @@ pub async fn check_account_status(
     auth: Scoped<NoScopeRequired, AccessFull>,
     blobstore_factory: &State<BlobstoreFactory>,
     actor_store: &State<ActorStore>,
+    cfg: &State<ServerConfig>,
     account_manager: AccountManager,
 ) -> Result<Json<CheckAccountStatusOutput>, ApiError> {
-    match inner_check_account_status(auth, blobstore_factory, actor_store, account_manager).await {
+    let status =
+        inner_check_account_status(auth, blobstore_factory, actor_store, cfg, account_manager);
+    match status.await {
         Ok(res) => Ok(Json(res)),
         Err(error) => {
             tracing::error!("Internal Error: {error}");

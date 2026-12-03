@@ -31,6 +31,7 @@ pub mod exports;
 pub mod frontier;
 pub mod handle;
 pub mod image;
+pub mod kem;
 pub mod lexicon;
 pub mod lifecycle;
 pub mod locks;
@@ -54,6 +55,7 @@ pub mod sequencer;
 pub mod space_auth;
 pub mod space_mac;
 pub mod space_scope;
+pub mod spaces_migration;
 pub mod spool;
 pub mod telemetry;
 pub mod ui;
@@ -185,6 +187,10 @@ impl Fairing for Telemetry {
     async fn on_shutdown(&self, rocket: &rocket::Rocket<rocket::Orbit>) {
         metrics::METRICS.begin_shutdown();
         tracing::warn!("shutdown requested; draining");
+        let publisher = rocket.state::<Option<spaces_migration::Running>>();
+        if let Some(publisher) = publisher.and_then(Option::as_ref) {
+            publisher.stop(spaces_migration::STOP_GRACE).await;
+        }
         if let Some(sequencer) = rocket.state::<SharedSequencer>() {
             sequencer.sequencer.write().await.destroy().await;
         }
@@ -425,20 +431,42 @@ async fn sqlite_report(
     }))
 }
 
+const UNREADABLE_FORM: &str = "This request could not be read. Go back and try again.";
+
+/// What a request that reached no handler is answered with. A body or form the server could
+/// not read is the client's error.
+fn unhandled(status: Status) -> ApiError {
+    match status.code {
+        404 => ApiError::NotFound,
+        400 | 422 => ApiError::InvalidRequest("Request input could not be read".to_string()),
+        413 => ApiError::PayloadTooLarge,
+        _ => ApiError::RuntimeError,
+    }
+}
+
+/// A form posted from one of the browser pages is answered with a page.
 #[tracing::instrument(skip_all)]
 #[catch(default)]
-async fn default_catcher(status: Status, request: &Request<'_>) -> ApiError {
+async fn default_catcher(
+    status: Status,
+    request: &Request<'_>,
+) -> Result<ui::respond::UiHtml, ApiError> {
     let api_error: &Option<ApiError> = request.local_cache(|| None);
-    match api_error {
-        Some(error) => error.clone(),
-        None if status == Status::NotFound => ApiError::NotFound,
-        // A body or query that failed to parse (Rocket's 422, or a bare 400) is
-        // the caller's error, not the server's. Answering it as `RuntimeError`
-        // made a misnamed field indistinguishable from a crash.
-        None if status == Status::UnprocessableEntity || status == Status::BadRequest => {
-            ApiError::InvalidRequest("Input could not be parsed".to_string())
+    if let Some(error) = api_error {
+        return Err(error.clone());
+    }
+    let form = request.content_type().is_some_and(|kind| kind.is_form());
+    let page_form = form && !request.uri().path().starts_with("/xrpc/");
+    match request.rocket().state::<ui::UiState>() {
+        Some(ui) if page_form && matches!(status.code, 400 | 422) => {
+            let page = ui::pages::oauth::ErrorPage::new((*ui.shell).clone(), UNREADABLE_FORM);
+            Ok(ui::respond::render_page(
+                Status::BadRequest,
+                &ui.shell,
+                &page,
+            ))
         }
-        None => ApiError::RuntimeError,
+        _ => Err(unhandled(status)),
     }
 }
 
@@ -731,6 +759,23 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
             tracing::warn!(count = republished.len(), "resumed publication");
         }
     }
+    let enabled = cfg.spaces_migration.state == spaces_migration::MigrationState::Enabled;
+    let publisher = if enabled && !read_only {
+        let publisher = spaces_migration::Publisher {
+            config: cfg.spaces_migration.clone(),
+            pacing: spaces_migration::Pacing::default(),
+            actor_store: actor_store.clone(),
+            account_db: account_manager.db.clone(),
+            sequencer: sequencer.sequencer.read().await.clone(),
+            plc: plc::Client::new(cfg.identity.plc_url.clone()),
+            rotation_key: *apis::com::atproto::server::PDS_PLC_ROTATION_KEYPAIR,
+            stop: tokio_util::sync::CancellationToken::new(),
+            wake: account_manager.activated.clone(),
+        };
+        Some(publisher.spawn())
+    } else {
+        None
+    };
 
     // the gate must outrank every mounted mutating route; explicit ranks
     // in the attribute cannot be negative, so they are set here
@@ -935,6 +980,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .manage(crate::space_auth::SharedSpaceDpop::default())
         .manage(crate::permission_set::SharedPermissionSets::default())
         .manage(actor_store)
+        .manage(publisher)
         .manage(exports::Exports::from_env())
         .manage(rate_limits::RateLimits::connect_from_env().await)
         .manage(lifecycle)

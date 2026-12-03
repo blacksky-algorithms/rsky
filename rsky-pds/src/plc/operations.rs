@@ -1,3 +1,4 @@
+use crate::kem::KEM_KEY_ID;
 use crate::plc::types::{CompatibleOp, CompatibleOpOrTombstone, Operation, Service, Tombstone};
 use anyhow::Result;
 use data_encoding::BASE32;
@@ -24,8 +25,7 @@ pub struct CreateAtprotoOpInput {
     pub handle: String,
     pub pds: String,
     pub rotation_keys: Vec<String>,
-    /// The account's `#atproto_kem` key, a P-256 `did:key`, published from
-    /// the genesis operation on so the DID document never lacks it.
+    /// The account's `#atproto_kem` key, a P-256 `did:key`.
     pub kem_key: Option<String>,
 }
 
@@ -35,7 +35,7 @@ pub async fn create_op(
 ) -> Result<(String, Operation)> {
     let mut verification_methods = BTreeMap::from([("atproto".to_string(), opts.signing_key)]);
     if let Some(kem_key) = opts.kem_key {
-        verification_methods.insert("atproto_kem".to_string(), kem_key);
+        verification_methods.insert(KEM_KEY_ID.to_string(), kem_key);
     }
     //Build Operation
     let mut create_op = Operation {
@@ -85,18 +85,16 @@ pub async fn update_atproto_key_op(
     .await
 }
 
-/// Publish `kem_key`, a P-256 `did:key`, as the `atproto_kem` verification
-/// method (proposal §KEM key), leaving every other field as it was.
+/// Publish `kem_key`, a P-256 `did:key`, leaving every other field as it was.
 pub async fn update_kem_key_op(
     last_op: CompatibleOp,
     signer: &SecretKey,
     kem_key: String,
 ) -> Result<Operation> {
-    create_update_op(last_op, signer, |normalized: Operation| -> Operation {
-        let mut updated = normalized;
+    create_update_op(last_op, signer, |mut updated: Operation| -> Operation {
         _ = updated
             .verification_methods
-            .insert("atproto_kem".to_string(), kem_key.clone());
+            .insert(KEM_KEY_ID.to_string(), kem_key.clone());
         updated
     })
     .await
@@ -324,8 +322,6 @@ mod tests {
         }
     }
 
-    /// The genesis operation names the KEM key beside the signing key, so a
-    /// syncer reading the account's first space write finds it published.
     #[tokio::test]
     async fn the_genesis_op_carries_the_kem_key() {
         let (secret_key, _) = Secp256k1::new().generate_keypair(&mut rand::thread_rng());
@@ -337,6 +333,28 @@ mod tests {
 
         let (_, op) = create_op(input(None), secret_key).await.unwrap();
         assert_eq!(op.verification_methods.len(), 1);
-        assert!(!op.verification_methods.contains_key("atproto_kem"));
+    }
+
+    #[tokio::test]
+    async fn publishing_the_kem_key_keeps_every_other_field() {
+        let (secret_key, _) = Secp256k1::new().generate_keypair(&mut rand::thread_rng());
+        let (_, genesis) = create_op(input(None), secret_key).await.unwrap();
+        let updated = update_kem_key_op(
+            CompatibleOp::Operation(genesis.clone()),
+            &secret_key,
+            "did:key:zKem".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.verification_methods["atproto_kem"], "did:key:zKem");
+        assert_eq!(updated.verification_methods["atproto"], "did:key:zSigning");
+        assert_eq!(updated.rotation_keys, genesis.rotation_keys);
+        assert_eq!(updated.also_known_as, genesis.also_known_as);
+        assert_eq!(
+            serde_json::to_value(&updated.services).unwrap(),
+            serde_json::to_value(&genesis.services).unwrap()
+        );
+        assert!(updated.prev.is_some());
+        assert!(updated.sig.is_some());
     }
 }

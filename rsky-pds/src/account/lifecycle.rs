@@ -258,6 +258,7 @@ pub async fn reactivate(
     sequencer: &State<SharedSequencer>,
     blobstore_factory: &State<BlobstoreFactory>,
     actor_store: &State<ActorStore>,
+    cfg: &State<ServerConfig>,
 ) -> Result<Redirect, UiHtml> {
     let (session, account) =
         match page_session(ui, shared, jar, &info, id, Section::Manage, now_secs()).await {
@@ -280,6 +281,7 @@ pub async fn reactivate(
         blobstore_factory,
         actor_store,
         account_manager,
+        cfg,
     )
     .await
     {

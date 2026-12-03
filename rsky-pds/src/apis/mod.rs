@@ -1314,4 +1314,73 @@ mod tests {
         assert_eq!(status, Status::BadRequest);
         assert!(text.contains("Invalid request parameters"), "{text}");
     }
+
+    #[derive(serde::Deserialize)]
+    struct ThingInput {
+        count: u8,
+    }
+
+    #[rocket::post("/xrpc/com.example.setThing", format = "json", data = "<input>")]
+    fn set_thing(input: Json<ThingInput>) -> String {
+        input.count.to_string()
+    }
+
+    #[derive(rocket::FromForm)]
+    struct ThingForm {
+        count: u8,
+    }
+
+    #[rocket::post("/thing", data = "<form>")]
+    fn thing_form(form: rocket::form::Form<ThingForm>) -> String {
+        form.count.to_string()
+    }
+
+    #[rocket::get("/teapot")]
+    fn teapot() -> Status {
+        Status::ImATeapot
+    }
+
+    #[tokio::test]
+    async fn input_that_cannot_be_read_is_the_clients_error() {
+        let figment = rocket::Config::figment().merge(("limits.json", 64));
+        let rocket = rocket::custom(figment)
+            .mount("/", rocket::routes![set_thing, thing_form, teapot])
+            .register("/", rocket::catchers![crate::default_catcher]);
+        let client = rocket::local::asynchronous::Client::untracked(rocket)
+            .await
+            .unwrap();
+        let post = |path: &'static str, kind: ContentType, body: String| {
+            let request = client.post(path).header(kind).body(body);
+            async move {
+                let response = request.dispatch().await;
+                let status = response.status();
+                (status, response.into_string().await.unwrap_or_default())
+            }
+        };
+        let set = "/xrpc/com.example.setThing";
+
+        let (status, text) = post(set, ContentType::JSON, r#"{"count":7}"#.into()).await;
+        assert_eq!((status, text.as_str()), (Status::Ok, "7"));
+        let (status, text) = post("/thing", ContentType::Form, "count=7".into()).await;
+        assert_eq!((status, text.as_str()), (Status::Ok, "7"));
+
+        for body in [r#"{"count":"many"}"#, r#"{"count""#] {
+            let (status, text) = post(set, ContentType::JSON, body.into()).await;
+            assert_eq!(status, Status::BadRequest, "{body}");
+            assert!(text.contains("\"error\":\"InvalidRequest\""), "{text}");
+            assert!(text.contains("Request input could not be read"), "{text}");
+        }
+        let large = format!(r#"{{"count":7,"pad":"{}"}}"#, "x".repeat(128));
+        let (status, text) = post(set, ContentType::JSON, large).await;
+        assert_eq!(status, Status::PayloadTooLarge);
+        assert!(text.contains("PayloadTooLarge"), "{text}");
+
+        // With no pages to answer on, a form is refused like any other input.
+        let (status, text) = post("/thing", ContentType::Form, "count=many".into()).await;
+        assert_eq!(status, Status::BadRequest);
+        assert!(text.contains("\"error\":\"InvalidRequest\""), "{text}");
+
+        let (status, _) = answer(&client, "/teapot").await;
+        assert_eq!(status, Status::InternalServerError);
+    }
 }

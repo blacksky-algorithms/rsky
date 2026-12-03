@@ -2,42 +2,70 @@ use crate::account_manager::helpers::account::AvailabilityFlags;
 use crate::account_manager::AccountManager;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::server::PDS_PLC_ROTATION_KEYPAIR;
-use crate::apis::com::atproto::space::kem::kem_did_key;
 use crate::apis::ApiError;
 use crate::auth_verifier::scope::{IdentityFull, Scoped};
 use crate::auth_verifier::AccessStandard;
 use crate::config::ServerConfig;
+use crate::kem::{kem_did_key, KEM_KEY_ID};
 use crate::plc::types::{OpOrTombstone, Operation};
+use crate::spaces_migration::MigrationState;
 use crate::{plc, SharedIdResolver, SharedSequencer};
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_crypto::utils::encode_did_key;
 use rsky_lexicon::com::atproto::identity::SubmitPlcOperationRequest;
 
-/// When this server holds an `#atproto_kem` key for the account, `op` must
-/// name it, as it must name its signing key (proposal §KEM key).
-///
-/// Syncers encapsulate against the key in the DID document, and this server
-/// MACs its answers with the private half it holds, so an operation that
-/// drops the key leaves no syncer able to check a MAC, and one that names
-/// another key leaves every check failing. `getRecommendedDidCredentials`
-/// recommends this key, so an operation built from it passes.
-///
-/// As the reference checks it (bluesky-social/atproto#5706,
-/// `submitPlcOperation.ts`, `if (kemKey && ...)`): an account this server
-/// holds no key for has none to lose, so its entry is not checked -- an
-/// operation built from a document that never named one is accepted -- and a
-/// mismatch is refused with the reference's wording.
-fn check_kem_key(op: &Operation, kem_key: Option<&str>) -> Result<(), ApiError> {
-    match (kem_key, op.verification_methods.get("atproto_kem")) {
-        (None, _) => Ok(()),
-        (Some(expected), Some(key)) if key == expected => Ok(()),
-        (Some(_), _) => Err(ApiError::InvalidRequest("Incorrect KEM key".to_string())),
+fn incorrect_kem_key(message: &str) -> ApiError {
+    ApiError::BadRequest("IncorrectKemKey".to_string(), message.to_string())
+}
+
+/// What an operation's `atproto_kem` entry means for the key this server holds for the account.
+#[derive(Debug, PartialEq, Eq)]
+enum KemKeyCheck {
+    Accept,
+    Reject(&'static str),
+    /// The operation omits the key, which only matters if it would drop a published one.
+    AcceptUnlessPublished,
+}
+
+fn check_kem_key(op_key: Option<&str>, our_key: Option<&str>, complete: bool) -> KemKeyCheck {
+    match (op_key, our_key) {
+        (op_key, our_key) if op_key == our_key => KemKeyCheck::Accept,
+        (Some(_), _) => KemKeyCheck::Reject("Incorrect KEM key"),
+        (None, _) if complete => KemKeyCheck::Reject("Operation would remove the KEM key"),
+        (None, _) => KemKeyCheck::AcceptUnlessPublished,
     }
 }
 
-/// Checks `op` against this server's view of the account, and answers the
-/// `#atproto_kem` key it was checked against, if this server holds one.
+/// Syncers check this server's answers against the key in the DID document, so an operation
+/// must not drop or replace the one this server holds.
+async fn ensure_kem_key_kept(
+    did: &str,
+    op: &Operation,
+    actor_store: &ActorStore,
+    plc_url: &str,
+    migration: MigrationState,
+) -> Result<(), ApiError> {
+    let our_key = match actor_store.kem_key(did).await? {
+        Some(key) => Some(kem_did_key(&key)?),
+        None => None,
+    };
+    let op_key = op.verification_methods.get(KEM_KEY_ID);
+    let complete = migration == MigrationState::Complete;
+    match check_kem_key(op_key.map(String::as_str), our_key.as_deref(), complete) {
+        KemKeyCheck::Accept => Ok(()),
+        KemKeyCheck::Reject(message) => Err(incorrect_kem_key(message)),
+        KemKeyCheck::AcceptUnlessPublished => {
+            let directory = plc::Client::new(plc_url.to_string());
+            let current = directory.get_document_data(&did.to_string()).await?;
+            if current.verification_methods.get(KEM_KEY_ID) == our_key.as_ref() {
+                return Err(incorrect_kem_key("Operation would remove the KEM key"));
+            }
+            Ok(())
+        }
+    }
+}
+
 #[tracing::instrument(skip_all)]
 async fn validate_plc_request(
     did: &str,
@@ -45,7 +73,7 @@ async fn validate_plc_request(
     public_endpoint: &str,
     actor_store: &ActorStore,
     account_manager: &AccountManager,
-) -> Result<Option<String>, ApiError> {
+) -> Result<(), ApiError> {
     let public_rotation_key = encode_did_key(&PDS_PLC_ROTATION_KEYPAIR.public_key());
     if !op.rotation_keys.contains(&public_rotation_key) {
         return Err(ApiError::InvalidRequest(
@@ -74,23 +102,6 @@ async fn validate_plc_request(
             }
         }
     }
-
-    // The key `getRecommendedDidCredentials` recommends, if the account has
-    // one. Read, not generated: a key made here would be one the operation
-    // could not have named.
-    let kem_key = match actor_store.kem_key(did).await {
-        Ok(Some(key)) => kem_did_key(&key).map(Some),
-        Ok(None) => Ok(None),
-        Err(error) => Err(error),
-    };
-    let kem_key = match kem_key {
-        Ok(kem_key) => kem_key,
-        Err(error) => {
-            tracing::error!("Failed to load the KEM key for {did}\n{error}");
-            return Err(ApiError::RuntimeError);
-        }
-    };
-    check_kem_key(op, kem_key.as_deref())?;
 
     let services = op.services.get("atproto_pds");
     match services {
@@ -148,14 +159,14 @@ async fn validate_plc_request(
         }
     }
 
-    Ok(kem_key)
+    Ok(())
 }
 
 #[tracing::instrument(skip_all)]
 async fn do_plc_operation(plc_url: &str, did: &str, op: Operation) -> Result<(), ApiError> {
     let plc_client = plc::Client::new(plc_url.to_string());
     match plc_client
-        .send_operation(&did.to_string(), &OpOrTombstone::Operation(op))
+        .send_client_operation(&did.to_string(), &OpOrTombstone::Operation(op))
         .await
     {
         Ok(_res) => {
@@ -206,7 +217,7 @@ pub async fn submit_plc_operation(
     let op = validate_operation_body(body.into_inner())?;
 
     //Validate PLC Operation is valid
-    let kem_key = validate_plc_request(
+    validate_plc_request(
         did.as_str(),
         &op,
         server_config.service.public_url.as_str(),
@@ -215,18 +226,12 @@ pub async fn submit_plc_operation(
     )
     .await?;
 
-    //Send PLC Operation to PLC Service
-    do_plc_operation(server_config.identity.plc_url.as_str(), did.as_str(), op).await?;
+    let plc_url = server_config.identity.plc_url.as_str();
+    let migration = server_config.spaces_migration.state;
+    ensure_kem_key_kept(&did, &op, actor_store, plc_url, migration).await?;
 
-    // When this server holds a key, the DID document now carries it. Record
-    // it, so the first space write does not ask the directory again; a record
-    // left from before is replaced, so it never claims a key the document
-    // lacks. With no key, there is no record to keep.
-    if let Some(kem_key) = &kem_key {
-        if let Err(error) = actor_store.set_kem_published(&did, kem_key).await {
-            tracing::warn!(%error, %did, "could not record the published KEM key");
-        }
-    }
+    //Send PLC Operation to PLC Service
+    do_plc_operation(plc_url, did.as_str(), op).await?;
 
     //Update Sequencer
     let mut seq_lock = sequencer.sequencer.write().await;
@@ -244,16 +249,23 @@ pub async fn submit_plc_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plc::test_support::MockPlc;
+    use secp256k1::{Keypair, Secp256k1, SecretKey};
+    use serde_json::json;
     use std::collections::BTreeMap;
 
-    fn op(methods: &[(&str, &str)]) -> Operation {
+    const DID: &str = "did:plc:alice";
+
+    fn op(kem_key: Option<&str>) -> Operation {
+        let mut verification_methods =
+            BTreeMap::from([("atproto".to_string(), "did:key:zSig".to_string())]);
+        if let Some(kem_key) = kem_key {
+            verification_methods.insert(KEM_KEY_ID.to_string(), kem_key.to_string());
+        }
         Operation {
             r#type: "plc_operation".to_string(),
             rotation_keys: vec![],
-            verification_methods: methods
-                .iter()
-                .map(|(id, key)| (id.to_string(), key.to_string()))
-                .collect::<BTreeMap<_, _>>(),
+            verification_methods,
             also_known_as: vec![],
             services: BTreeMap::new(),
             prev: None,
@@ -261,38 +273,105 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_op_naming_this_servers_kem_key_passes() {
-        let op = op(&[("atproto", "did:key:zSig"), ("atproto_kem", "did:key:zKem")]);
-        assert!(check_kem_key(&op, Some("did:key:zKem")).is_ok());
+    async fn store() -> (tempfile::TempDir, ActorStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let lifecycle =
+            crate::lifecycle::LifecycleStore::open(dir.path().join("rsky/lifecycle.sqlite"))
+                .await
+                .unwrap();
+        let store = ActorStore::new(
+            &crate::config::ActorStoreConfig {
+                directory: dir.path().join("actors").to_str().unwrap().to_string(),
+                cache_size: 10,
+            },
+            crate::background::BackgroundQueue::default(),
+            lifecycle,
+        );
+        let secret = SecretKey::from_slice(&[0x44; 32]).unwrap();
+        let keypair = Keypair::from_secret_key(&Secp256k1::new(), &secret);
+        store.create(DID, &keypair).await.unwrap();
+        (dir, store)
     }
 
-    /// With no key held here, the entry is not checked, as the reference
-    /// does not check it: an operation with or without one passes.
-    #[test]
-    fn with_no_kem_key_held_the_entry_is_not_checked() {
-        assert!(check_kem_key(&op(&[("atproto", "did:key:zSig")]), None).is_ok());
-        let named = op(&[("atproto", "did:key:zSig"), ("atproto_kem", "did:key:zAny")]);
-        assert!(check_kem_key(&named, None).is_ok());
+    fn refusal(result: Result<(), ApiError>) -> String {
+        format!("{:?}", result.unwrap_err())
     }
 
-    /// Dropping the key leaves no syncer able to check a MAC; naming
-    /// another leaves every check failing. Both are refused.
     #[test]
-    fn an_op_dropping_or_replacing_the_kem_key_is_refused() {
-        for op in [
-            op(&[("atproto", "did:key:zSig")]),
-            op(&[
-                ("atproto", "did:key:zSig"),
-                ("atproto_kem", "did:key:zOther"),
-            ]),
-        ] {
-            match check_kem_key(&op, Some("did:key:zKem")) {
-                Err(ApiError::InvalidRequest(message)) => {
-                    assert_eq!(message, "Incorrect KEM key")
-                }
-                other => panic!("expected InvalidRequest, got {other:?}"),
-            }
+    fn an_operation_must_keep_the_key_this_server_holds() {
+        use KemKeyCheck::{Accept, AcceptUnlessPublished, Reject};
+        let (ours, other) = (Some("did:key:zKem"), Some("did:key:zOther"));
+        for complete in [false, true] {
+            assert_eq!(check_kem_key(ours, ours, complete), Accept);
+            assert_eq!(check_kem_key(None, None, complete), Accept);
+            assert_eq!(
+                check_kem_key(other, ours, complete),
+                Reject("Incorrect KEM key")
+            );
+            assert_eq!(
+                check_kem_key(other, None, complete),
+                Reject("Incorrect KEM key")
+            );
         }
+        assert_eq!(check_kem_key(None, ours, false), AcceptUnlessPublished);
+        assert_eq!(
+            check_kem_key(None, ours, true),
+            Reject("Operation would remove the KEM key")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_operation_naming_another_key_is_refused() {
+        let (_dir, store) = store().await;
+        let disabled = MigrationState::Disabled;
+        let omits = op(None);
+        let keyless = ensure_kem_key_kept(DID, &omits, &store, "http://unused", disabled);
+        assert!(keyless.await.is_ok());
+
+        let ours = kem_did_key(&store.ensure_kem_key(DID).await.unwrap()).unwrap();
+        let (keeps, replaces) = (op(Some(&ours)), op(Some("did:key:zOther")));
+
+        let kept = ensure_kem_key_kept(DID, &keeps, &store, "http://unused", disabled);
+        assert!(kept.await.is_ok());
+
+        let refused = ensure_kem_key_kept(DID, &replaces, &store, "http://unused", disabled);
+        assert_eq!(
+            refusal(refused.await),
+            "BadRequest(\"IncorrectKemKey\", \"Incorrect KEM key\")"
+        );
+
+        let complete = MigrationState::Complete;
+        let refused = ensure_kem_key_kept(DID, &omits, &store, "http://unused", complete);
+        assert_eq!(
+            refusal(refused.await),
+            "BadRequest(\"IncorrectKemKey\", \"Operation would remove the KEM key\")"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_operation_omitting_the_key_is_refused_only_if_it_is_published() {
+        let (_dir, store) = store().await;
+        let disabled = MigrationState::Disabled;
+        let ours = kem_did_key(&store.ensure_kem_key(DID).await.unwrap()).unwrap();
+        let plc = MockPlc::start("did:key:zRotation", BTreeMap::new());
+        let omits = op(None);
+
+        let unpublished = ensure_kem_key_kept(DID, &omits, &store, &plc.url, disabled);
+        assert!(unpublished.await.is_ok());
+
+        plc.set_last_op(
+            DID,
+            json!({
+                "rotationKeys": ["did:key:zRotation"],
+                "verificationMethods": { "atproto": "did:key:zSig", "atproto_kem": ours },
+                "alsoKnownAs": ["at://alice.test"],
+                "services": {}
+            }),
+        );
+        let published = ensure_kem_key_kept(DID, &omits, &store, &plc.url, disabled);
+        assert_eq!(
+            refusal(published.await),
+            "BadRequest(\"IncorrectKemKey\", \"Operation would remove the KEM key\")"
+        );
     }
 }
