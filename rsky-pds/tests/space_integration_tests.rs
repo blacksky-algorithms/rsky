@@ -5522,3 +5522,56 @@ async fn space_sync_names_a_taken_down_or_deactivated_account() {
     let (status, body) = get_json(&s.client, &get_record, &credential).await;
     assert_eq!(status, Status::Ok, "{body}");
 }
+
+/// The 0016 beta's listSpaces entry is a `spaceView`: the space as a
+/// `space-ref` (`at:space/`), the caller's repo in it (`repoRev`, `data`)
+/// when it has one, and the space's `spaceRev` when the caller is its
+/// authority. The alpha's `uri`, `isOwner`, `isMember` and `createdAt` stay
+/// beside them for the clients that read those.
+#[tokio::test]
+#[ignore = "beta: listSpaces spaceView"]
+async fn list_spaces_answers_the_beta_space_view() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kviewpost", "view").await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let entry = |token: String| {
+        let (s, beta) = (&s, &beta);
+        async move {
+            let (status, body) =
+                get_json(&s.client, "/xrpc/com.atproto.space.listSpaces", &token).await;
+            assert_eq!(status, Status::Ok, "{body}");
+            body["spaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["space"] == beta.as_str())
+                .unwrap_or_else(|| panic!("no entry for {beta}: {body}"))
+                .clone()
+        }
+    };
+
+    let (status, latest) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        &credential,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{latest}");
+    let authority = entry(s.author_token.clone()).await;
+    assert_eq!(authority["uri"], s.space.as_str(), "{authority}");
+    assert_eq!(authority["isOwner"], true, "{authority}");
+    assert_eq!(authority["repoRev"], latest["commit"]["rev"], "{authority}");
+    assert_eq!(authority["data"], latest["commit"]["data"], "{authority}");
+    assert!(authority["spaceRev"].is_string(), "{authority}");
+
+    // An enrolled member who has not written: no repo, and not the authority.
+    let member = entry(s.member_token.clone()).await;
+    assert_eq!(member["isOwner"], false, "{member}");
+    for absent in ["repoRev", "data", "spaceRev"] {
+        assert!(member.get(absent).is_none(), "{absent}: {member}");
+    }
+}
