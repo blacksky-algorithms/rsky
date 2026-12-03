@@ -120,6 +120,8 @@ pub async fn verify_bound_proof(
 }
 
 pub const NOTIFY_WRITE_LXM: &str = "com.atproto.space.notifyWrite";
+/// The 0016 beta's write notice, from a repo host to the space host.
+pub const NOTIFY_REPO_UPDATE_LXM: &str = "com.atproto.space.notifyRepoUpdate";
 pub const NOTIFY_SPACE_DELETED_LXM: &str = "com.atproto.space.notifySpaceDeleted";
 pub const SPACE_SERVICE_TOKEN_TTL_SECS: u64 = 60;
 /// Allowance for clock drift between the issuer and this PDS when checking

@@ -1876,13 +1876,13 @@ async fn get_space_answers_only_the_authority_s_session() {
 /// alpha's notifyWrite, an older revision is ignored, a revision too far in
 /// the future is `FutureRev`, and a token from another account is refused.
 #[tokio::test]
-#[ignore = "beta: notifyRepoUpdate is not served yet"]
 async fn notify_repo_update_advances_the_writer_set() {
     use rsky_common::tid::TID;
     const LXM: &str = "com.atproto.space.notifyRepoUpdate";
     let s = setup().await;
     let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
     let member_keypair = actor_keypair(&s.client, MEMBER_DID).await;
+    let credential = mint_credential(&s).await;
     let notify = |issuer: &'static str, rev: String| {
         let (client, keypair, beta) = (&s.client, &member_keypair, &beta);
         async move {
@@ -1911,7 +1911,7 @@ async fn notify_repo_update_advances_the_writer_set() {
         let (status, body) = get_json(
             &s.client,
             &format!("/xrpc/com.atproto.space.listRepos?space={}", s.space),
-            &s.author_token,
+            &credential,
         )
         .await;
         assert_eq!(status, Status::Ok, "{body}");

@@ -17,7 +17,7 @@ const ROLES: [&str; 1] = ["pds"];
 /// Held to the mounted routes by `described_methods_match_the_mounted_routes`
 /// in the integration tests: a description that overstates the surface is worse
 /// than none, because a caller can handle silence.
-const METHODS: [&str; 124] = [
+const METHODS: [&str; 125] = [
     "app.bsky.actor.getPreferences",
     "app.bsky.actor.getProfile",
     "app.bsky.actor.getProfiles",
@@ -105,6 +105,7 @@ const METHODS: [&str; 124] = [
     "com.atproto.space.importRepo",
     "com.atproto.space.importSpaceMeta",
     "com.atproto.space.notifyCredentialRevoked",
+    "com.atproto.space.notifyRepoUpdate",
     "com.atproto.space.createRecord",
     "com.atproto.space.deleteRecord",
     "com.atproto.space.getBlob",
