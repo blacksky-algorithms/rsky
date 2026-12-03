@@ -152,3 +152,51 @@ async fn update_space_publishes_and_unpublishes_existing_members() {
         "turning publishMembers off takes the member record down"
     );
 }
+
+/// The 0016 beta's putMembers publishes every member it puts, and
+/// removeMembers takes their records down (spec §Publishing to readers).
+#[tokio::test]
+#[ignore = "beta: putMembers and removeMembers"]
+async fn put_members_and_remove_members_keep_the_published_records_in_sync() {
+    const OTHER: &str = "did:plc:realmemberbbbbbbbbbbbbbb";
+    let (_dir, client, token) = setup(
+        json!({"$type": "com.atproto.memberspace.policy", "publishMembers": true}),
+    )
+    .await;
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.memberspace.putMembers",
+        &token,
+        json!({"space": space_uri(), "members": [
+            {"did": MEMBER, "read": true, "write": false},
+            {"did": OTHER, "read": true, "write": true},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let mut records = member_records(&client, &token).await;
+    records.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        records,
+        vec![
+            (
+                MEMBER.to_string(),
+                json!({"$type": MEMBER_COLLECTION, "read": true, "write": false}),
+            ),
+            (
+                OTHER.to_string(),
+                json!({"$type": MEMBER_COLLECTION, "read": true, "write": true}),
+            ),
+        ]
+    );
+
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.memberspace.removeMembers",
+        &token,
+        json!({"space": space_uri(), "dids": [MEMBER, OTHER]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(member_records(&client, &token).await, vec![]);
+}

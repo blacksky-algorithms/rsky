@@ -2063,6 +2063,197 @@ async fn the_writer_set_lists_writes_and_sequenced_removals() {
     assert_eq!(back["$type"], "com.atproto.space.defs#repoWrite", "{body}");
 }
 
+/// The 0016 beta's batched member methods (proposal §Member management):
+/// putMembers adds members or changes their access in one call, and
+/// removeMembers drops several, ignoring DIDs that are not members. Revoking
+/// write, or removing, takes the account out of the writer set, so
+/// listWriters gives a `repoRemoved` for it. Both take the beta `at:space/`
+/// form, cap the list at 100, and answer PolicyMismatch outside a memberspace.
+#[tokio::test]
+#[ignore = "beta: putMembers and removeMembers"]
+async fn put_members_and_remove_members_change_the_member_list_in_one_call() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    const READER_A: &str = "did:plc:batchreaderaaaaaaaaaaaaa";
+    const READER_B: &str = "did:plc:batchreaderbbbbbbbbbbbbb";
+    // MEMBER_DID writes, so it is in the writer set.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.member_token,
+        json!({"space": s.space, "repo": MEMBER_DID, "collection": COLLECTION, "rkey": "3kbatchpost", "record": {"text": "hi"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let members = || {
+        let s = &s;
+        async move {
+            let (status, body) = get_json(
+                &s.client,
+                &format!(
+                    "/xrpc/com.atproto.memberspace.listMembers?space={}",
+                    s.space
+                ),
+                &s.author_token,
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+            let mut members: Vec<(String, bool, bool)> = body["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| {
+                    (
+                        m["did"].as_str().unwrap().to_string(),
+                        m["read"].as_bool().unwrap(),
+                        m["write"].as_bool().unwrap(),
+                    )
+                })
+                .collect();
+            members.sort();
+            members
+        }
+    };
+    let writer_type = |did: &'static str| {
+        let (s, credential, beta) = (&s, &credential, &beta);
+        async move {
+            let (status, body) = get_json(
+                &s.client,
+                &format!("/xrpc/com.atproto.space.listWriters?space={beta}"),
+                credential,
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+            body["repos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|repo| repo["repo"] == did)
+                .map(|repo| repo["$type"].as_str().unwrap().to_string())
+        }
+    };
+    assert_eq!(
+        writer_type(MEMBER_DID).await.as_deref(),
+        Some("com.atproto.space.defs#repoWrite")
+    );
+
+    // Two new readers and MEMBER_DID's write revoked, in one call.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.putMembers",
+        &s.author_token,
+        json!({"space": beta, "members": [
+            {"did": READER_A, "read": true, "write": false},
+            {"did": READER_B, "read": true, "write": false},
+            {"did": MEMBER_DID, "read": true, "write": false},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        members().await,
+        vec![
+            (READER_A.to_string(), true, false),
+            (READER_B.to_string(), true, false),
+            (MEMBER_DID.to_string(), true, false),
+        ]
+    );
+    assert_eq!(
+        writer_type(MEMBER_DID).await.as_deref(),
+        Some("com.atproto.space.defs#repoRemoved"),
+        "revoking write takes the account out of the writer set"
+    );
+
+    // Two members dropped; a DID that is not a member is ignored.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.removeMembers",
+        &s.author_token,
+        json!({"space": beta, "dids": [READER_A, MEMBER_DID, "did:plc:neveramemberaaaaaaaaaaa"]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(members().await, vec![(READER_B.to_string(), true, false)]);
+
+    // At most 100 a call.
+    let many: Vec<Value> = (0..101)
+        .map(|i| json!({"did": format!("did:plc:many{i:020}"), "read": true, "write": false}))
+        .collect();
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.putMembers",
+        &s.author_token,
+        json!({"space": beta, "members": many}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRequest", "{body}");
+    let dids: Vec<String> = (0..101).map(|i| format!("did:plc:many{i:020}")).collect();
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.removeMembers",
+        &s.author_token,
+        json!({"space": beta, "dids": dids}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRequest", "{body}");
+    // A malformed DID refuses the whole call.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.putMembers",
+        &s.author_token,
+        json!({"space": beta, "members": [
+            {"did": READER_A, "read": true, "write": false},
+            {"did": "not-a-did", "read": true, "write": false},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(members().await, vec![(READER_B.to_string(), true, false)]);
+
+    // Only the authority manages the list.
+    let (status, _) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.removeMembers",
+        &s.member_token,
+        json!({"space": beta, "dids": [READER_B]}),
+    )
+    .await;
+    assert_ne!(status, Status::Ok);
+    assert_eq!(members().await, vec![(READER_B.to_string(), true, false)]);
+
+    // Outside a memberspace there is no member list.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": "solo", "policy": {"$type": "com.atproto.personalspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let solo = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/solo");
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.putMembers",
+        &s.author_token,
+        json!({"space": solo, "members": [{"did": READER_A, "read": true, "write": false}]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "PolicyMismatch", "{body}");
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.removeMembers",
+        &s.author_token,
+        json!({"space": solo, "dids": [READER_A]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "PolicyMismatch", "{body}");
+}
+
 #[tokio::test]
 async fn host_methods_and_notifications() {
     let s = setup().await;
