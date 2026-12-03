@@ -131,6 +131,53 @@ mod tests {
         assert_eq!(rid.uri(), uri);
     }
 
+    /// The 0016 beta addresses a space as `at:space/{spaceDid}/{spaceType}/{skey}`
+    /// (proposal §Addressing). It names the same space as the alpha form.
+    #[test]
+    #[ignore = "beta: at:space/ URIs are not parsed yet"]
+    fn the_beta_space_uri_names_the_same_space() {
+        let beta = format!("at:space/{AUTH}/community.blacksky.feed/main");
+        let s = SpaceId::new(AUTH, "community.blacksky.feed", "main");
+        assert_eq!(SpaceId::parse(&beta).unwrap(), s);
+        assert!(is_space_uri(&beta));
+    }
+
+    #[test]
+    #[ignore = "beta: at:space/ URIs are not parsed yet"]
+    fn the_beta_record_uri_names_the_same_record() {
+        let beta = format!(
+            "at:space/{AUTH}/community.blacksky.feed/main/{AUTHOR}/community.blacksky.feed.post/3kabc"
+        );
+        let rid = RecordId::parse(&beta).unwrap();
+        assert_eq!(
+            rid.space,
+            SpaceId::new(AUTH, "community.blacksky.feed", "main")
+        );
+        assert_eq!(rid.author, AUTHOR);
+        assert_eq!(rid.collection, "community.blacksky.feed.post");
+        assert_eq!(rid.rkey, "3kabc");
+    }
+
+    /// Both DIDs must be DIDs, not handles, and only the space and record
+    /// lengths are valid.
+    #[test]
+    #[ignore = "beta: at:space/ URIs are not parsed yet"]
+    fn a_beta_uri_with_a_handle_or_another_length_is_refused() {
+        assert!(SpaceId::parse("at:space/alice.test/community.blacksky.feed/main").is_err());
+        assert!(SpaceId::parse(&format!("at:space/{AUTH}/community.blacksky.feed")).is_err());
+        assert!(RecordId::parse(&format!(
+            "at:space/{AUTH}/community.blacksky.feed/main/alice.test/community.blacksky.feed.post/3kabc"
+        ))
+        .is_err());
+        assert!(RecordId::parse(&format!(
+            "at:space/{AUTH}/community.blacksky.feed/main/{AUTHOR}/community.blacksky.feed.post"
+        ))
+        .is_err());
+        // A well-formed one is accepted, so the refusals above are about the
+        // shape, not the prefix.
+        assert!(SpaceId::parse(&format!("at:space/{AUTH}/community.blacksky.feed/main")).is_ok());
+    }
+
     #[test]
     fn rejects_public_aturi() {
         let public = format!("at://{AUTHOR}/app.bsky.feed.post/3kabc");
