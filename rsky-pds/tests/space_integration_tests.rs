@@ -1302,6 +1302,62 @@ async fn star_export_carries_the_commit_and_records() {
     );
 }
 
+/// The byte after a STAR archive's metadata: a framed archive's first
+/// marker, or an unframed one's first key length.
+fn byte_after_star_metadata(bytes: &[u8]) -> Option<u8> {
+    let (mut len, mut shift, mut pos) = (0usize, 0, 4);
+    loop {
+        let byte = *bytes.get(pos)?;
+        pos += 1;
+        len |= ((byte & 0x7f) as usize) << shift;
+        if byte & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    bytes.get(pos + len).copied()
+}
+
+/// getRepo given the space as at:space/ answers the 0016 beta's STAR: each
+/// pair framed by 0x01, the archive ended by 0x00, the space named at:space/
+/// (proposal §Repo serialization). Given the alpha form it answers as
+/// before, unframed with at:// metadata, so alpha syncers keep working.
+#[tokio::test]
+#[ignore = "beta: getRepo answers only the unframed STAR-lite"]
+async fn get_repo_answers_the_beta_star_to_a_beta_request() {
+    use rsky_space::star::{decode_star, Drisl};
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kframed", "framed").await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+
+    for (space, framed) in [(beta, true), (s.space.clone(), false)] {
+        let path = format!("/xrpc/com.atproto.space.getRepo?space={space}&repo={AUTHOR_DID}");
+        let mut request = s.client.get(&path);
+        for header in auth_headers(&s.client, "GET", &path, &credential) {
+            request = request.header(header);
+        }
+        let response = request.dispatch().await;
+        assert_eq!(response.status(), Status::Ok, "{space}");
+        let bytes = response.into_bytes().await.unwrap();
+        assert_eq!(
+            byte_after_star_metadata(&bytes) == Some(0x01),
+            framed,
+            "{space}"
+        );
+        if framed {
+            assert_eq!(bytes.last(), Some(&0x00), "{space}");
+        }
+        let archive = decode_star(&bytes).unwrap();
+        assert_eq!(
+            archive.metadata.get("space"),
+            Some(&Drisl::Str(space.clone()))
+        );
+        let keys: Vec<String> = archive.pairs.iter().map(|(key, _)| key.clone()).collect();
+        assert_eq!(keys, vec![format!("{COLLECTION}/3kframed")], "{space}");
+    }
+}
+
 #[tokio::test]
 async fn put_and_apply_writes() {
     let s = setup().await;
