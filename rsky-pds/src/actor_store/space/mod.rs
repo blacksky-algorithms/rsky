@@ -203,6 +203,9 @@ pub struct SpaceWriterRow {
     pub space_rev: String,
 }
 
+/// Where a space's 0016 beta notification registrations are kept.
+const SYNC_REGISTRATION_TABLE: &str = "space_sync_registration";
+
 /// A writer read from a space meta archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedWriter {
@@ -1352,6 +1355,88 @@ impl SpaceStore {
                     })?
                     .collect::<Result<Vec<SpaceWriterRow>, rusqlite::Error>>()?;
                 Ok(rows)
+            })
+            .await
+    }
+
+    /// Whether `endpoint` and `token` already hold a registration for the
+    /// space (0016 beta, proposal §Registering for notifications), lapsed or
+    /// not. A store that never registered one has no table for them.
+    pub async fn sync_registration_exists(
+        &self,
+        space_uri: &str,
+        endpoint: &str,
+        token: &str,
+    ) -> Result<bool> {
+        let (space_uri, endpoint, token) = (
+            space_uri.to_string(),
+            endpoint.to_string(),
+            token.to_string(),
+        );
+        self.db
+            .run(move |conn| {
+                let has_table = conn
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                        [SYNC_REGISTRATION_TABLE],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if !has_table {
+                    return Ok(false);
+                }
+                Ok(conn
+                    .query_row(
+                        "SELECT 1 FROM space_sync_registration \
+                         WHERE space_uri = ?1 AND endpoint = ?2 AND token = ?3",
+                        params![space_uri, endpoint, token],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some())
+            })
+            .await
+    }
+
+    /// Register, or renew, `endpoint` and `token` for the space until
+    /// `expires_at`, the expiry of the credential its authorization issued.
+    /// The table is made by the first registration.
+    pub async fn put_sync_registration(
+        &self,
+        space_uri: &str,
+        endpoint: &str,
+        token: &str,
+        expires_at: &str,
+    ) -> Result<()> {
+        let (space_uri, endpoint, token, expires_at) = (
+            space_uri.to_string(),
+            endpoint.to_string(),
+            token.to_string(),
+            expires_at.to_string(),
+        );
+        let created_at = rsky_common::now();
+        self.db
+            .run(move |conn| {
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS space_sync_registration (\
+                     space_uri TEXT NOT NULL, \
+                     endpoint TEXT NOT NULL, \
+                     token TEXT NOT NULL, \
+                     expires_at TEXT NOT NULL, \
+                     created_at TEXT NOT NULL, \
+                     PRIMARY KEY (space_uri, endpoint, token))",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO space_sync_registration \
+                     (space_uri, endpoint, token, expires_at, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT (space_uri, endpoint, token) DO UPDATE SET \
+                     expires_at = excluded.expires_at",
+                    params![space_uri, endpoint, token, expires_at, created_at],
+                )?;
+                Ok(())
             })
             .await
     }

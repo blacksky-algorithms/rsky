@@ -128,7 +128,6 @@ async fn confirmations(server: &MockServer) -> Vec<Value> {
 }
 
 #[tokio::test]
-#[ignore = "beta: authorizeSpaceSync does not register for notifications yet"]
 async fn a_new_registration_is_confirmed_and_a_renewal_is_not() {
     let (_dir, client) = setup().await;
     let server = syncer(true).await;
@@ -163,7 +162,6 @@ async fn a_new_registration_is_confirmed_and_a_renewal_is_not() {
 }
 
 #[tokio::test]
-#[ignore = "beta: authorizeSpaceSync does not register for notifications yet"]
 async fn an_unconfirmed_registration_is_refused() {
     let (_dir, client) = setup().await;
 
