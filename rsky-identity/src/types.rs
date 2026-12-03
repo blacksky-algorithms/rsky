@@ -104,8 +104,9 @@ pub struct MemoryCache {
 impl MemoryCache {
     pub fn new(stale_ttl: Option<Duration>, max_ttl: Option<Duration>) -> Self {
         Self {
-            stale_ttl: stale_ttl.unwrap_or_else(|| Duration::new(HOUR as u64, 0)),
-            max_ttl: max_ttl.unwrap_or_else(|| Duration::new(DAY as u64, 0)),
+            // HOUR and DAY are in milliseconds.
+            stale_ttl: stale_ttl.unwrap_or_else(|| Duration::from_millis(HOUR as u64)),
+            max_ttl: max_ttl.unwrap_or_else(|| Duration::from_millis(DAY as u64)),
             cache: RwLock::new(BTreeMap::new()),
         }
     }
@@ -219,6 +220,37 @@ mod tests {
             .unwrap();
         assert!(result.stale);
         assert!(result.expired);
+    }
+
+    #[tokio::test]
+    async fn memory_cache_defaults_are_stale_after_an_hour_and_expired_after_a_day() {
+        let cache = MemoryCache::new(None, None);
+        let did = "did:example:dave".to_owned();
+        cache.cache_did(did.clone(), doc(&did)).await.unwrap();
+        let backdate = |age: Duration| {
+            let mut entries = cache.cache.write().unwrap();
+            let entry = entries.get_mut(&did).unwrap();
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_micros();
+            entry.updated_at = now - age.as_micros();
+        };
+
+        backdate(Duration::from_secs(2 * 60 * 60));
+        let result = cache.check_cache(did.clone()).await.unwrap().unwrap();
+        assert!(
+            result.stale,
+            "a two-hour-old entry is past the one-hour stale TTL"
+        );
+        assert!(!result.expired);
+
+        backdate(Duration::from_secs(2 * 24 * 60 * 60));
+        let result = cache.check_cache(did.clone()).await.unwrap().unwrap();
+        assert!(
+            result.expired,
+            "a two-day-old entry is past the one-day max TTL"
+        );
     }
 
     #[tokio::test]
