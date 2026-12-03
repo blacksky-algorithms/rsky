@@ -107,8 +107,19 @@ async fn exported_meta_keys(client: &Client, token: &str) -> Vec<String> {
         .collect()
 }
 
-/// A space meta archive for the space: a member whose value is padded with
-/// a field the import ignores, the policy, and `writers`.
+/// How many members carry the padding. Each value must stay within the 1 MiB
+/// archive limit (proposal §Archive limits), so 16 MiB of padding is spread
+/// over several.
+const PADDED_MEMBERS: usize = 17;
+
+/// The padded members' DIDs, sorting before MEMBER.
+fn padded_member(i: usize) -> String {
+    let suffix = (b'a' + i as u8) as char;
+    format!("did:plc:padmemberaaaaaaaaaaaaa{suffix}")
+}
+
+/// A space meta archive for the space: members whose values are padded with
+/// a field the import ignores (`pad` bytes in all), the policy, and `writers`.
 fn meta_archive(pad: usize, writers: &[&str]) -> Vec<u8> {
     use rsky_space::star::Drisl;
     let metadata = json!({
@@ -116,17 +127,23 @@ fn meta_archive(pad: usize, writers: &[&str]) -> Vec<u8> {
         "ver": 1,
         "space": space_uri()
     });
-    // STAR keys are sorted: the member, then the policy, then the writers.
-    let mut pairs = vec![
-        (
-            format!("com.atproto.memberspace.member/{MEMBER}"),
-            drisl(json!({"read": true, "write": false, "pad": "x".repeat(pad)})),
-        ),
-        (
-            "policy".to_string(),
-            drisl(json!({"$type": "com.atproto.memberspace.policy"})),
-        ),
-    ];
+    // STAR keys are sorted: the members, then the policy, then the writers.
+    let mut pairs = Vec::new();
+    for i in 0..PADDED_MEMBERS {
+        let share = pad / PADDED_MEMBERS + usize::from(i < pad % PADDED_MEMBERS);
+        pairs.push((
+            format!("com.atproto.memberspace.member/{}", padded_member(i)),
+            drisl(json!({"read": true, "write": false, "pad": "x".repeat(share)})),
+        ));
+    }
+    pairs.push((
+        format!("com.atproto.memberspace.member/{MEMBER}"),
+        drisl(json!({"read": true, "write": false})),
+    ));
+    pairs.push((
+        "policy".to_string(),
+        drisl(json!({"$type": "com.atproto.memberspace.policy"})),
+    ));
     for writer in writers {
         pairs.push((
             format!("writer/{writer}"),
@@ -158,13 +175,12 @@ async fn import_space_meta_accepts_an_archive_at_the_limit() {
     assert_eq!(archive.len(), META_LIMIT);
     let (status, body) = post_bytes(&client, IMPORT_META, &token, archive).await;
     assert_eq!(status, Status::Ok, "{body}");
-    assert_eq!(
-        exported_meta_keys(&client, &token).await,
-        vec![
-            format!("com.atproto.memberspace.member/{MEMBER}"),
-            "policy".to_string()
-        ]
-    );
+    let mut expected: Vec<String> = (0..PADDED_MEMBERS)
+        .map(|i| format!("com.atproto.memberspace.member/{}", padded_member(i)))
+        .collect();
+    expected.push(format!("com.atproto.memberspace.member/{MEMBER}"));
+    expected.push("policy".to_string());
+    assert_eq!(exported_meta_keys(&client, &token).await, expected);
 }
 
 /// An archive whose first 16 MiB end exactly between two entries: cut at the

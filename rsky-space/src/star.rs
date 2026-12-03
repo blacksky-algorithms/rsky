@@ -1,12 +1,19 @@
-//! STAR-lite v1 archives and the DRISL subset they carry (spec §Repo
-//! serialization, §Space meta archive).
+//! STAR archives and the DRISL subset they carry (spec §Repo serialization,
+//! §Space meta archive).
 //!
-//! A STAR file is a magic header, a DRISL metadata item, then a sequence of
-//! `len | path | len | value` pairs with strictly increasing keys:
+//! A STAR file is a magic header, a DRISL metadata item, then key/value pairs
+//! with strictly increasing keys. The 0016 beta (and dasl.ing's STAR) frames
+//! each pair with a leading `0x01` and ends the archive with `0x00`; the
+//! alpha's STAR-lite has neither:
 //!
 //! ```text
-//! [ magic | len | metadata ] [ len | path | len | record ] [ len | path | len | record ]...
+//! beta:  [ magic | len | metadata ] [ 1 | len | path | len | record ]... [ 0 ]
+//! alpha: [ magic | len | metadata ] [ len | path | len | record ]...
 //! ```
+//!
+//! [`decode_star`] reads both. The byte after the metadata tells them apart: in
+//! the alpha form it starts a key length, and no profile's key is 0 or 1 bytes
+//! long, so `0x00` and `0x01` there can only be the beta's markers.
 
 use crate::error::SpaceError;
 use serde_json::Value;
@@ -27,6 +34,16 @@ pub struct StarArchive {
 /// record needs, and shallow enough that the recursion stays well inside a
 /// thread's stack, even in a debug build.
 pub const MAX_DRISL_DEPTH: usize = 128;
+
+/// Archive limits (proposal §Archive limits), in either form.
+pub const MAX_METADATA_BYTES: usize = 65_536;
+pub const MAX_KEY_BYTES: usize = 4_096;
+pub const MAX_VALUE_BYTES: usize = 1_048_576;
+
+/// The byte before each pair in the framed form.
+const PAIR_MARKER: u8 = 0x01;
+/// The byte that ends a framed archive.
+const END_MARKER: u8 = 0x00;
 
 fn err(msg: impl Into<String>) -> SpaceError {
     SpaceError::Decode(msg.into())
@@ -348,14 +365,18 @@ pub fn encode_repo_star(
 /// The commit format version a repo archive's metadata carries.
 pub const REPO_COMMIT_VERSION: i64 = 1;
 
-/// Parse a STAR archive. Errors on a bad magic, malformed item, non-text
-/// metadata, duplicate or out-of-order key, or trailing bytes.
+/// Parse a STAR archive, framed or not. Errors on a bad magic, malformed item,
+/// non-text metadata, duplicate or out-of-order key, an item over the archive
+/// limits, a framed archive without its end byte, or bytes after it.
 pub fn decode_star(bytes: &[u8]) -> Result<StarArchive, SpaceError> {
     if bytes.len() < 4 || bytes[..4] != STAR_MAGIC {
         return Err(err("bad star magic"));
     }
     let mut pos = 4usize;
     let meta_len = read_varint(bytes, &mut pos)? as usize;
+    if meta_len > MAX_METADATA_BYTES {
+        return Err(err("metadata over the archive limit"));
+    }
     let end = pos
         .checked_add(meta_len)
         .ok_or_else(|| err("metadata length overflow"))?;
@@ -368,9 +389,24 @@ pub fn decode_star(bytes: &[u8]) -> Result<StarArchive, SpaceError> {
         return Err(err("trailing bytes in metadata"));
     }
     pos = end;
+    let framed = matches!(bytes.get(pos), Some(&PAIR_MARKER) | Some(&END_MARKER));
     let mut pairs: Vec<(String, Vec<u8>)> = Vec::new();
-    while pos < bytes.len() {
+    loop {
+        if framed {
+            match bytes.get(pos) {
+                Some(&PAIR_MARKER) => pos += 1,
+                Some(&END_MARKER) if pos + 1 == bytes.len() => break,
+                Some(&END_MARKER) => return Err(err("bytes after the end of the archive")),
+                Some(_) => return Err(err("expected a pair or the end of the archive")),
+                None => return Err(err("archive has no end byte")),
+            }
+        } else if pos == bytes.len() {
+            break;
+        }
         let key_len = read_varint(bytes, &mut pos)? as usize;
+        if key_len > MAX_KEY_BYTES {
+            return Err(err("key over the archive limit"));
+        }
         let end = pos
             .checked_add(key_len)
             .ok_or_else(|| err("key length overflow"))?;
@@ -380,6 +416,9 @@ pub fn decode_star(bytes: &[u8]) -> Result<StarArchive, SpaceError> {
             .to_string();
         pos = end;
         let value_len = read_varint(bytes, &mut pos)? as usize;
+        if value_len > MAX_VALUE_BYTES {
+            return Err(err("value over the archive limit"));
+        }
         let end = pos
             .checked_add(value_len)
             .ok_or_else(|| err("value length overflow"))?;
@@ -584,7 +623,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "beta: the framed STAR form is not read yet"]
     fn the_framed_form_is_read() {
         let bytes = framed(
             &Drisl::Null,
@@ -617,7 +655,6 @@ mod tests {
     /// Archive limits (proposal §Archive limits): metadata 64 KiB, each key
     /// 4 KiB, each value 1 MiB, in either form.
     #[test]
-    #[ignore = "beta: the archive limits are not enforced yet"]
     fn the_archive_limits_are_enforced() {
         let big_meta = Drisl::Bytes(vec![0; 65_537]);
         let long_key = format!("app.x.post/{}", "k".repeat(4_096));
