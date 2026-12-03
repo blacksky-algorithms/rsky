@@ -4403,7 +4403,6 @@ const NOTIFY_CREDENTIALS_REVOKED_LXM: &str = "com.atproto.space.notifyCredential
 /// stays. A token bound to the alpha `lxm` is refused here, and 1 to 100
 /// jtis are required.
 #[tokio::test]
-#[ignore = "beta: notifyCredentialsRevoked"]
 async fn notify_credentials_revoked_is_the_beta_name_for_revocation() {
     let s = setup().await;
     create_post(&s, "3kfirst", "hello").await;

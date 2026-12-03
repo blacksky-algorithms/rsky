@@ -894,6 +894,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
                 com::atproto::space::import_repo::space_import_repo,
                 com::atproto::space::import_space_meta::space_import_space_meta,
                 com::atproto::space::notify_credential_revoked::space_notify_credential_revoked,
+                com::atproto::space::notify_credential_revoked::space_notify_credentials_revoked,
                 com::atproto::space::create_space::space_create_space,
                 com::atproto::space::delete_space::space_delete_space,
                 com::atproto::space::remove_writer::space_remove_writer,

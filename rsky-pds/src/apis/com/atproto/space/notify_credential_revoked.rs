@@ -10,6 +10,8 @@ use rocket::{Request, State};
 use rsky_lexicon::com::atproto::space::NotifyCredentialRevokedInput;
 
 pub const NOTIFY_CREDENTIAL_REVOKED_LXM: &str = "com.atproto.space.notifyCredentialRevoked";
+/// The 0016 beta's name for the same notice.
+pub const NOTIFY_CREDENTIALS_REVOKED_LXM: &str = "com.atproto.space.notifyCredentialsRevoked";
 
 pub struct BearerToken(String);
 
@@ -47,21 +49,62 @@ pub async fn space_notify_credential_revoked(
     account_manager: AccountManager,
     id_resolver: &State<SharedIdResolver>,
 ) -> Result<(), ApiError> {
-    let NotifyCredentialRevokedInput { space, credentials } = body.into_inner();
+    accept_revocation(
+        body.into_inner(),
+        token,
+        actor_store,
+        account_manager,
+        id_resolver,
+        NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .await
+}
+
+/// `com.atproto.space.notifyCredentialsRevoked`: the 0016 beta's name for
+/// notifyCredentialRevoked, the same input with the token bound to its own
+/// `lxm`.
+#[tracing::instrument(skip_all)]
+#[rocket::post(
+    "/xrpc/com.atproto.space.notifyCredentialsRevoked",
+    format = "json",
+    data = "<body>"
+)]
+pub async fn space_notify_credentials_revoked(
+    body: Json<NotifyCredentialRevokedInput>,
+    token: BearerToken,
+    actor_store: &State<ActorStore>,
+    account_manager: AccountManager,
+    id_resolver: &State<SharedIdResolver>,
+) -> Result<(), ApiError> {
+    accept_revocation(
+        body.into_inner(),
+        token,
+        actor_store,
+        account_manager,
+        id_resolver,
+        NOTIFY_CREDENTIALS_REVOKED_LXM,
+    )
+    .await
+}
+
+async fn accept_revocation(
+    input: NotifyCredentialRevokedInput,
+    token: BearerToken,
+    actor_store: &State<ActorStore>,
+    account_manager: AccountManager,
+    id_resolver: &State<SharedIdResolver>,
+    lxm: &str,
+) -> Result<(), ApiError> {
+    let NotifyCredentialRevokedInput { space, credentials } = input;
     let space_id = parse_space_uri(&space)?;
     if credentials.is_empty() || credentials.len() > 100 {
         return Err(ApiError::InvalidRequest(
             "credentials must hold 1 to 100 jtis".to_string(),
         ));
     }
-    let claims = verify_space_service_token(
-        actor_store,
-        id_resolver,
-        &token.0,
-        NOTIFY_CREDENTIAL_REVOKED_LXM,
-        &space_id.authority,
-    )
-    .await?;
+    let claims =
+        verify_space_service_token(actor_store, id_resolver, &token.0, lxm, &space_id.authority)
+            .await?;
     if claims.iss != space_id.authority {
         return Err(ApiError::InvalidToken("Token is invalid".to_string()));
     }
