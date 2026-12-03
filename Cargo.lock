@@ -8681,6 +8681,7 @@ dependencies = [
  "hmac 0.12.1",
  "iroh-car",
  "p256 0.13.2",
+ "rand 0.8.5",
  "rsky-common",
  "rsky-crypto",
  "rsky-syntax",

@@ -32,6 +32,8 @@ hex = "0.4"
 # Credential-use signatures (http_signature): ecdsa-p256-sha256 over an
 # RFC 9421 signature base whose parameters are RFC 8941 structured fields.
 p256 = { version = "0.13.2", features = ["ecdsa", "ecdh"] }
+# The syncer's ephemeral KEM key (kem::encapsulate).
+rand = { workspace = true }
 sfv = "0.15"
 
 [dev-dependencies]
