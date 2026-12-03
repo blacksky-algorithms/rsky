@@ -312,3 +312,67 @@ async fn published_records_are_rewritten_in_place_and_taken_down() {
     assert_eq!(status, Status::BadRequest, "{body}");
     assert_eq!(body["error"], "InvalidRequest", "{body}");
 }
+
+/// Space methods take OAuth sessions and sessions made with the account
+/// password, but not ones made with an app password (0016 beta,
+/// §OAuth scopes: "A PDS should not accept sessions created with an app
+/// password").
+#[tokio::test]
+async fn space_methods_refuse_an_app_password_session() {
+    let (_dir, client, token) = setup(json!({"$type": "com.atproto.memberspace.policy"})).await;
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.server.createAppPassword",
+        &token,
+        json!({"name": "spaces"}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let app_password = body["password"].as_str().unwrap().to_string();
+    let response = client
+        .post("/xrpc/com.atproto.server.createSession")
+        .header(ContentType::JSON)
+        .body(json!({"identifier": "foo@example.com", "password": app_password}).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let session: Value = response.into_json().await.unwrap();
+    let app_token = session["accessJwt"].as_str().unwrap().to_string();
+
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.createRecord",
+        &app_token,
+        json!({
+            "space": space_uri(),
+            "repo": DID,
+            "collection": "com.example.post",
+            "rkey": "3kapppass",
+            "record": {"$type": "com.example.post", "text": "with an app password"}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("require an OAuth session"),
+        "{body}"
+    );
+    // The account-password session is still accepted.
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.createRecord",
+        &token,
+        json!({
+            "space": space_uri(),
+            "repo": DID,
+            "collection": "com.example.post",
+            "rkey": "3kfullpass",
+            "record": {"$type": "com.example.post", "text": "with the password"}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+}
