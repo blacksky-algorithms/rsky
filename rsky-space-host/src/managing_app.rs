@@ -579,6 +579,45 @@ mod tests {
         assert!(!not_served(StatusCode::INTERNAL_SERVER_ERROR, b""));
     }
 
+    /// The 0016 beta's `checkAccess` is asked first, naming the space in the
+    /// beta's `at:space/` form (its `space` is a `space-ref`; the beta has no
+    /// `at://` form of a space). An app that answers it is asked nothing
+    /// else, whatever else it serves.
+    #[tokio::test]
+    #[ignore = "beta: checkAccess first"]
+    async fn check_access_is_asked_first_with_the_beta_space_ref() {
+        let server = MockServer::start().await;
+        Mock::given(path(format!("/xrpc/{CHECK_ACCESS_LXM}")))
+            .and(query_param(
+                "space",
+                "at:space/did:plc:auth/community.blacksky.feed/main",
+            ))
+            .and(query_param("repo", "did:plc:member"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"read": true, "write": false})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"authorized": true, "allowed": true})),
+            )
+            .mount(&server)
+            .await;
+        let app = client(&server.uri(), DEFAULT_TIMEOUT);
+        assert!(app
+            .check_user_access(SPACE, "did:plc:member", Access::Read, None)
+            .await
+            .unwrap());
+        assert!(!app
+            .check_user_access(SPACE, "did:plc:member", Access::Write, None)
+            .await
+            .unwrap());
+        assert_eq!(lxms(&server).await, [CHECK_ACCESS_LXM, CHECK_ACCESS_LXM]);
+    }
+
     /// An app on the reference's newer `checkAccess`: the alpha method is not
     /// implemented, so the authority asks `checkAccess` with `repo`, signed
     /// for it, and reads the access kind it wants from `{read, write}`. The
