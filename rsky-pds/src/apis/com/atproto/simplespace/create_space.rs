@@ -45,8 +45,7 @@ pub async fn simplespace_create_space(
     let policy = config_to_policy(&config)?;
 
     // Serialize policy to Value for the new API
-    let policy_value = serde_json::to_value(&policy)
-        .map_err(|e| ApiError::InvalidRequest(format!("Failed to serialize policy: {e}")))?;
+    let policy_value = serde_json::to_value(&policy).expect("a policy serializes");
 
     // Build new API request
     let new_input = new_space::CreateSpaceInput {

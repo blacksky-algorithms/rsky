@@ -36,8 +36,7 @@ pub async fn simplespace_update_space(
     let policy = config_to_policy(&config)?;
 
     // Serialize policy to Value for the new API
-    let policy_value = serde_json::to_value(&policy)
-        .map_err(|e| ApiError::InvalidRequest(format!("Failed to serialize policy: {e}")))?;
+    let policy_value = serde_json::to_value(&policy).expect("a policy serializes");
 
     // Forward to new implementation
     space_update_space(

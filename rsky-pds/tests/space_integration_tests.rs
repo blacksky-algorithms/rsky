@@ -4996,3 +4996,86 @@ async fn import_methods_refuse_an_upload_cut_short() {
         assert!(!response.starts_with("HTTP/1.1 200"), "{path}: {response}");
     }
 }
+
+/// The deprecated `com.atproto.simplespace.*` methods stay served for clients
+/// of that API, each forwarding to its successor: createSpace and updateSpace
+/// translate the legacy `config` to a policy, and addMember / removeMember
+/// manage the member list with full access.
+#[tokio::test]
+async fn legacy_simplespace_methods_forward_to_their_successors() {
+    let s = setup().await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.simplespace.createSpace",
+        &s.author_token,
+        json!({"type": SPACE_TYPE, "skey": "legacy", "config": {"policy": "member-list"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let legacy = body["uri"].as_str().unwrap().to_string();
+    assert_eq!(
+        legacy,
+        format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/legacy")
+    );
+    let policy = || {
+        let (s, legacy) = (&s, &legacy);
+        async move {
+            let (status, body) = get_json(
+                &s.client,
+                &format!("/xrpc/com.atproto.space.getSpace?space={legacy}"),
+                &s.author_token,
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+            body["policy"].clone()
+        }
+    };
+    assert_eq!(policy().await["publicRead"], false);
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.simplespace.updateSpace",
+        &s.author_token,
+        json!({"space": legacy, "config": {"policy": "public"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(policy().await["publicRead"], true);
+
+    let members = || {
+        let (s, legacy) = (&s, &legacy);
+        async move {
+            let (status, body) = get_json(
+                &s.client,
+                &format!("/xrpc/com.atproto.memberspace.listMembers?space={legacy}"),
+                &s.author_token,
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+            body["members"].clone()
+        }
+    };
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.simplespace.addMember",
+        &s.author_token,
+        json!({"space": legacy, "did": MEMBER_DID}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let listed = members().await;
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed[0]["did"], MEMBER_DID);
+    assert_eq!(listed[0]["read"], true);
+    assert_eq!(listed[0]["write"], true);
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.simplespace.removeMember",
+        &s.author_token,
+        json!({"space": legacy, "did": MEMBER_DID}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(members().await, json!([]));
+}
