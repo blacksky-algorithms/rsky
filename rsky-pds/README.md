@@ -120,7 +120,7 @@ Mount a volume at `PDS_DATA_DIRECTORY` to persist data.
 | Variable | Description |
 |---|---|
 | `PDS_BSKY_APP_VIEW_URL`, `PDS_BSKY_APP_VIEW_DID` | AppView to proxy reads to |
-| `PDS_BSKY_APP_VIEW_CDN_URL_PATTERN` | CDN URL pattern for image links |
+| `PDS_BSKY_APP_VIEW_CDN_URL_PATTERN` | CDN URL pattern for image links, with `%s` for the image kind, the DID and the CID in that order, as the reference PDS takes it (for example `https://cdn.example/img/%s/plain/%s/%s@jpeg`). A pattern written with `{}` is still read, with a warning at startup |
 | `PDS_MOD_SERVICE_URL`, `PDS_MOD_SERVICE_DID` | Moderation service |
 | `PDS_REPORT_SERVICE_URL`, `PDS_REPORT_SERVICE_DID` | Report service |
 | `PDS_ENTRYWAY_URL`, `PDS_ENTRYWAY_DID` | Entryway, if used |

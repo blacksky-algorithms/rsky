@@ -7,15 +7,30 @@ use std::sync::Mutex;
 
 pub use crate::device::{AUTHENTICATION_MAX_AGE, DEVICE_TOUCH_INTERVAL, EPHEMERAL_SESSION_MAX_AGE};
 
-/// A user account as seen by the OAuth provider.
+/// A user account as seen by the OAuth provider, with the fields of the reference's `Account`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountInfo {
     pub did: String,
+    /// The DID of the service that hosts the account.
+    pub pds: String,
+    pub deactivated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
     pub handle: Option<String>,
     pub email: Option<String>,
-    #[serde(default)]
-    pub email_verified: bool,
-    pub deactivated: bool,
+    /// None when the account has no email.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_verified: Option<bool>,
+    /// Whether signing in also takes a code sent by email. None when the account has no
+    /// email, or the store keeps no such setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_auth_factor: Option<bool>,
+    /// The display name the account's profile gives, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The URL of the account's avatar, when its profile has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
 }
 
 /// A device session row (`device` table).
@@ -639,10 +654,15 @@ mod tests {
     fn account(did: &str) -> AccountInfo {
         AccountInfo {
             did: did.to_string(),
+            pds: "did:web:pds.example.com".to_string(),
+            deactivated: false,
+            locale: None,
             handle: Some(format!("{}.example.com", &did[8..])),
             email: None,
-            email_verified: false,
-            deactivated: false,
+            email_verified: None,
+            email_auth_factor: None,
+            name: None,
+            picture: None,
         }
     }
 
@@ -1100,11 +1120,13 @@ mod tests {
     }
 
     #[test]
-    fn account_info_defaults_email_verified() {
-        let parsed: AccountInfo = serde_json::from_str(
-            r#"{"did":"did:plc:alice","handle":null,"email":null,"deactivated":false}"#,
-        )
-        .unwrap();
-        assert!(!parsed.email_verified);
+    fn account_info_reads_and_writes_only_what_is_known() {
+        let json = r#"{"did":"did:plc:alice","pds":"did:web:pds.example.com","deactivated":false,"handle":null,"email":null}"#;
+        let parsed: AccountInfo = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.pds, "did:web:pds.example.com");
+        assert_eq!(parsed.email_verified, None);
+        assert_eq!(parsed.email_auth_factor, None);
+        assert_eq!((parsed.locale.clone(), parsed.name.clone()), (None, None));
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
     }
 }

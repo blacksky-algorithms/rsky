@@ -1,9 +1,9 @@
 use crate::account_manager::helpers::auth::ServiceJwtParams;
 use crate::account_manager::AccountManager;
 use crate::actor_store::ActorStoreReader;
+use crate::image::url::ImageUrlBuilder;
 use crate::read_after_write::feed_json;
 use crate::read_after_write::types::{LocalRecords, RecordDescript};
-use crate::read_after_write::util;
 use crate::xrpc_server::auth::create_service_auth_headers;
 use crate::APP_USER_AGENT;
 use anyhow::{bail, Result};
@@ -40,6 +40,7 @@ use rsky_lexicon::app::bsky::embed::record_with_media::{
 use rsky_lexicon::app::bsky::embed::{record, EmbedViews, Embeds, MediaUnion, MediaViewUnion};
 use rsky_lexicon::app::bsky::feed::{GeneratorView, Post, PostView};
 use rsky_lexicon::app::bsky::graph::ListView;
+use rsky_lexicon::com::atproto::repo::Blob;
 use rsky_repo::types::Ids;
 use rsky_syntax::aturi::AtUri;
 use rsky_syntax::handle::INVALID_HANDLE;
@@ -52,42 +53,38 @@ pub type LocalViewerCreator =
     Box<dyn Fn(ActorStoreReader, AccountManager) -> LocalViewer + Send + Sync>;
 
 pub struct LocalViewerCreatorParams {
-    pub pds_hostname: String,
+    pub images: ImageUrlBuilder,
     pub appview_agent: Option<String>,
     pub appview_did: Option<String>,
-    pub appview_cdn_url_pattern: Option<String>,
 }
 
 pub struct LocalViewer {
     pub account_manager: AccountManager,
     pub did: String,
     pub actor_store: ActorStoreReader,
-    pub pds_hostname: String,
+    pub images: ImageUrlBuilder,
     pub appview_agent: Option<Agent>,
     appview_agent_str: Option<String>,
     pub appview_did: Option<String>,
-    pub appview_cdn_url_pattern: Option<String>,
 }
 
 impl LocalViewer {
     pub fn new(
         actor_store: ActorStoreReader,
         account_manager: AccountManager,
-        pds_hostname: String,
+        images: ImageUrlBuilder,
         appview_agent: Option<Agent>,
         appview_agent_str: Option<String>,
         appview_did: Option<String>,
-        appview_cdn_url_pattern: Option<String>,
     ) -> Self {
         LocalViewer {
             did: actor_store.did.clone(),
             actor_store,
             account_manager,
-            pds_hostname,
+            images,
             appview_agent,
             appview_agent_str,
             appview_did,
-            appview_cdn_url_pattern,
         }
     }
 
@@ -97,7 +94,7 @@ impl LocalViewer {
                 LocalViewer::new(
                     actor_store,
                     account_manager,
-                    params.pds_hostname.clone(),
+                    params.images.clone(),
                     match params.appview_agent {
                         None => None,
                         Some(ref bsky_app_view_url) => {
@@ -115,25 +112,13 @@ impl LocalViewer {
                     },
                     params.appview_agent.clone(),
                     params.appview_did.clone(),
-                    params.appview_cdn_url_pattern.clone(),
                 )
             },
         )
     }
 
-    pub fn get_image_url(&self, pattern: String, cid: String) -> String {
-        match &self.appview_cdn_url_pattern {
-            None => format!(
-                "https://{}/xrpc/{}?did={}&cid={}",
-                self.pds_hostname,
-                Ids::ComAtprotoSyncGetBlob.as_str(),
-                self.did,
-                cid
-            ),
-            Some(appview_cdn_url_pattern) => {
-                util::nodejs_format(appview_cdn_url_pattern, &[&pattern, &self.did, &cid])
-            }
-        }
+    fn blob_url(&self, pattern: &str, blob: &Blob) -> Option<String> {
+        self.images.build_for(pattern, &self.did, blob)
     }
 
     pub async fn service_auth_headers(&self, did: &str, lxm: &str) -> Result<HeaderMap> {
@@ -165,33 +150,20 @@ impl LocalViewer {
     }
 
     pub async fn get_profile_basic(&self) -> Result<Option<ProfileViewBasic>> {
-        let profile_res = self.actor_store.record.get_profile_record().await?;
+        let profile = self.actor_store.record.get_shown_profile().await?;
+        let profile = profile.unwrap_or_default();
         let account_res = self.account_manager.get_account(&self.did, None).await?;
         match account_res {
             None => Ok(None),
             Some(account_res) => {
-                let record: Option<Profile> = match profile_res {
-                    Some(content) => serde_ipld_dagcbor::from_slice(content.as_slice())?,
-                    None => None,
-                };
+                let avatar = profile.avatar.as_ref();
                 Ok(Some(ProfileViewBasic {
                     did: self.did.clone(),
                     handle: account_res
                         .handle
                         .unwrap_or_else(|| INVALID_HANDLE.to_string()),
-                    display_name: match record.clone() {
-                        Some(record) => record.display_name,
-                        None => None,
-                    },
-                    avatar: match record {
-                        Some(record) => match record.avatar {
-                            Some(avatar) => avatar.r#ref.map(|r#ref| {
-                                self.get_image_url("avatar".to_string(), r#ref.to_string())
-                            }),
-                            None => None,
-                        },
-                        None => None,
-                    },
+                    display_name: profile.display_name,
+                    avatar: avatar.and_then(|avatar| self.blob_url("avatar", avatar)),
                     associated: None,
                     viewer: None,
                     labels: None,
@@ -235,12 +207,8 @@ impl LocalViewer {
     /// Refresh the author of a feed item from a pending profile write, touching
     /// only the two keys that write can change.
     pub fn overlay_profile_basic(&self, item: &mut Value, record: &Profile) {
-        let avatar = record.avatar.as_ref().and_then(|avatar| {
-            avatar
-                .r#ref
-                .as_ref()
-                .map(|r#ref| self.get_image_url("avatar".to_string(), r#ref.to_string()))
-        });
+        let avatar = record.avatar.as_ref();
+        let avatar = avatar.and_then(|avatar| self.blob_url("avatar", avatar));
         feed_json::overlay_author(item, record.display_name.as_deref(), avatar.as_deref());
     }
 
@@ -303,14 +271,12 @@ impl LocalViewer {
                     .images
                     .into_iter()
                     .map(|img| ViewImage {
-                        thumb: self.get_image_url(
-                            "feed_thumbnail".to_string(),
-                            img.image.r#ref.unwrap().to_string(),
-                        ),
-                        fullsize: self.get_image_url(
-                            "feed_fullsize".to_string(),
-                            img.image.r#ref.unwrap().to_string(),
-                        ),
+                        thumb: self
+                            .blob_url("feed_thumbnail", &img.image)
+                            .unwrap_or_default(),
+                        fullsize: self
+                            .blob_url("feed_fullsize", &img.image)
+                            .unwrap_or_default(),
                         alt: img.alt,
                         aspect_ratio: img.aspect_ratio,
                     })
@@ -331,10 +297,7 @@ impl LocalViewer {
                         description,
                         thumb: match thumb {
                             None => None,
-                            Some(thumb) => Some(self.get_image_url(
-                                "feed_thumbnail".to_string(),
-                                thumb.r#ref.unwrap().to_string(),
-                            )),
+                            Some(thumb) => self.blob_url("feed_thumbnail", &thumb),
                         },
                     },
                 }))
@@ -473,9 +436,7 @@ impl LocalViewer {
             display_name: record.display_name,
             avatar: match record.avatar {
                 None => None,
-                Some(avatar) => avatar
-                    .r#ref
-                    .map(|r#ref| self.get_image_url("avatar".to_string(), r#ref.to_string())),
+                Some(avatar) => self.blob_url("avatar", &avatar),
             },
             associated,
             viewer,
@@ -576,9 +537,7 @@ impl LocalViewer {
             avatar,
             banner: match record.banner {
                 None => None,
-                Some(record_banner) => record_banner
-                    .r#ref
-                    .map(|r#ref| self.get_image_url("banner".to_string(), r#ref.to_string())),
+                Some(record_banner) => self.blob_url("banner", &record_banner),
             },
             followers_count,
             follows_count,

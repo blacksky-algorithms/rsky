@@ -92,13 +92,16 @@ async fn test_viewer_with_appview(appview: Option<String>) -> (tempfile::TempDir
     let viewer = LocalViewer::new(
         reader,
         account_manager,
-        TEST_HOSTNAME.to_owned(),
+        test_images(),
         appview_agent,
         appview,
         appview_did,
-        None,
     );
     (dir, viewer)
+}
+
+fn test_images() -> crate::image::url::ImageUrlBuilder {
+    crate::image::url::ImageUrlBuilder::new(TEST_HOSTNAME.to_owned(), None)
 }
 
 fn test_cid() -> Cid {
@@ -314,6 +317,55 @@ async fn profile_munge_overlays_record_fields_and_counts_local_posts() {
         munged.indexed_at,
         Some("2024-01-01T00:00:00.000Z".to_owned())
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_basic_profile_comes_from_the_stored_record() {
+    let (_dir, viewer) = test_viewer().await;
+    let basic = viewer.get_profile_basic().await.unwrap().unwrap();
+    assert_eq!((basic.display_name, basic.avatar), (None, None));
+
+    let record = json!({
+        "$type": "app.bsky.actor.profile",
+        "displayName": "Alice",
+        "avatar": { "cid": "bafkreilegacy", "mimeType": "image/jpeg" },
+    });
+    let content = serde_ipld_dagcbor::to_vec(&record).unwrap();
+    let stored = viewer.actor_store.record.db.run(move |conn| {
+        conn.execute(
+            "INSERT INTO repo_block (cid, \"repoRev\", size, content) VALUES ('cid', 'rev', ?1, ?2)",
+            rusqlite::params![content.len() as i64, content],
+        )?;
+        conn.execute(
+            "INSERT INTO record (uri, cid, collection, rkey, \"repoRev\", \"indexedAt\") \
+             VALUES ('at://x/app.bsky.actor.profile/self', 'cid', 'app.bsky.actor.profile', 'self', 'rev', 'now')",
+            [],
+        )?;
+        Ok(())
+    });
+    stored.await.unwrap();
+    let basic = viewer.get_profile_basic().await.unwrap().unwrap();
+    assert_eq!(basic.display_name.as_deref(), Some("Alice"));
+    assert!(basic.avatar.unwrap().contains("bafkreilegacy"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_munge_shows_an_avatar_written_before_blob_refs() {
+    let (_dir, viewer) = test_viewer().await;
+    let mut record = profile_record("New Name", "new bio");
+    record.avatar = Some(Blob {
+        r#type: None,
+        r#ref: None,
+        cid: Some("bafkreilegacy".to_owned()),
+        mime_type: "image/jpeg".to_owned(),
+        size: None,
+        original: None,
+    });
+    let local = local_records(Some(profile_descript(record)), vec![]);
+    let munged = get_profile_munge(viewer, detailed_view(TEST_DID), local, TEST_DID.to_owned())
+        .await
+        .unwrap();
+    assert!(munged.avatar.expect("avatar url").contains("bafkreilegacy"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1227,11 +1279,10 @@ async fn service_auth_headers_are_signed_with_the_actors_key() {
     let viewer = LocalViewer::new(
         viewer.actor_store,
         viewer.account_manager,
-        TEST_HOSTNAME.to_owned(),
+        test_images(),
         None,
         None,
         Some("did:web:appview.test".to_owned()),
-        None,
     );
     let headers = viewer
         .service_auth_headers(TEST_DID, "app.bsky.feed.getTimeline")

@@ -3,6 +3,7 @@ use anyhow::{bail, Result};
 use lexicon_cid::Cid;
 use rsky_common;
 use rsky_lexicon::com::atproto::admin::StatusAttr;
+use rsky_lexicon::com::atproto::repo::Blob;
 use rsky_repo::storage::Ipld;
 use rsky_repo::types::{Ids, Lex, RepoRecord, WriteOpAction};
 use rsky_repo::util::cbor_to_lex_record;
@@ -12,6 +13,37 @@ use rsky_syntax::did::ensure_valid_did;
 use rusqlite::OptionalExtension;
 use serde_json::Value as JsonValue;
 use std::str::FromStr;
+
+/// What a profile record says about how to show its account. The reference reads the record
+/// without validating it, so each field here is read on its own and one the record got wrong
+/// does not hide the other.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShownProfile {
+    pub display_name: Option<String>,
+    pub avatar: Option<Blob>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DisplayNameOf {
+    display_name: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct AvatarOf {
+    avatar: Option<Blob>,
+}
+
+impl ShownProfile {
+    fn decode(content: &[u8]) -> Self {
+        let name = serde_ipld_dagcbor::from_slice::<DisplayNameOf>(content);
+        let avatar = serde_ipld_dagcbor::from_slice::<AvatarOf>(content);
+        ShownProfile {
+            display_name: name.ok().and_then(|profile| profile.display_name),
+            avatar: avatar.ok().and_then(|profile| profile.avatar),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct GetRecord {
@@ -465,6 +497,12 @@ impl RecordReader {
             }
         }
         Ok(conflicts)
+    }
+
+    /// The account's profile as far as showing the account needs it.
+    pub async fn get_shown_profile(&self) -> Result<Option<ShownProfile>> {
+        let record = self.get_profile_record().await?;
+        Ok(record.map(|content| ShownProfile::decode(&content)))
     }
 
     pub async fn get_profile_record(&self) -> Result<Option<Vec<u8>>> {
@@ -1236,5 +1274,37 @@ mod tests {
         )
         .await;
         assert!(reader.get_profile_record().await.unwrap().is_some());
+        let shown = reader.get_shown_profile().await.unwrap().unwrap();
+        assert_eq!(shown.display_name.as_deref(), Some("Alice"));
+        assert_eq!(shown.avatar, None);
+    }
+
+    #[tokio::test]
+    async fn a_profile_is_shown_as_far_as_it_can_be_read() {
+        let (_dir, reader) = test_reader().await;
+        assert_eq!(reader.get_shown_profile().await.unwrap(), None);
+
+        let legacy = serde_json::json!({ "cid": "bafkreilegacy", "mimeType": "image/jpeg" });
+        let decode = |record: serde_json::Value| {
+            ShownProfile::decode(&serde_ipld_dagcbor::to_vec(&record).unwrap())
+        };
+        let shown = decode(serde_json::json!({
+            "displayName": "Alice",
+            "avatar": legacy,
+            "labels": { "$type": "com.example.unknown", "values": 7 },
+        }));
+        assert_eq!(shown.display_name.as_deref(), Some("Alice"));
+        let avatar = shown.avatar.unwrap();
+        assert_eq!(avatar.cid_string().as_deref(), Some("bafkreilegacy"));
+
+        // A field the record got wrong does not hide the other.
+        let named = decode(serde_json::json!({ "displayName": "Alice", "avatar": 7 }));
+        assert_eq!(
+            (named.display_name.as_deref(), named.avatar),
+            (Some("Alice"), None)
+        );
+        let pictured = decode(serde_json::json!({ "displayName": 7, "avatar": legacy }));
+        assert!(pictured.display_name.is_none() && pictured.avatar.is_some());
+        assert_eq!(ShownProfile::decode(b"not cbor"), ShownProfile::default());
     }
 }
