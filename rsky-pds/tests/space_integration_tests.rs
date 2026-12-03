@@ -5574,3 +5574,69 @@ async fn list_spaces_answers_the_beta_space_view() {
         assert!(member.get(absent).is_none(), "{absent}: {member}");
     }
 }
+
+/// Every listRepoOps page carries the repo's current commit (0016 beta,
+/// §Incremental sync: "Every oplog response must include the member's
+/// current commit"; the lexicon makes it required), and so a MAC when one
+/// is asked for, not only the last page. The syncer still compares hashes
+/// only after the page without a cursor.
+#[tokio::test]
+#[ignore = "beta: commit on every listRepoOps page"]
+async fn every_list_repo_ops_page_carries_the_commit() {
+    use rsky_space::mac::{format_mac_request, verify_commit_mac, MacProfile, ResponseHeaders};
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kpageone", "one").await;
+    create_post(&s, "3kpagetwo", "two").await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let kem = s
+        .client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .ensure_kem_key(AUTHOR_DID)
+        .await
+        .unwrap();
+    let author_kem_key = rsky_pds::kem::kem_did_key(&kem).unwrap();
+    let sent = rsky_space::kem::encapsulate(&author_kem_key).unwrap();
+
+    let (status, headers, body) = get_with_accept_signature(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.listRepoOps?space={beta}&repo={AUTHOR_DID}&limit=1"),
+        &credential,
+        &format_mac_request(MacProfile::Commit, &sent.key_share),
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    let first: Value = serde_json::from_slice(&body).unwrap();
+    assert!(first["cursor"].is_string(), "{first}");
+    assert!(
+        first["commit"].is_object(),
+        "the first page carries the commit: {first}"
+    );
+    verify_commit_mac(
+        &commit_fields(&first["commit"]),
+        &sent.key_share,
+        &sent.shared_secret,
+        ResponseHeaders {
+            covered: headers.get("atproto-space-commit").map(String::as_str),
+            signature_input: headers.get("signature-input").map(String::as_str),
+            signature: headers.get("signature").map(String::as_str),
+        },
+    )
+    .unwrap();
+
+    // The last page carries the same commit.
+    let cursor = first["cursor"].as_str().unwrap();
+    let (status, last) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRepoOps?space={beta}&repo={AUTHOR_DID}&limit=100&cursor={cursor}"
+        ),
+        &credential,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{last}");
+    assert!(last.get("cursor").is_none(), "{last}");
+    assert_eq!(last["commit"], first["commit"]);
+}
