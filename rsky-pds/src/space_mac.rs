@@ -746,6 +746,11 @@ mod tests {
             )),
             Err(MacError::UnsupportedVersion(2))
         ));
+        // A key share must be a did:key.
+        assert!(matches!(
+            WantMac::parse("type=\"atproto-space-repo\", key_share=\"did:web:example.com\""),
+            Err(MacError::InvalidKeyShare(_))
+        ));
         // A method without a MAC of its own is given the commit MAC.
         assert_eq!(MacType::expected_for_method("listRecords"), MacType::Commit);
     }

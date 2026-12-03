@@ -4646,6 +4646,25 @@ async fn a_revoked_credential_from_a_remote_authority_is_refused() {
         let (status, body) = call(method, path.clone()).await;
         assert_ne!(status, Status::Ok, "{path} after revocation: {body}");
     }
+
+    // Addressed to the authority itself, which has no repo here, the notice
+    // is refused.
+    let token = mint_space_service_token(
+        &authority,
+        REMOTE_AUTHORITY,
+        REMOTE_AUTHORITY,
+        NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &token,
+        json!({"space": space, "credentials": ["remote-jti-2"]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidToken", "{body}");
 }
 
 /// A credential that names its space in the 0016 beta form (`sub` is
