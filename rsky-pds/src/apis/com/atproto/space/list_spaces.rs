@@ -1,5 +1,6 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
+use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::space_error;
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
@@ -51,7 +52,7 @@ pub async fn space_list_spaces(
     let reader = actor_store
         .read(did.clone(), blobstore_factory.blobstore(did.clone()))
         .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
+        .map_err(repo_not_found)?;
     let rows = reader
         .space
         .list_spaces(limit, cursor, space_type, authority)

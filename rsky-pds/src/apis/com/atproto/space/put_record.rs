@@ -2,6 +2,7 @@ use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::publish::reject_managed_collections;
+use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{
     apply_space_writes, commit_meta, parse_space_uri, require_repo_matches_subject, space_error,
     valid_key_part,
@@ -52,7 +53,7 @@ pub async fn space_put_record(
         let reader = actor_store
             .read(did.clone(), blobstore_factory.blobstore(did.clone()))
             .await
-            .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
+            .map_err(repo_not_found)?;
         match reader.space.repo_state(&space_id.uri()).await {
             Ok(Some(state)) if state.deleted => {
                 return Err(space_error(

@@ -1,5 +1,6 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
+use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{
     actor_keypair, parse_space_uri, queue_space_deleted_notifications, require_manage,
     resolve_space_host_endpoint, space_def_error,
@@ -35,7 +36,7 @@ pub async fn space_delete_space(
     let reader = actor_store
         .read(did.clone(), blobstore_factory.blobstore(did.clone()))
         .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
+        .map_err(repo_not_found)?;
     reader
         .space
         .live_space_def(&space_id.uri())

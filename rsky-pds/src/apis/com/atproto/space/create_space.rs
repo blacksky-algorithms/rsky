@@ -5,6 +5,7 @@ use crate::apis::com::atproto::server::PDS_PLC_ROTATION_KEYPAIR;
 use crate::apis::com::atproto::space::host::parse_policy;
 use crate::apis::com::atproto::space::kem::ensure_kem_key_published;
 use crate::apis::com::atproto::space::publish::reconcile_published;
+use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{require_manage, space_def_error, valid_key_part};
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
@@ -64,7 +65,7 @@ pub async fn space_create_space(
     let reader = actor_store
         .read(did.clone(), blobstore_factory.blobstore(did.clone()))
         .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
+        .map_err(repo_not_found)?;
     reader
         .space
         .create_space_def(def)

@@ -2,6 +2,7 @@ use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::host::local_space_def;
 use crate::apis::com::atproto::space::publish::MANAGED_COLLECTIONS;
+use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{
     notify_after_write, parse_space_uri, require_repo_matches_subject, space_error,
 };
@@ -44,7 +45,7 @@ pub async fn space_clear_records(
     let transactor = actor_store
         .transact(did.clone(), blobstore_factory.blobstore(did.clone()))
         .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
+        .map_err(repo_not_found)?;
     // In the authority's own repo the published policy and member records
     // are kept, and keeping them takes no grant.
     let keep: &[&str] = if did == space_id.authority {

@@ -100,6 +100,13 @@ pub fn parse_space_uri(space: &str) -> Result<SpaceId, ApiError> {
         .map_err(|_| ApiError::InvalidRequest(format!("invalid space uri: {space}")))
 }
 
+/// The refusal for an account whose actor store cannot be opened. A route's
+/// own caller always has one, so this is a named function rather than a
+/// closure at each call site.
+pub fn repo_not_found(error: anyhow::Error) -> ApiError {
+    ApiError::BadRequest("RepoNotFound".to_string(), error.to_string())
+}
+
 pub fn space_error(error: anyhow::Error) -> ApiError {
     match error.downcast_ref::<SpaceStoreError>() {
         Some(SpaceStoreError::SpaceNotFound(_)) => {
@@ -220,14 +227,14 @@ pub async fn open_local_repo(
 ) -> Result<ActorStoreReader, ApiError> {
     assert_repo_availability(did, is_user_or_admin, account_manager)
         .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
+        .map_err(repo_not_found)?;
     let reader = actor_store
         .read(
             did.to_string(),
             blobstore_factory.blobstore(did.to_string()),
         )
         .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
+        .map_err(repo_not_found)?;
     Ok(reader)
 }
 
@@ -282,7 +289,7 @@ pub async fn apply_space_writes(
             blobstore_factory.blobstore(did.to_string()),
         )
         .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
+        .map_err(repo_not_found)?;
     let blob_refs: Vec<(String, String)> = writes
         .iter()
         .flat_map(|write| match write {
@@ -743,6 +750,15 @@ pub fn valid_key_part(part: &str, max_len: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unopenable_store_is_repo_not_found() {
+        assert!(matches!(
+            repo_not_found(anyhow::anyhow!("no store for did:plc:gone")),
+            ApiError::BadRequest(name, message)
+                if name == "RepoNotFound" && message == "no store for did:plc:gone"
+        ));
+    }
 
     #[test]
     fn repo_must_be_the_authenticated_subject() {

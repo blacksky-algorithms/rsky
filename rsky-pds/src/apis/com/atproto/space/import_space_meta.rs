@@ -2,6 +2,7 @@ use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::{ImportedWriter, SpaceDefRow, SpacePolicy};
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::host::parse_policy;
+use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{
     parse_space_uri, read_archive, require_manage, space_def_error,
 };
@@ -133,7 +134,7 @@ pub async fn space_import_space_meta(
     let transactor = actor_store
         .transact(did.clone(), blobstore_factory.blobstore(did.clone()))
         .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
+        .map_err(repo_not_found)?;
     transactor
         .space
         .import_meta(

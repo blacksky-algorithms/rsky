@@ -10,6 +10,7 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::{MemberRow, SpacePolicy, SpaceStore, SpaceWrite};
 use crate::actor_store::ActorStore;
+use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{apply_space_writes, space_def_error};
 use crate::apis::ApiError;
 use crate::config::ServerConfig;
@@ -316,7 +317,7 @@ pub async fn publish_members(
             blobstore_factory.blobstore(authority_did.to_string()),
         )
         .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
+        .map_err(repo_not_found)?;
     let mut writes = Vec::with_capacity(members.len());
     for (member, read, write) in members {
         writes.push(
@@ -363,7 +364,7 @@ pub async fn unpublish_members(
             blobstore_factory.blobstore(authority_did.to_string()),
         )
         .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
+        .map_err(repo_not_found)?;
     let mut writes = Vec::new();
     for member in members {
         let rkey = member_record_key(member);

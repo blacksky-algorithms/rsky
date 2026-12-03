@@ -2,6 +2,7 @@ use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::{blob_cids_in_record, oplog_window, ImportedRecord};
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::publish::{published_creates, MANAGED_COLLECTIONS};
+use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{
     parse_space_uri, read_archive, require_repo_matches_subject, space_error,
 };
@@ -180,7 +181,7 @@ pub async fn space_import_repo(
     let transactor = actor_store
         .transact(did.clone(), blobstore_factory.blobstore(did.clone()))
         .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
+        .map_err(repo_not_found)?;
     let published = if space_id.authority == did {
         // The space itself must exist (importSpaceMeta runs first, spec
         // §Account migration) and not be deleted: deleteSpace keeps the
