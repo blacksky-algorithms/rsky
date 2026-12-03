@@ -5387,3 +5387,54 @@ async fn member_list_and_write_notice_refusals() {
     .await;
     assert_eq!(status, Status::Forbidden, "{body}");
 }
+
+/// A write by an account on the authority's host joins the space's writer
+/// set only when the policy admits it: not into the authority's personal
+/// space, and not into a space the authority never created.
+#[tokio::test]
+async fn a_local_write_the_policy_does_not_admit_is_not_tracked() {
+    let s = setup().await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": "mine", "policy": {"$type": "com.atproto.personalspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let actor_store = s.client.rocket().state::<ActorStore>().unwrap();
+    let authority = actor_store
+        .read(
+            AUTHOR_DID.to_string(),
+            s.client
+                .rocket()
+                .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+                .unwrap()
+                .blobstore(AUTHOR_DID.to_string()),
+        )
+        .await
+        .unwrap();
+    for skey in ["mine", "nevercreated"] {
+        let space = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/{skey}");
+        let (status, body) = post_json(
+            &s.client,
+            "/xrpc/com.atproto.space.createRecord",
+            &s.member_token,
+            json!({"space": space, "repo": MEMBER_DID, "collection": COLLECTION, "rkey": "3kuninvited", "record": {"text": "uninvited"}}),
+        )
+        .await;
+        // The member's own host keeps its repo; whether it is tracked is
+        // the authority's call.
+        assert_eq!(status, Status::Ok, "{skey}: {body}");
+        actor_store.background_queue.process_all().await;
+        let writers = authority
+            .space
+            .list_writers(&space, 100, None)
+            .await
+            .unwrap();
+        assert!(
+            writers.iter().all(|w| w.did != MEMBER_DID),
+            "{skey}: {writers:?}"
+        );
+    }
+}

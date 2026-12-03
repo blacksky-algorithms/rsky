@@ -61,8 +61,8 @@ impl SpaceUpdate {
 
 /// Notices are best effort: a store fault is logged, and the notice it
 /// would have produced is skipped.
-fn warn_store_fault(error: &anyhow::Error) {
-    tracing::warn!(%error, "space update notice skipped on a store fault");
+pub(crate) fn warn_store_fault(error: &anyhow::Error) {
+    tracing::warn!(%error, "write notice step skipped on a store fault");
 }
 
 fn active(registration: &SyncRegistration) -> bool {

@@ -337,6 +337,29 @@ pub async fn apply_space_writes(
     Ok(commit)
 }
 
+/// The policy of a space whose authority is hosted here.
+async fn local_space_policy(
+    actor_store: &State<ActorStore>,
+    blobstore_factory: &State<BlobstoreFactory>,
+    server_config: &State<ServerConfig>,
+    space: &SpaceId,
+) -> Result<rsky_space_host::policy::Policy, ApiError> {
+    let (def, space_store, keypair) =
+        host::local_space_def(actor_store, blobstore_factory, space).await?;
+    let signer = rsky_space_host::signing::Signer::from_secret(
+        secp256k1::SecretKey::from_slice(&keypair.secret_bytes())
+            .expect("actor key is a valid secret"),
+    );
+    host::def_policy(
+        &def,
+        &space_store,
+        signer,
+        &space.authority,
+        &server_config.identity.plc_url,
+    )
+    .await
+}
+
 /// Whether the space's policy authorizes `did` to write, as the authority
 /// decides it for a remote writer's `notifyWrite`. Fails closed: a space that
 /// cannot be loaded, or a managing app that cannot be asked, authorizes no one.
@@ -347,23 +370,7 @@ async fn writer_authorized(
     space: &SpaceId,
     did: &str,
 ) -> bool {
-    let Ok((def, space_store, keypair)) =
-        host::local_space_def(actor_store, blobstore_factory, space).await
-    else {
-        return false;
-    };
-    let signer = rsky_space_host::signing::Signer::from_secret(
-        secp256k1::SecretKey::from_slice(&keypair.secret_bytes())
-            .expect("actor key is a valid secret"),
-    );
-    let Ok(policy) = host::def_policy(
-        &def,
-        &space_store,
-        signer,
-        &space.authority,
-        &server_config.identity.plc_url,
-    )
-    .await
+    let Ok(policy) = local_space_policy(actor_store, blobstore_factory, server_config, space).await
     else {
         return false;
     };
@@ -423,7 +430,7 @@ pub async fn notify_after_write(
                     || writer_authorized(actor_store, blobstore_factory, server_config, space, did)
                         .await;
                 if authorized {
-                    match authority_reader
+                    advance = authority_reader
                         .space
                         .upsert_writer(
                             &space.uri(),
@@ -432,10 +439,9 @@ pub async fn notify_after_write(
                             Some(hex::encode(commit.hash)),
                         )
                         .await
-                    {
-                        Ok(update) => advance = update,
-                        Err(error) => tracing::warn!(%error, "failed to update writer set"),
-                    }
+                        .inspect_err(space_update::warn_store_fault)
+                        .ok()
+                        .flatten();
                     if let Some(advance) = &advance {
                         space_update::notify_registered_syncers(
                             &authority_reader.space,
@@ -450,14 +456,14 @@ pub async fn notify_after_write(
                         )
                         .await;
                     }
-                    match authority_reader
-                        .space
-                        .host_notify_endpoints(&space.uri(), &now)
-                        .await
-                    {
-                        Ok(host_endpoints) => host_subscribers.extend(host_endpoints),
-                        Err(error) => tracing::warn!(%error, "failed to load host registrations"),
-                    }
+                    host_subscribers.extend(
+                        authority_reader
+                            .space
+                            .host_notify_endpoints(&space.uri(), &now)
+                            .await
+                            .inspect_err(space_update::warn_store_fault)
+                            .unwrap_or_default(),
+                    );
                 } else {
                     tracing::debug!(space = %space.uri(), %did, "write by an unauthorized writer not tracked");
                 }
