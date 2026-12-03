@@ -18,7 +18,8 @@ use rocket::http::Header;
 use rocket::response::{self, Responder, Response};
 use rocket::{Request, State};
 use rsky_space::car::repo_car_bytes;
-use rsky_space::star::encode_repo_star;
+use rsky_space::space_id::UriForm;
+use rsky_space::star::{encode_repo_star, StarFraming};
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
@@ -173,8 +174,21 @@ pub async fn space_get_repo(
             .into_iter()
             .map(|row| (format!("{}/{}", row.collection, row.rkey), row.value))
             .collect();
-        let star = encode_repo_star(&space_id.uri(), &repo, &rev, &hash, records)
-            .map_err(internal_error("star serialization failed"))?;
+        // A caller naming the space in the 0016 beta form gets the beta's
+        // framed archive; an alpha caller gets the STAR-lite it reads.
+        let framing = match space_id.form {
+            UriForm::Beta => StarFraming::Framed,
+            UriForm::Alpha => StarFraming::Unframed,
+        };
+        let star = encode_repo_star(
+            framing,
+            &space_id.display_uri(),
+            &repo,
+            &rev,
+            &hash,
+            records,
+        )
+        .map_err(internal_error("star serialization failed"))?;
         CarResponder::with_content_type(star, STAR_CONTENT_TYPE)
     };
 

@@ -308,19 +308,45 @@ impl Drisl {
     }
 }
 
-/// Serialize a STAR archive. `pairs` must already be in strict lexicographic
-/// order of key bytes with no duplicates (callers sort).
+/// Which STAR form to write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarFraming {
+    /// The alpha's STAR-lite: pairs back to back, no end byte.
+    Unframed,
+    /// The 0016 beta's (and dasl.ing's) STAR: `0x01` before each pair, `0x00`
+    /// at the end.
+    Framed,
+}
+
+/// Serialize an unframed STAR archive. `pairs` must already be in strict
+/// lexicographic order of key bytes with no duplicates (callers sort).
 pub fn encode_star(metadata: &Drisl, pairs: &[(String, Vec<u8>)]) -> Vec<u8> {
+    encode_star_as(StarFraming::Unframed, metadata, pairs)
+}
+
+/// Serialize a STAR archive in `framing`. `pairs` must already be in strict
+/// lexicographic order of key bytes with no duplicates (callers sort).
+pub fn encode_star_as(
+    framing: StarFraming,
+    metadata: &Drisl,
+    pairs: &[(String, Vec<u8>)],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     out.extend(STAR_MAGIC);
     let meta = metadata.encode_to_vec();
     write_varint(meta.len() as u64, &mut out);
     out.extend(meta);
     for (key, value) in pairs {
+        if framing == StarFraming::Framed {
+            out.push(PAIR_MARKER);
+        }
         write_varint(key.len() as u64, &mut out);
         out.extend(key.as_bytes());
         write_varint(value.len() as u64, &mut out);
         out.extend(value);
+    }
+    if framing == StarFraming::Framed {
+        out.push(END_MARKER);
     }
     out
 }
@@ -337,7 +363,11 @@ pub fn encode_star(metadata: &Drisl, pairs: &[(String, Vec<u8>)]) -> Vec<u8> {
 /// `records` are sorted here: the profile requires strict byte order of the
 /// keys, and a reader rejects the whole archive otherwise. A duplicate key is
 /// an error rather than something to choose between.
+///
+/// `framing` and the form `space` is written in go together: the 0016 beta's
+/// archive is framed and names the space `at:space/`, the alpha's is not.
 pub fn encode_repo_star(
+    framing: StarFraming,
     space: &str,
     repo: &str,
     rev: &str,
@@ -359,7 +389,7 @@ pub fn encode_repo_star(
         ("rev".to_string(), Drisl::Str(rev.to_string())),
         ("data".to_string(), Drisl::Bytes(data.to_vec())),
     ]);
-    Ok(encode_star(&metadata, &records))
+    Ok(encode_star_as(framing, &metadata, &records))
 }
 
 /// The commit format version a repo archive's metadata carries.
@@ -493,7 +523,15 @@ mod tests {
             ("com.example.post/3kb".to_string(), vec![0xa0]),
             ("com.example.post/3ka".to_string(), vec![0xf6]),
         ];
-        let bytes = encode_repo_star(space, "did:plc:b", "3kabc", &data, records).unwrap();
+        let bytes = encode_repo_star(
+            StarFraming::Unframed,
+            space,
+            "did:plc:b",
+            "3kabc",
+            &data,
+            records,
+        )
+        .unwrap();
         assert_eq!(&bytes[..4], &STAR_MAGIC);
         let archive = decode_star(&bytes).unwrap();
         assert_eq!(
@@ -534,6 +572,7 @@ mod tests {
             ("com.example.post/3ka".to_string(), vec![0xf6]),
         ];
         assert!(encode_repo_star(
+            StarFraming::Unframed,
             "at://did:plc:a/space/c.e.f/x",
             "did:plc:b",
             "3k",

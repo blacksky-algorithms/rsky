@@ -1323,7 +1323,6 @@ fn byte_after_star_metadata(bytes: &[u8]) -> Option<u8> {
 /// (proposal §Repo serialization). Given the alpha form it answers as
 /// before, unframed with at:// metadata, so alpha syncers keep working.
 #[tokio::test]
-#[ignore = "beta: getRepo answers only the unframed STAR-lite"]
 async fn get_repo_answers_the_beta_star_to_a_beta_request() {
     use rsky_space::star::{decode_star, Drisl};
     let s = setup().await;
