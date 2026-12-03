@@ -1,7 +1,7 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::memberspace::require_memberspace;
-use crate::apis::com::atproto::space::publish::unpublish_member;
+use crate::apis::com::atproto::memberspace::{index_membership, require_memberspace};
+use crate::apis::com::atproto::space::publish::unpublish_members;
 use crate::apis::com::atproto::space::{parse_space_uri, require_manage, space_def_error};
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
@@ -52,24 +52,15 @@ pub async fn memberspace_remove_member(
     )
     .await
     .map_err(space_def_error)?;
-    unpublish_member(
+    unpublish_members(
         actor_store,
         blobstore_factory,
         server_config,
         &did,
         &space_id,
-        &member,
+        std::slice::from_ref(&member),
     )
     .await?;
-    if actor_store.exists(&member).await.unwrap_or(false) {
-        if let Ok(member_reader) = actor_store
-            .read(member.clone(), blobstore_factory.blobstore(member.clone()))
-            .await
-        {
-            if let Err(error) = member_reader.space.remove_joined(&space_id.uri()).await {
-                tracing::warn!(%error, "failed to unindex membership on the member's store");
-            }
-        }
-    }
+    index_membership(actor_store, blobstore_factory, &space_id, &member, false).await;
     Ok(())
 }

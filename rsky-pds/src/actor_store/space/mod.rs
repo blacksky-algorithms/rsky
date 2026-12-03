@@ -913,6 +913,46 @@ impl SpaceStore {
             .await
     }
 
+    /// `putMembers`: [`SpaceStore::put_member`] for each entry, in one
+    /// transaction, so a failure partway leaves the list as it was.
+    pub async fn put_members(
+        &self,
+        space_uri: &str,
+        members: Vec<(String, bool, bool)>,
+    ) -> Result<()> {
+        let space_uri = space_uri.to_string();
+        self.db
+            .tx(move |tx| {
+                for (did, read, write) in &members {
+                    put_member_row(tx, &space_uri, did, *read, *write)?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// `removeMembers`: drop each DID from the member list in one
+    /// transaction, giving the ones that were members. A DID that is not a
+    /// member is ignored.
+    pub async fn remove_members(&self, space_uri: &str, dids: Vec<String>) -> Result<Vec<String>> {
+        let space_uri = space_uri.to_string();
+        self.db
+            .tx(move |tx| {
+                let mut removed = Vec::new();
+                for did in &dids {
+                    let n = tx.execute(
+                        "DELETE FROM space_member WHERE space_uri = ?1 AND did = ?2",
+                        params![space_uri, did],
+                    )?;
+                    if n > 0 {
+                        removed.push(did.clone());
+                    }
+                }
+                Ok(removed)
+            })
+            .await
+    }
+
     /// A member's `read`/`write` booleans, `None` for a non-member.
     pub async fn member_access(&self, space_uri: &str, did: &str) -> Result<Option<(bool, bool)>> {
         self.ensure_json_policies().await?;

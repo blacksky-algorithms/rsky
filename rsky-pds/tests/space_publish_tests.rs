@@ -156,13 +156,10 @@ async fn update_space_publishes_and_unpublishes_existing_members() {
 /// The 0016 beta's putMembers publishes every member it puts, and
 /// removeMembers takes their records down (spec §Publishing to readers).
 #[tokio::test]
-#[ignore = "beta: putMembers and removeMembers"]
 async fn put_members_and_remove_members_keep_the_published_records_in_sync() {
     const OTHER: &str = "did:plc:realmemberbbbbbbbbbbbbbb";
-    let (_dir, client, token) = setup(
-        json!({"$type": "com.atproto.memberspace.policy", "publishMembers": true}),
-    )
-    .await;
+    let (_dir, client, token) =
+        setup(json!({"$type": "com.atproto.memberspace.policy", "publishMembers": true})).await;
     let (status, body) = post_json(
         &client,
         "/xrpc/com.atproto.memberspace.putMembers",

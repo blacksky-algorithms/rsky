@@ -46,6 +46,21 @@ pub struct RemoveMemberInput {
     pub did: String,
 }
 
+/// `putMembers` (0016 beta): add members or change their access in one
+/// call. Each entry's `memberRev`/`addedAt` are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutMembersInput {
+    pub space: String,
+    pub members: Vec<Member>,
+}
+
+/// `removeMembers` (0016 beta): DIDs that are not members are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveMembersInput {
+    pub space: String,
+    pub dids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListMembersParams {
     pub space: String,

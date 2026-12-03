@@ -1,7 +1,7 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::memberspace::require_memberspace;
-use crate::apis::com::atproto::space::publish::publish_member;
+use crate::apis::com::atproto::memberspace::{index_membership, require_memberspace};
+use crate::apis::com::atproto::space::publish::publish_members;
 use crate::apis::com::atproto::space::{parse_space_uri, require_manage, space_def_error};
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
@@ -54,16 +54,14 @@ pub async fn memberspace_put_member(
         .put_member(&space_id.uri(), &member, read, write)
         .await
         .map_err(space_def_error)?;
-    publish_member(
+    publish_members(
         actor_store,
         blobstore_factory,
         server_config,
         &did,
         &space_id,
         &def.policy,
-        &member,
-        read,
-        write,
+        &[(member.clone(), read, write)],
     )
     .await?;
     if !write {
@@ -75,19 +73,6 @@ pub async fn memberspace_put_member(
         .await
         .map_err(space_def_error)?;
     }
-    // A membership must be discoverable through the member's own listSpaces
-    // before their first write creates a repo row. Only a local member's
-    // store can be written from here; a remote member's PDS learns through
-    // its own flows.
-    if actor_store.exists(&member).await.unwrap_or(false) {
-        if let Ok(member_reader) = actor_store
-            .read(member.clone(), blobstore_factory.blobstore(member.clone()))
-            .await
-        {
-            if let Err(error) = member_reader.space.record_joined(&space_id).await {
-                tracing::warn!(%error, "failed to index membership on the member's store");
-            }
-        }
-    }
+    index_membership(actor_store, blobstore_factory, &space_id, &member, true).await;
     Ok(())
 }

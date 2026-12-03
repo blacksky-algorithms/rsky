@@ -2070,7 +2070,6 @@ async fn the_writer_set_lists_writes_and_sequenced_removals() {
 /// listWriters gives a `repoRemoved` for it. Both take the beta `at:space/`
 /// form, cap the list at 100, and answer PolicyMismatch outside a memberspace.
 #[tokio::test]
-#[ignore = "beta: putMembers and removeMembers"]
 async fn put_members_and_remove_members_change_the_member_list_in_one_call() {
     let s = setup().await;
     let credential = mint_credential(&s).await;

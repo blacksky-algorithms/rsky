@@ -296,18 +296,16 @@ pub async fn reconcile_published(
     })
 }
 
-/// `putMember` keeps a published member record in sync.
-#[allow(clippy::too_many_arguments)]
-pub async fn publish_member(
+/// `putMember`/`putMembers` keep the published member records in sync, all
+/// of a call's records in one commit.
+pub async fn publish_members(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
     authority_did: &str,
     space: &SpaceId,
     policy: &SpacePolicy,
-    member: &str,
-    read: bool,
-    write: bool,
+    members: &[(String, bool, bool)],
 ) -> Result<(), ApiError> {
     if !publish_members_flag(policy) {
         return Ok(());
@@ -319,40 +317,45 @@ pub async fn publish_member(
         )
         .await
         .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
-    let write = upsert(
-        &authority.space,
-        &space.uri(),
-        MEMBER_COLLECTION,
-        member_record_key(member),
-        member_record(read, write),
-    )
-    .await?;
+    let mut writes = Vec::with_capacity(members.len());
+    for (member, read, write) in members {
+        writes.push(
+            upsert(
+                &authority.space,
+                &space.uri(),
+                MEMBER_COLLECTION,
+                member_record_key(member),
+                member_record(*read, *write),
+            )
+            .await?,
+        );
+    }
     apply_published(
         actor_store,
         blobstore_factory,
         server_config,
         authority_did,
         space,
-        vec![write],
+        writes,
     )
     .await
     .map_err(|error| {
-        tracing::warn!(%error, "failed to publish member record");
+        tracing::warn!(%error, "failed to publish member records");
         error
     })
 }
 
-/// `removeMember` drops a published member record.
-#[allow(clippy::too_many_arguments)]
-pub async fn unpublish_member(
+/// `removeMember`/`removeMembers` drop the published member records, in one
+/// commit.
+pub async fn unpublish_members(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
     authority_did: &str,
     space: &SpaceId,
-    member: &str,
+    members: &[String],
 ) -> Result<(), ApiError> {
-    // The record only exists if the space publishes members; look before
+    // A record only exists if the space publishes members; look before
     // deleting so un-published removals are a no-op.
     let space_store = actor_store
         .read(
@@ -361,15 +364,22 @@ pub async fn unpublish_member(
         )
         .await
         .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
-    let rkey = member_record_key(member);
-    if space_store
-        .space
-        .get_record(&space.uri(), MEMBER_COLLECTION, &rkey)
-        .await
-        .map_err(space_def_error)?
-        .is_none()
-    {
-        return Ok(());
+    let mut writes = Vec::new();
+    for member in members {
+        let rkey = member_record_key(member);
+        if space_store
+            .space
+            .get_record(&space.uri(), MEMBER_COLLECTION, &rkey)
+            .await
+            .map_err(space_def_error)?
+            .is_some()
+        {
+            writes.push(SpaceWrite::Delete {
+                collection: MEMBER_COLLECTION.to_string(),
+                rkey,
+                swap_cid: None,
+            });
+        }
     }
     apply_published(
         actor_store,
@@ -377,15 +387,11 @@ pub async fn unpublish_member(
         server_config,
         authority_did,
         space,
-        vec![SpaceWrite::Delete {
-            collection: MEMBER_COLLECTION.to_string(),
-            rkey,
-            swap_cid: None,
-        }],
+        writes,
     )
     .await
     .map_err(|error| {
-        tracing::warn!(%error, "failed to unpublish member record");
+        tracing::warn!(%error, "failed to unpublish member records");
         error
     })
 }

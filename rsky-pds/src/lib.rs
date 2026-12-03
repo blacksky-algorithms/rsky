@@ -876,7 +876,9 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
                 com::atproto::server::reserve_signing_key::reserve_signing_key,
                 com::atproto::memberspace::list_members::memberspace_list_members,
                 com::atproto::memberspace::put_member::memberspace_put_member,
+                com::atproto::memberspace::put_members::memberspace_put_members,
                 com::atproto::memberspace::remove_member::memberspace_remove_member,
+                com::atproto::memberspace::remove_members::memberspace_remove_members,
                 // Legacy simplespace endpoints (backward compatibility - 6 endpoints)
                 // NOTE: getSpace NOT included - didn't exist in old API
                 // NOTE: checkUserAccess NOT included - served by managing apps
