@@ -158,8 +158,11 @@ pub async fn notify_registered_syncers(
                     .await
                     .inspect_err(warn_store_fault);
             }
-            (_, true) => spawn_space_update(registration.endpoint, notice, WRITE_NOTICE_BACKOFF),
-            (_, false) => spawn_space_update(registration.endpoint, notice, ONCE),
+            _ => spawn_space_update(
+                registration.endpoint,
+                notice,
+                if reliable { WRITE_NOTICE_BACKOFF } else { ONCE },
+            ),
         }
     }
 }

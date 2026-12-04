@@ -227,6 +227,19 @@ fn has_table(conn: &rusqlite::Connection) -> Result<bool> {
         .is_some())
 }
 
+/// Run a delivery pass every `interval`, for the life of the process.
+pub fn spawn_passes(outbox: NoticeOutbox, interval: Duration) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            let _ = outbox
+                .deliver_due(Utc::now())
+                .await
+                .inspect_err(warn_pass_failed);
+        }
+    });
+}
+
 /// A pass that failed (a store fault) is logged; the next one tries again.
 pub fn warn_pass_failed(error: &anyhow::Error) {
     tracing::warn!(%error, "space notice pass failed");
@@ -271,6 +284,25 @@ mod tests {
             DeliveryPass::default()
         );
         warn_pass_failed(&anyhow::anyhow!("database is locked"));
+    }
+
+    /// The background passes deliver what is due without anyone asking.
+    #[tokio::test]
+    async fn background_passes_take_what_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = NoticeOutbox::new(Db::open(dir.path().join("account.sqlite")).unwrap());
+        outbox
+            .enqueue("http://127.0.0.1:9", serde_json::json!({}), Utc::now())
+            .await
+            .unwrap();
+        spawn_passes(outbox.clone(), Duration::from_millis(10));
+        for _ in 0..100 {
+            if outbox.pending().await.unwrap() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the background passes left the notice pending");
     }
 
     /// An endpoint the outbound transport refuses (dev mode is off here, so
