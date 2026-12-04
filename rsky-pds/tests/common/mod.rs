@@ -33,6 +33,18 @@ pub fn set_published_kem_key(kem_key: Option<String>) {
     *PUBLISHED_KEM_KEY.lock().unwrap() = kem_key;
 }
 
+/// The `#atproto_pds` endpoint the mock directory names for a did, when a
+/// test sets one; otherwise every document names the mock itself, as another
+/// host would be.
+static PDS_ENDPOINTS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+#[allow(dead_code)] // only the space test binary drives this
+pub fn set_pds_endpoint(did: &str, endpoint: &str) {
+    let mut endpoints = PDS_ENDPOINTS.lock().unwrap();
+    endpoints.retain(|(d, _)| d != did);
+    endpoints.push((did.to_string(), endpoint.to_string()));
+}
+
 /// Serves DID documents for any did requested, claiming the handle of the
 /// account created by `create_account`. Keeps DID resolution hermetic.
 fn start_mock_plc_directory() -> u16 {
@@ -134,11 +146,18 @@ fn start_mock_plc_directory() -> u16 {
                         )
                     })
                     .unwrap_or_default();
+                let endpoint = PDS_ENDPOINTS
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(d, _)| *d == did)
+                    .map(|(_, endpoint)| endpoint.clone())
+                    .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
                 format!(
                     "{{\"id\":\"{did}\",\"alsoKnownAs\":[\"at://foo{domain}\"],\
                      \"verificationMethod\":[{verification_methods}],\
                      \"service\":[{{\"id\":\"#atproto_pds\",\"type\":\"AtprotoPersonalDataServer\",\
-                     \"serviceEndpoint\":\"http://127.0.0.1:{port}\"}}]}}"
+                     \"serviceEndpoint\":\"{endpoint}\"}}]}}"
                 )
             };
             let response = format!(

@@ -5926,3 +5926,173 @@ async fn using_spaces_does_not_publish_the_kem_key() {
         "space use made a KEM key"
     );
 }
+
+const MOVED_AUTHORITY: &str = "did:plc:movedauthorityaaaaaaaaaa";
+const STAYED_AUTHORITY: &str = "did:plc:stayedauthorityaaaaaaaaa";
+const HOST_MEMBER: &str = "did:plc:hostmemberbbbbbbbbbbbbbb";
+
+/// An authority and a member both on this host, the authority's memberspace
+/// with the member as a writer, and one write by the member, which the
+/// authority's writer set tracks. Returns the client, the two sessions and
+/// the space.
+async fn local_authority_with_member(
+    authority: &str,
+) -> (tempfile::TempDir, Client, String, String, String) {
+    let (dir, client) = common::get_client().await;
+    let authority_token = create_active_account(&client, authority, "hostauthority").await;
+    let member_token = create_active_account(&client, HOST_MEMBER, "hostmember").await;
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.createSpace",
+        &authority_token,
+        json!({"spaceType": SPACE_TYPE, "skey": "hosted",
+               "policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let space = body["uri"].as_str().unwrap().to_string();
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.memberspace.putMembers",
+        &authority_token,
+        json!({"space": space, "members": [{"did": HOST_MEMBER, "read": true, "write": true}]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    member_write(&client, &member_token, &space, "3kbefore").await;
+    (dir, client, authority_token, member_token, space)
+}
+
+async fn member_write(client: &Client, member_token: &str, space: &str, rkey: &str) {
+    let (status, body) = post_json(
+        client,
+        "/xrpc/com.atproto.space.createRecord",
+        member_token,
+        json!({"space": space, "repo": HOST_MEMBER, "collection": COLLECTION,
+               "rkey": rkey, "record": {"text": rkey}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+}
+
+/// The rev this host's copy of `authority`'s writer set holds for the member.
+async fn tracked_member_rev(client: &Client, authority: &str, space: &str) -> Option<String> {
+    let blobstore = client
+        .rocket()
+        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+        .unwrap();
+    let reader = client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .read(
+            authority.to_string(),
+            blobstore.blobstore(authority.to_string()),
+        )
+        .await
+        .unwrap();
+    reader
+        .space
+        .list_writers(space, 100, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|writer| writer.did == HOST_MEMBER)
+        .map(|writer| writer.rev)
+}
+
+/// The hosts the member's repo has registered to tell of its writes in the
+/// space, once at least `count` are there or five seconds have passed.
+async fn member_registrations(client: &Client, space: &str, count: usize) -> Vec<String> {
+    let blobstore = client
+        .rocket()
+        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+        .unwrap();
+    let reader = client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .read(
+            HOST_MEMBER.to_string(),
+            blobstore.blobstore(HOST_MEMBER.to_string()),
+        )
+        .await
+        .unwrap();
+    let mut endpoints = Vec::new();
+    for _ in 0..50 {
+        endpoints = reader
+            .space
+            .repo_notify_endpoints(space, &rsky_common::now())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|subscriber| subscriber.endpoint)
+            .collect();
+        if endpoints.len() >= count {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    endpoints
+}
+
+async fn deactivate(client: &Client, token: &str) {
+    let (status, body) = post_json(
+        client,
+        "/xrpc/com.atproto.server.deactivateAccount",
+        token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+}
+
+/// An authority that moved to another host leaves its store here, deactivated,
+/// while its DID document names the new host. A member here writing in its
+/// space afterwards is a member writing in a remote space: this host's stale
+/// copy of the writer set is left alone, and the member's repo registers the
+/// authority's new host, from the DID document, to send it the write notice.
+#[tokio::test]
+#[ignore = "bug: a member's write updates the stale copy of an authority that moved to another host"]
+async fn a_member_write_goes_to_the_host_an_authority_moved_to() {
+    let (_dir, client, authority_token, member_token, space) =
+        local_authority_with_member(MOVED_AUTHORITY).await;
+    let before = tracked_member_rev(&client, MOVED_AUTHORITY, &space).await;
+    assert!(before.is_some(), "the first write was not tracked");
+    // Moves away: deactivated here, and the mock directory's document for it
+    // names another host (the mock itself).
+    deactivate(&client, &authority_token).await;
+
+    member_write(&client, &member_token, &space, "3kafter").await;
+
+    let registered = member_registrations(&client, &space, 1).await;
+    assert_eq!(
+        tracked_member_rev(&client, MOVED_AUTHORITY, &space).await,
+        before,
+        "the stale copy here tracked the write"
+    );
+    assert!(
+        registered
+            .iter()
+            .any(|endpoint| endpoint.starts_with("http://127.0.0.1:")),
+        "the authority's new host was not registered: {registered:?}"
+    );
+}
+
+/// A deactivated authority whose DID document still names this host has not
+/// moved; its space stays here, and a member's write is tracked in place as
+/// before, with no registration elsewhere.
+#[tokio::test]
+async fn a_member_write_stays_with_a_deactivated_authority_still_hosted_here() {
+    let (_dir, client, authority_token, member_token, space) =
+        local_authority_with_member(STAYED_AUTHORITY).await;
+    common::set_pds_endpoint(STAYED_AUTHORITY, &public_url(&client));
+    let before = tracked_member_rev(&client, STAYED_AUTHORITY, &space).await;
+    deactivate(&client, &authority_token).await;
+
+    member_write(&client, &member_token, &space, "3kafter").await;
+
+    let after = tracked_member_rev(&client, STAYED_AUTHORITY, &space).await;
+    assert!(after.is_some() && after > before, "{before:?} -> {after:?}");
+    assert!(member_registrations(&client, &space, 1).await.is_empty());
+}
