@@ -1715,6 +1715,76 @@ mod indexer_tests {
         assert_eq!(queue_len, 5);
     }
 
+    #[test]
+    fn seeding_the_live_queue_recovers_jobs_behind_the_read_cursor() {
+        let dir = TempDir::with_prefix("wintermute_test_").unwrap();
+        let db_path = dir.path().join("test_db");
+        let job = |uri: &str, action: WriteAction| crate::types::IndexJob {
+            uri: uri.to_owned(),
+            cid: "bafytest".to_owned(),
+            action,
+            record: None,
+            indexed_at: "2024-01-01T00:00:00Z".to_owned(),
+            rev: "test".to_owned(),
+            provenance: None,
+        };
+        let storage = Storage::new(Some(db_path.clone())).unwrap();
+        for i in 0..6 {
+            let uri = format!("at://did:plc:a/app.bsky.feed.post/r{i}");
+            storage
+                .enqueue_firehose_live(&job(&uri, WriteAction::Create))
+                .unwrap();
+        }
+        assert_eq!(storage.dequeue_firehose_live_batch(10).unwrap().len(), 6);
+        let behind = [
+            (
+                "at://did:plc:a/app.bsky.feed.post/late",
+                WriteAction::Create,
+            ),
+            (
+                "at://did:plc:a/app.bsky.actor.profile/self",
+                WriteAction::Update,
+            ),
+            (
+                "at://did:plc:b/app.bsky.feed.like/late",
+                WriteAction::Create,
+            ),
+            (
+                "at://did:plc:a/app.bsky.feed.post/gone",
+                WriteAction::Delete,
+            ),
+            ("at://did:plc:c", WriteAction::Commit),
+            ("not a uri", WriteAction::Create),
+        ];
+        for (seq, (uri, action)) in (0u64..).zip(behind) {
+            storage.insert_live_job_at(seq, &job(uri, action));
+        }
+        storage.persist().unwrap();
+        drop(storage);
+
+        let storage = Storage::new(Some(db_path)).unwrap();
+        IndexerManager::seed_live_queue(&storage);
+
+        assert!(storage.live_jobs_behind_open_cursor().unwrap().is_empty());
+        assert_eq!(storage.firehose_live_len().unwrap(), 1);
+        let requeued = storage.dequeue_firehose_live_batch(10).unwrap();
+        assert_eq!(requeued.len(), 1);
+        assert_eq!(requeued[0].1.uri, "at://did:plc:a/app.bsky.feed.post/gone");
+        assert!(matches!(requeued[0].1.action, WriteAction::Delete));
+
+        let mut refetched = Vec::new();
+        while let Some((_, refetch)) = storage.dequeue_backfill().unwrap() {
+            assert!(refetch.priority);
+            refetched.push(refetch.did);
+        }
+        refetched.sort();
+        assert_eq!(refetched, ["did:plc:a", "did:plc:b"]);
+
+        IndexerManager::seed_live_queue(&storage);
+        assert_eq!(storage.firehose_live_len().unwrap(), 0);
+        assert!(storage.dequeue_backfill().unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn test_dequeue_prioritized_jobs_empty_queues() {
         let (storage, _dir) = setup_test_storage();
