@@ -8234,7 +8234,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-daemon"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "async-trait",
  "axum 0.7.9",
@@ -8443,7 +8443,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-pds"
-version = "1.15.4"
+version = "1.16.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -8672,7 +8672,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-space"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
