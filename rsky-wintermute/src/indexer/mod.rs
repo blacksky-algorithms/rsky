@@ -375,7 +375,7 @@ impl IndexerManager {
         // The gauges stay current via inc/sub in enqueue/dequeue.
         let metrics_storage = Arc::clone(&self.storage);
         drop(tokio::task::spawn_blocking(move || {
-            Self::update_queue_metrics_for(&metrics_storage);
+            Self::seed_live_queue(&metrics_storage);
         }));
 
         // The dequeue walks and removes thousands of Fjall entries per batch;
@@ -856,6 +856,13 @@ impl IndexerManager {
     #[cfg(test)]
     fn update_queue_metrics(&self) {
         Self::update_queue_metrics_for(&self.storage);
+    }
+
+    fn seed_live_queue(storage: &Storage) {
+        if let Err(e) = storage.requeue_live_jobs_behind_open_cursor() {
+            tracing::error!("requeue of live jobs behind the read cursor failed: {e}");
+        }
+        Self::update_queue_metrics_for(storage);
     }
 
     fn update_queue_metrics_for(storage: &Storage) {

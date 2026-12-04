@@ -11,7 +11,7 @@ use heed::{Database as HeedDatabase, Env, EnvOpenOptions};
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// LMDB max map size: 4TB for `firehose_backfill` queue.
 /// Tests use 1GB: repeated 4TB reservations exhaust macOS address space.
@@ -41,7 +41,10 @@ pub struct Storage {
     // (wrapping when exhausted) avoids re-walking them every batch.
     firehose_live_cursor: std::sync::Mutex<Option<Vec<u8>>>,
     firehose_live_seq_cursor: std::sync::Mutex<Option<Vec<u8>>>,
-    live_seq_next: AtomicU64,
+    // Held across the insert: the read cursor only moves forward, so a key
+    // must never become visible after a higher one.
+    live_seq_next: std::sync::Mutex<u64>,
+    live_seq_cursor_at_open: Option<Vec<u8>>,
     legacy_live_drained: AtomicBool,
     live_notify: tokio::sync::Notify,
 }
@@ -190,8 +193,9 @@ impl Storage {
             lmdb_env,
             firehose_backfill_db,
             firehose_live_cursor: std::sync::Mutex::new(None),
-            firehose_live_seq_cursor: std::sync::Mutex::new(seq_read_cursor),
-            live_seq_next: AtomicU64::new(live_seq_start),
+            firehose_live_seq_cursor: std::sync::Mutex::new(seq_read_cursor.clone()),
+            live_seq_next: std::sync::Mutex::new(live_seq_start),
+            live_seq_cursor_at_open: seq_read_cursor,
             legacy_live_drained: AtomicBool::new(legacy_drained),
             live_notify: tokio::sync::Notify::new(),
         })
@@ -333,12 +337,51 @@ impl Storage {
         let mut value = Vec::new();
         ciborium::into_writer(job, &mut value)
             .map_err(|e| WintermuteError::Serialization(format!("failed to serialize job: {e}")))?;
-        let seq = self.live_seq_next.fetch_add(1, Ordering::Relaxed);
-        self.firehose_live_seq
-            .insert(seq.to_be_bytes(), value.as_slice())?;
+        self.insert_live_seq(&value)
+    }
+
+    fn insert_live_seq(&self, value: &[u8]) -> Result<(), WintermuteError> {
+        let mut next = self
+            .live_seq_next
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.firehose_live_seq.insert(next.to_be_bytes(), value)?;
+        *next += 1;
+        drop(next);
         crate::metrics::INGESTER_FIREHOSE_LIVE_LENGTH.inc();
         self.live_notify.notify_one();
         Ok(())
+    }
+
+    /// Move every job still stored at or before the read cursor this process
+    /// opened with to the tail of the queue. The forward scan never looks
+    /// there, and the reader only touches keys after that cursor, so this can
+    /// run beside it. Returns the number of jobs moved.
+    pub fn requeue_live_jobs_behind_open_cursor(&self) -> Result<usize, WintermuteError> {
+        let Some(cursor) = self.live_seq_cursor_at_open.as_deref() else {
+            return Ok(0);
+        };
+        let stranded = self
+            .firehose_live_seq
+            .range(..=cursor)
+            .collect::<Result<Vec<_>, _>>()?;
+        for (key, value) in &stranded {
+            let uri = ciborium::from_reader::<IndexJob, _>(value.as_ref())
+                .map_or_else(|e| format!("undeserializable: {e}"), |job| job.uri);
+            self.insert_live_seq(value)?;
+            self.firehose_live_seq.remove(key.as_ref())?;
+            tracing::warn!(%uri, "requeued live job found behind the read cursor");
+        }
+        Ok(stranded.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_live_job_at(&self, seq: u64, job: &IndexJob) {
+        let mut value = Vec::new();
+        ciborium::into_writer(job, &mut value).unwrap();
+        self.firehose_live_seq
+            .insert(seq.to_be_bytes(), value.as_slice())
+            .unwrap();
     }
 
     /// Block until an enqueue signals the live queue, or `timeout` elapses.
@@ -1015,7 +1058,10 @@ impl Storage {
             .map_or(None, |c| c.clone())
             .and_then(|k| <[u8; 8]>::try_from(k.as_slice()).ok())
             .map_or(0, |b| u64::from_be_bytes(b).saturating_add(1));
-        let next = self.live_seq_next.load(Ordering::Relaxed);
+        let next = *self
+            .live_seq_next
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         usize::try_from(next.saturating_sub(unread_from)).unwrap_or(usize::MAX)
     }
 
@@ -1762,6 +1808,82 @@ mod tests {
             rev: "3a".to_owned(),
             provenance: None,
         }
+    }
+
+    #[test]
+    fn concurrent_live_enqueues_are_all_dequeued() {
+        const WRITERS: usize = 64;
+        const PER_WRITER: usize = 4_000;
+
+        let (storage, _dir) = setup_test_storage();
+        let storage = Arc::new(storage);
+        let writers_done = Arc::new(AtomicBool::new(false));
+
+        let reader = {
+            let storage = Arc::clone(&storage);
+            let writers_done = Arc::clone(&writers_done);
+            std::thread::spawn(move || {
+                let mut dequeued = 0usize;
+                loop {
+                    let finished = writers_done.load(Ordering::Acquire);
+                    let batch = storage.dequeue_firehose_live_batch(64).unwrap();
+                    dequeued += batch.len();
+                    if batch.is_empty() && finished {
+                        return dequeued;
+                    }
+                }
+            })
+        };
+
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|w| {
+                let storage = Arc::clone(&storage);
+                std::thread::spawn(move || {
+                    for i in 0..PER_WRITER {
+                        let uri = format!("at://did:plc:w{w}/app.bsky.feed.post/r{i}");
+                        storage.enqueue_firehose_live(&live_job(&uri)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        writers_done.store(true, Ordering::Release);
+
+        assert_eq!(reader.join().unwrap(), WRITERS * PER_WRITER);
+    }
+
+    #[test]
+    fn jobs_behind_the_read_cursor_are_requeued_after_reopen() {
+        let dir = TempDir::with_prefix("wintermute_test_").unwrap();
+        let db_path = dir.path().join("test_db");
+        let storage = Storage::new(Some(db_path.clone())).unwrap();
+        assert_eq!(storage.requeue_live_jobs_behind_open_cursor().unwrap(), 0);
+        for i in 0..3 {
+            let uri = format!("at://did:plc:a/app.bsky.feed.post/r{i}");
+            storage.enqueue_firehose_live(&live_job(&uri)).unwrap();
+        }
+        assert_eq!(storage.dequeue_firehose_live_batch(10).unwrap().len(), 3);
+
+        storage
+            .firehose_live_seq
+            .insert(1u64.to_be_bytes(), b"not cbor".as_slice())
+            .unwrap();
+        storage.insert_live_job_at(2, &live_job("at://did:plc:a/app.bsky.feed.post/late"));
+        assert!(storage.dequeue_firehose_live_batch(10).unwrap().is_empty());
+        storage.persist().unwrap();
+        drop(storage);
+
+        let storage = Storage::new(Some(db_path)).unwrap();
+        assert!(storage.dequeue_firehose_live_batch(10).unwrap().is_empty());
+        assert_eq!(storage.requeue_live_jobs_behind_open_cursor().unwrap(), 2);
+        assert_eq!(storage.firehose_live_len().unwrap(), 2);
+        let recovered = storage.dequeue_firehose_live_batch(10).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].1.uri, "at://did:plc:a/app.bsky.feed.post/late");
+        assert_eq!(storage.firehose_live_len().unwrap(), 0);
+        assert_eq!(storage.requeue_live_jobs_behind_open_cursor().unwrap(), 0);
     }
 
     #[test]

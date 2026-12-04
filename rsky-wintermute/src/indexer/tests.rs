@@ -1715,6 +1715,36 @@ mod indexer_tests {
         assert_eq!(queue_len, 5);
     }
 
+    #[test]
+    fn seeding_the_live_queue_requeues_jobs_behind_the_read_cursor() {
+        let dir = TempDir::with_prefix("wintermute_test_").unwrap();
+        let db_path = dir.path().join("test_db");
+        let job = |rkey: &str| crate::types::IndexJob {
+            uri: format!("at://did:plc:test/app.bsky.feed.post/{rkey}"),
+            cid: "bafytest".to_owned(),
+            action: WriteAction::Create,
+            record: None,
+            indexed_at: "2024-01-01T00:00:00Z".to_owned(),
+            rev: "test".to_owned(),
+            provenance: None,
+        };
+        let storage = Storage::new(Some(db_path.clone())).unwrap();
+        storage.enqueue_firehose_live(&job("first")).unwrap();
+        assert_eq!(storage.dequeue_firehose_live_batch(10).unwrap().len(), 1);
+        storage.insert_live_job_at(0, &job("late"));
+        storage.persist().unwrap();
+        drop(storage);
+
+        let storage = Storage::new(Some(db_path)).unwrap();
+        IndexerManager::seed_live_queue(&storage);
+        let requeued = storage.dequeue_firehose_live_batch(10).unwrap();
+        assert_eq!(requeued.len(), 1);
+        assert_eq!(
+            requeued[0].1.uri,
+            "at://did:plc:test/app.bsky.feed.post/late"
+        );
+    }
+
     #[tokio::test]
     async fn test_dequeue_prioritized_jobs_empty_queues() {
         let (storage, _dir) = setup_test_storage();
