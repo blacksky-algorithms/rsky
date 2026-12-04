@@ -6095,3 +6095,107 @@ async fn a_member_write_stays_with_a_deactivated_authority_still_hosted_here() {
     assert!(after.is_some() && after > before, "{before:?} -> {after:?}");
     assert!(member_registrations(&client, &space, 1).await.is_empty());
 }
+
+/// Deleting a space leaves a member's records with the member (0016 beta,
+/// §Space deletion): readable by the member's own account and no one else's.
+/// A credential issued before the deletion reads nothing afterwards.
+#[tokio::test]
+#[ignore = "beta: a member keeps reading their own records in a deleted space"]
+async fn a_deleted_space_leaves_a_member_s_records_readable_to_the_member_only() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.member_token,
+        json!({"space": s.space, "repo": MEMBER_DID, "collection": COLLECTION,
+               "rkey": "3kmemberpost", "record": {"text": "member"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let read = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={MEMBER_DID}&collection={COLLECTION}&rkey=3kmemberpost",
+        s.space
+    );
+    let (status, body) = get_json(&s.client, &read, &credential).await;
+    assert_eq!(status, Status::Ok, "before the deletion: {body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": s.space}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, body) = get_json(&s.client, &read, &s.member_token).await;
+    assert_eq!(status, Status::Ok, "the member's own read: {body}");
+    assert_eq!(body["value"]["text"], "member");
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={MEMBER_DID}&collection={COLLECTION}",
+            s.space
+        ),
+        &s.member_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "the member's own list: {body}");
+    assert_eq!(body["records"].as_array().unwrap().len(), 1, "{body}");
+    let (status, body) = get_json(&s.client, &read, &credential).await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "a credential still read the member's record: {body}"
+    );
+}
+
+/// A host that keeps the alpha's `notifySpaceDeleted` may still send it to a
+/// member's host. The member's records stay the member's (0016 beta, §Space
+/// deletion): the notice does not make them unreadable to the member.
+#[tokio::test]
+#[ignore = "beta: a received notifySpaceDeleted leaves the member's records readable to the member"]
+async fn an_alpha_space_deleted_notice_leaves_the_member_s_records_readable() {
+    use rsky_pds::space_auth::NOTIFY_SPACE_DELETED_LXM;
+    let (_dir, client) = common::get_client().await;
+    let member_token = create_active_account(&client, AUTHOR_DID, "spcalphadel").await;
+    let authority = remote_account(&client, REMOTE_AUTHORITY).await;
+    let space = format!("at://{REMOTE_AUTHORITY}/space/{SPACE_TYPE}/main");
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.createRecord",
+        &member_token,
+        json!({"space": space, "repo": AUTHOR_DID, "collection": COLLECTION,
+               "rkey": "3kmine", "record": {"text": "mine"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let token = mint_space_service_token(
+        &authority,
+        REMOTE_AUTHORITY,
+        AUTHOR_DID,
+        NOTIFY_SPACE_DELETED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.notifySpaceDeleted",
+        &token,
+        json!({"space": space}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, body) = get_json(
+        &client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={space}&repo={AUTHOR_DID}&collection={COLLECTION}"
+        ),
+        &member_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "the member's own list: {body}");
+    assert_eq!(body["records"].as_array().unwrap().len(), 1, "{body}");
+}

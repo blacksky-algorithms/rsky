@@ -903,3 +903,62 @@ async fn a_deletion_notice_is_kept_until_the_syncer_takes_it() {
     first_attempt(&server).await;
     assert_eq!(outbox.pending().await.unwrap(), 1);
 }
+
+const REMOTE_WRITER: &str = "did:plc:remotewriteraaaaaaaaaaaa";
+
+/// Deleting a space tells its registered syncers, not the hosts of its
+/// members' repos (0016 beta, §Space deletion: "Members' repo hosts are not
+/// notified on deletion"). The writer here is on another host, whose DID
+/// document names a server that would see any notice.
+#[tokio::test]
+#[ignore = "beta: deleteSpace no longer notifies writers' hosts"]
+async fn deleting_a_space_does_not_notify_its_writers_hosts() {
+    use rsky_pds::actor_store::ActorStore;
+    let (_dir, client, token) = setup_with_token().await;
+    let writer_host = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&writer_host)
+        .await;
+    common::set_pds_endpoint(REMOTE_WRITER, &writer_host.uri());
+    let actor_store = client.rocket().state::<ActorStore>().unwrap();
+    let blobstore = client
+        .rocket()
+        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+        .unwrap();
+    let authority = actor_store
+        .read(DID.to_string(), blobstore.blobstore(DID.to_string()))
+        .await
+        .unwrap();
+    authority
+        .space
+        .upsert_writer(
+            &format!("at://{DID}/space/{SPACE_TYPE}/main"),
+            REMOTE_WRITER,
+            "3kremoterev",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let response = client
+        .post("/xrpc/com.atproto.space.deleteSpace")
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .body(json!({"space": space()}).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    actor_store.background_queue.process_all().await;
+
+    let notices = requests_at(
+        &writer_host,
+        "/xrpc/com.atproto.space.notifySpaceDeleted",
+        1,
+    )
+    .await;
+    assert!(
+        notices.is_empty(),
+        "the writer's host was notified: {notices:?}"
+    );
+}
