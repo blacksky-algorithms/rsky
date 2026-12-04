@@ -5889,7 +5889,6 @@ async fn delete_space_deletes_the_authority_s_own_repo_and_keeps_members_records
 /// gets it from the operator-run publisher (`PDS_SPACES_MIGRATION`), which
 /// also sequences `#identity`, not as a side effect of its first space write.
 #[tokio::test]
-#[ignore = "KEM: space use should not publish the key (left to spaces_migration)"]
 async fn using_spaces_does_not_publish_the_kem_key() {
     let s = setup().await;
     let actor_store = s.client.rocket().state::<ActorStore>().unwrap();

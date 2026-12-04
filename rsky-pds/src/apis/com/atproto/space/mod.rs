@@ -274,15 +274,6 @@ pub async fn apply_space_writes(
     space: &SpaceId,
     writes: Vec<SpaceWrite>,
 ) -> Result<SpaceCommitResult, ApiError> {
-    // A space repo's author publishes its `#atproto_kem` key (proposal §KEM
-    // key). Before the transaction, so the directory trip holds no lock.
-    kem::ensure_kem_key_published(
-        actor_store,
-        &server_config.identity.plc_url,
-        &crate::apis::com::atproto::server::PDS_PLC_ROTATION_KEYPAIR.secret_key(),
-        did,
-    )
-    .await;
     let transactor = actor_store
         .transact(
             did.to_string(),
