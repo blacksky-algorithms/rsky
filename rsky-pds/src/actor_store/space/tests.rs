@@ -601,10 +601,7 @@ async fn space_def_crud_and_members() {
         space_uri: uri.clone(),
         space_type: SPACE_TYPE.to_string(),
         skey: SKEY.to_string(),
-        policy: "member-list".to_string(),
-        app_access: "open".to_string(),
-        allowed_clients: None,
-        managing_app: None,
+        policy: SpacePolicy::Memberspace(Default::default()),
         deleted: false,
     };
     assert!(store.get_space_def(&uri).await.unwrap().is_none());
@@ -625,10 +622,10 @@ async fn space_def_crud_and_members() {
     ));
 
     let updated = SpaceDefRow {
-        policy: "managing-app".to_string(),
-        app_access: "allow-list".to_string(),
-        allowed_clients: Some(vec!["https://app.example.com/client.json".to_string()]),
-        managing_app: Some("did:web:app.example.com#managing_app".to_string()),
+        policy: SpacePolicy::Managedspace(rsky_lexicon::com::atproto::managedspace::Policy {
+            managing_app: "did:web:app.example.com#managing_app".to_string(),
+            publish_policy: None,
+        }),
         ..def.clone()
     };
     store.update_space_def(updated.clone()).await.unwrap();
@@ -647,45 +644,64 @@ async fn space_def_crud_and_members() {
     ));
 
     // members
-    store.add_member(&uri, "did:plc:m2").await.unwrap();
-    store.add_member(&uri, "did:plc:m1").await.unwrap();
-    store.add_member(&uri, "did:plc:m1").await.unwrap(); // idempotent
-                                                         // Rows carry (did, memberRev, addedAt); the metadata is non-empty.
-    let dids = |rows: Vec<(String, String, String)>| -> Vec<String> {
-        rows.into_iter().map(|(did, _, _)| did).collect()
-    };
+    store
+        .put_member(&uri, "did:plc:m2", true, false)
+        .await
+        .unwrap();
+    store
+        .put_member(&uri, "did:plc:m1", true, true)
+        .await
+        .unwrap();
+    let dids =
+        |rows: Vec<MemberRow>| -> Vec<String> { rows.into_iter().map(|row| row.did).collect() };
     let all = store.list_members(&uri, 10, None).await.unwrap();
     assert!(all
         .iter()
-        .all(|(_, rev, at)| !rev.is_empty() && !at.is_empty()));
-    assert_eq!(dids(all), vec!["did:plc:m1", "did:plc:m2"]);
+        .all(|row| !row.member_rev.is_empty() && !row.added_at.is_empty()));
+    assert_eq!(dids(all.clone()), vec!["did:plc:m1", "did:plc:m2"]);
+    assert!(all[0].read && all[0].write);
+    assert!(all[1].read && !all[1].write);
     let page = store.list_members(&uri, 1, None).await.unwrap();
     assert_eq!(dids(page.clone()), vec!["did:plc:m1"]);
     assert_eq!(
         dids(
             store
-                .list_members(&uri, 10, Some(page[0].0.clone()))
+                .list_members(&uri, 10, Some(page[0].did.clone()))
                 .await
                 .unwrap()
         ),
         vec!["did:plc:m2"]
     );
-    // A row whose metadata predates the columns (empty strings) is filled in
-    // by an idempotent re-add; a populated row keeps its original values.
+    // putMember replaces both booleans together and restamps the row.
     let before = store.list_members(&uri, 10, None).await.unwrap();
-    let (m1_rev, m1_at) = (before[0].1.clone(), before[0].2.clone());
-    store.add_member(&uri, "did:plc:m1").await.unwrap();
+    let m1_rev = before[0].member_rev.clone();
+    store
+        .put_member(&uri, "did:plc:m1", true, false)
+        .await
+        .unwrap();
     let after = store.list_members(&uri, 10, None).await.unwrap();
+    assert!(!after[0].write, "putMember must replace the write boolean");
+    assert_ne!(after[0].member_rev, m1_rev, "putMember restamps memberRev");
     assert_eq!(
-        (after[0].1.clone(), after[0].2.clone()),
-        (m1_rev, m1_at),
-        "re-add must not rewrite existing metadata"
+        store.member_access(&uri, "did:plc:m2").await.unwrap(),
+        Some((true, false))
     );
+    assert_eq!(store.member_access(&uri, "did:plc:m9").await.unwrap(), None);
     store.remove_member(&uri, "did:plc:m1").await.unwrap();
+    assert!(matches!(
+        store
+            .remove_member(&uri, "did:plc:m1")
+            .await
+            .unwrap_err()
+            .downcast_ref::<SpaceStoreError>(),
+        Some(SpaceStoreError::MemberNotFound(_))
+    ));
     assert_eq!(
         dids(store.list_members(&uri, 10, None).await.unwrap()),
         vec!["did:plc:m2"]
     );
+    store.clear_members(&uri).await.unwrap();
+    assert!(store.list_members(&uri, 10, None).await.unwrap().is_empty());
 
     // deletion flags and blocks re-creation and updates
     assert!(store.flag_space_def_deleted(&uri).await.unwrap());
@@ -700,11 +716,172 @@ async fn space_def_crud_and_members() {
         err.downcast_ref::<SpaceStoreError>(),
         Some(SpaceStoreError::SpaceDeleted(_))
     ));
-    let err = store.update_space_def(updated).await.unwrap_err();
+    let err = store.update_space_def(updated.clone()).await.unwrap_err();
     assert!(matches!(
         err.downcast_ref::<SpaceStoreError>(),
         Some(SpaceStoreError::SpaceNotFound(_))
     ));
+    // ... and imports: importSpaceMeta does not bring a deleted space back.
+    let err = store
+        .import_meta(
+            updated,
+            vec![("did:plc:m3".to_string(), true, true)],
+            vec![],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<SpaceStoreError>(),
+        Some(SpaceStoreError::SpaceNotFound(_))
+    ));
+    assert!(store.list_members(&uri, 10, None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_store_from_before_the_sequenced_writer_set_is_migrated_on_use() {
+    use crate::actor_store::db::{get_db, ACTOR_DB_MIGRATIONS};
+    use crate::db::migrator::{migrate_to_latest, MigrationSet};
+    let dir = tempfile::tempdir().unwrap();
+    let db = get_db(dir.path().join("store.sqlite")).unwrap();
+    // The schema an account had before the upgrade: every migration up to 007.
+    migrate_to_latest(
+        &db,
+        MigrationSet {
+            shared: &ACTOR_DB_MIGRATIONS[..1],
+            local: &ACTOR_DB_MIGRATIONS[1..7],
+            legacy: None,
+        },
+    )
+    .await
+    .unwrap();
+    let uri = space().uri();
+    let insert_uri = uri.clone();
+    db.run(move |conn| {
+        conn.execute(
+            "INSERT INTO space_writer (space_uri, did, rev, hash) VALUES (?1, 'did:plc:w0', '3kold', 'aa')",
+            params![insert_uri],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Reading the writer set through such a store migrates it first, and the
+    // existing writer takes its rev as its space revision.
+    let store = SpaceStore::new(DID.to_string(), db);
+    let writers = store.list_writers(&uri, 10, None).await.unwrap();
+    assert_eq!(writers.len(), 1);
+    assert_eq!(writers[0].space_rev, "3kold");
+    store
+        .upsert_writer(&uri, "did:plc:w1", "3knew", None)
+        .await
+        .unwrap();
+    let writers = store.list_writers(&uri, 10, None).await.unwrap();
+    assert_eq!(writers[1].did, "did:plc:w1");
+    assert!(writers[1].space_rev > writers[0].space_rev);
+}
+
+/// A store at the schema before policies became JSON (every migration up to
+/// 005), as an account created under an older rsky-pds has.
+async fn store_before_json_policies() -> (tempfile::TempDir, ActorDb) {
+    use crate::actor_store::db::{get_db, ACTOR_DB_MIGRATIONS};
+    use crate::db::migrator::{migrate_to_latest, MigrationSet};
+    let dir = tempfile::tempdir().unwrap();
+    let db = get_db(dir.path().join("store.sqlite")).unwrap();
+    migrate_to_latest(
+        &db,
+        MigrationSet {
+            shared: &ACTOR_DB_MIGRATIONS[..1],
+            local: &ACTOR_DB_MIGRATIONS[1..5],
+            legacy: None,
+        },
+    )
+    .await
+    .unwrap();
+    (dir, db)
+}
+
+fn managed_def(uri: &str) -> SpaceDefRow {
+    SpaceDefRow {
+        space_uri: uri.to_string(),
+        space_type: SPACE_TYPE.to_string(),
+        skey: SKEY.to_string(),
+        policy: SpacePolicy::Managedspace(rsky_lexicon::com::atproto::managedspace::Policy {
+            managing_app: "did:web:app.example.com#managing_app".to_string(),
+            publish_policy: None,
+        }),
+        deleted: false,
+    }
+}
+
+#[tokio::test]
+async fn a_policy_already_in_json_survives_migration_006() {
+    use crate::actor_store::db::ACTOR_DB_MIGRATION_SET;
+    use crate::db::migrator::migrate_to_latest;
+    let (_dir, db) = store_before_json_policies().await;
+    // One row as the old code wrote it, one already holding a JSON policy (as
+    // a write through a store opened for reading leaves it).
+    let json_uri = space().uri();
+    let old_uri = SpaceId::new(AUTHORITY, SPACE_TYPE, "old").uri();
+    let json_policy = serde_json::to_string(&managed_def(&json_uri).policy).unwrap();
+    let (j, o) = (json_uri.clone(), old_uri.clone());
+    db.run(move |conn| {
+        conn.execute(
+            "INSERT INTO space_def (space_uri, space_type, skey, policy, deleted, created_at) \
+             VALUES (?1, ?2, ?3, ?4, 0, '2026-11-24T19:00:52Z')",
+            params![j, SPACE_TYPE, SKEY, json_policy],
+        )?;
+        conn.execute(
+            "INSERT INTO space_def \
+             (space_uri, space_type, skey, policy, managing_app, deleted, created_at) \
+             VALUES (?1, ?2, 'old', 'managing-app', 'did:web:app.example.com#managing_app', 0, \
+             '2026-11-24T19:00:52Z')",
+            params![o, SPACE_TYPE],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    migrate_to_latest(&db, ACTOR_DB_MIGRATION_SET)
+        .await
+        .unwrap();
+
+    let store = SpaceStore::new(DID.to_string(), db);
+    // The JSON policy is kept, not replaced by a plain memberspace ...
+    assert_eq!(
+        store.live_space_def(&json_uri).await.unwrap(),
+        managed_def(&json_uri)
+    );
+    // ... and the old enum is still converted.
+    assert_eq!(
+        store.live_space_def(&old_uri).await.unwrap().policy,
+        managed_def(&old_uri).policy
+    );
+}
+
+#[tokio::test]
+async fn writing_a_policy_migrates_an_older_store_first() {
+    let (_dir, db) = store_before_json_policies().await;
+    let store = SpaceStore::new(DID.to_string(), db.clone());
+    let uri = space().uri();
+
+    store.create_space_def(managed_def(&uri)).await.unwrap();
+
+    // The JSON policy went into a store already at the JSON schema, so no
+    // later migration can rewrite it.
+    let applied = db
+        .run(|conn| {
+            let mut stmt = conn.prepare("SELECT name FROM migrations")?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<String>, rusqlite::Error>>()?;
+            Ok(names)
+        })
+        .await
+        .unwrap();
+    assert!(applied.contains(&"006".to_string()), "applied: {applied:?}");
+    assert_eq!(store.live_space_def(&uri).await.unwrap(), managed_def(&uri));
 }
 
 #[tokio::test]
@@ -724,17 +901,78 @@ async fn writers_notify_registrations_and_jti() {
         .upsert_writer(&uri, "did:plc:w0", "3kc", None)
         .await
         .unwrap();
+    // The writer set is a feed in space-revision order: w1's update to 3kb
+    // came before w0's first, so w1 is first.
     let writers = store.list_writers(&uri, 10, None).await.unwrap();
     assert_eq!(writers.len(), 2);
-    assert_eq!(writers[0].did, "did:plc:w0");
-    assert_eq!(writers[1].rev, "3kb");
-    assert!(writers[1].hash.is_none());
+    assert_eq!(writers[0].did, "did:plc:w1");
+    assert_eq!(writers[0].rev, "3kb");
+    assert!(writers[0].hash.is_none());
+    assert_eq!(writers[1].did, "did:plc:w0");
+    assert!(writers[0].space_rev < writers[1].space_rev);
     let page = store.list_writers(&uri, 1, None).await.unwrap();
     let rest = store
-        .list_writers(&uri, 10, Some(page[0].did.clone()))
+        .list_writers(&uri, 10, Some(page[0].space_rev.clone()))
         .await
         .unwrap();
     assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].did, "did:plc:w0");
+
+    // A repeated update changes nothing, its space revision included; a new
+    // one moves the writer to the end of the feed.
+    store
+        .upsert_writer(&uri, "did:plc:w1", "3kb", None)
+        .await
+        .unwrap();
+    assert_eq!(store.list_writers(&uri, 10, None).await.unwrap(), writers);
+    store
+        .upsert_writer(&uri, "did:plc:w1", "3kd", Some("bb".to_string()))
+        .await
+        .unwrap();
+    let moved = store.list_writers(&uri, 10, None).await.unwrap();
+    assert_eq!(moved[1].did, "did:plc:w1");
+    assert!(moved[1].space_rev > writers[1].space_rev);
+    let caught_up = store
+        .list_writers(&uri, 10, Some(moved[1].space_rev.clone()))
+        .await
+        .unwrap();
+    assert!(caught_up.is_empty());
+
+    // An update that does not advance the writer is ignored and reports no
+    // advance: a lower revision, or the same one again.
+    assert_eq!(
+        store
+            .upsert_writer(&uri, "did:plc:w1", "3kc", Some("cc".to_string()))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .upsert_writer(&uri, "did:plc:w1", "3kd", Some("dd".to_string()))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.list_writers(&uri, 10, None).await.unwrap(), moved);
+    // The same revision may fill in a digest the row lacked.
+    let w0_rev = moved[0].rev.clone();
+    assert!(moved[0].hash.is_none());
+    let filled = store
+        .upsert_writer(&uri, "did:plc:w0", &w0_rev, Some("ee".to_string()))
+        .await
+        .unwrap()
+        .expect("filling a missing digest is an update");
+    // An accepted update reports the space revision it was assigned and the
+    // space's latest before it.
+    assert_eq!(
+        filled.prev_space_rev.as_deref(),
+        Some(moved[1].space_rev.as_str())
+    );
+    let after = store.list_writers(&uri, 10, None).await.unwrap();
+    assert_eq!(after[1].did, "did:plc:w0");
+    assert_eq!(after[1].hash.as_deref(), Some("ee"));
+    assert_eq!(after[1].space_rev, filled.space_rev);
 
     // repo + host notify registrations honor expiry and upsert
     let subscriber = |endpoint: &str, service: Option<&str>| Subscriber {
@@ -801,6 +1039,35 @@ async fn writers_notify_registrations_and_jti() {
         vec![subscriber("https://sync.example", None)]
     );
 
+    // Clearing a space's registrations removes both kinds, expired ones
+    // included, and leaves another space's alone.
+    let other = SpaceId::new(AUTHORITY, SPACE_TYPE, "other").uri();
+    store
+        .register_host_notify(
+            &other,
+            &subscriber("https://sync.example", None),
+            "2999-01-01T00:00:00.000Z",
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.clear_notify_registrations(&uri).await.unwrap(), 4);
+    let now = rsky_common::now();
+    assert!(store
+        .repo_notify_endpoints(&uri, &now)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .host_notify_endpoints(&uri, &now)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store.host_notify_endpoints(&other, &now).await.unwrap(),
+        vec![subscriber("https://sync.example", None)]
+    );
+    assert_eq!(store.clear_notify_registrations(&uri).await.unwrap(), 0);
+
     // jti: single-use, expired entries purged
     assert!(store.consume_jti("n1", 2000, 1000).await.unwrap());
     assert!(!store.consume_jti("n1", 2000, 1000).await.unwrap());
@@ -819,4 +1086,110 @@ async fn oplog_window_env_override() {
     std::env::set_var("PDS_SPACE_OPLOG_WINDOW", "0");
     assert_eq!(oplog_window(), 1);
     std::env::remove_var("PDS_SPACE_OPLOG_WINDOW");
+}
+
+/// clearRecords on a space the account has not written in yet starts its
+/// repo at the fresh rev, over no records.
+#[tokio::test]
+async fn clearing_a_repo_that_does_not_exist_yet_starts_it() {
+    let (_dir, store) = store().await;
+    let space = space();
+    assert!(store.repo_state(&space.uri()).await.unwrap().is_none());
+    let commit = store.clear_repo(&space, &[]).await.unwrap();
+    let state = store.repo_state(&space.uri()).await.unwrap().unwrap();
+    assert_eq!(state.rev, commit.rev);
+    assert_eq!(commit.hash, LtHash::new().hash());
+}
+
+/// An imported repo's records keep their blob references, so the blobs stay
+/// listed and served.
+#[tokio::test]
+async fn an_imported_repo_keeps_its_records_blob_references() {
+    let (_dir, store) = store().await;
+    let space = space();
+    let records = vec![ImportedRecord {
+        collection: "com.example.post".to_string(),
+        rkey: "a".to_string(),
+        cid: "bafyreiimportedrecord".to_string(),
+        bytes: vec![0xa0],
+        blob_cids: vec!["bafkreiimportedblob".to_string()],
+    }];
+    store
+        .replace_repo(&space, records, vec![], 100)
+        .await
+        .unwrap();
+    assert!(store
+        .space_references_blob(&space.uri(), "bafkreiimportedblob")
+        .await
+        .unwrap());
+    assert!(!store
+        .space_references_blob(&space.uri(), "bafkreisomethingelse")
+        .await
+        .unwrap());
+}
+
+/// The authority may collect removed repos from the writer set once their
+/// removal is at least 72 hours old (0016 beta, §The sync boundary). A
+/// removal's age is its space revision, a TID. Collection happens as the
+/// writer set is next written to; live writers, and recent removals, stay.
+#[tokio::test]
+async fn removed_writers_are_collected_after_72_hours() {
+    let (_dir, store) = store().await;
+    let uri = space().uri();
+    for did in ["did:plc:old", "did:plc:live", "did:plc:recent"] {
+        store
+            .upsert_writer(&uri, did, "3kwriterrev", None)
+            .await
+            .unwrap();
+    }
+    store
+        .remove_writer(&uri, "did:plc:old")
+        .await
+        .unwrap()
+        .unwrap();
+    // The removal took place 73 hours ago.
+    let micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as usize
+        - 73 * 3600 * 1_000_000;
+    let old_rev = TID::from_time(micros, 0).to_string();
+    let aged_uri = uri.clone();
+    store
+        .db
+        .run(move |conn| {
+            conn.execute(
+                "UPDATE space_writer SET space_rev = ?2 WHERE space_uri = ?1 AND did = 'did:plc:old'",
+                params![aged_uri, old_rev],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    store
+        .remove_writer(&uri, "did:plc:recent")
+        .await
+        .unwrap()
+        .unwrap();
+
+    // The next write to the writer set collects the old removal only.
+    store
+        .upsert_writer(&uri, "did:plc:live", "3kwriterrev2", None)
+        .await
+        .unwrap();
+    let mut feed: Vec<(String, bool)> = store
+        .list_writer_feed(&uri, 100, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.writer.did, row.removed))
+        .collect();
+    feed.sort();
+    assert_eq!(
+        feed,
+        vec![
+            ("did:plc:live".to_string(), false),
+            ("did:plc:recent".to_string(), true),
+        ]
+    );
 }

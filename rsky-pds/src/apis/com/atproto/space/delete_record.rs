@@ -1,6 +1,8 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
+use crate::apis::com::atproto::space::publish::reject_managed_collections;
 use crate::apis::com::atproto::space::{
     apply_space_writes, commit_meta, parse_space_uri, require_repo_matches_subject,
 };
@@ -25,6 +27,7 @@ pub async fn space_delete_record(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: AccountManager,
 ) -> Result<Json<DeleteRecordOutput>, ApiError> {
     let DeleteRecordInput {
         space,
@@ -37,6 +40,7 @@ pub async fn space_delete_record(
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
     require_repo_matches_subject(&repo, &did)?;
+    reject_managed_collections(&space_id, &did, &collection)?;
     if !session_permits(
         &credentials,
         &did,
@@ -54,6 +58,7 @@ pub async fn space_delete_record(
         actor_store,
         blobstore_factory,
         server_config,
+        &account_manager,
         &did,
         &space_id,
         vec![SpaceWrite::Delete {

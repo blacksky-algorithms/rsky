@@ -30,6 +30,8 @@ pub enum SpaceStoreError {
     SpaceNotFound(String),
     #[error("SpaceDeleted: `{0}` belongs to a deleted space")]
     SpaceDeleted(String),
+    #[error("MemberNotFound: `{0}` is not a member")]
+    MemberNotFound(String),
     #[error("RecordExists: `{0}`")]
     RecordExists(String),
     #[error("RecordNotFound: `{0}`")]
@@ -134,16 +136,40 @@ pub struct SpaceOplogRow {
     pub value: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SpaceDefRow {
     pub space_uri: String,
     pub space_type: String,
     pub skey: String,
-    pub policy: String,
-    pub app_access: String,
-    pub allowed_clients: Option<Vec<String>>,
-    pub managing_app: Option<String>,
+    /// The space's `$type`-tagged policy object, stored as JSON.
+    pub policy: SpacePolicy,
     pub deleted: bool,
+}
+
+/// The policy union: `com.atproto.{personalspace,memberspace,managedspace}.policy`.
+pub type SpacePolicy = rsky_lexicon::com::atproto::space::Policy;
+
+/// A member-list entry: `read`/`write` booleans plus the rsky bookkeeping
+/// fields (`member_rev`/`added_at`, empty for rows that predate them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberRow {
+    pub did: String,
+    pub read: bool,
+    pub write: bool,
+    pub member_rev: String,
+    pub added_at: String,
+}
+
+/// A record decoded from a repo archive for [`SpaceStore::replace_repo`]:
+/// the record's canonical bytes and CID are preserved from the archive so
+/// the rebuilt digest matches the commit it carried.
+#[derive(Debug, Clone)]
+pub struct ImportedRecord {
+    pub collection: String,
+    pub rkey: String,
+    pub cid: String,
+    pub bytes: Vec<u8>,
+    pub blob_cids: Vec<String>,
 }
 
 /// A registered write-notification subscriber.
@@ -172,20 +198,73 @@ pub struct SpaceWriterRow {
     pub did: String,
     pub rev: String,
     pub hash: Option<String>,
+    /// The space revision of this writer's latest accepted update: a TID,
+    /// strictly increasing across the space's writer set.
+    pub space_rev: String,
+}
+
+/// A syncer's 0016 beta registration for a space's notifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncRegistration {
+    pub endpoint: String,
+    pub token: String,
+    /// When the credential from its latest authorization expires.
+    pub expires_at: String,
+    /// Whether its lapse has been told.
+    pub expiry_notified: bool,
+}
+
+/// Where a space's 0016 beta notification registrations are kept.
+const SYNC_REGISTRATION_TABLE: &str = "space_sync_registration";
+
+/// A repo's latest update in the writer set: a write, or its removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriterFeedRow {
+    pub writer: SpaceWriterRow,
+    pub removed: bool,
+}
+
+/// A writer read from a space meta archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedWriter {
+    pub did: String,
+    /// The writer's repo revision (`repoRev` in the 0016 beta, `rev` before).
+    pub rev: String,
+    pub hash: Option<String>,
+    /// Its space revision, when the archive carries one (`spaceRev`).
+    pub space_rev: Option<String>,
+}
+
+/// Where an accepted writer-set update sits in the space's sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriterAdvance {
+    /// The space revision it was assigned.
+    pub space_rev: String,
+    /// The space's latest revision before it; `None` on the first update.
+    pub prev_space_rev: Option<String>,
 }
 
 /// Encode a record's JSON value to the DAG-CBOR bytes stored and served for it,
 /// plus the CID computed over those bytes. Space records are stored exactly as
 /// their JSON arrived; the same bytes back the CID, the LtHash element, and the
 /// CAR serialization, so every verification path sees one canonical encoding.
+/// A record's DAG-CBOR and CID in the atproto data model, as a public
+/// record's: `{"$link": cid}` encodes as a CID (tag 42) and `{"$bytes": …}`
+/// as a byte string, so the CID is the one every other implementation
+/// computes for the same JSON.
 pub fn encode_record(value: &JsonValue) -> Result<(String, Vec<u8>)> {
-    let bytes = rsky_common::struct_to_cbor(value)?;
-    let cid = cid_for_cbor(value)?;
+    let record: rsky_repo::types::RepoRecord = serde_json::from_value(value.clone())?;
+    let ipld = rsky_repo::util::lex_to_ipld(rsky_repo::types::Lex::Map(record));
+    let bytes = rsky_common::struct_to_cbor(&ipld)?;
+    let cid = cid_for_cbor(&ipld)?;
     Ok((cid.to_string(), bytes))
 }
 
+/// A stored record as data-model JSON: links and bytes in their `$link` and
+/// `$bytes` forms.
 pub fn decode_record(bytes: &[u8]) -> Result<JsonValue> {
-    Ok(serde_ipld_dagcbor::from_slice(bytes)?)
+    let record = rsky_repo::util::cbor_to_lex_record(bytes.to_vec())?;
+    Ok(serde_json::to_value(rsky_repo::types::Lex::Map(record))?)
 }
 
 /// Collect the blob references in a record value as `(cid, mimeType)` pairs:
@@ -247,6 +326,9 @@ pub fn blob_cids_in_record(value: &JsonValue) -> Vec<String> {
 pub struct SpaceStore {
     pub did: String,
     db: ActorDb,
+    /// Where notices that must be delivered reliably are kept, when the
+    /// server has one; without it they are retried in-process.
+    outbox: Option<crate::notice_outbox::NoticeOutbox>,
 }
 
 struct PreparedSpaceWrite {
@@ -267,7 +349,20 @@ enum PreparedAction {
 
 impl SpaceStore {
     pub fn new(did: String, db: ActorDb) -> Self {
-        SpaceStore { did, db }
+        SpaceStore {
+            did,
+            db,
+            outbox: None,
+        }
+    }
+
+    pub fn with_outbox(mut self, outbox: Option<crate::notice_outbox::NoticeOutbox>) -> Self {
+        self.outbox = outbox;
+        self
+    }
+
+    pub fn outbox(&self) -> Option<&crate::notice_outbox::NoticeOutbox> {
+        self.outbox.as_ref()
     }
 
     /// Apply a batch of writes to one space's repo in a single transaction:
@@ -280,34 +375,7 @@ impl SpaceStore {
         writes: Vec<SpaceWrite>,
         window: usize,
     ) -> Result<SpaceCommitResult> {
-        let prepared = writes
-            .into_iter()
-            .map(|write| {
-                let (action, new, swap_cid) = match &write {
-                    SpaceWrite::Create { value, .. } => (PreparedAction::Create, Some(value), None),
-                    SpaceWrite::Update {
-                        value, swap_cid, ..
-                    } => (PreparedAction::Update, Some(value), Some(swap_cid.clone())),
-                    SpaceWrite::Delete { swap_cid, .. } => {
-                        (PreparedAction::Delete, None, Some(swap_cid.clone()))
-                    }
-                };
-                let new = match new {
-                    Some(value) => {
-                        let (cid, bytes) = encode_record(value)?;
-                        Some((cid, bytes, blob_cids_in_record(value)))
-                    }
-                    None => None,
-                };
-                Ok(PreparedSpaceWrite {
-                    collection: write.collection().to_string(),
-                    rkey: write.rkey().to_string(),
-                    new,
-                    action,
-                    swap_cid,
-                })
-            })
-            .collect::<Result<Vec<PreparedSpaceWrite>>>()?;
+        let prepared = prepare_writes(writes)?;
         let space_uri = space.uri();
         let authority = space.authority.clone();
         let space_type = space.space_type.clone();
@@ -391,6 +459,23 @@ impl SpaceStore {
 
     /// List records ordered by `(collection, rkey)`. The cursor is the last
     /// returned `collection/rkey` path.
+    /// The collections the repo in `space_uri` holds records in, in order.
+    pub async fn list_collections(&self, space_uri: &str) -> Result<Vec<String>> {
+        let space_uri = space_uri.to_string();
+        self.db
+            .run(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT collection FROM space_record \
+                     WHERE space_uri = ?1 ORDER BY collection",
+                )?;
+                let collections = stmt
+                    .query_map(params![space_uri], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<String>, rusqlite::Error>>()?;
+                Ok(collections)
+            })
+            .await
+    }
+
     pub async fn list_records(
         &self,
         space_uri: &str,
@@ -581,8 +666,35 @@ impl SpaceStore {
             .await
     }
 
-    /// Flag a repo as belonging to a deleted space. Never erases records: the
-    /// data is the user's own (spec §Space deletion).
+    /// Delete this account's repo in a space: all of its records, blob
+    /// references and operation log, the authority's own repo when it deletes
+    /// the space (0016 beta, §Space deletion). The repo's row stays, empty and
+    /// flagged deleted, as the record of the deletion the beta has the
+    /// authority keep, so reads answer `SpaceDeleted`. The blobs' bytes are
+    /// left to the blob collector, as other unreferenced blobs are. Answers
+    /// whether there was a repo.
+    pub async fn delete_repo(&self, space_uri: &str) -> Result<bool> {
+        let space_uri = space_uri.to_string();
+        let empty = LtHash::new().state_bytes().to_vec();
+        self.db
+            .tx(move |tx| {
+                for table in ["space_record", "space_blob_ref", "space_oplog"] {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE space_uri = ?1"),
+                        [&space_uri],
+                    )?;
+                }
+                let n = tx.execute(
+                    "UPDATE space_repo SET deleted = 1, lthash_state = ?2 WHERE space_uri = ?1",
+                    params![space_uri, empty],
+                )?;
+                Ok(n > 0)
+            })
+            .await
+    }
+
+    /// Flag a member's repo as belonging to a deleted space. Never erases
+    /// records: the data is the member's own (spec §Space deletion).
     pub async fn flag_repo_deleted(&self, space_uri: &str) -> Result<bool> {
         let space_uri = space_uri.to_string();
         self.db
@@ -637,6 +749,31 @@ impl SpaceStore {
             .await
     }
 
+    /// Drop every write-notification registration this store holds for a
+    /// space: syncers registered with it as the space's host, and subscribers
+    /// registered on its repo there. Returns how many were removed.
+    ///
+    /// For a deleted space, whose notifications have all been sent: nothing
+    /// will be written there again, and `registerNotify` refuses a deleted
+    /// space, so a registration left behind would only sit until it expired.
+    /// The deletion notice reads its recipients before this runs.
+    pub async fn clear_notify_registrations(&self, space_uri: &str) -> Result<usize> {
+        let space_uri = space_uri.to_string();
+        self.db
+            .run(move |conn| {
+                let host = conn.execute(
+                    "DELETE FROM space_host_reg WHERE space_uri = ?1",
+                    params![space_uri],
+                )?;
+                let repo = conn.execute(
+                    "DELETE FROM space_repo_notify WHERE space_uri = ?1",
+                    params![space_uri],
+                )?;
+                Ok(host + repo)
+            })
+            .await
+    }
+
     /// Unexpired repo-notify subscribers for a space.
     pub async fn repo_notify_endpoints(
         &self,
@@ -661,6 +798,7 @@ impl SpaceStore {
     // ---- space-host role: definitions, members, writers, syncers, jti ----
 
     pub async fn create_space_def(&self, def: SpaceDefRow) -> Result<()> {
+        self.ensure_json_policies().await?;
         let created_at = rsky_common::now();
         self.db
             .run(move |conn| {
@@ -673,9 +811,7 @@ impl SpaceStore {
                     .optional()?;
                 match existing {
                     Some(0) => {
-                        return Err(
-                            SpaceStoreError::RecordExists(def.space_uri.clone()).into()
-                        )
+                        return Err(SpaceStoreError::RecordExists(def.space_uri.clone()).into())
                     }
                     Some(_) => {
                         return Err(SpaceStoreError::SpaceDeleted(def.space_uri.clone()).into())
@@ -684,18 +820,13 @@ impl SpaceStore {
                 }
                 conn.execute(
                     "INSERT INTO space_def \
-                     (space_uri, space_type, skey, policy, app_access, allowed_clients, managing_app, deleted, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
+                     (space_uri, space_type, skey, policy, deleted, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, 0, ?5)",
                     params![
                         def.space_uri,
                         def.space_type,
                         def.skey,
-                        def.policy,
-                        def.app_access,
-                        def.allowed_clients
-                            .as_ref()
-                            .map(|list| serde_json::to_string(list).expect("string list")),
-                        def.managing_app,
+                        serde_json::to_string(&def.policy).expect("policy object"),
                         created_at
                     ],
                 )?;
@@ -704,13 +835,33 @@ impl SpaceStore {
             .await
     }
 
+    /// The space's latest revision: the newest writer-set update's. `None`
+    /// before its first update.
+    pub async fn latest_space_rev(&self, space_uri: &str) -> Result<Option<String>> {
+        self.ensure_sequenced_writer_set().await?;
+        let space_uri = space_uri.to_string();
+        self.db
+            .run(move |conn| {
+                let latest: Option<String> = conn.query_row(
+                    "SELECT MAX(space_rev) FROM space_writer WHERE space_uri = ?1",
+                    params![space_uri],
+                    |row| row.get(0),
+                )?;
+                Ok(latest.filter(|rev| !rev.is_empty()))
+            })
+            .await
+    }
+
     pub async fn get_space_def(&self, space_uri: &str) -> Result<Option<SpaceDefRow>> {
+        // Reads parse the policy as JSON, which a store from before
+        // migration 006 does not hold until it is migrated.
+        self.ensure_json_policies().await?;
         let space_uri = space_uri.to_string();
         self.db
             .run(move |conn| {
                 let row = conn
                     .query_row(
-                        "SELECT space_uri, space_type, skey, policy, app_access, allowed_clients, managing_app, deleted \
+                        "SELECT space_uri, space_type, skey, policy, deleted \
                          FROM space_def WHERE space_uri = ?1",
                         [&space_uri],
                         |row| {
@@ -719,31 +870,19 @@ impl SpaceStore {
                                 row.get::<_, String>(1)?,
                                 row.get::<_, String>(2)?,
                                 row.get::<_, String>(3)?,
-                                row.get::<_, String>(4)?,
-                                row.get::<_, Option<String>>(5)?,
-                                row.get::<_, Option<String>>(6)?,
-                                row.get::<_, i64>(7)?,
+                                row.get::<_, i64>(4)?,
                             ))
                         },
                     )
                     .optional()?;
-                let Some((space_uri, space_type, skey, policy, app_access, allowed, managing_app, deleted)) =
-                    row
-                else {
+                let Some((space_uri, space_type, skey, policy, deleted)) = row else {
                     return Ok(None);
-                };
-                let allowed_clients = match allowed {
-                    Some(json) => Some(serde_json::from_str(&json)?),
-                    None => None,
                 };
                 Ok(Some(SpaceDefRow {
                     space_uri,
                     space_type,
                     skey,
-                    policy,
-                    app_access,
-                    allowed_clients,
-                    managing_app,
+                    policy: serde_json::from_str(&policy)?,
                     deleted: deleted != 0,
                 }))
             })
@@ -763,19 +902,15 @@ impl SpaceStore {
     }
 
     pub async fn update_space_def(&self, def: SpaceDefRow) -> Result<()> {
+        self.ensure_json_policies().await?;
         self.db
             .run(move |conn| {
                 let n = conn.execute(
-                    "UPDATE space_def SET policy = ?2, app_access = ?3, allowed_clients = ?4, managing_app = ?5 \
+                    "UPDATE space_def SET policy = ?2 \
                      WHERE space_uri = ?1 AND deleted = 0",
                     params![
                         def.space_uri,
-                        def.policy,
-                        def.app_access,
-                        def.allowed_clients
-                            .as_ref()
-                            .map(|list| serde_json::to_string(list).expect("string list")),
-                        def.managing_app
+                        serde_json::to_string(&def.policy).expect("policy object"),
                     ],
                 )?;
                 if n == 0 {
@@ -799,25 +934,18 @@ impl SpaceStore {
             .await
     }
 
-    pub async fn add_member(&self, space_uri: &str, did: &str) -> Result<()> {
-        let member_rev = TID::next_str(None)?;
-        let added_at = rsky_common::now();
+    /// `putMember` semantics: add a member or replace their `read`/`write`
+    /// access together, restamping the row's rev and timestamp.
+    pub async fn put_member(
+        &self,
+        space_uri: &str,
+        did: &str,
+        read: bool,
+        write: bool,
+    ) -> Result<()> {
         let (space_uri, did) = (space_uri.to_string(), did.to_string());
         self.db
-            .run(move |conn| {
-                conn.execute(
-                    // Re-adding is idempotent and preserves the original
-                    // metadata -- except when the row predates the metadata
-                    // columns (empty strings), which a re-add fills in.
-                    "INSERT INTO space_member (space_uri, did, member_rev, added_at) \
-                     VALUES (?1, ?2, ?3, ?4) \
-                     ON CONFLICT(space_uri, did) DO UPDATE SET \
-                     member_rev = excluded.member_rev, added_at = excluded.added_at \
-                     WHERE space_member.member_rev = ''",
-                    params![space_uri, did, member_rev, added_at],
-                )?;
-                Ok(())
-            })
+            .run(move |conn| put_member_row(conn, &space_uri, &did, read, write))
             .await
     }
 
@@ -825,11 +953,369 @@ impl SpaceStore {
         let (space_uri, did) = (space_uri.to_string(), did.to_string());
         self.db
             .run(move |conn| {
-                conn.execute(
+                let n = conn.execute(
                     "DELETE FROM space_member WHERE space_uri = ?1 AND did = ?2",
                     params![space_uri, did],
                 )?;
+                if n == 0 {
+                    return Err(SpaceStoreError::MemberNotFound(did.clone()).into());
+                }
                 Ok(())
+            })
+            .await
+    }
+
+    /// `putMembers`: [`SpaceStore::put_member`] for each entry, in one
+    /// transaction, so a failure partway leaves the list as it was.
+    pub async fn put_members(
+        &self,
+        space_uri: &str,
+        members: Vec<(String, bool, bool)>,
+    ) -> Result<()> {
+        let space_uri = space_uri.to_string();
+        self.db
+            .tx(move |tx| {
+                for (did, read, write) in &members {
+                    put_member_row(tx, &space_uri, did, *read, *write)?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// `removeMembers`: drop each DID from the member list in one
+    /// transaction, giving the ones that were members. A DID that is not a
+    /// member is ignored.
+    pub async fn remove_members(&self, space_uri: &str, dids: Vec<String>) -> Result<Vec<String>> {
+        let space_uri = space_uri.to_string();
+        self.db
+            .tx(move |tx| {
+                let mut removed = Vec::new();
+                for did in &dids {
+                    let n = tx.execute(
+                        "DELETE FROM space_member WHERE space_uri = ?1 AND did = ?2",
+                        params![space_uri, did],
+                    )?;
+                    if n > 0 {
+                        removed.push(did.clone());
+                    }
+                }
+                Ok(removed)
+            })
+            .await
+    }
+
+    /// A member's `read`/`write` booleans, `None` for a non-member.
+    pub async fn member_access(&self, space_uri: &str, did: &str) -> Result<Option<(bool, bool)>> {
+        self.ensure_json_policies().await?;
+        let (space_uri, did) = (space_uri.to_string(), did.to_string());
+        self.db
+            .run(move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT read, write FROM space_member WHERE space_uri = ?1 AND did = ?2",
+                        params![space_uri, did],
+                        |row| Ok((row.get::<_, i64>(0)? != 0, row.get::<_, i64>(1)? != 0)),
+                    )
+                    .optional()?)
+            })
+            .await
+    }
+
+    /// Drop the whole member list: a policy migration discards the previous
+    /// policy's state (spec §Space policy).
+    pub async fn clear_members(&self, space_uri: &str) -> Result<()> {
+        let space_uri = space_uri.to_string();
+        self.db
+            .run(move |conn| {
+                conn.execute(
+                    "DELETE FROM space_member WHERE space_uri = ?1",
+                    params![space_uri],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Drop an account from the writer set (`com.atproto.space.removeWriter`,
+    /// and the `removeMember`/`putMember` write-revocation SHOULD).
+    /// Remove `did` from the writer set, sequenced like a write (0016 beta,
+    /// proposal §The sync boundary): its row is marked removed and takes the
+    /// space's next revision, which is answered. `None` when it was not in the
+    /// writer set. An authorized write adds it back.
+    pub async fn remove_writer(&self, space_uri: &str, did: &str) -> Result<Option<WriterAdvance>> {
+        self.ensure_sequenced_writer_set().await?;
+        let (space_uri, did) = (space_uri.to_string(), did.to_string());
+        self.db
+            .run(move |conn| {
+                collect_removed_writers(conn, &space_uri)?;
+                let latest: Option<String> = conn.query_row(
+                    "SELECT MAX(space_rev) FROM space_writer WHERE space_uri = ?1",
+                    params![space_uri],
+                    |row| row.get(0),
+                )?;
+                let latest = latest.filter(|latest| !latest.is_empty());
+                let space_rev = latest
+                    .clone()
+                    .and_then(|latest| rsky_common::tid::TID::next_str(Some(latest)).ok())
+                    .map_or_else(|| rsky_common::tid::TID::next_str(None), Ok)?;
+                let changed = conn.execute(
+                    "UPDATE space_writer SET removed = 1, space_rev = ?3 \
+                     WHERE space_uri = ?1 AND did = ?2 AND removed = 0",
+                    params![space_uri, did, space_rev],
+                )?;
+                Ok((changed > 0).then_some(WriterAdvance {
+                    space_rev,
+                    prev_space_rev: latest,
+                }))
+            })
+            .await
+    }
+
+    /// Replace a space's definition, member list and writer set from an
+    /// `importSpaceMeta` archive, in one transaction (reference `manager.ts`
+    /// `importSpaceMeta`): a failure partway leaves the space as it was. A
+    /// deleted space is not brought back.
+    ///
+    /// A writer that comes with its space revision (the 0016 beta archive's
+    /// `spaceRev`) keeps it, so listWriters reads the same after a migration;
+    /// the others take the next revisions after them, as an accepted update
+    /// would.
+    pub async fn import_meta(
+        &self,
+        def: SpaceDefRow,
+        members: Vec<(String, bool, bool)>,
+        writers: Vec<ImportedWriter>,
+    ) -> Result<()> {
+        self.ensure_json_policies().await?;
+        self.ensure_sequenced_writer_set().await?;
+        let created_at = rsky_common::now();
+        let policy = serde_json::to_string(&def.policy).expect("policy object");
+        self.db
+            .tx(move |tx| {
+                let deleted: Option<i64> = tx
+                    .query_row(
+                        "SELECT deleted FROM space_def WHERE space_uri = ?1",
+                        [&def.space_uri],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                match deleted {
+                    None => {
+                        tx.execute(
+                            "INSERT INTO space_def \
+                             (space_uri, space_type, skey, policy, deleted, created_at) \
+                             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                            params![def.space_uri, def.space_type, def.skey, policy, created_at],
+                        )?;
+                    }
+                    Some(0) => {
+                        tx.execute(
+                            "UPDATE space_def SET policy = ?2 WHERE space_uri = ?1",
+                            params![def.space_uri, policy],
+                        )?;
+                    }
+                    Some(_) => {
+                        return Err(SpaceStoreError::SpaceNotFound(def.space_uri.clone()).into())
+                    }
+                }
+                tx.execute(
+                    "DELETE FROM space_member WHERE space_uri = ?1",
+                    params![def.space_uri],
+                )?;
+                for (did, read, write) in &members {
+                    put_member_row(tx, &def.space_uri, did, *read, *write)?;
+                }
+                tx.execute(
+                    "DELETE FROM space_writer WHERE space_uri = ?1",
+                    params![def.space_uri],
+                )?;
+                for writer in writers.iter().filter(|w| w.space_rev.is_some()) {
+                    tx.execute(
+                        "INSERT INTO space_writer (space_uri, did, rev, hash, space_rev) \
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            def.space_uri,
+                            writer.did,
+                            writer.rev,
+                            writer.hash,
+                            writer.space_rev
+                        ],
+                    )?;
+                }
+                for writer in writers.iter().filter(|w| w.space_rev.is_none()) {
+                    upsert_writer_row(
+                        tx,
+                        &def.space_uri,
+                        &writer.did,
+                        &writer.rev,
+                        writer.hash.clone(),
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// `clearRecords`: drop every record except the `keep` collections (the
+    /// published policy/member records in the authority's own repo), advance
+    /// to a fresh rev whose digest covers only what remains, and empty the
+    /// operation log (spec §Repo lifecycle).
+    pub async fn clear_repo(&self, space: &SpaceId, keep: &[&str]) -> Result<SpaceCommitResult> {
+        let rev = TID::next_str(None)?;
+        let keep: Vec<String> = keep.iter().map(|c| c.to_string()).collect();
+        let space_uri = space.uri();
+        let (authority, space_type, skey) = (
+            space.authority.clone(),
+            space.space_type.clone(),
+            space.skey.clone(),
+        );
+        self.db
+            .tx(move |tx| {
+                let survivors: Vec<(String, String, String)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT collection, rkey, cid FROM space_record WHERE space_uri = ?1",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![space_uri], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })?
+                        .collect::<Result<Vec<_>, rusqlite::Error>>()?;
+                    drop(stmt);
+                    rows
+                };
+                let mut lthash = LtHash::new();
+                for (collection, rkey, cid) in &survivors {
+                    if keep.iter().any(|c| c == collection) {
+                        lthash.add(&element(collection, rkey, cid));
+                        continue;
+                    }
+                    tx.execute(
+                        "DELETE FROM space_record WHERE space_uri = ?1 AND collection = ?2 AND rkey = ?3",
+                        params![space_uri, collection, rkey],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM space_blob_ref WHERE space_uri = ?1 AND collection = ?2 AND rkey = ?3",
+                        params![space_uri, collection, rkey],
+                    )?;
+                }
+                tx.execute(
+                    "DELETE FROM space_oplog WHERE space_uri = ?1",
+                    params![space_uri],
+                )?;
+                let state = lthash.state_bytes().to_vec();
+                let n = tx.execute(
+                    "UPDATE space_repo SET rev = ?2, lthash_state = ?3, oplog_floor_rev = NULL \
+                     WHERE space_uri = ?1",
+                    params![space_uri, rev, state],
+                )?;
+                if n == 0 {
+                    tx.execute(
+                        "INSERT INTO space_repo \
+                         (space_uri, authority, space_type, skey, rev, lthash_state, oplog_floor_rev, deleted, created_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, ?7)",
+                        params![space_uri, authority, space_type, skey, rev, state, rsky_common::now()],
+                    )?;
+                }
+                Ok(SpaceCommitResult {
+                    rev: rev.clone(),
+                    hash: lthash.hash(),
+                    results: Vec::new(),
+                })
+            })
+            .await
+    }
+
+    /// Replace a repo wholesale from an imported archive (spec §Repo
+    /// lifecycle): drop records, blob refs, and the oplog, rebuild under a
+    /// fresh rev. The digest is recomputed from the imported records, so a
+    /// well-formed archive lands on the commit data it carried. `published`
+    /// (the authority's policy and member records, republished from its
+    /// configuration) is then applied as a commit of its own, in the same
+    /// transaction, so a failure leaves the repo as it was (reference
+    /// `importRepo.ts`).
+    pub async fn replace_repo(
+        &self,
+        space: &SpaceId,
+        records: Vec<ImportedRecord>,
+        published: Vec<SpaceWrite>,
+        window: usize,
+    ) -> Result<SpaceCommitResult> {
+        let rev = TID::next_str(None)?;
+        let published = prepare_writes(published)?;
+        let space_uri = space.uri();
+        let (authority, space_type, skey) = (
+            space.authority.clone(),
+            space.space_type.clone(),
+            space.skey.clone(),
+        );
+        self.db
+            .tx(move |tx| {
+                tx.execute(
+                    "DELETE FROM space_record WHERE space_uri = ?1",
+                    params![space_uri],
+                )?;
+                tx.execute(
+                    "DELETE FROM space_blob_ref WHERE space_uri = ?1",
+                    params![space_uri],
+                )?;
+                tx.execute(
+                    "DELETE FROM space_oplog WHERE space_uri = ?1",
+                    params![space_uri],
+                )?;
+                let mut lthash = LtHash::new();
+                for record in &records {
+                    tx.execute(
+                        "INSERT INTO space_record (space_uri, collection, rkey, cid, rev, value) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            space_uri,
+                            record.collection,
+                            record.rkey,
+                            record.cid,
+                            rev,
+                            record.bytes
+                        ],
+                    )?;
+                    for blob_cid in &record.blob_cids {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO space_blob_ref (space_uri, blob_cid, collection, rkey) \
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![space_uri, blob_cid, record.collection, record.rkey],
+                        )?;
+                    }
+                    lthash.add(&element(&record.collection, &record.rkey, &record.cid));
+                }
+                let state = lthash.state_bytes().to_vec();
+                let n = tx.execute(
+                    "UPDATE space_repo SET rev = ?2, lthash_state = ?3, oplog_floor_rev = NULL \
+                     WHERE space_uri = ?1",
+                    params![space_uri, rev, state],
+                )?;
+                if n == 0 {
+                    tx.execute(
+                        "INSERT INTO space_repo \
+                         (space_uri, authority, space_type, skey, rev, lthash_state, oplog_floor_rev, deleted, created_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, ?7)",
+                        params![space_uri, authority, space_type, skey, rev, state, rsky_common::now()],
+                    )?;
+                }
+                if !published.is_empty() {
+                    return apply_writes_tx(
+                        tx,
+                        &space_uri,
+                        &authority,
+                        &space_type,
+                        &skey,
+                        &published,
+                        window,
+                    );
+                }
+                Ok(SpaceCommitResult {
+                    rev: rev.clone(),
+                    hash: lthash.hash(),
+                    results: Vec::new(),
+                })
             })
             .await
     }
@@ -839,19 +1325,27 @@ impl SpaceStore {
         space_uri: &str,
         limit: usize,
         cursor: Option<String>,
-    ) -> Result<Vec<(String, String, String)>> {
+    ) -> Result<Vec<MemberRow>> {
+        self.ensure_json_policies().await?;
         let space_uri = space_uri.to_string();
         self.db
             .run(move |conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT did, member_rev, added_at FROM space_member WHERE space_uri = ?1 \
-                     AND (?2 IS NULL OR did > ?2) ORDER BY did LIMIT ?3",
+                    "SELECT did, read, write, member_rev, added_at FROM space_member \
+                     WHERE space_uri = ?1 AND (?2 IS NULL OR did > ?2) \
+                     ORDER BY did LIMIT ?3",
                 )?;
                 let rows = stmt
                     .query_map(params![space_uri, cursor, limit as i64], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        Ok(MemberRow {
+                            did: row.get(0)?,
+                            read: row.get::<_, i64>(1)? != 0,
+                            write: row.get::<_, i64>(2)? != 0,
+                            member_rev: row.get(3)?,
+                            added_at: row.get(4)?,
+                        })
                     })?
-                    .collect::<Result<Vec<(String, String, String)>, rusqlite::Error>>()?;
+                    .collect::<Result<Vec<MemberRow>, rusqlite::Error>>()?;
                 Ok(rows)
             })
             .await
@@ -891,38 +1385,97 @@ impl SpaceStore {
             .await
     }
 
+    /// Bring the writer set's schema up to the sequenced one (migration 008)
+    /// if this store predates it.
+    ///
+    /// The writer set is maintained and read through the authority's store
+    /// opened for reading, and a store migrates only when opened for writing.
+    /// So an authority that has not written since an upgrade would otherwise
+    /// serve a writer set its schema cannot express. `space_writer` is an
+    /// rsky-only table, which no other implementation reads; the migration runs
+    /// through the ordinary migrator, so it is recorded as on any write.
+    async fn ensure_sequenced_writer_set(&self) -> Result<()> {
+        // 009, sequenced removals, is the latest migration of the writer set:
+        // a store that has it has 008 too.
+        self.migrate_unless_column("space_writer", "removed").await
+    }
+
+    /// Bring the policy schema up to the JSON one (migration 006) if this
+    /// store predates it, before a policy is written.
+    ///
+    /// Space definitions are written through the authority's store opened for
+    /// reading too. A JSON policy written into an older store would otherwise
+    /// sit under the legacy schema until something else migrated the store
+    /// (e.g. the writer set above), and 006 would then convert it a second
+    /// time.
+    async fn ensure_json_policies(&self) -> Result<()> {
+        self.migrate_unless_column("space_member", "read").await
+    }
+
+    /// Run the actor-store migrations if `table` lacks `column`, the mark of
+    /// the migration a caller needs.
+    async fn migrate_unless_column(&self, table: &'static str, column: &'static str) -> Result<()> {
+        let current = self
+            .db
+            .run(move |conn| {
+                let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+                let has = stmt
+                    .query_map([table], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<String>, rusqlite::Error>>()?
+                    .iter()
+                    .any(|name| name == column);
+                Ok(has)
+            })
+            .await?;
+        if !current {
+            crate::db::migrator::migrate_to_latest(
+                &self.db,
+                crate::actor_store::db::ACTOR_DB_MIGRATION_SET,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Record that `did`'s repo advanced to `rev` (with commit digest `hash`,
+    /// hex) in the space's writer set.
+    ///
+    /// An update that does not move the writer forward is ignored, as the
+    /// proposal asks of write notifications ("updates with a lower or equal
+    /// revision should be ignored"). The one exception is the same revision
+    /// arriving with a digest the row lacked, which fills it in. Returns the
+    /// space revisions an accepted update was assigned, for a forward to
+    /// syncers; `None` when it was ignored.
     pub async fn upsert_writer(
         &self,
         space_uri: &str,
         did: &str,
         rev: &str,
         hash: Option<String>,
-    ) -> Result<()> {
+    ) -> Result<Option<WriterAdvance>> {
+        self.ensure_sequenced_writer_set().await?;
         let (space_uri, did, rev) = (space_uri.to_string(), did.to_string(), rev.to_string());
         self.db
-            .run(move |conn| {
-                conn.execute(
-                    "INSERT INTO space_writer (space_uri, did, rev, hash) VALUES (?1, ?2, ?3, ?4) \
-                     ON CONFLICT (space_uri, did) DO UPDATE SET rev = excluded.rev, hash = excluded.hash",
-                    params![space_uri, did, rev, hash],
-                )?;
-                Ok(())
-            })
+            .run(move |conn| upsert_writer_row(conn, &space_uri, &did, &rev, hash.clone()))
             .await
     }
 
+    /// The writer set in ascending space revision, after `cursor` (a space
+    /// revision, exclusive).
     pub async fn list_writers(
         &self,
         space_uri: &str,
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Vec<SpaceWriterRow>> {
+        self.ensure_sequenced_writer_set().await?;
         let space_uri = space_uri.to_string();
         self.db
             .run(move |conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT did, rev, hash FROM space_writer WHERE space_uri = ?1 \
-                     AND (?2 IS NULL OR did > ?2) ORDER BY did LIMIT ?3",
+                    "SELECT did, rev, hash, space_rev FROM space_writer WHERE space_uri = ?1 \
+                     AND removed = 0 \
+                     AND (?2 IS NULL OR space_rev > ?2) ORDER BY space_rev, did LIMIT ?3",
                 )?;
                 let rows = stmt
                     .query_map(params![space_uri, cursor, limit as i64], |row| {
@@ -930,10 +1483,250 @@ impl SpaceStore {
                             did: row.get(0)?,
                             rev: row.get(1)?,
                             hash: row.get(2)?,
+                            space_rev: row.get(3)?,
                         })
                     })?
                     .collect::<Result<Vec<SpaceWriterRow>, rusqlite::Error>>()?;
                 Ok(rows)
+            })
+            .await
+    }
+
+    /// The writer set as the 0016 beta's listWriters gives it: each repo's
+    /// latest update after space revision `cursor` (exclusive), a write or a
+    /// removal, ordered by space revision.
+    pub async fn list_writer_feed(
+        &self,
+        space_uri: &str,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Result<Vec<WriterFeedRow>> {
+        self.ensure_sequenced_writer_set().await?;
+        let space_uri = space_uri.to_string();
+        self.db
+            .run(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT did, rev, hash, space_rev, removed FROM space_writer \
+                     WHERE space_uri = ?1 AND (?2 IS NULL OR space_rev > ?2) \
+                     ORDER BY space_rev, did LIMIT ?3",
+                )?;
+                let rows = stmt
+                    .query_map(params![space_uri, cursor, limit as i64], |row| {
+                        Ok(WriterFeedRow {
+                            writer: SpaceWriterRow {
+                                did: row.get(0)?,
+                                rev: row.get(1)?,
+                                hash: row.get(2)?,
+                                space_rev: row.get(3)?,
+                            },
+                            removed: row.get::<_, i64>(4)? != 0,
+                        })
+                    })?
+                    .collect::<Result<Vec<WriterFeedRow>, rusqlite::Error>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    /// Whether `endpoint` and `token` already hold a registration for the
+    /// space (0016 beta, proposal §Registering for notifications), lapsed or
+    /// not. A store that never registered one has no table for them.
+    pub async fn sync_registration_exists(
+        &self,
+        space_uri: &str,
+        endpoint: &str,
+        token: &str,
+    ) -> Result<bool> {
+        let (space_uri, endpoint, token) = (
+            space_uri.to_string(),
+            endpoint.to_string(),
+            token.to_string(),
+        );
+        self.db
+            .run(move |conn| {
+                let has_table = conn
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                        [SYNC_REGISTRATION_TABLE],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if !has_table {
+                    return Ok(false);
+                }
+                Ok(conn
+                    .query_row(
+                        "SELECT 1 FROM space_sync_registration \
+                         WHERE space_uri = ?1 AND endpoint = ?2 AND token = ?3",
+                        params![space_uri, endpoint, token],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some())
+            })
+            .await
+    }
+
+    /// Register, or renew, `endpoint` and `token` for the space until
+    /// `expires_at`, the expiry of the credential its authorization issued.
+    /// The table is made by the first registration.
+    pub async fn put_sync_registration(
+        &self,
+        space_uri: &str,
+        endpoint: &str,
+        token: &str,
+        expires_at: &str,
+        jti: &str,
+    ) -> Result<()> {
+        let (space_uri, endpoint, token, expires_at, jti) = (
+            space_uri.to_string(),
+            endpoint.to_string(),
+            token.to_string(),
+            expires_at.to_string(),
+            jti.to_string(),
+        );
+        let created_at = rsky_common::now();
+        self.db
+            .run(move |conn| {
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS space_sync_registration (\
+                     space_uri TEXT NOT NULL, \
+                     endpoint TEXT NOT NULL, \
+                     token TEXT NOT NULL, \
+                     expires_at TEXT NOT NULL, \
+                     created_at TEXT NOT NULL, \
+                     expiry_notified INTEGER NOT NULL DEFAULT 0, \
+                     jti TEXT NOT NULL DEFAULT '', \
+                     PRIMARY KEY (space_uri, endpoint, token))",
+                    [],
+                )?;
+                // A renewal is a fresh registration: its next lapse is told
+                // again.
+                conn.execute(
+                    "INSERT INTO space_sync_registration \
+                     (space_uri, endpoint, token, expires_at, created_at, jti) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                     ON CONFLICT (space_uri, endpoint, token) DO UPDATE SET \
+                     expires_at = excluded.expires_at, expiry_notified = 0, jti = excluded.jti",
+                    params![space_uri, endpoint, token, expires_at, created_at, jti],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Drop the registration for `endpoint` and `token`: its syncer was
+    /// denied when it reauthorized with it (0016 beta, §Registering for
+    /// notifications).
+    pub async fn drop_sync_registration(
+        &self,
+        space_uri: &str,
+        endpoint: &str,
+        token: &str,
+    ) -> Result<()> {
+        let (space_uri, endpoint, token) = (
+            space_uri.to_string(),
+            endpoint.to_string(),
+            token.to_string(),
+        );
+        self.db
+            .run(move |conn| {
+                if has_sync_registration_table(conn)? {
+                    conn.execute(
+                        "DELETE FROM space_sync_registration \
+                         WHERE space_uri = ?1 AND endpoint = ?2 AND token = ?3",
+                        params![space_uri, endpoint, token],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Drop the registrations whose latest authorization issued one of
+    /// `jtis`, now revoked (0016 beta, §Registering for notifications).
+    pub async fn drop_sync_registrations_for(
+        &self,
+        space_uri: &str,
+        jtis: Vec<String>,
+    ) -> Result<()> {
+        let space_uri = space_uri.to_string();
+        self.db
+            .run(move |conn| {
+                if has_sync_registration_table(conn)? {
+                    for jti in &jtis {
+                        conn.execute(
+                            "DELETE FROM space_sync_registration \
+                             WHERE space_uri = ?1 AND jti = ?2",
+                            params![space_uri, jti],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Every 0016 beta registration for the space, active or lapsed. None
+    /// when the store never registered one.
+    pub async fn sync_registrations(&self, space_uri: &str) -> Result<Vec<SyncRegistration>> {
+        let space_uri = space_uri.to_string();
+        self.db
+            .run(move |conn| {
+                let has_table = conn
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                        [SYNC_REGISTRATION_TABLE],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if !has_table {
+                    return Ok(Vec::new());
+                }
+                let mut stmt = conn.prepare(
+                    "SELECT endpoint, token, expires_at, expiry_notified \
+                     FROM space_sync_registration WHERE space_uri = ?1 \
+                     ORDER BY endpoint, token",
+                )?;
+                let rows = stmt
+                    .query_map([&space_uri], |row| {
+                        Ok(SyncRegistration {
+                            endpoint: row.get(0)?,
+                            token: row.get(1)?,
+                            expires_at: row.get(2)?,
+                            expiry_notified: row.get::<_, i64>(3)? != 0,
+                        })
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    /// Record that a lapsed registration was sent its expiry notice; answers
+    /// whether this call recorded it (and so should send it).
+    pub async fn mark_expiry_notified(
+        &self,
+        space_uri: &str,
+        endpoint: &str,
+        token: &str,
+    ) -> Result<bool> {
+        let (space_uri, endpoint, token) = (
+            space_uri.to_string(),
+            endpoint.to_string(),
+            token.to_string(),
+        );
+        self.db
+            .run(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE space_sync_registration SET expiry_notified = 1 \
+                     WHERE space_uri = ?1 AND endpoint = ?2 AND token = ?3 \
+                     AND expiry_notified = 0",
+                    params![space_uri, endpoint, token],
+                )?;
+                Ok(changed == 1)
             })
             .await
     }
@@ -1022,6 +1815,139 @@ fn row_to_record(row: &rusqlite::Row) -> Result<SpaceRecordRow, rusqlite::Error>
         rev: row.get(3)?,
         value: row.get(4)?,
     })
+}
+
+/// Encode each write's record, for [`apply_writes_tx`].
+fn prepare_writes(writes: Vec<SpaceWrite>) -> Result<Vec<PreparedSpaceWrite>> {
+    writes
+        .into_iter()
+        .map(|write| {
+            let (action, new, swap_cid) = match &write {
+                SpaceWrite::Create { value, .. } => (PreparedAction::Create, Some(value), None),
+                SpaceWrite::Update {
+                    value, swap_cid, ..
+                } => (PreparedAction::Update, Some(value), Some(swap_cid.clone())),
+                SpaceWrite::Delete { swap_cid, .. } => {
+                    (PreparedAction::Delete, None, Some(swap_cid.clone()))
+                }
+            };
+            let new = match new {
+                Some(value) => {
+                    let (cid, bytes) = encode_record(value)?;
+                    Some((cid, bytes, blob_cids_in_record(value)))
+                }
+                None => None,
+            };
+            Ok(PreparedSpaceWrite {
+                collection: write.collection().to_string(),
+                rkey: write.rkey().to_string(),
+                new,
+                action,
+                swap_cid,
+            })
+        })
+        .collect::<Result<Vec<PreparedSpaceWrite>>>()
+}
+
+/// `putMember` semantics: add a member or replace their `read`/`write`
+/// access together, restamping the row's rev and timestamp.
+fn put_member_row(
+    conn: &rusqlite::Connection,
+    space_uri: &str,
+    did: &str,
+    read: bool,
+    write: bool,
+) -> Result<()> {
+    let member_rev = TID::next_str(None)?;
+    let added_at = rsky_common::now();
+    conn.execute(
+        "INSERT INTO space_member (space_uri, did, read, write, member_rev, added_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(space_uri, did) DO UPDATE SET \
+         read = excluded.read, write = excluded.write, \
+         member_rev = excluded.member_rev, added_at = excluded.added_at",
+        params![
+            space_uri,
+            did,
+            read as i64,
+            write as i64,
+            member_rev,
+            added_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// [`SpaceStore::upsert_writer`] on a connection or transaction.
+/// Whether the store has made its registration table (made by the first
+/// registration).
+fn has_sync_registration_table(conn: &rusqlite::Connection) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [SYNC_REGISTRATION_TABLE],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// How long a removed repo stays in the writer set before it may be
+/// collected (0016 beta, §The sync boundary: "at least 72 hrs"). A syncer
+/// whose last space revision is older lists the whole writer set instead.
+const REMOVED_WRITER_RETENTION: std::time::Duration = std::time::Duration::from_secs(72 * 3600);
+
+/// Collect `space_uri`'s removed writers whose removal, read from its space
+/// revision (a TID), is older than [`REMOVED_WRITER_RETENTION`]. Run as the
+/// writer set is written to; no notification is sent.
+fn collect_removed_writers(conn: &rusqlite::Connection, space_uri: &str) -> Result<()> {
+    let micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .saturating_sub(REMOVED_WRITER_RETENTION)
+        .as_micros() as usize;
+    let cutoff = TID::from_time(micros, 0).to_string();
+    conn.execute(
+        "DELETE FROM space_writer WHERE space_uri = ?1 AND removed = 1 AND space_rev < ?2",
+        params![space_uri, cutoff],
+    )?;
+    Ok(())
+}
+
+fn upsert_writer_row(
+    conn: &rusqlite::Connection,
+    space_uri: &str,
+    did: &str,
+    rev: &str,
+    hash: Option<String>,
+) -> Result<Option<WriterAdvance>> {
+    collect_removed_writers(conn, space_uri)?;
+    // Each accepted update takes the next space revision: a TID after the
+    // space's latest, so the writer set reads as a feed.
+    let latest: Option<String> = conn.query_row(
+        "SELECT MAX(space_rev) FROM space_writer WHERE space_uri = ?1",
+        params![space_uri],
+        |row| row.get(0),
+    )?;
+    let latest = latest.filter(|latest| !latest.is_empty());
+    let space_rev = latest
+        .clone()
+        .and_then(|latest| rsky_common::tid::TID::next_str(Some(latest)).ok())
+        .map_or_else(|| rsky_common::tid::TID::next_str(None), Ok)?;
+    let changed = conn.execute(
+        "INSERT INTO space_writer (space_uri, did, rev, hash, space_rev) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT (space_uri, did) DO UPDATE \
+         SET rev = excluded.rev, hash = excluded.hash, space_rev = excluded.space_rev, \
+         removed = 0 \
+         WHERE excluded.rev > space_writer.rev \
+            OR (excluded.rev = space_writer.rev \
+                AND space_writer.hash IS NULL AND excluded.hash IS NOT NULL)",
+        params![space_uri, did, rev, hash, space_rev],
+    )?;
+    Ok((changed > 0).then_some(WriterAdvance {
+        space_rev,
+        prev_space_rev: latest,
+    }))
 }
 
 fn apply_writes_tx(

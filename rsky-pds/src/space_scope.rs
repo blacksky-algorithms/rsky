@@ -302,9 +302,76 @@ pub fn authorize(
     })
 }
 
+/// Whether `scopes` cover a `listSpaces` filter (0016 beta, §XRPC API): a
+/// `read_self` grant for every space key, whose space type is `*` or the
+/// filter's, and whose authority is `*` or the filter's (`self` being the
+/// session's DID). An unfiltered listing thus needs `space:*?authority=*`.
+pub fn authorize_listing(
+    scopes: &[SpaceScope],
+    session_did: &str,
+    space_type: Option<&str>,
+    authority: Option<&str>,
+) -> bool {
+    scopes.iter().any(|scope| {
+        let type_ok = scope.space_type == "*" || Some(scope.space_type.as_str()) == space_type;
+        let authority_ok = match scope.authority.as_str() {
+            "*" => true,
+            "self" => authority == Some(session_did),
+            grant => Some(grant) == authority,
+        };
+        type_ok && authority_ok && scope.skey == "*" && scope.permits_read_self(None)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listing_is_covered_by_read_self_matching_its_filter() {
+        let grants = |s: &str| vec![scope(s)];
+        let named = grants(&format!(
+            "space:{FORUM}?authority={OTHER_AUTH}&action=read_self"
+        ));
+        assert!(authorize_listing(
+            &named,
+            SELF_DID,
+            Some(FORUM),
+            Some(OTHER_AUTH)
+        ));
+        assert!(!authorize_listing(
+            &named,
+            SELF_DID,
+            Some(FORUM),
+            Some(SELF_DID)
+        ));
+        assert!(!authorize_listing(&named, SELF_DID, Some(FORUM), None));
+        let own = grants(&format!("space:{FORUM}?action=read_self"));
+        assert!(authorize_listing(
+            &own,
+            SELF_DID,
+            Some(FORUM),
+            Some(SELF_DID)
+        ));
+        assert!(!authorize_listing(&own, SELF_DID, None, Some(SELF_DID)));
+        // One space key is not every space.
+        let one_key = grants(&format!("space:{FORUM}?skey=main&action=read_self"));
+        assert!(!authorize_listing(
+            &one_key,
+            SELF_DID,
+            Some(FORUM),
+            Some(SELF_DID)
+        ));
+        let all = grants("space:*?authority=*&action=read_self");
+        assert!(authorize_listing(&all, SELF_DID, None, None));
+        let write_only = grants(&format!("space:{FORUM}?action=create&collection={THREAD}"));
+        assert!(!authorize_listing(
+            &write_only,
+            SELF_DID,
+            Some(FORUM),
+            Some(SELF_DID)
+        ));
+    }
 
     const SELF_DID: &str = "did:plc:granter";
     const OTHER_AUTH: &str = "did:plc:abc123";

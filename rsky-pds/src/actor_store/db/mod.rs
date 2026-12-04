@@ -218,6 +218,68 @@ pub const ACTOR_DB_MIGRATIONS: &[Migration] = &[
         PRIMARY KEY (\"repairId\", \"stepNo\")\
     );",
     },
+    // Member-list entries carry independent read/write booleans, and a
+    // space's configuration is a `$type`-tagged policy object stored as JSON
+    // (spec §Space policy). The legacy `policy` scalar and `app_access`/
+    // `allowed_clients`/`managing_app` columns are folded into the object;
+    // pre-migration rows map 'public' onto a fully public memberspace (the
+    // old code tracked every writer), 'member-list' onto a plain memberspace
+    // (preserving allowed_clients as allowedApps), and 'managing-app' onto a
+    // managedspace. A row that already holds a JSON policy is kept: one can be
+    // written before this migration runs, through a store opened for reading
+    // (none of the legacy scalars is valid JSON).
+    Migration {
+        name: "006",
+        sql: "\
+    ALTER TABLE space_member ADD COLUMN read INTEGER NOT NULL DEFAULT 1;\
+    ALTER TABLE space_member ADD COLUMN write INTEGER NOT NULL DEFAULT 1;\
+    UPDATE space_def SET policy = \
+    CASE \
+        WHEN json_valid(policy) THEN policy \
+        WHEN policy = 'managing-app' AND managing_app IS NOT NULL \
+            THEN json_set('{\"$type\":\"com.atproto.managedspace.policy\"}', '$.managingApp', managing_app) \
+        WHEN app_access = 'allow-list' AND allowed_clients IS NOT NULL \
+            THEN json_set( \
+                CASE WHEN policy = 'public' \
+                    THEN '{\"$type\":\"com.atproto.memberspace.policy\",\"publicRead\":true,\"publicWrite\":true}' \
+                    ELSE '{\"$type\":\"com.atproto.memberspace.policy\"}' END, \
+                '$.allowedApps', json(allowed_clients)) \
+        WHEN policy = 'public' \
+            THEN '{\"$type\":\"com.atproto.memberspace.policy\",\"publicRead\":true,\"publicWrite\":true}' \
+        ELSE '{\"$type\":\"com.atproto.memberspace.policy\"}' \
+    END;",
+    },
+    // Revoked space credentials (spec §Access control): a repo host keeps
+    // each revoked jti for at least 60 minutes, by which time every
+    // credential with it has expired anyway.
+    Migration {
+        name: "007",
+        sql: "\
+    CREATE TABLE space_revoked (\
+        space_uri TEXT NOT NULL, \
+        jti TEXT NOT NULL, \
+        revoked_at INTEGER NOT NULL, \
+        PRIMARY KEY (space_uri, jti)\
+    );",
+    },
+    // A sequenced writer set (2026-10-01 spaces alpha): each writer carries
+    // the space revision of its latest accepted update, and listRepos pages in
+    // that order. Existing rows take their repo rev, also a TID, so they sort
+    // before anything stamped after the upgrade.
+    Migration {
+        name: "008",
+        sql: "\
+    ALTER TABLE space_writer ADD COLUMN space_rev TEXT NOT NULL DEFAULT '';\
+    UPDATE space_writer SET space_rev = rev WHERE space_rev = '';\
+    CREATE INDEX space_writer_space_rev_idx ON space_writer (space_uri, space_rev);",
+    },
+    // Sequenced removals (0016 beta): a writer removed from the writer set
+    // keeps its row, marked, with the space revision of its removal, so
+    // listWriters can report it and syncers learn of it.
+    Migration {
+        name: "009",
+        sql: "ALTER TABLE space_writer ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;",
+    },
 ];
 
 /// The first migration is the reference actor-store schema; the rest are
@@ -354,6 +416,7 @@ mod tests {
                 "space_record",
                 "space_repo",
                 "space_repo_notify",
+                "space_revoked",
                 "space_used_jti",
                 "space_writer"
             ]

@@ -1,10 +1,26 @@
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Policy {
-    Public,
-    MemberList,
-    ManagingApp,
-}
+//! # DEPRECATED - Backward Compatibility Only
+//!
+//! This module contains legacy types for the deprecated
+//! `com.atproto.simplespace.*` API namespace.
+//!
+//! **DO NOT USE IN NEW CODE.**
+//!
+//! These types exist solely to maintain backward compatibility
+//! with applications that haven't migrated to the new space APIs:
+//! - `com.atproto.space.*`
+//! - `com.atproto.memberspace.*`
+//! - `com.atproto.managedspace.*`
+//! - `com.atproto.personalspace.*`
+//!
+//! **Support Status:** Indefinite backward compatibility support
+//!
+//! This API will continue to work indefinitely. Client applications
+//! are encouraged to migrate to the new APIs for better feature support.
+//!
+//! See implementation plan: `20261104_0537_PLAN.md`
+//! See breaking changes review: `20261103_1245_REVIEW.md`
+
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "$type")]
@@ -23,15 +39,30 @@ pub struct AppAccessAllowList {
     pub allowed: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Space configuration for the legacy simplespace API.
+///
+/// Note: `policy` is stored as a string ("public", "member-list", "managing-app")
+/// to match the original JSON schema.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
+    /// Policy type: "public", "member-list", or "managing-app"
+    /// Defaults to None -> "member-list" in config_to_policy
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub policy: Option<Policy>,
+    pub policy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_access: Option<AppAccess>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub managing_app: Option<String>,
+}
+
+/// A [`Config`] as the legacy `getSpace` answered it: tagged with
+/// `$type: com.atproto.simplespace.defs#config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "$type")]
+pub enum TypedConfig {
+    #[serde(rename = "com.atproto.simplespace.defs#config")]
+    Config(Config),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +113,10 @@ pub struct ListMembersParams {
     pub cursor: Option<String>,
 }
 
+/// Legacy member representation.
+///
+/// Note: `member_rev` and `added_at` are required strings (not Option)
+/// in the legacy API. Empty strings are used for rows that predate the columns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub did: String,
@@ -137,13 +172,6 @@ mod tests {
     }
 
     #[test]
-    fn policy_values_match_lexicon_known_values() {
-        roundtrip(&Policy::Public, r#""public""#);
-        roundtrip(&Policy::MemberList, r#""member-list""#);
-        roundtrip(&Policy::ManagingApp, r#""managing-app""#);
-    }
-
-    #[test]
     fn app_access_union_variants() {
         roundtrip(
             &AppAccess::Open(AppAccessOpen {}),
@@ -169,7 +197,7 @@ mod tests {
         );
         roundtrip(
             &Config {
-                policy: Some(Policy::ManagingApp),
+                policy: Some("managing-app".to_string()),
                 app_access: Some(AppAccess::AllowList(AppAccessAllowList {
                     allowed: vec!["https://app.example.com/client-metadata.json".to_string()],
                 })),
@@ -180,13 +208,21 @@ mod tests {
     }
 
     #[test]
+    fn config_default_is_empty() {
+        let config = Config::default();
+        assert_eq!(config.policy, None);
+        assert_eq!(config.app_access, None);
+        assert_eq!(config.managing_app, None);
+    }
+
+    #[test]
     fn create_space_pair() {
         roundtrip(
             &CreateSpaceInput {
                 space_type: "com.example.forum".to_string(),
                 skey: Some("self".to_string()),
                 config: Some(Config {
-                    policy: Some(Policy::Public),
+                    policy: Some("public".to_string()),
                     app_access: None,
                     managing_app: None,
                 }),
@@ -207,7 +243,7 @@ mod tests {
             &UpdateSpaceInput {
                 space: SPACE.to_string(),
                 config: Config {
-                    policy: Some(Policy::MemberList),
+                    policy: Some("member-list".to_string()),
                     app_access: None,
                     managing_app: None,
                 },

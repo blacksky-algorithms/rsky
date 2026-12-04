@@ -10,9 +10,12 @@ use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::NotifySpaceDeletedInput;
 
-/// Inbound space-deletion notification (repo-host role): flag every local
-/// repo in the space as deleted. Never erases record rows: the data is the
-/// user's own (spec §Space deletion).
+/// Inbound space-deletion notification (repo-host role), the alpha's: the 0016
+/// beta notifies only syncers, and "Members' repo hosts are not notified on
+/// deletion" (§Space deletion). A host that still sends it is answered: each
+/// local repo stops telling the space's syncers of its writes and the space
+/// leaves the account's enrollment, but the repo and its records stay the
+/// member's own, readable by the member as before.
 #[tracing::instrument(skip_all)]
 #[rocket::post(
     "/xrpc/com.atproto.space.notifySpaceDeleted",
@@ -64,10 +67,18 @@ pub async fn space_notify_space_deleted(
         else {
             continue;
         };
-        match reader.space.flag_repo_deleted(&space_id.uri()).await {
-            Ok(true) => tracing::info!(%did, space = %space_id.uri(), "flagged repo deleted"),
-            Ok(false) => {}
-            Err(error) => tracing::warn!(%error, %did, "failed to flag repo deleted"),
+        // Nor does the space stay in this account's listSpaces.
+        if let Err(error) = reader.space.remove_joined(&space_id.uri()).await {
+            tracing::warn!(%error, %did, "failed to clear enrollment");
+        }
+        // Subscribers registered on this account's repo in the deleted space
+        // will hear nothing more from it.
+        if let Err(error) = reader
+            .space
+            .clear_notify_registrations(&space_id.uri())
+            .await
+        {
+            tracing::warn!(%error, %did, "failed to clear notify registrations");
         }
     }
     Ok(())

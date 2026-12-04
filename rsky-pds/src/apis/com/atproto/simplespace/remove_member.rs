@@ -1,14 +1,19 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::simplespace::{require_manage, space_error};
-use crate::apis::com::atproto::space::parse_space_uri;
+use crate::apis::com::atproto::memberspace::remove_member::memberspace_remove_member;
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
-use crate::space_scope::ManageOp;
+use crate::config::ServerConfig;
 use rocket::serde::json::Json;
 use rocket::State;
+use rsky_lexicon::com::atproto::memberspace as new_memberspace;
+#[allow(deprecated)]
 use rsky_lexicon::com::atproto::simplespace::RemoveMemberInput;
 
+/// DEPRECATED: Remove member using old simplespace API.
+///
+/// Supported indefinitely (legacy API)
 #[tracing::instrument(skip_all)]
 #[rocket::post(
     "/xrpc/com.atproto.simplespace.removeMember",
@@ -20,35 +25,22 @@ pub async fn simplespace_remove_member(
     auth: AccessSpace,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
+    server_config: &State<ServerConfig>,
+    account_manager: AccountManager,
 ) -> Result<(), ApiError> {
-    let RemoveMemberInput { space, did: member } = body.into_inner();
-    let space_id = parse_space_uri(&space)?;
-    let credentials = auth.access.credentials.expect("credentials populated");
-    let did = credentials.did.clone().expect("did populated");
-    require_manage(&credentials, &did, &space_id, ManageOp::Update)?;
-    let reader = actor_store
-        .read(did.clone(), blobstore_factory.blobstore(did.clone()))
-        .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
-    reader
-        .space
-        .live_space_def(&space_id.uri())
-        .await
-        .map_err(space_error)?;
-    reader
-        .space
-        .remove_member(&space_id.uri(), &member)
-        .await
-        .map_err(space_error)?;
-    if actor_store.exists(&member).await.unwrap_or(false) {
-        if let Ok(member_reader) = actor_store
-            .read(member.clone(), blobstore_factory.blobstore(member.clone()))
-            .await
-        {
-            if let Err(error) = member_reader.space.remove_joined(&space_id.uri()).await {
-                tracing::warn!(%error, "failed to unindex membership on the member's store");
-            }
-        }
-    }
-    Ok(())
+    // Legacy API - supported indefinitely
+    // Translates old format to new and forwards
+
+    let RemoveMemberInput { space, did } = body.into_inner();
+
+    // Forward directly (same input format)
+    memberspace_remove_member(
+        Json(new_memberspace::RemoveMemberInput { space, did }),
+        auth,
+        actor_store,
+        blobstore_factory,
+        server_config,
+        account_manager,
+    )
+    .await
 }

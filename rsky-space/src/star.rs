@@ -1,0 +1,718 @@
+//! STAR archives and the DRISL subset they carry (spec §Repo serialization,
+//! §Space meta archive).
+//!
+//! A STAR file is a magic header, a DRISL metadata item, then key/value pairs
+//! with strictly increasing keys. The 0016 beta (and dasl.ing's STAR) frames
+//! each pair with a leading `0x01` and ends the archive with `0x00`; the
+//! alpha's STAR-lite has neither:
+//!
+//! ```text
+//! beta:  [ magic | len | metadata ] [ 1 | len | path | len | record ]... [ 0 ]
+//! alpha: [ magic | len | metadata ] [ len | path | len | record ]...
+//! ```
+//!
+//! [`decode_star`] reads both. The byte after the metadata tells them apart: in
+//! the alpha form it starts a key length, and no profile's key is 0 or 1 bytes
+//! long, so `0x00` and `0x01` there can only be the beta's markers.
+
+use crate::error::SpaceError;
+use serde_json::Value;
+
+pub const STAR_MAGIC: [u8; 4] = [0x2A, 0x6C, 0x01, 0x00];
+pub const PROFILE_SPACE_REPO: &str = "atproto-space-repo";
+pub const PROFILE_SPACE_META: &str = "atproto-space-meta";
+
+/// A parsed STAR archive: the decoded metadata item and the raw body pairs
+/// (values stay encoded; each profile defines their shape).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StarArchive {
+    pub metadata: Drisl,
+    pub pairs: Vec<(String, Vec<u8>)>,
+}
+
+/// How deep arrays and maps may nest in a decoded item. Far deeper than any
+/// record needs, and shallow enough that the recursion stays well inside a
+/// thread's stack, even in a debug build.
+pub const MAX_DRISL_DEPTH: usize = 128;
+
+/// Archive limits (proposal §Archive limits), in either form.
+pub const MAX_METADATA_BYTES: usize = 65_536;
+pub const MAX_KEY_BYTES: usize = 4_096;
+pub const MAX_VALUE_BYTES: usize = 1_048_576;
+
+/// The byte before each pair in the framed form.
+const PAIR_MARKER: u8 = 0x01;
+/// The byte that ends a framed archive.
+const END_MARKER: u8 = 0x00;
+
+fn err(msg: impl Into<String>) -> SpaceError {
+    SpaceError::Decode(msg.into())
+}
+
+fn write_varint(mut n: u64, out: &mut Vec<u8>) {
+    loop {
+        let byte = (n & 0x7f) as u8;
+        n >>= 7;
+        if n == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn read_varint(bytes: &[u8], pos: &mut usize) -> Result<u64, SpaceError> {
+    let (mut value, mut shift) = (0u64, 0u32);
+    loop {
+        let byte = *bytes.get(*pos).ok_or_else(|| err("truncated varint"))?;
+        *pos += 1;
+        value |= ((byte & 0x7f) as u64) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return Err(err("varint too long"));
+        }
+    }
+}
+
+/// The DRISL value subset space archives need: nulls, bools, ints, byte
+/// strings, text, arrays, and maps with canonical (length-then-bytewise) key
+/// order. Floating point and tags are rejected: nothing the profiles carry
+/// can express them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Drisl {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Bytes(Vec<u8>),
+    Str(String),
+    Array(Vec<Drisl>),
+    /// Kept in canonical order by the encoder; decoders preserve read order.
+    Map(Vec<(String, Drisl)>),
+}
+
+impl Drisl {
+    /// JSON carries no byte strings, so `Bytes` only enters via decoding.
+    pub fn from_json(value: &Value) -> Result<Self, SpaceError> {
+        Ok(match value {
+            Value::Null => Drisl::Null,
+            Value::Bool(b) => Drisl::Bool(*b),
+            Value::Number(n) => Drisl::Int(
+                n.as_i64()
+                    .ok_or_else(|| err("non-integer numbers are not drisl"))?,
+            ),
+            Value::String(s) => Drisl::Str(s.clone()),
+            Value::Array(items) => Drisl::Array(
+                items
+                    .iter()
+                    .map(Drisl::from_json)
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Value::Object(map) => Drisl::Map(
+                map.iter()
+                    .map(|(k, v)| Drisl::from_json(v).map(|d| (k.clone(), d)))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+        })
+    }
+
+    /// Lossy view back as JSON; byte strings become arrays of integers, which
+    /// only ever matters for tests and logging.
+    pub fn to_json(&self) -> Value {
+        match self {
+            Drisl::Null => Value::Null,
+            Drisl::Bool(b) => Value::Bool(*b),
+            Drisl::Int(i) => Value::Number((*i).into()),
+            Drisl::Bytes(b) => Value::Array(b.iter().map(|b| Value::Number((*b).into())).collect()),
+            Drisl::Str(s) => Value::String(s.clone()),
+            Drisl::Array(items) => Value::Array(items.iter().map(Drisl::to_json).collect()),
+            Drisl::Map(entries) => Value::Object(
+                entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.to_json()))
+                    .collect(),
+            ),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Drisl> {
+        match self {
+            Drisl::Map(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Drisl::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Drisl::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
+
+    fn encode_head(major: u8, len: u64, out: &mut Vec<u8>) {
+        let head = major << 5;
+        match len {
+            0..=23 => out.push(head | len as u8),
+            24..=0xff => out.extend([head | 24, len as u8]),
+            0x100..=0xffff => out.extend([head | 25, (len >> 8) as u8, len as u8]),
+            _ => {
+                out.push(head | 27);
+                out.extend(len.to_be_bytes());
+            }
+        }
+    }
+
+    /// Canonical encoding: map keys sort by encoded length then bytes.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Drisl::Null => out.push(0xf6),
+            Drisl::Bool(b) => out.push(if *b { 0xf5 } else { 0xf4 }),
+            Drisl::Int(i) if *i >= 0 => Self::encode_head(0, *i as u64, out),
+            Drisl::Int(i) => Self::encode_head(1, (-1 - *i) as u64, out),
+            Drisl::Bytes(b) => {
+                Self::encode_head(2, b.len() as u64, out);
+                out.extend(b);
+            }
+            Drisl::Str(s) => {
+                Self::encode_head(3, s.len() as u64, out);
+                out.extend(s.as_bytes());
+            }
+            Drisl::Array(items) => {
+                Self::encode_head(4, items.len() as u64, out);
+                for item in items {
+                    item.encode(out);
+                }
+            }
+            Drisl::Map(entries) => {
+                let mut entries = entries.clone();
+                entries.sort_by(|a, b| (a.0.len(), &a.0).cmp(&(b.0.len(), &b.0)));
+                Self::encode_head(5, entries.len() as u64, out);
+                for (key, value) in entries {
+                    Self::encode_head(3, key.len() as u64, out);
+                    out.extend(key.as_bytes());
+                    value.encode(out);
+                }
+            }
+        }
+    }
+
+    pub fn encode_to_vec(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode(&mut out);
+        out
+    }
+
+    /// Decode one item at `pos`, returning it and the position just past it.
+    /// Arrays and maps may nest at most [`MAX_DRISL_DEPTH`] deep: decoding
+    /// recurses once per level, and request bodies reach it.
+    pub fn decode(bytes: &[u8], pos: &mut usize) -> Result<Drisl, SpaceError> {
+        Drisl::decode_at(bytes, pos, 0)
+    }
+
+    fn decode_at(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Drisl, SpaceError> {
+        let initial = *bytes.get(*pos).ok_or_else(|| err("truncated drisl"))?;
+        *pos += 1;
+        let (major, info) = (initial >> 5, initial & 0x1f);
+        let len = |pos: &mut usize| -> Result<u64, SpaceError> {
+            Ok(match info {
+                0..=23 => info as u64,
+                24 => {
+                    let n = *bytes.get(*pos).ok_or_else(|| err("truncated drisl"))?;
+                    *pos += 1;
+                    n as u64
+                }
+                25 => {
+                    let n = bytes
+                        .get(*pos..*pos + 2)
+                        .ok_or_else(|| err("truncated drisl"))?;
+                    *pos += 2;
+                    u16::from_be_bytes([n[0], n[1]]) as u64
+                }
+                26 => {
+                    let n = bytes
+                        .get(*pos..*pos + 4)
+                        .ok_or_else(|| err("truncated drisl"))?;
+                    *pos += 4;
+                    u32::from_be_bytes([n[0], n[1], n[2], n[3]]) as u64
+                }
+                27 => {
+                    let n = bytes
+                        .get(*pos..*pos + 8)
+                        .ok_or_else(|| err("truncated drisl"))?;
+                    *pos += 8;
+                    u64::from_be_bytes(n.try_into().unwrap())
+                }
+                _ => return Err(err("indefinite-length drisl")),
+            })
+        };
+        let take = |n: u64, pos: &mut usize| -> Result<&[u8], SpaceError> {
+            let end = pos
+                .checked_add(n as usize)
+                .ok_or_else(|| err("drisl length overflow"))?;
+            let slice = bytes.get(*pos..end).ok_or_else(|| err("truncated drisl"))?;
+            *pos = end;
+            Ok(slice)
+        };
+        Ok(match major {
+            0 => Drisl::Int(len(pos)? as i64),
+            1 => Drisl::Int(-1 - len(pos)? as i64),
+            2 => Drisl::Bytes(take(len(pos)?, pos)?.to_vec()),
+            3 => {
+                let raw = take(len(pos)?, pos)?;
+                Drisl::Str(
+                    std::str::from_utf8(raw)
+                        .map_err(|_| err("invalid utf-8 in drisl text"))?
+                        .to_string(),
+                )
+            }
+            4 => {
+                if depth >= MAX_DRISL_DEPTH {
+                    return Err(err("drisl nested too deeply"));
+                }
+                let n = len(pos)?;
+                let mut items = Vec::with_capacity(n.min(1 << 20) as usize);
+                for _ in 0..n {
+                    items.push(Drisl::decode_at(bytes, pos, depth + 1)?);
+                }
+                Drisl::Array(items)
+            }
+            5 => {
+                if depth >= MAX_DRISL_DEPTH {
+                    return Err(err("drisl nested too deeply"));
+                }
+                let n = len(pos)?;
+                let mut entries = Vec::with_capacity(n.min(1 << 20) as usize);
+                for _ in 0..n {
+                    let key = match Drisl::decode_at(bytes, pos, depth + 1)? {
+                        Drisl::Str(s) => s,
+                        _ => return Err(err("non-text drisl map key")),
+                    };
+                    entries.push((key, Drisl::decode_at(bytes, pos, depth + 1)?));
+                }
+                Drisl::Map(entries)
+            }
+            7 if info == 20 => Drisl::Bool(false),
+            7 if info == 21 => Drisl::Bool(true),
+            7 if info == 22 => Drisl::Null,
+            _ => return Err(err("unsupported drisl item")),
+        })
+    }
+}
+
+/// Which STAR form to write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarFraming {
+    /// The alpha's STAR-lite: pairs back to back, no end byte.
+    Unframed,
+    /// The 0016 beta's (and dasl.ing's) STAR: `0x01` before each pair, `0x00`
+    /// at the end.
+    Framed,
+}
+
+/// Serialize an unframed STAR archive. `pairs` must already be in strict
+/// lexicographic order of key bytes with no duplicates (callers sort).
+pub fn encode_star(metadata: &Drisl, pairs: &[(String, Vec<u8>)]) -> Vec<u8> {
+    encode_star_as(StarFraming::Unframed, metadata, pairs)
+}
+
+/// Serialize a STAR archive in `framing`. `pairs` must already be in strict
+/// lexicographic order of key bytes with no duplicates (callers sort).
+pub fn encode_star_as(
+    framing: StarFraming,
+    metadata: &Drisl,
+    pairs: &[(String, Vec<u8>)],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    out.extend(STAR_MAGIC);
+    let meta = metadata.encode_to_vec();
+    write_varint(meta.len() as u64, &mut out);
+    out.extend(meta);
+    for (key, value) in pairs {
+        if framing == StarFraming::Framed {
+            out.push(PAIR_MARKER);
+        }
+        write_varint(key.len() as u64, &mut out);
+        out.extend(key.as_bytes());
+        write_varint(value.len() as u64, &mut out);
+        out.extend(value);
+    }
+    if framing == StarFraming::Framed {
+        out.push(END_MARKER);
+    }
+    out
+}
+
+/// Serialize a space repo with the `atproto-space-repo` profile (spec §Repo
+/// serialization), as `getRepo` serves it.
+///
+/// The metadata is the unsigned commit -- `ver`, `repo`, `space`, `rev`, and
+/// `data`, the 32-byte digest of the LtHash state -- plus `$type`. It carries
+/// no MAC or signature: the MAC is per request, in the `Atproto-Space-Mac`
+/// response header. Each record is keyed by `{collection}/{rkey}` with its
+/// DRISL bytes as the value.
+///
+/// `records` are sorted here: the profile requires strict byte order of the
+/// keys, and a reader rejects the whole archive otherwise. A duplicate key is
+/// an error rather than something to choose between.
+///
+/// `framing` and the form `space` is written in go together: the 0016 beta's
+/// archive is framed and names the space `at:space/`, the alpha's is not.
+pub fn encode_repo_star(
+    framing: StarFraming,
+    space: &str,
+    repo: &str,
+    rev: &str,
+    data: &[u8; 32],
+    mut records: Vec<(String, Vec<u8>)>,
+) -> Result<Vec<u8>, SpaceError> {
+    records.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    if records.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(err("duplicate record path in repo archive"));
+    }
+    let metadata = Drisl::Map(vec![
+        (
+            "$type".to_string(),
+            Drisl::Str(PROFILE_SPACE_REPO.to_string()),
+        ),
+        ("ver".to_string(), Drisl::Int(REPO_COMMIT_VERSION)),
+        ("repo".to_string(), Drisl::Str(repo.to_string())),
+        ("space".to_string(), Drisl::Str(space.to_string())),
+        ("rev".to_string(), Drisl::Str(rev.to_string())),
+        ("data".to_string(), Drisl::Bytes(data.to_vec())),
+    ]);
+    Ok(encode_star_as(framing, &metadata, &records))
+}
+
+/// The commit format version a repo archive's metadata carries.
+pub const REPO_COMMIT_VERSION: i64 = 1;
+
+/// Parse a STAR archive, framed or not. Errors on a bad magic, malformed item,
+/// non-text metadata, duplicate or out-of-order key, an item over the archive
+/// limits, a framed archive without its end byte, or bytes after it.
+pub fn decode_star(bytes: &[u8]) -> Result<StarArchive, SpaceError> {
+    if bytes.len() < 4 || bytes[..4] != STAR_MAGIC {
+        return Err(err("bad star magic"));
+    }
+    let mut pos = 4usize;
+    let meta_len = read_varint(bytes, &mut pos)? as usize;
+    if meta_len > MAX_METADATA_BYTES {
+        return Err(err("metadata over the archive limit"));
+    }
+    let end = pos
+        .checked_add(meta_len)
+        .ok_or_else(|| err("metadata length overflow"))?;
+    let meta_bytes = bytes
+        .get(pos..end)
+        .ok_or_else(|| err("truncated metadata"))?;
+    let mut inner = 0usize;
+    let metadata = Drisl::decode(meta_bytes, &mut inner)?;
+    if inner != meta_bytes.len() {
+        return Err(err("trailing bytes in metadata"));
+    }
+    pos = end;
+    let framed = matches!(bytes.get(pos), Some(&PAIR_MARKER) | Some(&END_MARKER));
+    let mut pairs: Vec<(String, Vec<u8>)> = Vec::new();
+    loop {
+        if framed {
+            match bytes.get(pos) {
+                Some(&PAIR_MARKER) => pos += 1,
+                Some(&END_MARKER) if pos + 1 == bytes.len() => break,
+                Some(&END_MARKER) => return Err(err("bytes after the end of the archive")),
+                Some(_) => return Err(err("expected a pair or the end of the archive")),
+                None => return Err(err("archive has no end byte")),
+            }
+        } else if pos == bytes.len() {
+            break;
+        }
+        let key_len = read_varint(bytes, &mut pos)? as usize;
+        if key_len > MAX_KEY_BYTES {
+            return Err(err("key over the archive limit"));
+        }
+        let end = pos
+            .checked_add(key_len)
+            .ok_or_else(|| err("key length overflow"))?;
+        let key_bytes = bytes.get(pos..end).ok_or_else(|| err("truncated key"))?;
+        let key = std::str::from_utf8(key_bytes)
+            .map_err(|_| err("invalid utf-8 key"))?
+            .to_string();
+        pos = end;
+        let value_len = read_varint(bytes, &mut pos)? as usize;
+        if value_len > MAX_VALUE_BYTES {
+            return Err(err("value over the archive limit"));
+        }
+        let end = pos
+            .checked_add(value_len)
+            .ok_or_else(|| err("value length overflow"))?;
+        let value = bytes
+            .get(pos..end)
+            .ok_or_else(|| err("truncated value"))?
+            .to_vec();
+        pos = end;
+        if let Some((last, _)) = pairs.last() {
+            if key.as_str() <= last.as_str() {
+                return Err(err("star keys out of order or duplicated"));
+            }
+        }
+        pairs.push((key, value));
+    }
+    Ok(StarArchive { metadata, pairs })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drisl_roundtrip_and_canonical_order() {
+        let meta = Drisl::from_json(&serde_json::json!({
+            "$type": "atproto-space-meta",
+            "ver": 1,
+            "space": "at://did:plc:a/space/com.example.f/x"
+        }))
+        .unwrap();
+        let bytes = meta.encode_to_vec();
+        // canonical order: "$type" (5) < "ver" (3)? No — (len,bytes): "ver"(3),
+        // "$type"(5), "space"(5 -> "$" < "s").
+        assert_eq!(&bytes[..7], &[0xa3, 0x63, b'v', b'e', b'r', 0x01, 0x65]);
+        let mut pos = 0;
+        let decoded = Drisl::decode(&bytes, &mut pos).unwrap();
+        assert_eq!(decoded.get("ver"), Some(&Drisl::Int(1)));
+        assert_eq!(
+            decoded.get("$type"),
+            Some(&Drisl::Str("atproto-space-meta".to_string()))
+        );
+        assert!(matches!(decoded.get("space"), Some(Drisl::Str(_))));
+        assert_eq!(pos, bytes.len());
+    }
+
+    #[test]
+    fn star_roundtrip_with_bytes_values() {
+        // Keys as the profiles have them: a one-byte key's length is 0x01,
+        // the byte that marks a pair in the framed form.
+        let pairs = vec![
+            ("policy".to_string(), vec![0xf4]),
+            ("writer/did:plc:x".to_string(), vec![1, 2, 3]),
+        ];
+        let archive = decode_star(&encode_star(&Drisl::Null, &pairs)).unwrap();
+        assert_eq!(archive.metadata, Drisl::Null);
+        assert_eq!(archive.pairs, pairs);
+    }
+
+    #[test]
+    fn star_rejects_out_of_order_and_bad_magic() {
+        let pairs = vec![("b".to_string(), vec![0]), ("a".to_string(), vec![0])];
+        assert!(decode_star(&encode_star(&Drisl::Null, &pairs)).is_err());
+        assert!(decode_star(b"\x2a\x6c\x01").is_err());
+        assert!(decode_star(&encode_star(&Drisl::Null, &pairs)[..5]).is_err());
+    }
+
+    #[test]
+    fn a_repo_archive_carries_the_commit_and_sorted_records() {
+        let space = "at://did:plc:a/space/com.example.f/x";
+        let data = [7u8; 32];
+        let records = vec![
+            ("com.example.post/3kb".to_string(), vec![0xa0]),
+            ("com.example.post/3ka".to_string(), vec![0xf6]),
+        ];
+        let bytes = encode_repo_star(
+            StarFraming::Unframed,
+            space,
+            "did:plc:b",
+            "3kabc",
+            &data,
+            records,
+        )
+        .unwrap();
+        assert_eq!(&bytes[..4], &STAR_MAGIC);
+        let archive = decode_star(&bytes).unwrap();
+        assert_eq!(
+            archive.metadata.get("$type"),
+            Some(&Drisl::Str("atproto-space-repo".to_string()))
+        );
+        assert_eq!(archive.metadata.get("ver"), Some(&Drisl::Int(1)));
+        assert_eq!(
+            archive.metadata.get("repo"),
+            Some(&Drisl::Str("did:plc:b".to_string()))
+        );
+        assert_eq!(
+            archive.metadata.get("space"),
+            Some(&Drisl::Str(space.to_string()))
+        );
+        assert_eq!(
+            archive.metadata.get("rev"),
+            Some(&Drisl::Str("3kabc".to_string()))
+        );
+        assert_eq!(
+            archive.metadata.get("data"),
+            Some(&Drisl::Bytes(data.to_vec()))
+        );
+        // Sorted by key bytes, whatever order they arrived in.
+        assert_eq!(
+            archive.pairs,
+            vec![
+                ("com.example.post/3ka".to_string(), vec![0xf6]),
+                ("com.example.post/3kb".to_string(), vec![0xa0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_repo_archive_refuses_a_duplicate_path() {
+        let records = vec![
+            ("com.example.post/3ka".to_string(), vec![0xa0]),
+            ("com.example.post/3ka".to_string(), vec![0xf6]),
+        ];
+        assert!(encode_repo_star(
+            StarFraming::Unframed,
+            "at://did:plc:a/space/c.e.f/x",
+            "did:plc:b",
+            "3k",
+            &[0; 32],
+            records
+        )
+        .is_err());
+    }
+
+    /// `depth` one-item arrays (`0x81`) around a null (`0xf6`).
+    fn nested_arrays(depth: usize) -> Vec<u8> {
+        let mut bytes = vec![0x81; depth];
+        bytes.push(0xf6);
+        bytes
+    }
+
+    /// Nesting a real record uses still decodes.
+    #[test]
+    fn drisl_decodes_moderate_nesting() {
+        let bytes = nested_arrays(64);
+        let mut pos = 0;
+        assert!(Drisl::decode(&bytes, &mut pos).is_ok());
+        assert_eq!(pos, bytes.len());
+    }
+
+    /// Decoding recurses once per nested array or map, so unbounded nesting
+    /// from a request body overflows the stack and aborts the process (in a
+    /// debug build, 1,000 levels already do). Past a small limit it must be an
+    /// error instead. 256 levels is past the limit yet shallow enough to have
+    /// returned (wrongly decoded) before it was enforced.
+    #[test]
+    fn drisl_refuses_deep_nesting() {
+        let mut pos = 0;
+        let result = Drisl::decode(&nested_arrays(256), &mut pos);
+        assert!(
+            matches!(&result, Err(error) if error.to_string().contains("too deep")),
+            "{:?}",
+            result.map(|_| ())
+        );
+    }
+
+    /// Rudy's input: about 1 MB of nesting, a million levels deep. Without
+    /// the limit this overflowed the stack and aborted the test binary.
+    #[test]
+    fn drisl_refuses_a_million_levels_of_nesting() {
+        let mut pos = 0;
+        let result = Drisl::decode(&nested_arrays(1_000_000), &mut pos);
+        assert!(
+            matches!(&result, Err(error) if error.to_string().contains("too deep")),
+            "{:?}",
+            result.map(|_| ())
+        );
+    }
+
+    /// The metadata of a STAR archive goes through the same decoder before
+    /// anything else in the archive is looked at.
+    #[test]
+    fn decode_star_refuses_deeply_nested_metadata() {
+        let meta = nested_arrays(256);
+        let mut bytes = STAR_MAGIC.to_vec();
+        write_varint(meta.len() as u64, &mut bytes);
+        bytes.extend(meta);
+        let result = decode_star(&bytes);
+        assert!(
+            matches!(&result, Err(error) if error.to_string().contains("too deep")),
+            "{:?}",
+            result.map(|_| ())
+        );
+    }
+
+    /// The framed form the 0016 beta uses (and dasl.ing's STAR): each pair is
+    /// preceded by a 0x01 byte and the archive ends with a 0x00 byte.
+    fn framed(metadata: &Drisl, pairs: &[(&str, &[u8])], end: &[u8]) -> Vec<u8> {
+        let mut out = STAR_MAGIC.to_vec();
+        let meta = metadata.encode_to_vec();
+        write_varint(meta.len() as u64, &mut out);
+        out.extend(meta);
+        for (key, value) in pairs {
+            out.push(0x01);
+            write_varint(key.len() as u64, &mut out);
+            out.extend(key.as_bytes());
+            write_varint(value.len() as u64, &mut out);
+            out.extend(*value);
+        }
+        out.extend(end);
+        out
+    }
+
+    #[test]
+    fn the_framed_form_is_read() {
+        let bytes = framed(
+            &Drisl::Null,
+            &[("app.x.post/3ka", &[0xf4]), ("app.x.post/3kb", &[1, 2])],
+            &[0x00],
+        );
+        let archive = decode_star(&bytes).unwrap();
+        assert_eq!(
+            archive.pairs,
+            vec![
+                ("app.x.post/3ka".to_string(), vec![0xf4]),
+                ("app.x.post/3kb".to_string(), vec![1, 2]),
+            ]
+        );
+        let empty = decode_star(&framed(&Drisl::Null, &[], &[0x00])).unwrap();
+        assert!(empty.pairs.is_empty());
+    }
+
+    #[test]
+    fn the_framed_form_must_end_with_its_end_byte_and_nothing_after() {
+        let pairs: &[(&str, &[u8])] = &[("app.x.post/3ka", &[0xf4])];
+        for end in [&[][..], &[0x00, 0x00][..], &[0x00, 0x01][..], &[0x02][..]] {
+            assert!(
+                decode_star(&framed(&Drisl::Null, pairs, end)).is_err(),
+                "end {end:?}"
+            );
+        }
+    }
+
+    /// Archive limits (proposal §Archive limits): metadata 64 KiB, each key
+    /// 4 KiB, each value 1 MiB, in either form.
+    #[test]
+    fn the_archive_limits_are_enforced() {
+        let big_meta = Drisl::Bytes(vec![0; 65_537]);
+        let long_key = format!("app.x.post/{}", "k".repeat(4_096));
+        let big_value = vec![0u8; 1_048_577];
+        let cases: Vec<(Drisl, Vec<(String, Vec<u8>)>)> = vec![
+            (big_meta, vec![]),
+            (Drisl::Null, vec![(long_key, vec![0xf4])]),
+            (Drisl::Null, vec![("app.x.post/3ka".to_string(), big_value)]),
+        ];
+        for (metadata, pairs) in cases {
+            assert!(decode_star(&encode_star(&metadata, &pairs)).is_err());
+            let borrowed: Vec<(&str, &[u8])> = pairs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_slice()))
+                .collect();
+            assert!(decode_star(&framed(&metadata, &borrowed, &[0x00])).is_err());
+        }
+        // At the limits exactly, both forms read.
+        let at_limit = vec![("app.x.post/3ka".to_string(), vec![0u8; 1_048_576])];
+        decode_star(&encode_star(&Drisl::Null, &at_limit)).unwrap();
+    }
+}

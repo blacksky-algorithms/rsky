@@ -1,6 +1,8 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
+use crate::apis::com::atproto::space::publish::reject_managed_collections;
 use crate::apis::com::atproto::space::{
     apply_space_writes, commit_meta, parse_space_uri, require_repo_matches_subject, valid_key_part,
 };
@@ -27,6 +29,7 @@ pub async fn space_create_record(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: AccountManager,
 ) -> Result<Json<CreateRecordOutput>, ApiError> {
     let CreateRecordInput {
         space,
@@ -40,6 +43,7 @@ pub async fn space_create_record(
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
     require_repo_matches_subject(&repo, &did)?;
+    reject_managed_collections(&space_id, &did, &collection)?;
     if ensure_valid_nsid(&collection).is_err() {
         return Err(ApiError::InvalidRequest(format!(
             "invalid collection: {collection}"
@@ -67,6 +71,7 @@ pub async fn space_create_record(
         actor_store,
         blobstore_factory,
         server_config,
+        &account_manager,
         &did,
         &space_id,
         vec![SpaceWrite::Create {
@@ -78,7 +83,7 @@ pub async fn space_create_record(
     .await?;
     let cid = commit.results[0].cid.clone().expect("create has a cid");
     Ok(Json(CreateRecordOutput {
-        uri: space_id.record_uri(&did, &collection, &rkey),
+        uri: space_id.display_record_uri(&did, &collection, &rkey),
         cid,
         commit: Some(commit_meta(&commit)),
     }))
