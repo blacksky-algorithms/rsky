@@ -859,8 +859,8 @@ impl IndexerManager {
     }
 
     fn seed_live_queue(storage: &Storage) {
-        if let Err(e) = storage.requeue_live_jobs_behind_open_cursor() {
-            tracing::error!("requeue of live jobs behind the read cursor failed: {e}");
+        if let Err(e) = storage.recover_live_jobs_behind_open_cursor() {
+            tracing::error!("recovery of live jobs behind the read cursor failed: {e}");
         }
         Self::update_queue_metrics_for(storage);
     }

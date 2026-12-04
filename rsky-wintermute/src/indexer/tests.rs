@@ -1716,22 +1716,27 @@ mod indexer_tests {
     }
 
     #[test]
-    fn seeding_the_live_queue_requeues_jobs_behind_the_read_cursor() {
+    fn seeding_the_live_queue_recovers_jobs_behind_the_read_cursor() {
         let dir = TempDir::with_prefix("wintermute_test_").unwrap();
         let db_path = dir.path().join("test_db");
-        let job = |rkey: &str| crate::types::IndexJob {
+        let job = |rkey: &str, action: WriteAction| crate::types::IndexJob {
             uri: format!("at://did:plc:test/app.bsky.feed.post/{rkey}"),
             cid: "bafytest".to_owned(),
-            action: WriteAction::Create,
+            action,
             record: None,
             indexed_at: "2024-01-01T00:00:00Z".to_owned(),
             rev: "test".to_owned(),
             provenance: None,
         };
         let storage = Storage::new(Some(db_path.clone())).unwrap();
-        storage.enqueue_firehose_live(&job("first")).unwrap();
-        assert_eq!(storage.dequeue_firehose_live_batch(10).unwrap().len(), 1);
-        storage.insert_live_job_at(0, &job("late"));
+        for rkey in ["first", "second"] {
+            storage
+                .enqueue_firehose_live(&job(rkey, WriteAction::Create))
+                .unwrap();
+        }
+        assert_eq!(storage.dequeue_firehose_live_batch(10).unwrap().len(), 2);
+        storage.insert_live_job_at(0, &job("late", WriteAction::Create));
+        storage.insert_live_job_at(1, &job("gone", WriteAction::Delete));
         storage.persist().unwrap();
         drop(storage);
 
@@ -1741,8 +1746,11 @@ mod indexer_tests {
         assert_eq!(requeued.len(), 1);
         assert_eq!(
             requeued[0].1.uri,
-            "at://did:plc:test/app.bsky.feed.post/late"
+            "at://did:plc:test/app.bsky.feed.post/gone"
         );
+        let (_, refetch) = storage.dequeue_backfill().unwrap().unwrap();
+        assert_eq!(refetch.did, "did:plc:test");
+        assert!(storage.dequeue_backfill().unwrap().is_none());
     }
 
     #[tokio::test]

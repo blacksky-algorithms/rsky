@@ -4,10 +4,11 @@ const LIVE_SEQ_READ_CURSOR: &str = "live_seq_read";
 const LIVE_LEGACY_DRAINED: &str = "live_legacy_drained";
 // fjall's snapshot tracker safety gap: GC runs on every 50th closed snapshot.
 const SNAPSHOT_GC_INTERVAL: usize = 50;
-use crate::types::{BackfillJob, FirehoseEvent, IndexJob, WintermuteError};
+use crate::types::{BackfillJob, FirehoseEvent, IndexJob, WintermuteError, WriteAction};
 use fjall::{Config, Keyspace, PartitionCreateOptions, PartitionHandle};
 use heed::types::Bytes;
 use heed::{Database as HeedDatabase, Env, EnvOpenOptions};
+use rsky_syntax::aturi::AtUri;
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -353,11 +354,14 @@ impl Storage {
         Ok(())
     }
 
-    /// Move every job still stored at or before the read cursor this process
-    /// opened with to the tail of the queue. The forward scan never looks
-    /// there, and the reader only touches keys after that cursor, so this can
-    /// run beside it. Returns the number of jobs moved.
-    pub fn requeue_live_jobs_behind_open_cursor(&self) -> Result<usize, WintermuteError> {
+    /// Clear every job still stored at or before the read cursor this process
+    /// opened with. The forward scan never looks there, and the reader only
+    /// touches keys after that cursor, so this can run beside it. A create or
+    /// update found there is not applied: a later delete of the same record
+    /// may already have run and would not run again, so the repository is
+    /// refetched instead. Every other job moves to the tail of the queue.
+    /// Returns the number of jobs cleared.
+    pub fn recover_live_jobs_behind_open_cursor(&self) -> Result<usize, WintermuteError> {
         let Some(cursor) = self.live_seq_cursor_at_open.as_deref() else {
             return Ok(0);
         };
@@ -365,12 +369,31 @@ impl Storage {
             .firehose_live_seq
             .range(..=cursor)
             .collect::<Result<Vec<_>, _>>()?;
+        let mut refetched = std::collections::HashSet::new();
         for (key, value) in &stranded {
-            let uri = ciborium::from_reader::<IndexJob, _>(value.as_ref())
-                .map_or_else(|e| format!("undeserializable: {e}"), |job| job.uri);
-            self.insert_live_seq(value)?;
+            let job = ciborium::from_reader::<IndexJob, _>(value.as_ref());
+            let uri = job
+                .as_ref()
+                .map_or_else(|e| format!("undeserializable: {e}"), |job| job.uri.clone());
+            let written_repo = job
+                .ok()
+                .filter(|job| matches!(job.action, WriteAction::Create | WriteAction::Update))
+                .and_then(|job| AtUri::new(job.uri, None).ok())
+                .map(|uri| uri.get_hostname().clone());
+            if let Some(did) = written_repo {
+                if refetched.insert(did.clone()) {
+                    self.enqueue_backfill_priority(&BackfillJob {
+                        did: did.clone(),
+                        retry_count: 0,
+                        priority: true,
+                    })?;
+                }
+                tracing::warn!(%uri, "refetching {did}: write found behind the live read cursor");
+            } else {
+                self.insert_live_seq(value)?;
+                tracing::warn!(%uri, "requeued live job found behind the read cursor");
+            }
             self.firehose_live_seq.remove(key.as_ref())?;
-            tracing::warn!(%uri, "requeued live job found behind the read cursor");
         }
         Ok(stranded.len())
     }
@@ -1855,35 +1878,76 @@ mod tests {
     }
 
     #[test]
-    fn jobs_behind_the_read_cursor_are_requeued_after_reopen() {
+    fn jobs_behind_the_read_cursor_are_recovered_after_reopen() {
         let dir = TempDir::with_prefix("wintermute_test_").unwrap();
         let db_path = dir.path().join("test_db");
         let storage = Storage::new(Some(db_path.clone())).unwrap();
-        assert_eq!(storage.requeue_live_jobs_behind_open_cursor().unwrap(), 0);
-        for i in 0..3 {
+        assert_eq!(storage.recover_live_jobs_behind_open_cursor().unwrap(), 0);
+        for i in 0..7 {
             let uri = format!("at://did:plc:a/app.bsky.feed.post/r{i}");
             storage.enqueue_firehose_live(&live_job(&uri)).unwrap();
         }
-        assert_eq!(storage.dequeue_firehose_live_batch(10).unwrap().len(), 3);
+        assert_eq!(storage.dequeue_firehose_live_batch(10).unwrap().len(), 7);
 
+        let job = |uri: &str, action: WriteAction| IndexJob {
+            action,
+            ..live_job(uri)
+        };
         storage
             .firehose_live_seq
-            .insert(1u64.to_be_bytes(), b"not cbor".as_slice())
+            .insert(0u64.to_be_bytes(), b"not cbor".as_slice())
             .unwrap();
-        storage.insert_live_job_at(2, &live_job("at://did:plc:a/app.bsky.feed.post/late"));
+        storage.insert_live_job_at(1, &live_job("at://did:plc:a/app.bsky.feed.post/late"));
+        storage.insert_live_job_at(
+            2,
+            &job(
+                "at://did:plc:a/app.bsky.actor.profile/self",
+                WriteAction::Update,
+            ),
+        );
+        storage.insert_live_job_at(3, &live_job("at://did:plc:b/app.bsky.feed.like/late"));
+        storage.insert_live_job_at(
+            4,
+            &job(
+                "at://did:plc:a/app.bsky.feed.post/gone",
+                WriteAction::Delete,
+            ),
+        );
+        storage.insert_live_job_at(5, &job("at://did:plc:c", WriteAction::Commit));
+        storage.insert_live_job_at(6, &live_job("not a uri"));
         assert!(storage.dequeue_firehose_live_batch(10).unwrap().is_empty());
         storage.persist().unwrap();
         drop(storage);
 
         let storage = Storage::new(Some(db_path)).unwrap();
         assert!(storage.dequeue_firehose_live_batch(10).unwrap().is_empty());
-        assert_eq!(storage.requeue_live_jobs_behind_open_cursor().unwrap(), 2);
-        assert_eq!(storage.firehose_live_len().unwrap(), 2);
-        let recovered = storage.dequeue_firehose_live_batch(10).unwrap();
-        assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].1.uri, "at://did:plc:a/app.bsky.feed.post/late");
+        assert_eq!(storage.recover_live_jobs_behind_open_cursor().unwrap(), 7);
+
+        assert_eq!(storage.firehose_live_len().unwrap(), 4);
+        let requeued: Vec<String> = storage
+            .dequeue_firehose_live_batch(10)
+            .unwrap()
+            .into_iter()
+            .map(|(_, job)| job.uri)
+            .collect();
+        assert_eq!(
+            requeued,
+            [
+                "at://did:plc:a/app.bsky.feed.post/gone",
+                "at://did:plc:c",
+                "not a uri",
+            ]
+        );
         assert_eq!(storage.firehose_live_len().unwrap(), 0);
-        assert_eq!(storage.requeue_live_jobs_behind_open_cursor().unwrap(), 0);
+
+        let mut refetched = Vec::new();
+        while let Some((_, job)) = storage.dequeue_backfill().unwrap() {
+            assert!(job.priority);
+            refetched.push(job.did);
+        }
+        refetched.sort();
+        assert_eq!(refetched, ["did:plc:a", "did:plc:b"]);
+        assert_eq!(storage.recover_live_jobs_behind_open_cursor().unwrap(), 0);
     }
 
     #[test]
