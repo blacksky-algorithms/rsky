@@ -247,7 +247,8 @@ mod tests {
     }
 
     /// update_kem_key sends nothing when the directory already serves the
-    /// key, builds on a legacy create operation, and refuses a tombstone.
+    /// key, builds on a legacy create operation or an ordinary one without
+    /// the key, and refuses a tombstone.
     #[tokio::test]
     async fn update_kem_key_skips_a_published_key_and_refuses_a_tombstone() {
         let rotation = keypair(0x11);
@@ -284,6 +285,15 @@ mod tests {
             .await
             .unwrap());
         let op: Operation = serde_json::from_value(plc.posted()[0].clone()).unwrap();
+        assert_eq!(op.verification_methods.get("atproto_kem"), Some(&kem_key));
+
+        // An ordinary operation without the key gets one that adds it.
+        plc.set_last_op(&did, serde_json::to_value(genesis_op()).unwrap());
+        assert!(client
+            .update_kem_key(&did, &rotation.secret_key(), &kem_key)
+            .await
+            .unwrap());
+        let op: Operation = serde_json::from_value(plc.posted()[1].clone()).unwrap();
         assert_eq!(op.verification_methods.get("atproto_kem"), Some(&kem_key));
 
         plc.set_last_op(
