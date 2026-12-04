@@ -7,7 +7,6 @@
 
 use rocket::http::{ContentType, Header, Status};
 use rocket::local::asynchronous::Client;
-use rsky_oauth::jwk::Jwk;
 use serde_json::{json, Value};
 
 mod common;
@@ -108,18 +107,6 @@ async fn repo_paths(client: &Client, token: &str) -> Vec<String> {
             )
         })
         .collect()
-}
-
-/// Runs the PAR -> authorize -> sign-in -> accept -> token flow for a
-/// loopback client asking for exactly `scope` (as `oauth_tests.rs` does).
-async fn granular_access_token(client: &Client, scope: &str) -> (String, Jwk) {
-    let key = dpop_key();
-    let client_id = loopback_client_id(scope);
-    let (request_uri, nonce) = run_par_scoped(client, &key, &client_id, scope).await;
-    let mut session = open_authorize_page_scoped(client, &client_id, &request_uri).await;
-    let code = sign_in_and_accept_scoped(client, &client_id, &request_uri, &mut session).await;
-    let tokens = exchange_code_scoped(client, &client_id, &key, &code, &nonce).await;
-    (tokens["access_token"].as_str().unwrap().to_string(), key)
 }
 
 /// clearRecords for the account's repo under a scoped session holding
@@ -227,44 +214,6 @@ async fn clear_records_needs_no_grant_for_the_records_the_authority_keeps() {
         repo_paths(&client, &token).await,
         vec![format!("{POLICY_COLLECTION}/self")]
     );
-}
-
-/// `method` on `path` under a scoped session holding `scope`, retried once
-/// with the server's DPoP nonce. The DPoP proof's `htu` leaves out the query.
-async fn scoped_request(
-    client: &Client,
-    scope: &str,
-    method: &str,
-    path: &str,
-    body: Option<Value>,
-) -> (Status, String) {
-    let (access_token, key) = granular_access_token(client, scope).await;
-    let htu = format!("{}{}", public_url(client), path.split('?').next().unwrap());
-    let send = |nonce: Option<String>| {
-        let request = if method == "GET" {
-            client.get(path.to_string())
-        } else {
-            client
-                .post(path.to_string())
-                .header(ContentType::JSON)
-                .body(body.clone().unwrap_or(Value::Null).to_string())
-        };
-        request
-            .header(Header::new("Authorization", format!("DPoP {access_token}")))
-            .header(Header::new(
-                "DPoP",
-                dpop_proof(&key, method, &htu, nonce.as_deref(), Some(&access_token)),
-            ))
-            .dispatch()
-    };
-    let mut response = send(None).await;
-    if response.status() == Status::Unauthorized {
-        if let Some(nonce) = response.headers().get_one("DPoP-Nonce").map(str::to_string) {
-            response = send(Some(nonce)).await;
-        }
-    }
-    let status = response.status();
-    (status, response.into_string().await.unwrap_or_default())
 }
 
 /// A session scoped to writing posts in the space neither manages it nor
