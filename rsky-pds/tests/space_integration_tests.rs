@@ -5686,3 +5686,56 @@ async fn space_records_with_links_and_bytes_are_encoded_in_the_data_model() {
         assert_eq!(body["value"], record, "{rkey}: {body}");
     }
 }
+
+/// listRepoOps entries carry `cid` and `prev` even when they are null: the
+/// lexicon's `opEntry` requires both, nullable (0016 beta). A create has
+/// `"prev": null`, a delete `"cid": null`. Caught by the happyproto/
+/// conformance suite's oplog.entry-shape.
+#[tokio::test]
+#[ignore = "bug: listRepoOps omits null cid and prev"]
+async fn list_repo_ops_entries_carry_null_cid_and_prev() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kopa", "a").await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3kopa"}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRepoOps?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        &credential,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let ops = body["ops"].as_array().unwrap();
+    assert_eq!(ops.len(), 2, "{body}");
+    for op in ops {
+        let mut keys: Vec<&str> = op
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .filter(|key| *key != "value")
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["cid", "collection", "prev", "rev", "rkey"], "{op}");
+    }
+    assert!(
+        ops[0]["cid"].is_string() && ops[0]["prev"].is_null(),
+        "{}",
+        ops[0]
+    );
+    assert!(
+        ops[1]["cid"].is_null() && ops[1]["prev"].is_string(),
+        "{}",
+        ops[1]
+    );
+}
