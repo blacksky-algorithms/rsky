@@ -666,8 +666,35 @@ impl SpaceStore {
             .await
     }
 
-    /// Flag a repo as belonging to a deleted space. Never erases records: the
-    /// data is the user's own (spec §Space deletion).
+    /// Delete this account's repo in a space: all of its records, blob
+    /// references and operation log, the authority's own repo when it deletes
+    /// the space (0016 beta, §Space deletion). The repo's row stays, empty and
+    /// flagged deleted, as the record of the deletion the beta has the
+    /// authority keep, so reads answer `SpaceDeleted`. The blobs' bytes are
+    /// left to the blob collector, as other unreferenced blobs are. Answers
+    /// whether there was a repo.
+    pub async fn delete_repo(&self, space_uri: &str) -> Result<bool> {
+        let space_uri = space_uri.to_string();
+        let empty = LtHash::new().state_bytes().to_vec();
+        self.db
+            .tx(move |tx| {
+                for table in ["space_record", "space_blob_ref", "space_oplog"] {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE space_uri = ?1"),
+                        [&space_uri],
+                    )?;
+                }
+                let n = tx.execute(
+                    "UPDATE space_repo SET deleted = 1, lthash_state = ?2 WHERE space_uri = ?1",
+                    params![space_uri, empty],
+                )?;
+                Ok(n > 0)
+            })
+            .await
+    }
+
+    /// Flag a member's repo as belonging to a deleted space. Never erases
+    /// records: the data is the member's own (spec §Space deletion).
     pub async fn flag_repo_deleted(&self, space_uri: &str) -> Result<bool> {
         let space_uri = space_uri.to_string();
         self.db

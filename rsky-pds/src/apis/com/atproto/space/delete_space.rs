@@ -47,9 +47,11 @@ pub async fn space_delete_space(
         .flag_space_def_deleted(&space_id.uri())
         .await
         .map_err(space_def_error)?;
+    // The authority's own repo goes, with its records (§Space deletion);
+    // members' repos are flagged below and keep theirs.
     reader
         .space
-        .flag_repo_deleted(&space_id.uri())
+        .delete_repo(&space_id.uri())
         .await
         .map_err(space_def_error)?;
     // Every syncer registered through authorizeSpaceSync, lapsed or not.

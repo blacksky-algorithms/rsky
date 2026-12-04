@@ -2657,7 +2657,7 @@ async fn delete_space_flow() {
     .await;
     assert_ne!(status, Status::Ok);
 
-    // the author's repo is flagged, not erased: reads fail with SpaceDeleted
+    // the author's repo is erased, its deletion kept: reads fail with SpaceDeleted
     let (status, body) = get_json(
         &s.client,
         &format!(
@@ -5810,10 +5810,10 @@ async fn apply_writes_takes_the_lexicon_s_type_tagged_writes() {
 }
 
 /// Deleting a space deletes the authority's own repo in it, along with all
-/// of its records (0016 beta, §Space deletion). A member's records are the
+/// of its records (0016 beta, §Space deletion), keeping only the empty,
+/// flagged row as the record of the deletion. A member's records are the
 /// member's own data and stay; they just become unreadable to anyone else.
 #[tokio::test]
-#[ignore = "beta: deleteSpace deletes the authority's own repo"]
 async fn delete_space_deletes_the_authority_s_own_repo_and_keeps_members_records() {
     let s = setup().await;
     create_post(&s, "3kauthorpost", "author").await;
@@ -5871,15 +5871,11 @@ async fn delete_space_deletes_the_authority_s_own_repo_and_keeps_members_records
             .is_empty(),
         "the authority's records are deleted"
     );
-    assert!(
-        authority
-            .space
-            .repo_state(&s.space)
-            .await
-            .unwrap()
-            .is_none(),
-        "the authority's repo is deleted"
-    );
+    // The repo's row stays as the record of the deletion, empty, so reads
+    // answer SpaceDeleted.
+    let state = authority.space.repo_state(&s.space).await.unwrap().unwrap();
+    assert!(state.deleted, "the authority's repo is deleted");
+    assert_eq!(state.hash(), rsky_space::lthash::LtHash::new().hash());
     let member = store(MEMBER_DID).await;
     assert_eq!(
         member.space.all_records(&s.space).await.unwrap().len(),
