@@ -248,14 +248,23 @@ pub struct WriterAdvance {
 /// plus the CID computed over those bytes. Space records are stored exactly as
 /// their JSON arrived; the same bytes back the CID, the LtHash element, and the
 /// CAR serialization, so every verification path sees one canonical encoding.
+/// A record's DAG-CBOR and CID in the atproto data model, as a public
+/// record's: `{"$link": cid}` encodes as a CID (tag 42) and `{"$bytes": …}`
+/// as a byte string, so the CID is the one every other implementation
+/// computes for the same JSON.
 pub fn encode_record(value: &JsonValue) -> Result<(String, Vec<u8>)> {
-    let bytes = rsky_common::struct_to_cbor(value)?;
-    let cid = cid_for_cbor(value)?;
+    let record: rsky_repo::types::RepoRecord = serde_json::from_value(value.clone())?;
+    let ipld = rsky_repo::util::lex_to_ipld(rsky_repo::types::Lex::Map(record));
+    let bytes = rsky_common::struct_to_cbor(&ipld)?;
+    let cid = cid_for_cbor(&ipld)?;
     Ok((cid.to_string(), bytes))
 }
 
+/// A stored record as data-model JSON: links and bytes in their `$link` and
+/// `$bytes` forms.
 pub fn decode_record(bytes: &[u8]) -> Result<JsonValue> {
-    Ok(serde_ipld_dagcbor::from_slice(bytes)?)
+    let record = rsky_repo::util::cbor_to_lex_record(bytes.to_vec())?;
+    Ok(serde_json::to_value(rsky_repo::types::Lex::Map(record))?)
 }
 
 /// Collect the blob references in a record value as `(cid, mimeType)` pairs:

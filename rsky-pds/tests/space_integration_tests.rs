@@ -5647,7 +5647,6 @@ async fn every_list_repo_ops_page_carries_the_commit() {
 /// happyproto/conformance suite's `fixtures/records/typed.json`, with the
 /// CIDs its own DRISL encoder computed.
 #[tokio::test]
-#[ignore = "bug: space records are not encoded in the atproto data model"]
 async fn space_records_with_links_and_bytes_are_encoded_in_the_data_model() {
     const NOTE: &str = "com.example.conformance.note";
     let s = setup().await;
