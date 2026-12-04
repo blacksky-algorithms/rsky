@@ -1,3 +1,4 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::simplespace::adapters::{config_to_policy, new_create_error_to_old};
@@ -29,6 +30,7 @@ pub async fn simplespace_create_space(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: AccountManager,
 ) -> Result<Json<CreateSpaceOutput>, ApiError> {
     // Legacy API - supported indefinitely
     // Translates old format to new and forwards
@@ -62,6 +64,7 @@ pub async fn simplespace_create_space(
         actor_store,
         blobstore_factory,
         server_config,
+        account_manager,
     )
     .await
     .map_err(new_create_error_to_old)?;

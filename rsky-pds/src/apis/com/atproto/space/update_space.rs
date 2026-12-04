@@ -1,3 +1,4 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::SpacePolicy;
 use crate::actor_store::ActorStore;
@@ -28,6 +29,7 @@ pub async fn space_update_space(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: AccountManager,
 ) -> Result<(), ApiError> {
     let UpdateSpaceInput { space, policy } = body.into_inner();
     let space_id = parse_space_uri(&space)?;
@@ -69,6 +71,7 @@ pub async fn space_update_space(
         actor_store,
         blobstore_factory,
         server_config,
+        &account_manager,
         &reader.space,
         &did,
         &space_id,

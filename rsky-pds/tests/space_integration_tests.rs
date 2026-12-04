@@ -6053,7 +6053,6 @@ async fn deactivate(client: &Client, token: &str) {
 /// copy of the writer set is left alone, and the member's repo registers the
 /// authority's new host, from the DID document, to send it the write notice.
 #[tokio::test]
-#[ignore = "bug: a member's write updates the stale copy of an authority that moved to another host"]
 async fn a_member_write_goes_to_the_host_an_authority_moved_to() {
     let (_dir, client, authority_token, member_token, space) =
         local_authority_with_member(MOVED_AUTHORITY).await;

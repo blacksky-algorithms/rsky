@@ -1,3 +1,4 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::memberspace::remove_member::memberspace_remove_member;
@@ -25,6 +26,7 @@ pub async fn simplespace_remove_member(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: AccountManager,
 ) -> Result<(), ApiError> {
     // Legacy API - supported indefinitely
     // Translates old format to new and forwards
@@ -38,6 +40,7 @@ pub async fn simplespace_remove_member(
         actor_store,
         blobstore_factory,
         server_config,
+        account_manager,
     )
     .await
 }

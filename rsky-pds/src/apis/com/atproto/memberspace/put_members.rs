@@ -1,3 +1,4 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::memberspace::{
@@ -30,6 +31,7 @@ pub async fn memberspace_put_members(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: AccountManager,
 ) -> Result<(), ApiError> {
     let PutMembersInput { space, members } = body.into_inner();
     let space_id = parse_space_uri(&space)?;
@@ -66,6 +68,7 @@ pub async fn memberspace_put_members(
         actor_store,
         blobstore_factory,
         server_config,
+        &account_manager,
         &did,
         &space_id,
         &def.policy,

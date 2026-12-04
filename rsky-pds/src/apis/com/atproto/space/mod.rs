@@ -270,6 +270,7 @@ pub async fn apply_space_writes(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: &AccountManager,
     did: &str,
     space: &SpaceId,
     writes: Vec<SpaceWrite>,
@@ -318,6 +319,7 @@ pub async fn apply_space_writes(
         actor_store,
         blobstore_factory,
         server_config,
+        account_manager,
         transactor.keypair,
         transactor.space.clone(),
         did,
@@ -376,14 +378,43 @@ async fn writer_authorized(
         .unwrap_or(false)
 }
 
+/// Whether the space's authority is hosted here: its store is here, and its
+/// account is active here or its DID document still names this host. An
+/// account that moved to another host leaves its store here, deactivated; its
+/// spaces are the new host's then. Only a deactivated (or taken-down) account
+/// costs a DID document lookup, and one that cannot be resolved stays here.
+pub async fn authority_hosted_here(
+    actor_store: &State<ActorStore>,
+    account_manager: &AccountManager,
+    server_config: &State<ServerConfig>,
+    authority: &str,
+) -> bool {
+    if !actor_store.exists(authority).await.unwrap_or(false) {
+        return false;
+    }
+    if crate::apis::com::atproto::repo::assert_repo_availability(authority, false, account_manager)
+        .await
+        .is_ok()
+    {
+        return true;
+    }
+    match resolve_space_host_endpoint(&server_config.identity.plc_url, authority).await {
+        Ok(endpoint) => {
+            endpoint.trim_end_matches('/') == server_config.service.public_url.trim_end_matches('/')
+        }
+        Err(_) => true,
+    }
+}
+
 /// Update the writer set and queue notifyWrite deliveries. The authority's
 /// space host is auto-registered as a subscriber on the first write into a
-/// shared space; a local authority is updated in place instead.
+/// shared space; an authority hosted here is updated in place instead.
 #[allow(clippy::too_many_arguments)]
 pub async fn notify_after_write(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: &AccountManager,
     keypair: Keypair,
     own_space_store: SpaceStore,
     did: &str,
@@ -401,8 +432,15 @@ pub async fn notify_after_write(
     // hosted here and so assigns it; leg 2 carries it to syncers.
     let mut advance: Option<WriterAdvance> = None;
     let now = rsky_common::now();
+    let authority_here = authority_hosted_here(
+        actor_store,
+        account_manager,
+        server_config,
+        &space.authority,
+    )
+    .await;
     // The authority's view of the space: writer set + registered syncers.
-    if actor_store.exists(&space.authority).await.unwrap_or(false) {
+    if authority_here {
         match actor_store
             .read(
                 space.authority.clone(),
@@ -479,8 +517,7 @@ pub async fn notify_after_write(
     repo_subscribers.dedup_by(|a, b| a.endpoint == b.endpoint);
     repo_subscribers.retain(|s| !host_subscribers.iter().any(|h| h.endpoint == s.endpoint));
 
-    let remote_authority =
-        space.authority != did && !actor_store.exists(&space.authority).await.unwrap_or(false);
+    let remote_authority = space.authority != did && !authority_here;
     let ctx = NotifyWriteTask {
         keypair,
         authority_keypair,

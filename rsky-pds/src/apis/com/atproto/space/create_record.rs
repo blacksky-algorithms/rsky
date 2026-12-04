@@ -1,3 +1,4 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
@@ -28,6 +29,7 @@ pub async fn space_create_record(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: AccountManager,
 ) -> Result<Json<CreateRecordOutput>, ApiError> {
     let CreateRecordInput {
         space,
@@ -69,6 +71,7 @@ pub async fn space_create_record(
         actor_store,
         blobstore_factory,
         server_config,
+        &account_manager,
         &did,
         &space_id,
         vec![SpaceWrite::Create {

@@ -7,6 +7,7 @@
 //! sync to readers like any other record. The config stays the source of
 //! truth; the records are a copy the PDS keeps in sync.
 
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::{MemberRow, SpacePolicy, SpaceStore, SpaceWrite};
 use crate::actor_store::ActorStore;
@@ -118,6 +119,7 @@ async fn apply_published(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: &AccountManager,
     authority_did: &str,
     space: &SpaceId,
     writes: Vec<SpaceWrite>,
@@ -129,6 +131,7 @@ async fn apply_published(
         actor_store,
         blobstore_factory,
         server_config,
+        account_manager,
         authority_did,
         space,
         writes,
@@ -206,6 +209,7 @@ pub async fn reconcile_published(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: &AccountManager,
     space_store: &SpaceStore,
     authority_did: &str,
     space: &SpaceId,
@@ -286,6 +290,7 @@ pub async fn reconcile_published(
         actor_store,
         blobstore_factory,
         server_config,
+        account_manager,
         authority_did,
         space,
         writes,
@@ -299,6 +304,7 @@ pub async fn publish_members(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: &AccountManager,
     authority_did: &str,
     space: &SpaceId,
     policy: &SpacePolicy,
@@ -331,6 +337,7 @@ pub async fn publish_members(
         actor_store,
         blobstore_factory,
         server_config,
+        account_manager,
         authority_did,
         space,
         writes,
@@ -344,6 +351,7 @@ pub async fn unpublish_members(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: &AccountManager,
     authority_did: &str,
     space: &SpaceId,
     members: &[String],
@@ -378,6 +386,7 @@ pub async fn unpublish_members(
         actor_store,
         blobstore_factory,
         server_config,
+        account_manager,
         authority_did,
         space,
         writes,

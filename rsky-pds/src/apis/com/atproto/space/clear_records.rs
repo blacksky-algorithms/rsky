@@ -1,3 +1,4 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::host::local_space_def;
@@ -32,6 +33,7 @@ pub async fn space_clear_records(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: AccountManager,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ClearRecordsInput { space, repo } = body.into_inner();
     let space_id = parse_space_uri(&space)?;
@@ -87,6 +89,7 @@ pub async fn space_clear_records(
         actor_store,
         blobstore_factory,
         server_config,
+        &account_manager,
         transactor.keypair,
         transactor.space.clone(),
         &did,
