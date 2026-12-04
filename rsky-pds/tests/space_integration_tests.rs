@@ -6101,6 +6101,26 @@ async fn a_member_write_stays_with_a_deactivated_authority_still_hosted_here() {
     assert!(member_registrations(&client, &space, 1).await.is_empty());
 }
 
+const UNKNOWN_HOST_AUTHORITY: &str = "did:plc:lostauthorityaaaaaaaaaaa";
+
+/// A deactivated authority whose DID document names no host cannot be shown
+/// to have moved; its space stays here, and a member's write is tracked in
+/// place.
+#[tokio::test]
+async fn a_member_write_stays_with_a_deactivated_authority_whose_host_is_unknown() {
+    let (_dir, client, authority_token, member_token, space) =
+        local_authority_with_member(UNKNOWN_HOST_AUTHORITY).await;
+    common::set_pds_endpoint(UNKNOWN_HOST_AUTHORITY, "");
+    let before = tracked_member_rev(&client, UNKNOWN_HOST_AUTHORITY, &space).await;
+    deactivate(&client, &authority_token).await;
+
+    member_write(&client, &member_token, &space, "3kafter").await;
+
+    let after = tracked_member_rev(&client, UNKNOWN_HOST_AUTHORITY, &space).await;
+    assert!(after.is_some() && after > before, "{before:?} -> {after:?}");
+    assert!(member_registrations(&client, &space, 1).await.is_empty());
+}
+
 /// Deleting a space leaves a member's records with the member (0016 beta,
 /// §Space deletion): readable by the member's own account and no one else's.
 /// A credential issued before the deletion reads nothing afterwards.
