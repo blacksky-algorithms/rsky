@@ -5745,7 +5745,6 @@ async fn list_repo_ops_entries_carry_null_cid_and_prev() {
 /// Caught by the happyproto/conformance suite's records.apply-writes-atomic,
 /// which was refused "Request input could not be read".
 #[tokio::test]
-#[ignore = "bug: space applyWrites does not take $type-tagged writes"]
 async fn apply_writes_takes_the_lexicon_s_type_tagged_writes() {
     let s = setup().await;
     let credential = mint_credential(&s).await;

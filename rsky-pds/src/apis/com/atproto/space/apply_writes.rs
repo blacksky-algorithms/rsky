@@ -53,13 +53,14 @@ pub async fn space_apply_writes(
     }
     let mut prepared = Vec::with_capacity(writes.len());
     for write in writes {
-        let action = match write.action.as_str() {
-            "create" => SpaceAction::Create,
-            "update" => SpaceAction::Update,
-            "delete" => SpaceAction::Delete,
-            other => {
+        let action = match write.kind() {
+            Some("create") => SpaceAction::Create,
+            Some("update") => SpaceAction::Update,
+            Some("delete") => SpaceAction::Delete,
+            _ => {
                 return Err(ApiError::InvalidRequest(format!(
-                    "invalid write action: {other}"
+                    "invalid write: {}",
+                    write.r#type.as_deref().unwrap_or(&write.action)
                 )))
             }
         };

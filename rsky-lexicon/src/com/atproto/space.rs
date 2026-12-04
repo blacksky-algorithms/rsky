@@ -553,14 +553,17 @@ pub struct ApplyWritesInput {
     pub writes: Vec<ApplyWritesOp>,
 }
 
-/// One operation in a space `applyWrites` batch.
-///
-/// The space plane's writes are tagged by an `action` string, not the repo
-/// plane's `$type` union -- the two planes' applyWrites deliberately take
-/// different shapes, and the reference and its clients send `action`.
+/// One operation in a space `applyWrites` batch: the lexicon's closed union,
+/// tagged by `$type` (`com.atproto.space.applyWrites#create`, `#update`,
+/// `#delete`), or the `action` string rsky and its clients (Bulleted among
+/// them) sent before it. [`ApplyWritesOp::kind`] reads either.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApplyWritesOp {
-    /// `"create"` | `"update"` | `"delete"`.
+    /// The lexicon's tag.
+    #[serde(rename = "$type", default, skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<String>,
+    /// `"create"` | `"update"` | `"delete"`, when the write has no `$type`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub action: String,
     pub collection: String,
     /// Empty or omitted on create means auto-TID.
@@ -569,6 +572,17 @@ pub struct ApplyWritesOp {
     /// The record value; omitted for delete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
+}
+
+impl ApplyWritesOp {
+    /// `"create"`, `"update"` or `"delete"`, from the `$type` when there is
+    /// one, else from `action`. `None` for a `$type` outside the union.
+    pub fn kind(&self) -> Option<&str> {
+        match self.r#type.as_deref() {
+            Some(tag) => tag.strip_prefix("com.atproto.space.applyWrites#"),
+            None => Some(self.action.as_str()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1255,18 +1269,21 @@ mod tests {
                 validate: None,
                 writes: vec![
                     ApplyWritesOp {
+                        r#type: None,
                         action: "create".to_string(),
                         collection: "com.example.post".to_string(),
                         rkey: None,
                         value: Some(json!({"text": "hi"})),
                     },
                     ApplyWritesOp {
+                        r#type: None,
                         action: "update".to_string(),
                         collection: "com.example.post".to_string(),
                         rkey: Some("3jzfcijpj2z2b".to_string()),
                         value: Some(json!({"text": "hello"})),
                     },
                     ApplyWritesOp {
+                        r#type: None,
                         action: "delete".to_string(),
                         collection: "com.example.post".to_string(),
                         rkey: Some("3jzfcijpj2z2d".to_string()),
@@ -1283,7 +1300,14 @@ mod tests {
             r#"{"repo":"did:plc:ajbz7fsdsj3d5nfrspm7tco3","space":"at://did:plc:ajbz7fsdsj3d5nfrspm7tco3/space/app.bulleted.space/interop","writes":[{"action":"create","collection":"app.bulleted.node","rkey":"3mt2hejeu2lr3","value":{"$type":"app.bulleted.node","createdAt":"2026-08-14T15:18:25.406992798Z","layout":"bullet","sortKey":"a0","text":"rt2-1507-b"}}]}"#,
         )
         .expect("bulleted's captured applyWrites body must parse");
-        assert_eq!(bulleted.writes[0].action, "create");
+        assert_eq!(bulleted.writes[0].kind(), Some("create"));
+        // The lexicon's own shape, a $type union.
+        let typed: ApplyWritesInput = serde_json::from_str(
+            r#"{"space":"at:space/did:plc:auth/com.example.forum/self","repo":"did:plc:writer","writes":[{"$type":"com.atproto.space.applyWrites#create","collection":"com.example.post","value":{"text":"hi"}},{"$type":"com.atproto.space.applyWrites#delete","collection":"com.example.post","rkey":"3jzfcijpj2z2d"},{"$type":"com.atproto.repo.applyWrites#create","collection":"com.example.post","value":{}}]}"#,
+        )
+        .unwrap();
+        let kinds: Vec<Option<&str>> = typed.writes.iter().map(ApplyWritesOp::kind).collect();
+        assert_eq!(kinds, [Some("create"), Some("delete"), None]);
         roundtrip(
             &ApplyWritesOutput {
                 commit: Some(CommitMeta {
