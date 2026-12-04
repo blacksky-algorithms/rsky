@@ -5808,3 +5808,82 @@ async fn apply_writes_takes_the_lexicon_s_type_tagged_writes() {
     .await;
     assert_eq!(status, Status::BadRequest, "{body}");
 }
+
+/// Deleting a space deletes the authority's own repo in it, along with all
+/// of its records (0016 beta, §Space deletion). A member's records are the
+/// member's own data and stay; they just become unreadable to anyone else.
+#[tokio::test]
+#[ignore = "beta: deleteSpace deletes the authority's own repo"]
+async fn delete_space_deletes_the_authority_s_own_repo_and_keeps_members_records() {
+    let s = setup().await;
+    create_post(&s, "3kauthorpost", "author").await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.member_token,
+        json!({"space": s.space, "repo": MEMBER_DID, "collection": COLLECTION, "rkey": "3kmemberpost", "record": {"text": "member"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": s.space}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    s.client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .background_queue
+        .process_all()
+        .await;
+
+    let store = |did: &'static str| {
+        let client = &s.client;
+        async move {
+            client
+                .rocket()
+                .state::<ActorStore>()
+                .unwrap()
+                .read(
+                    did.to_string(),
+                    client
+                        .rocket()
+                        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+                        .unwrap()
+                        .blobstore(did.to_string()),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let authority = store(AUTHOR_DID).await;
+    assert!(
+        authority
+            .space
+            .all_records(&s.space)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the authority's records are deleted"
+    );
+    assert!(
+        authority
+            .space
+            .repo_state(&s.space)
+            .await
+            .unwrap()
+            .is_none(),
+        "the authority's repo is deleted"
+    );
+    let member = store(MEMBER_DID).await;
+    assert_eq!(
+        member.space.all_records(&s.space).await.unwrap().len(),
+        1,
+        "the member's records stay"
+    );
+}
