@@ -1,14 +1,23 @@
 name: Mirror to forge.blacksky.community
 
+# A push runs the copy of this file on the pushed branch, so a branch cut
+# before a fix here keeps failing. The schedule always runs the default
+# branch's copy and mirrors every branch, whatever a branch carries.
 on:
   push: {}
+  schedule:
+    - cron: "17 * * * *"
   workflow_dispatch: {}
 
 permissions:
   contents: read
 
+concurrency:
+  group: forge-mirror
+  cancel-in-progress: false
+
 jobs:
-  tangle:
+  mirror:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -33,15 +42,10 @@ jobs:
           EOF
           chmod 600 ~/.ssh/config
 
-          # actions/checkout leaves origin branches under refs/remotes/origin/*
-          # — git push --mirror would copy those as remote-tracking refs on
-          # the destination instead of as proper branches. Materialize them
-          # under refs/heads/* first so the mirror push lands them as real
-          # branches that forge can render.
-          #
-          # Detach HEAD before fetching so the fetch can overwrite
-          # refs/heads/<currently-checked-out-branch> without git refusing.
+          # Detached so the fetch can overwrite the checked-out branch.
           git -c advice.detachedHead=false checkout --detach
-          git fetch origin '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+          git fetch --prune origin '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
           git remote add tangled git@knot.blacksky.community:blackskyweb.xyz/rsky
-          git push --mirror tangled
+          # Branches and tags only: --mirror would also push the checkout's
+          # remote-tracking refs, which the forge shows as stray branches.
+          git push --prune tangled '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
