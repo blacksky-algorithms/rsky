@@ -859,10 +859,49 @@ impl IndexerManager {
     }
 
     fn seed_live_queue(storage: &Storage) {
-        if let Err(e) = storage.recover_live_jobs_behind_open_cursor() {
+        if let Err(e) = Self::recover_live_jobs_behind_cursor(storage) {
             tracing::error!("recovery of live jobs behind the read cursor failed: {e}");
         }
         Self::update_queue_metrics_for(storage);
+    }
+
+    /// Clears the jobs an earlier process left behind the live read cursor.
+    /// A delete is rev-gated and goes back on the queue. A create or update
+    /// may be older than a delete that has already run, so its repository is
+    /// refetched instead. A commit marker is dropped: a newer acknowledgement
+    /// may have been recorded since.
+    fn recover_live_jobs_behind_cursor(storage: &Storage) -> Result<(), WintermuteError> {
+        let mut refetched = std::collections::HashSet::new();
+        for (key, job) in storage.live_jobs_behind_open_cursor()? {
+            let uri = &job.uri;
+            match job.action {
+                WriteAction::Delete => {
+                    storage.enqueue_firehose_live(&job)?;
+                    tracing::warn!(%uri, "requeued delete found behind the live read cursor");
+                }
+                WriteAction::Commit => {
+                    tracing::warn!(%uri, "dropped commit marker found behind the live read cursor");
+                }
+                WriteAction::Create | WriteAction::Update => match AtUri::new(uri.clone(), None) {
+                    Ok(parsed) => {
+                        let did = parsed.get_hostname();
+                        if refetched.insert(did.clone()) {
+                            Self::enqueue_refetch(storage, did)?;
+                        }
+                        tracing::warn!(
+                            %uri,
+                            "refetching {did}: write found behind the live read cursor"
+                        );
+                    }
+                    Err(e) => tracing::error!(
+                        %uri,
+                        "dropping unprocessable job found behind the live read cursor: {e}"
+                    ),
+                },
+            }
+            storage.discard_live_job_behind_cursor(&key)?;
+        }
+        Ok(())
     }
 
     fn update_queue_metrics_for(storage: &Storage) {
@@ -1004,13 +1043,17 @@ impl IndexerManager {
 
     fn refetch_stale_with(storage: &Storage, did: &str) {
         tracing::warn!("refetching {did}: job from a superseded generation");
-        if let Err(e) = storage.enqueue_backfill_priority(&crate::types::BackfillJob {
+        if let Err(e) = Self::enqueue_refetch(storage, did) {
+            tracing::error!("failed to enqueue refetch for {did}: {e}");
+        }
+    }
+
+    fn enqueue_refetch(storage: &Storage, did: &str) -> Result<(), WintermuteError> {
+        storage.enqueue_backfill_priority(&crate::types::BackfillJob {
             did: did.to_owned(),
             retry_count: 0,
             priority: true,
-        }) {
-            tracing::error!("failed to enqueue refetch for {did}: {e}");
-        }
+        })
     }
 
     async fn ensure_actor_exists(
