@@ -308,6 +308,24 @@ async fn verify_space_credential_token(
     {
         bail!("space credential has been revoked");
     }
+    // A space its authority deleted here reads nothing, whatever credential
+    // was issued before (0016 beta, §Space deletion): members' records become
+    // "unreadable to everyone but the member's own account". A lookup that
+    // fails refuses, as for revocations.
+    let blobstore_factory = req
+        .guard::<&State<crate::actor_store::blobstore::BlobstoreFactory>>()
+        .await
+        .expect("BlobstoreFactory managed");
+    if crate::apis::com::atproto::space::host::space_is_deleted(
+        actor_store,
+        blobstore_factory,
+        &space,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?
+    {
+        return Err(crate::actor_store::space::SpaceStoreError::SpaceDeleted(space_uri).into());
+    }
     match (&binding.kid, signed) {
         (Some(cnf_kid), true) => verify_signed_presentation(req, cnf_kid, &authority)?,
         (None, false) => verify_bound_proof(req, token, &binding.jkt).await?,
@@ -321,6 +339,23 @@ async fn verify_space_credential_token(
         authority,
         jti,
     })
+}
+
+/// How a refused space credential is answered. A deleted space says so
+/// explicitly, since a syncer keeps its copy after any other refusal (0016
+/// beta, §Space deletion); anything else is an invalid token.
+fn credential_refusal(error: anyhow::Error) -> (Status, ApiError) {
+    tracing::debug!(%error, "space credential rejected");
+    match error.downcast_ref() {
+        Some(crate::actor_store::space::SpaceStoreError::SpaceDeleted(_)) => (
+            Status::BadRequest,
+            ApiError::BadRequest("SpaceDeleted".to_string(), error.to_string()),
+        ),
+        _ => (
+            Status::Unauthorized,
+            ApiError::InvalidToken("Token is invalid".to_string()),
+        ),
+    }
 }
 
 #[rocket::async_trait]
@@ -340,10 +375,9 @@ impl<'r> FromRequest<'r> for SpaceCredentialAuth {
         match verify_space_credential_token(req, &token).await {
             Ok(auth) => Outcome::Success(auth),
             Err(error) => {
-                tracing::debug!(%error, "space credential rejected");
-                let error = ApiError::InvalidToken("Token is invalid".to_string());
+                let (status, error) = credential_refusal(error);
                 req.local_cache(|| Some(error.clone()));
-                Outcome::Error((Status::Unauthorized, error))
+                Outcome::Error((status, error))
             }
         }
     }
@@ -379,10 +413,9 @@ impl<'r> FromRequest<'r> for SpaceReadAuth {
             return match verify_space_credential_token(req, &token).await {
                 Ok(auth) => Outcome::Success(SpaceReadAuth::Credential(auth)),
                 Err(error) => {
-                    tracing::debug!(%error, "space credential rejected");
-                    let error = ApiError::InvalidToken("Token is invalid".to_string());
+                    let (status, error) = credential_refusal(error);
                     req.local_cache(|| Some(error.clone()));
-                    Outcome::Error((Status::Unauthorized, error))
+                    Outcome::Error((status, error))
                 }
             };
         }

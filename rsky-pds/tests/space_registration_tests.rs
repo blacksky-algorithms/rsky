@@ -911,7 +911,6 @@ const REMOTE_WRITER: &str = "did:plc:remotewriteraaaaaaaaaaaa";
 /// notified on deletion"). The writer here is on another host, whose DID
 /// document names a server that would see any notice.
 #[tokio::test]
-#[ignore = "beta: deleteSpace no longer notifies writers' hosts"]
 async fn deleting_a_space_does_not_notify_its_writers_hosts() {
     use rsky_pds::actor_store::ActorStore;
     let (_dir, client, token) = setup_with_token().await;

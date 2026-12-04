@@ -3,7 +3,6 @@ use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::delete_space::space_delete_space;
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
-use crate::config::ServerConfig;
 use rocket::serde::json::Json;
 use rocket::State;
 #[allow(deprecated)]
@@ -24,7 +23,6 @@ pub async fn simplespace_delete_space(
     auth: AccessSpace,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
 ) -> Result<(), ApiError> {
     // Legacy API - supported indefinitely
     // Translates old format to new and forwards
@@ -37,7 +35,6 @@ pub async fn simplespace_delete_space(
         auth,
         actor_store,
         blobstore_factory,
-        server_config,
     )
     .await
 }

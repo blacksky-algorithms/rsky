@@ -2719,8 +2719,11 @@ async fn delete_space_flow() {
         .await;
 }
 
+/// A notifySpaceDeleted an alpha host sends is verified and answered; the
+/// local repo stays the member's own and readable by them (0016 beta, §Space
+/// deletion), and only the space's authority may send it.
 #[tokio::test]
-async fn inbound_notify_space_deleted_flags_local_repos() {
+async fn inbound_notify_space_deleted_leaves_local_repos_readable() {
     let (_dir, client) = common::get_client().await;
     let author_token = create_active_account(&client, AUTHOR_DID, "spcauthor2").await;
 
@@ -2784,15 +2787,14 @@ async fn inbound_notify_space_deleted_flags_local_repos() {
     )
     .await;
     assert_eq!(status, Status::Ok);
-    // the repo is flagged
+    // the repo is not flagged: its owner still reads it
     let (status, body) = get_json(
         &client,
         &format!("/xrpc/com.atproto.space.listRepoOps?space={local_space}&repo={AUTHOR_DID}"),
         &author_token,
     )
     .await;
-    assert_eq!(status, Status::BadRequest);
-    assert_eq!(body["error"], "SpaceDeleted");
+    assert_eq!(status, Status::Ok, "{body}");
 
     // a non-authority issuer cannot delete someone else's space
     let token = mint_space_service_token(
@@ -3304,8 +3306,12 @@ async fn notify_edges_and_allowlist_view() {
     assert!(body["policy"]["allowedApps"].is_null(), "{body}");
 }
 
+/// Deleting a space tells its registered syncers and no one else: not a
+/// remote writer's host, nor one whose host cannot be found (0016 beta,
+/// §Space deletion; `space_registration_tests` shows no notice reaches a
+/// writer's host).
 #[tokio::test]
-async fn delete_space_notifies_remote_writers() {
+async fn delete_space_notifies_registered_syncers() {
     let s = setup().await;
     create_post(&s, "3kfirst", "hello").await;
 
@@ -3360,8 +3366,7 @@ async fn delete_space_notifies_remote_writers() {
     )
     .await;
     assert_eq!(status, Status::Ok);
-    // the background fan-out resolves the remote writer's host through the
-    // mock PLC (which advertises a PDS endpoint) and delivers best-effort
+    // the background fan-out delivers to the syncers, best-effort
     actor_store.background_queue.process_all().await;
 }
 
@@ -6100,7 +6105,6 @@ async fn a_member_write_stays_with_a_deactivated_authority_still_hosted_here() {
 /// §Space deletion): readable by the member's own account and no one else's.
 /// A credential issued before the deletion reads nothing afterwards.
 #[tokio::test]
-#[ignore = "beta: a member keeps reading their own records in a deleted space"]
 async fn a_deleted_space_leaves_a_member_s_records_readable_to_the_member_only() {
     let s = setup().await;
     let credential = mint_credential(&s).await;
@@ -6155,7 +6159,6 @@ async fn a_deleted_space_leaves_a_member_s_records_readable_to_the_member_only()
 /// member's host. The member's records stay the member's (0016 beta, §Space
 /// deletion): the notice does not make them unreadable to the member.
 #[tokio::test]
-#[ignore = "beta: a received notifySpaceDeleted leaves the member's records readable to the member"]
 async fn an_alpha_space_deleted_notice_leaves_the_member_s_records_readable() {
     use rsky_pds::space_auth::NOTIFY_SPACE_DELETED_LXM;
     let (_dir, client) = common::get_client().await;
