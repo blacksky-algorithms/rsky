@@ -5883,3 +5883,47 @@ async fn delete_space_deletes_the_authority_s_own_repo_and_keeps_members_records
         "the member's records stay"
     );
 }
+
+/// Using spaces does not publish an account's `#atproto_kem` key. A new
+/// account has it in its genesis operation; an account from before KEM keys
+/// gets it from the operator-run publisher (`PDS_SPACES_MIGRATION`), which
+/// also sequences `#identity`, not as a side effect of its first space write.
+#[tokio::test]
+#[ignore = "KEM: space use should not publish the key (left to spaces_migration)"]
+async fn using_spaces_does_not_publish_the_kem_key() {
+    let s = setup().await;
+    let actor_store = s.client.rocket().state::<ActorStore>().unwrap();
+    // As an account from before KEM keys: no key, nothing published.
+    let location = actor_store.get_location(AUTHOR_DID).unwrap();
+    for file in [&location.kem_key_location, &location.kem_published_location] {
+        let _ = tokio::fs::remove_file(file).await;
+    }
+    assert!(actor_store
+        .kem_published(AUTHOR_DID)
+        .await
+        .unwrap()
+        .is_none());
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": "afterkem", "policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    create_post(&s, "3kafterkem", "a write").await;
+
+    assert!(
+        actor_store
+            .kem_published(AUTHOR_DID)
+            .await
+            .unwrap()
+            .is_none(),
+        "space use published the KEM key"
+    );
+    assert!(
+        actor_store.kem_key(AUTHOR_DID).await.unwrap().is_none(),
+        "space use made a KEM key"
+    );
+}
