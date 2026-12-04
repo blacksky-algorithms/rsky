@@ -1179,10 +1179,10 @@ async fn record_write_and_read_flow() {
     assert_eq!(ops.len(), 3);
     assert_eq!(ops[0]["cid"], first_cid);
     assert_eq!(ops[0]["value"], json!({"text": "hello space"}));
-    assert!(ops[0].get("prev").is_none());
+    assert!(ops[0]["prev"].is_null());
     // the deleted record's create is stale: no value inlined
     assert!(ops[1].get("value").is_none());
-    assert!(ops[2].get("cid").is_none());
+    assert!(ops[2]["cid"].is_null());
     check_space_commit(&body["commit"], &s.space, AUTHOR_DID);
 
     // pagination: every page carries the commit (0016 beta)
@@ -5692,7 +5692,6 @@ async fn space_records_with_links_and_bytes_are_encoded_in_the_data_model() {
 /// `"prev": null`, a delete `"cid": null`. Caught by the happyproto/
 /// conformance suite's oplog.entry-shape.
 #[tokio::test]
-#[ignore = "bug: listRepoOps omits null cid and prev"]
 async fn list_repo_ops_entries_carry_null_cid_and_prev() {
     let s = setup().await;
     let credential = mint_credential(&s).await;

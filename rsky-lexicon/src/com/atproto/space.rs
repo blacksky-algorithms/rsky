@@ -15,16 +15,18 @@ pub struct SignedCommit {
     pub rev: String,
 }
 
-/// Absent or null `cid` means a delete; absent `prev` means a create.
-/// Operations applied atomically share a `rev`.
+/// A null `cid` means a delete; a null `prev` means a create. Both are
+/// written, null or not, as the lexicon's `opEntry` requires them; a host
+/// that leaves them out still reads. Operations applied atomically share a
+/// `rev`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RepoOp {
     pub rev: String,
     pub collection: String,
     pub rkey: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub cid: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub prev: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
@@ -828,7 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn repo_op_delete_omits_cid_entirely() {
+    fn repo_op_delete_writes_a_null_cid() {
         let op = RepoOp {
             rev: "3jzfcijpj2z2a".to_string(),
             collection: "com.example.post".to_string(),
@@ -839,9 +841,15 @@ mod tests {
         };
         roundtrip(
             &op,
-            r#"{"rev":"3jzfcijpj2z2a","collection":"com.example.post","rkey":"3jzfcijpj2z2b","prev":"bafyreiaold"}"#,
+            r#"{"rev":"3jzfcijpj2z2a","collection":"com.example.post","rkey":"3jzfcijpj2z2b","cid":null,"prev":"bafyreiaold"}"#,
         );
         assert!(op.cid.is_none());
+        // A host that leaves the key out, as rsky did, still reads.
+        let omitted: RepoOp = serde_json::from_str(
+            r#"{"rev":"3jzfcijpj2z2a","collection":"com.example.post","rkey":"3jzfcijpj2z2b","prev":"bafyreiaold"}"#,
+        )
+        .unwrap();
+        assert_eq!(omitted, op);
     }
 
     #[test]
@@ -864,7 +872,7 @@ mod tests {
                 prev: None,
                 value: Some(json!({"text": "hi"})),
             },
-            r#"{"rev":"3jzfcijpj2z2a","collection":"com.example.post","rkey":"3jzfcijpj2z2b","cid":"bafyreianew","value":{"text":"hi"}}"#,
+            r#"{"rev":"3jzfcijpj2z2a","collection":"com.example.post","rkey":"3jzfcijpj2z2b","cid":"bafyreianew","prev":null,"value":{"text":"hi"}}"#,
         );
     }
 
@@ -1145,7 +1153,7 @@ mod tests {
                 }],
                 commit: Some(signed_commit()),
             },
-            r#"{"ops":[{"rev":"3jzfcijpj2z2c","collection":"com.example.post","rkey":"3jzfcijpj2z2b","cid":"bafyreianew"}],"commit":{"ver":1,"hash":{"$bytes":"AQID"},"ikm":{"$bytes":"BAUG"},"sig":{"$bytes":"BwgJ"},"mac":{"$bytes":"CgsM"},"rev":"3jzfcijpj2z2a"}}"#,
+            r#"{"ops":[{"rev":"3jzfcijpj2z2c","collection":"com.example.post","rkey":"3jzfcijpj2z2b","cid":"bafyreianew","prev":null}],"commit":{"ver":1,"hash":{"$bytes":"AQID"},"ikm":{"$bytes":"BAUG"},"sig":{"$bytes":"BwgJ"},"mac":{"$bytes":"CgsM"},"rev":"3jzfcijpj2z2a"}}"#,
         );
     }
 
