@@ -5639,3 +5639,51 @@ async fn every_list_repo_ops_page_carries_the_commit() {
     assert!(last.get("cursor").is_none(), "{last}");
     assert_eq!(last["commit"], first["commit"]);
 }
+
+/// A space record is encoded in the atproto data model, as a public record
+/// is: `{"$link": cid}` is a CID and `{"$bytes": base64}` is a byte string in
+/// its DAG-CBOR, so its CID is the one every other implementation computes.
+/// Reading it back gives the same JSON. The records and their CIDs are the
+/// happyproto/conformance suite's `fixtures/records/typed.json`, with the
+/// CIDs its own DRISL encoder computed.
+#[tokio::test]
+#[ignore = "bug: space records are not encoded in the atproto data model"]
+async fn space_records_with_links_and_bytes_are_encoded_in_the_data_model() {
+    const NOTE: &str = "com.example.conformance.note";
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    for (rkey, record, cid) in [
+        (
+            "3klink",
+            json!({"$type": NOTE, "ref": {"$link": "bafyreigbtj4x7ip5legnfznufuopl4sg4knzc2cof6duas4b3q2fy6swua"}}),
+            "bafyreibaqc4536cejdtbwogej27ac6hxwtv5i4r4ausdvsnq7wk6y2kkpy",
+        ),
+        (
+            "3kbytes",
+            json!({"$type": NOTE, "b": {"$bytes": "AAECAwQFBgcICQ"}}),
+            "bafyreih7l4pqycjqw6dgo5za2ahfom47knijygwzrox3xdrqvxqcdv5icm",
+        ),
+    ] {
+        let (status, body) = post_json(
+            &s.client,
+            "/xrpc/com.atproto.space.createRecord",
+            &s.author_token,
+            json!({"space": s.space, "repo": AUTHOR_DID, "collection": NOTE, "rkey": rkey, "record": record}),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(body["cid"], cid, "{rkey}: {body}");
+        let (status, body) = get_json(
+            &s.client,
+            &format!(
+                "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={NOTE}&rkey={rkey}",
+                s.space
+            ),
+            &credential,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(body["cid"], cid, "{rkey}: {body}");
+        assert_eq!(body["value"], record, "{rkey}: {body}");
+    }
+}
