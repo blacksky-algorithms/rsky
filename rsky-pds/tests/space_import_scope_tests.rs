@@ -555,9 +555,10 @@ fn stored_paths(dir: &std::path::Path) -> Vec<String> {
 }
 
 /// An import into a space its authority has deleted is refused before
-/// anything is replaced: the reference reads the policy with
+/// anything is written: the reference reads the policy with
 /// `getActiveSpacePolicy`, which answers `SpaceNotFound` for a deleted space,
-/// inside the import's transaction.
+/// inside the import's transaction. The deletion itself already erased the
+/// authority's own records (0016 beta, §Space deletion).
 #[tokio::test]
 async fn import_repo_refuses_a_deleted_space() {
     let (dir, client, token) = setup(memberspace()).await;
@@ -574,7 +575,8 @@ async fn import_repo_refuses_a_deleted_space() {
     let before = stored_paths(dir.path());
     assert_eq!(
         before,
-        vec![format!("{COMMENTS}/3kcomment"), format!("{POSTS}/3kpost")]
+        Vec::<String>::new(),
+        "deleteSpace erases the authority's records"
     );
 
     let (status, body) = post_bytes(
@@ -594,5 +596,8 @@ async fn import_repo_refuses_a_deleted_space() {
         "{body}; stored after: {after:?}"
     );
     assert_eq!(body["error"], "SpaceNotFound", "{body}");
-    assert_eq!(after, before, "the deleted space's repo was replaced");
+    assert_eq!(
+        after, before,
+        "the refused import wrote to the deleted space's repo"
+    );
 }
