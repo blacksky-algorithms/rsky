@@ -42,12 +42,18 @@ pub async fn space_list_spaces(
         limit,
         cursor,
     } = query;
-    let did = auth
-        .access
-        .credentials
-        .expect("credentials populated")
-        .did
-        .expect("did populated");
+    let credentials = auth.access.credentials.expect("credentials populated");
+    let did = credentials.did.clone().expect("did populated");
+    if !crate::space_auth::session_permits_listing(
+        &credentials,
+        &did,
+        space_type.as_deref(),
+        authority.as_deref(),
+    ) {
+        return Err(ApiError::AuthRequiredError(
+            "session does not cover listing these spaces".to_string(),
+        ));
+    }
     let limit = limit.unwrap_or(50).clamp(1, 100) as usize;
     let reader = actor_store
         .read(did.clone(), blobstore_factory.blobstore(did.clone()))

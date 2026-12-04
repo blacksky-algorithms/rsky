@@ -475,6 +475,21 @@ pub fn session_permits(
     }
 }
 
+/// Whether the session may run a `listSpaces` filtered by `space_type` and
+/// `authority` (either `None` when not filtered). A session without space
+/// scopes (full access) may.
+pub fn session_permits_listing(
+    credentials: &Credentials,
+    session_did: &str,
+    space_type: Option<&str>,
+    authority: Option<&str>,
+) -> bool {
+    match session_space_scopes(credentials) {
+        Some(scopes) => space_scope::authorize_listing(&scopes, session_did, space_type, authority),
+        None => true,
+    }
+}
+
 /// Authorize a read/sync request against a repo in a space. A credential
 /// grants whole-space access; a session reads only the holder's own repo.
 pub fn authorize_space_read(

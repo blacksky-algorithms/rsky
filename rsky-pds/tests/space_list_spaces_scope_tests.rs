@@ -43,7 +43,6 @@ async fn setup() -> (tempfile::TempDir, Client) {
 }
 
 #[tokio::test]
-#[ignore = "beta: listSpaces checks the session's space grants"]
 async fn list_spaces_needs_read_self_covering_its_filter() {
     let (_dir, client) = setup().await;
     let filtered = format!("/xrpc/com.atproto.space.listSpaces?spaceType={FORUM}&spaceDid={DID}");
