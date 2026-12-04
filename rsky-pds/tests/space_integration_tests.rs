@@ -5738,3 +5738,74 @@ async fn list_repo_ops_entries_carry_null_cid_and_prev() {
         ops[1]
     );
 }
+
+/// Space applyWrites takes its writes in the lexicon's shape, a closed
+/// union tagged by `$type` (`com.atproto.space.applyWrites#create`,
+/// `#update`, `#delete`), beside the `action` field rsky took before.
+/// Caught by the happyproto/conformance suite's records.apply-writes-atomic,
+/// which was refused "Request input could not be read".
+#[tokio::test]
+#[ignore = "bug: space applyWrites does not take $type-tagged writes"]
+async fn apply_writes_takes_the_lexicon_s_type_tagged_writes() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kold", "old").await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.applyWrites",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "writes": [
+            {"$type": "com.atproto.space.applyWrites#create", "collection": COLLECTION, "rkey": "3knew", "value": {"text": "new"}},
+            {"$type": "com.atproto.space.applyWrites#create", "collection": COLLECTION, "value": {"text": "auto"}},
+            {"$type": "com.atproto.space.applyWrites#update", "collection": COLLECTION, "rkey": "3kold", "value": {"text": "updated"}},
+            {"$type": "com.atproto.space.applyWrites#delete", "collection": COLLECTION, "rkey": "3knew"},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let results = body["results"].as_array().unwrap();
+    let types: Vec<&str> = results
+        .iter()
+        .map(|r| r["$type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "com.atproto.space.applyWrites#createResult",
+            "com.atproto.space.applyWrites#createResult",
+            "com.atproto.space.applyWrites#updateResult",
+            "com.atproto.space.applyWrites#deleteResult",
+        ],
+        "{body}"
+    );
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}&collection={COLLECTION}",
+            s.space
+        ),
+        &credential,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let mut texts: Vec<&str> = body["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["value"]["text"].as_str().unwrap())
+        .collect();
+    texts.sort();
+    assert_eq!(texts, ["auto", "updated"], "{body}");
+
+    // A $type outside the union is refused.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.applyWrites",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "writes": [
+            {"$type": "com.atproto.repo.applyWrites#create", "collection": COLLECTION, "value": {"text": "x"}},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+}
