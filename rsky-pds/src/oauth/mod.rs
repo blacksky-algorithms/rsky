@@ -137,6 +137,7 @@ impl SharedOAuthProvider {
             None => DpopNonce::new_random(DEFAULT_ROTATION_INTERVAL),
         }
         .expect("valid DPoP nonce rotation interval");
+        let refresh_grace = store.has_grace();
         let provider = OAuthProvider::new(OAuthProviderConfig {
             issuer,
             audience,
@@ -147,7 +148,8 @@ impl SharedOAuthProvider {
             trusted_clients: env_list("PDS_OAUTH_TRUSTED_CLIENTS"),
             scope_expander: Some(Arc::new(IncludeExpander::default())),
             sessions_since,
-        });
+        })
+        .with_refresh_grace(refresh_grace);
         Self {
             secure_cookies: provider.issuer().starts_with("https://"),
             provider: Arc::new(provider),

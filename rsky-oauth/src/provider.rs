@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 use url::Url;
 
 /// A permission set named by the scope could not be resolved.
@@ -43,6 +44,7 @@ pub trait ScopeExpander: Send + Sync {
 }
 
 pub const ACCESS_TOKEN_TYP: &str = "at+jwt";
+pub const DEFAULT_REFRESH_GRACE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Audience prefix of ephemeral sign-in proofs, followed by the issuer.
 pub const EPHEMERAL_TOKEN_AUDIENCE_PREFIX: &str = "oauth-provider-api@";
 const PERMISSION_SETS_UNAVAILABLE: &str = "Unable to retrieve permission sets";
@@ -197,6 +199,7 @@ pub struct OAuthProvider {
     trusted_clients: Vec<String>,
     scope_expander: Option<Arc<dyn ScopeExpander>>,
     sessions_since: Option<u64>,
+    refresh_grace_max_age: Option<Duration>,
 }
 
 impl OAuthProvider {
@@ -211,7 +214,18 @@ impl OAuthProvider {
             trusted_clients: config.trusted_clients,
             scope_expander: config.scope_expander,
             sessions_since: config.sessions_since,
+            refresh_grace_max_age: None,
         }
+    }
+
+    pub fn with_refresh_grace(mut self, enabled: bool) -> Self {
+        self.refresh_grace_max_age = enabled.then_some(DEFAULT_REFRESH_GRACE_MAX_AGE);
+        self
+    }
+
+    pub fn with_refresh_grace_max_age(mut self, max_age: Duration) -> Self {
+        self.refresh_grace_max_age = (!max_age.is_zero()).then_some(max_age);
+        self
     }
 
     pub fn issuer(&self) -> &str {
@@ -1034,6 +1048,19 @@ impl OAuthProvider {
             ));
         };
         if token.current_refresh_token.as_deref() != Some(refresh_token) {
+            if let Some(response) = self
+                .regrant_unacknowledged_refresh(
+                    client,
+                    &client_auth,
+                    &token,
+                    refresh_token,
+                    proof,
+                    now,
+                )
+                .await?
+            {
+                return Ok(response);
+            }
             self.store.delete_token(&token.token_id).await?;
             return Err(OAuthError::InvalidGrant(
                 "Refresh token replayed".to_string(),
@@ -1053,14 +1080,75 @@ impl OAuthProvider {
         }
     }
 
-    async fn validate_refresh(
+    async fn regrant_unacknowledged_refresh(
+        &self,
+        client: &Client,
+        client_auth: &ClientAuth,
+        token: &TokenInfo,
+        refresh_token: &str,
+        proof: &DpopProof,
+        now: u64,
+    ) -> Result<Option<TokenResponse>, OAuthError> {
+        let Some(max_age) = self.refresh_grace_max_age else {
+            return Ok(None);
+        };
+        if now.saturating_sub(token.data.updated_at) > max_age.as_secs() {
+            return Ok(None);
+        }
+        if self
+            .check_refresh_binding(client, client_auth, token, proof)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        if !self
+            .store
+            .is_unacknowledged_previous_refresh_token(&token.token_id, refresh_token)
+            .await?
+        {
+            return Ok(None);
+        }
+        if let Err(err) = token
+            .data
+            .validate_refresh_lifetimes(now, self.trusted_clients.contains(&client.id))
+        {
+            self.store.delete_token(&token.token_id).await?;
+            return Err(err);
+        }
+        let mut data = token.data.clone();
+        let refreshed_expiry = now + TOKEN_MAX_AGE;
+        if data.expires_at < refreshed_expiry {
+            if !self
+                .store
+                .extend_token_expiry(&token.token_id, refreshed_expiry)
+                .await?
+            {
+                return Ok(None);
+            }
+            data.expires_at = refreshed_expiry;
+        }
+        let response = self.build_token_response(
+            &token.token_id,
+            &data,
+            token.current_refresh_token.clone(),
+            now,
+        )?;
+        tracing::info!(
+            token_id = %token.token_id,
+            client_id = %client.id,
+            age = now.saturating_sub(token.data.updated_at),
+            "regranted unacknowledged refresh"
+        );
+        Ok(Some(response))
+    }
+
+    fn check_refresh_binding(
         &self,
         client: &Client,
         client_auth: &ClientAuth,
         token: &TokenInfo,
         proof: &DpopProof,
-        now: u64,
-    ) -> Result<TokenResponse, OAuthError> {
+    ) -> Result<(), OAuthError> {
         if token.data.client_id != client.id {
             return Err(OAuthError::InvalidGrant(
                 "refresh token was issued to another client".to_string(),
@@ -1082,6 +1170,18 @@ impl OAuthProvider {
                 "DPoP key does not match the session key".to_string(),
             ));
         }
+        Ok(())
+    }
+
+    async fn validate_refresh(
+        &self,
+        client: &Client,
+        client_auth: &ClientAuth,
+        token: &TokenInfo,
+        proof: &DpopProof,
+        now: u64,
+    ) -> Result<TokenResponse, OAuthError> {
+        self.check_refresh_binding(client, client_auth, token, proof)?;
         token
             .data
             .validate_refresh_lifetimes(now, self.trusted_clients.contains(&client.id))?;
@@ -1149,7 +1249,7 @@ impl OAuthProvider {
         Ok(TokenResponse {
             access_token,
             token_type: "DPoP".to_string(),
-            expires_in: TOKEN_MAX_AGE,
+            expires_in: data.expires_at.saturating_sub(now),
             refresh_token,
             scope: data.granted_scope().to_string(),
             sub: data.did.clone(),
@@ -1237,7 +1337,6 @@ impl OAuthProvider {
             return Err(OAuthError::InvalidToken("Invalid token".to_string()));
         }
         if stored.data.expires_at <= now {
-            self.store.delete_token(&token_id).await?;
             return Err(OAuthError::InvalidToken("Token expired".to_string()));
         }
         let scopes: Vec<String> = stored
@@ -1261,6 +1360,7 @@ impl OAuthProvider {
                 "DPoP key does not match the token binding".to_string(),
             ));
         }
+        self.store.mark_token_used(&token_id).await?;
         Ok(VerifiedAccess {
             did,
             scopes,
@@ -1511,6 +1611,8 @@ mod tests {
         trusted: Vec<String>,
         sessions_since: Option<u64>,
         expander: bool,
+        refresh_grace: bool,
+        refresh_grace_max_age: Option<Duration>,
     }
 
     fn account(did: &str, handle: &str, email: Option<&str>) -> AccountInfo {
@@ -1546,7 +1648,7 @@ mod tests {
         carol.deactivated = true;
         store.add_account(carol, "carols-password");
         let expander = Arc::new(StubExpander::default());
-        let provider = OAuthProvider::new(OAuthProviderConfig {
+        let mut provider = OAuthProvider::new(OAuthProviderConfig {
             issuer: ISSUER.to_string(),
             audience: AUDIENCE.to_string(),
             signing_key: signing_key(),
@@ -1558,7 +1660,11 @@ mod tests {
                 .expander
                 .then(|| expander.clone() as Arc<dyn ScopeExpander>),
             sessions_since: options.sessions_since,
-        });
+        })
+        .with_refresh_grace(options.refresh_grace);
+        if let Some(max_age) = options.refresh_grace_max_age {
+            provider = provider.with_refresh_grace_max_age(max_age);
+        }
         Setup {
             provider,
             store,
@@ -2819,6 +2925,325 @@ mod tests {
         assert!(err.error_description().contains("expired"));
     }
 
+    fn setup_with_grace(enabled: bool) -> Setup {
+        build_setup(
+            vec![public_metadata(CLIENT_ID), public_metadata(OTHER_CLIENT_ID)],
+            SetupOptions {
+                refresh_grace: enabled,
+                ..Default::default()
+            },
+        )
+    }
+
+    async fn rotated_session(setup: &Setup, key: &Jwk, rotated_at: u64) -> (String, TokenResponse) {
+        let code = run_authorization(setup, CLIENT_ID, key, NOW).await;
+        let tokens = run_token(setup, CLIENT_ID, key, &code, NOW).await.unwrap();
+        let previous = tokens.refresh_token.unwrap();
+        let rotated = run_refresh(setup, CLIENT_ID, key, &previous, rotated_at)
+            .await
+            .unwrap();
+        (previous, rotated)
+    }
+
+    async fn assert_replay_revokes(
+        setup: &Setup,
+        client_id: &str,
+        key: &Jwk,
+        refresh_token: &str,
+        current: &TokenResponse,
+        now: u64,
+    ) {
+        let err = run_refresh(setup, client_id, key, refresh_token, now)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_description(), "Refresh token replayed");
+        let err = run_verify(setup, &dpop_key(), &current.access_token, now)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_description(), "Invalid token");
+    }
+
+    #[tokio::test]
+    async fn refresh_grace_regrants_until_new_token_is_used() {
+        let setup = setup_with_grace(true);
+        let key = dpop_key();
+        let rotated_at = NOW + 100;
+        let (previous, rotated) = rotated_session(&setup, &key, rotated_at).await;
+        let current = rotated.refresh_token.clone().unwrap();
+
+        for now in [rotated_at, rotated_at + 30, rotated_at + TOKEN_MAX_AGE - 10] {
+            let retried = run_refresh(&setup, CLIENT_ID, &key, &previous, now)
+                .await
+                .unwrap();
+            assert_eq!(retried.refresh_token.as_deref(), Some(current.as_str()));
+            assert_eq!(retried.expires_in, TOKEN_MAX_AGE);
+            assert_eq!(retried.scope, rotated.scope);
+            assert_eq!(retried.sub, rotated.sub);
+        }
+
+        let late = rotated_at + 2 * TOKEN_MAX_AGE + 600;
+        let expired_err = run_verify(&setup, &key, &rotated.access_token, late)
+            .await
+            .unwrap_err();
+        assert!(expired_err.error_description().contains("expired"));
+
+        let late_retry = run_refresh(&setup, CLIENT_ID, &key, &previous, late)
+            .await
+            .unwrap();
+        assert_eq!(late_retry.refresh_token.as_deref(), Some(current.as_str()));
+        assert_eq!(late_retry.expires_in, TOKEN_MAX_AGE);
+        let stored = setup
+            .store
+            .read_token(&tokens_jti(&late_retry.access_token))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.data.updated_at, rotated_at);
+        assert_eq!(stored.data.expires_at, late + TOKEN_MAX_AGE);
+
+        let wrong_key_err = run_verify(&setup, &other_dpop_key(), &late_retry.access_token, late)
+            .await
+            .unwrap_err();
+        assert!(wrong_key_err.error_description().contains("DPoP key"));
+
+        let still_ok = run_refresh(&setup, CLIENT_ID, &key, &previous, late + 1)
+            .await
+            .unwrap();
+        assert_eq!(still_ok.refresh_token.as_deref(), Some(current.as_str()));
+
+        run_verify(&setup, &key, &still_ok.access_token, late + 2)
+            .await
+            .unwrap();
+
+        assert_replay_revokes(&setup, CLIENT_ID, &key, &previous, &still_ok, late + 3).await;
+    }
+
+    #[tokio::test]
+    async fn refresh_grace_closes_after_next_rotation() {
+        let setup = setup_with_grace(true);
+        let key = dpop_key();
+        let (first, second) = rotated_session(&setup, &key, NOW + 100).await;
+        let second_refresh = second.refresh_token.clone().unwrap();
+        let third = run_refresh(&setup, CLIENT_ID, &key, &second_refresh, NOW + 200)
+            .await
+            .unwrap();
+
+        assert_replay_revokes(&setup, CLIENT_ID, &key, &first, &third, NOW + 201).await;
+    }
+
+    #[tokio::test]
+    async fn refresh_grace_expired_access_token_does_not_acknowledge_rotation() {
+        let setup = setup_with_grace(true);
+        let key = dpop_key();
+        let rotated_at = NOW + 100;
+        let (previous, rotated) = rotated_session(&setup, &key, rotated_at).await;
+        let skew_time = rotated_at + TOKEN_MAX_AGE + 30;
+
+        let err = run_verify(&setup, &key, &rotated.access_token, skew_time)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_description(), "Token expired");
+
+        let recovered = run_refresh(&setup, CLIENT_ID, &key, &previous, skew_time)
+            .await
+            .unwrap();
+        assert_eq!(recovered.refresh_token, rotated.refresh_token);
+        assert_eq!(recovered.expires_in, TOKEN_MAX_AGE);
+        run_verify(&setup, &key, &recovered.access_token, skew_time)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_grace_concurrent_retries_agree() {
+        let setup = setup_with_grace(true);
+        let key = dpop_key();
+        let (previous, rotated) = rotated_session(&setup, &key, NOW + 100).await;
+
+        let (first, second) = tokio::join!(
+            run_refresh(&setup, CLIENT_ID, &key, &previous, NOW + 105),
+            run_refresh(&setup, CLIENT_ID, &key, &previous, NOW + 105),
+        );
+        assert_eq!(first.unwrap().refresh_token, rotated.refresh_token);
+        assert_eq!(second.unwrap().refresh_token, rotated.refresh_token);
+        let tokens = setup.store.list_account_tokens("did:plc:alice").await;
+        let tokens = tokens.unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].current_refresh_token, rotated.refresh_token);
+    }
+
+    #[tokio::test]
+    async fn refresh_grace_rejections_revoke_the_session() {
+        let key = dpop_key();
+        let rotated_at = NOW + 100;
+
+        let setup = setup_with_grace(false);
+        let (previous, rotated) = rotated_session(&setup, &key, rotated_at).await;
+        assert_replay_revokes(&setup, CLIENT_ID, &key, &previous, &rotated, rotated_at).await;
+
+        let setup = setup_with_grace(true);
+        let (previous, rotated) = rotated_session(&setup, &key, rotated_at).await;
+        assert_replay_revokes(
+            &setup,
+            CLIENT_ID,
+            &other_dpop_key(),
+            &previous,
+            &rotated,
+            rotated_at + 1,
+        )
+        .await;
+
+        let setup = setup_with_grace(true);
+        let (previous, rotated) = rotated_session(&setup, &key, rotated_at).await;
+        assert_replay_revokes(
+            &setup,
+            OTHER_CLIENT_ID,
+            &key,
+            &previous,
+            &rotated,
+            rotated_at + 1,
+        )
+        .await;
+
+        let setup = setup_with_grace(true);
+        let (previous, rotated) = rotated_session(&setup, &key, rotated_at).await;
+        let token_id = tokens_jti(&rotated.access_token);
+        let mut stored = setup.store.read_token(&token_id).await.unwrap().unwrap();
+        stored.data.client_auth = ClientAuth::PrivateKeyJwt {
+            alg: "ES256".to_string(),
+            kid: "k1".to_string(),
+            jkt: "other-jkt".to_string(),
+        };
+        setup.store.delete_token(&token_id).await.unwrap();
+        setup
+            .store
+            .create_token(&token_id, &stored.data, Some(&previous))
+            .await
+            .unwrap();
+        setup
+            .store
+            .rotate_token(
+                &token_id,
+                "tok-00000000000000000000000000000099",
+                rotated.refresh_token.as_deref().unwrap(),
+                rotated_at,
+                rotated_at + TOKEN_MAX_AGE,
+                None,
+            )
+            .await
+            .unwrap();
+        let err = run_refresh(&setup, CLIENT_ID, &key, &previous, rotated_at + 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_description(), "Refresh token replayed");
+        assert!(setup
+            .store
+            .read_token("tok-00000000000000000000000000000099")
+            .await
+            .unwrap()
+            .is_none());
+
+        let setup = setup_with_grace(true);
+        let lifetime = crate::token::PUBLIC_CLIENT_SESSION_LIFETIME;
+        let (previous, rotated) = rotated_session(&setup, &key, NOW + lifetime).await;
+        let err = run_refresh(&setup, CLIENT_ID, &key, &previous, NOW + lifetime + 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_description(), "session expired");
+        assert!(setup
+            .store
+            .read_token(&tokens_jti(&rotated.access_token))
+            .await
+            .unwrap()
+            .is_none());
+
+        let idle = crate::token::CONFIDENTIAL_CLIENT_REFRESH_LIFETIME;
+        let setup = build_setup(
+            vec![public_metadata(CLIENT_ID)],
+            SetupOptions {
+                trusted: vec![CLIENT_ID.to_string()],
+                refresh_grace_max_age: Some(Duration::from_secs(idle + 60)),
+                ..Default::default()
+            },
+        );
+        let (previous, rotated) = rotated_session(&setup, &key, rotated_at).await;
+        let _ = run_refresh(&setup, CLIENT_ID, &key, &previous, rotated_at + idle - 10)
+            .await
+            .unwrap();
+        let err = run_refresh(&setup, CLIENT_ID, &key, &previous, rotated_at + idle + 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_description(), "refresh token expired");
+        assert!(setup
+            .store
+            .read_token(&tokens_jti(&rotated.access_token))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_grace_expires_after_max_age() {
+        let key = dpop_key();
+        let rotated_at = NOW + 100;
+
+        let setup = build_setup(
+            vec![public_metadata(CLIENT_ID)],
+            SetupOptions {
+                refresh_grace_max_age: Some(Duration::from_secs(300)),
+                ..Default::default()
+            },
+        );
+        let (previous, rotated) = rotated_session(&setup, &key, rotated_at).await;
+        let at_limit = run_refresh(&setup, CLIENT_ID, &key, &previous, rotated_at + 300)
+            .await
+            .unwrap();
+        assert_eq!(at_limit.refresh_token, rotated.refresh_token);
+        assert_replay_revokes(
+            &setup,
+            CLIENT_ID,
+            &key,
+            &previous,
+            &at_limit,
+            rotated_at + 301,
+        )
+        .await;
+
+        let setup = build_setup(
+            vec![public_metadata(CLIENT_ID)],
+            SetupOptions {
+                refresh_grace_max_age: Some(Duration::ZERO),
+                ..Default::default()
+            },
+        );
+        let (previous, rotated) = rotated_session(&setup, &key, rotated_at).await;
+        assert_replay_revokes(&setup, CLIENT_ID, &key, &previous, &rotated, rotated_at).await;
+
+        let setup = build_setup(
+            vec![public_metadata(CLIENT_ID)],
+            SetupOptions {
+                trusted: vec![CLIENT_ID.to_string()],
+                refresh_grace: true,
+                ..Default::default()
+            },
+        );
+        let (previous, rotated) = rotated_session(&setup, &key, rotated_at).await;
+        let max_secs = DEFAULT_REFRESH_GRACE_MAX_AGE.as_secs();
+        let at_default = run_refresh(&setup, CLIENT_ID, &key, &previous, rotated_at + max_secs)
+            .await
+            .unwrap();
+        assert_eq!(at_default.refresh_token, rotated.refresh_token);
+        assert_replay_revokes(
+            &setup,
+            CLIENT_ID,
+            &key,
+            &previous,
+            &at_default,
+            rotated_at + max_secs + 1,
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn revoke_supports_every_token_form() {
         let setup = setup();
@@ -3043,8 +3468,9 @@ mod tests {
         assert!(err
             .error_description()
             .contains("missing the \"atproto\" scope"));
-        // and a stored session whose access has lapsed is reported expired
-        // and dropped, even while the token's own exp is in the future
+        // and a stored session whose access has lapsed is reported expired,
+        // even while the token's own exp is in the future, and is kept so
+        // its refresh token still works
         let mut lapsed = stored.data.clone();
         lapsed.expires_at = NOW - 1;
         setup
@@ -3064,7 +3490,36 @@ mod tests {
             .read_token("tok-00000000000000000000000000000000")
             .await
             .unwrap()
-            .is_none());
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn access_token_used_just_after_expiry_keeps_session_refreshable() {
+        let setup = setup();
+        let key = dpop_key();
+        let code = run_authorization(&setup, CLIENT_ID, &key, NOW).await;
+        let tokens = run_token(&setup, CLIENT_ID, &key, &code, NOW)
+            .await
+            .unwrap();
+        let late = NOW + TOKEN_MAX_AGE + 30;
+
+        let err = run_verify(&setup, &key, &tokens.access_token, late)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_description(), "Token expired");
+
+        let refreshed = run_refresh(
+            &setup,
+            CLIENT_ID,
+            &key,
+            tokens.refresh_token.as_deref().unwrap(),
+            late,
+        )
+        .await
+        .unwrap();
+        run_verify(&setup, &key, &refreshed.access_token, late)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

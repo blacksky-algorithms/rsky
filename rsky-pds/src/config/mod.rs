@@ -90,6 +90,7 @@ pub struct ServiceDbConfig {
     pub blob_generations_db_location: String,
     /// The repair and quarantine journal.
     pub repair_db_location: String,
+    pub oauth_grace_db_location: String,
 }
 
 /// Per-location overrides of the layout under the data directory.
@@ -105,6 +106,7 @@ pub struct StorageOverrides {
     pub blob_attempts_db_location: Option<String>,
     pub blob_generations_db_location: Option<String>,
     pub repair_db_location: Option<String>,
+    pub oauth_grace_db_location: Option<String>,
 }
 
 pub fn storage_cfg_from(
@@ -144,6 +146,9 @@ pub fn storage_cfg_from(
         repair_db_location: overrides
             .repair_db_location
             .unwrap_or_else(|| db_loc("rsky/repair.sqlite")),
+        oauth_grace_db_location: overrides
+            .oauth_grace_db_location
+            .unwrap_or_else(|| db_loc("rsky/oauth-grace.sqlite")),
     };
     (actor_store, service_db)
 }
@@ -366,6 +371,7 @@ pub fn env_to_cfg() -> ServerConfig {
             blob_attempts_db_location: env_str("PDS_BLOB_ATTEMPTS_DB"),
             blob_generations_db_location: env_str("PDS_BLOB_GENERATIONS_DB"),
             repair_db_location: env_str("PDS_REPAIR_DB"),
+            oauth_grace_db_location: env_str("PDS_OAUTH_GRACE_DB"),
         },
     );
     let blobstore_cfg = blobstore_cfg_from(BlobstoreEnv {
@@ -702,6 +708,10 @@ mod tests {
             "rsky/blob-attempts.sqlite"
         );
         assert_eq!(service_db.repair_db_location, "rsky/repair.sqlite");
+        assert_eq!(
+            service_db.oauth_grace_db_location,
+            "rsky/oauth-grace.sqlite"
+        );
     }
 
     #[test]
@@ -722,6 +732,10 @@ mod tests {
             "/data/rsky/blob-attempts.sqlite"
         );
         assert_eq!(service_db.repair_db_location, "/data/rsky/repair.sqlite");
+        assert_eq!(
+            service_db.oauth_grace_db_location,
+            "/data/rsky/oauth-grace.sqlite"
+        );
     }
 
     #[test]
@@ -739,6 +753,7 @@ mod tests {
                 blob_attempts_db_location: Some("/dbs/attempts.sqlite".to_owned()),
                 blob_generations_db_location: None,
                 repair_db_location: Some("/dbs/repair.sqlite".to_owned()),
+                oauth_grace_db_location: Some("/dbs/oauth-grace.sqlite".to_owned()),
             },
         );
         assert_eq!(actor_store.directory, "/elsewhere/actors");
@@ -750,5 +765,9 @@ mod tests {
         assert_eq!(service_db.lock_dir, "/dbs/locks");
         assert_eq!(service_db.blob_attempts_db_location, "/dbs/attempts.sqlite");
         assert_eq!(service_db.repair_db_location, "/dbs/repair.sqlite");
+        assert_eq!(
+            service_db.oauth_grace_db_location,
+            "/dbs/oauth-grace.sqlite"
+        );
     }
 }

@@ -727,12 +727,25 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .with_admission(admission.clone())
         .with_lock_dir(lock_dir)
         .with_read_only(read_only);
+    let mut oauth_store = account_manager::oauth_store::PdsOAuthStore::new(
+        account_manager.db.clone(),
+        cfg.service.did.clone(),
+        account_manager::profile::Profiles::new(actor_store.clone(), images),
+    );
+    if let Some(oauth_grace) = account_manager::oauth_grace::OAuthGraceDb::initialize(
+        &cfg.service_db.oauth_grace_db_location,
+        &account_manager.db,
+        read_only,
+        env_bool("PDS_OAUTH_REFRESH_GRACE").unwrap_or(true),
+        rsky_oauth::DEFAULT_REFRESH_GRACE_MAX_AGE,
+    )
+    .await
+    .expect("Failed to initialize oauth grace database")
+    {
+        oauth_store = oauth_store.with_grace(oauth_grace);
+    }
     let shared_oauth_provider = oauth::SharedOAuthProvider::new(
-        account_manager::oauth_store::PdsOAuthStore::new(
-            account_manager.db.clone(),
-            cfg.service.did.clone(),
-            account_manager::profile::Profiles::new(actor_store.clone(), images),
-        ),
+        oauth_store,
         cfg.service.public_url.clone(),
         cfg.service.did.clone(),
         cfg.service.account_ui_sessions_since,
