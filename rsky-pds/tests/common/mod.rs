@@ -154,6 +154,69 @@ fn start_mock_plc_directory() -> u16 {
 
 /// Provides the environment the server expects when the caller (e.g. a
 /// local `cargo test` run) hasn't configured it. CI sets its own values.
+
+/// A mock AppView's answer: the status, any extra headers, and the JSON body.
+#[allow(dead_code)] // only the binaries that proxy to the AppView use this
+pub type AppviewResponse = (u16, Vec<(&'static str, String)>, serde_json::Value);
+
+static APPVIEW: Once = Once::new();
+
+/// A plain-http AppView on loopback. Every request gets `respond`'s answer
+/// for the request's path and query.
+fn start_mock_appview(respond: fn(&str, &str) -> AppviewResponse) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock appview");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let head = String::from_utf8_lossy(&raw).to_string();
+            let target = head.split_whitespace().nth(1).unwrap_or("/");
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            let (status, headers, body) = respond(path, query);
+            let body = body.to_string();
+            let reason = match status {
+                200 => "OK",
+                400 => "Bad Request",
+                404 => "Not Found",
+                _ => "Error",
+            };
+            let headers: String = headers
+                .iter()
+                .map(|(name, value)| format!("{name}: {value}\r\n"))
+                .collect();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
+                 {headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    port
+}
+
+/// Points the PDS's AppView at a mock answering with `respond`, once per test
+/// binary. Development mode lets the proxy reach the plain-http mock on
+/// loopback.
+#[allow(dead_code)] // only the binaries that proxy to the AppView drive this
+pub fn configure_mock_appview(respond: fn(&str, &str) -> AppviewResponse) {
+    APPVIEW.call_once(|| {
+        let port = start_mock_appview(respond);
+        std::env::set_var("PDS_DEV_MODE", "true");
+        std::env::set_var("PDS_BSKY_APP_VIEW_URL", format!("http://127.0.0.1:{port}"));
+        std::env::set_var("PDS_BSKY_APP_VIEW_DID", "did:web:appview.invalid");
+    });
+}
+
 fn init_env() {
     INIT_ENV.call_once(|| {
         let defaults = [

@@ -7,9 +7,6 @@ mod common;
 use rocket::http::{ContentType, Header, Status};
 use rocket::local::asynchronous::Client;
 use serde_json::{json, Value};
-use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::sync::Once;
 
 const ACCOUNT_DID: &str = "did:plc:khvyd3oiw46vif5gm7hijslk";
 const OTHER_DID: &str = "did:plc:7s2nftzuiyp3px3s2zqwy2zt";
@@ -19,8 +16,6 @@ const CID: &str = "bafkreibjfgx2gprinfvicegelk5kosd6y2frmqpqzwqkg7usac74l3t2v4";
 const REV_PARAM: &str = "rev";
 const INDEXED_AT: &str = "2024-01-01T00:00:00.000Z";
 const THREAD_VIEW_POST: &str = "app.bsky.feed.defs#threadViewPost";
-
-static APPVIEW: Once = Once::new();
 
 fn other_uri(rkey: &str) -> String {
     format!("at://{OTHER_DID}/app.bsky.feed.post/{rkey}")
@@ -116,55 +111,20 @@ fn appview_response(path: &str, query: &str) -> (u16, Value) {
     }
 }
 
-/// Serves the pages above for any caller, each stamped with the repo rev the
-/// request names, which makes the PDS apply the records written after it.
-fn start_mock_appview() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock appview");
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let mut raw = Vec::new();
-            let mut buf = [0u8; 4096];
-            while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
-                let n = stream.read(&mut buf).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&buf[..n]);
-            }
-            let head = String::from_utf8_lossy(&raw).to_string();
-            let target = head.split_whitespace().nth(1).unwrap_or("/");
-            let (path, query) = target.split_once('?').unwrap_or((target, ""));
-            let (status, body) = appview_response(path, query);
-            let body = body.to_string();
-            let rev = param(query, REV_PARAM);
-            let reason = if status == 200 { "OK" } else { "Bad Request" };
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
-                 atproto-repo-rev: {rev}\r\nContent-Length: {}\r\n\
-                 Connection: close\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-    port
-}
-
-/// Development mode lets the proxy reach the plain-http mock on loopback.
-fn configure_appview() {
-    APPVIEW.call_once(|| {
-        let port = start_mock_appview();
-        std::env::set_var("PDS_DEV_MODE", "true");
-        std::env::set_var("PDS_BSKY_APP_VIEW_URL", format!("http://127.0.0.1:{port}"));
-        std::env::set_var("PDS_BSKY_APP_VIEW_DID", "did:web:appview.invalid");
-    });
+/// The pages above, each stamped with the repo rev the request names, which
+/// makes the PDS apply the records written after it.
+fn stamped_response(path: &str, query: &str) -> common::AppviewResponse {
+    let (status, body) = appview_response(path, query);
+    (
+        status,
+        vec![("atproto-repo-rev", param(query, REV_PARAM))],
+        body,
+    )
 }
 
 /// A live account with one published write, and the repo rev of that write.
 async fn signed_in_client() -> (tempfile::TempDir, Client, String, String) {
-    configure_appview();
+    common::configure_mock_appview(stamped_response);
     let (dir, client) = common::get_client().await;
     let (identifier, password) = common::create_account(&client).await;
     // Accounts created with a supplied did start deactivated; writes need it live.

@@ -3,18 +3,13 @@
 //! reaches the client as the AppView gave it, as with any other proxied call
 //! (`pipethrough_error`), so a client can act on the error's name.
 //!
-//! The AppView here is a plain-http mock on loopback, which the outbound
-//! transport reaches only in development mode.
+//! The AppView here is `common`'s plain-http mock on loopback.
 
 use rocket::http::{ContentType, Header, Status};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::sync::Once;
 
 mod common;
 
-static APPVIEW: Once = Once::new();
 /// The account `common::create_account` creates.
 const ACCOUNT_DID: &str = "did:plc:khvyd3oiw46vif5gm7hijslk";
 const FEED: &str = "at://did:plc:community/app.bsky.feed.generator/private";
@@ -24,8 +19,8 @@ const SPACE_BACKED: &str =
 
 /// The AppView's answers: the feed's generator record, and a refusal of the
 /// feed itself, as a space-backed feed is refused.
-fn appview_response(path: &str) -> (u16, Value) {
-    match path {
+fn appview_response(path: &str, _query: &str) -> common::AppviewResponse {
+    let (status, body) = match path {
         "/xrpc/com.atproto.repo.getRecord" => (
             200,
             json!({
@@ -39,58 +34,13 @@ fn appview_response(path: &str) -> (u16, Value) {
             json!({"error": "SpaceBackedFeed", "message": SPACE_BACKED}),
         ),
         _ => (404, json!({"error": "XRPCNotSupported", "message": path})),
-    }
-}
-
-fn start_mock_appview() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock appview");
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let mut raw = Vec::new();
-            let mut buf = [0u8; 4096];
-            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = stream.read(&mut buf).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&buf[..n]);
-            }
-            let head = String::from_utf8_lossy(&raw).to_string();
-            let target = head.split_whitespace().nth(1).unwrap_or("/");
-            let path = target.split('?').next().unwrap_or(target);
-            let (status, body) = appview_response(path);
-            let body = body.to_string();
-            let reason = match status {
-                200 => "OK",
-                400 => "Bad Request",
-                _ => "Not Found",
-            };
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-    port
-}
-
-/// Development mode lets the proxy reach the plain-http mock on loopback.
-fn configure_appview() {
-    APPVIEW.call_once(|| {
-        let port = start_mock_appview();
-        std::env::set_var("PDS_DEV_MODE", "true");
-        std::env::set_var("PDS_BSKY_APP_VIEW_URL", format!("http://127.0.0.1:{port}"));
-        std::env::set_var("PDS_BSKY_APP_VIEW_DID", "did:web:appview.invalid");
-    });
+    };
+    (status, vec![], body)
 }
 
 #[tokio::test]
 async fn get_feed_passes_the_appviews_error_through() {
-    configure_appview();
+    common::configure_mock_appview(appview_response);
     let (_dir, client) = common::get_client().await;
     let (identifier, password) = common::create_account(&client).await;
     // Accounts created with a supplied did start deactivated.
