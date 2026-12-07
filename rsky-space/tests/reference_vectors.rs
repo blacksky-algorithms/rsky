@@ -18,6 +18,12 @@ const META_POLICY_ONLY: &[u8] =
     include_bytes!("fixtures/reference-0.1.1/space-meta-policy-only.star");
 const REPO: &[u8] = include_bytes!("fixtures/reference-0.1.1/repo.star");
 
+// Served by a running reference PDS 0.6.5, rather than written by the codec
+// packages directly: these went over the wire from `getRepo` and
+// `exportSpaceMeta`. See scripts/reference-vectors/README.md.
+const LIVE_REPO: &[u8] = include_bytes!("fixtures/reference-0.1.1/live-repo.star");
+const LIVE_META: &[u8] = include_bytes!("fixtures/reference-0.1.1/live-space-meta.star");
+
 const AUTHORITY: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 const ALICE: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
 const BOB: &str = "did:plc:cccccccccccccccccccccccc";
@@ -146,5 +152,37 @@ fn a_reference_meta_archive_sorted_as_one_run_is_refused() {
     assert!(
         decode_star(&globally_sorted).is_err(),
         "a globally sorted meta body must be refused"
+    );
+}
+
+/// Archives a running reference PDS 0.6.5 actually served. The codec vectors
+/// above check the format; these check that the server emits it, with a meta
+/// archive whose three sections are all populated — a policy, two members and
+/// the authority's own writer entry.
+#[test]
+fn archives_a_live_reference_pds_served_are_read() {
+    assert_eq!(
+        decode_star(LIVE_REPO)
+            .expect("the live repo archive decodes")
+            .pairs
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect::<Vec<_>>(),
+        vec!["com.example.post/3kfirst"]
+    );
+
+    let meta = decode_star(LIVE_META).expect("the live meta archive decodes");
+    let keys: Vec<&str> = meta.pairs.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys.len(), 4, "policy, two members, one writer: {keys:?}");
+    assert_eq!(keys[0], "policy", "the policy section leads: {keys:?}");
+    assert!(
+        keys[1].starts_with("com.atproto.memberspace.member/")
+            && keys[2].starts_with("com.atproto.memberspace.member/"),
+        "the policy state follows the policy: {keys:?}"
+    );
+    assert!(keys[1] < keys[2], "members in key order: {keys:?}");
+    assert!(
+        keys[3].starts_with("writer/"),
+        "the writers come last: {keys:?}"
     );
 }
