@@ -1,0 +1,37 @@
+{
+  "written_by": {
+    "@atproto/space": "0.1.1",
+    "@atproto/star": "0.1.1"
+  },
+  "space_meta_version": 1,
+  "commit_version": 1,
+  "space": "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.forum/general",
+  "vectors": {
+    "space-meta.star": {
+      "holds": "policy, two memberspace members and two writers, each section in key order; supplied to the writer out of order",
+      "keys": [
+        "policy",
+        "com.atproto.memberspace.member/did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+        "com.atproto.memberspace.member/did:plc:cccccccccccccccccccccccc",
+        "writer/did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+        "writer/did:plc:cccccccccccccccccccccccc"
+      ],
+      "bytes": 675
+    },
+    "space-meta-policy-only.star": {
+      "holds": "a policy with no policy state and no writers",
+      "keys": [
+        "policy"
+      ],
+      "bytes": 185
+    },
+    "repo.star": {
+      "holds": "two records in one collection, in key order (the repo writer requires it)",
+      "keys": [
+        "com.example.post/3ka",
+        "com.example.post/3kb"
+      ],
+      "bytes": 326
+    }
+  }
+}
