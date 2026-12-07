@@ -89,7 +89,6 @@ fn configure_appview() {
 }
 
 #[tokio::test]
-#[ignore = "bug: getFeed answers the AppView's error as InvalidRequest"]
 async fn get_feed_passes_the_appviews_error_through() {
     configure_appview();
     let (_dir, client) = common::get_client().await;

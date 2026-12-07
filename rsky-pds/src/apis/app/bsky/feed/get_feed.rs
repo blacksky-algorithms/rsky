@@ -2,7 +2,7 @@ use crate::actor_store::ActorStore;
 use crate::apis::ApiError;
 use crate::auth_verifier::scope::{RpcProxy, Scoped};
 use crate::config::ServerConfig;
-use crate::pipethrough::{pipethrough, OverrideOpts, ProxyRequest};
+use crate::pipethrough::{pipethrough, pipethrough_error, OverrideOpts, ProxyRequest};
 use crate::read_after_write::util::ReadAfterWriteResponse;
 use crate::xrpc_server::types::HandlerPipeThrough;
 use crate::SharedIdResolver;
@@ -156,10 +156,10 @@ impl<'r> FromRequest<'r> for GetFeedPipeThrough {
                                 buffer: res.buffer,
                                 headers: res.headers,
                             }),
+                            // The AppView's own error, passed through as
+                            // any proxied call's is.
                             Err(error) => {
-                                req.local_cache(|| {
-                                    Some(ApiError::InvalidRequest(error.to_string()))
-                                });
+                                req.local_cache(|| Some(pipethrough_error(&error)));
                                 Outcome::Error((Status::BadRequest, error))
                             }
                         }
