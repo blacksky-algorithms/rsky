@@ -74,7 +74,18 @@ fn credential_key() -> (p256::ecdsa::SigningKey, String) {
     (p256::ecdsa::SigningKey::from(&secret), did)
 }
 
-async fn start_pds(image: &str, plc_port: u16) -> Option<Pds> {
+/// Whether a container can be started at all. Distinguished from a run that
+/// fails: no Docker is a reason to skip, but a `docker run` that fails with
+/// Docker present is a real failure, not something to pass quietly.
+fn docker_available() -> bool {
+    Command::new("docker")
+        .arg("info")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+async fn start_pds(image: &str, plc_port: u16) -> Pds {
     let port = free_port();
     let name = format!("rsky-space-interop-{}", std::process::id());
     let data = std::env::temp_dir().join(&name);
@@ -97,17 +108,19 @@ async fn start_pds(image: &str, plc_port: u16) -> Option<Pds> {
         .args(["-e", "PDS_BSKY_APP_VIEW_URL=http://127.0.0.1:1", "-e", "PDS_BSKY_APP_VIEW_DID=did:web:appview.invalid"])
         .args(["-e", "LOG_ENABLED=true", "-e", "LOG_LEVEL=warn"])
         .arg(image)
-        .status()
-        .ok()?;
-    if !status.success() {
-        return None;
-    }
+        .output()
+        .expect("run docker");
+    assert!(
+        status.status.success(),
+        "docker run failed for {image}:\n{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
     let pds = Pds { name, port };
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(90) {
         if let Ok(res) = reqwest::get(pds.url("/xrpc/_health")).await {
             if res.status().is_success() {
-                return Some(pds);
+                return pds;
             }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -115,9 +128,10 @@ async fn start_pds(image: &str, plc_port: u16) -> Option<Pds> {
     let logs = Command::new("docker")
         .args(["logs", "--tail", "30", &pds.name])
         .output()
-        .ok()?;
+        .expect("read the container's logs");
     panic!(
-        "the reference pds did not come up:\n{}",
+        "the reference pds did not come up:\n{}{}",
+        String::from_utf8_lossy(&logs.stdout),
         String::from_utf8_lossy(&logs.stderr)
     );
 }
@@ -150,11 +164,12 @@ async fn rsky_reads_a_space_the_reference_pds_serves() {
         eprintln!("TS_PDS_IMAGE is not set; skipping the space interop test");
         return;
     };
-    let plc_port = start_container_reachable_plc();
-    let Some(pds) = start_pds(&image, plc_port).await else {
+    if !docker_available() {
         eprintln!("docker is not available; skipping the space interop test");
         return;
-    };
+    }
+    let plc_port = start_container_reachable_plc();
+    let pds = start_pds(&image, plc_port).await;
     let client = reqwest::Client::new();
 
     // An account, a space its policy lets anyone read, a record, and members,
