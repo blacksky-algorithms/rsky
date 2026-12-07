@@ -748,13 +748,16 @@ mod tests {
         );
     }
 
+    /// A body to decode: what the case is called, and its key/value pairs.
+    type OrderCase<'a> = (&'a str, Vec<(&'a str, &'a [u8])>);
+
     /// Order is still required: within a section keys must strictly increase,
     /// the sections must not come out of order, and no key may repeat. A
     /// globally sorted body puts `policy` after the policy state, which is the
     /// second section running backwards.
     #[test]
     fn a_space_meta_archive_refuses_a_body_out_of_order() {
-        let cases: Vec<(&str, Vec<(&str, &[u8])>)> = vec![
+        let cases: Vec<OrderCase> = vec![
             (
                 "policy state not increasing",
                 vec![
