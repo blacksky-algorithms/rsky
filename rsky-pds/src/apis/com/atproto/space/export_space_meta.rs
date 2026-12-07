@@ -10,7 +10,9 @@ use crate::auth_verifier::AccessSpace;
 use rocket::http::Header;
 use rocket::{Responder, State};
 use rsky_space::space_id::UriForm;
-use rsky_space::star::{encode_star_as, Drisl, StarFraming, PROFILE_SPACE_META};
+use rsky_space::star::{
+    encode_star_as, space_meta_section, Drisl, StarFraming, PROFILE_SPACE_META,
+};
 use serde_json::json;
 
 #[derive(Responder)]
@@ -117,7 +119,17 @@ pub async fn space_export_space_meta(
             Drisl::Map(entry).encode_to_vec(),
         ));
     }
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    match space_id.form {
+        // The 0016 beta's body is three sections, in order: the `policy` key,
+        // the policy state, then the writers. Keys are ordered within a
+        // section, not across the body, so `policy` leads even though it
+        // sorts after a `com.atproto.*` policy-state key.
+        UriForm::Beta => pairs.sort_by(|a, b| {
+            (space_meta_section(&a.0), &a.0).cmp(&(space_meta_section(&b.0), &b.0))
+        }),
+        // The alpha's STAR-lite has no sections: one order over the body.
+        UriForm::Alpha => pairs.sort_by(|a, b| a.0.cmp(&b.0)),
+    }
     let metadata = Drisl::from_json(&json!({
         "$type": PROFILE_SPACE_META,
         "ver": 1,

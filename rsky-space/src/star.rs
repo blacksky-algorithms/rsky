@@ -395,6 +395,20 @@ pub fn encode_repo_star(
 /// The commit format version a repo archive's metadata carries.
 pub const REPO_COMMIT_VERSION: i64 = 1;
 
+/// Which section of a 0016 beta space meta archive a key belongs to
+/// (§Space meta archive): the `policy` key, then the policy state, then the
+/// writers. Keys
+/// are ordered within a section, not across the body, so the section comes
+/// first when ordering. A policy-state key is `{NSID}/{rkey}`, and `writer`
+/// is not an NSID, so the three are disjoint.
+pub fn space_meta_section(key: &str) -> u8 {
+    match key {
+        "policy" => 0,
+        k if k.starts_with("writer/") => 2,
+        _ => 1,
+    }
+}
+
 /// Parse a STAR archive, framed or not. Errors on a bad magic, malformed item,
 /// non-text metadata, duplicate or out-of-order key, an item over the archive
 /// limits, a framed archive without its end byte, or bytes after it.
@@ -419,6 +433,15 @@ pub fn decode_star(bytes: &[u8]) -> Result<StarArchive, SpaceError> {
         return Err(err("trailing bytes in metadata"));
     }
     pos = end;
+    // Only the 0016 beta's meta profile divides its body into sections. A repo
+    // archive is one run of record paths ordered over the whole body, and so
+    // is the alpha's meta archive, which carries the same profile and is told
+    // apart by the form of the space ref in its metadata.
+    let sectioned = metadata.get("$type").and_then(Drisl::as_str) == Some(PROFILE_SPACE_META)
+        && metadata
+            .get("space")
+            .and_then(Drisl::as_str)
+            .is_some_and(|space| space.starts_with(crate::space_id::SPACE_URI_PREFIX));
     let framed = matches!(bytes.get(pos), Some(&PAIR_MARKER) | Some(&END_MARKER));
     let mut pairs: Vec<(String, Vec<u8>)> = Vec::new();
     loop {
@@ -458,7 +481,12 @@ pub fn decode_star(bytes: &[u8]) -> Result<StarArchive, SpaceError> {
             .to_vec();
         pos = end;
         if let Some((last, _)) = pairs.last() {
-            if key.as_str() <= last.as_str() {
+            let (section, last_section) = if sectioned {
+                (space_meta_section(&key), space_meta_section(last))
+            } else {
+                (0, 0)
+            };
+            if (section, key.as_str()) <= (last_section, last.as_str()) {
                 return Err(err("star keys out of order or duplicated"));
             }
         }
@@ -698,7 +726,6 @@ mod tests {
     /// `com.atproto.*` policy-state key, so a correct archive is deliberately
     /// not ordered as a whole. This is the draft's own example.
     #[test]
-    #[ignore = "bug: the space meta profile's sections are read as one ordered run"]
     fn a_space_meta_archive_is_ordered_by_section() {
         let pairs: &[(&str, &[u8])] = &[
             ("policy", &[0xf4]),
@@ -726,7 +753,6 @@ mod tests {
     /// globally sorted body puts `policy` after the policy state, which is the
     /// second section running backwards.
     #[test]
-    #[ignore = "bug: the space meta profile's sections are read as one ordered run"]
     fn a_space_meta_archive_refuses_a_body_out_of_order() {
         let cases: Vec<(&str, Vec<(&str, &[u8])>)> = vec![
             (
