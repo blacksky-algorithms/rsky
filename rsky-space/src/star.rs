@@ -691,6 +691,133 @@ mod tests {
         }
     }
 
+    /// Proposal §Space meta archive: the body has three sections, in order —
+    /// a single `policy` key, the policy state (`{NSID}/{rkey}` keys), then
+    /// one `writer/{did}` key per writer — and keys are in strict
+    /// lexicographic order only *within* each section. `policy` sorts after a
+    /// `com.atproto.*` policy-state key, so a correct archive is deliberately
+    /// not ordered as a whole. This is the draft's own example.
+    #[test]
+    #[ignore = "bug: the space meta profile's sections are read as one ordered run"]
+    fn a_space_meta_archive_is_ordered_by_section() {
+        let pairs: &[(&str, &[u8])] = &[
+            ("policy", &[0xf4]),
+            ("com.atproto.memberspace.member/did:example:alice", &[0xf4]),
+            ("com.atproto.memberspace.member/did:example:bob", &[0xf4]),
+            ("writer/did:example:alice", &[0xf4]),
+            ("writer/did:example:bob", &[0xf4]),
+        ];
+        let archive = decode_star(&framed(&space_meta_metadata(), pairs, &[0x00])).unwrap();
+        let keys: Vec<&str> = archive.pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "policy",
+                "com.atproto.memberspace.member/did:example:alice",
+                "com.atproto.memberspace.member/did:example:bob",
+                "writer/did:example:alice",
+                "writer/did:example:bob",
+            ]
+        );
+    }
+
+    /// Order is still required: within a section keys must strictly increase,
+    /// the sections must not come out of order, and no key may repeat. A
+    /// globally sorted body puts `policy` after the policy state, which is the
+    /// second section running backwards.
+    #[test]
+    #[ignore = "bug: the space meta profile's sections are read as one ordered run"]
+    fn a_space_meta_archive_refuses_a_body_out_of_order() {
+        let cases: Vec<(&str, Vec<(&str, &[u8])>)> = vec![
+            (
+                "policy state not increasing",
+                vec![
+                    ("policy", &[0xf4][..]),
+                    (
+                        "com.atproto.memberspace.member/did:example:bob",
+                        &[0xf4][..],
+                    ),
+                    (
+                        "com.atproto.memberspace.member/did:example:alice",
+                        &[0xf4][..],
+                    ),
+                ],
+            ),
+            (
+                "writers not increasing",
+                vec![
+                    ("policy", &[0xf4][..]),
+                    ("writer/did:example:bob", &[0xf4][..]),
+                    ("writer/did:example:alice", &[0xf4][..]),
+                ],
+            ),
+            (
+                "policy state after the writers",
+                vec![
+                    ("policy", &[0xf4][..]),
+                    ("writer/did:example:alice", &[0xf4][..]),
+                    (
+                        "com.atproto.memberspace.member/did:example:alice",
+                        &[0xf4][..],
+                    ),
+                ],
+            ),
+            (
+                "globally sorted: the policy after the policy state",
+                vec![
+                    (
+                        "com.atproto.memberspace.member/did:example:alice",
+                        &[0xf4][..],
+                    ),
+                    ("policy", &[0xf4][..]),
+                    ("writer/did:example:alice", &[0xf4][..]),
+                ],
+            ),
+            (
+                "a repeated key",
+                vec![
+                    ("policy", &[0xf4][..]),
+                    ("writer/did:example:alice", &[0xf4][..]),
+                    ("writer/did:example:alice", &[0xf4][..]),
+                ],
+            ),
+        ];
+        for (name, pairs) in cases {
+            assert!(
+                decode_star(&framed(&space_meta_metadata(), &pairs, &[0x00])).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    /// Only the meta profile has sections. A repo archive is one run of record
+    /// paths, which must increase strictly across the whole body
+    /// (§Repo serialization).
+    #[test]
+    fn a_repo_archive_is_ordered_as_a_whole() {
+        let metadata = Drisl::from_json(&serde_json::json!({
+            "$type": PROFILE_SPACE_REPO,
+            "ver": 1,
+        }))
+        .unwrap();
+        let backwards: &[(&str, &[u8])] =
+            &[("app.x.post/3kb", &[0xf4]), ("app.x.post/3ka", &[0xf4])];
+        assert!(decode_star(&framed(&metadata, backwards, &[0x00])).is_err());
+        // "policy" would start a new section in the meta profile; here it is
+        // just a key, and it sorts after "com.atproto.*".
+        let sectioned: &[(&str, &[u8])] = &[("policy", &[0xf4]), ("com.atproto.x/3ka", &[0xf4])];
+        assert!(decode_star(&framed(&metadata, sectioned, &[0x00])).is_err());
+    }
+
+    fn space_meta_metadata() -> Drisl {
+        Drisl::from_json(&serde_json::json!({
+            "$type": PROFILE_SPACE_META,
+            "ver": 1,
+            "space": "at:space/did:example:forum/com.atmoboards.forum/general",
+        }))
+        .unwrap()
+    }
+
     /// Archive limits (proposal §Archive limits): metadata 64 KiB, each key
     /// 4 KiB, each value 1 MiB, in either form.
     #[test]
