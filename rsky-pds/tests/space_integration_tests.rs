@@ -6307,6 +6307,28 @@ async fn space_records_are_checked_as_public_records_are() {
         format!("Invalid $type: expected {COLLECTION}, got {OTHER}"),
         "{body}"
     );
+
+    // a record that is not an object, and one whose $type is not a string,
+    // are refused; the public path refuses the latter in assert_valid_record
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3knotobject", "record": "not an object"}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["message"], "record must be an object", "{body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3kbadtype", "record": {"$type": 1, "text": "a"}}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["message"], "No $type provided", "{body}");
 }
 
 /// A space record is capped as a public record is: the request body is JSON
