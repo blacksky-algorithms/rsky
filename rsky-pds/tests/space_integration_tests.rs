@@ -6222,3 +6222,101 @@ async fn an_alpha_space_deleted_notice_leaves_the_member_s_records_readable() {
     assert_eq!(status, Status::Ok, "the member's own list: {body}");
     assert_eq!(body["records"].as_array().unwrap().len(), 1, "{body}");
 }
+
+/// A space record gets the checks a public record gets (`prepare_create`):
+/// one without `$type` is given its collection's, and one whose `$type` names
+/// another collection is refused unless `validate` is false, in createRecord,
+/// putRecord and applyWrites. The reference PDS runs space records through
+/// the same `prepareCreate` / `prepareUpdate` as public ones, with the
+/// request's `validate`.
+#[tokio::test]
+#[ignore = "bug: space records skip the checks public records get"]
+async fn space_records_are_checked_as_public_records_are() {
+    const OTHER: &str = "com.example.other";
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+
+    create_post(&s, "3kuntyped", "a").await;
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kuntyped",
+            s.space
+        ),
+        &credential,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["value"]["$type"], COLLECTION, "{body}");
+
+    let mistyped = json!({"$type": OTHER, "text": "a"});
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3kmistyped", "record": mistyped}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(
+        body["message"],
+        format!("Invalid $type: expected {COLLECTION}, got {OTHER}"),
+        "{body}"
+    );
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3kmistyped", "validate": false, "record": mistyped}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.putRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3kuntyped", "record": mistyped}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(
+        body["message"],
+        format!("Invalid $type: expected {COLLECTION}, got {OTHER}"),
+        "{body}"
+    );
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.applyWrites",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "writes": [
+            {"action": "create", "collection": COLLECTION, "rkey": "3kbatched", "value": mistyped}
+        ]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(
+        body["message"],
+        format!("Invalid $type: expected {COLLECTION}, got {OTHER}"),
+        "{body}"
+    );
+}
+
+/// A space record is capped as a public record is: the request body is JSON
+/// under Rocket's 1 MiB limit (the reference: `jsonLimit: 1_000_000`), which
+/// also keeps every record within a STAR archive's 1 MiB value limit, so
+/// `getRepo` can always export what was written.
+#[tokio::test]
+async fn a_space_record_over_one_mebibyte_is_refused() {
+    let s = setup().await;
+    let (status, _) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3kbig", "record": {"text": "a".repeat(1_100_000)}}),
+    )
+    .await;
+    assert_eq!(status, Status::PayloadTooLarge);
+}
