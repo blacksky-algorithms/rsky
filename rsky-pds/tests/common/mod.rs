@@ -706,3 +706,139 @@ pub fn pds_binary(dir: &std::path::Path) -> std::process::Command {
     }
     command
 }
+
+/// A PLC directory for a test that runs another PDS in a container: it binds
+/// every interface, so the container can reach it, and serves documents built
+/// from the genesis operations that PDS submits, rather than canned ones.
+///
+/// Unlike [`start_mock_plc_directory`], the document carries the account's
+/// `#atproto_kem` key when its operation has one, which space credentials
+/// need. The reference PDS puts that key in the genesis operation itself, so
+/// serving it back is all a directory has to do.
+///
+/// `ts_roundtrip_tests` keeps its own copy of this: it pins an older image
+/// whose behaviour cannot be re-checked from here, so it is left alone.
+#[allow(dead_code)] // only the space interop binary drives this
+pub fn start_container_reachable_plc() -> u16 {
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
+    let listener = TcpListener::bind("0.0.0.0:0").expect("bind interop plc");
+    let port = listener.local_addr().unwrap().port();
+    let ops: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(head_end) = find(&buf, b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let length = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= head_end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&buf).to_string();
+            let request_line = text.lines().next().unwrap_or("").to_string();
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET").to_string();
+            let path = parts
+                .next()
+                .unwrap_or("/")
+                .replace("%3A", ":")
+                .replace("%3a", ":");
+            let body_start = find(buf.as_slice(), b"\r\n\r\n")
+                .map(|i| i + 4)
+                .unwrap_or(buf.len());
+            let body = String::from_utf8_lossy(&buf[body_start..]).to_string();
+            let did = path
+                .trim_start_matches('/')
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+
+            let (status, response) = if method == "POST" {
+                if let Ok(op) = serde_json::from_str::<Value>(&body) {
+                    ops.lock().unwrap().insert(did.clone(), op);
+                }
+                ("200 OK", String::new())
+            } else {
+                let op = ops.lock().unwrap().get(&did).cloned();
+                match op {
+                    None => (
+                        "404 Not Found",
+                        "{\"message\":\"DID not registered\"}".to_string(),
+                    ),
+                    Some(op) => {
+                        if path.ends_with("/log/audit") {
+                            ("200 OK", json!([{"did": did, "cid": "op0", "nullified": false, "createdAt": "2026-01-01T00:00:00.000Z", "operation": op}]).to_string())
+                        } else if path.ends_with("/data") {
+                            ("200 OK", json!({"did": did, "alsoKnownAs": op["alsoKnownAs"], "verificationMethods": op["verificationMethods"], "rotationKeys": op["rotationKeys"], "services": op["services"]}).to_string())
+                        } else {
+                            let multibase = |did_key: &Value| {
+                                did_key
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .trim_start_matches("did:key:")
+                                    .to_string()
+                            };
+                            let mut methods = vec![json!({
+                                "id": format!("{did}#atproto"),
+                                "type": "Multikey",
+                                "controller": did,
+                                "publicKeyMultibase": multibase(&op["verificationMethods"]["atproto"]),
+                            })];
+                            // What start_mock_plc_directory does not serve.
+                            if op["verificationMethods"]["atproto_kem"].is_string() {
+                                methods.push(json!({
+                                    "id": format!("{did}#atproto_kem"),
+                                    "type": "Multikey",
+                                    "controller": did,
+                                    "publicKeyMultibase": multibase(&op["verificationMethods"]["atproto_kem"]),
+                                }));
+                            }
+                            let endpoint = op["services"]["atproto_pds"]["endpoint"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            ("200 OK", json!({
+                                "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/multikey/v1"],
+                                "id": did,
+                                "alsoKnownAs": op["alsoKnownAs"],
+                                "verificationMethod": methods,
+                                "service": [{"id": "#atproto_pds", "type": "AtprotoPersonalDataServer", "serviceEndpoint": endpoint}],
+                            }).to_string())
+                        }
+                    }
+                }
+            };
+            let out = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+                response.len()
+            );
+            let _ = stream.write_all(out.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    port
+}
