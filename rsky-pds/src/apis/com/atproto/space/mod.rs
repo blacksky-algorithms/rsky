@@ -781,6 +781,37 @@ pub fn valid_key_part(part: &str, max_len: usize) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '~'))
 }
 
+/// Readies a space record as `prepare_create` / `prepare_update` ready a
+/// public one: a record without `$type` is given its collection's and,
+/// unless `validate` is false, one whose `$type` is not its collection is
+/// refused. The reference PDS runs space records through the same checks.
+pub fn prepare_space_record(
+    collection: &str,
+    mut record: serde_json::Value,
+    validate: Option<bool>,
+) -> Result<serde_json::Value, ApiError> {
+    let Some(fields) = record.as_object_mut() else {
+        return Err(ApiError::InvalidRequest(
+            "record must be an object".to_string(),
+        ));
+    };
+    fields
+        .entry("$type")
+        .or_insert_with(|| serde_json::Value::String(collection.to_string()));
+    if validate.unwrap_or(true) {
+        match fields.get("$type").and_then(|value| value.as_str()) {
+            None => return Err(ApiError::InvalidRequest("No $type provided".to_string())),
+            Some(record_type) if record_type != collection => {
+                return Err(ApiError::InvalidRequest(format!(
+                    "Invalid $type: expected {collection}, got {record_type}"
+                )))
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(record)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

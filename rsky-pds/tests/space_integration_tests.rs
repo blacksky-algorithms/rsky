@@ -1083,7 +1083,10 @@ async fn record_write_and_read_flow() {
     )
     .await;
     assert_eq!(status, Status::Ok, "{body}");
-    assert_eq!(body["value"], json!({"text": "hello space"}));
+    assert_eq!(
+        body["value"],
+        json!({"$type": COLLECTION, "text": "hello space"})
+    );
     assert_eq!(body["cid"], first_cid);
 
     // wrong-cid param and missing records are not found
@@ -1178,7 +1181,10 @@ async fn record_write_and_read_flow() {
     let ops = body["ops"].as_array().unwrap();
     assert_eq!(ops.len(), 3);
     assert_eq!(ops[0]["cid"], first_cid);
-    assert_eq!(ops[0]["value"], json!({"text": "hello space"}));
+    assert_eq!(
+        ops[0]["value"],
+        json!({"$type": COLLECTION, "text": "hello space"})
+    );
     assert!(ops[0]["prev"].is_null());
     // the deleted record's create is stale: no value inlined
     assert!(ops[1].get("value").is_none());
@@ -6230,7 +6236,6 @@ async fn an_alpha_space_deleted_notice_leaves_the_member_s_records_readable() {
 /// the same `prepareCreate` / `prepareUpdate` as public ones, with the
 /// request's `validate`.
 #[tokio::test]
-#[ignore = "bug: space records skip the checks public records get"]
 async fn space_records_are_checked_as_public_records_are() {
     const OTHER: &str = "com.example.other";
     let s = setup().await;

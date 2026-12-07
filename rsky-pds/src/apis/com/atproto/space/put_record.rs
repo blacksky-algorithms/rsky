@@ -5,8 +5,8 @@ use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::publish::reject_managed_collections;
 use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{
-    apply_space_writes, commit_meta, parse_space_uri, require_repo_matches_subject, space_error,
-    valid_key_part,
+    apply_space_writes, commit_meta, parse_space_uri, prepare_space_record,
+    require_repo_matches_subject, space_error, valid_key_part,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
@@ -34,7 +34,7 @@ pub async fn space_put_record(
         repo,
         collection,
         rkey,
-        validate: _,
+        validate,
         record,
         swap_record,
     } = body.into_inner();
@@ -51,6 +51,7 @@ pub async fn space_put_record(
     if !valid_key_part(&rkey, 512) {
         return Err(ApiError::InvalidRequest(format!("invalid rkey: {rkey}")));
     }
+    let record = prepare_space_record(&collection, record, validate)?;
     let exists = {
         let reader = actor_store
             .read(did.clone(), blobstore_factory.blobstore(did.clone()))

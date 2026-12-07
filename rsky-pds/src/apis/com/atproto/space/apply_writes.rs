@@ -4,7 +4,8 @@ use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::publish::reject_managed_collections;
 use crate::apis::com::atproto::space::{
-    apply_space_writes, commit_meta, parse_space_uri, require_repo_matches_subject, valid_key_part,
+    apply_space_writes, commit_meta, parse_space_uri, prepare_space_record,
+    require_repo_matches_subject, valid_key_part,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
@@ -41,7 +42,7 @@ pub async fn space_apply_writes(
     let ApplyWritesInput {
         space,
         repo,
-        validate: _,
+        validate,
         writes,
     } = body.into_inner();
     let space_id = parse_space_uri(&space)?;
@@ -94,6 +95,9 @@ pub async fn space_apply_writes(
         if !valid_key_part(&rkey, 512) {
             return Err(ApiError::InvalidRequest(format!("invalid rkey: {rkey}")));
         }
+        let value = value
+            .map(|value| prepare_space_record(&collection, value, validate))
+            .transpose()?;
         if !session_permits(
             &credentials,
             &did,

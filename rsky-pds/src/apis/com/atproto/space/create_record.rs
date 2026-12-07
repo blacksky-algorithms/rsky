@@ -4,7 +4,8 @@ use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::publish::reject_managed_collections;
 use crate::apis::com::atproto::space::{
-    apply_space_writes, commit_meta, parse_space_uri, require_repo_matches_subject, valid_key_part,
+    apply_space_writes, commit_meta, parse_space_uri, prepare_space_record,
+    require_repo_matches_subject, valid_key_part,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
@@ -36,7 +37,7 @@ pub async fn space_create_record(
         repo,
         collection,
         rkey,
-        validate: _,
+        validate,
         record,
     } = body.into_inner();
     let space_id = parse_space_uri(&space)?;
@@ -54,6 +55,7 @@ pub async fn space_create_record(
         Some(rkey) => return Err(ApiError::InvalidRequest(format!("invalid rkey: {rkey}"))),
         None => TID::next_str(None).map_err(|_| ApiError::RuntimeError)?,
     };
+    let record = prepare_space_record(&collection, record, validate)?;
     if !session_permits(
         &credentials,
         &did,
