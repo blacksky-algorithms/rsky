@@ -2,6 +2,17 @@
 
 All notable changes to `rsky-pds` are documented here.
 
+## [1.15.4]
+
+### Fixed — `getFeed` passes the AppView's error through
+
+`app.bsky.feed.getFeed` answered `InvalidRequest`, with the error's text as
+the message, whenever the AppView refused the feed. It now passes the
+AppView's status, error name and message through, as every other proxied
+call does, so a client can act on the error (for example `SpaceBackedFeed`,
+which the Blacksky AppView answers for a feed backed by a permissioned
+space). The feed-generator lookup before it is unchanged.
+
 ## [1.2.0]
 
 ### Changed — reference-compatible schema ledgers and account schema
