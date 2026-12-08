@@ -2018,7 +2018,6 @@ async fn get_space_answers_only_the_authority_s_session() {
 /// outside the alphabet reaches an unwrap and panics the handler. The lexicon
 /// requires a TID, and the reference parses it before comparing.
 #[tokio::test]
-#[ignore = "bug: a 13-character non-TID repoRev panics the handler"]
 async fn notify_repo_update_refuses_a_revision_that_is_not_a_tid() {
     const LXM: &str = "com.atproto.space.notifyRepoUpdate";
     let s = setup().await;

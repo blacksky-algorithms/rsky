@@ -111,6 +111,11 @@ const FUTURE_REV_SKEW_MICROS: u128 = 5 * 60 * 1_000_000;
 /// Refuse a `repoRev` that is not a TID, or is more than the clock skew
 /// ahead of now.
 fn check_repo_rev(rev: &str) -> Result<(), ApiError> {
+    // `TID::new` only checks the length, and `timestamp()` below unwraps a
+    // lookup into the base32-sortable alphabet, so the characters have to be
+    // checked here or a 13-character non-TID panics the handler.
+    rsky_syntax::tid::ensure_valid_tid(rev)
+        .map_err(|_| ApiError::InvalidRequest(format!("repoRev is not a TID: {rev}")))?;
     let tid = rsky_common::tid::TID::new(rev.to_string())
         .map_err(|_| ApiError::InvalidRequest(format!("repoRev is not a TID: {rev}")))?;
     let now = std::time::SystemTime::now()
