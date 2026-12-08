@@ -177,6 +177,47 @@ pub const SPACE_KEY_IDS: &[&str] = &["atproto_space", "atproto"];
 /// Delegation tokens are always signed by the account `#atproto` key.
 pub const ATPROTO_KEY_IDS: &[&str] = &["atproto"];
 
+/// The DID-document fragments a space credential may be verified with.
+pub fn credential_key_ids(_kid: Option<&str>) -> &'static [&'static str] {
+    SPACE_KEY_IDS
+}
+
+/// A space credential is verified with the key its own `kid` names, and with
+/// no other. The 0016 beta fixes that at `#atproto` and the reference refuses
+/// anything else (`parseSpaceToken` in `packages/space/src/credential.ts`
+/// compares for equality); the alpha signed with a dedicated `#atproto_space`
+/// key and named it, and this branch still answers alpha callers.
+///
+/// Trying one and then the other, as `SPACE_KEY_IDS` did, means a credential
+/// from an authority that publishes both is checked against a key it did not
+/// name.
+#[cfg(test)]
+mod credential_key_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "bug: a credential is verified with #atproto_space first, whatever key its kid names"]
+    fn a_credential_is_verified_with_the_key_it_names_and_no_other() {
+        assert_eq!(credential_key_ids(Some("#atproto")), ["atproto"]);
+        assert_eq!(credential_key_ids(Some("atproto")), ["atproto"]);
+        assert_eq!(
+            credential_key_ids(Some("#atproto_space")),
+            ["atproto_space"]
+        );
+        // A credential naming no key is the beta's, which fixes it at
+        // `#atproto`.
+        assert_eq!(credential_key_ids(None), ["atproto"]);
+        // Neither choice falls through to the other.
+        for kid in [Some("#atproto"), Some("#atproto_space"), None] {
+            assert_eq!(
+                credential_key_ids(kid).len(),
+                1,
+                "{kid:?} may try exactly one key"
+            );
+        }
+    }
+}
+
 fn jwt_typ(token: &str) -> Option<String> {
     let header_b64 = token.split('.').next()?;
     let header: serde_json::Value =
@@ -290,8 +331,13 @@ async fn verify_space_credential_token(
         .guard::<&State<SharedIdResolver>>()
         .await
         .expect("SharedIdResolver managed");
-    let did_key =
-        resolve_signing_did_key(actor_store, id_resolver, &authority, SPACE_KEY_IDS).await?;
+    let did_key = resolve_signing_did_key(
+        actor_store,
+        id_resolver,
+        &authority,
+        credential_key_ids(decoded.header.kid.as_deref()),
+    )
+    .await?;
     let binding = credential::verify_space_credential_binding(
         token,
         &space_uri,
