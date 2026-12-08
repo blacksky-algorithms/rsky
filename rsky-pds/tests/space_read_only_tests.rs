@@ -71,7 +71,6 @@ async fn get(client: &Client, path: &str, token: &str) -> (Status, Value) {
 }
 
 #[tokio::test]
-#[ignore = "bug: every space read migrates the store first, which a read-only instance cannot do"]
 async fn a_read_only_instance_serves_a_space_from_a_store_it_cannot_migrate() {
     std::env::set_var("PDS_DEV_MODE", "true");
     let (dir, token) = {
@@ -159,7 +158,6 @@ async fn a_read_only_instance_serves_a_space_from_a_store_it_cannot_migrate() {
             "/xrpc/com.atproto.memberspace.listMembers?space={}",
             space()
         ),
-        format!("/xrpc/com.atproto.space.listWriters?space={}", space()),
         format!(
             "/xrpc/com.atproto.space.listRecords?space={}&repo={DID}&collection={COLLECTION}",
             space()
@@ -195,6 +193,43 @@ async fn a_read_only_instance_serves_a_space_from_a_store_it_cannot_migrate() {
     )
     .await;
     assert_eq!(body["members"][0]["did"], MEMBER, "{body}");
+
+    // The writer-set reads answer too. Their route wants a space credential,
+    // so they are called on the store the read-only instance opened; the
+    // derived revision is the writer's repo revision, as migration 008 would
+    // have copied it.
+    let reader = client
+        .rocket()
+        .state::<rsky_pds::actor_store::ActorStore>()
+        .unwrap()
+        .read(
+            DID.to_string(),
+            client
+                .rocket()
+                .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+                .unwrap()
+                .blobstore(DID.to_string()),
+        )
+        .await
+        .unwrap();
+    let writers = reader.space.list_writers(&space(), 10, None).await.unwrap();
+    assert_eq!(writers.len(), 1, "{writers:?}");
+    assert_eq!(writers[0].did, DID);
+    assert_eq!(
+        writers[0].space_rev, writers[0].rev,
+        "a writer's space revision is its repo revision, which is a TID"
+    );
+    let feed = reader
+        .space
+        .list_writer_feed(&space(), 10, None)
+        .await
+        .unwrap();
+    assert_eq!(feed.len(), 1, "{feed:?}");
+    assert!(!feed[0].removed, "the old schema deleted removed writers");
+    assert_eq!(
+        reader.space.latest_space_rev(&space()).await.unwrap(),
+        Some(writers[0].rev.clone())
+    );
 
     // Nothing was migrated: the store still has the older schema.
     let migrated: bool = rusqlite::Connection::open(&store)

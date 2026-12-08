@@ -857,42 +857,39 @@ impl SpaceStore {
     /// The space's latest revision: the newest writer-set update's. `None`
     /// before its first update.
     pub async fn latest_space_rev(&self, space_uri: &str) -> Result<Option<String>> {
-        self.ensure_sequenced_writer_set().await?;
+        let (space_rev, _) = self.writer_columns().await?;
+        let sql = format!("SELECT MAX({space_rev}) FROM space_writer WHERE space_uri = ?1");
         let space_uri = space_uri.to_string();
         self.db
             .run(move |conn| {
-                let latest: Option<String> = conn.query_row(
-                    "SELECT MAX(space_rev) FROM space_writer WHERE space_uri = ?1",
-                    params![space_uri],
-                    |row| row.get(0),
-                )?;
+                let latest: Option<String> =
+                    conn.query_row(&sql, params![space_uri], |row| row.get(0))?;
                 Ok(latest.filter(|rev| !rev.is_empty()))
             })
             .await
     }
 
     pub async fn get_space_def(&self, space_uri: &str) -> Result<Option<SpaceDefRow>> {
-        // Reads parse the policy as JSON, which a store from before
-        // migration 006 does not hold until it is migrated.
-        self.ensure_json_policies().await?;
+        // The policy is read through the same expression migration 006
+        // writes, so a store from before it answers what it would answer
+        // migrated, without being written to.
+        let sql = format!(
+            "SELECT space_uri, space_type, skey, {}, deleted FROM space_def WHERE space_uri = ?1",
+            crate::actor_store::db::json_policy_expr!()
+        );
         let space_uri = space_uri.to_string();
         self.db
             .run(move |conn| {
                 let row = conn
-                    .query_row(
-                        "SELECT space_uri, space_type, skey, policy, deleted \
-                         FROM space_def WHERE space_uri = ?1",
-                        [&space_uri],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
-                                row.get::<_, i64>(4)?,
-                            ))
-                        },
-                    )
+                    .query_row(&sql, [&space_uri], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, i64>(4)?,
+                        ))
+                    })
                     .optional()?;
                 let Some((space_uri, space_type, skey, policy, deleted)) = row else {
                     return Ok(None);
@@ -962,6 +959,9 @@ impl SpaceStore {
         read: bool,
         write: bool,
     ) -> Result<()> {
+        // Writing the per-member flags needs them to exist; a read of this
+        // table no longer brings the store forward.
+        self.ensure_json_policies().await?;
         let (space_uri, did) = (space_uri.to_string(), did.to_string());
         self.db
             .run(move |conn| put_member_row(conn, &space_uri, &did, read, write))
@@ -991,6 +991,7 @@ impl SpaceStore {
         space_uri: &str,
         members: Vec<(String, bool, bool)>,
     ) -> Result<()> {
+        self.ensure_json_policies().await?;
         let space_uri = space_uri.to_string();
         self.db
             .tx(move |tx| {
@@ -1026,16 +1027,16 @@ impl SpaceStore {
 
     /// A member's `read`/`write` booleans, `None` for a non-member.
     pub async fn member_access(&self, space_uri: &str, did: &str) -> Result<Option<(bool, bool)>> {
-        self.ensure_json_policies().await?;
+        let (read, write) = self.member_access_columns().await?;
+        let sql =
+            format!("SELECT {read}, {write} FROM space_member WHERE space_uri = ?1 AND did = ?2");
         let (space_uri, did) = (space_uri.to_string(), did.to_string());
         self.db
             .run(move |conn| {
                 Ok(conn
-                    .query_row(
-                        "SELECT read, write FROM space_member WHERE space_uri = ?1 AND did = ?2",
-                        params![space_uri, did],
-                        |row| Ok((row.get::<_, i64>(0)? != 0, row.get::<_, i64>(1)? != 0)),
-                    )
+                    .query_row(&sql, params![space_uri, did], |row| {
+                        Ok((row.get::<_, i64>(0)? != 0, row.get::<_, i64>(1)? != 0))
+                    })
                     .optional()?)
             })
             .await
@@ -1345,15 +1346,16 @@ impl SpaceStore {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Vec<MemberRow>> {
-        self.ensure_json_policies().await?;
+        let (read, write) = self.member_access_columns().await?;
+        let sql = format!(
+            "SELECT did, {read}, {write}, member_rev, added_at FROM space_member \
+             WHERE space_uri = ?1 AND (?2 IS NULL OR did > ?2) \
+             ORDER BY did LIMIT ?3"
+        );
         let space_uri = space_uri.to_string();
         self.db
             .run(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT did, read, write, member_rev, added_at FROM space_member \
-                     WHERE space_uri = ?1 AND (?2 IS NULL OR did > ?2) \
-                     ORDER BY did LIMIT ?3",
-                )?;
+                let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt
                     .query_map(params![space_uri, cursor, limit as i64], |row| {
                         Ok(MemberRow {
@@ -1432,10 +1434,21 @@ impl SpaceStore {
     }
 
     /// Run the actor-store migrations if `table` lacks `column`, the mark of
-    /// the migration a caller needs.
+    /// the migration a caller needs. Only a write may call this: it writes to
+    /// the store, which a read-only process cannot do.
     async fn migrate_unless_column(&self, table: &'static str, column: &'static str) -> Result<()> {
-        let current = self
-            .db
+        if !self.has_column(table, column).await? {
+            crate::db::migrator::migrate_to_latest(
+                &self.db,
+                crate::actor_store::db::ACTOR_DB_MIGRATION_SET,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn has_column(&self, table: &'static str, column: &'static str) -> Result<bool> {
+        self.db
             .run(move |conn| {
                 let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
                 let has = stmt
@@ -1445,15 +1458,42 @@ impl SpaceStore {
                     .any(|name| name == column);
                 Ok(has)
             })
-            .await?;
-        if !current {
-            crate::db::migrator::migrate_to_latest(
-                &self.db,
-                crate::actor_store::db::ACTOR_DB_MIGRATION_SET,
+            .await
+    }
+
+    /// How to read a writer's space revision and removal mark, as
+    /// `(space_rev, removed)` SQL expressions.
+    ///
+    /// Before migrations 008 and 009 neither column exists. A read may not
+    /// add them — a read-only process serves a directory another process
+    /// writes, and never migrates a store — so it derives them the way 008
+    /// does: a revision that is a TID carries forward, anything else sorts
+    /// first, and nothing is removed, because the old schema deleted a
+    /// removed writer's row instead of marking it.
+    async fn writer_columns(&self) -> Result<(&'static str, &'static str)> {
+        Ok(if self.has_column("space_writer", "removed").await? {
+            ("space_rev", "removed")
+        } else {
+            (
+                concat!(
+                    "(CASE WHEN rev GLOB '",
+                    crate::actor_store::db::tid_glob!(),
+                    "' THEN rev ELSE '' END)"
+                ),
+                "0",
             )
-            .await?;
-        }
-        Ok(())
+        })
+    }
+
+    /// How to read a member's `read`/`write`, as SQL expressions. Before
+    /// migration 006 there are no flags, and a member could do both; 006's
+    /// defaults give exactly that to every row it finds.
+    async fn member_access_columns(&self) -> Result<(&'static str, &'static str)> {
+        Ok(if self.has_column("space_member", "read").await? {
+            ("read", "write")
+        } else {
+            ("1", "1")
+        })
     }
 
     /// Record that `did`'s repo advanced to `rev` (with commit digest `hash`,
@@ -1487,15 +1527,16 @@ impl SpaceStore {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Vec<SpaceWriterRow>> {
-        self.ensure_sequenced_writer_set().await?;
+        let (space_rev, removed) = self.writer_columns().await?;
+        let sql = format!(
+            "SELECT did, rev, hash, {space_rev} FROM space_writer WHERE space_uri = ?1 \
+             AND {removed} = 0 \
+             AND (?2 IS NULL OR {space_rev} > ?2) ORDER BY {space_rev}, did LIMIT ?3"
+        );
         let space_uri = space_uri.to_string();
         self.db
             .run(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT did, rev, hash, space_rev FROM space_writer WHERE space_uri = ?1 \
-                     AND removed = 0 \
-                     AND (?2 IS NULL OR space_rev > ?2) ORDER BY space_rev, did LIMIT ?3",
-                )?;
+                let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt
                     .query_map(params![space_uri, cursor, limit as i64], |row| {
                         Ok(SpaceWriterRow {
@@ -1520,15 +1561,16 @@ impl SpaceStore {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Vec<WriterFeedRow>> {
-        self.ensure_sequenced_writer_set().await?;
+        let (space_rev, removed) = self.writer_columns().await?;
+        let sql = format!(
+            "SELECT did, rev, hash, {space_rev}, {removed} FROM space_writer \
+             WHERE space_uri = ?1 AND (?2 IS NULL OR {space_rev} > ?2) \
+             ORDER BY {space_rev}, did LIMIT ?3"
+        );
         let space_uri = space_uri.to_string();
         self.db
             .run(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT did, rev, hash, space_rev, removed FROM space_writer \
-                     WHERE space_uri = ?1 AND (?2 IS NULL OR space_rev > ?2) \
-                     ORDER BY space_rev, did LIMIT ?3",
-                )?;
+                let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt
                     .query_map(params![space_uri, cursor, limit as i64], |row| {
                         Ok(WriterFeedRow {

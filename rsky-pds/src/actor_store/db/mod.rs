@@ -7,6 +7,56 @@ use std::path::Path;
 
 pub type ActorDb = Db;
 
+/// The TID syntax as a SQL GLOB pattern: thirteen characters, the first from
+/// the half of the base32-sortable alphabet that keeps the high bit clear.
+///
+/// Migration 008 uses it to decide which revisions it may carry forward; a
+/// read of a store that predates 008 derives the same ones through it, so the
+/// two cannot disagree.
+macro_rules! tid_glob {
+    () => {
+        "[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]\
+[234567abcdefghijklmnopqrstuvwxyz][234567abcdefghijklmnopqrstuvwxyz]\
+[234567abcdefghijklmnopqrstuvwxyz][234567abcdefghijklmnopqrstuvwxyz]\
+[234567abcdefghijklmnopqrstuvwxyz][234567abcdefghijklmnopqrstuvwxyz]\
+[234567abcdefghijklmnopqrstuvwxyz][234567abcdefghijklmnopqrstuvwxyz]\
+[234567abcdefghijklmnopqrstuvwxyz][234567abcdefghijklmnopqrstuvwxyz]\
+[234567abcdefghijklmnopqrstuvwxyz]"
+    };
+}
+pub(crate) use tid_glob;
+
+/// A space's policy as the `$type`-tagged object, from whichever schema the
+/// row is in: a policy that is already JSON is itself, and the legacy scalar
+/// together with `app_access`, `allowed_clients` and `managing_app` folds
+/// into one (spec §Space policy).
+///
+/// Migration 006 writes this into `space_def.policy`. A read of a store that
+/// predates 006 selects through it instead, so a process that may not migrate
+/// the store — a read-only one — answers what the migrated store would.
+macro_rules! json_policy_expr {
+    () => {
+        "CASE \
+            WHEN json_valid(policy) THEN policy \
+            WHEN policy = 'managing-app' AND managing_app IS NOT NULL \
+                THEN json_set('{\"$type\":\"com.atproto.managedspace.policy\"}', \
+                              '$.managingApp', managing_app) \
+            WHEN app_access = 'allow-list' AND allowed_clients IS NOT NULL \
+                THEN json_set( \
+                    CASE WHEN policy = 'public' \
+                        THEN '{\"$type\":\"com.atproto.memberspace.policy\",\
+                               \"publicRead\":true,\"publicWrite\":true}' \
+                        ELSE '{\"$type\":\"com.atproto.memberspace.policy\"}' END, \
+                    '$.allowedApps', json(allowed_clients)) \
+            WHEN policy = 'public' \
+                THEN '{\"$type\":\"com.atproto.memberspace.policy\",\
+                       \"publicRead\":true,\"publicWrite\":true}' \
+            ELSE '{\"$type\":\"com.atproto.memberspace.policy\"}' \
+        END"
+    };
+}
+pub(crate) use json_policy_expr;
+
 pub const ACTOR_DB_MIGRATIONS: &[Migration] = &[
     Migration {
         name: "001",
@@ -230,24 +280,13 @@ pub const ACTOR_DB_MIGRATIONS: &[Migration] = &[
     // (none of the legacy scalars is valid JSON).
     Migration {
         name: "006",
-        sql: "\
-    ALTER TABLE space_member ADD COLUMN read INTEGER NOT NULL DEFAULT 1;\
-    ALTER TABLE space_member ADD COLUMN write INTEGER NOT NULL DEFAULT 1;\
-    UPDATE space_def SET policy = \
-    CASE \
-        WHEN json_valid(policy) THEN policy \
-        WHEN policy = 'managing-app' AND managing_app IS NOT NULL \
-            THEN json_set('{\"$type\":\"com.atproto.managedspace.policy\"}', '$.managingApp', managing_app) \
-        WHEN app_access = 'allow-list' AND allowed_clients IS NOT NULL \
-            THEN json_set( \
-                CASE WHEN policy = 'public' \
-                    THEN '{\"$type\":\"com.atproto.memberspace.policy\",\"publicRead\":true,\"publicWrite\":true}' \
-                    ELSE '{\"$type\":\"com.atproto.memberspace.policy\"}' END, \
-                '$.allowedApps', json(allowed_clients)) \
-        WHEN policy = 'public' \
-            THEN '{\"$type\":\"com.atproto.memberspace.policy\",\"publicRead\":true,\"publicWrite\":true}' \
-        ELSE '{\"$type\":\"com.atproto.memberspace.policy\"}' \
-    END;",
+        sql: concat!(
+            "ALTER TABLE space_member ADD COLUMN read INTEGER NOT NULL DEFAULT 1;\
+             ALTER TABLE space_member ADD COLUMN write INTEGER NOT NULL DEFAULT 1;\
+             UPDATE space_def SET policy = ",
+            json_policy_expr!(),
+            ";"
+        ),
     },
     // Revoked space credentials (spec §Access control): a repo host keeps
     // each revoked jti for at least 60 minutes, by which time every
@@ -277,17 +316,15 @@ pub const ACTOR_DB_MIGRATIONS: &[Migration] = &[
     // that keeps the high bit clear.
     Migration {
         name: "008",
-        sql: "\
-    ALTER TABLE space_writer ADD COLUMN space_rev TEXT NOT NULL DEFAULT '';\
-    UPDATE space_writer SET space_rev = rev WHERE space_rev = '' AND rev GLOB \
-    '[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]\
-[234567abcdefghijklmnopqrstuvwxyz][234567abcdefghijklmnopqrstuvwxyz]\
-[234567abcdefghijklmnopqrstuvwxyz][234567abcdefghijklmnopqrstuvwxyz]\
-[234567abcdefghijklmnopqrstuvwxyz][234567abcdefghijklmnopqrstuvwxyz]\
-[234567abcdefghijklmnopqrstuvwxyz][234567abcdefghijklmnopqrstuvwxyz]\
-[234567abcdefghijklmnopqrstuvwxyz][234567abcdefghijklmnopqrstuvwxyz]\
-[234567abcdefghijklmnopqrstuvwxyz]';\
-    CREATE INDEX space_writer_space_rev_idx ON space_writer (space_uri, space_rev);",
+        sql: concat!(
+            "ALTER TABLE space_writer ADD COLUMN space_rev TEXT NOT NULL DEFAULT '';\
+             UPDATE space_writer SET space_rev = rev \
+             WHERE space_rev = '' AND rev GLOB '",
+            tid_glob!(),
+            "';\
+             CREATE INDEX space_writer_space_rev_idx \
+             ON space_writer (space_uri, space_rev);"
+        ),
     },
     // Sequenced removals (0016 beta): a writer removed from the writer set
     // keeps its row, marked, with the space revision of its removal, so

@@ -1955,8 +1955,9 @@ async fn downgrade_store_before_json_policies(client: &Client, did: &str) {
 }
 
 /// A space created before the upgrade answers reads before its owner next
-/// writes: reads bring the store's policies to the current schema first, as
-/// the writer-set reads already do (Rudy's review of #360, #4).
+/// writes (Rudy's review of #360, #4). The reads do not migrate the store to
+/// answer — a read-only instance could not — they read the older schema as
+/// migration 006 would have left it.
 #[tokio::test]
 async fn a_space_from_before_json_policies_answers_reads() {
     let s = setup().await;
@@ -1990,6 +1991,48 @@ async fn a_space_from_before_json_policies_answers_reads() {
         s.space.as_str(),
         "getSpaceCredential"
     );
+}
+
+/// ...and a write to such a space still brings it forward itself, now that
+/// the reads no longer do it on the way past. Before this, `putMembers`
+/// worked only because the policy read ahead of it had migrated the store.
+#[tokio::test]
+async fn a_space_from_before_json_policies_takes_a_member_write() {
+    const LATE_MEMBER: &str = "did:plc:latemembereeeeeeeeeeeee";
+    let s = setup().await;
+    downgrade_store_before_json_policies(&s.client, AUTHOR_DID).await;
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.putMembers",
+        &s.author_token,
+        json!({"space": s.space, "members": [
+            {"did": LATE_MEMBER, "read": true, "write": false},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "putMembers: {body}");
+
+    // The access it wrote is the access that comes back, so the write
+    // brought the store to the schema that can hold it.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.memberspace.listMembers?space={}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "listMembers: {body}");
+    let late = body["members"]
+        .as_array()
+        .expect("members")
+        .iter()
+        .find(|member| member["did"] == LATE_MEMBER)
+        .unwrap_or_else(|| panic!("the new member is listed: {body}"));
+    assert_eq!(late["read"], json!(true), "{body}");
+    assert_eq!(late["write"], json!(false), "{body}");
 }
 
 /// A space's policy is its authority's own state: `allowedApps`,
