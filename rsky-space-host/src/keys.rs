@@ -1,7 +1,10 @@
 //! DID-document resolution: signing keys and service endpoints.
 //!
-//! Spec §Space authority: the `#atproto_space` verification method is preferred
-//! and the account's `#atproto` signing key is the fallback.
+//! The tokens this host receives — a repo host's service JWT, a user's
+//! delegation token — are signed by the account's `#atproto` signing key, and
+//! say so in their `kid`. That is the key resolved here. The 0016 alpha had a
+//! dedicated `#atproto_space` key for an authority to sign credentials with;
+//! the beta dropped it, and this resolver never wanted it in the first place.
 
 use async_trait::async_trait;
 use rsky_identity::did::atproto_data::{get_did_key_from_multibase, VerificationMaterial};
@@ -46,16 +49,15 @@ fn fragment_of(id: &str) -> Option<&str> {
     id.rsplit_once('#').map(|(_, frag)| frag)
 }
 
-/// The `did:key` for a doc's signing key: prefer `#atproto_space`, fall back to
-/// `#atproto`.
+/// The `did:key` for a document's account signing key, `#atproto`.
 pub fn signing_did_key_from_doc(doc: &DidDocument) -> Result<String> {
     let methods = doc
         .verification_method
         .as_deref()
         .ok_or_else(|| HostError::Resolution(format!("{}: no verification methods", doc.id)))?;
-    let method = ["atproto_space", "atproto"]
+    let method = methods
         .iter()
-        .find_map(|frag| methods.iter().find(|m| fragment_of(&m.id) == Some(frag)))
+        .find(|m| fragment_of(&m.id) == Some("atproto"))
         .ok_or_else(|| HostError::Resolution(format!("{}: no atproto signing key", doc.id)))?;
     let multibase = method
         .public_key_multibase
@@ -152,7 +154,6 @@ mod tests {
     /// `#atproto_space` key must not have those tokens checked against it:
     /// that is a key they never named.
     #[test]
-    #[ignore = "bug: the resolver prefers the alpha's #atproto_space, so a token that named #atproto is checked against a key it did not name"]
     fn the_account_key_is_used_even_when_a_space_key_is_published() {
         let (space_m, _space_key) = multikey_method("did:plc:subject#atproto_space", [0x41; 32]);
         let (atp_m, atp_key) = multikey_method("#atproto", [0x42; 32]);
