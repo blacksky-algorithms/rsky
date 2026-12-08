@@ -266,11 +266,27 @@ pub const ACTOR_DB_MIGRATIONS: &[Migration] = &[
     // the space revision of its latest accepted update, and listRepos pages in
     // that order. Existing rows take their repo rev, also a TID, so they sort
     // before anything stamped after the upgrade.
+    //
+    // Only when it really is a TID. Earlier versions accepted any string as a
+    // rev, and the next writer update reads `MAX(space_rev)` back through
+    // `TID::next_str`, which unwraps a lookup into the base32-sortable
+    // alphabet. A rev outside it would panic that update, so it is left
+    // behind: an empty `space_rev` sorts first, which is where a writer that
+    // has not been stamped since the upgrade belongs anyway. The GLOB is the
+    // TID syntax — 13 characters, the first from the half of the alphabet
+    // that keeps the high bit clear.
     Migration {
         name: "008",
         sql: "\
     ALTER TABLE space_writer ADD COLUMN space_rev TEXT NOT NULL DEFAULT '';\
-    UPDATE space_writer SET space_rev = rev WHERE space_rev = '';\
+    UPDATE space_writer SET space_rev = rev WHERE space_rev = '' AND rev GLOB \
+    '[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]\
+[234567abcdefghijklmnopqrstuvwxyz][234567abcdefghijklmnopqrstuvwxyz]\
+[234567abcdefghijklmnopqrstuvwxyz][234567abcdefghijklmnopqrstuvwxyz]\
+[234567abcdefghijklmnopqrstuvwxyz][234567abcdefghijklmnopqrstuvwxyz]\
+[234567abcdefghijklmnopqrstuvwxyz][234567abcdefghijklmnopqrstuvwxyz]\
+[234567abcdefghijklmnopqrstuvwxyz][234567abcdefghijklmnopqrstuvwxyz]\
+[234567abcdefghijklmnopqrstuvwxyz]';\
     CREATE INDEX space_writer_space_rev_idx ON space_writer (space_uri, space_rev);",
     },
     // Sequenced removals (0016 beta): a writer removed from the writer set
@@ -375,7 +391,6 @@ mod tests {
     /// an unwrap into the base32-sortable alphabet. A 13-character rev outside
     /// it panics there, so copying one forward arms the next update.
     #[tokio::test]
-    #[ignore = "bug: migration 008 copies a rev that is not a TID into space_rev"]
     async fn migration_008_leaves_a_rev_that_is_not_a_tid_behind() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store.sqlite");

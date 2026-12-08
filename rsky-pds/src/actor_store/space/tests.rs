@@ -758,7 +758,9 @@ async fn a_store_from_before_the_sequenced_writer_set_is_migrated_on_use() {
     let insert_uri = uri.clone();
     db.run(move |conn| {
         conn.execute(
-            "INSERT INTO space_writer (space_uri, did, rev, hash) VALUES (?1, 'did:plc:w0', '3kold', 'aa')",
+            // A real TID: migration 008 carries a rev forward only when it is
+            // one, since the next writer update parses it back.
+            "INSERT INTO space_writer (space_uri, did, rev, hash) VALUES (?1, 'did:plc:w0', '3kqcb45gzpk2c', 'aa')",
             params![insert_uri],
         )?;
         Ok(())
@@ -771,7 +773,7 @@ async fn a_store_from_before_the_sequenced_writer_set_is_migrated_on_use() {
     let store = SpaceStore::new(DID.to_string(), db);
     let writers = store.list_writers(&uri, 10, None).await.unwrap();
     assert_eq!(writers.len(), 1);
-    assert_eq!(writers[0].space_rev, "3kold");
+    assert_eq!(writers[0].space_rev, "3kqcb45gzpk2c");
     store
         .upsert_writer(&uri, "did:plc:w1", "3knew", None)
         .await
