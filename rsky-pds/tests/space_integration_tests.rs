@@ -5583,6 +5583,57 @@ async fn unanswerable_beta_mac_requests_are_refused() {
     assert_eq!(body["error"], "KemKeyNotAvailable", "{body}");
 }
 
+/// A client acts on the error names a lexicon declares, so a handler that
+/// invents its own leaves it unable to tell one failure from another.
+/// `getRecord` declares `InvalidSpaceMac`, `importRepo` declares
+/// `InvalidRepoFile`, and `importSpaceMeta` declares `InvalidSpaceMeta`.
+#[tokio::test]
+#[ignore = "bug: space handlers answer error names their lexicons do not declare"]
+async fn space_errors_use_the_names_their_lexicons_declare() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3knames", "hello").await;
+
+    // A malformed Accept-Signature is a bad MAC request.
+    let path = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3knames",
+        s.space
+    );
+    let mut request = s
+        .client
+        .get(&path)
+        .header(Header::new("accept-signature", "not a structured field ,,"));
+    for header in auth_headers(&s.client, "GET", &path, &credential) {
+        request = request.header(header);
+    }
+    let response = request.dispatch().await;
+    assert_eq!(response.status(), Status::BadRequest);
+    let body: Value = response.into_json().await.unwrap_or(Value::Null);
+    assert_eq!(body["error"], "InvalidSpaceMac", "{body}");
+
+    // A body that is not a repo archive.
+    let (status, body) = post_bytes(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.importRepo?space={}", s.space),
+        &s.author_token,
+        b"not an archive at all".to_vec(),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRepoFile", "{body}");
+
+    // A body that is not a space meta archive.
+    let (status, body) = post_bytes(
+        &s.client,
+        "/xrpc/com.atproto.space.importSpaceMeta",
+        &s.author_token,
+        b"not an archive at all".to_vec(),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidSpaceMeta", "{body}");
+}
+
 /// Refusals on the member list and the writer set:
 /// - only the authority reads the member list;
 /// - the alpha's removeMember names a DID that is not a member;
