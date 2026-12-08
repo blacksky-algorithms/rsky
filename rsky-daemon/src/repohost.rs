@@ -202,6 +202,43 @@ mod tests {
         }
     }
 
+    /// The space lexicons name the account whose repo is wanted `repo`, and
+    /// so do the routes on this branch. The daemon sends `did`, so the request
+    /// does not match the route at all and no sync gets off the ground.
+    #[tokio::test]
+    #[ignore = "bug: the daemon names the repo parameter did, not repo"]
+    async fn the_repo_parameter_is_named_repo() {
+        for (nsid, body) in [
+            (
+                "com.atproto.space.listRepoOps",
+                serde_json::json!({"ops": [], "commit": null}),
+            ),
+            (
+                "com.atproto.space.getLatestCommit",
+                serde_json::json!({"commit": wire_commit_json()}),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(format!("/xrpc/{nsid}")))
+                .and(query_param("space", SPACE))
+                .and(query_param("repo", AUTHOR))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let host = HttpRepoHost::new(server.uri(), "sc.jwt", test_dpop());
+            let result = match nsid {
+                "com.atproto.space.listRepoOps" => host
+                    .list_repo_ops(SPACE, AUTHOR, None, None)
+                    .await
+                    .map(|_| ()),
+                _ => host.get_latest_commit(SPACE, AUTHOR).await.map(|_| ()),
+            };
+            assert!(result.is_ok(), "{nsid}: {result:?}");
+        }
+    }
+
     #[tokio::test]
     async fn list_repo_ops_paginates_and_converts_wire_types() {
         let server = MockServer::start().await;
