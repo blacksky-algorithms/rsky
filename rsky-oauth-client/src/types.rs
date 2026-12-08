@@ -110,6 +110,19 @@ impl SigningKeyset {
             .ok_or_else(|| OAuthClientError::UnknownKeyId(kid.to_string()))
     }
 
+    pub fn select_for_algs(&self, supported: &[String]) -> Option<(&str, &Jwk)> {
+        self.keys.iter().find_map(|(kid, key)| {
+            let alg = key
+                .curve()
+                .expect("curve validated in SigningKeyset::new")
+                .alg();
+            supported
+                .iter()
+                .any(|s| s == alg)
+                .then_some((kid.as_str(), key))
+        })
+    }
+
     pub fn jwks_public(&self) -> JwkSet {
         let keys = self
             .keys
@@ -475,6 +488,27 @@ impl fmt::Debug for RefreshTokenRequest<'_> {
             .field("dpop", &self.dpop)
             .field("dpop_nonce", &self.dpop_nonce)
             .field("expected_sub", &self.expected_sub)
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct CallbackParams<'a> {
+    pub state: &'a str,
+    pub code: Option<&'a str>,
+    pub iss: Option<&'a str>,
+    pub error: Option<&'a str>,
+    pub error_description: Option<&'a str>,
+}
+
+impl fmt::Debug for CallbackParams<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallbackParams")
+            .field("state", &self.state)
+            .field("code", &self.code.map(|_| "[REDACTED]"))
+            .field("iss", &self.iss)
+            .field("error", &self.error)
+            .field("error_description", &self.error_description)
             .finish()
     }
 }
@@ -952,6 +986,37 @@ mod tests {
         assert_eq!(prm_rt, prm.clone());
         assert!(!format!("{prm:?}").is_empty());
 
+        let cb_params = CallbackParams {
+            state: "st-1",
+            code: Some("SECRET_AUTH_CODE"),
+            iss: Some("https://as.example.test"),
+            error: None,
+            error_description: None,
+        };
+        let cb_dbg = format!("{cb_params:?}");
+        assert!(!cb_dbg.contains("SECRET_AUTH_CODE"));
+        assert!(cb_dbg.contains("st-1"));
+        assert_eq!(CallbackParams::default().state, "");
+
+        let mut k256_key = generate_key(EcCurve::K256).unwrap();
+        k256_key.kid = Some("k-k256".to_string());
+        let mut p256_key = generate_key(EcCurve::P256).unwrap();
+        p256_key.kid = Some("k-p256".to_string());
+        let mixed = SigningKeyset::new(vec![k256_key, p256_key]).unwrap();
+        assert_eq!(
+            mixed
+                .select_for_algs(&["ES256".to_string()])
+                .map(|(k, _)| k),
+            Some("k-p256")
+        );
+        assert_eq!(
+            mixed
+                .select_for_algs(&["ES256".to_string(), "ES256K".to_string()])
+                .map(|(k, _)| k),
+            Some("k-k256")
+        );
+        assert!(mixed.select_for_algs(&["RS256".to_string()]).is_none());
+
         // Exercise Display on every OAuthClientError and RefreshError variant.
         let client_errors = [
             OAuthClientError::Config("c".to_string()),
@@ -966,6 +1031,10 @@ mod tests {
             OAuthClientError::InvalidScope("s".to_string()),
             OAuthClientError::UseDpopNonce {
                 nonce: "n".to_string(),
+            },
+            OAuthClientError::AuthorizationError {
+                error: "access_denied".to_string(),
+                description: Some("user declined".to_string()),
             },
             OAuthClientError::ServerError {
                 status: 400,

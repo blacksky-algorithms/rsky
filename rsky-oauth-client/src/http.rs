@@ -5,7 +5,7 @@ use reqwest::StatusCode;
 use rsky_identity::safe_fetch::{FetchError, SafeClient};
 use rsky_oauth::jwk::Jwk;
 use rsky_oauth::types::CLIENT_ASSERTION_TYPE_JWT_BEARER;
-use rsky_oauth::{mint_client_assertion, mint_dpop_proof};
+use rsky_oauth::{mint_client_assertion, mint_dpop_proof, normalize_htu};
 use serde::Deserialize;
 use std::fmt;
 use url::Url;
@@ -39,12 +39,6 @@ pub(crate) struct OAuthErrorBody {
     pub error: Option<String>,
     #[serde(default)]
     pub error_description: Option<String>,
-}
-
-/// RFC 9449 section 4.2/4.3 `htu`: origin (with default port stripped) + path,
-/// with query and fragment omitted.
-pub fn normalize_htu(url: &Url) -> String {
-    format!("{}{}", url.origin().ascii_serialization(), url.path())
 }
 
 pub(crate) fn extract_dpop_nonce(headers: &HeaderMap) -> Option<String> {

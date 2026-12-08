@@ -1,7 +1,7 @@
 use crate::discovery::{
-    discover_authorization_server, discover_from_server_url, resolve_account_pds,
-    validate_authorization_server_metadata, validate_origin_url, verify_protected_resource,
-    verify_subject_issuer, IdentityResolver,
+    discover_authorization_server, discover_from_server_url, fetch_authorization_server_metadata,
+    resolve_account_pds, validate_authorization_server_metadata, validate_origin_url,
+    verify_protected_resource, verify_subject_issuer, IdentityResolver,
 };
 use crate::error::{OAuthClientError, RefreshError};
 use crate::http::{
@@ -13,10 +13,10 @@ use crate::store::{
     DEFAULT_NONCE_TTL_SECS,
 };
 use crate::types::{
-    scope_contains_atproto, AuthTarget, AuthorizationServerMetadata, ClientConfig, Clock,
-    DpopHttpRequest, DpopResponse, DpopSigner, PendingAuth, RawTokenResponse, RefreshTokenRequest,
-    RevokeTokenRequest, StartAuthOptions, StartAuthOutput, StoredSession, SystemClock,
-    TokenResponse, TokenTypeHint,
+    scope_contains_atproto, AuthTarget, AuthorizationServerMetadata, CallbackParams, ClientConfig,
+    Clock, DpopHttpRequest, DpopResponse, DpopSigner, PendingAuth, RawTokenResponse,
+    RefreshTokenRequest, RevokeTokenRequest, StartAuthOptions, StartAuthOutput, StoredSession,
+    SystemClock, TokenResponse, TokenTypeHint,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -281,17 +281,16 @@ impl ConfidentialOAuthClient {
             }
         };
 
-        let (client_key_kid, signing_key) = self.config.keyset().primary();
-        let signing_alg = signing_key.curve()?.alg();
-        if !server
-            .token_endpoint_auth_signing_alg_values_supported
-            .iter()
-            .any(|alg| alg == signing_alg)
-        {
-            return Err(OAuthClientError::Config(format!(
-                "authorization server does not support client signing algorithm \"{signing_alg}\""
-            )));
-        }
+        let (client_key_kid, signing_key) = self
+            .config
+            .keyset()
+            .select_for_algs(&server.token_endpoint_auth_signing_alg_values_supported)
+            .ok_or_else(|| {
+                OAuthClientError::Config(
+                    "authorization server does not support any signing algorithm in client keyset"
+                        .to_string(),
+                )
+            })?;
 
         let owned_dpop_key = match options.dpop {
             None => Some(generate_key(EcCurve::P256)?),
@@ -840,17 +839,59 @@ impl ConfidentialOAuthClient {
         Ok(output)
     }
 
-    /// Consumes the single-use `state` from [`StateStore`], exchanges the authorization code,
-    /// verifies `sub -> DID -> PDS -> issuer`, and persists the resulting session in
-    /// [`SessionStore`] under [`RefreshLock`].
+    async fn best_effort_revoke_session(&self, session: &StoredSession) {
+        let metadata =
+            match fetch_authorization_server_metadata(&self.safe_client, &session.issuer).await {
+                Ok(metadata) => metadata,
+                Err(err) => {
+                    tracing::warn!(
+                        sub = %session.sub,
+                        issuer = %session.issuer,
+                        error = %err,
+                        "failed to fetch authorization server metadata for session revocation"
+                    );
+                    return;
+                }
+            };
+        self.best_effort_revoke_tokens(
+            &session.issuer,
+            metadata.revocation_endpoint.as_deref(),
+            &session.client_key_kid,
+            DpopSigner::Key(&session.dpop_key),
+            None,
+            session.refresh_token.as_deref(),
+            &session.access_token,
+        )
+        .await;
+    }
+
+    /// Consumes the single-use `state` from [`StateStore`], handles authorization error redirects,
+    /// exchanges the authorization code, verifies `sub -> DID -> PDS -> issuer`, persists the
+    /// resulting session in [`SessionStore`] under [`RefreshLock`], and best-effort revokes any
+    /// previously stored session for the same `sub`.
     pub async fn callback(
         &self,
-        code: &str,
-        state: &str,
-        iss: &str,
+        params: CallbackParams<'_>,
     ) -> Result<StoredSession, OAuthClientError> {
-        let pending = self.state_store.take(state).await?.ok_or_else(|| {
+        let pending = self.state_store.take(params.state).await?.ok_or_else(|| {
             OAuthClientError::InvalidResponse("unknown or expired authorization state".to_string())
+        })?;
+        if let Some(error) = params.error.filter(|e| !e.is_empty()) {
+            return Err(OAuthClientError::AuthorizationError {
+                error: error.to_string(),
+                description: params
+                    .error_description
+                    .filter(|d| !d.is_empty())
+                    .map(ToOwned::to_owned),
+            });
+        }
+        let code = params.code.filter(|c| !c.is_empty()).ok_or_else(|| {
+            OAuthClientError::InvalidResponse(
+                "callback missing required code parameter".to_string(),
+            )
+        })?;
+        let iss = params.iss.filter(|i| !i.is_empty()).ok_or_else(|| {
+            OAuthClientError::InvalidResponse("callback missing required iss parameter".to_string())
         })?;
         let dpop_key = pending.dpop_key.clone().ok_or_else(|| {
             OAuthClientError::Config(
@@ -875,20 +916,49 @@ impl ConfidentialOAuthClient {
             expires_at: tokens.expires_in.map(|secs| now.saturating_add(secs)),
         };
         let persist_result = match self.refresh_lock.acquire(&session.sub).await {
-            Ok(_guard) => self.session_store.set(&session.sub, session.clone()).await,
+            Ok(_guard) => {
+                let previous = self.session_store.get(&session.sub).await.ok().flatten();
+                self.session_store
+                    .set(&session.sub, session.clone())
+                    .await
+                    .map(|()| previous)
+            }
             Err(err) => Err(err),
         };
-        if let Err(err) = persist_result {
-            self.best_effort_revoke_after_rejection(
-                &pending,
-                &tokens,
-                DpopSigner::Key(&dpop_key),
-                tokens.dpop_nonce.as_deref(),
-            )
-            .await;
-            return Err(err);
+        let previous = match persist_result {
+            Ok(previous) => previous,
+            Err(err) => {
+                self.best_effort_revoke_after_rejection(
+                    &pending,
+                    &tokens,
+                    DpopSigner::Key(&dpop_key),
+                    tokens.dpop_nonce.as_deref(),
+                )
+                .await;
+                return Err(err);
+            }
+        };
+        if let Some(previous) = previous {
+            self.best_effort_revoke_session(&previous).await;
         }
         Ok(session)
+    }
+
+    /// Deletes any stored session for `sub` from [`SessionStore`] under [`RefreshLock`]
+    /// and best-effort revokes its tokens at the authorization server.
+    pub async fn revoke(&self, sub: &str) -> Result<(), OAuthClientError> {
+        let existing = {
+            let _guard = self.refresh_lock.acquire(sub).await?;
+            let existing = self.session_store.get(sub).await?;
+            if existing.is_some() {
+                self.session_store.delete(sub).await?;
+            }
+            existing
+        };
+        if let Some(session) = existing {
+            self.best_effort_revoke_session(&session).await;
+        }
+        Ok(())
     }
 
     async fn acquire_refresh_lock(&self, sub: &str) -> Result<LockGuard, RefreshError> {
@@ -2436,7 +2506,12 @@ mod tests {
         );
 
         let session = client
-            .callback("code-1", &started.pending.state, &as_server.origin)
+            .callback(CallbackParams {
+                state: &started.pending.state,
+                code: Some("code-1"),
+                iss: Some(&as_server.origin),
+                ..Default::default()
+            })
             .await
             .unwrap();
         assert_eq!(session.access_token, "at-0");
@@ -2454,7 +2529,12 @@ mod tests {
         // Replaying the same callback state fails because StateStore::take is single-use.
         assert!(matches!(
             client
-                .callback("code-1", &started.pending.state, &as_server.origin)
+                .callback(CallbackParams {
+                    state: &started.pending.state,
+                    code: Some("code-1"),
+                    iss: Some(&as_server.origin),
+                    ..Default::default()
+                })
                 .await
                 .unwrap_err(),
             OAuthClientError::InvalidResponse(_)
@@ -2470,7 +2550,12 @@ mod tests {
             .unwrap();
         assert!(matches!(
             client
-                .callback("code-1", "no-dpop", &as_server.origin)
+                .callback(CallbackParams {
+                    state: "no-dpop",
+                    code: Some("code-1"),
+                    iss: Some(&as_server.origin),
+                    ..Default::default()
+                })
                 .await
                 .unwrap_err(),
             OAuthClientError::Config(_)
@@ -2958,7 +3043,12 @@ mod tests {
         ));
         assert!(matches!(
             client
-                .callback("c", "s", &as_server.origin)
+                .callback(CallbackParams {
+                    state: "s",
+                    code: Some("c"),
+                    iss: Some(&as_server.origin),
+                    ..Default::default()
+                })
                 .await
                 .unwrap_err(),
             OAuthClientError::Store(_)
@@ -2985,7 +3075,12 @@ mod tests {
             .count();
         assert!(matches!(
             cb_lock_fail
-                .callback("code-cb1", &started_cb1.pending.state, &as_server.origin)
+                .callback(CallbackParams {
+                    state: &started_cb1.pending.state,
+                    code: Some("code-cb1"),
+                    iss: Some(&as_server.origin),
+                    ..Default::default()
+                })
                 .await
                 .unwrap_err(),
             OAuthClientError::Store(_)
@@ -3012,7 +3107,12 @@ mod tests {
             .unwrap();
         assert!(matches!(
             cb_set_fail
-                .callback("code-cb2", &started_cb2.pending.state, &as_server.origin)
+                .callback(CallbackParams {
+                    state: &started_cb2.pending.state,
+                    code: Some("code-cb2"),
+                    iss: Some(&as_server.origin),
+                    ..Default::default()
+                })
                 .await
                 .unwrap_err(),
             OAuthClientError::Store(_)
@@ -3133,6 +3233,302 @@ mod tests {
                 .await
                 .unwrap_err(),
             RefreshError::Fatal { ref error, .. } if error == "no_refresh_token"
+        ));
+    }
+
+    #[tokio::test]
+    async fn callback_handles_error_redirect_and_missing_params() {
+        let (as_server, _pds_server, plc_server) = mock_as_and_pds(TEST_DID_ALICE, None).await;
+        let client = test_client(vec![test_key("k1")], Some(plc_server.origin.clone()));
+
+        let err_flow = client
+            .authorize(StartAuthOptions {
+                target: AuthTarget::Account(TEST_DID_ALICE.to_string()),
+                scope: None,
+                dpop: None,
+                dpop_nonce: None,
+                state: Some("state-err"),
+                prompt: None,
+            })
+            .await
+            .unwrap();
+        let err = client
+            .callback(CallbackParams {
+                state: &err_flow.pending.state,
+                error: Some("access_denied"),
+                error_description: Some("user declined"),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            OAuthClientError::AuthorizationError {
+                ref error,
+                description: Some(ref desc),
+            } if error == "access_denied" && desc == "user declined"
+        ));
+        assert!(client
+            .state_store()
+            .take(&err_flow.pending.state)
+            .await
+            .unwrap()
+            .is_none());
+
+        let missing_code = client
+            .authorize(StartAuthOptions {
+                target: AuthTarget::Account(TEST_DID_ALICE.to_string()),
+                scope: None,
+                dpop: None,
+                dpop_nonce: None,
+                state: Some("state-no-code"),
+                prompt: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client
+                .callback(CallbackParams {
+                    state: &missing_code.pending.state,
+                    iss: Some(&as_server.origin),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err(),
+            OAuthClientError::InvalidResponse(_)
+        ));
+        assert!(client
+            .state_store()
+            .take(&missing_code.pending.state)
+            .await
+            .unwrap()
+            .is_none());
+
+        let missing_iss = client
+            .authorize(StartAuthOptions {
+                target: AuthTarget::Account(TEST_DID_ALICE.to_string()),
+                scope: None,
+                dpop: None,
+                dpop_nonce: None,
+                state: Some("state-no-iss"),
+                prompt: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client
+                .callback(CallbackParams {
+                    state: &missing_iss.pending.state,
+                    code: Some("code-1"),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err(),
+            OAuthClientError::InvalidResponse(_)
+        ));
+        assert!(client
+            .state_store()
+            .take(&missing_iss.pending.state)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn callback_relogin_revokes_previous_session_and_revoke_deletes_session() {
+        let (as_server, pds_server, plc_server) = mock_as_and_pds(TEST_DID_ALICE, None).await;
+        let client = test_client(vec![test_key("k1")], Some(plc_server.origin.clone()));
+
+        let first_auth = client
+            .authorize(StartAuthOptions {
+                target: AuthTarget::Account(TEST_DID_ALICE.to_string()),
+                scope: None,
+                dpop: None,
+                dpop_nonce: None,
+                state: Some("relogin-1"),
+                prompt: None,
+            })
+            .await
+            .unwrap();
+        let first_session = client
+            .callback(CallbackParams {
+                state: &first_auth.pending.state,
+                code: Some("code-1"),
+                iss: Some(&as_server.origin),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            as_server
+                .recorded()
+                .iter()
+                .filter(|r| r.path() == "/oauth/revoke")
+                .count(),
+            0
+        );
+
+        let second_auth = client
+            .authorize(StartAuthOptions {
+                target: AuthTarget::Account(TEST_DID_ALICE.to_string()),
+                scope: None,
+                dpop: None,
+                dpop_nonce: None,
+                state: Some("relogin-2"),
+                prompt: None,
+            })
+            .await
+            .unwrap();
+        let second_session = client
+            .callback(CallbackParams {
+                state: &second_auth.pending.state,
+                code: Some("code-2"),
+                iss: Some(&as_server.origin),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_ne!(second_session.access_token, first_session.access_token);
+        let revokes_after_relogin: Vec<_> = as_server
+            .recorded()
+            .into_iter()
+            .filter(|r| r.path() == "/oauth/revoke")
+            .collect();
+        assert_eq!(revokes_after_relogin.len(), 1);
+        assert_eq!(
+            revokes_after_relogin[0]
+                .form_pairs()
+                .get("token")
+                .map(String::as_str),
+            first_session.refresh_token.as_deref()
+        );
+
+        client.revoke(TEST_DID_ALICE).await.unwrap();
+        assert!(client
+            .session_store()
+            .get(TEST_DID_ALICE)
+            .await
+            .unwrap()
+            .is_none());
+        let revokes_after_logout: Vec<_> = as_server
+            .recorded()
+            .into_iter()
+            .filter(|r| r.path() == "/oauth/revoke")
+            .collect();
+        assert_eq!(revokes_after_logout.len(), 2);
+        assert_eq!(
+            revokes_after_logout[1]
+                .form_pairs()
+                .get("token")
+                .map(String::as_str),
+            second_session.refresh_token.as_deref()
+        );
+
+        // Revoking an absent session is a no-op.
+        client.revoke(TEST_DID_ALICE).await.unwrap();
+        assert_eq!(
+            as_server
+                .recorded()
+                .iter()
+                .filter(|r| r.path() == "/oauth/revoke")
+                .count(),
+            2
+        );
+
+        // Revoke still deletes locally when the AS metadata endpoint is unreachable.
+        let unreachable_session = StoredSession {
+            sub: TEST_DID_OTHER.to_string(),
+            issuer: "http://127.0.0.1:1".to_string(),
+            pds_url: pds_server.origin.clone(),
+            client_key_kid: "k1".to_string(),
+            dpop_key: test_key("dpop-unreach"),
+            access_token: "at-unreach".to_string(),
+            token_type: "DPoP".to_string(),
+            refresh_token: Some("rt-unreach".to_string()),
+            scope: "atproto".to_string(),
+            expires_at: Some(FIXED_NOW + 300),
+        };
+        client
+            .session_store()
+            .set(TEST_DID_OTHER, unreachable_session)
+            .await
+            .unwrap();
+        client.revoke(TEST_DID_OTHER).await.unwrap();
+        assert!(client
+            .session_store()
+            .get(TEST_DID_OTHER)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn start_auth_selects_first_supported_key_from_keyset() {
+        let as_server = MockServer::start(move |req| match req.path() {
+            "/.well-known/oauth-authorization-server" => {
+                let issuer = format!("http://{}", req.header("host").unwrap());
+                let mut meta = valid_as_metadata(&issuer);
+                meta.token_endpoint_auth_signing_alg_values_supported = vec!["ES256".to_string()];
+                MockResponse::json(200, &serde_json::to_value(meta).unwrap())
+            }
+            "/oauth/par" => MockResponse::json(
+                201,
+                &json!({
+                    "request_uri": "urn:ietf:params:oauth:request_uri:fallback-key",
+                    "expires_in": 60
+                }),
+            )
+            .with_header("DPoP-Nonce", "par-nonce"),
+            _ => MockResponse::empty(404),
+        })
+        .await;
+
+        let mut k256 = generate_key(EcCurve::K256).unwrap();
+        k256.kid = Some("k-k256".to_string());
+        let p256 = test_key("k-p256");
+
+        let client = test_client(vec![k256.clone(), p256], None);
+        let started = client
+            .start_auth(StartAuthOptions {
+                target: AuthTarget::Server(as_server.origin.clone()),
+                scope: None,
+                dpop: None,
+                dpop_nonce: None,
+                state: Some("alg-fallback"),
+                prompt: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(started.pending.client_key_kid, "k-p256");
+
+        let par_req = as_server
+            .recorded()
+            .into_iter()
+            .find(|r| r.path() == "/oauth/par")
+            .unwrap();
+        let assertion = par_req
+            .form_pairs()
+            .get("client_assertion")
+            .unwrap()
+            .clone();
+        let decoded = jwt::decode(&assertion).unwrap();
+        assert_eq!(decoded.header.kid.as_deref(), Some("k-p256"));
+        assert_eq!(decoded.header.alg, "ES256");
+
+        let unsupported_client = test_client(vec![k256], None);
+        assert!(matches!(
+            unsupported_client
+                .start_auth(StartAuthOptions {
+                    target: AuthTarget::Server(as_server.origin.clone()),
+                    scope: None,
+                    dpop: None,
+                    dpop_nonce: None,
+                    state: None,
+                    prompt: None,
+                })
+                .await
+                .unwrap_err(),
+            OAuthClientError::Config(_)
         ));
     }
 }

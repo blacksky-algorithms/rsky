@@ -21,6 +21,11 @@ pub enum OAuthClientError {
     InvalidScope(String),
     #[error("server requires a fresh DPoP nonce")]
     UseDpopNonce { nonce: String },
+    #[error("authorization server denied request (error={error})")]
+    AuthorizationError {
+        error: String,
+        description: Option<String>,
+    },
     #[error("OAuth server returned HTTP {status} (error={error:?})")]
     ServerError {
         status: u16,
