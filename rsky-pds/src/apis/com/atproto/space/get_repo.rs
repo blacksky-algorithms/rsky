@@ -24,9 +24,10 @@ use rsky_space::star::{encode_repo_star, StarFraming};
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
-/// The STAR archive's media type. STAR has no registered one; the reference
-/// serves it as opaque bytes.
-pub const STAR_CONTENT_TYPE: &str = "application/octet-stream";
+/// The STAR archive's media type, as the `getRepo` and `exportSpaceMeta`
+/// lexicons declare it. The reference client refuses a response whose content
+/// type is not the declared one, so this is not cosmetic.
+pub const STAR_CONTENT_TYPE: &str = "application/vnd.dasl.star";
 /// The legacy CAR archive, still served to a client that asks for it.
 pub const CAR_CONTENT_TYPE: &str = "application/vnd.ipld.car";
 

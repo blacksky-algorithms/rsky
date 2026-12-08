@@ -1313,7 +1313,6 @@ async fn record_write_and_read_flow() {
 /// (`lex-rpc/src/response.ts`). A live reference PDS 0.6.5 answers `getRepo`
 /// with it.
 #[tokio::test]
-#[ignore = "bug: STAR archives are served as application/octet-stream"]
 async fn star_archives_are_served_as_the_lexicon_s_media_type() {
     const STAR: &str = "application/vnd.dasl.star";
     let s = setup().await;
@@ -1429,7 +1428,7 @@ async fn star_export_carries_the_commit_and_records() {
     assert_eq!(response.status(), Status::Ok);
     assert_eq!(
         response.headers().get_one("content-type"),
-        Some("application/octet-stream")
+        Some("application/vnd.dasl.star")
     );
     assert!(response
         .headers()

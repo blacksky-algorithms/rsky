@@ -1,6 +1,7 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::SpacePolicy;
 use crate::actor_store::ActorStore;
+use crate::apis::com::atproto::space::get_repo::STAR_CONTENT_TYPE;
 use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{
     internal_error, parse_space_uri, require_read_self, space_def_error,
@@ -145,6 +146,6 @@ pub async fn space_export_space_meta(
             &metadata,
             &pairs,
         ),
-        Header::new("content-type", "application/octet-stream"),
+        Header::new("content-type", STAR_CONTENT_TYPE),
     ))
 }
