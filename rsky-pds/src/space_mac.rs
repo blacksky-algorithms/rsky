@@ -509,7 +509,9 @@ impl<'r> FromRequest<'r> for AcceptSignatureHeader {
 }
 
 fn invalid_mac_request(message: impl std::fmt::Display) -> crate::apis::ApiError {
-    crate::apis::ApiError::BadRequest("InvalidMacRequest".to_string(), message.to_string())
+    // The name getRepo, getRecord, getLatestCommit and listRepoOps declare
+    // for a MAC that cannot be answered.
+    crate::apis::ApiError::BadRequest("InvalidSpaceMac".to_string(), message.to_string())
 }
 
 /// The 0016 beta MAC `accept` asks for, built by `build` under the secret
@@ -553,7 +555,7 @@ where
         ))?
         .ok_or_else(|| {
             crate::apis::ApiError::BadRequest(
-                "KemKeyNotAvailable".to_string(),
+                "InvalidSpaceMac".to_string(),
                 format!("{author_did} has no #atproto_kem key"),
             )
         })?;

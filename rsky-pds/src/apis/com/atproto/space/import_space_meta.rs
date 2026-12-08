@@ -29,10 +29,17 @@ pub async fn space_import_space_meta(
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
     let bytes = read_archive(body, MAX_ARCHIVE).await?;
-    let archive = decode_star(&bytes)
-        .map_err(|error| ApiError::InvalidRequest(format!("bad space meta archive: {error}")))?;
+    let archive = decode_star(&bytes).map_err(|error| {
+        // The name importSpaceMeta's lexicon declares for a body that is
+        // not a space meta archive.
+        ApiError::BadRequest(
+            "InvalidSpaceMeta".to_string(),
+            format!("bad space meta archive: {error}"),
+        )
+    })?;
     let Some(space) = archive.metadata.get("space").and_then(Drisl::as_str) else {
-        return Err(ApiError::InvalidRequest(
+        return Err(ApiError::BadRequest(
+            "InvalidSpaceMeta".to_string(),
             "space meta archive without a space".to_string(),
         ));
     };

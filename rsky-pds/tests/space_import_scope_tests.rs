@@ -394,7 +394,7 @@ async fn import_repo_refuses_a_star_archive_without_a_digest() {
     .await;
     let after = repo_paths(&client, &token).await;
     assert_eq!(status, Status::BadRequest, "{body}");
-    assert_eq!(body["error"], "InvalidRequest", "{body}");
+    assert_eq!(body["error"], "InvalidRepoFile", "{body}");
     assert_eq!(after, before, "the repo was replaced");
 }
 

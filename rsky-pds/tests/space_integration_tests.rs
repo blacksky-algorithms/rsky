@@ -4187,13 +4187,13 @@ async fn import_space_meta_rejects_malformed_archives() {
         (
             "not a STAR archive",
             b"definitely not an archive".to_vec(),
-            "InvalidRequest",
+            "InvalidSpaceMeta",
             "bad space meta archive",
         ),
         (
             "metadata without a space",
             meta_archive(None, vec![("policy", memberspace_policy())]),
-            "InvalidRequest",
+            "InvalidSpaceMeta",
             "without a space",
         ),
         (
@@ -4530,11 +4530,12 @@ async fn import_repo_rejects_malformed_archives() {
     let import = "/xrpc/com.atproto.space.importRepo";
     let space = s.space.as_str();
     let record_path = format!("{COLLECTION}/3kone");
-    let cases: Vec<(&str, String, Vec<u8>, &str)> = vec![
+    let cases: Vec<(&str, String, Vec<u8>, &str, &str)> = vec![
         (
             "a STAR archive that does not parse",
             import.to_string(),
             [rsky_space::star::STAR_MAGIC.as_slice(), &[0xff, 0xff]].concat(),
+            "InvalidRepoFile",
             "bad repo archive",
         ),
         (
@@ -4546,6 +4547,7 @@ async fn import_repo_rejects_malformed_archives() {
                 None,
                 vec![("norkey", post_record("x"))],
             ),
+            "InvalidRepoFile",
             "bad record path",
         ),
         (
@@ -4557,6 +4559,7 @@ async fn import_repo_rejects_malformed_archives() {
                 None,
                 vec![(&record_path, vec![0xff])],
             ),
+            "InvalidRepoFile",
             "bad record bytes",
         ),
         (
@@ -4568,7 +4571,8 @@ async fn import_repo_rejects_malformed_archives() {
                 None,
                 vec![(&record_path, post_record("x"))],
             ),
-            "a space is required",
+            "InvalidRepoFile",
+            "does not name its space",
         ),
         (
             "a space that does not parse",
@@ -4579,7 +4583,8 @@ async fn import_repo_rejects_malformed_archives() {
                 None,
                 vec![(&record_path, post_record("x"))],
             ),
-            "invalid space uri",
+            "InvalidRepoFile",
+            "names an invalid space",
         ),
         (
             "someone else's repo",
@@ -4590,6 +4595,7 @@ async fn import_repo_rejects_malformed_archives() {
                 None,
                 vec![(&record_path, post_record("x"))],
             ),
+            "RepoMismatch",
             "repo must equal the authenticated subject",
         ),
         (
@@ -4601,19 +4607,21 @@ async fn import_repo_rejects_malformed_archives() {
                 Some(vec![0u8; 32]),
                 vec![(&record_path, post_record("x"))],
             ),
+            "InvalidRepoFile",
             "digest does not match",
         ),
         (
             "neither STAR nor CAR",
             format!("{import}?space={space}"),
             b"definitely not an archive".to_vec(),
+            "InvalidRepoFile",
             "bad repo archive",
         ),
     ];
-    for (case, path, archive, message) in cases {
+    for (case, path, archive, error, message) in cases {
         let (status, body) = post_bytes(&s.client, &path, &s.author_token, archive).await;
         assert_eq!(status, Status::BadRequest, "{case}: {body}");
-        assert_eq!(body["error"], "InvalidRequest", "{case}: {body}");
+        assert_eq!(body["error"], error, "{case}: {body}");
         assert!(
             body["message"]
                 .as_str()
@@ -5279,7 +5287,7 @@ async fn import_repo_answers_undecodable_car_records_as_a_client_error() {
     let car = crafted_car(vec![(&format!("{COLLECTION}/3kbad"), vec![0xff])]).await;
     let (status, body) = post_bytes(&s.client, &import, &s.author_token, car).await;
     assert_eq!(status, Status::BadRequest, "{body}");
-    assert_eq!(body["error"], "InvalidRequest", "{body}");
+    assert_eq!(body["error"], "InvalidRepoFile", "{body}");
 }
 
 #[tokio::test]
@@ -5568,11 +5576,11 @@ async fn unanswerable_beta_mac_requests_are_refused() {
 
     let (status, body) = get(vec![record.clone(), record.clone()]).await;
     assert_eq!(status, Status::BadRequest, "{body}");
-    assert_eq!(body["error"], "InvalidMacRequest", "{body}");
+    assert_eq!(body["error"], "InvalidSpaceMac", "{body}");
 
     let (status, body) = get(vec![format_mac_request(MacProfile::Commit, &key_share)]).await;
     assert_eq!(status, Status::BadRequest, "{body}");
-    assert_eq!(body["error"], "InvalidMacRequest", "{body}");
+    assert_eq!(body["error"], "InvalidSpaceMac", "{body}");
 
     let location = actor_store.get_location(AUTHOR_DID).unwrap();
     tokio::fs::remove_file(&location.kem_key_location)
@@ -5580,7 +5588,7 @@ async fn unanswerable_beta_mac_requests_are_refused() {
         .unwrap();
     let (status, body) = get(vec![record]).await;
     assert_eq!(status, Status::BadRequest, "{body}");
-    assert_eq!(body["error"], "KemKeyNotAvailable", "{body}");
+    assert_eq!(body["error"], "InvalidSpaceMac", "{body}");
 }
 
 /// A client acts on the error names a lexicon declares, so a handler that
@@ -5588,7 +5596,6 @@ async fn unanswerable_beta_mac_requests_are_refused() {
 /// `getRecord` declares `InvalidSpaceMac`, `importRepo` declares
 /// `InvalidRepoFile`, and `importSpaceMeta` declares `InvalidSpaceMeta`.
 #[tokio::test]
-#[ignore = "bug: space handlers answer error names their lexicons do not declare"]
 async fn space_errors_use_the_names_their_lexicons_declare() {
     let s = setup().await;
     let credential = mint_credential(&s).await;

@@ -25,6 +25,13 @@ const MAX_ARCHIVE: usize = 64 * 1024 * 1024;
 /// this host holds (spec §Repo serialization). Both the spec's STAR archive
 /// and the CAR stream `getRepo` serves are accepted.
 #[tracing::instrument(skip_all)]
+/// The name `importRepo`'s lexicon declares for a body that is not a repo
+/// archive this host can take: malformed, truncated, or not matching its own
+/// commit digest.
+fn invalid_repo_file(message: impl Into<String>) -> ApiError {
+    ApiError::BadRequest("InvalidRepoFile".to_string(), message.into())
+}
+
 #[rocket::post("/xrpc/com.atproto.space.importRepo?<space>", data = "<body>")]
 pub async fn space_import_repo(
     space: Option<String>,
@@ -44,8 +51,21 @@ pub async fn space_import_repo(
         Vec<ImportedRecord>,
     ) = if bytes.len() >= 4 && bytes[..4] == STAR_MAGIC {
         let archive = decode_star(&bytes)
-            .map_err(|error| ApiError::InvalidRequest(format!("bad repo archive: {error}")))?;
+            .map_err(|error| invalid_repo_file(format!("bad repo archive: {error}")))?;
         let meta = &archive.metadata;
+        // A STAR archive names its own space, so one that names none, or
+        // names one that does not parse, is an archive this host cannot take
+        // rather than a request missing or misusing a parameter. The shared
+        // `parse_space_uri` below answers `InvalidRequest`, which is right
+        // for the CAR path, where the space comes from the query.
+        match meta.get("space").and_then(Drisl::as_str) {
+            None => return Err(invalid_repo_file("repo archive does not name its space")),
+            Some(uri) => {
+                parse_space_uri(uri).map_err(|_| {
+                    invalid_repo_file(format!("repo archive names an invalid space: {uri}"))
+                })?;
+            }
+        }
         let (space_uri, repo) = (
             meta.get("space")
                 .and_then(Drisl::as_str)
@@ -64,11 +84,11 @@ pub async fn space_import_repo(
         for (path, value) in &archive.pairs {
             let (collection, rkey) = path
                 .split_once('/')
-                .ok_or_else(|| ApiError::InvalidRequest(format!("bad record path: {path}")))?;
+                .ok_or_else(|| invalid_repo_file(format!("bad record path: {path}")))?;
             let cid = cid_for_block(DAG_CBOR, value).to_string();
             let mut pos = 0;
             let decoded = Drisl::decode(value, &mut pos)
-                .map_err(|error| ApiError::InvalidRequest(format!("bad record bytes: {error}")))?;
+                .map_err(|error| invalid_repo_file(format!("bad record bytes: {error}")))?;
             records.push(ImportedRecord {
                 collection: collection.to_string(),
                 rkey: rkey.to_string(),
@@ -81,21 +101,21 @@ pub async fn space_import_repo(
     } else {
         let validator = RepoCarValidator::new(&bytes[..])
             .await
-            .map_err(|error| ApiError::InvalidRequest(format!("bad repo archive: {error}")))?;
+            .map_err(|error| invalid_repo_file(format!("bad repo archive: {error}")))?;
         let commit = validator.commit().clone();
         let commit_hash = commit.hash.to_vec();
         let raw = validator
             .into_records(&commit_hash)
             .await
-            .map_err(|error| ApiError::InvalidRequest(format!("bad repo archive: {error}")))?;
+            .map_err(|error| invalid_repo_file(format!("bad repo archive: {error}")))?;
         let mut records = Vec::with_capacity(raw.len());
         for (path, cid, value) in raw {
             let (collection, rkey) = path
                 .split_once('/')
-                .ok_or_else(|| ApiError::InvalidRequest(format!("bad record path: {path}")))?;
+                .ok_or_else(|| invalid_repo_file(format!("bad record path: {path}")))?;
             // A record that doesn't decode is the caller's archive, as in the STAR path.
             let value_json: serde_json::Value = rsky_common::cbor_to_struct(value.clone())
-                .map_err(|error| ApiError::InvalidRequest(format!("bad record bytes: {error}")))?;
+                .map_err(|error| invalid_repo_file(format!("bad record bytes: {error}")))?;
             records.push(ImportedRecord {
                 collection: collection.to_string(),
                 rkey: rkey.to_string(),
@@ -121,7 +141,15 @@ pub async fn space_import_repo(
         ));
     }
     let space_id: SpaceId = parse_space_uri(&space_uri)?;
-    require_repo_matches_subject(&repo, &did)?;
+    // Only importRepo's lexicon declares a name for this; the other writers
+    // that share the check answer InvalidRequest, which is all their lexicons
+    // allow.
+    require_repo_matches_subject(&repo, &did).map_err(|_| {
+        ApiError::BadRequest(
+            "RepoMismatch".to_string(),
+            "repo must equal the authenticated subject".to_string(),
+        )
+    })?;
     // An import replaces the account's whole repo in the space, whatever
     // collections the archive happens to hold (an empty one included): the
     // session needs whole-space read and create/update/delete over every
@@ -154,17 +182,15 @@ pub async fn space_import_repo(
     // digest leaves the archive unverifiable, a mismatch means it is corrupt
     // or truncated.
     let Some(want) = commit_data else {
-        return Err(ApiError::InvalidRequest(
-            "repo archive has no commit digest".to_string(),
-        ));
+        return Err(invalid_repo_file("repo archive has no commit digest"));
     };
     let mut lthash = LtHash::new();
     for record in &records {
         lthash.add(&element(&record.collection, &record.rkey, &record.cid));
     }
     if lthash.hash().as_slice() != want.as_slice() {
-        return Err(ApiError::InvalidRequest(
-            "repo archive digest does not match its commit".to_string(),
+        return Err(invalid_repo_file(
+            "repo archive digest does not match its commit",
         ));
     }
     // Policy and member records are a copy of the stored configuration
