@@ -3,6 +3,7 @@
 import { writeFile, mkdir } from 'node:fs/promises'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { CID } from 'multiformats/cid'
 import {
   writeSpaceMetaStar,
   writeRepoStar,
@@ -81,14 +82,25 @@ vectors.push({
 //    section into key order itself, writeRepoStar requires the records already
 //    in order and throws `records out of order` otherwise, so they are given
 //    in order here.
+// 3kc carries a blob ref, whose `ref` is a CID link: DAG-CBOR tag 42, which
+// is how every image and link in a record is stored. A reader that does not
+// decode it cannot read any repo holding one.
+const blobCid = CID.parse('bafkreibme22gw2h7y2h7tg2fhqotaqjucnbc24deqo72b6mkl2egezxhvy')
 const records = await Promise.all([
   serializeRecord('com.example.post', '3ka', { $type: 'com.example.post', text: 'first' }),
   serializeRecord('com.example.post', '3kb', { $type: 'com.example.post', text: 'second' }),
+  serializeRecord('com.example.post', '3kc', {
+    $type: 'com.example.post',
+    text: 'with an image',
+    image: { $type: 'blob', ref: blobCid, mimeType: 'image/jpeg', size: 12345 },
+  }),
 ])
 vectors.push({
   file: 'repo.star',
-  holds: 'two records in one collection, in key order (the repo writer requires it)',
-  keys: ['com.example.post/3ka', 'com.example.post/3kb'],
+  holds:
+    'three records in one collection, in key order (the repo writer requires it); ' +
+    '3kc carries a blob ref, so its value holds a CID link (DAG-CBOR tag 42)',
+  keys: ['com.example.post/3ka', 'com.example.post/3kb', 'com.example.post/3kc'],
   bytes: await collect(
     writeRepoStar(
       {

@@ -26,12 +26,13 @@
       "bytes": 185
     },
     "repo.star": {
-      "holds": "two records in one collection, in key order (the repo writer requires it)",
+      "holds": "three records in one collection, in key order (the repo writer requires it); 3kc carries a blob ref, so its value holds a CID link (DAG-CBOR tag 42)",
       "keys": [
         "com.example.post/3ka",
-        "com.example.post/3kb"
+        "com.example.post/3kb",
+        "com.example.post/3kc"
       ],
-      "bytes": 326
+      "bytes": 484
     }
   }
 }

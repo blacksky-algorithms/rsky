@@ -120,8 +120,41 @@ fn the_reference_repo_archive_is_read() {
             .iter()
             .map(|(k, _)| k.as_str())
             .collect::<Vec<_>>(),
-        vec!["com.example.post/3ka", "com.example.post/3kb"]
+        vec![
+            "com.example.post/3ka",
+            "com.example.post/3kb",
+            "com.example.post/3kc"
+        ]
     );
+}
+
+/// A record carrying a blob ref holds a CID link — DAG-CBOR tag 42 — which is
+/// how every image and link in a record is stored. A reader that cannot decode
+/// one cannot read any repo holding such a record, which is most of them.
+/// `blob_refs_in_record` finds a blob by its `ref.$link`, so the link has to
+/// reach JSON in that shape too.
+#[test]
+#[ignore = "bug: the archive reader does not decode CID links"]
+fn a_reference_record_with_a_blob_ref_is_read() {
+    let archive = decode_star(REPO).expect("the reference repo archive decodes");
+    let (_, value) = archive
+        .pairs
+        .iter()
+        .find(|(k, _)| k == "com.example.post/3kc")
+        .expect("the record with a blob ref");
+    let mut at = 0usize;
+    let record = Drisl::decode(value, &mut at).expect("a record with a blob ref decodes");
+
+    let json = record.to_json();
+    let link = json["image"]["ref"]["$link"]
+        .as_str()
+        .expect("the blob ref's link reaches json as $link");
+    assert_eq!(
+        link, "bafkreibme22gw2h7y2h7tg2fhqotaqjucnbc24deqo72b6mkl2egezxhvy",
+        "the link must be the blob's cid"
+    );
+    assert_eq!(json["image"]["$type"], "blob");
+    assert_eq!(json["image"]["mimeType"], "image/jpeg");
 }
 
 /// Re-encoding what the reference wrote reproduces its bytes: the framing, the
