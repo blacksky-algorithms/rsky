@@ -1255,7 +1255,9 @@ async fn record_write_and_read_flow() {
     // the deleted record's create is stale: no value inlined
     assert!(ops[1].get("value").is_none());
     assert!(ops[2]["cid"].is_null());
-    check_space_commit(&body["commit"], &s.space, AUTHOR_DID);
+    // The alpha form, so the alpha's signed commit; the beta form answers
+    // the unsigned one, which `check_space_commit` covers elsewhere.
+    verify_lexicon_commit(&body["commit"], &author_key, &s.space, AUTHOR_DID);
 
     // pagination: every page carries the commit (0016 beta)
     let (status, body) = get_json(
@@ -1268,7 +1270,7 @@ async fn record_write_and_read_flow() {
     )
     .await;
     assert_eq!(status, Status::Ok);
-    check_space_commit(&body["commit"], &s.space, AUTHOR_DID);
+    verify_lexicon_commit(&body["commit"], &author_key, &s.space, AUTHOR_DID);
     let cursor = body["cursor"].as_str().unwrap().to_string();
     let (status, body) = get_json(
         &s.client,
@@ -1280,7 +1282,7 @@ async fn record_write_and_read_flow() {
     )
     .await;
     assert_eq!(status, Status::Ok);
-    check_space_commit(&body["commit"], &s.space, AUTHOR_DID);
+    verify_lexicon_commit(&body["commit"], &author_key, &s.space, AUTHOR_DID);
     // a malformed cursor is rejected
     let (status, _) = get_json(
         &s.client,
@@ -1304,7 +1306,7 @@ async fn record_write_and_read_flow() {
     )
     .await;
     assert_eq!(status, Status::Ok);
-    check_space_commit(&body["commit"], &s.space, AUTHOR_DID);
+    verify_lexicon_commit(&body["commit"], &author_key, &s.space, AUTHOR_DID);
 
     // getRepoState, retired, still serves the signed commit for the same rev
     let (status, alias) = get_json(
@@ -3745,7 +3747,18 @@ async fn missing_key_material_is_an_internal_error() {
     )
     .await;
     assert_eq!(status, Status::InternalServerError);
-    // getLatestCommit serves the unsigned commit, which needs no signing key.
+    // The beta's getLatestCommit serves the unsigned commit, which needs no
+    // signing key. Asked in the alpha form it answers the alpha's signed
+    // commit, which cannot be made without one.
+    let (status, _) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getLatestCommit?space=at:space/{AUTHOR_DID}/{SPACE_TYPE}/main&repo={AUTHOR_DID}"
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
     let (status, _) = get_json(
         &s.client,
         &format!(
@@ -3755,7 +3768,7 @@ async fn missing_key_material_is_an_internal_error() {
         &s.author_token,
     )
     .await;
-    assert_eq!(status, Status::Ok);
+    assert_eq!(status, Status::InternalServerError);
     // The CAR form of getRepo carries a signed commit, so it cannot be served
     // without the key. The STAR form carries the unsigned commit, which the MAC
     // header vouches for, so it needs no signing key at all.
@@ -5598,7 +5611,6 @@ async fn unanswerable_beta_mac_requests_are_refused() {
 /// caller used, so an alpha client — the daemon among them — cannot parse the
 /// response and cannot sync at all.
 #[tokio::test]
-#[ignore = "bug: the commit shape ignores the form the caller addressed the space in"]
 async fn the_commit_answers_in_the_caller_s_form() {
     let s = setup().await;
     let credential = mint_credential(&s).await;
@@ -5907,11 +5919,13 @@ async fn list_spaces_answers_the_beta_space_view() {
         }
     };
 
+    // The beta form, since this compares against listSpaces' beta space view:
+    // an alpha-form request answers the alpha's signed commit, which carries
+    // no `data`.
     let (status, latest) = get_json(
         &s.client,
         &format!(
-            "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={AUTHOR_DID}",
-            s.space
+            "/xrpc/com.atproto.space.getLatestCommit?space=at:space/{AUTHOR_DID}/{SPACE_TYPE}/main&repo={AUTHOR_DID}"
         ),
         &credential,
     )

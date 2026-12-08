@@ -13,6 +13,7 @@ use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::{LatestSpaceCommitOutput, SpaceCommit};
 use rsky_space::mac::{commit_mac_headers, CommitFields, MacProfile};
+use rsky_space::space_id::UriForm;
 
 use crate::actor_store::space::commit::{sign_commit, to_lexicon, COMMIT_VERSION};
 use crate::apis::com::atproto::space::internal_error;
@@ -136,16 +137,41 @@ pub async fn space_get_latest_commit(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     account_manager: AccountManager,
-) -> Result<MacResponse<Json<LatestSpaceCommitOutput>>, ApiError> {
-    let (commit, rev, hash) = serve_latest_space_commit(
-        space.clone(),
-        repo.clone(),
-        auth,
-        actor_store,
-        blobstore_factory,
-        account_manager,
-    )
-    .await?;
+) -> Result<MacResponse<Json<serde_json::Value>>, ApiError> {
+    // Answer in the form the caller addressed the space in, as every other
+    // space method on this branch does: an alpha client — rsky-daemon 0.10.x
+    // among them — cannot parse the beta's unsigned commit, and the beta's
+    // syncer has no use for the alpha's signature.
+    let (body, rev, hash, beta_fields) = match parse_space_uri(&space)?.form {
+        UriForm::Beta => {
+            let (commit, rev, hash) = serve_latest_space_commit(
+                space.clone(),
+                repo.clone(),
+                auth,
+                actor_store,
+                blobstore_factory,
+                account_manager,
+            )
+            .await?;
+            let fields = commit_fields(&commit);
+            let body = serde_json::to_value(LatestSpaceCommitOutput { commit })
+                .map_err(internal_error("commit encoding"))?;
+            (body, rev, hash, Some(fields))
+        }
+        UriForm::Alpha => {
+            let (commit, rev, hash) = serve_latest_commit_with_hash(
+                space.clone(),
+                repo.clone(),
+                auth,
+                actor_store,
+                blobstore_factory,
+                account_manager,
+            )
+            .await?;
+            let body = serde_json::json!({ "commit": commit });
+            (body, rev, hash, None)
+        }
+    };
 
     // Compute MAC if requested
     let mac = if let Some(ref want) = want_mac.0 {
@@ -180,15 +206,21 @@ pub async fn space_get_latest_commit(
         None
     };
 
-    let fields = commit_fields(&commit);
-    let beta = beta_mac(
-        actor_store,
-        &repo,
-        &accept_signature,
-        MacProfile::Commit,
-        |request, secret| commit_mac_headers(&fields, request, secret),
-    )
-    .await?;
+    // The beta's Accept-Signature MAC covers the beta's commit; an alpha
+    // caller gets the alpha's own `Atproto-Space-Mac` above instead.
+    let beta = match &beta_fields {
+        Some(fields) => {
+            beta_mac(
+                actor_store,
+                &repo,
+                &accept_signature,
+                MacProfile::Commit,
+                |request, secret| commit_mac_headers(fields, request, secret),
+            )
+            .await?
+        }
+        None => None,
+    };
 
-    Ok(MacResponse::new(Json(LatestSpaceCommitOutput { commit }), mac, &want_mac).with_beta(beta))
+    Ok(MacResponse::new(Json(body), mac, &want_mac).with_beta(beta))
 }

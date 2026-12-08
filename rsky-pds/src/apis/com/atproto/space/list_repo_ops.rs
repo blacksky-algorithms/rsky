@@ -1,5 +1,6 @@
 use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
+use crate::actor_store::space::commit::{sign_commit, to_lexicon};
 use crate::actor_store::space::decode_record;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::get_latest_commit::{commit_fields, space_commit};
@@ -17,6 +18,7 @@ use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::{RepoOp, SpaceRepoOpsOutput};
 use rsky_space::mac::{commit_mac_headers, MacProfile};
+use rsky_space::space_id::UriForm;
 
 /// A repo's operation log since a revision, inlining current record values by
 /// default. Every page carries the repo's current commit, unsigned and
@@ -40,7 +42,7 @@ pub async fn space_list_repo_ops(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     account_manager: AccountManager,
-) -> Result<MacResponse<Json<SpaceRepoOpsOutput>>, ApiError> {
+) -> Result<MacResponse<Json<serde_json::Value>>, ApiError> {
     let space_id = parse_space_uri(&space)?;
     authorize_space_read(
         &auth,
@@ -151,14 +153,30 @@ pub async fn space_list_repo_ops(
     )
     .await?;
 
-    Ok(MacResponse::new(
-        Json(SpaceRepoOpsOutput {
+    // Answer in the form the caller addressed the space in, as getLatestCommit
+    // and the archive methods do: an alpha client cannot parse the beta's
+    // unsigned commit, and rsky-daemon 0.10.x reads this page's commit.
+    let body = match space_id.form {
+        UriForm::Beta => serde_json::to_value(SpaceRepoOpsOutput {
             cursor: next_cursor,
             ops,
             commit: Some(commit),
-        }),
-        mac,
-        &want_mac,
-    )
-    .with_beta(beta))
+        })
+        .map_err(internal_error("repo ops encoding"))?,
+        UriForm::Alpha => {
+            let keypair = reader
+                .keypair()
+                .await
+                .map_err(internal_error("missing actor keypair"))?;
+            let signed = sign_commit(&keypair, &space_id.uri(), &reader.did, &rev, &hash)
+                .map_err(internal_error("commit signing failed"))?;
+            serde_json::json!({
+                "cursor": next_cursor,
+                "ops": ops,
+                "commit": to_lexicon(&signed),
+            })
+        }
+    };
+
+    Ok(MacResponse::new(Json(body), mac, &want_mac).with_beta(beta))
 }
