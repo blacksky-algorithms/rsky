@@ -89,7 +89,23 @@ async fn start_pds(image: &str, plc_port: u16) -> Pds {
     let port = free_port();
     let name = format!("rsky-space-interop-{}", std::process::id());
     let data = std::env::temp_dir().join(&name);
-    let _ = std::fs::create_dir_all(data.join("blocks"));
+    std::fs::create_dir_all(data.join("blocks")).expect("make the pds data directory");
+    // The container writes its databases here as its own user, which is not
+    // the one that made the directory. Docker Desktop's bind mounts hide that
+    // by translating ownership; a Linux runner does not, and the PDS dies with
+    // "unable to open database file". Scaffolding in a temp directory, so the
+    // mode is not worth being careful about.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in [data.as_path(), &data.join("blocks")] {
+            let mut perms = std::fs::metadata(dir)
+                .expect("stat the data directory")
+                .permissions();
+            perms.set_mode(0o777);
+            std::fs::set_permissions(dir, perms).expect("open the data directory to the container");
+        }
+    }
     let hex = "c".repeat(64);
     let status = Command::new("docker")
         .args(["run", "-d", "--name", &name, "-p", &format!("127.0.0.1:{port}:{port}")])
