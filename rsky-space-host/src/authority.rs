@@ -56,7 +56,9 @@ impl Authority {
         let header = JwtHeader {
             typ: CREDENTIAL_TYP.to_string(),
             alg: rsky_crypto::constants::SECP256K1_JWT_ALG.to_string(),
-            kid: Some("#atproto_space".to_string()),
+            // Spec §Space credential: MUST be "#atproto". The signer is the
+            // account's repo key, which is what that name resolves to.
+            kid: Some("#atproto".to_string()),
         };
         let claims = SpaceClaims {
             iss: self.authority_did().to_string(),
@@ -269,7 +271,6 @@ mod tests {
     /// `verifySpaceToken`). The PDS already signs with the account's
     /// `#atproto` repo key, so only the name was wrong.
     #[test]
-    #[ignore = "bug: credentials name the signing key #atproto_space, which the reference refuses"]
     fn a_credential_names_the_atproto_key() {
         let auth = authority();
         let jwt = auth
