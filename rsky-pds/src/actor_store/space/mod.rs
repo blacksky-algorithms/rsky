@@ -1724,6 +1724,40 @@ impl SpaceStore {
             .await
     }
 
+    /// Drop a registration that lapsed and has had its expiry notice, so a
+    /// space does not carry it on every write for ever
+    /// (0016 beta, §Registering for notifications).
+    ///
+    /// `expires_at` is checked again here: a syncer that reauthorized since
+    /// the notice has a later expiry, and keeps its registration.
+    pub async fn remove_lapsed_sync_registration(
+        &self,
+        space_uri: &str,
+        endpoint: &str,
+        token: &str,
+        now: &str,
+    ) -> Result<()> {
+        let (space_uri, endpoint, token, now) = (
+            space_uri.to_string(),
+            endpoint.to_string(),
+            token.to_string(),
+            now.to_string(),
+        );
+        self.db
+            .run(move |conn| {
+                if has_sync_registration_table(conn)? {
+                    conn.execute(
+                        "DELETE FROM space_sync_registration \
+                         WHERE space_uri = ?1 AND endpoint = ?2 AND token = ?3 \
+                         AND expiry_notified = 1 AND expires_at <= ?4",
+                        params![space_uri, endpoint, token, now],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
     /// Record that a lapsed registration was sent its expiry notice; answers
     /// whether this call recorded it (and so should send it).
     pub async fn mark_expiry_notified(

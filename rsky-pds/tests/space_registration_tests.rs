@@ -841,7 +841,7 @@ async fn an_expiry_notice_is_kept_until_the_syncer_takes_it() {
 /// write, so a space accumulates them. The reference unregisters a syncer once
 /// its expiry notice has been dealt with, unless it has renewed since.
 #[tokio::test]
-#[ignore = "bug: a lapsed registration is never removed"]
+#[ignore = "bug: a lapsed registration is removed only when its expiry notice is abandoned, which is not wired up"]
 async fn a_lapsed_registration_is_removed_after_its_expiry_notice() {
     let (_dir, client, token) = setup_with_token().await;
     let server = syncer_answering(200).await;
