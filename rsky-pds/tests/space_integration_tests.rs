@@ -2012,6 +2012,44 @@ async fn get_space_answers_only_the_authority_s_session() {
     }
 }
 
+/// `TID::new` checks only that a revision is 13 characters once dashes are
+/// removed, not that those characters are in the base32-sortable alphabet, and
+/// `timestamp()` then unwraps a lookup into it. So a 13-character `repoRev`
+/// outside the alphabet reaches an unwrap and panics the handler. The lexicon
+/// requires a TID, and the reference parses it before comparing.
+#[tokio::test]
+#[ignore = "bug: a 13-character non-TID repoRev panics the handler"]
+async fn notify_repo_update_refuses_a_revision_that_is_not_a_tid() {
+    const LXM: &str = "com.atproto.space.notifyRepoUpdate";
+    let s = setup().await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let member_keypair = actor_keypair(&s.client, MEMBER_DID).await;
+
+    // Thirteen characters each, none a TID: uppercase, the digits the
+    // alphabet omits, and punctuation.
+    for rev in ["AAAAAAAAAAAAA", "0000000000001", "!!!!!!!!!!!!!"] {
+        let token = mint_space_service_token(&member_keypair, MEMBER_DID, AUTHOR_DID, LXM).unwrap();
+        let (status, body) = post_json(
+            &s.client,
+            "/xrpc/com.atproto.space.notifyRepoUpdate",
+            &token,
+            json!({
+                "space": beta,
+                "repo": MEMBER_DID,
+                "repoRev": rev,
+                "data": {"$bytes": "q83vEjRWeJCrze8SNFZ4kKvN7xI0VniQq83vEjRWeJA"}
+            }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            Status::BadRequest,
+            "repoRev {rev:?} must be refused, not panic: {body}"
+        );
+        assert_eq!(body["error"], "InvalidRequest", "{rev:?}: {body}");
+    }
+}
+
 /// The 0016 beta's notifyRepoUpdate (proposal §Write notifications): a repo
 /// host tells the space host that one of its accounts' repos advanced, with
 /// service auth from that account. The writer set advances as for the
