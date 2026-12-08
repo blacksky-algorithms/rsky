@@ -5591,6 +5591,46 @@ async fn unanswerable_beta_mac_requests_are_refused() {
     assert_eq!(body["error"], "InvalidSpaceMac", "{body}");
 }
 
+/// Everywhere else on this branch a space method answers in the form the
+/// caller addressed it in, which is what keeps rsky-daemon 0.10.x, Acorn and
+/// Bulleted working. `getLatestCommit` and `listRepoOps` do not: both answer
+/// the beta's unsigned commit (`repo`, `space`, `rev`, `data`) whatever the
+/// caller used, so an alpha client — the daemon among them — cannot parse the
+/// response and cannot sync at all.
+#[tokio::test]
+#[ignore = "bug: the commit shape ignores the form the caller addressed the space in"]
+async fn the_commit_answers_in_the_caller_s_form() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kform", "hello").await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+
+    for (form, space) in [("alpha", s.space.clone()), ("beta", beta)] {
+        for nsid in ["getLatestCommit", "listRepoOps"] {
+            let (status, body) = get_json(
+                &s.client,
+                &format!("/xrpc/com.atproto.space.{nsid}?space={space}&repo={AUTHOR_DID}"),
+                &credential,
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{form} {nsid}: {body}");
+            let commit = &body["commit"];
+            assert!(!commit.is_null(), "{form} {nsid}: no commit: {body}");
+            if form == "alpha" {
+                assert!(
+                    commit["sig"].is_object() && commit["mac"].is_object(),
+                    "{form} {nsid} must answer the alpha's signed commit: {commit}"
+                );
+            } else {
+                assert!(
+                    commit["data"].is_object() && commit["space"].is_string(),
+                    "{form} {nsid} must answer the beta's commit: {commit}"
+                );
+            }
+        }
+    }
+}
+
 /// A client acts on the error names a lexicon declares, so a handler that
 /// invents its own leaves it unable to tell one failure from another.
 /// `getRecord` declares `InvalidSpaceMac`, `importRepo` declares
