@@ -516,4 +516,182 @@ mod tests {
             ]
         );
     }
+
+    /// Lifts the SQL out of the README's `### Migrations` section, so the
+    /// steps an operator is told to run are the steps this test runs.
+    fn documented_downgrade_sql() -> String {
+        let readme =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"))
+                .expect("rsky-pds/README.md is readable");
+        let section = readme
+            .split_once("\n### Migrations\n")
+            .expect("the README has a Migrations section")
+            .1;
+        let block = section
+            .split_once("```sql\n")
+            .expect("the Migrations section gives the downgrade as SQL")
+            .1;
+        block
+            .split_once("\n```")
+            .expect("the SQL block is closed")
+            .0
+            .to_string()
+    }
+
+    /// Migrations 006 to 009 are this version's; 1.15.3 knows only 001 to 005
+    /// and refuses a store whose ledger names one it does not (`reject_unknown`
+    /// in the migrator). An operator who upgrades and then has to go back
+    /// needs the way back written down, and needs it to be right — so the
+    /// README's steps are run here rather than only read.
+    #[tokio::test]
+    #[ignore = "bug: the way back to 1.15.3 is written down nowhere; the steps exist only in a test helper"]
+    async fn the_documented_downgrade_takes_a_store_back_to_1_15_3() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = get_migrated_db(dir.path().join("store.sqlite"))
+            .await
+            .unwrap();
+
+        // One space of each policy, and the rows only 006 to 009 can hold.
+        db.run(|conn| {
+            conn.execute_batch(
+                "INSERT INTO space_def \
+                     (space_uri, space_type, skey, policy, app_access, allowed_clients, \
+                      managing_app, created_at) \
+                 VALUES \
+                 ('at:space/app', 'managedspace', 'app', \
+                  '{\"$type\":\"com.atproto.managedspace.policy\",\
+                    \"managingApp\":\"did:web:app\"}', \
+                  'open', NULL, NULL, '2026-12-08T00:00:00Z'), \
+                 ('at:space/list', 'memberspace', 'list', \
+                  '{\"$type\":\"com.atproto.memberspace.policy\",\
+                    \"allowedApps\":[\"did:web:app\"]}', \
+                  'open', NULL, NULL, '2026-12-08T00:00:00Z'), \
+                 ('at:space/open', 'memberspace', 'open', \
+                  '{\"$type\":\"com.atproto.memberspace.policy\",\
+                    \"publicRead\":true,\"publicWrite\":true}', \
+                  'open', NULL, NULL, '2026-12-08T00:00:00Z'), \
+                 ('at:space/own', 'personalspace', 'own', \
+                  '{\"$type\":\"com.atproto.personalspace.policy\"}', \
+                  'open', NULL, NULL, '2026-12-08T00:00:00Z');\
+                 INSERT INTO space_member (space_uri, did, read, write) \
+                 VALUES ('at:space/list', 'did:plc:a', 1, 0);\
+                 INSERT INTO space_writer (space_uri, did, rev, hash, space_rev, removed) \
+                 VALUES ('at:space/list', 'did:plc:a', '3kqcb45gzpk2c', '', '3kqcb45gzpk2c', 1);\
+                 INSERT INTO space_revoked (space_uri, jti, revoked_at) \
+                 VALUES ('at:space/list', 'jti', 0);",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let sql = documented_downgrade_sql();
+        db.run(move |conn| {
+            conn.execute_batch(&sql)?;
+            Ok(())
+        })
+        .await
+        .expect("the documented downgrade runs");
+
+        // 1.15.3's view of the set: the reference schema plus 002 to 005.
+        let before_006 = ACTOR_DB_MIGRATIONS
+            .iter()
+            .position(|m| m.name == "006")
+            .expect("006 is in the set");
+        let as_of_1_15_3 = MigrationSet {
+            shared: ACTOR_DB_MIGRATION_SET.shared,
+            local: &ACTOR_DB_MIGRATIONS[1..before_006],
+            legacy: None,
+        };
+        let pending = crate::db::migrator::pending_read_only(&db, as_of_1_15_3)
+            .await
+            .expect("1.15.3 opens the downgraded store");
+        assert!(
+            pending.is_empty(),
+            "1.15.3 would still want to migrate: {pending:?}"
+        );
+
+        // A writer removed since the upgrade is marked, not deleted. The old
+        // schema has no mark, so the row has to go: left behind, the writer
+        // would be live again.
+        let writers: i64 = db
+            .run(|conn| {
+                Ok(conn.query_row("SELECT count(*) FROM space_writer", [], |row| row.get(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(writers, 0, "a removed writer came back as a live one");
+
+        // Every policy is a scalar 1.15.3 understands again. A personal space
+        // has no legacy form; it becomes a member list with no members, which
+        // is the same thing: only the authority writes.
+        let policies: Vec<(String, String, Option<String>, String)> = db
+            .run(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT space_uri, policy, allowed_clients, app_access \
+                     FROM space_def ORDER BY space_uri",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?
+                    .collect::<Result<Vec<_>, rusqlite::Error>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            policies,
+            vec![
+                (
+                    "at:space/app".to_string(),
+                    "managing-app".to_string(),
+                    None,
+                    "open".to_string()
+                ),
+                (
+                    "at:space/list".to_string(),
+                    "member-list".to_string(),
+                    Some("[\"did:web:app\"]".to_string()),
+                    "allow-list".to_string()
+                ),
+                (
+                    "at:space/open".to_string(),
+                    "public".to_string(),
+                    None,
+                    "open".to_string()
+                ),
+                (
+                    "at:space/own".to_string(),
+                    "member-list".to_string(),
+                    None,
+                    "open".to_string()
+                ),
+            ]
+        );
+
+        // And the upgrade can be run again, which it could not if 006's
+        // columns were still there.
+        migrate_to_latest(&db, ACTOR_DB_MIGRATION_SET)
+            .await
+            .expect("the store upgrades again");
+        let policy: String = db
+            .run(|conn| {
+                Ok(conn.query_row(
+                    "SELECT policy FROM space_def WHERE space_uri = 'at:space/list'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&policy).unwrap(),
+            serde_json::json!({
+                "$type": "com.atproto.memberspace.policy",
+                "allowedApps": ["did:web:app"],
+            }),
+            "the allow-list came back through the round trip"
+        );
+    }
 }
