@@ -651,6 +651,25 @@ impl SpaceStore {
             .await
     }
 
+    /// Whether a blob is referenced by a record in any of this actor's spaces.
+    ///
+    /// `uploadBlob` has no space in hand: after a migration the records are
+    /// already imported and the blob is being copied over, so the question is
+    /// whether anything in this store still wants it.
+    pub async fn any_space_references_blob(&self, blob_cid: &str) -> Result<bool> {
+        let blob_cid = blob_cid.to_string();
+        self.db
+            .run(move |conn| {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM space_blob_ref WHERE blob_cid = ?1",
+                    params![blob_cid],
+                    |row| row.get(0),
+                )?;
+                Ok(count > 0)
+            })
+            .await
+    }
+
     /// Whether a blob is referenced by any record in the space.
     pub async fn space_references_blob(&self, space_uri: &str, blob_cid: &str) -> Result<bool> {
         let (space_uri, blob_cid) = (space_uri.to_string(), blob_cid.to_string());

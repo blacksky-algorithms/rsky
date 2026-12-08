@@ -3006,7 +3006,6 @@ async fn inbound_notify_space_deleted_leaves_local_repos_readable() {
 /// storage and `getBlob` answers `BlobNotFound`. The reference asks both
 /// (`hasRecordsForBlob` or `hasSpaceRecordsForBlob`).
 #[tokio::test]
-#[ignore = "bug: a blob only a space record references is never made permanent"]
 async fn a_blob_uploaded_after_its_space_record_becomes_readable() {
     const PNG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 9, 9, 9, 9];
     let s = setup().await;
