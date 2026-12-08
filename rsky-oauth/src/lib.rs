@@ -35,7 +35,9 @@ pub use device::{
     generate_device_id, generate_session_id, AUTHENTICATION_MAX_AGE, DEVICE_TOUCH_INTERVAL,
     EPHEMERAL_SESSION_MAX_AGE,
 };
-pub use dpop::{DpopManager, DpopNonce, DpopProof, DpopRequest, InMemoryReplayStore, ReplayStore};
+pub use dpop::{
+    normalize_htu, DpopManager, DpopNonce, DpopProof, DpopRequest, InMemoryReplayStore, ReplayStore,
+};
 pub use error::OAuthError;
 pub use jwk::{EcCurve, Jwk, JwkSet};
 pub use jwt::{DecodedJwt, JwtClaims, JwtHeader};
