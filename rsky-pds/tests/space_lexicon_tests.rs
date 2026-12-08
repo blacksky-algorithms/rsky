@@ -48,7 +48,6 @@ fn declared_errors(doc: &serde_json::Value) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "bug: lexicons/ still vendors the 0016 alpha, so the beta files are missing and the alpha ones contradict the handlers"]
 fn the_beta_endpoints_the_pds_serves_are_described() {
     // The six the beta added, which the alpha lexicons have no file for.
     for name in [
@@ -68,7 +67,6 @@ fn the_beta_endpoints_the_pds_serves_are_described() {
 }
 
 #[test]
-#[ignore = "bug: lexicons/ still vendors the 0016 alpha, so the beta files are missing and the alpha ones contradict the handlers"]
 fn an_archive_is_served_as_a_star_file() {
     for name in ["getRepo", "exportSpaceMeta"] {
         let doc = lexicon("space", name);
@@ -81,7 +79,6 @@ fn an_archive_is_served_as_a_star_file() {
 }
 
 #[test]
-#[ignore = "bug: lexicons/ still vendors the 0016 alpha, so the beta files are missing and the alpha ones contradict the handlers"]
 fn the_errors_the_handlers_return_are_declared() {
     for (name, expected) in [
         ("getRepo", "InvalidSpaceMac"),
@@ -99,7 +96,6 @@ fn the_errors_the_handlers_return_are_declared() {
 }
 
 #[test]
-#[ignore = "bug: lexicons/ still vendors the 0016 alpha, so the beta files are missing and the alpha ones contradict the handlers"]
 fn a_commit_is_authenticated_by_a_mac_rather_than_signed() {
     let defs = lexicon("space", "defs");
     let commit = &defs["defs"]["commit"];
@@ -134,7 +130,6 @@ fn a_repo_is_named_by_the_repo_parameter() {
 }
 
 #[test]
-#[ignore = "bug: lexicons/ still vendors the 0016 alpha, so the beta files are missing and the alpha ones contradict the handlers"]
 fn a_space_is_named_in_the_beta_s_form() {
     // The alpha described `space` prose-wise as `at://{authority}/space/...`;
     // the beta gives it the `space-ref` format, which is the `at:space/` form.

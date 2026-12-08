@@ -4,14 +4,14 @@
   "defs": {
     "main": {
       "type": "query",
-      "description": "Describe a space: its identity and current policy. Requires an OAuth read_self grant or a space credential; implemented by a space host.",
+      "description": "Get a space and its policy. Requires auth as the space authority, implemented by PDS.",
       "parameters": {
         "type": "params",
         "required": ["space"],
         "properties": {
           "space": {
             "type": "string",
-            "description": "Permissioned space URI, in the form at://{authority}/space/{spaceType}/{skey}. Not a standard at-uri."
+            "format": "space-ref"
           }
         }
       },
@@ -23,25 +23,21 @@
           "properties": {
             "space": {
               "type": "string",
-              "description": "Permissioned space URI, in the form at://{authority}/space/{spaceType}/{skey}. Not a standard at-uri."
-            },
-            "uri": {
-              "type": "string",
-              "description": "Deprecated; backwards compatibility only. The same value as space, under the name an older version of the atproto spaces specification used for this field (renamed to space on 2026-11-04). Sent for clients written against that version; current clients should read space."
+              "format": "space-ref"
             },
             "policy": {
               "type": "union",
+              "description": "PDSes must support all of the listed policies. Other space hosts may support only some of them, and any host may support policies beyond those listed.",
               "refs": [
-                "com.atproto.personalspace.policy#main",
-                "com.atproto.memberspace.policy#main",
-                "com.atproto.managedspace.policy#main"
-              ],
-              "description": "The space's current policy object. Open union; space policies other than the baseline set supply their own types."
+                "com.atproto.personalspace.policy",
+                "com.atproto.memberspace.policy",
+                "com.atproto.managedspace.policy"
+              ]
             }
           }
         }
       },
-      "errors": [{ "name": "SpaceNotFound" }]
+      "errors": [{ "name": "SpaceNotFound" }, { "name": "NotAuthorized" }]
     }
   }
 }

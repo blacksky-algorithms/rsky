@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Create a space with a given policy; the caller becomes the space authority. Requires auth with a covering manage=create grant, implemented by PDS.",
+      "description": "Create a new space, with the authenticated account as its authority. Requires auth, implemented by PDS.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -13,22 +13,21 @@
           "properties": {
             "spaceType": {
               "type": "string",
-              "format": "nsid",
-              "description": "The space type NSID, which resolves to a space type declaration."
+              "format": "nsid"
             },
             "skey": {
               "type": "string",
-              "maxLength": 512,
-              "description": "The space key. When omitted, generated per the space type declaration's recommended key type."
+              "format": "record-key",
+              "description": "Space key. Generated as a TID if not provided."
             },
             "policy": {
               "type": "union",
+              "description": "PDSes must support all of the listed policies. Other space hosts may support only some of them, and any host may support policies beyond those listed.",
               "refs": [
-                "com.atproto.personalspace.policy#main",
-                "com.atproto.memberspace.policy#main",
-                "com.atproto.managedspace.policy#main"
-              ],
-              "description": "The space's policy object. Open union; policies other than the baseline set may be supported by a PDS."
+                "com.atproto.personalspace.policy",
+                "com.atproto.memberspace.policy",
+                "com.atproto.managedspace.policy"
+              ]
             }
           }
         }
@@ -37,18 +36,22 @@
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": ["uri"],
+          "required": ["space"],
           "properties": {
-            "uri": {
+            "space": {
               "type": "string",
-              "description": "Permissioned space URI of the created space, in the form at://{authority}/space/{spaceType}/{skey}. Not a standard at-uri."
+              "format": "space-ref"
             }
           }
         }
       },
       "errors": [
-        { "name": "SpaceAlreadyExists" },
-        { "name": "UnsupportedPolicy" }
+        {
+          "name": "SpaceAlreadyExists"
+        },
+        {
+          "name": "UnsupportedPolicy"
+        }
       ]
     }
   }

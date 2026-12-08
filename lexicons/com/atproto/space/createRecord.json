@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Create a single new record in the caller's permissioned repo for a space. Requires auth, implemented by PDS.",
+      "description": "Create a single new record in a space repo. Requires auth, implemented by PDS.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -13,23 +13,19 @@
           "properties": {
             "space": {
               "type": "string",
-              "description": "Permissioned space URI, in the form at://{authority}/space/{spaceType}/{skey}. Not a standard at-uri."
+              "format": "space-ref"
             },
             "repo": {
               "type": "string",
-              "format": "did",
-              "description": "The DID of the repo to write to. Must be the authenticated account."
+              "format": "did"
             },
             "collection": {
               "type": "string",
-              "format": "nsid",
-              "description": "The NSID of the record collection."
+              "format": "nsid"
             },
             "rkey": {
               "type": "string",
-              "format": "record-key",
-              "description": "The Record Key.",
-              "maxLength": 512
+              "format": "record-key"
             },
             "validate": {
               "type": "boolean",
@@ -50,17 +46,27 @@
           "properties": {
             "uri": {
               "type": "string",
-              "description": "Permissioned record URI, in the form at://{authority}/space/{spaceType}/{skey}/{authorDid}/{collection}/{rkey}. Not a standard at-uri."
+              "format": "at-uri"
             },
-            "cid": { "type": "string", "format": "cid" },
-            "commit": {
-              "type": "ref",
-              "ref": "com.atproto.space.defs#commitMeta"
+            "cid": {
+              "type": "string",
+              "format": "cid"
+            },
+            "validationStatus": {
+              "type": "string",
+              "knownValues": ["valid", "unknown"]
             }
           }
         }
       },
-      "errors": [{ "name": "SpaceNotFound" }]
+      "errors": [
+        {
+          "name": "SpaceNotFound"
+        },
+        {
+          "name": "RecordAlreadyExists"
+        }
+      ]
     }
   }
 }

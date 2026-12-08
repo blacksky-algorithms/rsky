@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Replace a space's policy object wholesale. A policy with the same $type is a configuration change; a different $type migrates the space to a new policy and discards the previous policy's state (such as a memberspace member list). The updated policy is surfaced through com.atproto.space.getSpace. Requires auth with a covering manage=update grant, implemented by PDS.",
+      "description": "Replace the policy of a space. Changing to a different policy type discards state held by the previous policy, such as a member list. Requires auth as the space authority, implemented by PDS.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -13,23 +13,30 @@
           "properties": {
             "space": {
               "type": "string",
-              "description": "Permissioned space URI, in the form at://{authority}/space/{spaceType}/{skey}. Not a standard at-uri."
+              "format": "space-ref"
             },
             "policy": {
               "type": "union",
+              "description": "PDSes must support all of the listed policies. Other space hosts may support only some of them, and any host may support policies beyond those listed.",
               "refs": [
-                "com.atproto.personalspace.policy#main",
-                "com.atproto.memberspace.policy#main",
-                "com.atproto.managedspace.policy#main"
-              ],
-              "description": "The space's new policy object. Open union; policies other than the baseline set may be supported by a PDS."
+                "com.atproto.personalspace.policy",
+                "com.atproto.memberspace.policy",
+                "com.atproto.managedspace.policy"
+              ]
             }
           }
         }
       },
       "errors": [
-        { "name": "SpaceNotFound" },
-        { "name": "UnsupportedPolicy" }
+        {
+          "name": "SpaceNotFound"
+        },
+        {
+          "name": "NotAuthorized"
+        },
+        {
+          "name": "UnsupportedPolicy"
+        }
       ]
     }
   }

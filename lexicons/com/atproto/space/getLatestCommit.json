@@ -4,22 +4,18 @@
   "defs": {
     "main": {
       "type": "query",
-      "description": "Get the current signed commit for a permissioned repo. Requires a covering OAuth scope or a space credential; implemented by a repo host.",
+      "description": "Get the current commit of a space repo. Responses are authenticated with a MAC. Requires auth as the repo's account or with a space credential; implemented by PDS.",
       "parameters": {
         "type": "params",
-        "required": [
-          "space",
-          "repo"
-        ],
+        "required": ["space", "repo"],
         "properties": {
           "space": {
             "type": "string",
-            "description": "Permissioned space URI, in the form at://{authority}/space/{spaceType}/{skey}. Not a standard at-uri."
+            "format": "space-ref"
           },
           "repo": {
             "type": "string",
-            "format": "did",
-            "description": "The DID of the repo's author."
+            "format": "did"
           }
         }
       },
@@ -27,20 +23,34 @@
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": [
-            "commit"
-          ],
           "properties": {
             "commit": {
               "type": "ref",
-              "ref": "com.atproto.space.defs#signedCommit"
+              "ref": "com.atproto.space.defs#commit"
             }
-          }
+          },
+          "required": ["commit"]
         }
       },
       "errors": [
         {
+          "name": "InvalidSpaceMac",
+          "description": "The MAC requested in the Accept-Signature header is missing or invalid."
+        },
+        {
+          "name": "SpaceNotFound"
+        },
+        {
           "name": "RepoNotFound"
+        },
+        {
+          "name": "RepoTakendown"
+        },
+        {
+          "name": "RepoSuspended"
+        },
+        {
+          "name": "RepoDeactivated"
         }
       ]
     }

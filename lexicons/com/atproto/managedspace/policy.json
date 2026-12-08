@@ -4,16 +4,17 @@
   "defs": {
     "main": {
       "type": "object",
-      "description": "Policy for a space that defers each user access decision to an external managing app via com.atproto.managedspace.checkUserAccess.",
+      "description": "Space policy that delegates access decisions to an external app through checkAccess.",
       "required": ["managingApp"],
       "properties": {
         "managingApp": {
           "type": "string",
-          "description": "Service identifier (a DID with a service fragment) of the application that decides user access for this space."
+          "description": "The `did#serviceId` reference of the managing app."
         },
         "publishPolicy": {
           "type": "boolean",
-          "description": "Publish the policy to readers as a com.atproto.space.policy record in the authority's own repo in the space."
+          "default": false,
+          "description": "Publish the policy as a com.atproto.space.policy record in the space."
         }
       }
     }

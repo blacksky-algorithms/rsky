@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "record",
-      "description": "A published copy of a space's policy. Written into the space authority's own repo in the space when the policy sets publishPolicy. Direct writes of this record type are rejected: the PDS keeps the record in sync with the configured policy.",
+      "description": "A published copy of a space's policy. Only authoritative in the space authority's repo.",
       "key": "literal:self",
       "record": {
         "type": "object",
@@ -12,12 +12,12 @@
         "properties": {
           "policy": {
             "type": "union",
+            "description": "PDSes must support all of the listed policies. Other space hosts may support only some of them, and any host may support policies beyond those listed.",
             "refs": [
-              "com.atproto.personalspace.policy#main",
-              "com.atproto.memberspace.policy#main",
-              "com.atproto.managedspace.policy#main"
-            ],
-            "description": "The space's current policy object."
+              "com.atproto.personalspace.policy",
+              "com.atproto.memberspace.policy",
+              "com.atproto.managedspace.policy"
+            ]
           }
         }
       }

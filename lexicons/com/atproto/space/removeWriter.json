@@ -4,26 +4,32 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Remove an account from a space's writer set. A removed account can be re-added to the writer set later if they make an authorized write to the space. Requires auth with a covering manage=update grant, implemented by a space host.",
+      "description": "Remove an account from a space's writer set, as returned by listWriters. The removal is sent to registered syncers. The account is added back if it makes another authorized write to the space. Does nothing if the account is not in the writer set. Requires auth as the space authority, implemented by PDS.",
       "input": {
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": ["space", "did"],
+          "required": ["space", "repo"],
           "properties": {
             "space": {
               "type": "string",
-              "description": "Permissioned space URI, in the form at://{authority}/space/{spaceType}/{skey}. Not a standard at-uri."
+              "format": "space-ref"
             },
-            "did": {
+            "repo": {
               "type": "string",
-              "format": "did",
-              "description": "The DID of the writer to remove."
+              "format": "did"
             }
           }
         }
       },
-      "errors": [{ "name": "SpaceNotFound" }]
+      "errors": [
+        {
+          "name": "SpaceNotFound"
+        },
+        {
+          "name": "NotAuthorized"
+        }
+      ]
     }
   }
 }
