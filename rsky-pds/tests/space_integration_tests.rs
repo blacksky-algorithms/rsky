@@ -2998,6 +2998,110 @@ async fn inbound_notify_space_deleted_leaves_local_repos_readable() {
     assert_ne!(response.status(), Status::Ok);
 }
 
+/// Account migration (spec §Account migration) imports the repo first and
+/// copies the blobs afterwards, so on the new host a space record referencing
+/// a blob exists before that blob is uploaded. `uploadBlob` makes a blob
+/// permanent only when a record already references it, and it asks the public
+/// repo alone, so a blob only a space record references stays in temporary
+/// storage and `getBlob` answers `BlobNotFound`. The reference asks both
+/// (`hasRecordsForBlob` or `hasSpaceRecordsForBlob`).
+#[tokio::test]
+#[ignore = "bug: a blob only a space record references is never made permanent"]
+async fn a_blob_uploaded_after_its_space_record_becomes_readable() {
+    const PNG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 9, 9, 9, 9];
+    let s = setup().await;
+
+    // Source host: a blob, then a space record that references it.
+    let response = s
+        .client
+        .post("/xrpc/com.atproto.repo.uploadBlob")
+        .header(ContentType::PNG)
+        .header(bearer(&s.author_token))
+        .body(PNG.to_vec())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let body: Value = response.into_json().await.unwrap();
+    let blob = body["blob"].clone();
+    let blob_cid = blob["ref"]["$link"].as_str().unwrap().to_string();
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({
+            "space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION,
+            "rkey": "3kwithblob",
+            "record": {"$type": COLLECTION, "text": "with an image", "image": blob},
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, star) = get_bytes(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        &s.author_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    let (status, meta) = get_bytes(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.exportSpaceMeta?space={}", s.space),
+        &s.author_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+
+    // New host: the space, then the repo, then the blob — the spec's order.
+    let (_target_dir, target) = common::get_client().await;
+    let token = create_active_account(&target, AUTHOR_DID, "spcblobtarget").await;
+    let (status, body) = post_bytes(
+        &target,
+        "/xrpc/com.atproto.space.importSpaceMeta",
+        &token,
+        meta,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let (status, body) =
+        post_bytes(&target, "/xrpc/com.atproto.space.importRepo", &token, star).await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let response = target
+        .post("/xrpc/com.atproto.repo.uploadBlob")
+        .header(ContentType::PNG)
+        .header(bearer(&token))
+        .body(PNG.to_vec())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let body: Value = response.into_json().await.unwrap();
+    assert_eq!(body["blob"]["ref"]["$link"], blob_cid, "the same blob");
+
+    // The migrated record's image is readable on the new host.
+    let path = format!(
+        "/xrpc/com.atproto.space.getBlob?space={}&repo={AUTHOR_DID}&cid={blob_cid}",
+        s.space
+    );
+    let mut request = target.get(&path);
+    for header in auth_headers(&target, "GET", &path, &token) {
+        request = request.header(header);
+    }
+    let response = request.dispatch().await;
+    assert_eq!(
+        response.status(),
+        Status::Ok,
+        "the blob a migrated space record references must be readable"
+    );
+    assert_eq!(response.into_bytes().await.unwrap(), PNG.to_vec());
+}
+
 #[tokio::test]
 async fn blob_upload_and_space_get_blob() {
     let s = setup().await;
