@@ -833,7 +833,6 @@ fn signed_headers(
 /// not declare, that host can replay what it was sent to the authority by
 /// adding `?repo=<its own did>`.
 #[tokio::test]
-#[ignore = "bug: space-host routes take their audience from a repo query parameter"]
 async fn a_space_host_route_will_not_take_its_audience_from_the_query() {
     let s = setup().await;
     create_post(&s, "3kreplay", "hello").await;

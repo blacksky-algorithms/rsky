@@ -235,7 +235,19 @@ fn verify_signed_presentation(req: &Request<'_>, cnf_kid: &str, authority: &str)
         cnf_kid,
     )
     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    let expected = match req.query_value::<String>("repo") {
+    // Spec §Presenting a credential: the audience is the repo's account when
+    // syncing a repo and the space authority otherwise, "derived from the
+    // request". Replay against the same audience is allowed by design, so the
+    // audience must come from the route and never from the query alone: a
+    // member's repo host holds signatures audienced to that member, and would
+    // otherwise replay one here by adding `?repo=` to a route that takes none.
+    let route_takes_repo = req
+        .route()
+        .is_some_and(|route| route.uri.to_string().contains("<repo>"));
+    let expected = match req
+        .query_value::<String>("repo")
+        .filter(|_| route_takes_repo)
+    {
         Some(Ok(repo)) => repo,
         _ => authority.to_string(),
     };
