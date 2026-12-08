@@ -846,7 +846,6 @@ async fn an_expiry_notice_is_kept_until_the_syncer_takes_it() {
 /// Without it every lapsed registration is kept for ever, and
 /// `sync_registrations` loads all of them on every write.
 #[tokio::test]
-#[ignore = "bug: nothing drops a registration whose expiry notice was abandoned; the outbox cannot reach the store"]
 async fn a_lapsed_registration_goes_when_its_expiry_notice_is_abandoned() {
     use rsky_pds::notice_outbox::NoticeOutbox;
     let (_dir, client, token) = setup_with_token().await;

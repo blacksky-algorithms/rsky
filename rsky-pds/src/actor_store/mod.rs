@@ -344,6 +344,16 @@ pub struct ActorStore {
     notice_outbox: Option<crate::notice_outbox::NoticeOutbox>,
 }
 
+/// One actor's space tables, held for a write. The guards are released with
+/// it, so the actor's locks are held for exactly as long as the caller keeps
+/// this.
+pub struct SpaceTransaction {
+    pub space: SpaceStore,
+    _inflight: InflightGuard,
+    _file_lock: Option<FileLock>,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
 /// What identity work holds for its actor while it runs: the in-flight count
 /// a drain reads and the shared lock a drain waits on.
 pub struct MutationHold {
@@ -436,6 +446,13 @@ impl ActorStore {
     }
     pub fn with_notice_outbox(mut self, outbox: crate::notice_outbox::NoticeOutbox) -> Self {
         self.notice_outbox = Some(outbox);
+        self
+    }
+    /// The same stores, with no outbox to hand them. The outbox itself holds
+    /// one of these, to drop a registration it gave up on; without this the
+    /// two would hold each other.
+    pub fn without_notice_outbox(mut self) -> Self {
+        self.notice_outbox = None;
         self
     }
     pub fn with_read_only(mut self, read_only: bool) -> Self {
@@ -799,6 +816,31 @@ impl ActorStore {
             reader,
             keypair,
             lifecycle: self.lifecycle.clone(),
+            _inflight: inflight,
+            _file_lock: file_lock,
+            _guard: guard,
+        })
+    }
+
+    /// Holds one actor's space tables for a write, under the same admission,
+    /// lifecycle and lock checks as any other write, but without opening a
+    /// blobstore or loading the signing key. The host-wide notice outbox
+    /// writes through this when it drops a registration whose expiry notice
+    /// it gave up on: it has no blob to reach and no commit to sign.
+    pub async fn transact_space(&self, did: &str) -> Result<SpaceTransaction> {
+        self.admission.admit_mutation(did)?;
+        crate::lifecycle::assert_not_deleting(&self.tombstones, did)?;
+        let inflight = InflightGuard::new(did, &self.inflight);
+        let guard = self.did_lock(did).lock_owned().await;
+        let file_lock = match &self.lock_dir {
+            Some(lock_dir) => Some(lock_dir.shared(did).await?),
+            None => None,
+        };
+        self.admission.admit_mutation(did)?;
+        crate::lifecycle::assert_not_deleting(&self.tombstones, did)?;
+        let db = self.open_db(did, OpenMode::Write).await?;
+        Ok(SpaceTransaction {
+            space: SpaceStore::new(did.to_string(), db),
             _inflight: inflight,
             _file_lock: file_lock,
             _guard: guard,

@@ -8,13 +8,14 @@
 //! [`PASS_INTERVAL`]. It leaves the outbox when the syncer takes it (2xx),
 //! refuses it (a status not worth retrying), or 72 hours after it was kept.
 
+use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::delivery::is_transient;
 use crate::db::sqlite::Db;
 use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// Created by the first notice rather than at startup, as
@@ -45,6 +46,7 @@ pub const PASS_INTERVAL: Duration = Duration::from_secs(30);
 /// The most notices one pass attempts.
 const BATCH: i64 = 100;
 const NOTIFY_SPACE_UPDATE: &str = "com.atproto.space.notifySpaceUpdate";
+const REGISTRATION_EXPIRED: &str = "com.atproto.space.notifySpaceUpdate#registrationExpired";
 
 fn iso(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -71,6 +73,10 @@ pub struct NoticeOutbox {
     db: Db,
     /// Passes run one at a time, so a notice is never sent twice at once.
     pass: Arc<tokio::sync::Mutex<()>>,
+    /// The actor stores, so an abandoned expiry notice can drop the
+    /// registration it was for. Set once they exist, which is after this,
+    /// because they hold the outbox; shared by every clone.
+    stores: Arc<OnceLock<ActorStore>>,
 }
 
 impl NoticeOutbox {
@@ -78,7 +84,16 @@ impl NoticeOutbox {
         NoticeOutbox {
             db,
             pass: Arc::default(),
+            stores: Arc::default(),
         }
+    }
+
+    /// Hand the outbox the actor stores. `stores` must not itself hold an
+    /// outbox (see `ActorStore::without_notice_outbox`), or the two keep
+    /// each other alive. Called once, before the delivery passes start; a
+    /// second call is ignored.
+    pub fn attach_stores(&self, stores: ActorStore) {
+        let _ = self.stores.set(stores);
     }
 
     /// Keep `body` for `endpoint`'s `notifySpaceUpdate` until delivered,
@@ -172,11 +187,13 @@ impl NoticeOutbox {
                 Ok(status) if !is_transient(status) => {
                     tracing::warn!(endpoint = %notice.endpoint, status, "space notice refused");
                     self.remove(notice.id).await?;
+                    self.abandon(&notice).await;
                     pass.dropped += 1;
                 }
                 _ if iso(now) >= notice.give_up_at => {
                     tracing::warn!(endpoint = %notice.endpoint, "space notice undelivered after 72 hours");
                     self.remove(notice.id).await?;
+                    self.abandon(&notice).await;
                     pass.dropped += 1;
                 }
                 _ => {
@@ -203,6 +220,44 @@ impl NoticeOutbox {
         Ok(pass)
     }
 
+    /// Give up on a notice for good. A syncer that refuses its expiry
+    /// notice, or that never takes it, is unregistered — unless it has
+    /// renewed since, which `remove_lapsed_sync_registration` checks
+    /// (0016 beta, §Registering for notifications; the reference does the
+    /// same in `abandonSyncerNotice`). Every other notice leaves nothing
+    /// behind: a deleted space's registrations went with it.
+    ///
+    /// A fault here is logged, not raised: the notice is already out of the
+    /// outbox, and the registration is dropped again the next time one of
+    /// its space's notices is abandoned.
+    async fn abandon(&self, notice: &DueNotice) {
+        let Some(recipient) = expired_registration(&notice.endpoint, &notice.body) else {
+            return;
+        };
+        let Some(stores) = self.stores.get() else {
+            tracing::warn!(
+                space = %recipient.space,
+                "no actor stores to drop a registration with"
+            );
+            return;
+        };
+        let drop = async {
+            let held = stores.transact_space(&recipient.authority).await?;
+            held.space
+                .remove_lapsed_sync_registration(
+                    &recipient.space,
+                    &recipient.endpoint,
+                    &recipient.token,
+                    &iso(Utc::now()),
+                )
+                .await
+        };
+        if let Err(error) = drop.await {
+            tracing::warn!(%error, space = %recipient.space, endpoint = %recipient.endpoint,
+                "could not drop the registration of an abandoned expiry notice");
+        }
+    }
+
     async fn remove(&self, id: i64) -> Result<()> {
         self.db
             .run(move |conn| {
@@ -225,6 +280,36 @@ fn has_table(conn: &rusqlite::Connection) -> Result<bool> {
         )
         .optional()?
         .is_some())
+}
+
+/// The registration an expiry notice was for, named the way the store holds
+/// it. `None` for any other notice.
+struct ExpiredRegistration {
+    /// The DID whose store holds the registration: the space's authority.
+    authority: String,
+    /// The space, in the `at://` form the registration is keyed by, whichever
+    /// form the notice carried.
+    space: String,
+    endpoint: String,
+    token: String,
+}
+
+fn expired_registration(endpoint: &str, body: &str) -> Option<ExpiredRegistration> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    if body["update"]["$type"].as_str()? != REGISTRATION_EXPIRED {
+        return None;
+    }
+    let space = rsky_space::space_id::SpaceId::parse(body["space"].as_str()?).ok()?;
+    // A space ref may name its authority by handle; only a DID has a store.
+    if !space.authority.starts_with("did:") {
+        return None;
+    }
+    Some(ExpiredRegistration {
+        authority: space.authority.clone(),
+        space: space.uri(),
+        endpoint: endpoint.to_string(),
+        token: body["token"].as_str()?.to_string(),
+    })
 }
 
 /// Run a delivery pass every `interval`, for the life of the process.

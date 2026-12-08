@@ -585,9 +585,6 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
 
     let background_queue = BackgroundQueue::default();
     let notice_outbox = notice_outbox::NoticeOutbox::new(account_db.clone());
-    if !read_only {
-        notice_outbox::spawn_passes(notice_outbox.clone(), notice_outbox::PASS_INTERVAL);
-    }
     let account_manager = AccountManager::new(account_db);
     let branding = ui::branding::Branding::from_env(&cfg.service.hostname)
         .expect("the branding environment must parse");
@@ -734,6 +731,15 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .with_lock_dir(lock_dir)
         .with_read_only(read_only)
         .with_notice_outbox(notice_outbox.clone());
+    // The outbox needs the stores to drop a registration whose expiry notice
+    // it gave up on, and the stores hold the outbox, so it is handed them
+    // here rather than at its construction — without an outbox of their own,
+    // so the two do not keep each other alive. The delivery passes start
+    // after this, so none runs without them.
+    notice_outbox.attach_stores(actor_store.clone().without_notice_outbox());
+    if !read_only {
+        notice_outbox::spawn_passes(notice_outbox.clone(), notice_outbox::PASS_INTERVAL);
+    }
     let shared_oauth_provider = oauth::SharedOAuthProvider::new(
         account_manager::oauth_store::PdsOAuthStore::new(
             account_manager.db.clone(),
