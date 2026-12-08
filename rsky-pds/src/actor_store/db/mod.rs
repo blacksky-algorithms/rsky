@@ -366,6 +366,85 @@ pub struct AccountPref {
 mod tests {
     use super::*;
 
+    /// Migration 008 gives every existing writer a `space_rev`, taking its
+    /// repo `rev` because that is also a TID. Earlier versions accepted any
+    /// string as a rev, so some are not: `TID::new` checks only the length.
+    ///
+    /// A writer update takes the next revision after `MAX(space_rev)` through
+    /// `TID::next_str`, which reaches `Ticker::next` and `prev.timestamp()` —
+    /// an unwrap into the base32-sortable alphabet. A 13-character rev outside
+    /// it panics there, so copying one forward arms the next update.
+    #[tokio::test]
+    #[ignore = "bug: migration 008 copies a rev that is not a TID into space_rev"]
+    async fn migration_008_leaves_a_rev_that_is_not_a_tid_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+
+        // Migrate to 007, insert the rows, then let 008 run over them.
+        let db = crate::db::sqlite::Db::open(&path).unwrap();
+        let upto_008 = ACTOR_DB_MIGRATIONS
+            .iter()
+            .position(|m| m.name == "008")
+            .expect("008 is in the set");
+        let through_007 = MigrationSet {
+            shared: ACTOR_DB_MIGRATION_SET.shared,
+            local: &ACTOR_DB_MIGRATIONS[1..upto_008],
+            legacy: None,
+        };
+        migrate_to_latest(&db, through_007).await.unwrap();
+        db.run(|conn| {
+            for (did, rev) in [
+                ("did:plc:good", "3kqcb45gzpk2c"),  // a TID
+                ("did:plc:upper", "AAAAAAAAAAAAA"), // 13 chars, not the alphabet
+                ("did:plc:short", "legacy"),        // not 13 chars either
+            ] {
+                conn.execute(
+                    "INSERT INTO space_writer (space_uri, did, rev, hash) \
+                     VALUES ('at://space', ?1, ?2, '')",
+                    rusqlite::params![did, rev],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        migrate_to_latest(&db, ACTOR_DB_MIGRATION_SET)
+            .await
+            .unwrap();
+
+        let revs: Vec<(String, String)> = db
+            .run(|conn| {
+                let mut stmt =
+                    conn.prepare("SELECT did, space_rev FROM space_writer ORDER BY did")?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, rusqlite::Error>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap();
+
+        for (did, space_rev) in &revs {
+            if space_rev.is_empty() {
+                continue;
+            }
+            assert!(
+                rsky_syntax::tid::is_valid_tid(space_rev.as_str()),
+                "{did} carried a space_rev that is not a TID: {space_rev:?}"
+            );
+        }
+        assert_eq!(
+            revs.iter()
+                .find(|(did, _)| did == "did:plc:good")
+                .map(|(_, rev)| rev.as_str()),
+            Some("3kqcb45gzpk2c"),
+            "a writer whose rev is a TID still carries it: {revs:?}"
+        );
+    }
+
     #[tokio::test]
     async fn migrates_actor_db_schema() {
         let dir = tempfile::tempdir().unwrap();
