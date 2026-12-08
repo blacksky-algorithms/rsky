@@ -92,16 +92,6 @@ fn is_base32_lower(b: u8) -> bool {
 /// and AT Protocol method-specific rules.
 pub fn ensure_valid_atproto_did(did: &str) -> Result<(), InvalidDidError> {
     ensure_valid_did(did)?;
-    let lower = did.to_ascii_lowercase();
-    if lower.contains("%2f")
-        || lower.contains("%3f")
-        || lower.contains("%23")
-        || lower.contains("%5c")
-    {
-        return Err(InvalidDidError(
-            "DID must not contain percent-encoded URL delimiters".into(),
-        ));
-    }
     if let Some(id) = did.strip_prefix(DID_PLC_PREFIX) {
         if id.len() != DID_PLC_ID_LEN || !id.bytes().all(is_base32_lower) {
             return Err(InvalidDidError(
