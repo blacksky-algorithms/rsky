@@ -23,6 +23,98 @@ location can also be overridden individually (see below).
 Blobs are stored either on local disk (`PDS_BLOBSTORE_DISK_LOCATION`) or in S3
 (`PDS_BLOBSTORE_S3_BUCKET`); setting both is an error.
 
+### Migrations
+
+Each database carries two schema ledgers: `kysely_migration` for the
+migrations shared with the reference TypeScript PDS, and `migrations` for
+rsky's own additions. Both are applied when a database is first opened for
+writing. A store opened for reading is never migrated (see Read-only mode),
+and a ledger naming a migration this binary does not know is refused rather
+than ignored.
+
+That last rule makes an upgrade one-way. **1.16.0 adds actor-store migrations
+`006` to `009`** — `$type`-tagged JSON space policies, per-member `read` and
+`write`, the revoked-credential table, the sequenced writer set, and removal
+markers — which 1.15.3 has never heard of. Once 1.16.0 has written to an
+account's store, 1.15.3 refuses to open it:
+
+```
+unknown migrations migration previously applied: 006
+```
+
+Nothing else changes: `account.sqlite`, `sequencer.sqlite`, `did_cache.sqlite`
+and the rsky control journals are untouched by this upgrade, and only the
+actor stores of accounts that have been written to carry the new ledger rows.
+
+Back up `{data}/actors/` before upgrading if going back has to stay possible.
+Restoring that backup is the only way back that loses nothing.
+
+#### Going back to 1.15.3 without a backup
+
+An actor store can be taken back by hand. Stop the server first — the store
+must have no writer — and run this against each
+`{data}/actors/<shard>/<did>/store.sqlite` that 1.16.0 has written to:
+
+```sql
+-- Space policies become the scalars 1.15.3 reads, in the columns it reads
+-- them from. A personal space has no scalar form; it becomes a member list,
+-- which (with no members) means the same thing: only the authority writes.
+UPDATE space_def SET
+    managing_app    = COALESCE(managing_app, json_extract(policy, '$.managingApp')),
+    allowed_clients = COALESCE(allowed_clients, json_extract(policy, '$.allowedApps')),
+    app_access      = CASE
+        WHEN json_extract(policy, '$.allowedApps') IS NOT NULL OR allowed_clients IS NOT NULL
+        THEN 'allow-list' ELSE app_access END
+WHERE json_valid(policy);
+
+UPDATE space_def SET policy = CASE
+    WHEN json_extract(policy, '$."$type"') = 'com.atproto.managedspace.policy'
+        THEN 'managing-app'
+    WHEN json_extract(policy, '$.publicRead') = 1 AND json_extract(policy, '$.publicWrite') = 1
+        THEN 'public'
+    ELSE 'member-list' END
+WHERE json_valid(policy);
+
+-- A writer removed since the upgrade is marked, not deleted. The old schema
+-- has no mark, so the row has to go; left behind, the writer would be live.
+DELETE FROM space_writer WHERE removed = 1;
+
+-- Optional. Without per-member flags, a member that could only read can write
+-- again. Uncomment to drop those members instead of promoting them.
+-- DELETE FROM space_member WHERE write = 0;
+
+ALTER TABLE space_member DROP COLUMN read;
+ALTER TABLE space_member DROP COLUMN write;
+DROP TABLE space_revoked;
+DROP INDEX space_writer_space_rev_idx;
+ALTER TABLE space_writer DROP COLUMN space_rev;
+ALTER TABLE space_writer DROP COLUMN removed;
+
+DELETE FROM migrations WHERE name IN ('006', '007', '008', '009');
+```
+
+Take the store back and then forward again and the allow-list, the policies
+and the live writers survive the round trip; these do not:
+
+- **Per-member `read`/`write`.** A member that could only read becomes able to
+  write, unless the optional `DELETE` above is used. Check each space's
+  members before downgrading a store that has any.
+- **Revoked space credentials.** A revoked `jti` is forgotten, so a credential
+  revoked in the last hour is honoured again until it expires. Credentials
+  live 60 minutes at most, so waiting an hour after the last revocation
+  removes this.
+- **Writer revisions and removals.** Every writer's `space_rev` is lost, so a
+  syncer that pages the writer set sees it reordered, and a writer removed
+  since the upgrade is dropped rather than reported as removed — a syncer that
+  missed the removal will not learn of it. Removed writers are also gone from
+  `listWriters` if the store is upgraded again.
+
+The test
+`actor_store::db::tests::the_documented_downgrade_takes_a_store_back_to_1_15_3`
+runs the SQL above, read out of this file, so these steps cannot drift from
+what the code does.
+
+
 ## Running
 
 ```bash

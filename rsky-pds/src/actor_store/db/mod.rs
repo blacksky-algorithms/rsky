@@ -544,7 +544,6 @@ mod tests {
     /// needs the way back written down, and needs it to be right — so the
     /// README's steps are run here rather than only read.
     #[tokio::test]
-    #[ignore = "bug: the way back to 1.15.3 is written down nowhere; the steps exist only in a test helper"]
     async fn the_documented_downgrade_takes_a_store_back_to_1_15_3() {
         let dir = tempfile::tempdir().unwrap();
         let db = get_migrated_db(dir.path().join("store.sqlite"))
