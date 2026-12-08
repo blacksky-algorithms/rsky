@@ -836,6 +836,56 @@ async fn an_expiry_notice_is_kept_until_the_syncer_takes_it() {
     assert_eq!(updates[0]["token"], "lapsed");
 }
 
+/// A lapsed registration is told once that it expired and then kept forever:
+/// nothing deletes its row, and `sync_registrations` loads every row on every
+/// write, so a space accumulates them. The reference unregisters a syncer once
+/// its expiry notice has been dealt with, unless it has renewed since.
+#[tokio::test]
+#[ignore = "bug: a lapsed registration is never removed"]
+async fn a_lapsed_registration_is_removed_after_its_expiry_notice() {
+    let (_dir, client, token) = setup_with_token().await;
+    let server = syncer_answering(200).await;
+    let space = format!("at://{DID}/space/{SPACE_TYPE}/main");
+    let registrations = || async {
+        let store = client
+            .rocket()
+            .state::<rsky_pds::actor_store::ActorStore>()
+            .unwrap()
+            .read(
+                DID.to_string(),
+                client
+                    .rocket()
+                    .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+                    .unwrap()
+                    .blobstore(DID.to_string()),
+            )
+            .await
+            .unwrap();
+        store.space.sync_registrations(&space).await.unwrap()
+    };
+
+    put_registration(&client, &server.uri(), "lapsed", "2000-01-01T00:00:00.000Z").await;
+    // One that has not lapsed, which must survive.
+    put_registration(&client, &server.uri(), "live", "2999-01-01T00:00:00.000Z").await;
+    assert_eq!(registrations().await.len(), 2);
+
+    // The first write sends the expiry notice.
+    create_post(&client, &token, "3klapse1").await;
+    first_attempt(&server).await;
+
+    // The second finds it already notified, and should drop it rather than
+    // carry it for every write after.
+    create_post(&client, &token, "3klapse2").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let left = registrations().await;
+    assert_eq!(
+        left.iter().map(|r| r.token.as_str()).collect::<Vec<_>>(),
+        vec!["live"],
+        "the lapsed registration must be gone and the live one kept: {left:?}"
+    );
+}
+
 /// A notice the syncer refuses outright (a 4xx) is dropped at once; one it
 /// still cannot take after 72 hours is dropped then.
 #[tokio::test]
