@@ -264,6 +264,29 @@ mod tests {
         .unwrap()
     }
 
+    /// Spec §Space credential: the header's `kid` MUST be `#atproto`, and the
+    /// reference refuses any other ("wrong token kid", `BadJwt`, in
+    /// `verifySpaceToken`). The PDS already signs with the account's
+    /// `#atproto` repo key, so only the name was wrong.
+    #[test]
+    #[ignore = "bug: credentials name the signing key #atproto_space, which the reference refuses"]
+    fn a_credential_names_the_atproto_key() {
+        let auth = authority();
+        let jwt = auth
+            .mint_credential(1000, "jti-kid".to_string(), &Confirmation::jkt("test-jkt"))
+            .unwrap();
+        let header = jwt.split('.').next().expect("a jwt header");
+        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(header)
+            .expect("the header is base64url");
+        let header: serde_json::Value =
+            serde_json::from_slice(&decoded).expect("the header is json");
+        assert_eq!(
+            header["kid"], "#atproto",
+            "the spec says the credential's kid MUST be #atproto: {header}"
+        );
+    }
+
     #[test]
     fn mint_credential_is_verifiable() {
         let auth = authority();
