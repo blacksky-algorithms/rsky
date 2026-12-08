@@ -822,6 +822,73 @@ fn signed_headers(
     ]
 }
 
+/// Spec §Presenting a credential: the audience is "the audience DID derived
+/// from the request" — the repo's account when syncing a repo, the space
+/// authority when the request is against the space host. Replay against the
+/// same audience is allowed by design, so the audience must come from the
+/// route and never from something the caller supplies.
+///
+/// A member's repo host sees signatures audienced to that member. If a
+/// space-host route takes its audience from a `repo` query parameter it does
+/// not declare, that host can replay what it was sent to the authority by
+/// adding `?repo=<its own did>`.
+#[tokio::test]
+#[ignore = "bug: space-host routes take their audience from a repo query parameter"]
+async fn a_space_host_route_will_not_take_its_audience_from_the_query() {
+    let s = setup().await;
+    create_post(&s, "3kreplay", "hello").await;
+    let key = p256::ecdsa::SigningKey::from_slice(&[0x33; 32]).unwrap();
+    let (status, body) = post_unauthenticated(
+        &s.client,
+        "/xrpc/com.atproto.space.getSpaceCredential",
+        json!({ "space": s.space, "credentialKey": p256_did_key(0x33), "delegationToken": fresh_delegation(&s).await }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let credential = body["credential"].as_str().unwrap().to_string();
+
+    // What a member's repo host legitimately receives: audienced to the member.
+    let captured = signed_headers(&credential, MEMBER_DID, &key);
+
+    // None of these routes takes a `repo`, so the authority is the only
+    // audience any of them can have. Replayed with `?repo=`, each must refuse.
+    for path in [
+        format!(
+            "/xrpc/com.atproto.space.listWriters?space={}&repo={MEMBER_DID}",
+            s.space
+        ),
+        format!(
+            "/xrpc/com.atproto.space.listRepos?space={}&repo={MEMBER_DID}",
+            s.space
+        ),
+        format!(
+            "/xrpc/com.atproto.space.getSpace?space={}&repo={MEMBER_DID}",
+            s.space
+        ),
+        format!(
+            "/xrpc/com.atproto.space.exportSpaceMeta?space={}&repo={MEMBER_DID}",
+            s.space
+        ),
+    ] {
+        let (status, body) = get_with_headers(&s.client, &path, captured.clone()).await;
+        assert_ne!(
+            status,
+            Status::Ok,
+            "{path} accepted a signature audienced to {MEMBER_DID}: {body}"
+        );
+    }
+
+    // The same routes still work when signed for the authority.
+    let path = format!("/xrpc/com.atproto.space.listRepos?space={}", s.space);
+    let (status, body) = get_with_headers(
+        &s.client,
+        &path,
+        signed_headers(&credential, AUTHOR_DID, &key),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+}
+
 #[tokio::test]
 async fn signed_credential_presentation() {
     let s = setup().await;
