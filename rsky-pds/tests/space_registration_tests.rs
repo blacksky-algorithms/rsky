@@ -836,54 +836,77 @@ async fn an_expiry_notice_is_kept_until_the_syncer_takes_it() {
     assert_eq!(updates[0]["token"], "lapsed");
 }
 
-/// A lapsed registration is told once that it expired and then kept forever:
-/// nothing deletes its row, and `sync_registrations` loads every row on every
-/// write, so a space accumulates them. The reference unregisters a syncer once
-/// its expiry notice has been dealt with, unless it has renewed since.
+/// A lapsed registration exists to carry one expiry notice; after that it is
+/// sent nothing but a deletion notice until it is renewed. So it is dropped
+/// when that notice is **abandoned** — refused outright, or still undelivered
+/// after the 72-hour window — and kept when the syncer takes it, which is why
+/// a lapsed syncer still hears of the space's deletion. The reference does
+/// exactly this in `abandonSyncerNotice`, and only for an expiry notice.
+///
+/// Without it every lapsed registration is kept for ever, and
+/// `sync_registrations` loads all of them on every write.
 #[tokio::test]
-#[ignore = "bug: a lapsed registration is removed only when its expiry notice is abandoned, which is not wired up"]
-async fn a_lapsed_registration_is_removed_after_its_expiry_notice() {
+#[ignore = "bug: nothing drops a registration whose expiry notice was abandoned; the outbox cannot reach the store"]
+async fn a_lapsed_registration_goes_when_its_expiry_notice_is_abandoned() {
+    use rsky_pds::notice_outbox::NoticeOutbox;
     let (_dir, client, token) = setup_with_token().await;
-    let server = syncer_answering(200).await;
-    let space = format!("at://{DID}/space/{SPACE_TYPE}/main");
-    let registrations = || async {
-        let store = client
-            .rocket()
-            .state::<rsky_pds::actor_store::ActorStore>()
-            .unwrap()
-            .read(
-                DID.to_string(),
-                client
-                    .rocket()
-                    .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
-                    .unwrap()
-                    .blobstore(DID.to_string()),
-            )
-            .await
-            .unwrap();
-        store.space.sync_registrations(&space).await.unwrap()
-    };
+    let outbox = client.rocket().state::<NoticeOutbox>().unwrap();
+    let lapsed = "2000-01-01T00:00:00.000Z";
 
-    put_registration(&client, &server.uri(), "lapsed", "2000-01-01T00:00:00.000Z").await;
-    // One that has not lapsed, which must survive.
-    put_registration(&client, &server.uri(), "live", "2999-01-01T00:00:00.000Z").await;
-    assert_eq!(registrations().await.len(), 2);
+    let refusing = syncer_answering(400).await;
+    let failing = syncer_answering(503).await;
+    let taking = syncer_answering(200).await;
+    let current = syncer_answering(200).await;
+    put_registration(&client, &refusing.uri(), "refused", lapsed).await;
+    put_registration(&client, &failing.uri(), "failing", lapsed).await;
+    put_registration(&client, &taking.uri(), "taken", lapsed).await;
+    put_registration(&client, &current.uri(), "live", "2999-01-01T00:00:00.000Z").await;
 
-    // The first write sends the expiry notice.
-    create_post(&client, &token, "3klapse1").await;
-    first_attempt(&server).await;
+    // One write sends each lapsed registration its expiry notice.
+    create_post(&client, &token, "3klapsed1").await;
+    for server in [&refusing, &failing, &taking, &current] {
+        first_attempt(server).await;
+    }
 
-    // The second finds it already notified, and should drop it rather than
-    // carry it for every write after.
-    create_post(&client, &token, "3klapse2").await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-
-    let left = registrations().await;
-    assert_eq!(
-        left.iter().map(|r| r.token.as_str()).collect::<Vec<_>>(),
-        vec!["live"],
-        "the lapsed registration must be gone and the live one kept: {left:?}"
+    let left = tokens(&client).await;
+    assert!(
+        !left.contains(&"refused".to_string()),
+        "a refused expiry notice is abandoned at once, so its registration goes: {left:?}"
     );
+    assert!(
+        left.contains(&"taken".to_string()),
+        "a delivered expiry notice is not an abandonment: the registration stays, \
+         so the space's deletion still reaches it: {left:?}"
+    );
+    assert!(
+        left.contains(&"failing".to_string()),
+        "a notice still being retried is not abandoned yet: {left:?}"
+    );
+    assert!(left.contains(&"live".to_string()), "{left:?}");
+
+    // Past the window, the undelivered one is abandoned too.
+    let pass = outbox
+        .deliver_due(chrono::Utc::now() + chrono::Duration::hours(73))
+        .await
+        .unwrap();
+    assert_eq!(pass.dropped, 1, "{pass:?}");
+
+    let mut left = tokens(&client).await;
+    left.sort();
+    assert_eq!(
+        left,
+        vec!["live".to_string(), "taken".to_string()],
+        "only the renewed and the reachable keep their registrations"
+    );
+}
+
+/// The tokens of the registrations the authority still holds for the space.
+async fn tokens(client: &Client) -> Vec<String> {
+    registrations(client)
+        .await
+        .into_iter()
+        .map(|(_, token)| token)
+        .collect()
 }
 
 /// A notice the syncer refuses outright (a 4xx) is dropped at once; one it
