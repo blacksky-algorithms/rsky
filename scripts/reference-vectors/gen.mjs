@@ -4,7 +4,10 @@ import { writeFile, mkdir } from 'node:fs/promises'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CID } from 'multiformats/cid'
+import { Secp256k1Keypair } from '@atproto/crypto'
 import {
+  createSpaceCredential,
+  SPACE_CREDENTIAL_TYP,
   writeSpaceMetaStar,
   writeRepoStar,
   serializeRecord,
@@ -115,12 +118,31 @@ vectors.push({
   ),
 })
 
+// 4. A space credential the reference minted. Its header is what a reference
+//    host checks before anything else — `verifySpaceToken` refuses a `kid`
+//    that is not `#atproto` outright — so the header alone pins what a
+//    credential rsky issues has to look like. The signature is over a fixed
+//    key, but the key is random per run, so only the header is compared.
+const authorityKey = await Secp256k1Keypair.create({ exportable: true })
+const credential = await createSpaceCredential({
+  iss: AUTHORITY,
+  sub: SPACE,
+  keyId: 'did:key:zDnaema1Vz8nAjXKCQWJt7hmHezrs8Kc8Qq67ueiqV6MjXfS7',
+  keypair: authorityKey,
+})
+const credentialHeader = JSON.parse(
+  Buffer.from(credential.split('.')[0], 'base64url').toString('utf8'),
+)
+console.log('credential header:', JSON.stringify(credentialHeader))
+
 await mkdir(OUT, { recursive: true })
 const manifest = {
   written_by: { '@atproto/space': '0.1.1', '@atproto/star': '0.1.1' },
   space_meta_version: SPACE_META_VERSION,
   commit_version: COMMIT_VERSION,
   space: SPACE,
+  credential_typ: SPACE_CREDENTIAL_TYP,
+  credential_header: credentialHeader,
   vectors: {},
 }
 for (const v of vectors) {

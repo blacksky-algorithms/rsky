@@ -6,6 +6,12 @@
   "space_meta_version": 1,
   "commit_version": 1,
   "space": "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.forum/general",
+  "credential_typ": "atproto-space-credential+jwt",
+  "credential_header": {
+    "alg": "ES256K",
+    "typ": "atproto-space-credential+jwt",
+    "kid": "#atproto"
+  },
   "vectors": {
     "space-meta.star": {
       "holds": "policy, two memberspace members and two writers, each section in key order; supplied to the writer out of order",

@@ -270,6 +270,40 @@ mod tests {
     /// reference refuses any other ("wrong token kid", `BadJwt`, in
     /// `verifySpaceToken`). The PDS already signs with the account's
     /// `#atproto` repo key, so only the name was wrong.
+    /// The header of a credential the reference minted, from the vectors in
+    /// `rsky-space/tests/fixtures`. A reference host checks this before
+    /// anything else — `verifySpaceToken` refuses a `kid` that is not
+    /// `#atproto` outright — so a credential whose header differs is refused
+    /// whatever else is right about it.
+    ///
+    /// Read from the manifest rather than copied, so regenerating the vectors
+    /// moves both together.
+    #[test]
+    fn a_credential_s_header_matches_the_reference_s() {
+        const MANIFEST: &str =
+            include_str!("../../rsky-space/tests/fixtures/reference-0.1.1/manifest.json");
+        let manifest: serde_json::Value =
+            serde_json::from_str(MANIFEST).expect("the manifest is json");
+        let reference = &manifest["credential_header"];
+
+        let auth = authority();
+        let jwt = auth
+            .mint_credential(1000, "jti-header".to_string(), &Confirmation::jkt("jkt"))
+            .unwrap();
+        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(jwt.split('.').next().expect("a jwt header"))
+            .expect("the header is base64url");
+        let ours: serde_json::Value = serde_json::from_slice(&decoded).expect("the header is json");
+
+        for field in ["typ", "alg", "kid"] {
+            assert_eq!(
+                ours[field], reference[field],
+                "credential header {field} differs from the reference: \
+                 ours {ours}, reference {reference}"
+            );
+        }
+    }
+
     #[test]
     fn a_credential_names_the_atproto_key() {
         let auth = authority();
