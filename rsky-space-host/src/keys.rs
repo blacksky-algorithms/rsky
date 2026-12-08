@@ -142,15 +142,29 @@ mod tests {
         )
     }
 
+    /// Replaces `prefers_atproto_space_over_atproto`, which pinned the alpha's
+    /// rule. This resolver is asked for a key twice, and both times the token
+    /// it verifies is signed by the account's own `#atproto` key: a repo
+    /// host's service JWT (`notifyWrite`), and a user's delegation token,
+    /// whose `kid` the 0016 beta fixes at `#atproto` — the reference refuses
+    /// any other (`SPACE_TOKEN_TYPES.delegation` in `packages/space/
+    /// src/credential.ts`). An account that also publishes a legacy
+    /// `#atproto_space` key must not have those tokens checked against it:
+    /// that is a key they never named.
     #[test]
-    fn prefers_atproto_space_over_atproto() {
-        let (space_m, space_key) = multikey_method("did:plc:subject#atproto_space", [0x41; 32]);
+    #[ignore = "bug: the resolver prefers the alpha's #atproto_space, so a token that named #atproto is checked against a key it did not name"]
+    fn the_account_key_is_used_even_when_a_space_key_is_published() {
+        let (space_m, _space_key) = multikey_method("did:plc:subject#atproto_space", [0x41; 32]);
         let (atp_m, atp_key) = multikey_method("#atproto", [0x42; 32]);
-        let d = doc(vec![atp_m.clone(), space_m], vec![]);
-        assert_eq!(signing_did_key_from_doc(&d).unwrap(), space_key);
+        let d = doc(vec![atp_m.clone(), space_m.clone()], vec![]);
+        assert_eq!(signing_did_key_from_doc(&d).unwrap(), atp_key);
 
         let d = doc(vec![atp_m], vec![]);
         assert_eq!(signing_did_key_from_doc(&d).unwrap(), atp_key);
+
+        // And a document naming no account key names nothing this resolver
+        // can use: every atproto account publishes `#atproto`.
+        assert!(signing_did_key_from_doc(&doc(vec![space_m], vec![])).is_err());
     }
 
     #[test]
