@@ -451,6 +451,54 @@ mod tests {
         assert!(verify_credential_use(&request(&both), &did_key(&key)).is_err());
     }
 
+    /// Spec §Presenting a credential: "If an `alg` parameter is present, it
+    /// MUST be `ecdsa-p256-sha256`." The reference refuses any other
+    /// (`http-signature.ts`: "signature algorithm must be ..."), so a request
+    /// it rejects is accepted here.
+    #[test]
+    #[ignore = "bug: a signature's alg parameter is never checked"]
+    fn a_signature_naming_another_algorithm_is_refused() {
+        let key = signing_key(1);
+        let kid = did_key(&key);
+        for alg in ["ed25519", "rsa-pss-sha512", "ecdsa-p384-sha384"] {
+            let params = format!(
+                "(\"authorization\" \"atproto-space-audience\");tag=\"atproto-space-credential\";alg=\"{alg}\""
+            );
+            let base = signature_base(&format!("{AUTH_SCHEME} {CREDENTIAL}"), AUDIENCE, &params);
+            let signature: Signature = key.sign(&base);
+            let headers = CredentialHeaders {
+                authorization: format!("{AUTH_SCHEME} {CREDENTIAL}"),
+                audience: AUDIENCE.to_string(),
+                signature_input: format!("sig={params}"),
+                signature: format!("sig=:{}:", STANDARD.encode(signature.to_bytes())),
+            };
+            assert!(
+                verify_credential_use(&request(&headers), &kid).is_err(),
+                "alg {alg} must be refused"
+            );
+        }
+    }
+
+    /// An absent `alg` is still fine: the spec only constrains it when present,
+    /// and `sign_credential_use` does not emit one.
+    #[test]
+    fn a_signature_naming_the_right_algorithm_is_accepted() {
+        let key = signing_key(1);
+        let kid = did_key(&key);
+        let params = format!(
+            "(\"authorization\" \"atproto-space-audience\");tag=\"atproto-space-credential\";alg=\"{SIGNATURE_ALG}\";created=1"
+        );
+        let base = signature_base(&format!("{AUTH_SCHEME} {CREDENTIAL}"), AUDIENCE, &params);
+        let signature: Signature = key.sign(&base);
+        let headers = CredentialHeaders {
+            authorization: format!("{AUTH_SCHEME} {CREDENTIAL}"),
+            audience: AUDIENCE.to_string(),
+            signature_input: format!("sig={params}"),
+            signature: format!("sig=:{}:", STANDARD.encode(signature.to_bytes())),
+        };
+        verify_credential_use(&request(&headers), &kid).expect("the declared algorithm verifies");
+    }
+
     /// "Any other signature parameters are ignored", an `alg` among them.
     #[test]
     fn other_signature_parameters_are_ignored() {
