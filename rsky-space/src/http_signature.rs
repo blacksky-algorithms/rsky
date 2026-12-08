@@ -182,6 +182,18 @@ pub fn verify_credential_use(request: &SignedRequest<'_>, cnf_kid: &str) -> Resu
         Some(BareItem::String(keyid)) if keyid.as_str() == cnf_kid => {}
         Some(_) => return Err(refused("keyid does not match the credential's cnf.kid")),
     }
+    // Spec §Presenting a credential: "If an `alg` parameter is present, it
+    // MUST be `ecdsa-p256-sha256`." Absent is fine, and we do not emit one.
+    match input.params.get("alg") {
+        None => {}
+        Some(BareItem::String(alg)) if alg.as_str() == SIGNATURE_ALG => {}
+        Some(_) => {
+            return Err(refused(concat!(
+                "signature algorithm must be ",
+                "ecdsa-p256-sha256"
+            )))
+        }
+    }
 
     if signature.len() != SIGNATURE_LEN {
         return Err(refused("signature must be 64 bytes"));
@@ -456,7 +468,6 @@ mod tests {
     /// (`http-signature.ts`: "signature algorithm must be ..."), so a request
     /// it rejects is accepted here.
     #[test]
-    #[ignore = "bug: a signature's alg parameter is never checked"]
     fn a_signature_naming_another_algorithm_is_refused() {
         let key = signing_key(1);
         let kid = did_key(&key);
@@ -499,13 +510,14 @@ mod tests {
         verify_credential_use(&request(&headers), &kid).expect("the declared algorithm verifies");
     }
 
-    /// "Any other signature parameters are ignored", an `alg` among them.
+    /// Other signature parameters are ignored. Not `alg`, which the spec
+    /// constrains when it is present; `created` stands for the rest.
     #[test]
     fn other_signature_parameters_are_ignored() {
         let key = signing_key(1);
         let kid = did_key(&key);
         let params =
-            "(\"authorization\" \"atproto-space-audience\");tag=\"atproto-space-credential\";alg=\"ed25519\";created=1";
+            "(\"authorization\" \"atproto-space-audience\");tag=\"atproto-space-credential\";created=1";
         let base = signature_base(&format!("{AUTH_SCHEME} {CREDENTIAL}"), AUDIENCE, params);
         let signature: Signature = key.sign(&base);
         let headers = CredentialHeaders {
