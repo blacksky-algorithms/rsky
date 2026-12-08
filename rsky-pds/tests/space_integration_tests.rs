@@ -1307,6 +1307,49 @@ async fn record_write_and_read_flow() {
     assert!(body["spaces"].as_array().unwrap().is_empty(), "{body}");
 }
 
+/// The lexicons give `getRepo` and `exportSpaceMeta` the encoding
+/// `application/vnd.dasl.star`, and the reference client refuses a response
+/// whose content type does not match what the lexicon declares
+/// (`lex-rpc/src/response.ts`). A live reference PDS 0.6.5 answers `getRepo`
+/// with it.
+#[tokio::test]
+#[ignore = "bug: STAR archives are served as application/octet-stream"]
+async fn star_archives_are_served_as_the_lexicon_s_media_type() {
+    const STAR: &str = "application/vnd.dasl.star";
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kfirst", "hello space").await;
+
+    let path = format!(
+        "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
+        s.space
+    );
+    let mut request = s.client.get(&path);
+    for header in auth_headers(&s.client, "GET", &path, &credential) {
+        request = request.header(header);
+    }
+    let response = request.dispatch().await;
+    assert_eq!(response.status(), Status::Ok);
+    assert_eq!(
+        response.headers().get_one("content-type"),
+        Some(STAR),
+        "getRepo must answer the encoding its lexicon declares"
+    );
+
+    let path = format!("/xrpc/com.atproto.space.exportSpaceMeta?space={}", s.space);
+    let mut request = s.client.get(&path);
+    for header in auth_headers(&s.client, "GET", &path, &s.author_token) {
+        request = request.header(header);
+    }
+    let response = request.dispatch().await;
+    assert_eq!(response.status(), Status::Ok);
+    assert_eq!(
+        response.headers().get_one("content-type"),
+        Some(STAR),
+        "exportSpaceMeta must answer the encoding its lexicon declares"
+    );
+}
+
 #[tokio::test]
 async fn car_export_validates() {
     let s = setup().await;
