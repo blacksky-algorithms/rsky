@@ -24,7 +24,13 @@ pub struct Config {
     #[arg(long, env = "SPACEHOST_AUTHORITY_DID")]
     pub authority_did: String,
 
-    /// Hex-encoded secp256k1 space signing key (`#atproto_space`).
+    /// Hex-encoded secp256k1 signing key for the space credentials this host
+    /// mints. It MUST be the key published as `#atproto` in the authority's
+    /// DID document: the 0016 beta fixes a credential's `kid` at `#atproto`,
+    /// so that is the fragment a verifier resolves. A deployment carried over
+    /// from the alpha, whose key is published as `#atproto_space`, will mint
+    /// credentials nothing can verify until it publishes the key as
+    /// `#atproto`.
     #[arg(long, env = "SPACEHOST_SIGNING_KEY_HEX")]
     pub signing_key_hex: String,
 
