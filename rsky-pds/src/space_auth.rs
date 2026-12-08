@@ -216,14 +216,12 @@ mod credential_key_tests {
         // A credential naming no key is the beta's, which fixes it at
         // `#atproto`.
         assert_eq!(credential_key_ids(None), ["atproto"]);
-        // Neither choice falls through to the other.
-        for kid in [Some("#atproto"), Some("#atproto_space"), None] {
-            assert_eq!(
-                credential_key_ids(kid).len(),
-                1,
-                "{kid:?} may try exactly one key"
-            );
-        }
+        // Neither choice falls through to the other: each names one key.
+        let tried: Vec<usize> = [Some("#atproto"), Some("#atproto_space"), None]
+            .into_iter()
+            .map(|kid| credential_key_ids(kid).len())
+            .collect();
+        assert_eq!(tried, [1, 1, 1], "each kid may try exactly one key");
     }
 }
 

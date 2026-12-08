@@ -235,10 +235,7 @@ impl NoticeOutbox {
             return;
         };
         let Some(stores) = self.stores.get() else {
-            tracing::warn!(
-                space = %recipient.space,
-                "no actor stores to drop a registration with"
-            );
+            tracing::warn!(space = %recipient.space, "no stores to drop a registration with");
             return;
         };
         let drop = async {
@@ -253,8 +250,7 @@ impl NoticeOutbox {
                 .await
         };
         if let Err(error) = drop.await {
-            tracing::warn!(%error, space = %recipient.space, endpoint = %recipient.endpoint,
-                "could not drop the registration of an abandoned expiry notice");
+            tracing::warn!(%error, space = %recipient.space, "lapsed registration not dropped");
         }
     }
 
@@ -388,6 +384,119 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("the background passes left the notice pending");
+    }
+
+    fn expiry_notice(space: &str) -> String {
+        serde_json::json!({
+            "space": space,
+            "token": "lapsed",
+            "update": {
+                "$type": REGISTRATION_EXPIRED,
+                "spaceRev": "3kqcb45gzpk2c",
+            },
+        })
+        .to_string()
+    }
+
+    /// Only an expiry notice names a registration to drop, and only when its
+    /// space names an authority with a store here. A deletion notice leaves
+    /// nothing behind: a deleted space's registrations went with it.
+    #[test]
+    fn only_an_expiry_notice_names_a_registration_to_drop() {
+        let beta = "at:space/did:plc:authority/com.example.forum/main";
+        let found = expired_registration("https://syncer.test", &expiry_notice(beta))
+            .expect("an expiry notice names one");
+        assert_eq!(found.authority, "did:plc:authority");
+        // Keyed the way the store holds it, whichever form the notice carried.
+        assert_eq!(
+            found.space,
+            "at://did:plc:authority/space/com.example.forum/main"
+        );
+        assert_eq!(found.endpoint, "https://syncer.test");
+        assert_eq!(found.token, "lapsed");
+
+        let deletion = serde_json::json!({
+            "space": beta,
+            "token": "lapsed",
+            "update": {"$type": "com.atproto.space.notifySpaceUpdate#spaceDeleted"},
+        })
+        .to_string();
+        assert!(expired_registration("https://syncer.test", &deletion).is_none());
+
+        // An authority may be named by handle, and only a DID has a store
+        // here. The beta form refuses a handle outright; the alpha form takes
+        // it, which is the case the guard is for.
+        let by_handle = expiry_notice("at://alice.test/space/com.example.forum/main");
+        assert!(expired_registration("https://syncer.test", &by_handle).is_none());
+
+        // And a body that is not a notice at all.
+        let bodies = ["{}", "not json", r#"{"space":"nonsense","update":{}}"#];
+        let named: Vec<bool> = bodies
+            .iter()
+            .map(|body| expired_registration("https://syncer.test", body).is_some())
+            .collect();
+        assert_eq!(named, [false, false, false], "{bodies:?}");
+    }
+
+    /// A pass runs before the stores are attached — `lib.rs` attaches them
+    /// first, but nothing in the type makes that so — and an abandoned expiry
+    /// notice then has nowhere to drop its registration. The pass must still
+    /// finish: the notice has left the outbox either way.
+    #[tokio::test]
+    async fn an_abandoned_notice_survives_having_no_stores_to_drop_it_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = NoticeOutbox::new(Db::open(dir.path().join("account.sqlite")).unwrap());
+        let body: Value = serde_json::from_str(&expiry_notice(
+            "at:space/did:plc:authority/com.example.forum/main",
+        ))
+        .unwrap();
+        outbox
+            .enqueue("http://127.0.0.1:9", body, Utc::now())
+            .await
+            .unwrap();
+
+        let pass = outbox.deliver_due(Utc::now()).await.unwrap();
+        assert_eq!(pass.dropped, 1, "{pass:?}");
+        assert_eq!(outbox.pending().await.unwrap(), 0);
+    }
+
+    /// Nor does a store fault fail the pass. The notice is already out of the
+    /// outbox, and the row is dropped the next time one of its space's
+    /// notices is abandoned.
+    #[tokio::test]
+    async fn an_abandoned_notice_survives_a_store_that_will_not_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = NoticeOutbox::new(Db::open(dir.path().join("account.sqlite")).unwrap());
+        let lifecycle =
+            crate::lifecycle::LifecycleStore::open(dir.path().join("rsky/lifecycle.sqlite"))
+                .await
+                .unwrap();
+        // Read-only stores refuse to open for writing, which is the shape of
+        // every store fault here: the drop cannot happen and is logged.
+        outbox.attach_stores(
+            ActorStore::new(
+                &crate::config::ActorStoreConfig {
+                    directory: dir.path().join("actors").to_str().unwrap().to_string(),
+                    cache_size: 10,
+                },
+                crate::background::BackgroundQueue::default(),
+                lifecycle,
+            )
+            .with_read_only(true),
+        );
+
+        let body: Value = serde_json::from_str(&expiry_notice(
+            "at:space/did:plc:authority/com.example.forum/main",
+        ))
+        .unwrap();
+        outbox
+            .enqueue("http://127.0.0.1:9", body, Utc::now())
+            .await
+            .unwrap();
+
+        let pass = outbox.deliver_due(Utc::now()).await.unwrap();
+        assert_eq!(pass.dropped, 1, "{pass:?}");
+        assert_eq!(outbox.pending().await.unwrap(), 0);
     }
 
     /// An endpoint the outbound transport refuses (dev mode is off here, so
