@@ -80,6 +80,73 @@ pub fn ensure_valid_did_regex<S: Into<String>>(did: S) -> Result<(), InvalidDidE
     Ok(())
 }
 
+const DID_PLC_PREFIX: &str = "did:plc:";
+const DID_PLC_ID_LEN: usize = 24;
+const DID_WEB_PREFIX: &str = "did:web:";
+
+fn is_base32_lower(b: u8) -> bool {
+    matches!(b, b'a'..=b'z' | b'2'..=b'7')
+}
+
+/// Validates an AT Protocol DID (`did:plc` or `did:web`) against both generic W3C DID syntax
+/// and AT Protocol method-specific rules.
+pub fn ensure_valid_atproto_did(did: &str) -> Result<(), InvalidDidError> {
+    ensure_valid_did(did)?;
+    let lower = did.to_ascii_lowercase();
+    if lower.contains("%2f")
+        || lower.contains("%3f")
+        || lower.contains("%23")
+        || lower.contains("%5c")
+    {
+        return Err(InvalidDidError(
+            "DID must not contain percent-encoded URL delimiters".into(),
+        ));
+    }
+    if let Some(id) = did.strip_prefix(DID_PLC_PREFIX) {
+        if id.len() != DID_PLC_ID_LEN || !id.bytes().all(is_base32_lower) {
+            return Err(InvalidDidError(
+                "did:plc identifier must be 24 lowercase base32 characters".into(),
+            ));
+        }
+        Ok(())
+    } else if let Some(host) = did.strip_prefix(DID_WEB_PREFIX) {
+        if host.contains(':') {
+            return Err(InvalidDidError(
+                "AT Protocol does not allow path components in did:web".into(),
+            ));
+        }
+        if host == "localhost" {
+            return Ok(());
+        }
+        if let Some(port) = host
+            .strip_prefix("localhost%3A")
+            .or_else(|| host.strip_prefix("localhost%3a"))
+        {
+            if port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0)
+            {
+                return Ok(());
+            }
+            return Err(InvalidDidError("invalid localhost port in did:web".into()));
+        }
+        if host.contains('%') {
+            return Err(InvalidDidError(
+                "AT Protocol did:web does not allow percent-encoding outside localhost ports"
+                    .into(),
+            ));
+        }
+        crate::handle::ensure_valid_handle(host)
+            .map_err(|_| InvalidDidError("did:web host must be a valid domain name".into()))
+    } else {
+        Err(InvalidDidError(
+            "AT Protocol only allows did:plc and did:web methods".into(),
+        ))
+    }
+}
+
+pub fn is_valid_atproto_did(did: &str) -> bool {
+    ensure_valid_atproto_did(did).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +219,57 @@ mod tests {
         expect_valid("did:key:zQ3shZc2QzApp2oymGvQbzP8eKheVshBHbU4ZYjeXqwSKEn6N");
         expect_valid("did:ethr:0xb9c5714089478a327f09197987f16f9e5d936e8a");
         expect_valid("did:onion:2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid");
+    }
+
+    #[test]
+    fn test_atproto_dids() {
+        for good in [
+            "did:plc:7iza6de2dwap2sbkpav7c6c6",
+            "did:plc:abcdefghijklmnopqrstuvwx",
+            "did:web:example.com",
+            "did:web:sub.example.com",
+            "did:web:localhost",
+            "did:web:localhost%3A8080",
+            "did:web:localhost%3a3000",
+        ] {
+            assert!(
+                ensure_valid_atproto_did(good).is_ok(),
+                "expected valid: {good}"
+            );
+            assert!(is_valid_atproto_did(good));
+        }
+
+        for bad in [
+            "not-a-did",
+            "did:key:zQ3shZc2QzApp2oymGvQbzP8eKheVshBHbU4ZYjeXqwSKEn6N",
+            "did:plc:",
+            "did:plc:abc",
+            "did:plc:7iza6de2dwap2sbkpav7c6c6x",
+            "did:plc:7IZA6DE2DWAP2SBKPAV7C6C6",
+            "did:plc:0189abcdefghijklmnopqrst",
+            "did:plc:alice/../../admin",
+            "did:plc:alice?foo=bar",
+            "did:plc:alice#frag",
+            "did:plc:alice%2fadmin",
+            "did:plc:alice%3Ffoo",
+            "did:plc:alice%23frag",
+            "did:plc:alice%5cback",
+            "did:web:",
+            "did:web:example.com:subpath",
+            "did:web:example.com/path",
+            "did:web:example.com with space",
+            "did:web:example.com%3A8443",
+            "did:web:example.com%2fadmin",
+            "did:web:localhost%3A0",
+            "did:web:localhost%3Aabc",
+            "did:web:localhost%3A99999",
+            "did:web:bad_host.example",
+        ] {
+            assert!(
+                ensure_valid_atproto_did(bad).is_err(),
+                "expected invalid: {bad}"
+            );
+            assert!(!is_valid_atproto_did(bad));
+        }
     }
 }
