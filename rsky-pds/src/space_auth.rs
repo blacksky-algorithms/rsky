@@ -171,15 +171,25 @@ pub async fn resolve_signing_did_key(
     bail!("no usable signing key in DID document for {did}")
 }
 
-/// Signing-key fragments for verifying space credentials: `#atproto_space`
-/// with `#atproto` fallback (spec §Space authority).
-pub const SPACE_KEY_IDS: &[&str] = &["atproto_space", "atproto"];
+/// The 0016 alpha's dedicated space signing key, which the beta drops. Still
+/// resolved for a credential that names it, since this host answers alpha
+/// callers.
+pub const SPACE_KEY_IDS: &[&str] = &["atproto_space"];
 /// Delegation tokens are always signed by the account `#atproto` key.
 pub const ATPROTO_KEY_IDS: &[&str] = &["atproto"];
 
-/// The DID-document fragments a space credential may be verified with.
-pub fn credential_key_ids(_kid: Option<&str>) -> &'static [&'static str] {
-    SPACE_KEY_IDS
+/// The DID-document fragment a space credential is verified with: the one its
+/// own `kid` names, and no other.
+///
+/// The beta fixes that at `#atproto` and the reference refuses anything else
+/// (`parseSpaceToken`). The alpha signed with `#atproto_space` and named it.
+/// Trying one and then the other would check a credential against a key it
+/// did not name.
+pub fn credential_key_ids(kid: Option<&str>) -> &'static [&'static str] {
+    match kid.map(|kid| kid.trim_start_matches('#')) {
+        Some("atproto_space") => SPACE_KEY_IDS,
+        _ => ATPROTO_KEY_IDS,
+    }
 }
 
 /// A space credential is verified with the key its own `kid` names, and with
@@ -196,7 +206,6 @@ mod credential_key_tests {
     use super::*;
 
     #[test]
-    #[ignore = "bug: a credential is verified with #atproto_space first, whatever key its kid names"]
     fn a_credential_is_verified_with_the_key_it_names_and_no_other() {
         assert_eq!(credential_key_ids(Some("#atproto")), ["atproto"]);
         assert_eq!(credential_key_ids(Some("atproto")), ["atproto"]);
@@ -1083,10 +1092,14 @@ mod tests {
         .is_err());
 
         // local key resolution shortcut yields the account key
-        let did_key =
-            resolve_signing_did_key(&actor_store, &id_resolver, "did:plc:writer", SPACE_KEY_IDS)
-                .await
-                .unwrap();
+        let did_key = resolve_signing_did_key(
+            &actor_store,
+            &id_resolver,
+            "did:plc:writer",
+            ATPROTO_KEY_IDS,
+        )
+        .await
+        .unwrap();
         assert_eq!(did_key, encode_did_key(&keypair.public_key()));
     }
 }
