@@ -16,7 +16,11 @@
 //! long, so `0x00` and `0x01` there can only be the beta's markers.
 
 use crate::error::SpaceError;
+use lexicon_cid::Cid;
 use serde_json::Value;
+
+/// DAG-CBOR's tag for a CID link.
+const CID_TAG: u64 = 42;
 
 pub const STAR_MAGIC: [u8; 4] = [0x2A, 0x6C, 0x01, 0x00];
 pub const PROFILE_SPACE_REPO: &str = "atproto-space-repo";
@@ -91,6 +95,10 @@ pub enum Drisl {
     Array(Vec<Drisl>),
     /// Kept in canonical order by the encoder; decoders preserve read order.
     Map(Vec<(String, Drisl)>),
+    /// A CID link: DAG-CBOR tag 42 around a byte string whose first byte is
+    /// the multibase identity prefix. Every image and link in a record is one,
+    /// and in JSON it is `{"$link": "bafy..."}`.
+    Link(Cid),
 }
 
 impl Drisl {
@@ -110,6 +118,19 @@ impl Drisl {
                     .map(Drisl::from_json)
                     .collect::<Result<Vec<_>, _>>()?,
             ),
+            // The data model's JSON form for a link, so that a record read
+            // back out of JSON keeps its links as links rather than as a map
+            // with a `$link` key, which would encode to different bytes.
+            Value::Object(map) if map.len() == 1 => match map.get("$link") {
+                Some(Value::String(cid)) => {
+                    Drisl::Link(Cid::try_from(cid.as_str()).map_err(|_| err("$link is not a cid"))?)
+                }
+                _ => Drisl::Map(
+                    map.iter()
+                        .map(|(k, v)| Drisl::from_json(v).map(|d| (k.clone(), d)))
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+            },
             Value::Object(map) => Drisl::Map(
                 map.iter()
                     .map(|(k, v)| Drisl::from_json(v).map(|d| (k.clone(), d)))
@@ -134,6 +155,13 @@ impl Drisl {
                     .map(|(k, v)| (k.clone(), v.to_json()))
                     .collect(),
             ),
+            // The data model's JSON form for a link, which is what
+            // `blob_refs_in_record` reads a blob's `ref` from.
+            Drisl::Link(cid) => {
+                let mut map = serde_json::Map::new();
+                map.insert("$link".to_string(), Value::String(cid.to_string()));
+                Value::Object(map)
+            }
         }
     }
 
@@ -191,6 +219,14 @@ impl Drisl {
                 for item in items {
                     item.encode(out);
                 }
+            }
+            Drisl::Link(cid) => {
+                Self::encode_head(6, CID_TAG, out);
+                let bytes = cid.to_bytes();
+                // The identity multibase prefix the tag's byte string carries.
+                Self::encode_head(2, bytes.len() as u64 + 1, out);
+                out.push(0x00);
+                out.extend(bytes);
             }
             Drisl::Map(entries) => {
                 let mut entries = entries.clone();
@@ -299,6 +335,46 @@ impl Drisl {
                     entries.push((key, Drisl::decode_at(bytes, pos, depth + 1)?));
                 }
                 Drisl::Map(entries)
+            }
+            6 => {
+                let tag = len(pos)?;
+                if tag != CID_TAG {
+                    return Err(err("drisl allows no tag but 42"));
+                }
+                let initial = *bytes.get(*pos).ok_or_else(|| err("truncated drisl"))?;
+                *pos += 1;
+                if initial >> 5 != 2 {
+                    return Err(err("a cid link must hold a byte string"));
+                }
+                let info = initial & 0x1f;
+                let n = {
+                    let mut at = *pos;
+                    let value = match info {
+                        0..=23 => info as u64,
+                        24 => {
+                            let b = *bytes.get(at).ok_or_else(|| err("truncated drisl"))?;
+                            at += 1;
+                            b as u64
+                        }
+                        25 => {
+                            let b = bytes
+                                .get(at..at + 2)
+                                .ok_or_else(|| err("truncated drisl"))?;
+                            at += 2;
+                            u16::from_be_bytes(b.try_into().unwrap()) as u64
+                        }
+                        _ => return Err(err("a cid link's length is not canonical")),
+                    };
+                    *pos = at;
+                    value
+                };
+                let raw = take(n, pos)?;
+                match raw.split_first() {
+                    Some((0x00, cid)) => Drisl::Link(
+                        Cid::try_from(cid).map_err(|_| err("a cid link holds an invalid cid"))?,
+                    ),
+                    _ => return Err(err("a cid link must start with the identity prefix")),
+                }
             }
             7 if info == 20 => Drisl::Bool(false),
             7 if info == 21 => Drisl::Bool(true),
@@ -845,6 +921,56 @@ mod tests {
             "space": "at:space/did:example:forum/com.atmoboards.forum/general",
         }))
         .unwrap()
+    }
+
+    /// A link survives both round trips: the bytes a record was stored with,
+    /// and the JSON form a record is read back from. `importRepo` keeps the
+    /// original bytes, but anything that rebuilds a record from JSON must not
+    /// turn its links into ordinary maps, which would change its CID.
+    #[test]
+    fn a_cid_link_round_trips_through_bytes_and_json() {
+        let cid = "bafkreibme22gw2h7y2h7tg2fhqotaqjucnbc24deqo72b6mkl2egezxhvy";
+        let record = Drisl::from_json(&serde_json::json!({
+            "$type": "com.example.post",
+            "image": {
+                "$type": "blob",
+                "ref": {"$link": cid},
+                "mimeType": "image/jpeg",
+                "size": 12345,
+            },
+        }))
+        .unwrap();
+
+        // Compared as encoded bytes, since the encoder puts map keys in
+        // canonical order and the decoder preserves the order it read.
+        let bytes = record.encode_to_vec();
+        let mut at = 0usize;
+        let again = Drisl::decode(&bytes, &mut at).unwrap();
+        assert_eq!(at, bytes.len());
+        assert_eq!(again.encode_to_vec(), bytes, "a link survives the bytes");
+        let link = match &again {
+            Drisl::Map(entries) => entries.iter().find(|(k, _)| k == "image").map(|(_, v)| v),
+            _ => None,
+        }
+        .and_then(|image| match image {
+            Drisl::Map(entries) => entries.iter().find(|(k, _)| k == "ref").map(|(_, v)| v),
+            _ => None,
+        });
+        assert!(
+            matches!(link, Some(Drisl::Link(_))),
+            "the blob's ref stays a link, not a map: {link:?}"
+        );
+
+        assert_eq!(again.to_json()["image"]["ref"]["$link"], cid);
+        assert_eq!(
+            Drisl::from_json(&again.to_json()).unwrap().encode_to_vec(),
+            bytes,
+            "and survives json in both directions"
+        );
+
+        // A one-key map that is not a link stays a map.
+        let plain = Drisl::from_json(&serde_json::json!({"$link": 1})).unwrap();
+        assert!(matches!(plain, Drisl::Map(_)));
     }
 
     /// Archive limits (proposal §Archive limits): metadata 64 KiB, each key

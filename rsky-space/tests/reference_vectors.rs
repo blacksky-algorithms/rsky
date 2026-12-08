@@ -134,7 +134,6 @@ fn the_reference_repo_archive_is_read() {
 /// `blob_refs_in_record` finds a blob by its `ref.$link`, so the link has to
 /// reach JSON in that shape too.
 #[test]
-#[ignore = "bug: the archive reader does not decode CID links"]
 fn a_reference_record_with_a_blob_ref_is_read() {
     let archive = decode_star(REPO).expect("the reference repo archive decodes");
     let (_, value) = archive
