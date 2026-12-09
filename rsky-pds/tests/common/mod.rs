@@ -280,6 +280,18 @@ pub async fn serve_in(dir: &std::path::Path) -> u16 {
         .local_addr()
         .unwrap()
         .port();
+    serve_in_on(dir, port).await
+}
+
+/// Serves on a port the caller already chose.
+///
+/// A client that builds its own DPoP proofs needs the PDS to be reachable at
+/// the URL it signs over: rsky checks a proof's `htu` against
+/// `public_url + path`, and `public_url` is `http://localhost:{PDS_PORT}`
+/// when `PDS_HOSTNAME` is `localhost`. Such a test picks the port first, sets
+/// both variables before `init_env`'s `call_once`, and serves here.
+#[allow(dead_code)] // only the crates-client binary drives this
+pub async fn serve_in_on(dir: &std::path::Path, port: u16) -> u16 {
     let rocket = build_rocket(Some(rocket_config(dir))).await;
     let figment = rocket
         .figment()

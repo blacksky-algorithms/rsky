@@ -1,0 +1,27 @@
+# Its own workspace on purpose: `[workspace]` with no members keeps this crate
+# out of rsky's. The dependency below comes from a git host rather than
+# crates.io, and nothing in rsky's own build should have to fetch it --
+# `cargo build` at the root, and every CI job, must stay untouched by this.
+[workspace]
+
+[package]
+name = "crates-client"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# atproto-crates' XRPC client for 0016 permissioned data, by Nick Gerakines.
+# Pinned by revision: crates.io has only 0.15.0, which predates the beta, and
+# the beta work is unpublished (0.16.0-rc.1). A moving branch would make this
+# test's subject change under it.
+atproto-space-client = { git = "https://tangled.org/ngerakines.me/atproto-crates", rev = "2fc8e2cd1b83e8c09402d3b6174e37c8fd484f72" }
+atproto-identity = { git = "https://tangled.org/ngerakines.me/atproto-crates", rev = "2fc8e2cd1b83e8c09402d3b6174e37c8fd484f72" }
+atproto-space = { git = "https://tangled.org/ngerakines.me/atproto-crates", rev = "2fc8e2cd1b83e8c09402d3b6174e37c8fd484f72" }
+anyhow = "1"
+async-trait = "0.1"
+hex = "0.4"
+# reqwest is NOT declared here: atproto-space-client takes its own version
+# (0.13) and re-exports it, and a second copy in the graph is a different type.
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
