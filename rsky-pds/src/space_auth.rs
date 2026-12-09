@@ -379,21 +379,27 @@ async fn verify_space_credential_token(
         .guard::<&State<SharedIdResolver>>()
         .await
         .expect("SharedIdResolver managed");
-    let did_key = resolve_signing_did_key(
-        actor_store,
-        id_resolver,
-        &authority,
-        credential_key_ids(decoded.header.kid.as_deref()),
-    )
-    .await?;
-    let binding = credential::verify_space_credential_binding(
-        token,
-        &space_uri,
-        &authority,
-        &did_key,
-        now_secs(),
-    )
-    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let key_ids = credential_key_ids(decoded.header.kid.as_deref());
+    let did_key = resolve_signing_did_key(actor_store, id_resolver, &authority, key_ids).await?;
+    let bind = |key: &String| {
+        credential::verify_space_credential_binding(token, &space_uri, &authority, key, now_secs())
+            .map_err(|e| anyhow::anyhow!(e.to_string()))
+    };
+    let binding = match bind(&did_key) {
+        Ok(binding) => binding,
+        Err(error) => {
+            // The authority may have rotated its key since this document was
+            // cached, which looks exactly like a bad signature. Try once more
+            // against the document resolved without the cache, and only when
+            // it names a different key.
+            match refreshed_signing_did_key(actor_store, id_resolver, &authority, key_ids, &did_key)
+                .await
+            {
+                Some(fresh) => bind(&fresh)?,
+                None => return Err(error),
+            }
+        }
+    };
     // The binding above checks the credential's own `sub` as written. From
     // here on the space is named by its stored key, so a credential naming it
     // in either form (the 0016 beta `at:space/` or the alpha `at://`) matches

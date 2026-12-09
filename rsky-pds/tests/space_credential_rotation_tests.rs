@@ -65,7 +65,6 @@ fn publish(key: &Keypair) {
 
 /// A P-256 signing key as the `did:key` a credential's `cnf.kid` names.
 fn p256_did_key(key: &p256::ecdsa::SigningKey) -> String {
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
     let sec1 = key
         .verifying_key()
         .to_encoded_point(false)
@@ -136,7 +135,6 @@ fn refused_on_auth(status: Status, body: &Value) -> bool {
         || body["error"].as_str() == Some("InvalidToken")
 }
 
-#[ignore = "bug: a credential signed with a rotated authority key is refused until the DID cache goes stale"]
 #[tokio::test]
 async fn a_credential_signed_with_a_rotated_authority_key_is_accepted() {
     let dir = tempfile::tempdir().expect("temp dir");
