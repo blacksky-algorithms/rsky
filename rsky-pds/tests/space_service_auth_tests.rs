@@ -21,7 +21,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use common::{get_admin_token, serve_in, start_container_reachable_plc};
 use rsky_crypto::utils::encode_did_key;
-use rsky_pds::space_auth::mint_space_service_token;
+use rsky_pds::space_auth::{
+    mint_space_service_token, now_secs, sign_with_keypair, SPACE_SERVICE_CLOCK_SKEW_SECS,
+    SPACE_SERVICE_TOKEN_TTL_SECS,
+};
 use secp256k1::{Keypair, Secp256k1, SecretKey};
 use serde_json::{json, Value};
 
@@ -134,6 +137,26 @@ async fn create_account_over_http(port: u16) -> String {
         .to_string()
 }
 
+/// A service token with claims of the caller's choosing, signed the way
+/// `mint_space_service_token` signs: each of the checks in
+/// `verify_space_service_token` refuses a token that differs in exactly one
+/// way, and each refusal has to be an authentication failure rather than a
+/// 500.
+fn mint_claims(key: &Keypair, iss: &str, aud: &str, lxm: &str, iat: u64, exp: u64) -> String {
+    let header = json!({"typ": "JWT", "alg": rsky_crypto::constants::SECP256K1_JWT_ALG});
+    let claims = json!({
+        "iss": iss, "aud": aud, "iat": iat, "exp": exp, "lxm": lxm,
+        "jti": "0123456789abcdef",
+    });
+    let signing_input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap()),
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+    );
+    let sig = sign_with_keypair(key, signing_input.as_bytes()).expect("sign");
+    format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig))
+}
+
 /// Sends `token` as a revocation of a jti nobody holds, and answers the status.
 async fn revoke_nothing(h: &Harness, token: &str) -> (u16, String) {
     let space = format!("at:space/{}/{SPACE_TYPE}/{SKEY}", h.authority_did);
@@ -187,4 +210,87 @@ async fn a_service_token_we_refuse_is_an_auth_failure_not_an_internal_error() {
     parts.push(URL_SAFE_NO_PAD.encode(&sig));
     let (status, body) = revoke_nothing(&h, &parts.join(".")).await;
     assert_eq!(status, 401, "a refused token answered {status}: {body}");
+}
+
+/// Each way `verify_space_service_token` can refuse a token answers 401, not
+/// 500. Before the fix every one of these was an `InternalServerError`: the
+/// refusals are `bail!`s on bare strings, and the anyhow conversion had no arm
+/// for them. One test over all of them, because the arms share a single
+/// failure mode and a 500 on any one of them hides the row from conformance,
+/// which treats 5xx as transient.
+#[tokio::test]
+async fn every_way_a_service_token_is_refused_is_an_auth_failure() {
+    let (_dir, h) = harness().await;
+    let now = now_secs();
+    let other_did = "did:plc:nobodythispdshosts2727";
+
+    let cases: Vec<(&str, String)> = vec![
+        ("not three segments", "one.two".to_string()),
+        (
+            "expired",
+            mint_claims(
+                &h.key,
+                &h.authority_did,
+                &h.account_did,
+                REVOKED_LXM,
+                now - 10,
+                now - 1,
+            ),
+        ),
+        (
+            "iat in the future",
+            mint_claims(
+                &h.key,
+                &h.authority_did,
+                &h.account_did,
+                REVOKED_LXM,
+                now + SPACE_SERVICE_CLOCK_SKEW_SECS + 60,
+                now + 600,
+            ),
+        ),
+        (
+            "iat too old",
+            mint_claims(
+                &h.key,
+                &h.authority_did,
+                &h.account_did,
+                REVOKED_LXM,
+                now - SPACE_SERVICE_TOKEN_TTL_SECS - SPACE_SERVICE_CLOCK_SKEW_SECS - 60,
+                now + 600,
+            ),
+        ),
+        (
+            "an audience that is neither the authority nor an account here",
+            mint_claims(
+                &h.key,
+                &h.authority_did,
+                other_did,
+                REVOKED_LXM,
+                now,
+                now + 60,
+            ),
+        ),
+        (
+            "bound to another method",
+            mint_claims(
+                &h.key,
+                &h.authority_did,
+                &h.account_did,
+                "com.atproto.space.notifyWrite",
+                now,
+                now + 60,
+            ),
+        ),
+    ];
+
+    let mut answers = Vec::new();
+    for (what, token) in &cases {
+        let (status, _) = revoke_nothing(&h, token).await;
+        answers.push((*what, status));
+    }
+    let refused: Vec<(&str, u16)> = cases.iter().map(|(what, _)| (*what, 401)).collect();
+    assert_eq!(
+        answers, refused,
+        "a refusal answered something other than 401"
+    );
 }
