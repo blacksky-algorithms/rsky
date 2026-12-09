@@ -309,46 +309,7 @@ pub struct StartAuthOutput {
     pub pending: PendingAuth,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProtectedResourceMetadata {
-    pub resource: String,
-    #[serde(default)]
-    pub authorization_servers: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthorizationServerMetadata {
-    pub issuer: String,
-    pub authorization_endpoint: String,
-    pub token_endpoint: String,
-    pub pushed_authorization_request_endpoint: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revocation_endpoint: Option<String>,
-    #[serde(default)]
-    pub response_types_supported: Vec<String>,
-    #[serde(default)]
-    pub grant_types_supported: Vec<String>,
-    #[serde(default)]
-    pub code_challenge_methods_supported: Vec<String>,
-    #[serde(default)]
-    pub token_endpoint_auth_methods_supported: Vec<String>,
-    #[serde(default)]
-    pub token_endpoint_auth_signing_alg_values_supported: Vec<String>,
-    #[serde(default)]
-    pub scopes_supported: Vec<String>,
-    #[serde(default)]
-    pub dpop_signing_alg_values_supported: Vec<String>,
-    #[serde(default)]
-    pub authorization_response_iss_parameter_supported: bool,
-    #[serde(default)]
-    pub require_pushed_authorization_requests: bool,
-    #[serde(default)]
-    pub require_request_uri_registration: Option<bool>,
-    #[serde(default)]
-    pub client_id_metadata_document_supported: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub protected_resources: Option<Vec<String>>,
-}
+pub use rsky_oauth::{AuthorizationServerMetadata, ProtectedResourceMetadata};
 
 #[derive(Deserialize)]
 pub(crate) struct RawTokenResponse {
@@ -980,6 +941,7 @@ mod tests {
         let prm = ProtectedResourceMetadata {
             resource: "https://pds.example.test".to_string(),
             authorization_servers: vec!["https://as.example.test".to_string()],
+            ..Default::default()
         };
         let prm_rt: ProtectedResourceMetadata =
             serde_json::from_str(&serde_json::to_string(&prm).unwrap()).unwrap();

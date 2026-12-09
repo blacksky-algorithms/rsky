@@ -47,4 +47,7 @@ pub use provider::{
     SignInResult, TokenRequest, VerifiedAccess,
 };
 pub use store::{AccountInfo, DeviceAccount, DeviceData, MemoryOAuthStore, OAuthStore};
-pub use types::{AuthorizationRequestParameters, ClientAuth, OAuthClientMetadata, TokenResponse};
+pub use types::{
+    AuthorizationRequestParameters, AuthorizationServerMetadata, ClientAuth, OAuthClientMetadata,
+    ProtectedResourceMetadata, TokenResponse,
+};

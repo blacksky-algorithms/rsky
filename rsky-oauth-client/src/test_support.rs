@@ -294,6 +294,7 @@ pub fn valid_as_metadata(issuer: &str) -> AuthorizationServerMetadata {
         require_request_uri_registration: Some(true),
         client_id_metadata_document_supported: true,
         protected_resources: None,
+        ..Default::default()
     }
 }
 
