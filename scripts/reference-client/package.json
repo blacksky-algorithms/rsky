@@ -1,0 +1,9 @@
+{
+  "name": "rsky-reference-client",
+  "private": true,
+  "type": "module",
+  "description": "Drives the reference implementation's own spaces client (@atproto/lex-space) against a running rsky-pds, for rsky-pds/tests/space_reference_client_tests.rs.",
+  "dependencies": {
+    "@atproto/lex-space": "0.1.1"
+  }
+}
