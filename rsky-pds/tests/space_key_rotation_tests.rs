@@ -128,7 +128,6 @@ async fn create_account_over_http(http: &reqwest::Client, port: u16) -> String {
         .to_string()
 }
 
-#[ignore = "bug: a rotated authority key is not picked up until the DID cache goes stale"]
 #[tokio::test]
 async fn an_authority_that_rotates_its_key_is_still_accepted() {
     let plc_port = start_container_reachable_plc();

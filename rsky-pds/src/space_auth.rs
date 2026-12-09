@@ -153,13 +153,31 @@ pub async fn resolve_signing_did_key(
     did: &str,
     key_ids: &[&str],
 ) -> Result<String> {
+    resolve_signing_did_key_cached(actor_store, id_resolver, did, key_ids, false).await
+}
+
+/// The key `did` signs with, optionally ignoring the cached DID document.
+///
+/// A signing key is rotated like any other: the document says which key is
+/// current, and a host that answers from a cached copy keeps checking against
+/// the key from before. `force_refresh` is for the one moment that matters --
+/// a signature that did not verify, where the document may have moved on.
+async fn resolve_signing_did_key_cached(
+    actor_store: &ActorStore,
+    id_resolver: &SharedIdResolver,
+    did: &str,
+    key_ids: &[&str],
+    force_refresh: bool,
+) -> Result<String> {
     if actor_store.exists(did).await.unwrap_or(false) {
         let keypair = actor_store.keypair(did).await?;
         return Ok(encode_did_key(&keypair.public_key()));
     }
     let did_doc = {
         let lock = id_resolver.id_resolver.read().await;
-        lock.did.ensure_resolve(&did.to_string(), None).await?
+        lock.did
+            .ensure_resolve(&did.to_string(), Some(force_refresh))
+            .await?
     };
     for key_id in key_ids {
         if let Some(material) = get_verification_material(&did_doc, key_id) {
@@ -169,6 +187,29 @@ pub async fn resolve_signing_did_key(
         }
     }
     bail!("no usable signing key in DID document for {did}")
+}
+
+/// `did`'s signing key resolved again with the cache bypassed, when it differs
+/// from `stale` -- the key a check has just failed against.
+///
+/// `None` when the document has not moved, so a caller does not repeat a
+/// check that can only fail the same way. Errors are `None` too: a refresh
+/// that cannot be had leaves the original verdict standing, which is a
+/// refusal, rather than turning a bad signature into a 500.
+///
+/// Only the failure path reaches here, so a wrong signature costs one extra
+/// resolution and a correct one costs none.
+async fn refreshed_signing_did_key(
+    actor_store: &ActorStore,
+    id_resolver: &SharedIdResolver,
+    did: &str,
+    key_ids: &[&str],
+    stale: &str,
+) -> Option<String> {
+    let fresh = resolve_signing_did_key_cached(actor_store, id_resolver, did, key_ids, true)
+        .await
+        .ok()?;
+    (fresh != stale).then_some(fresh)
 }
 
 /// The 0016 alpha's dedicated space signing key, which the beta drops. Still
@@ -733,8 +774,20 @@ pub async fn verify_space_service_token(
     let signing_input = format!("{}.{}", parts[0], parts[1]);
     let digest = Sha256::digest(signing_input.as_bytes());
     let sig = URL_SAFE_NO_PAD.decode(parts[2])?;
-    let valid = rsky_crypto::verify::verify_signature_digest(&did_key, &digest, &sig, None)
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let check = |key: &String| {
+        rsky_crypto::verify::verify_signature_digest(key, &digest, &sig, None)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))
+    };
+    let mut valid = check(&did_key)?;
+    if !valid {
+        // The issuer may have rotated its key since this document was cached.
+        if let Some(fresh) =
+            refreshed_signing_did_key(actor_store, id_resolver, iss_did, ATPROTO_KEY_IDS, &did_key)
+                .await
+        {
+            valid = check(&fresh)?;
+        }
+    }
     if !valid {
         bail!(AuthError::AuthRequired("bad jwt signature".to_string()));
     }
