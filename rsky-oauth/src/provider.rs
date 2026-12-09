@@ -1202,7 +1202,7 @@ impl OAuthProvider {
     ) -> Result<VerifiedAccess, OAuthError> {
         let decoded = jwt::verify_with(access_token, &self.signing_key)?;
         decoded.header.validate_typ(ACCESS_TOKEN_TYP)?;
-        decoded.claims.validate_time(now, jwt::DEFAULT_CLOCK_SKEW)?;
+        decoded.claims.validate_time(now, 0)?;
         decoded.claims.validate_iss(&self.issuer)?;
         decoded.claims.validate_aud(&self.audience)?;
         let token_id = match decoded.claims.jti.as_deref() {
@@ -3079,7 +3079,7 @@ mod tests {
         let err = run_verify(&setup, &key, &tokens.access_token, late)
             .await
             .unwrap_err();
-        assert_eq!(err.error_description(), "Token expired");
+        assert_eq!(err.error_description(), "token has expired");
 
         let refreshed = run_refresh(
             &setup,
