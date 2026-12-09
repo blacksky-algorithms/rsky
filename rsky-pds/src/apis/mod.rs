@@ -852,6 +852,13 @@ impl From<Error> for ApiError {
                 "This email address is already in use, please use a different email.".to_string(),
             );
         }
+        // An auth guard that reports through anyhow -- verify_space_service_token
+        // is the one that does -- still renders as the authentication failure
+        // it is, through the single `From<&AuthError>` above, rather than
+        // falling through to a 500.
+        if let Some(auth) = value.downcast_ref::<crate::auth_verifier::AuthError>() {
+            return ApiError::from(auth);
+        }
         tracing::error!(error = ?value, "request failed with an internal error");
         ApiError::RuntimeError
     }

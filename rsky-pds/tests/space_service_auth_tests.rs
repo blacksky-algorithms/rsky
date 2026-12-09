@@ -170,7 +170,6 @@ async fn a_foreign_authority_may_revoke_against_a_repo_we_hold() {
 /// is an authentication failure, not an internal error. The reference answers
 /// 401; a 500 also hides the row from the conformance suite, which treats 5xx
 /// as transient and pends rather than fails.
-#[ignore = "bug: every verify_space_service_token refusal answers 500, not 401"]
 #[tokio::test]
 async fn a_service_token_we_refuse_is_an_auth_failure_not_an_internal_error() {
     let (_dir, h) = harness().await;

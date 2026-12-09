@@ -19,7 +19,7 @@ use crate::account_manager::AccountManager;
 use crate::actor_store::ActorStore;
 use crate::apis::ApiError;
 use crate::auth_verifier::{
-    access_check, bearer_token_from_req, dpop_token_from_req, AuthScope, Credentials,
+    access_check, bearer_token_from_req, dpop_token_from_req, AuthError, AuthScope, Credentials,
 };
 use crate::space_scope::{self, SpaceRequest, SpaceScope};
 use crate::SharedIdResolver;
@@ -698,21 +698,21 @@ pub async fn verify_space_service_token(
 ) -> Result<SpaceServiceClaims> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
-        bail!("poorly formatted jwt");
+        bail!(AuthError::AuthRequired("poorly formatted jwt".to_string()));
     }
     let claims: SpaceServiceClaims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1])?)?;
     let now = now_secs();
     if claims.exp <= now {
-        bail!("jwt expired");
+        bail!(AuthError::AuthRequired("jwt expired".to_string()));
     }
     // iat must be present and recent: not from the future (small skew) and
     // not older than the token's own lifetime (XRPC service-auth semantics).
     if claims.iat > now + SPACE_SERVICE_CLOCK_SKEW_SECS {
-        bail!("jwt iat in the future");
+        bail!(AuthError::AuthRequired("jwt iat in the future".to_string()));
     }
     if now.saturating_sub(claims.iat) > SPACE_SERVICE_TOKEN_TTL_SECS + SPACE_SERVICE_CLOCK_SKEW_SECS
     {
-        bail!("jwt iat too old");
+        bail!(AuthError::AuthRequired("jwt iat too old".to_string()));
     }
     // aud must name the recipient (recipient audience validation): the bare
     // DID of the token audience must be the recipient this PDS acts as, or
@@ -720,10 +720,12 @@ pub async fn verify_space_service_token(
     // local subscriber rather than the caller's expected recipient).
     let aud_did = claims.aud.split('#').next().unwrap_or(&claims.aud);
     if aud_did != expected_aud && !actor_store.exists(aud_did).await.unwrap_or(false) {
-        bail!("bad jwt audience");
+        bail!(AuthError::BadJwtAudience(claims.aud.clone()));
     }
     if claims.lxm != expected_lxm {
-        bail!("bad lxm: expected {expected_lxm}");
+        bail!(AuthError::AuthRequired(format!(
+            "bad lxm: expected {expected_lxm}"
+        )));
     }
     let iss_did = claims.iss.split('#').next().unwrap_or(&claims.iss);
     let did_key =
@@ -734,7 +736,7 @@ pub async fn verify_space_service_token(
     let valid = rsky_crypto::verify::verify_signature_digest(&did_key, &digest, &sig, None)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     if !valid {
-        bail!("bad jwt signature");
+        bail!(AuthError::AuthRequired("bad jwt signature".to_string()));
     }
     Ok(claims)
 }
