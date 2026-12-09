@@ -74,6 +74,15 @@ struct Harness {
 }
 
 /// A PDS holding one account, and a space authority published elsewhere.
+///
+/// Built once per test binary, because two things forbid building it twice.
+/// `PDS_DID_PLC_URL` is process-global, so a second build leaves the first
+/// test resolving against the second's PLC -- the authority is not there, the
+/// resolution fails, and a resolution failure is not an `AuthError`, so the
+/// answer is a 500 and a test reads it as the bug it is meant to catch. And
+/// `serve_in` spawns onto the calling runtime, which `#[tokio::test]` gives
+/// each test its own of, so a server built in one test dies when that test
+/// ends. Hence one `#[tokio::test]` below driving every case in turn.
 async fn harness() -> (tempfile::TempDir, Harness) {
     let plc_port = start_container_reachable_plc();
     std::env::set_var("PDS_DID_PLC_URL", format!("http://127.0.0.1:{plc_port}"));
@@ -174,18 +183,29 @@ async fn revoke_nothing(h: &Harness, token: &str) -> (u16, String) {
     (status, res.text().await.unwrap_or_default())
 }
 
+/// Service auth from an authority this PDS does not host: the control the
+/// conformance row `cred.service-auth-after-key-change` begins with, and every
+/// way the same call can be refused.
+///
+/// One test, because the harness can only be built once -- see `harness`.
+#[tokio::test]
+async fn service_auth_from_an_authority_we_do_not_host() {
+    let (_dir, h) = harness().await;
+    a_foreign_authority_may_revoke(&h).await;
+    a_refused_token_is_an_auth_failure(&h).await;
+    every_way_a_token_is_refused(&h).await;
+}
+
 /// The control call of the conformance row `cred.service-auth-after-key-change`:
 /// a space authority this PDS does not host revokes a jti nobody holds, and
 /// the host must accept it.
 ///
 /// This is the remote branch of `resolve_signing_did_key`, which nothing
 /// else exercises end to end.
-#[tokio::test]
-async fn a_foreign_authority_may_revoke_against_a_repo_we_hold() {
-    let (_dir, h) = harness().await;
+async fn a_foreign_authority_may_revoke(h: &Harness) {
     let token = mint_space_service_token(&h.key, &h.authority_did, &h.account_did, REVOKED_LXM)
         .expect("mint the authority's service token");
-    let (status, body) = revoke_nothing(&h, &token).await;
+    let (status, body) = revoke_nothing(h, &token).await;
     assert_eq!(status, 200, "the host refused the authority: {body}");
 }
 
@@ -193,9 +213,7 @@ async fn a_foreign_authority_may_revoke_against_a_repo_we_hold() {
 /// is an authentication failure, not an internal error. The reference answers
 /// 401; a 500 also hides the row from the conformance suite, which treats 5xx
 /// as transient and pends rather than fails.
-#[tokio::test]
-async fn a_service_token_we_refuse_is_an_auth_failure_not_an_internal_error() {
-    let (_dir, h) = harness().await;
+async fn a_refused_token_is_an_auth_failure(h: &Harness) {
     let token = mint_space_service_token(&h.key, &h.authority_did, &h.account_did, REVOKED_LXM)
         .expect("mint the authority's service token");
     // Flip one bit of the signature itself and re-encode, so the token stays
@@ -208,7 +226,7 @@ async fn a_service_token_we_refuse_is_an_auth_failure_not_an_internal_error() {
         .expect("the minted signature is base64");
     sig[0] ^= 0x01;
     parts.push(URL_SAFE_NO_PAD.encode(&sig));
-    let (status, body) = revoke_nothing(&h, &parts.join(".")).await;
+    let (status, body) = revoke_nothing(h, &parts.join(".")).await;
     assert_eq!(status, 401, "a refused token answered {status}: {body}");
 }
 
@@ -218,9 +236,7 @@ async fn a_service_token_we_refuse_is_an_auth_failure_not_an_internal_error() {
 /// for them. One test over all of them, because the arms share a single
 /// failure mode and a 500 on any one of them hides the row from conformance,
 /// which treats 5xx as transient.
-#[tokio::test]
-async fn every_way_a_service_token_is_refused_is_an_auth_failure() {
-    let (_dir, h) = harness().await;
+async fn every_way_a_token_is_refused(h: &Harness) {
     let now = now_secs();
     let other_did = "did:plc:nobodythispdshosts2727";
 
@@ -285,7 +301,7 @@ async fn every_way_a_service_token_is_refused_is_an_auth_failure() {
 
     let mut answers = Vec::new();
     for (what, token) in &cases {
-        let (status, _) = revoke_nothing(&h, token).await;
+        let (status, _) = revoke_nothing(h, token).await;
         answers.push((*what, status));
     }
     let refused: Vec<(&str, u16)> = cases.iter().map(|(what, _)| (*what, 401)).collect();
