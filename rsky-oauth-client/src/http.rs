@@ -1,4 +1,5 @@
 use crate::error::OAuthClientError;
+use crate::store::DpopNonceStore;
 use crate::types::{Clock, DpopHttpRequest, DpopResponse, DpopSigner};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, WWW_AUTHENTICATE};
 use reqwest::StatusCode;
@@ -243,22 +244,64 @@ fn initial_dpop_proof(
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct DpopPostOutcome {
+    pub answer: FormAnswer,
+    pub effective_nonce: Option<String>,
+}
+
+async fn resolve_dpop_nonce(
+    nonce_store: &dyn DpopNonceStore,
+    origin: &str,
+    explicit: Option<&str>,
+) -> Option<String> {
+    if let Some(nonce) = explicit {
+        return Some(nonce.to_string());
+    }
+    match nonce_store.get(origin).await {
+        Ok(nonce) => nonce,
+        Err(err) => {
+            tracing::warn!(origin = %origin, error = %err, "DPoP nonce cache read failed");
+            None
+        }
+    }
+}
+
+async fn store_dpop_nonce(nonce_store: &dyn DpopNonceStore, origin: &str, nonce: Option<&str>) {
+    if let Some(nonce) = nonce {
+        if let Err(err) = nonce_store.set(origin, nonce).await {
+            tracing::warn!(origin = %origin, error = %err, "DPoP nonce cache write failed");
+        }
+    }
+}
+
 pub(crate) async fn dpop_client_post(
     safe_client: &SafeClient,
     clock: &dyn Clock,
+    nonce_store: &dyn DpopNonceStore,
     params: ClientPostParams<'_>,
-    initial_nonce: Option<&str>,
-    server_nonce: &mut Option<String>,
-) -> Result<FormAnswer, OAuthClientError> {
+    explicit_nonce: Option<&str>,
+) -> Result<DpopPostOutcome, OAuthClientError> {
     let parsed_url = safe_client.checked(params.url)?;
+    let origin = parsed_url.origin().ascii_serialization();
+    let initial_nonce = resolve_dpop_nonce(nonce_store, &origin, explicit_nonce).await;
     let htu = normalize_htu(&parsed_url);
-    let proof = initial_dpop_proof(params.dpop, "POST", &htu, clock, None, initial_nonce)?;
+    let proof = initial_dpop_proof(
+        params.dpop,
+        "POST",
+        &htu,
+        clock,
+        None,
+        initial_nonce.as_deref(),
+    )?;
     let answer = post_authenticated_once(safe_client, clock, &parsed_url, &params, &proof).await?;
-    if answer.dpop_nonce.is_some() {
-        server_nonce.clone_from(&answer.dpop_nonce);
-    }
+    let mut server_nonce = answer.dpop_nonce.clone();
     if !is_as_use_dpop_nonce(&answer) {
-        return Ok(answer);
+        store_dpop_nonce(nonce_store, &origin, server_nonce.as_deref()).await;
+        return Ok(DpopPostOutcome {
+            answer,
+            effective_nonce: server_nonce.or(initial_nonce),
+        });
     }
     let Some(fresh_nonce) = answer.dpop_nonce.as_deref() else {
         return Err(OAuthClientError::InvalidResponse(
@@ -266,12 +309,19 @@ pub(crate) async fn dpop_client_post(
         ));
     };
     match params.dpop {
-        DpopSigner::PreSigned(_) => Err(OAuthClientError::UseDpopNonce {
-            nonce: fresh_nonce.to_string(),
-        }),
+        DpopSigner::PreSigned(_) => {
+            store_dpop_nonce(nonce_store, &origin, server_nonce.as_deref()).await;
+            Err(OAuthClientError::UseDpopNonce {
+                nonce: fresh_nonce.to_string(),
+            })
+        }
         DpopSigner::Key(dpop_key) => {
-            if initial_nonce == Some(fresh_nonce) {
-                return Ok(answer);
+            if initial_nonce.as_deref() == Some(fresh_nonce) {
+                store_dpop_nonce(nonce_store, &origin, server_nonce.as_deref()).await;
+                return Ok(DpopPostOutcome {
+                    answer,
+                    effective_nonce: server_nonce.or(initial_nonce),
+                });
             }
             tracing::debug!(url = %htu, "retrying OAuth POST with fresh DPoP nonce");
             let retry_proof =
@@ -282,13 +332,17 @@ pub(crate) async fn dpop_client_post(
             if retry_answer.dpop_nonce.is_some() {
                 server_nonce.clone_from(&retry_answer.dpop_nonce);
             }
+            store_dpop_nonce(nonce_store, &origin, server_nonce.as_deref()).await;
             if is_as_use_dpop_nonce(&retry_answer) && retry_answer.dpop_nonce.is_none() {
                 return Err(OAuthClientError::InvalidResponse(
                     "authorization server returned use_dpop_nonce without DPoP-Nonce header"
                         .to_string(),
                 ));
             }
-            Ok(retry_answer)
+            Ok(DpopPostOutcome {
+                answer: retry_answer,
+                effective_nonce: server_nonce.or(initial_nonce),
+            })
         }
     }
 }
@@ -347,9 +401,19 @@ async fn read_dpop_response(
 pub(crate) async fn send_dpop_request(
     safe_client: &SafeClient,
     clock: &dyn Clock,
-    request: DpopHttpRequest<'_>,
-) -> Result<(DpopResponse, Option<String>), OAuthClientError> {
+    nonce_store: &dyn DpopNonceStore,
+    mut request: DpopHttpRequest<'_>,
+) -> Result<DpopResponse, OAuthClientError> {
     let parsed_url = safe_client.checked(request.url)?;
+    let origin = parsed_url.origin().ascii_serialization();
+    let cached_nonce = if request.dpop_nonce.is_none() {
+        resolve_dpop_nonce(nonce_store, &origin, None).await
+    } else {
+        None
+    };
+    if let Some(nonce) = cached_nonce.as_deref() {
+        request.dpop_nonce = Some(nonce);
+    }
     let htu = normalize_htu(&parsed_url);
     let htm = request.method.as_str();
     let max_bytes = request
@@ -372,17 +436,20 @@ pub(crate) async fn send_dpop_request(
     if let (true, Some(fresh_nonce)) = (is_nonce_challenge, nonce) {
         match request.dpop {
             DpopSigner::PreSigned(_) => {
+                store_dpop_nonce(nonce_store, &origin, Some(&fresh_nonce)).await;
                 return Err(OAuthClientError::UseDpopNonce { nonce: fresh_nonce });
             }
             DpopSigner::Key(dpop_key) => {
                 if request.dpop_nonce == Some(fresh_nonce.as_str()) {
-                    return read_dpop_response(
+                    let (resp, server_nonce) = read_dpop_response(
                         response,
                         Some(fresh_nonce.clone()),
                         Some(fresh_nonce),
                         max_bytes,
                     )
-                    .await;
+                    .await?;
+                    store_dpop_nonce(nonce_store, &origin, server_nonce.as_deref()).await;
+                    return Ok(resp);
                 }
                 tracing::debug!(
                     url = %htu,
@@ -399,28 +466,33 @@ pub(crate) async fn send_dpop_request(
                 )?;
                 let retry_response =
                     send_resource_once(safe_client, &parsed_url, &request, &retry_proof).await?;
-                return read_dpop_response(
+                let (resp, server_nonce) = read_dpop_response(
                     retry_response,
                     Some(fresh_nonce.clone()),
                     Some(fresh_nonce),
                     max_bytes,
                 )
-                .await;
+                .await?;
+                store_dpop_nonce(nonce_store, &origin, server_nonce.as_deref()).await;
+                return Ok(resp);
             }
         }
     }
-    read_dpop_response(
+    let (resp, server_nonce) = read_dpop_response(
         response,
         request.dpop_nonce.map(ToOwned::to_owned),
         None,
         max_bytes,
     )
-    .await
+    .await?;
+    store_dpop_nonce(nonce_store, &origin, server_nonce.as_deref()).await;
+    Ok(resp)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::MemoryDpopNonceStore;
     use crate::test_support::{
         test_key, FixedClock, MockResponse, MockServer, FIXED_NOW, TEST_CLIENT_ID,
     };
@@ -540,14 +612,15 @@ mod tests {
 
         let safe = permissive_client();
         let clock = FixedClock(FIXED_NOW);
+        let nonce_store = MemoryDpopNonceStore::default();
         let signing_key = test_key("kid-pinned");
         let dpop_key = test_key("dpop");
         let url = format!("{}/oauth/token?ignored=1#frag", server.origin);
-        let mut server_nonce = None;
 
-        let answer = dpop_client_post(
+        let outcome = dpop_client_post(
             &safe,
             &clock,
+            &nonce_store,
             ClientPostParams {
                 client_id: TEST_CLIENT_ID,
                 signing_key: &signing_key,
@@ -557,13 +630,16 @@ mod tests {
                 form: &[("grant_type", "authorization_code")],
             },
             None,
-            &mut server_nonce,
         )
         .await
         .unwrap();
 
-        assert_eq!(answer.status, StatusCode::OK);
-        assert_eq!(server_nonce.as_deref(), Some("nonce-rotated"));
+        assert_eq!(outcome.answer.status, StatusCode::OK);
+        assert_eq!(outcome.effective_nonce.as_deref(), Some("nonce-rotated"));
+        assert_eq!(
+            nonce_store.get(&server.origin).await.unwrap().as_deref(),
+            Some("nonce-rotated")
+        );
 
         let recorded = server.recorded();
         assert_eq!(recorded.len(), 2);
@@ -602,6 +678,7 @@ mod tests {
     async fn dpop_client_post_nonce_edge_cases_and_transport_errors() {
         let safe = permissive_client();
         let clock = FixedClock(FIXED_NOW);
+        let nonce_store = MemoryDpopNonceStore::default();
         let signing_key = test_key("k1");
         let dpop_key = test_key("dpop");
 
@@ -614,10 +691,10 @@ mod tests {
                 .with_header("DPoP-Nonce", format!("n-{n}"))
         })
         .await;
-        let mut nonce = None;
-        let answer = dpop_client_post(
+        let outcome = dpop_client_post(
             &safe,
             &clock,
+            &nonce_store,
             ClientPostParams {
                 client_id: TEST_CLIENT_ID,
                 signing_key: &signing_key,
@@ -627,11 +704,10 @@ mod tests {
                 form: &[],
             },
             None,
-            &mut nonce,
         )
         .await
         .unwrap();
-        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+        assert_eq!(outcome.answer.status, StatusCode::BAD_REQUEST);
         assert_eq!(always_nonce.recorded().len(), 2);
 
         // If server echoes the exact same nonce we already sent, skip retry (1 request).
@@ -640,10 +716,10 @@ mod tests {
                 .with_header("DPoP-Nonce", "same-nonce")
         })
         .await;
-        let mut same_nonce = None;
-        let answer = dpop_client_post(
+        let outcome = dpop_client_post(
             &safe,
             &clock,
+            &nonce_store,
             ClientPostParams {
                 client_id: TEST_CLIENT_ID,
                 signing_key: &signing_key,
@@ -653,13 +729,12 @@ mod tests {
                 form: &[],
             },
             Some("same-nonce"),
-            &mut same_nonce,
         )
         .await
         .unwrap();
-        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+        assert_eq!(outcome.answer.status, StatusCode::BAD_REQUEST);
         assert_eq!(echo_same.recorded().len(), 1);
-        assert_eq!(same_nonce.as_deref(), Some("same-nonce"));
+        assert_eq!(outcome.effective_nonce.as_deref(), Some("same-nonce"));
 
         // Non-nonce error -> never retried (1 attempt).
         let invalid_grant = MockServer::start(|_| {
@@ -667,9 +742,10 @@ mod tests {
                 .with_header("DPoP-Nonce", "n")
         })
         .await;
-        let answer = dpop_client_post(
+        let outcome = dpop_client_post(
             &safe,
             &clock,
+            &nonce_store,
             ClientPostParams {
                 client_id: TEST_CLIENT_ID,
                 signing_key: &signing_key,
@@ -679,11 +755,10 @@ mod tests {
                 form: &[],
             },
             None,
-            &mut nonce,
         )
         .await
         .unwrap();
-        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+        assert_eq!(outcome.answer.status, StatusCode::BAD_REQUEST);
         assert_eq!(invalid_grant.recorded().len(), 1);
 
         // 400 use_dpop_nonce WITHOUT DPoP-Nonce header is rejected as InvalidResponse.
@@ -693,6 +768,7 @@ mod tests {
         let err = dpop_client_post(
             &safe,
             &clock,
+            &nonce_store,
             ClientPostParams {
                 client_id: TEST_CLIENT_ID,
                 signing_key: &signing_key,
@@ -702,7 +778,6 @@ mod tests {
                 form: &[],
             },
             None,
-            &mut nonce,
         )
         .await
         .unwrap_err();
@@ -721,10 +796,10 @@ mod tests {
             }
         })
         .await;
-        let mut fresh = None;
         let err = dpop_client_post(
             &safe,
             &clock,
+            &nonce_store,
             ClientPostParams {
                 client_id: TEST_CLIENT_ID,
                 signing_key: &signing_key,
@@ -734,18 +809,25 @@ mod tests {
                 form: &[],
             },
             None,
-            &mut fresh,
         )
         .await
         .unwrap_err();
         assert!(matches!(err, OAuthClientError::InvalidResponse(_)));
-        assert_eq!(fresh.as_deref(), Some("n-once"));
+        assert_eq!(
+            nonce_store
+                .get(&retry_missing_srv.origin)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("n-once")
+        );
 
         // Public policy refuses loopback without opening a socket.
         let public = SafeClient::new(NetworkPolicy::PUBLIC, Duration::from_secs(5)).unwrap();
         let err = dpop_client_post(
             &public,
             &clock,
+            &nonce_store,
             ClientPostParams {
                 client_id: TEST_CLIENT_ID,
                 signing_key: &signing_key,
@@ -755,7 +837,6 @@ mod tests {
                 form: &[],
             },
             None,
-            &mut nonce,
         )
         .await
         .unwrap_err();
@@ -764,11 +845,11 @@ mod tests {
             OAuthClientError::Fetch(FetchError::Refused { .. })
         ));
 
-        // Closed port exercises FetchError::Transport in post_form and leaves server_nonce None.
-        let mut transport_nonce = None;
+        // Closed port exercises FetchError::Transport in post_form and does not cache stale nonce.
         let err = dpop_client_post(
             &safe,
             &clock,
+            &nonce_store,
             ClientPostParams {
                 client_id: TEST_CLIENT_ID,
                 signing_key: &signing_key,
@@ -778,7 +859,6 @@ mod tests {
                 form: &[],
             },
             Some("stale-nonce"),
-            &mut transport_nonce,
         )
         .await
         .unwrap_err();
@@ -786,7 +866,7 @@ mod tests {
             err,
             OAuthClientError::Fetch(FetchError::Transport(_))
         ));
-        assert_eq!(transport_nonce, None);
+        assert_eq!(nonce_store.get("http://127.0.0.1:1").await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -804,12 +884,13 @@ mod tests {
 
         let safe = permissive_client();
         let clock = FixedClock(FIXED_NOW);
+        let nonce_store = MemoryDpopNonceStore::default();
         let signing_key = test_key("k1");
-        let mut nonce = None;
 
         let err = dpop_client_post(
             &safe,
             &clock,
+            &nonce_store,
             ClientPostParams {
                 client_id: TEST_CLIENT_ID,
                 signing_key: &signing_key,
@@ -819,7 +900,6 @@ mod tests {
                 form: &[],
             },
             None,
-            &mut nonce,
         )
         .await
         .unwrap_err();
@@ -827,13 +907,17 @@ mod tests {
             err,
             OAuthClientError::UseDpopNonce { ref nonce } if nonce == "fresh-presigned-nonce"
         ));
-        assert_eq!(nonce.as_deref(), Some("fresh-presigned-nonce"));
+        assert_eq!(
+            nonce_store.get(&server.origin).await.unwrap().as_deref(),
+            Some("fresh-presigned-nonce")
+        );
         assert_eq!(server.recorded().len(), 1);
         assert_eq!(server.recorded()[0].header("dpop"), Some("presigned-v1"));
 
         let ok = dpop_client_post(
             &safe,
             &clock,
+            &nonce_store,
             ClientPostParams {
                 client_id: TEST_CLIENT_ID,
                 signing_key: &signing_key,
@@ -843,12 +927,15 @@ mod tests {
                 form: &[],
             },
             None,
-            &mut nonce,
         )
         .await
         .unwrap();
-        assert_eq!(ok.status, StatusCode::OK);
-        assert_eq!(nonce.as_deref(), Some("next-presigned-nonce"));
+        assert_eq!(ok.answer.status, StatusCode::OK);
+        assert_eq!(ok.effective_nonce.as_deref(), Some("next-presigned-nonce"));
+        assert_eq!(
+            nonce_store.get(&server.origin).await.unwrap().as_deref(),
+            Some("next-presigned-nonce")
+        );
         assert_eq!(server.recorded().len(), 2);
         assert_eq!(server.recorded()[1].header("dpop"), Some("presigned-v2"));
 
@@ -856,6 +943,7 @@ mod tests {
         let err = dpop_client_post(
             &safe,
             &clock,
+            &nonce_store,
             ClientPostParams {
                 client_id: TEST_CLIENT_ID,
                 signing_key: &signing_key,
@@ -865,7 +953,6 @@ mod tests {
                 form: &[],
             },
             None,
-            &mut nonce,
         )
         .await
         .unwrap_err();
@@ -896,6 +983,7 @@ mod tests {
 
         let safe = permissive_client();
         let clock = FixedClock(FIXED_NOW);
+        let nonce_store = MemoryDpopNonceStore::default();
         let dpop_key = test_key("dpop");
         let token = "access-token-for-ath";
         let mut extra_headers = HeaderMap::new();
@@ -911,9 +999,10 @@ mod tests {
             server.origin
         );
 
-        let (response, server_nonce) = send_dpop_request(
+        let response = send_dpop_request(
             &safe,
             &clock,
+            &nonce_store,
             DpopHttpRequest {
                 method: Method::POST,
                 url: &url,
@@ -930,7 +1019,10 @@ mod tests {
 
         assert_eq!(response.status, StatusCode::OK);
         assert_eq!(response.dpop_nonce.as_deref(), Some("rs-nonce-1"));
-        assert_eq!(server_nonce.as_deref(), Some("rs-nonce-1"));
+        assert_eq!(
+            nonce_store.get(&server.origin).await.unwrap().as_deref(),
+            Some("rs-nonce-1")
+        );
 
         let recorded = server.recorded();
         assert_eq!(recorded.len(), 2);
@@ -982,11 +1074,13 @@ mod tests {
 
         let safe = permissive_client();
         let clock = FixedClock(FIXED_NOW);
+        let nonce_store = MemoryDpopNonceStore::default();
         let dpop_key = test_key("dpop");
 
         let err = send_dpop_request(
             &safe,
             &clock,
+            &nonce_store,
             DpopHttpRequest {
                 method: Method::GET,
                 url: &format!("{}/need-nonce", server.origin),
@@ -1004,12 +1098,17 @@ mod tests {
             err,
             OAuthClientError::UseDpopNonce { ref nonce } if nonce == "rs-presigned-nonce"
         ));
+        assert_eq!(
+            nonce_store.get(&server.origin).await.unwrap().as_deref(),
+            Some("rs-presigned-nonce")
+        );
 
         // Same nonce echoed back skips retry for Key.
         let before = server.recorded().len();
-        let (same, same_srv_nonce) = send_dpop_request(
+        let same = send_dpop_request(
             &safe,
             &clock,
+            &nonce_store,
             DpopHttpRequest {
                 method: Method::GET,
                 url: &format!("{}/need-nonce", server.origin),
@@ -1024,12 +1123,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(same.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(same_srv_nonce.as_deref(), Some("rs-presigned-nonce"));
         assert_eq!(server.recorded().len(), before + 1);
 
-        let (ok, ok_srv_nonce) = send_dpop_request(
+        let ok = send_dpop_request(
             &safe,
             &clock,
+            &nonce_store,
             DpopHttpRequest {
                 method: Method::GET,
                 url: &format!("{}/ok", server.origin),
@@ -1045,13 +1144,17 @@ mod tests {
         .unwrap();
         assert_eq!(ok.status, StatusCode::OK);
         assert_eq!(ok.dpop_nonce.as_deref(), Some("ok-nonce"));
-        assert_eq!(ok_srv_nonce.as_deref(), Some("ok-nonce"));
+        assert_eq!(
+            nonce_store.get(&server.origin).await.unwrap().as_deref(),
+            Some("ok-nonce")
+        );
 
         // When RS omits DPoP-Nonce on 2xx, caller's previous dpop_nonce is preserved,
-        // while server_nonce is None so the cache does not re-write a stale nonce.
-        let (preserved, preserved_srv_nonce) = send_dpop_request(
+        // without overwriting the cached nonce.
+        let preserved = send_dpop_request(
             &safe,
             &clock,
+            &nonce_store,
             DpopHttpRequest {
                 method: Method::GET,
                 url: &format!("{}/ok-no-nonce", server.origin),
@@ -1067,13 +1170,17 @@ mod tests {
         .unwrap();
         assert_eq!(preserved.status, StatusCode::OK);
         assert_eq!(preserved.dpop_nonce.as_deref(), Some("cached-rs-nonce"));
-        assert_eq!(preserved_srv_nonce, None);
+        assert_eq!(
+            nonce_store.get(&server.origin).await.unwrap().as_deref(),
+            Some("ok-nonce")
+        );
 
         // Invalid header value (newline in token or presigned proof) rejected as Config.
         assert!(matches!(
             send_dpop_request(
                 &safe,
                 &clock,
+                &nonce_store,
                 DpopHttpRequest {
                     method: Method::GET,
                     url: &format!("{}/ok", server.origin),
@@ -1093,6 +1200,7 @@ mod tests {
             send_dpop_request(
                 &safe,
                 &clock,
+                &nonce_store,
                 DpopHttpRequest {
                     method: Method::GET,
                     url: &format!("{}/ok", server.origin),
@@ -1110,9 +1218,10 @@ mod tests {
         ));
 
         let before = server.recorded().len();
-        let (unauth, _) = send_dpop_request(
+        let unauth = send_dpop_request(
             &safe,
             &clock,
+            &nonce_store,
             DpopHttpRequest {
                 method: Method::GET,
                 url: &format!("{}/invalid-token", server.origin),
@@ -1132,6 +1241,7 @@ mod tests {
         let too_big = send_dpop_request(
             &safe,
             &clock,
+            &nonce_store,
             DpopHttpRequest {
                 method: Method::GET,
                 url: &format!("{}/big", server.origin),
@@ -1150,9 +1260,10 @@ mod tests {
             OAuthClientError::Fetch(FetchError::TooLarge { limit: 50, .. })
         ));
 
-        let (pre_no_hdr, _) = send_dpop_request(
+        let pre_no_hdr = send_dpop_request(
             &safe,
             &clock,
+            &nonce_store,
             DpopHttpRequest {
                 method: Method::GET,
                 url: &format!("{}/need-nonce-no-header", server.origin),
@@ -1168,9 +1279,10 @@ mod tests {
         .unwrap();
         assert_eq!(pre_no_hdr.status, StatusCode::UNAUTHORIZED);
 
-        let (key_no_hdr, _) = send_dpop_request(
+        let key_no_hdr = send_dpop_request(
             &safe,
             &clock,
+            &nonce_store,
             DpopHttpRequest {
                 method: Method::GET,
                 url: &format!("{}/need-nonce-no-header", server.origin),
@@ -1189,6 +1301,7 @@ mod tests {
         let transport_err = send_dpop_request(
             &safe,
             &clock,
+            &nonce_store,
             DpopHttpRequest {
                 method: Method::GET,
                 url: "http://127.0.0.1:1/xrpc/test",

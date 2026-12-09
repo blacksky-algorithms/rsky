@@ -33,13 +33,22 @@ use rsky_syntax::did::is_valid_atproto_did;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
-use url::Url;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_STATE_TTL_SECS: u64 = 600;
 const DEFAULT_REFRESH_LEEWAY_SECS: u64 = 30;
 const STATE_BYTES: usize = 32;
 const INVALID_GRANT_ERROR: &str = "invalid_grant";
+
+struct BestEffortRevoke<'a> {
+    issuer: &'a str,
+    revocation_endpoint: Option<&'a str>,
+    client_key_kid: &'a str,
+    dpop: DpopSigner<'a>,
+    dpop_nonce: Option<&'a str>,
+    refresh_token: Option<&'a str>,
+    access_token: &'a str,
+}
 
 fn random_state() -> String {
     URL_SAFE_NO_PAD.encode(rsky_crypto::utils::random_bytes(STATE_BYTES))
@@ -185,27 +194,6 @@ impl ConfidentialOAuthClient {
         self.nonce_store.as_ref()
     }
 
-    async fn resolve_dpop_nonce(&self, origin: &str, explicit: Option<&str>) -> Option<String> {
-        if let Some(nonce) = explicit {
-            return Some(nonce.to_string());
-        }
-        match self.nonce_store.get(origin).await {
-            Ok(nonce) => nonce,
-            Err(err) => {
-                tracing::warn!(origin = %origin, error = %err, "DPoP nonce cache read failed");
-                None
-            }
-        }
-    }
-
-    async fn store_dpop_nonce(&self, origin: &str, nonce: Option<&str>) {
-        if let Some(nonce) = nonce {
-            if let Err(err) = self.nonce_store.set(origin, nonce).await {
-                tracing::warn!(origin = %origin, error = %err, "DPoP nonce cache write failed");
-            }
-        }
-    }
-
     pub async fn discover_authorization_server(
         &self,
         pds_url: &str,
@@ -331,17 +319,10 @@ impl ConfidentialOAuthClient {
             form.push(("prompt", prompt));
         }
 
-        let par_origin = Url::parse(&server.pushed_authorization_request_endpoint)
-            .expect("validated PAR endpoint")
-            .origin()
-            .ascii_serialization();
-        let initial_nonce = self
-            .resolve_dpop_nonce(&par_origin, options.dpop_nonce)
-            .await;
-        let mut server_nonce = None;
-        let post_result = dpop_client_post(
+        let outcome = dpop_client_post(
             &self.safe_client,
             self.clock.as_ref(),
+            self.nonce_store.as_ref(),
             ClientPostParams {
                 client_id: self.config.client_id(),
                 signing_key,
@@ -350,13 +331,10 @@ impl ConfidentialOAuthClient {
                 dpop: dpop_signer,
                 form: &form,
             },
-            initial_nonce.as_deref(),
-            &mut server_nonce,
+            options.dpop_nonce,
         )
-        .await;
-        self.store_dpop_nonce(&par_origin, server_nonce.as_deref())
-            .await;
-        let answer = post_result?;
+        .await?;
+        let answer = outcome.answer;
 
         if !answer.status.is_success() {
             return Err(server_error(&answer));
@@ -397,7 +375,7 @@ impl ConfidentialOAuthClient {
                 revocation_endpoint: server.revocation_endpoint,
                 client_key_kid: client_key_kid.to_string(),
                 dpop_key: owned_dpop_key,
-                dpop_nonce: server_nonce.or(initial_nonce),
+                dpop_nonce: outcome.effective_nonce,
                 expected_did,
                 pds_url,
             },
@@ -440,18 +418,10 @@ impl ConfidentialOAuthClient {
             ("code_verifier", pending.code_verifier.as_str()),
         ];
 
-        let token_origin = self
-            .safe_client
-            .checked(&pending.token_endpoint)?
-            .origin()
-            .ascii_serialization();
-        let initial_nonce = self
-            .resolve_dpop_nonce(&token_origin, pending.dpop_nonce.as_deref())
-            .await;
-        let mut server_nonce = None;
-        let post_result = dpop_client_post(
+        let outcome = dpop_client_post(
             &self.safe_client,
             self.clock.as_ref(),
+            self.nonce_store.as_ref(),
             ClientPostParams {
                 client_id: self.config.client_id(),
                 signing_key,
@@ -460,14 +430,11 @@ impl ConfidentialOAuthClient {
                 dpop: dpop_signer,
                 form: &form,
             },
-            initial_nonce.as_deref(),
-            &mut server_nonce,
+            pending.dpop_nonce.as_deref(),
         )
-        .await;
-        self.store_dpop_nonce(&token_origin, server_nonce.as_deref())
-            .await;
-        let answer = post_result?;
-        let effective_nonce = server_nonce.or(initial_nonce);
+        .await?;
+        let answer = outcome.answer;
+        let effective_nonce = outcome.effective_nonce;
 
         if !answer.status.is_success() {
             return Err(server_error(&answer));
@@ -525,44 +492,36 @@ impl ConfidentialOAuthClient {
         Ok(pds_url)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn best_effort_revoke_tokens(
-        &self,
-        issuer: &str,
-        revocation_endpoint: Option<&str>,
-        client_key_kid: &str,
-        dpop_signer: DpopSigner<'_>,
-        dpop_nonce: Option<&str>,
-        refresh_token: Option<&str>,
-        access_token: &str,
-    ) {
-        let (Some(revocation_endpoint), DpopSigner::Key(key)) = (revocation_endpoint, dpop_signer)
+    async fn best_effort_revoke_tokens(&self, req: BestEffortRevoke<'_>) {
+        let (Some(revocation_endpoint), DpopSigner::Key(key)) = (req.revocation_endpoint, req.dpop)
         else {
             return;
         };
-        let Some((token, hint)) = refresh_token
+        let Some((token, hint)) = req
+            .refresh_token
             .filter(|t| !t.is_empty())
             .map(|t| (t, TokenTypeHint::RefreshToken))
             .or_else(|| {
-                (!access_token.is_empty()).then_some((access_token, TokenTypeHint::AccessToken))
+                (!req.access_token.is_empty())
+                    .then_some((req.access_token, TokenTypeHint::AccessToken))
             })
         else {
             return;
         };
         if let Err(err) = self
             .revoke_token(RevokeTokenRequest {
-                issuer,
+                issuer: req.issuer,
                 revocation_endpoint,
                 token,
                 token_type_hint: Some(hint),
-                client_key_kid,
+                client_key_kid: req.client_key_kid,
                 dpop: DpopSigner::Key(key),
-                dpop_nonce,
+                dpop_nonce: req.dpop_nonce,
             })
             .await
         {
             tracing::warn!(
-                issuer = %issuer,
+                issuer = %req.issuer,
                 error = %err,
                 "failed to revoke rejected token"
             );
@@ -576,15 +535,15 @@ impl ConfidentialOAuthClient {
         dpop_signer: DpopSigner<'_>,
         dpop_nonce: Option<&str>,
     ) {
-        self.best_effort_revoke_tokens(
-            &pending.issuer,
-            pending.revocation_endpoint.as_deref(),
-            &pending.client_key_kid,
-            dpop_signer,
+        self.best_effort_revoke_tokens(BestEffortRevoke {
+            issuer: &pending.issuer,
+            revocation_endpoint: pending.revocation_endpoint.as_deref(),
+            client_key_kid: &pending.client_key_kid,
+            dpop: dpop_signer,
             dpop_nonce,
-            tokens.refresh_token.as_deref(),
-            &tokens.access_token,
-        )
+            refresh_token: tokens.refresh_token.as_deref(),
+            access_token: &tokens.access_token,
+        })
         .await;
     }
 
@@ -643,17 +602,10 @@ impl ConfidentialOAuthClient {
             ("grant_type", GRANT_REFRESH_TOKEN),
             ("refresh_token", request.refresh_token),
         ];
-        let token_origin = Url::parse(&metadata.token_endpoint)
-            .expect("validated token endpoint")
-            .origin()
-            .ascii_serialization();
-        let initial_nonce = self
-            .resolve_dpop_nonce(&token_origin, request.dpop_nonce)
-            .await;
-        let mut server_nonce = None;
-        let post_result = dpop_client_post(
+        let outcome = match dpop_client_post(
             &self.safe_client,
             self.clock.as_ref(),
+            self.nonce_store.as_ref(),
             ClientPostParams {
                 client_id: self.config.client_id(),
                 signing_key,
@@ -662,14 +614,11 @@ impl ConfidentialOAuthClient {
                 dpop: request.dpop,
                 form: &form,
             },
-            initial_nonce.as_deref(),
-            &mut server_nonce,
+            request.dpop_nonce,
         )
-        .await;
-        self.store_dpop_nonce(&token_origin, server_nonce.as_deref())
-            .await;
-        let answer = match post_result {
-            Ok(answer) => answer,
+        .await
+        {
+            Ok(outcome) => outcome,
             Err(OAuthClientError::UseDpopNonce { nonce }) => {
                 return Err(RefreshError::UseDpopNonce { nonce });
             }
@@ -681,6 +630,7 @@ impl ConfidentialOAuthClient {
                 });
             }
         };
+        let answer = outcome.answer;
 
         if !answer.status.is_success() {
             let (error, description) = parse_oauth_error(&answer.body);
@@ -712,8 +662,7 @@ impl ConfidentialOAuthClient {
                 error: "invalid_token_response".to_string(),
                 description: Some("malformed token response JSON".to_string()),
             })?;
-        let effective_nonce = server_nonce.or(initial_nonce);
-        let tokens = raw.into_token_response(effective_nonce, Some(verified_pds));
+        let tokens = raw.into_token_response(outcome.effective_nonce, Some(verified_pds));
         if let Err(err) = validate_token_fields(&tokens) {
             return Err(RefreshError::Fatal {
                 error: "invalid_token_response".to_string(),
@@ -741,18 +690,10 @@ impl ConfidentialOAuthClient {
         if let Some(hint) = request.token_type_hint {
             form.push(("token_type_hint", hint.as_str()));
         }
-        let revoke_origin = self
-            .safe_client
-            .checked(request.revocation_endpoint)?
-            .origin()
-            .ascii_serialization();
-        let initial_nonce = self
-            .resolve_dpop_nonce(&revoke_origin, request.dpop_nonce)
-            .await;
-        let mut server_nonce = None;
-        let post_result = dpop_client_post(
+        let outcome = dpop_client_post(
             &self.safe_client,
             self.clock.as_ref(),
+            self.nonce_store.as_ref(),
             ClientPostParams {
                 client_id: self.config.client_id(),
                 signing_key,
@@ -761,18 +702,14 @@ impl ConfidentialOAuthClient {
                 dpop: request.dpop,
                 form: &form,
             },
-            initial_nonce.as_deref(),
-            &mut server_nonce,
+            request.dpop_nonce,
         )
-        .await;
-        self.store_dpop_nonce(&revoke_origin, server_nonce.as_deref())
-            .await;
-        let answer = post_result?;
+        .await?;
 
-        if !answer.status.is_success() {
-            return Err(server_error(&answer));
+        if !outcome.answer.status.is_success() {
+            return Err(server_error(&outcome.answer));
         }
-        Ok(server_nonce.or(initial_nonce))
+        Ok(outcome.effective_nonce)
     }
 
     /// Sends a DPoP-bound HTTP request to a resource server with `ath` and normalized `htu`,
@@ -784,33 +721,15 @@ impl ConfidentialOAuthClient {
     /// to the nonce used for the request without rewriting the cache.
     pub async fn send_dpop_request(
         &self,
-        mut request: DpopHttpRequest<'_>,
+        request: DpopHttpRequest<'_>,
     ) -> Result<DpopResponse, OAuthClientError> {
-        let origin = self
-            .safe_client
-            .checked(request.url)?
-            .origin()
-            .ascii_serialization();
-        let cached_nonce = if request.dpop_nonce.is_none() {
-            self.resolve_dpop_nonce(&origin, None).await
-        } else {
-            None
-        };
-        if let Some(nonce) = cached_nonce.as_deref() {
-            request.dpop_nonce = Some(nonce);
-        }
-        match send_dpop_request(&self.safe_client, self.clock.as_ref(), request).await {
-            Ok((resp, server_nonce)) => {
-                self.store_dpop_nonce(&origin, server_nonce.as_deref())
-                    .await;
-                Ok(resp)
-            }
-            Err(OAuthClientError::UseDpopNonce { nonce }) => {
-                self.store_dpop_nonce(&origin, Some(&nonce)).await;
-                Err(OAuthClientError::UseDpopNonce { nonce })
-            }
-            Err(err) => Err(err),
-        }
+        send_dpop_request(
+            &self.safe_client,
+            self.clock.as_ref(),
+            self.nonce_store.as_ref(),
+            request,
+        )
+        .await
     }
 
     /// Starts an authorization flow via PAR and persists the pending state in [`StateStore`]
@@ -853,15 +772,15 @@ impl ConfidentialOAuthClient {
                     return;
                 }
             };
-        self.best_effort_revoke_tokens(
-            &session.issuer,
-            metadata.revocation_endpoint.as_deref(),
-            &session.client_key_kid,
-            DpopSigner::Key(&session.dpop_key),
-            None,
-            session.refresh_token.as_deref(),
-            &session.access_token,
-        )
+        self.best_effort_revoke_tokens(BestEffortRevoke {
+            issuer: &session.issuer,
+            revocation_endpoint: metadata.revocation_endpoint.as_deref(),
+            client_key_kid: &session.client_key_kid,
+            dpop: DpopSigner::Key(&session.dpop_key),
+            dpop_nonce: None,
+            refresh_token: session.refresh_token.as_deref(),
+            access_token: &session.access_token,
+        })
         .await;
     }
 
@@ -976,6 +895,14 @@ impl ConfidentialOAuthClient {
         match self.session_store.get(sub).await {
             Ok(Some(session)) => {
                 if session.sub != sub {
+                    if let Err(err) = self.session_store.delete(sub).await {
+                        tracing::warn!(
+                            sub = %sub,
+                            stored_sub = %session.sub,
+                            error = %err,
+                            "failed to delete corrupted session with mismatched sub"
+                        );
+                    }
                     return Err(RefreshError::Fatal {
                         error: "sub_mismatch".to_string(),
                         description: Some(format!(
@@ -1049,15 +976,15 @@ impl ConfidentialOAuthClient {
             expires_at: tokens.expires_in.map(|secs| now.saturating_add(secs)),
         };
         if let Err(err) = self.session_store.set(sub, updated.clone()).await {
-            self.best_effort_revoke_tokens(
-                &updated.issuer,
-                metadata.revocation_endpoint.as_deref(),
-                &updated.client_key_kid,
-                DpopSigner::Key(&updated.dpop_key),
-                dpop_nonce.as_deref(),
-                updated.refresh_token.as_deref(),
-                &updated.access_token,
-            )
+            self.best_effort_revoke_tokens(BestEffortRevoke {
+                issuer: &updated.issuer,
+                revocation_endpoint: metadata.revocation_endpoint.as_deref(),
+                client_key_kid: &updated.client_key_kid,
+                dpop: DpopSigner::Key(&updated.dpop_key),
+                dpop_nonce: dpop_nonce.as_deref(),
+                refresh_token: updated.refresh_token.as_deref(),
+                access_token: &updated.access_token,
+            })
             .await;
             if let Err(del_err) = self.session_store.delete(sub).await {
                 tracing::warn!(sub = %sub, error = %del_err, "failed to delete session after store write error");
@@ -2763,7 +2690,7 @@ mod tests {
             RefreshError::Fatal { ref error, .. } if error == "session_not_found"
         ));
 
-        // Corrupted store entry whose session.sub != requested sub returns Fatal sub_mismatch.
+        // Corrupted store entry whose session.sub != requested sub is deleted and returns Fatal sub_mismatch.
         let mut wrong_sub = cached.clone();
         wrong_sub.sub = TEST_DID_OTHER.to_string();
         client
@@ -2775,6 +2702,12 @@ mod tests {
             client.restore_session(TEST_DID_ALICE).await.unwrap_err(),
             RefreshError::Fatal { ref error, .. } if error == "sub_mismatch"
         ));
+        assert!(client
+            .session_store()
+            .get(TEST_DID_ALICE)
+            .await
+            .unwrap()
+            .is_none());
 
         // Session with no refresh token is deleted and returns Fatal no_refresh_token.
         let mut no_rt = cached;
@@ -3219,7 +3152,7 @@ mod tests {
         ));
 
         // Delete failure on no_refresh_token logs warn and still returns Fatal.
-        let mut no_rt_session = expired_session;
+        let mut no_rt_session = expired_session.clone();
         no_rt_session.refresh_token = None;
         let del_no_rt_store = Arc::new(FailingStores {
             fail_get: false,
@@ -3233,6 +3166,23 @@ mod tests {
                 .await
                 .unwrap_err(),
             RefreshError::Fatal { ref error, .. } if error == "no_refresh_token"
+        ));
+
+        // Delete failure on sub_mismatch logs warn and still returns Fatal.
+        let mut wrong_sub_session = expired_session;
+        wrong_sub_session.sub = TEST_DID_OTHER.to_string();
+        let del_sub_err_store = Arc::new(FailingStores {
+            fail_get: false,
+            session: Some(wrong_sub_session),
+        });
+        let del_sub_err_client = test_client(vec![test_key("k1")], Some(plc_server.origin.clone()))
+            .with_session_store(del_sub_err_store);
+        assert!(matches!(
+            del_sub_err_client
+                .restore_session(TEST_DID_ALICE)
+                .await
+                .unwrap_err(),
+            RefreshError::Fatal { ref error, .. } if error == "sub_mismatch"
         ));
     }
 
