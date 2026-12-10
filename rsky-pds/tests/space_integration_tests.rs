@@ -6750,3 +6750,66 @@ async fn a_space_record_over_one_mebibyte_is_refused() {
     .await;
     assert_eq!(status, Status::PayloadTooLarge);
 }
+
+/// A cursor this host's own paging could never have produced is refused, not
+/// quietly dropped.
+///
+/// `listRecords` answers a `collection/rkey` cursor, and the reader takes one
+/// apart with `split_once('/')`. A cursor without a `/` yields `None` there,
+/// so the request is served as though no cursor had been sent at all: the
+/// client asks to continue and is handed the **first page** instead. Nothing
+/// tells it, so it re-processes what it already has, or loops.
+///
+/// The lexicon declares `InvalidCursor` for this, and the reference refuses a
+/// malformed cursor in four places — `actor-store/space/reader.ts:79`, `:159`
+/// and `:336`, and `api/com/atproto/space/listRepoOps.ts:94`.
+#[ignore = "bug: a malformed cursor is silently ignored and the first page returned"]
+#[tokio::test]
+async fn a_cursor_that_is_not_a_cursor_is_refused() {
+    let s = setup().await;
+    create_post(&s, "3ka", "first").await;
+    create_post(&s, "3kb", "second").await;
+
+    // What a real cursor does, so the refusal below cannot be confused with
+    // paging being broken generally.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}&limit=1",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let real_cursor = body["cursor"].as_str().expect("a cursor").to_string();
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}&limit=1&cursor={real_cursor}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["records"][0]["rkey"], "3kb", "{body}");
+
+    // And what a malformed one must do. Answering 200 with the first page is
+    // the bug: the caller cannot tell it was ignored.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}&limit=1&cursor=notacursor",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "a malformed cursor was accepted and answered {body}"
+    );
+    assert_eq!(body["error"], "InvalidCursor", "{body}");
+}
