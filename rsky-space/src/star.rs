@@ -67,11 +67,21 @@ fn write_varint(mut n: u64, out: &mut Vec<u8>) {
 
 fn read_varint(bytes: &[u8], pos: &mut usize) -> Result<u64, SpaceError> {
     let (mut value, mut shift) = (0u64, 0u32);
+    let mut read = 0usize;
     loop {
         let byte = *bytes.get(*pos).ok_or_else(|| err("truncated varint"))?;
         *pos += 1;
+        read += 1;
         value |= ((byte & 0x7f) as u64) << shift;
         if byte & 0x80 == 0 {
+            // One number, one encoding. A final byte of zero past the first
+            // contributes nothing, so the value could have been written
+            // shorter -- and two spellings of one length let two hosts read
+            // the same archive differently, which is the whole hazard a
+            // canonical format exists to remove.
+            if read > 1 && byte == 0 {
+                return Err(err("varint is not canonical"));
+            }
             return Ok(value);
         }
         shift += 7;
@@ -334,12 +344,28 @@ impl Drisl {
                     return Err(err("drisl nested too deeply"));
                 }
                 let n = len(pos)?;
-                let mut entries = Vec::with_capacity(n.min(1 << 20) as usize);
+                let mut entries: Vec<(String, Drisl)> = Vec::with_capacity(n.min(1 << 20) as usize);
                 for _ in 0..n {
                     let key = match Drisl::decode_at(bytes, pos, depth + 1)? {
                         Drisl::Str(s) => s,
                         _ => return Err(err("non-text drisl map key")),
                     };
+                    // Canonical order, the same rule the encoder applies:
+                    // by key length first, then bytewise. Requiring it on the
+                    // way in is what makes the encoding canonical rather than
+                    // merely conventional -- without it one map has many
+                    // spellings, and a duplicate key has none at all, since
+                    // a repeated key can never be strictly greater than
+                    // itself.
+                    if let Some((previous, _)) = entries.last() {
+                        if (key.len(), key.as_str()) <= (previous.len(), previous.as_str()) {
+                            return Err(err(if key == *previous {
+                                "duplicate drisl map key"
+                            } else {
+                                "drisl map keys are not in canonical order"
+                            }));
+                        }
+                    }
                     entries.push((key, Drisl::decode_at(bytes, pos, depth + 1)?));
                 }
                 Drisl::Map(entries)
@@ -516,6 +542,16 @@ pub fn decode_star(bytes: &[u8]) -> Result<StarArchive, SpaceError> {
     if inner != meta_bytes.len() {
         return Err(err("trailing bytes in metadata"));
     }
+    // The metadata is a map naming the profile. Nothing here used to require
+    // that, so an archive whose metadata was an int, an array, or a map with
+    // no `$type` decoded cleanly and left every later reader to discover the
+    // profile was missing.
+    if !matches!(metadata, Drisl::Map(_)) {
+        return Err(err("metadata is not a map"));
+    }
+    if metadata.get("$type").and_then(Drisl::as_str).is_none() {
+        return Err(err("metadata has no $type"));
+    }
     pos = end;
     // Only the 0016 beta's meta profile divides its body into sections. A repo
     // archive is one run of record paths ordered over the whole body, and so
@@ -614,17 +650,17 @@ mod tests {
             ("policy".to_string(), vec![0xf4]),
             ("writer/did:plc:x".to_string(), vec![1, 2, 3]),
         ];
-        let archive = decode_star(&encode_star(&Drisl::Null, &pairs)).unwrap();
-        assert_eq!(archive.metadata, Drisl::Null);
+        let archive = decode_star(&encode_star(&meta(), &pairs)).unwrap();
+        assert_eq!(archive.metadata, meta());
         assert_eq!(archive.pairs, pairs);
     }
 
     #[test]
     fn star_rejects_out_of_order_and_bad_magic() {
         let pairs = vec![("b".to_string(), vec![0]), ("a".to_string(), vec![0])];
-        assert!(decode_star(&encode_star(&Drisl::Null, &pairs)).is_err());
+        assert!(decode_star(&encode_star(&meta(), &pairs)).is_err());
         assert!(decode_star(b"\x2a\x6c\x01").is_err());
-        assert!(decode_star(&encode_star(&Drisl::Null, &pairs)[..5]).is_err());
+        assert!(decode_star(&encode_star(&meta(), &pairs)[..5]).is_err());
     }
 
     #[test]
@@ -723,18 +759,18 @@ mod tests {
         assert!(message.contains("too long"), "unexpected: {message}");
 
         // Metadata whose declared length covers more than the value inside
-        // it. The layout is magic(4), a varint length, then that many bytes;
-        // `Drisl::Null` is the single byte 0xf6, so widening the length to
-        // two and adding a second 0xf6 leaves one byte the decoder reaches
-        // the end of its value without consuming.
-        let mut archive = encode_star(&Drisl::Null, &[("a".to_string(), vec![0])]);
+        // it. The layout is magic(4), a varint length, then that many bytes.
+        // `meta()` is the eight-byte map {"$type": ""}, so widening the
+        // declared length by one and adding a null after it leaves a byte
+        // the decoder reaches the end of its value without consuming.
+        let mut archive = encode_star(&meta(), &[("a".to_string(), vec![0])]);
         assert_eq!(
             (archive[4], archive[5]),
-            (0x01, 0xf6),
+            (0x08, 0xa1),
             "the metadata framing is not where this test assumes"
         );
-        archive[4] = 0x02;
-        archive.insert(6, 0xf6);
+        archive[4] = 0x09;
+        archive.insert(13, 0xf6);
         let message = decode_star(&archive)
             .expect_err("metadata with a second value must be refused")
             .to_string();
@@ -933,6 +969,15 @@ mod tests {
         .contains("identity prefix"));
     }
 
+    /// The smallest metadata an archive may carry: a map naming a profile.
+    ///
+    /// These tests used `Drisl::Null` as a stand-in until the decoder began
+    /// requiring what the format requires. The reference's own minimal
+    /// fixture is this value, and it refuses a non-map metadata outright.
+    fn meta() -> Drisl {
+        Drisl::Map(vec![("$type".to_string(), Drisl::Str(String::new()))])
+    }
+
     /// `depth` one-item arrays (`0x81`) around a null (`0xf6`).
     fn nested_arrays(depth: usize) -> Vec<u8> {
         let mut bytes = vec![0x81; depth];
@@ -1015,7 +1060,7 @@ mod tests {
     #[test]
     fn the_framed_form_is_read() {
         let bytes = framed(
-            &Drisl::Null,
+            &meta(),
             &[("app.x.post/3ka", &[0xf4]), ("app.x.post/3kb", &[1, 2])],
             &[0x00],
         );
@@ -1027,7 +1072,7 @@ mod tests {
                 ("app.x.post/3kb".to_string(), vec![1, 2]),
             ]
         );
-        let empty = decode_star(&framed(&Drisl::Null, &[], &[0x00])).unwrap();
+        let empty = decode_star(&framed(&meta(), &[], &[0x00])).unwrap();
         assert!(empty.pairs.is_empty());
     }
 
@@ -1242,6 +1287,6 @@ mod tests {
         }
         // At the limits exactly, both forms read.
         let at_limit = vec![("app.x.post/3ka".to_string(), vec![0u8; 1_048_576])];
-        decode_star(&encode_star(&Drisl::Null, &at_limit)).unwrap();
+        decode_star(&encode_star(&meta(), &at_limit)).unwrap();
     }
 }
