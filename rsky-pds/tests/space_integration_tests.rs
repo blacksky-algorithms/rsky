@@ -7453,7 +7453,6 @@ async fn an_admin_can_read_a_record_from_a_taken_down_repo() {
 /// `listBlobs` filters correctly; `sync.getBlob` does not. It answers
 /// `200 OK` with the blob's bytes to a request carrying no authentication at
 /// all.
-#[ignore = "bug: public sync.getBlob serves a blob only a space record references"]
 #[tokio::test]
 async fn a_blob_only_a_space_record_references_is_not_public() {
     let s = setup().await;

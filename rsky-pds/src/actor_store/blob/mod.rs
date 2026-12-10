@@ -516,6 +516,25 @@ impl BlobReader {
             .await
     }
 
+    /// Whether any record in the **public** repo references this blob.
+    ///
+    /// `record_blob` holds links from public records only -- a space record's
+    /// blobs are tracked by the space store, not here -- so this is the test
+    /// for "may the public sync surface serve it". The reference gates
+    /// `sync.getBlob` on the same predicate (`hasRecordsForBlob`).
+    pub async fn has_records_for_blob(&self, cid: Cid) -> Result<bool> {
+        self.db
+            .run(move |conn| {
+                let referenced: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM record_blob WHERE \"blobCid\" = ?1)",
+                    [cid.to_string()],
+                    |row| row.get(0),
+                )?;
+                Ok(referenced)
+            })
+            .await
+    }
+
     pub async fn upload_blob_and_get_metadata(
         &self,
         user_suggested_mime: String,
