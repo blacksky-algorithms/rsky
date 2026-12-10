@@ -7129,3 +7129,129 @@ async fn responses_carry_the_keys_their_lexicons_declare() {
     }
     assert_eq!(checked, 6, "not every route was reached");
 }
+
+/// The JWT header of a compact token.
+fn jwt_header(token: &str) -> Value {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token.split('.').next().unwrap())
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// The two tokens carry the shape and the lifetime the spec names.
+///
+/// These are four rows happyproto/conformance catalogues and does not test:
+/// `cred.delegation-token-shape`, `cred.delegation-token-lifetime`,
+/// `cred.credential-shape` and `cred.credential-lifetime-default`.
+///
+/// They matter because this is the wire shape another implementation parses.
+/// Our constants are right — `DELEGATION_TTL_SECS` is 60 and
+/// `CREDENTIAL_TTL_SECS` is 600 — but a constant being right is not the same
+/// as the issued token carrying it, which is what this checks. Equally, the
+/// `aud` of a delegation token takes an `#atproto_pds` fragment while the
+/// audience header elsewhere is a bare DID; that distinction is easy to lose
+/// and only a shape test holds it.
+#[tokio::test]
+async fn the_two_tokens_carry_the_shape_and_lifetime_the_spec_names() {
+    let s = setup().await;
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getDelegationToken?space={}",
+            s.space
+        ),
+        &s.member_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let delegation = body["token"].as_str().expect("a token").to_string();
+
+    let header = jwt_header(&delegation);
+    assert_eq!(header["typ"], "atproto-space-delegation+jwt", "{header}");
+    assert_eq!(header["kid"], "#atproto", "{header}");
+
+    let claims = credential_claims(&delegation);
+    assert_eq!(claims["iss"], MEMBER_DID, "iss is the user: {claims}");
+    assert_eq!(claims["sub"], s.space, "sub is the space: {claims}");
+    assert_eq!(
+        claims["aud"],
+        format!("{AUTHOR_DID}#atproto_pds"),
+        "aud is the authority's pds, fragment and all: {claims}"
+    );
+    assert!(claims["jti"].is_string(), "{claims}");
+    assert!(
+        claims.get("cnf").is_none(),
+        "a grant carries no cnf: {claims}"
+    );
+    assert_eq!(
+        claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+        60,
+        "delegation token lifetime: {claims}"
+    );
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.getSpaceCredential",
+        &delegation,
+        json!({ "space": s.space }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let credential = body["credential"].as_str().expect("a credential");
+
+    let header = jwt_header(credential);
+    assert_eq!(header["typ"], "atproto-space-credential+jwt", "{header}");
+    assert_eq!(header["kid"], "#atproto", "{header}");
+
+    let claims = credential_claims(credential);
+    assert_eq!(claims["iss"], AUTHOR_DID, "iss is the authority: {claims}");
+    assert_eq!(claims["sub"], s.space, "sub is the space: {claims}");
+    assert!(claims["jti"].is_string(), "{claims}");
+    assert!(claims["cnf"].is_object(), "a credential is bound: {claims}");
+    assert_eq!(
+        claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+        600,
+        "credential lifetime: {claims}"
+    );
+}
+
+/// A delegation token is spent by its first use.
+///
+/// §Delegation token: the grant is single-use. `getSpaceCredential` consumes
+/// the token's `jti` before minting, so presenting the same token again must
+/// be refused however well-formed it is.
+///
+/// Catalogued as `cred.delegation-token-single-use`, a `must` on the
+/// space-host role, and tested nowhere — not by the conformance suite, and
+/// not here. The mechanism underneath is covered (`consume_jti` is an atomic
+/// `INSERT OR IGNORE`), but nothing checked that the route is wired to it.
+#[tokio::test]
+async fn a_delegation_token_is_spent_by_its_first_use() {
+    let s = setup().await;
+    let delegation = fresh_delegation(&s).await;
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.getSpaceCredential",
+        &delegation,
+        json!({ "space": s.space }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "the first use was refused: {body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.getSpaceCredential",
+        &delegation,
+        json!({ "space": s.space }),
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "the same delegation token minted a second credential: {body}"
+    );
+    assert_eq!(body["error"], "InvalidDelegationToken", "{body}");
+}
