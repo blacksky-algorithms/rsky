@@ -7394,7 +7394,6 @@ async fn revoking_the_same_credential_twice_is_accepted() {
 /// admin arm of `is_space_user_or_admin` is therefore dead code today -- it
 /// was written by analogy with the public path without checking the analogy
 /// held.
-#[ignore = "bug: SpaceReadAuth does not accept admin auth, so the admin override is unreachable"]
 #[tokio::test]
 async fn an_admin_can_read_a_record_from_a_taken_down_repo() {
     let s = setup().await;
@@ -7411,17 +7410,23 @@ async fn an_admin_can_read_a_record_from_a_taken_down_repo() {
     let (status, body) = get_with_headers(&s.client, &path, admin()).await;
     assert_eq!(status, Status::Ok, "admin read before takedown: {body}");
 
-    let (status, body) = post_json(
-        &s.client,
-        "/xrpc/com.atproto.admin.updateSubjectStatus",
-        &common::get_admin_token(),
-        json!({
-            "subject": {"$type": "com.atproto.admin.defs#repoRef", "did": AUTHOR_DID},
-            "takedown": {"applied": true, "ref": "space-admin-read"},
-        }),
-    )
-    .await;
-    assert_eq!(status, Status::Ok, "takedown: {body}");
+    // Sent directly: `post_json` wraps its token in `Bearer`, and admin auth
+    // is Basic.
+    let response = s
+        .client
+        .post("/xrpc/com.atproto.admin.updateSubjectStatus")
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", common::get_admin_token()))
+        .body(
+            json!({
+                "subject": {"$type": "com.atproto.admin.defs#repoRef", "did": AUTHOR_DID},
+                "takedown": {"applied": true, "ref": "space-admin-read"},
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok, "takedown was refused");
 
     let (status, body) = get_with_headers(&s.client, &path, admin()).await;
     assert_eq!(

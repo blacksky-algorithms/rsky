@@ -19,7 +19,8 @@ use crate::account_manager::AccountManager;
 use crate::actor_store::ActorStore;
 use crate::apis::ApiError;
 use crate::auth_verifier::{
-    access_check, bearer_token_from_req, dpop_token_from_req, AuthError, AuthScope, Credentials,
+    access_check, bearer_token_from_req, dpop_token_from_req, AdminToken, AuthError, AuthScope,
+    Credentials,
 };
 use crate::space_scope::{self, SpaceRequest, SpaceScope};
 use crate::SharedIdResolver;
@@ -507,8 +508,13 @@ impl<'r> FromRequest<'r> for SpaceCredentialAuth {
 pub fn is_space_user_or_admin(auth: &SpaceReadAuth, repo: &str) -> bool {
     match auth {
         SpaceReadAuth::Session { did, credentials } => {
-            did == repo || credentials.did.as_deref() == Some("admin_token")
+            // `r#type`, not `did`: the admin guard builds its credentials with
+            // `r#type: "admin_token"` and `did: None`, so comparing `did`
+            // never matches. `auth_verifier::is_user_or_admin` compares `did`
+            // and has the same dead arm, which is where this was copied from.
+            did == repo || credentials.r#type == "admin_token"
         }
+        SpaceReadAuth::Admin => true,
         SpaceReadAuth::Credential(_) => false,
     }
 }
@@ -521,6 +527,10 @@ pub enum SpaceReadAuth {
         credentials: Credentials,
     },
     Credential(SpaceCredentialAuth),
+    /// Basic admin auth. The reference accepts it on space reads -- its
+    /// `auth.test.ts` asserts "lets an admin read a taken-down repo" -- so
+    /// moderation can look at what it has taken down.
+    Admin,
 }
 
 #[rocket::async_trait]
@@ -528,6 +538,12 @@ impl<'r> FromRequest<'r> for SpaceReadAuth {
     type Error = ApiError;
 
     async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        // Basic admin auth carries no bearer, DPoP or credential token, so it
+        // is recognised before the hunt below, which would otherwise refuse
+        // the request as unauthenticated.
+        if let Outcome::Success(_) = AdminToken::from_request(req).await {
+            return Outcome::Success(SpaceReadAuth::Admin);
+        }
         let token = match signed_space_credential_from_req(req)
             .or_else(|| dpop_token_from_req(req))
             .or(bearer_token_from_req(req).ok().flatten())
@@ -662,6 +678,11 @@ pub fn authorize_space_read(
     request: &SpaceRequest,
 ) -> Result<(), ApiError> {
     match auth {
+        // The reference admits admin auth on exactly the seven read routes
+        // that reach a repo -- getRecord, getRepo, getBlob, listBlobs,
+        // listRecords, listRepoOps, getLatestCommit -- all of which land
+        // here. `getSpace` is not one of them and refuses it in its handler.
+        SpaceReadAuth::Admin => Ok(()),
         SpaceReadAuth::Credential(credential) => {
             if credential.space_uri == space.uri() {
                 Ok(())

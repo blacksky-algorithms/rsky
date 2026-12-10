@@ -23,6 +23,16 @@ pub async fn space_get_space(
 ) -> Result<Json<GetSpaceOutput>, ApiError> {
     let space_id = parse_space_uri(&space)?;
     match &auth {
+        // Not admin-readable. The reference guards `getSpace` with an
+        // OAuth-only verifier (`getSpace.ts`: "the policy is the authority's
+        // own state, so a space credential does not reach it"), which leaves
+        // admin out of the union entirely. Our guard is shared across the
+        // space reads, so the same refusal is made here.
+        SpaceReadAuth::Admin => {
+            return Err(ApiError::AuthRequiredError(
+                "only the space authority may read its policy".to_string(),
+            ));
+        }
         SpaceReadAuth::Credential(credential) => {
             if credential.space_uri != space_id.uri() {
                 return Err(ApiError::InvalidToken("Token is invalid".to_string()));
