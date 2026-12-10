@@ -40,6 +40,8 @@ pub enum SpaceStoreError {
     HistoryUnavailable,
     #[error("InvalidSwap: expected `{0:?}`")]
     InvalidSwap(Option<String>),
+    #[error("InvalidCursor: `{0}`")]
+    InvalidCursor(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -484,10 +486,18 @@ impl SpaceStore {
         cursor: Option<String>,
     ) -> Result<Vec<SpaceRecordRow>> {
         let space_uri = space_uri.to_string();
-        let cursor = cursor
-            .as_deref()
-            .and_then(|c| c.split_once('/'))
-            .map(|(c, r)| (c.to_string(), r.to_string()));
+        // A cursor is `collection/rkey`, which is what this read answers with.
+        // Dropping one that does not parse would serve the first page to a
+        // caller that asked to continue, and nothing would say so.
+        let cursor = match cursor.as_deref() {
+            None => None,
+            Some(raw) => match raw.split_once('/') {
+                Some((c, r)) if !c.is_empty() && !r.is_empty() => {
+                    Some((c.to_string(), r.to_string()))
+                }
+                _ => return Err(SpaceStoreError::InvalidCursor(raw.to_string()).into()),
+            },
+        };
         self.db
             .run(move |conn| {
                 let mut sql = String::from(
@@ -592,6 +602,15 @@ impl SpaceStore {
         space_type: Option<String>,
         authority: Option<String>,
     ) -> Result<Vec<(String, String, String)>> {
+        // The cursor is a space uri this read answered with. Compared with
+        // SQL `>` against an opaque string, any value "works": one that is
+        // not a space uri sorts past every row and the caller is handed an
+        // empty page, which reads exactly like the end of the list.
+        if let Some(ref raw) = cursor {
+            if SpaceId::parse(raw).is_err() {
+                return Err(SpaceStoreError::InvalidCursor(raw.clone()).into());
+            }
+        }
         self.db
             .run(move |conn| {
                 // A space is listed when the caller holds a repo in it, when
@@ -1346,6 +1365,14 @@ impl SpaceStore {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Vec<MemberRow>> {
+        // The cursor is a member DID, compared with SQL `>`. Anything else
+        // sorts past every row and answers an empty page, which a caller
+        // cannot tell from the end of the list.
+        if let Some(ref raw) = cursor {
+            if !raw.starts_with("did:") {
+                return Err(SpaceStoreError::InvalidCursor(raw.clone()).into());
+            }
+        }
         let (read, write) = self.member_access_columns().await?;
         let sql = format!(
             "SELECT did, {read}, {write}, member_rev, added_at FROM space_member \

@@ -53,11 +53,13 @@ pub async fn space_list_repo_ops(
     let limit = limit.unwrap_or(100).clamp(1, 1000) as usize;
     let exclude_values = excludeValues.unwrap_or(false);
     let cursor = match cursor {
-        Some(cursor) => Some(
-            cursor
-                .parse::<i64>()
-                .map_err(|_| ApiError::InvalidRequest(format!("invalid cursor: {cursor}")))?,
-        ),
+        Some(cursor) => Some(cursor.parse::<i64>().map_err(|_| {
+            // The name listRepoOps declares.
+            ApiError::BadRequest(
+                "InvalidCursor".to_string(),
+                format!("invalid cursor: {cursor}"),
+            )
+        })?),
         None => None,
     };
     let reader = open_local_repo(

@@ -153,7 +153,10 @@ pub(crate) async fn issue_credential(
         Some(token) => {
             // The delegation token is single-use: consume its jti up front.
             let decoded = decode(token).map_err(|error| {
-                ApiError::InvalidRequest(format!("bad delegation token: {error}"))
+                ApiError::BadRequest(
+                    "InvalidDelegationToken".to_string(),
+                    format!("bad delegation token: {error}"),
+                )
             })?;
             let fresh = space_store
                 .consume_jti(
@@ -164,7 +167,8 @@ pub(crate) async fn issue_credential(
                 .await
                 .map_err(internal_error("jti store failure"))?;
             if !fresh {
-                return Err(ApiError::InvalidRequest(
+                return Err(ApiError::BadRequest(
+                    "InvalidDelegationToken".to_string(),
                     "delegation token replayed".to_string(),
                 ));
             }
@@ -235,6 +239,9 @@ fn mint_denial(error: HostError) -> ApiError {
         }
         HostError::Attestation(reason) => {
             ApiError::BadRequest("InvalidClientAttestation".to_string(), reason)
+        }
+        HostError::Delegation(reason) => {
+            ApiError::BadRequest("InvalidDelegationToken".to_string(), reason)
         }
         HostError::ManagingApp(reason) | HostError::Resolution(reason) => {
             ApiError::UpstreamResponse(403, "NotAuthorized".to_string(), reason)

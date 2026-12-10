@@ -115,8 +115,9 @@ pub fn space_error(error: anyhow::Error) -> ApiError {
         Some(SpaceStoreError::SpaceDeleted(_)) => {
             ApiError::BadRequest("SpaceDeleted".to_string(), error.to_string())
         }
+        // The name applyWrites declares, and the one the reference throws.
         Some(SpaceStoreError::RecordExists(_)) => {
-            ApiError::BadRequest("RecordExists".to_string(), error.to_string())
+            ApiError::BadRequest("RecordAlreadyExists".to_string(), error.to_string())
         }
         Some(SpaceStoreError::RecordNotFound(_)) => ApiError::RecordNotFound,
         Some(SpaceStoreError::HistoryUnavailable) => {
@@ -127,6 +128,9 @@ pub fn space_error(error: anyhow::Error) -> ApiError {
         }
         Some(SpaceStoreError::MemberNotFound(_)) => {
             ApiError::BadRequest("MemberNotFound".to_string(), error.to_string())
+        }
+        Some(SpaceStoreError::InvalidCursor(_)) => {
+            ApiError::BadRequest("InvalidCursor".to_string(), error.to_string())
         }
         None => {
             tracing::error!("space route error: {error}");

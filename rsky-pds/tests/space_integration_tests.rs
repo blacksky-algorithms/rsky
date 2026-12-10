@@ -6879,7 +6879,6 @@ async fn refusals_carry_the_names_the_lexicons_declare() {
 /// The reference checks the shape in each case: `isSpaceRefString`
 /// (`reader.ts:79`), `isValidDid` (`reader.ts:336`), and a `rev/idx` parse
 /// (`listRepoOps.ts:94`).
-#[ignore = "bug: three more reads declare InvalidCursor and none of them answers it"]
 #[tokio::test]
 async fn every_read_that_declares_invalid_cursor_answers_it() {
     let s = setup().await;
