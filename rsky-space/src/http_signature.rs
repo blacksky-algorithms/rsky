@@ -529,6 +529,111 @@ mod tests {
         verify_credential_use(&request(&headers), &kid).unwrap();
     }
 
+    /// Both low-S and high-S signatures verify.
+    ///
+    /// 0016 §Credential key binding: "Unlike atproto commit signatures, low-S
+    /// normalization is not required, and verifiers MUST accept both low-S
+    /// and high-S signatures."
+    ///
+    /// That is the opposite of the rule for atproto commits, where rsky-crypto
+    /// refuses a high-S signature as malleable. This path does not go through
+    /// that check -- it calls `p256`'s verifier directly -- and this test is
+    /// what says so, rather than the absence of a call saying it by accident.
+    ///
+    /// ECDSA malleability is what makes the test constructible: for a valid
+    /// `(r, s)`, `(r, n - s)` is equally valid over the same message, and
+    /// exactly one of the pair is high-S.
+    ///
+    /// happyproto/conformance catalogues this as `cred.httpsig-high-s-accepted`
+    /// and has no test for it.
+    #[test]
+    fn a_high_s_signature_is_accepted() {
+        let key = signing_key(1);
+        let kid = did_key(&key);
+        let params =
+            "(\"authorization\" \"atproto-space-audience\");tag=\"atproto-space-credential\"";
+        let base = signature_base(&format!("{AUTH_SCHEME} {CREDENTIAL}"), AUDIENCE, params);
+        let low: Signature = key.sign(&base);
+        // `normalize_s` answers None when `s` is already low, so flipping to
+        // the other half of the pair gives the high-S form.
+        let high = Signature::from_scalars(low.r().to_owned(), -low.s().to_owned())
+            .expect("the negated scalar is a valid signature component");
+        assert!(
+            high.normalize_s().is_some(),
+            "the constructed signature is not high-S, so this proves nothing"
+        );
+        let headers = CredentialHeaders {
+            authorization: format!("{AUTH_SCHEME} {CREDENTIAL}"),
+            audience: AUDIENCE.to_string(),
+            signature_input: format!("sig={params}"),
+            signature: format!("sig=:{}:", STANDARD.encode(high.to_bytes())),
+        };
+        verify_credential_use(&request(&headers), &kid)
+            .expect("a high-S signature must be accepted");
+    }
+
+    /// The same credential and signature verify twice against one audience.
+    ///
+    /// 0016 §Presenting a space credential: the signature "does not bind the
+    /// HTTP method or URI. It MAY be reused with the same authorization token
+    /// and audience DID until the token expires. Replay against the same
+    /// audience is allowed."
+    ///
+    /// A MUST-not-refuse, which is the kind that breaks quietly: nothing here
+    /// tracks a nonce today, so the test exists to fail if replay protection
+    /// is ever added to this path by analogy with the delegation token, which
+    /// genuinely is single-use.
+    ///
+    /// Catalogued as `cred.reuse-allowed`, untested by the suite.
+    #[test]
+    fn the_same_signature_verifies_twice() {
+        let key = signing_key(1);
+        let kid = did_key(&key);
+        let headers = sign_credential_use(CREDENTIAL, AUDIENCE, &key);
+        verify_credential_use(&request(&headers), &kid).expect("first use");
+        verify_credential_use(&request(&headers), &kid).expect("replay against the same audience");
+    }
+
+    /// A signature tagged as something else is not this credential's.
+    ///
+    /// The host finds the signature by its `tag` rather than its label, so a
+    /// request carrying a well-formed signature under a different tag has not
+    /// presented one at all.
+    ///
+    /// Catalogued as `cred.httpsig-wrong-tag`, untested by the suite.
+    #[test]
+    fn a_signature_tagged_otherwise_is_not_found() {
+        let key = signing_key(1);
+        let mut headers = sign_credential_use(CREDENTIAL, AUDIENCE, &key);
+        headers.signature_input = headers
+            .signature_input
+            .replace("atproto-space-credential", "something-else");
+        assert!(verify_credential_use(&request(&headers), &did_key(&key)).is_err());
+    }
+
+    /// Each of the three headers the presentation needs is required.
+    ///
+    /// Catalogued as `cred.httpsig-no-signature`, untested by the suite. The
+    /// audience half is checked at the route in rsky-pds; here it is the two
+    /// signature headers, each dropped on its own so a single missing header
+    /// cannot hide behind another.
+    #[test]
+    fn each_signature_header_is_required() {
+        let key = signing_key(1);
+        let kid = did_key(&key);
+        for drop in ["signature", "signature-input"] {
+            let mut headers = sign_credential_use(CREDENTIAL, AUDIENCE, &key);
+            match drop {
+                "signature" => headers.signature = String::new(),
+                _ => headers.signature_input = String::new(),
+            }
+            assert!(
+                verify_credential_use(&request(&headers), &kid).is_err(),
+                "a presentation with no {drop} header was accepted"
+            );
+        }
+    }
+
     #[test]
     fn a_label_named_twice_is_refused() {
         let key = signing_key(1);
