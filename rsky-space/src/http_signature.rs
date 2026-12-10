@@ -572,6 +572,73 @@ mod tests {
             .expect("a high-S signature must be accepted");
     }
 
+    /// A DER-encoded signature is refused; only the compact 64 bytes count.
+    ///
+    /// `http-signature.test.ts`, "rejects a DER-encoded signature". RFC 9421's
+    /// `ecdsa-p256-sha256` is the raw `r || s`, and DER is the other common
+    /// encoding of the very same signature -- same key, same message, same
+    /// scalars, different wrapper. A verifier that fed the bytes to a
+    /// permissive ASN.1 parser would accept both, which makes one signature
+    /// into two distinct byte strings and quietly breaks anything that
+    /// identifies a signature by its bytes.
+    ///
+    /// We are safe by construction rather than by intent: the length check at
+    /// `SIGNATURE_LEN` runs before any parsing, and DER of a P-256 signature
+    /// is 70-72 bytes. This pins that, so swapping the fixed-length check for
+    /// a tolerant parser fails here.
+    #[test]
+    fn a_der_encoded_signature_is_refused() {
+        let key = signing_key(1);
+        let kid = did_key(&key);
+        let params =
+            "(\"authorization\" \"atproto-space-audience\");tag=\"atproto-space-credential\"";
+        let base = signature_base(&format!("{AUTH_SCHEME} {CREDENTIAL}"), AUDIENCE, params);
+        let signature: Signature = key.sign(&base);
+        let compact = signature.to_bytes();
+
+        // The same scalars, wrapped as SEQUENCE { INTEGER r, INTEGER s },
+        // with a leading zero wherever the high bit would read as negative.
+        let der_integer = |value: &[u8]| {
+            let mut bytes = Vec::new();
+            if value[0] & 0x80 != 0 {
+                bytes.push(0u8);
+            }
+            bytes.extend_from_slice(value);
+            let mut out = vec![0x02u8, bytes.len() as u8];
+            out.extend_from_slice(&bytes);
+            out
+        };
+        let mut integers = der_integer(&compact[..32]);
+        integers.extend(der_integer(&compact[32..]));
+        let mut der = vec![0x30u8, integers.len() as u8];
+        der.extend_from_slice(&integers);
+        assert_ne!(
+            der.len(),
+            SIGNATURE_LEN,
+            "the DER form happened to be 64 bytes, so this proves nothing"
+        );
+
+        let headers = CredentialHeaders {
+            authorization: format!("{AUTH_SCHEME} {CREDENTIAL}"),
+            audience: AUDIENCE.to_string(),
+            signature_input: format!("sig={params}"),
+            signature: format!("sig=:{}:", STANDARD.encode(&der)),
+        };
+        assert!(
+            verify_credential_use(&request(&headers), &kid).is_err(),
+            "a DER-encoded signature was accepted"
+        );
+
+        // The compact form of those same scalars still verifies, so the
+        // refusal above is about the encoding and nothing else.
+        let ok = CredentialHeaders {
+            signature: format!("sig=:{}:", STANDARD.encode(compact)),
+            ..headers
+        };
+        verify_credential_use(&request(&ok), &kid)
+            .expect("the compact form of the same signature must verify");
+    }
+
     /// The same credential and signature verify twice against one audience.
     ///
     /// 0016 §Presenting a space credential: the signature "does not bind the
