@@ -6763,7 +6763,6 @@ async fn a_space_record_over_one_mebibyte_is_refused() {
 /// The lexicon declares `InvalidCursor` for this, and the reference refuses a
 /// malformed cursor in four places — `actor-store/space/reader.ts:79`, `:159`
 /// and `:336`, and `api/com/atproto/space/listRepoOps.ts:94`.
-#[ignore = "bug: a malformed cursor is silently ignored and the first page returned"]
 #[tokio::test]
 async fn a_cursor_that_is_not_a_cursor_is_refused() {
     let s = setup().await;
@@ -6812,4 +6811,55 @@ async fn a_cursor_that_is_not_a_cursor_is_refused() {
         "a malformed cursor was accepted and answered {body}"
     );
     assert_eq!(body["error"], "InvalidCursor", "{body}");
+}
+
+/// The wire names for two refusals the lexicons declare.
+///
+/// A client acts on the declared name, so a name we invent is a name it
+/// cannot handle. Both of these were found by sweeping every error name the
+/// vendored space lexicons declare against what this code emits.
+///
+/// - `applyWrites` declares `RecordAlreadyExists`; we answered `RecordExists`.
+///   The reference throws `RecordAlreadyExists`
+///   (`actor-store/space/transactor.ts:553`).
+/// - `authorizeSpaceSync` declares `InvalidDelegationToken`; we answered a
+///   generic `InvalidRequest`. The reference throws it at
+///   `api/com/atproto/space/authorizeSpaceSync.ts:59`.
+#[ignore = "bug: RecordExists and InvalidRequest are not the names the lexicons declare"]
+#[tokio::test]
+async fn refusals_carry_the_names_the_lexicons_declare() {
+    let s = setup().await;
+    create_post(&s, "3kdup", "first").await;
+
+    // Creating a record that is already there.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION,
+               "rkey": "3kdup", "record": {"text": "again"}}),
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "a duplicate create was accepted: {body}"
+    );
+    assert_eq!(body["error"], "RecordAlreadyExists", "{body}");
+
+    // Exchanging a delegation token that is not one.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.authorizeSpaceSync",
+        &s.author_token,
+        json!({"space": s.space, "credentialKey": p256_did_key(0x44),
+               "delegationToken": "not.a.token"}),
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "a bad delegation token was accepted: {body}"
+    );
+    assert_eq!(body["error"], "InvalidDelegationToken", "{body}");
 }
