@@ -7560,8 +7560,11 @@ async fn a_delete_may_be_repeated_but_not_invented() {
         );
     }
 
-    // A space that was never created is a different matter.
-    let invented = format!("{AUTHOR_DID}/personalspace/3kneverexisted");
+    // A space that was never created is a different matter. The uri must be
+    // well-formed, or `parse_space_uri` refuses it before the lookup and the
+    // assertion passes without testing anything -- which is how this read
+    // until the coverage gate flagged the branch as unreached.
+    let invented = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/nevercreated");
     let (status, body) = post_json(
         &s.client,
         "/xrpc/com.atproto.space.deleteSpace",
@@ -7573,6 +7576,10 @@ async fn a_delete_may_be_repeated_but_not_invented() {
         status,
         Status::Ok,
         "deleting a space that never existed was accepted: {body}"
+    );
+    assert_eq!(
+        body["error"], "SpaceNotFound",
+        "a space that never existed should be SpaceNotFound: {body}"
     );
 }
 
