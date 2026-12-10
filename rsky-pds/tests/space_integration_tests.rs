@@ -7255,3 +7255,71 @@ async fn a_delegation_token_is_spent_by_its_first_use() {
     );
     assert_eq!(body["error"], "InvalidDelegationToken", "{body}");
 }
+
+/// The authority is authorized by being the authority, not by membership.
+///
+/// §Baseline policies anchors each on the creating user's own DID, so an
+/// authority never needs a member entry for its own space. The invariant has
+/// two halves and both matter: it gets a credential, and it does **not**
+/// appear on the member list — a PDS that quietly enrolled the authority
+/// would pass the first half and leak an entry no one added into every
+/// `listMembers` its clients render.
+///
+/// Catalogued as `policy.authority-always-authorized`, untested by the suite.
+#[tokio::test]
+async fn the_authority_is_authorized_without_a_member_entry() {
+    let s = setup().await;
+
+    // It can take a credential for its own space.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getDelegationToken?space={}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(
+        status,
+        Status::Ok,
+        "the authority was refused a grant: {body}"
+    );
+    let delegation = body["token"].as_str().expect("a token").to_string();
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.getSpaceCredential",
+        &delegation,
+        json!({ "space": s.space }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        Status::Ok,
+        "the authority was refused a credential for its own space: {body}"
+    );
+
+    // And it is not on the member list. Only the member setup() added is.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.memberspace.listMembers?space={}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let dids: Vec<&str> = body["members"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|m| m["did"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        dids.contains(&MEMBER_DID),
+        "the member setup added is missing: {body}"
+    );
+    assert!(
+        !dids.contains(&AUTHOR_DID),
+        "the authority was enrolled as a member of its own space: {body}"
+    );
+}
