@@ -320,6 +320,78 @@ mod tests {
         ));
     }
 
+    /// Expiry is checked against the reference's five-second clock skew.
+    ///
+    /// `credential.test.ts` fixes all three edges: a credential whose `iat`
+    /// is beyond the skew is "issued in the future", one expired *by* exactly
+    /// the skew is expired, and one expired by less than the skew is
+    /// **accepted**.
+    ///
+    /// The grace is the protocol's, not a looseness: a credential is minted
+    /// by the authority and verified by a different host, so the two clocks
+    /// are never identical. Checking `now >= exp` with no tolerance rejects a
+    /// still-valid credential up to five seconds early on any host whose
+    /// clock runs ahead -- a sporadic, unreproducible auth failure that looks
+    /// like nothing at all in a log.
+    ///
+    /// The `iat` half is the opposite direction and we had no check for it:
+    /// nothing refused a credential dated arbitrarily far in the future, and
+    /// since its `exp` is further ahead still, `now >= exp` accepts it today.
+    #[ignore = "bug: expiry is checked with no clock skew, and iat is not checked at all"]
+    #[test]
+    fn expiry_is_judged_within_the_reference_s_clock_skew() {
+        let space = "at://did:plc:authority/space/community.blacksky.feed/main";
+        let signed = |iat: u64, exp: u64| {
+            let header = JwtHeader {
+                typ: CREDENTIAL_TYP.to_string(),
+                alg: "ES256K".to_string(),
+                kid: Some("#atproto_space".to_string()),
+            };
+            let claims = SpaceClaims {
+                iss: "did:plc:authority".to_string(),
+                sub: space.to_string(),
+                aud: None,
+                iat,
+                exp,
+                jti: "skew".to_string(),
+                cnf: Some(Confirmation::jkt("test-jkt")),
+            };
+            encode(&header, &claims, |_| Ok(vec![0u8; 64])).unwrap()
+        };
+        let now = 10_000u64;
+        // The claim checks run before the signature, so a fake signer is
+        // enough to tell "expired" from "got as far as the signature".
+        let verdict = |iat: u64, exp: u64| {
+            verify_space_credential_binding(
+                &signed(iat, exp),
+                space,
+                "did:plc:authority",
+                "did:key:x",
+                now,
+            )
+        };
+
+        // Expired by less than the skew: accepted, so it reaches the
+        // signature and fails there instead.
+        assert!(
+            !matches!(verdict(now - 600, now - 2), Err(SpaceError::Expired)),
+            "a credential expired by 2s was refused, inside the 5s skew"
+        );
+        // Expired by exactly the skew: refused.
+        assert!(
+            matches!(verdict(now - 600, now - 5), Err(SpaceError::Expired)),
+            "a credential expired by exactly the skew was not refused"
+        );
+        // Issued beyond the skew: refused, even though exp is far ahead.
+        assert!(
+            matches!(
+                verdict(now + 60, now + 660),
+                Err(SpaceError::InvalidClaim(_))
+            ),
+            "a credential issued 60s in the future was accepted"
+        );
+    }
+
     #[test]
     fn encode_decode_roundtrip() {
         let header = JwtHeader {
