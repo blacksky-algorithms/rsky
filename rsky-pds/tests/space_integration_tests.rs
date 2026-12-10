@@ -6931,7 +6931,6 @@ async fn every_read_that_declares_invalid_cursor_answers_it() {
 /// Without this the clause fails in the one case it exists for: moderation
 /// becomes data confiscation, because the account cannot take its spaces
 /// elsewhere.
-#[ignore = "bug: space exports refuse the account its own data once deactivated"]
 #[tokio::test]
 async fn a_deactivated_account_can_still_export_its_own_space() {
     let s = setup().await;

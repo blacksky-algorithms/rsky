@@ -495,6 +495,24 @@ impl<'r> FromRequest<'r> for SpaceCredentialAuth {
     }
 }
 
+/// Whether this request is the repo's own account, or an admin.
+///
+/// 0016 §Account migration: an account taken down by its host "should still
+/// be able to export its spaces ... just as it can export its public repo, so
+/// that it can migrate away". `assert_repo_availability` takes this as its
+/// override, exactly as `com.atproto.sync.getRepo` does for the public repo.
+/// A space credential is held by a syncer, never by the account, so it is
+/// never the exception.
+#[must_use]
+pub fn is_space_user_or_admin(auth: &SpaceReadAuth, repo: &str) -> bool {
+    match auth {
+        SpaceReadAuth::Session { did, credentials } => {
+            did == repo || credentials.did.as_deref() == Some("admin_token")
+        }
+        SpaceReadAuth::Credential(_) => false,
+    }
+}
+
 /// Read/sync methods accept either a covering OAuth session or a valid space
 /// credential (spec §Read access).
 pub enum SpaceReadAuth {

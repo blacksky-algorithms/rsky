@@ -95,6 +95,15 @@ impl Permission {
             return None;
         }
         let space_type = self.space_type.as_deref()?;
+        // 0016 §Permission sets: a set permission must name a concrete space
+        // type. A cross-type grant is expressible only as a standalone
+        // `space:` scope requested directly, so that breadth is named at
+        // consent rather than arriving inside a set included by reference.
+        // The reference drops the permission rather than narrowing it, and
+        // calls that a security feature (`isParentAuthorityOf`).
+        if space_type == "*" {
+            return None;
+        }
         let mut scope = format!("{}{space_type}", crate::space_scope::SPACE_SCOPE_PREFIX);
         let mut params: Vec<String> = Vec::new();
         if let Some(authority) = &self.authority {
@@ -618,7 +627,6 @@ mod tests {
     /// (`include-scope.ts:148`), with the test "wildcard space type (too
     /// broad for a permission-set)" asserting it compiles to nothing.
     #[test]
-    #[ignore = "bug: a permission set with spaceType=* becomes a cross-type space scope"]
     fn a_set_cannot_carry_a_cross_type_space_grant() {
         let wildcard = Permission {
             resource: "space".to_string(),

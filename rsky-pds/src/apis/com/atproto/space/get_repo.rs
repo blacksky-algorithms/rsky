@@ -7,7 +7,7 @@ use crate::apis::com::atproto::space::{
     internal_error, open_local_repo, parse_space_uri, space_error,
 };
 use crate::apis::ApiError;
-use crate::space_auth::{authorize_space_read, SpaceReadAuth};
+use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceReadAuth};
 use crate::space_mac::{
     append_vary_header, beta_mac, compute_response_mac, format_mac_header, set_beta_mac_headers,
     AcceptSignatureHeader, MacType, WantMacHeader, MAC_HEADER_NAME,
@@ -125,7 +125,7 @@ pub async fn space_get_repo(
         blobstore_factory,
         &account_manager,
         &repo,
-        false,
+        is_space_user_or_admin(&auth, &repo),
     )
     .await?;
     // The caller is authorized by now, so a repo with no commit in this space
