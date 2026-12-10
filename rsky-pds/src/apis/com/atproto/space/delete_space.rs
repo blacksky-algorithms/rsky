@@ -38,11 +38,26 @@ pub async fn space_delete_space(
         .read(did.clone(), blobstore_factory.blobstore(did.clone()))
         .await
         .map_err(repo_not_found)?;
-    reader
+    // A space that was never created is an error; one already deleted is not.
+    // The tombstone exists so the authority can retry a delete whose reply it
+    // lost, and `live_space_def` would refuse the retry with `SpaceDeleted` --
+    // the answer the reference reserves for authorization requests against a
+    // deleted space, not for the delete that made it. Matching
+    // `policy.test.ts`, "accepts a repeated delete" / "refuses a space that
+    // was never created".
+    let existing = reader
         .space
-        .live_space_def(&space_id.uri())
+        .get_space_def(&space_id.uri())
         .await
-        .map_err(space_def_error)?;
+        .map_err(space_def_error)?
+        .ok_or_else(|| {
+            space_def_error(
+                crate::actor_store::space::SpaceStoreError::SpaceNotFound(space_id.uri()).into(),
+            )
+        })?;
+    if existing.deleted {
+        return Ok(());
+    }
     reader
         .space
         .flag_space_def_deleted(&space_id.uri())

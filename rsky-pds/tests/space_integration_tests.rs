@@ -7530,7 +7530,6 @@ async fn a_blob_only_a_space_record_references_is_not_public() {
 /// (`policy.test.ts`, "answers SpaceDeleted to any authorization request"),
 /// not to the delete itself -- `delete_space` runs the tombstone guard
 /// `live_space_def` on its own way in.
-#[ignore = "bug: a repeated deleteSpace is refused with SpaceDeleted"]
 #[tokio::test]
 async fn a_delete_may_be_repeated_but_not_invented() {
     let s = setup().await;
