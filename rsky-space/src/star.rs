@@ -192,6 +192,14 @@ impl Drisl {
             0..=23 => out.push(head | len as u8),
             24..=0xff => out.extend([head | 24, len as u8]),
             0x100..=0xffff => out.extend([head | 25, (len >> 8) as u8, len as u8]),
+            // DAG-CBOR is canonical: the head is the shortest that holds the
+            // length. Skipping this arm emitted an 8-byte head where four
+            // bytes suffice, which cborg's strict decoder -- the reference's
+            // -- refuses outright.
+            0x1_0000..=0xffff_ffff => {
+                out.push(head | 26);
+                out.extend((len as u32).to_be_bytes());
+            }
             _ => {
                 out.push(head | 27);
                 out.extend(len.to_be_bytes());
@@ -747,7 +755,6 @@ mod tests {
     /// Found through the coverage gate: the 4-byte arm of the decoder was
     /// unreachable from our own encoder's output, which is exactly what a
     /// width we never emit looks like.
-    #[ignore = "bug: encode_head skips the 4-byte form, emitting a non-minimal head"]
     #[test]
     fn a_length_is_encoded_in_the_shortest_head_that_holds_it() {
         // (length, expected additional info)
