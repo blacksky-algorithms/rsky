@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Coverage gate for rsky-pds and rsky-oauth: every line a change adds or
+# Coverage gate for rsky-pds, rsky-oauth and rsky-space: every line a change adds or
 # rewrites must be covered by the tests. The crate-wide floor is enforced
 # separately by CI's cargo llvm-cov --fail-under-lines step.
 #
@@ -8,7 +8,9 @@
 # <base-ref> defaults to origin/main; the working tree (uncommitted edits
 # included) is compared with its merge base, so the line numbers match the
 # sources the tests were run against. Test files (tests/ and *_tests.rs) are
-# not gated. Lines that carry no code of their own are not gated either:
+# not gated, and neither are inline `#[cfg(test)]` modules, which are tests
+# living in a source file. Lines that carry no code of their own are not
+# gated either:
 # blank lines, comments, attributes, closing brackets, and struct or enum
 # headers, which is where llvm attributes the parts of derive-generated code
 # no test can reach (Rocket's FromForm error paths, askama's Display error
@@ -19,7 +21,7 @@
 # instead of running the tests again.
 set -euo pipefail
 BASE=$(git merge-base "${1:-origin/main}" HEAD)
-CRATES=(rsky-pds rsky-oauth)
+CRATES=(rsky-pds rsky-oauth rsky-space)
 OUT=$(mktemp -t rsky-cov.XXXXXX.txt)
 trap 'rm -f "$OUT"' EXIT
 
@@ -35,7 +37,7 @@ if [ -z "${COVERAGE_GATE_REUSE_PROFILE:-}" ]; then
 fi
 cargo llvm-cov report --show-missing-lines "${args[@]}" > "$OUT" 2>/dev/null
 
-CHANGED=$(git diff --name-only "$BASE" -- 'rsky-pds/src/**/*.rs' 'rsky-pds/src/*.rs' 'rsky-oauth/src/**/*.rs' 'rsky-oauth/src/*.rs' 2>/dev/null \
+CHANGED=$(git diff --name-only "$BASE" -- 'rsky-pds/src/**/*.rs' 'rsky-pds/src/*.rs' 'rsky-oauth/src/**/*.rs' 'rsky-oauth/src/*.rs' 'rsky-space/src/**/*.rs' 'rsky-space/src/*.rs' 2>/dev/null \
   | grep -vE '(^|/)tests?/|_tests?\.rs$' || true)
 
 python3 - "$OUT" "$BASE" $CHANGED <<'PY'
@@ -80,6 +82,39 @@ NOT_CODE = re.compile(r"^\s*($|//|#!?\[|(pub(\(.*?\))?\s+)?(struct|enum)\s|[})\]
 def is_code(source, n):
     return n <= len(source) and not NOT_CODE.match(source[n - 1])
 
+CFG_TEST = re.compile(r"^\s*#\[cfg\(test\)\]")
+
+def test_module_lines(source):
+    """Line numbers inside an inline `#[cfg(test)] mod ... { }`.
+
+    These are tests, and are no more gated than the ones under tests/ --
+    but they live in a source file, so the path-based exclusion above
+    cannot see them. Without this every assert message on its own line
+    counts as uncovered production code, because an assert message is
+    only evaluated when the assert fails.
+
+    The module's extent is found by brace depth from its `{`, which is
+    reliable here because rustfmt has already normalised the source and
+    a brace inside a string or char literal would have to appear in a
+    module header line to fool it.
+    """
+    inside = set()
+    for i, line in enumerate(source):
+        if not CFG_TEST.match(line):
+            continue
+        # The `mod ... {` follows the attribute, usually on the next line.
+        start = next((j for j in range(i, min(i + 4, len(source)))
+                      if "{" in source[j]), None)
+        if start is None:
+            continue
+        depth = 0
+        for j in range(start, len(source)):
+            depth += source[j].count("{") - source[j].count("}")
+            inside.add(j + 1)
+            if depth <= 0:
+                break
+    return inside
+
 ok = True
 for rel in changed:
     key = next((k for k in summary if k.endswith(rel)), None)
@@ -88,7 +123,11 @@ for rel in changed:
         continue
     source = open(rel).read().split("\n")
     missing = next((v for k, v in uncovered.items() if k.endswith(rel)), set())
-    gated = sorted(n for n in touched_lines(rel) & missing if is_code(source, n))
+    in_tests = test_module_lines(source)
+    gated = sorted(
+        n for n in touched_lines(rel) & missing
+        if is_code(source, n) and n not in in_tests
+    )
     lines_pct, fns_pct = summary[key]
     status = "ok  " if not gated else "FAIL"
     if gated:
