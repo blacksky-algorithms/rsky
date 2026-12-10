@@ -7516,3 +7516,52 @@ async fn a_blob_only_a_space_record_references_is_not_public() {
         "public getBlob served a blob only a space record references"
     );
 }
+
+/// Deleting a space twice is accepted; deleting one that never existed is not.
+///
+/// The reference asserts both, as neighbours -- `policy.test.ts`, "accepts a
+/// repeated delete" and "refuses a space that was never created". The pair is
+/// the point: a deleted space leaves a tombstone the authority may delete
+/// again, which is what lets it retry a delete whose reply it lost, while a
+/// space nobody created is still an error rather than a silent success.
+///
+/// Ours refuses the second delete with `SpaceDeleted`. That error is the
+/// reference's answer to an *authorization* request against a deleted space
+/// (`policy.test.ts`, "answers SpaceDeleted to any authorization request"),
+/// not to the delete itself -- `delete_space` runs the tombstone guard
+/// `live_space_def` on its own way in.
+#[ignore = "bug: a repeated deleteSpace is refused with SpaceDeleted"]
+#[tokio::test]
+async fn a_delete_may_be_repeated_but_not_invented() {
+    let s = setup().await;
+
+    for attempt in 1..=2 {
+        let (status, body) = post_json(
+            &s.client,
+            "/xrpc/com.atproto.space.deleteSpace",
+            &s.author_token,
+            json!({"space": s.space}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            Status::Ok,
+            "delete attempt {attempt} was refused: {body}"
+        );
+    }
+
+    // A space that was never created is a different matter.
+    let invented = format!("{AUTHOR_DID}/personalspace/3kneverexisted");
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": invented}),
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "deleting a space that never existed was accepted: {body}"
+    );
+}
