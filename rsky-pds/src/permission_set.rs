@@ -602,6 +602,47 @@ mod tests {
         assert_eq!(bare.to_space_scope().unwrap(), "space:app.bulleted.space");
     }
 
+    /// A set may not carry a cross-type space grant.
+    ///
+    /// 0016 §Permission sets: "A set permission must name a concrete space
+    /// type ... the `spaceType` parameter may **not** be a wildcard inside a
+    /// permission set ... A cross-type grant (`spaceType=*`) is expressible
+    /// only as a standalone `space:` scope requested directly."
+    ///
+    /// The restriction has teeth because a set is included by reference: a
+    /// grant that broad must be named at consent, not arrive inside something
+    /// the user agreed to for other reasons.
+    ///
+    /// The reference drops the permission rather than narrowing it, and calls
+    /// that a security feature: `isParentAuthorityOf` returns false for `*`
+    /// (`include-scope.ts:148`), with the test "wildcard space type (too
+    /// broad for a permission-set)" asserting it compiles to nothing.
+    #[test]
+    #[ignore = "bug: a permission set with spaceType=* becomes a cross-type space scope"]
+    fn a_set_cannot_carry_a_cross_type_space_grant() {
+        let wildcard = Permission {
+            resource: "space".to_string(),
+            space_type: Some("*".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            wildcard.to_space_scope(),
+            None,
+            "a wildcard space type was turned into a scope"
+        );
+        // A concrete type is still fine, so the check cannot have been a
+        // blanket refusal.
+        let concrete = Permission {
+            resource: "space".to_string(),
+            space_type: Some("app.bulleted.space".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            concrete.to_space_scope().unwrap(),
+            "space:app.bulleted.space"
+        );
+    }
+
     #[test]
     fn manage_ops_survive_the_round_trip() {
         let managing = Permission {

@@ -6913,3 +6913,82 @@ async fn every_read_that_declares_invalid_cursor_answers_it() {
         assert_eq!(body["error"], "InvalidCursor", "{what}: {body}");
     }
 }
+
+/// A deactivated account can still export its own space repo.
+///
+/// 0016 §Account migration: "An account taken down by its host should still
+/// be able to export its spaces through `listSpaces`, `exportSpaceMeta`,
+/// `getRepo`, `listBlobs`, and `getBlob`, just as it can export its public
+/// repo, so that it can migrate away."
+///
+/// Our public sync does this — `sync/get_repo.rs` asks
+/// `auth_verifier::is_user_or_admin(access, &did)` and passes the answer to
+/// `assert_repo_availability`. The space routes pass a hardcoded `false`, so
+/// the account is refused its own data. The reference asks
+/// `isSpaceUserOrAdmin(auth, repo)` on `getRepo`, `getBlob`, `getRecord` and
+/// `getLatestCommit`.
+///
+/// Without this the clause fails in the one case it exists for: moderation
+/// becomes data confiscation, because the account cannot take its spaces
+/// elsewhere.
+#[ignore = "bug: space exports refuse the account its own data once deactivated"]
+#[tokio::test]
+async fn a_deactivated_account_can_still_export_its_own_space() {
+    let s = setup().await;
+    create_post(&s, "3kexport", "mine to take with me").await;
+
+    // It works before deactivation, so a failure after cannot be mistaken for
+    // the export being broken generally.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.server.deactivateAccount",
+        &s.author_token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "deactivateAccount: {body}");
+
+    // The public repo is still exportable by its owner. That is the witness
+    // that this PDS knows the rule.
+    let response = s
+        .client
+        .get(format!("/xrpc/com.atproto.sync.getRepo?did={AUTHOR_DID}"))
+        .header(Header::new(
+            "Authorization",
+            format!("Bearer {}", s.author_token),
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(
+        response.status(),
+        Status::Ok,
+        "the public repo was refused to its own account"
+    );
+
+    // And the space must be too.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(
+        status,
+        Status::Ok,
+        "a deactivated account was refused its own space data: {body}"
+    );
+}
