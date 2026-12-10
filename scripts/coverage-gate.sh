@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Coverage gate for rsky-pds and rsky-oauth: every line a change adds or
+# Coverage gate for rsky-pds, rsky-oauth, and rsky-oauth-client: every line a change adds or
 # rewrites must be covered by the tests. The crate-wide floor is enforced
 # separately by CI's cargo llvm-cov --fail-under-lines step.
 #
@@ -19,7 +19,7 @@
 # instead of running the tests again.
 set -euo pipefail
 BASE=$(git merge-base "${1:-origin/main}" HEAD)
-CRATES=(rsky-pds rsky-oauth)
+CRATES=(rsky-pds rsky-oauth rsky-oauth-client)
 OUT=$(mktemp -t rsky-cov.XXXXXX.txt)
 trap 'rm -f "$OUT"' EXIT
 
@@ -35,7 +35,7 @@ if [ -z "${COVERAGE_GATE_REUSE_PROFILE:-}" ]; then
 fi
 cargo llvm-cov report --show-missing-lines "${args[@]}" > "$OUT" 2>/dev/null
 
-CHANGED=$(git diff --name-only "$BASE" -- 'rsky-pds/src/**/*.rs' 'rsky-pds/src/*.rs' 'rsky-oauth/src/**/*.rs' 'rsky-oauth/src/*.rs' 2>/dev/null \
+CHANGED=$(git diff --name-only "$BASE" -- 'rsky-pds/src/**/*.rs' 'rsky-pds/src/*.rs' 'rsky-oauth/src/**/*.rs' 'rsky-oauth/src/*.rs' 'rsky-oauth-client/src/**/*.rs' 'rsky-oauth-client/src/*.rs' 2>/dev/null \
   | grep -vE '(^|/)tests?/|_tests?\.rs$' || true)
 
 python3 - "$OUT" "$BASE" $CHANGED <<'PY'

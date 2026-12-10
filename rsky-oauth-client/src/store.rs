@@ -328,6 +328,7 @@ mod tests {
     fn sample_pending(state: &str) -> PendingAuth {
         PendingAuth {
             state: state.to_string(),
+            app_state: None,
             code_verifier: "verifier".to_string(),
             issuer: "https://as.example.test".to_string(),
             token_endpoint: "https://as.example.test/oauth/token".to_string(),

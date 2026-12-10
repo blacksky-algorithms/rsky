@@ -23,8 +23,8 @@ pub fn init_test_tracing() {
 }
 
 pub const FIXED_NOW: u64 = 1_700_000_000;
-pub const TEST_CLIENT_ID: &str = "https://client.example.test/oauth-client-metadata.json";
-pub const TEST_REDIRECT_URI: &str = "https://client.example.test/oauth/callback";
+pub const TEST_CLIENT_ID: &str = "https://client.example.com/oauth-client-metadata.json";
+pub const TEST_REDIRECT_URI: &str = "https://client.example.com/oauth/callback";
 pub const TEST_SCOPE: &str = "atproto transition:generic";
 pub const TEST_DID_ALICE: &str = "did:plc:aliceaaaaaaaaaaaaaaaaaaa";
 pub const TEST_DID_BOB: &str = "did:plc:bobaaaaaaaaaaaaaaaaaaaaa";

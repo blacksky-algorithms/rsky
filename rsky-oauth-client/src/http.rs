@@ -463,7 +463,8 @@ pub(crate) async fn send_dpop_request(
                     clock.now(),
                     Some(request.access_token),
                     Some(&fresh_nonce),
-                )?;
+                )
+                .expect("DPoP key already signed initial proof");
                 let retry_response =
                     send_resource_once(safe_client, &parsed_url, &request, &retry_proof).await?;
                 let (resp, server_nonce) = read_dpop_response(
@@ -1319,5 +1320,69 @@ mod tests {
             transport_err,
             OAuthClientError::Fetch(FetchError::Transport(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn signing_errors_propagate_for_public_only_keys() {
+        let safe = permissive_client();
+        let clock = FixedClock(FIXED_NOW);
+        let nonce_store = MemoryDpopNonceStore::default();
+        let valid_key = test_key("k1");
+        let public_only = valid_key.to_public();
+
+        let err = dpop_client_post(
+            &safe,
+            &clock,
+            &nonce_store,
+            ClientPostParams {
+                client_id: TEST_CLIENT_ID,
+                signing_key: &public_only,
+                url: "http://127.0.0.1:1/oauth/token",
+                issuer: "http://127.0.0.1:1",
+                dpop: DpopSigner::PreSigned("pre-1"),
+                form: &[("grant_type", "refresh_token")],
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, OAuthClientError::Signing(_)));
+
+        let err = dpop_client_post(
+            &safe,
+            &clock,
+            &nonce_store,
+            ClientPostParams {
+                client_id: TEST_CLIENT_ID,
+                signing_key: &valid_key,
+                url: "http://127.0.0.1:1/oauth/token",
+                issuer: "http://127.0.0.1:1",
+                dpop: DpopSigner::Key(&public_only),
+                form: &[("grant_type", "refresh_token")],
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, OAuthClientError::Signing(_)));
+
+        let err = send_dpop_request(
+            &safe,
+            &clock,
+            &nonce_store,
+            DpopHttpRequest {
+                method: Method::GET,
+                url: "http://127.0.0.1:1/xrpc/test",
+                access_token: "tok",
+                dpop: DpopSigner::Key(&public_only),
+                dpop_nonce: None,
+                headers: None,
+                body: None,
+                max_response_bytes: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, OAuthClientError::Signing(_)));
     }
 }

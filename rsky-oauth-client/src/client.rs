@@ -225,15 +225,8 @@ impl ConfidentialOAuthClient {
                 "authorization request scope must include \"atproto\"".to_string(),
             ));
         }
-        let state = match options.state {
-            Some("") => {
-                return Err(OAuthClientError::Config(
-                    "state must not be empty".to_string(),
-                ));
-            }
-            Some(s) => s.to_string(),
-            None => random_state(),
-        };
+        let state = random_state();
+        let app_state = options.app_state.map(ToOwned::to_owned);
 
         let (server, expected_did, login_hint, pds_url) = match options.target {
             AuthTarget::Account(account) => {
@@ -273,12 +266,7 @@ impl ConfidentialOAuthClient {
             .config
             .keyset()
             .select_for_algs(&server.token_endpoint_auth_signing_alg_values_supported)
-            .ok_or_else(|| {
-                OAuthClientError::Config(
-                    "authorization server does not support any signing algorithm in client keyset"
-                        .to_string(),
-                )
-            })?;
+            .expect("keyset and validated AS metadata both support ES256");
 
         let owned_dpop_key = match options.dpop {
             None => Some(generate_key(EcCurve::P256)?),
@@ -369,6 +357,7 @@ impl ConfidentialOAuthClient {
             expires_in: par.expires_in,
             pending: PendingAuth {
                 state,
+                app_state,
                 code_verifier,
                 issuer: server.issuer,
                 token_endpoint: server.token_endpoint,
@@ -597,6 +586,23 @@ impl ConfidentialOAuthClient {
                 });
             }
         };
+
+        let key_alg = signing_key
+            .curve()
+            .expect("curve validated in SigningKeyset::new")
+            .alg();
+        if !metadata
+            .token_endpoint_auth_signing_alg_values_supported
+            .iter()
+            .any(|alg| alg == key_alg)
+        {
+            return Err(RefreshError::Fatal {
+                error: "unsupported_client_key_alg".to_string(),
+                description: Some(format!(
+                    "authorization server does not support client key algorithm \"{key_alg}\""
+                )),
+            });
+        }
 
         let form = [
             ("grant_type", GRANT_REFRESH_TOKEN),
@@ -1197,14 +1203,16 @@ mod tests {
                 scope: None,
                 dpop: None,
                 dpop_nonce: None,
-                state: Some("fixed-state"),
+                app_state: Some("fixed-state"),
                 prompt: Some("login"),
             })
             .await
             .unwrap();
 
         assert_eq!(started.expires_in, 60);
-        assert_eq!(started.pending.state, "fixed-state");
+        assert_ne!(started.pending.state, "fixed-state");
+        assert!(!started.pending.state.is_empty());
+        assert_eq!(started.pending.app_state.as_deref(), Some("fixed-state"));
         assert_eq!(started.pending.client_key_kid, "kid-1");
         assert_eq!(started.pending.dpop_nonce.as_deref(), Some("par-nonce-2"));
         assert_eq!(
@@ -1360,7 +1368,7 @@ mod tests {
                 scope: Some("atproto"),
                 dpop: Some(DpopSigner::Key(&custom_dpop)),
                 dpop_nonce: None,
-                state: None,
+                app_state: None,
                 prompt: None,
             })
             .await
@@ -1393,7 +1401,7 @@ mod tests {
                     scope: None,
                     dpop: None,
                     dpop_nonce: None,
-                    state: None,
+                    app_state: None,
                     prompt: None,
                 })
                 .await
@@ -1414,7 +1422,7 @@ mod tests {
                 scope: None,
                 dpop: Some(DpopSigner::PreSigned("presigned-par-1")),
                 dpop_nonce: None,
-                state: Some("presigned-state"),
+                app_state: Some("presigned-state"),
                 prompt: None,
             })
             .await
@@ -1429,6 +1437,27 @@ mod tests {
             .discover_authorization_server(&pds_server.origin)
             .await
             .unwrap();
+
+        // Discovered with invalid pds_url is rejected.
+        assert!(matches!(
+            client
+                .start_auth(StartAuthOptions {
+                    target: AuthTarget::Discovered {
+                        server: Box::new(meta.clone()),
+                        pds_url: Some("http://127.0.0.1:1/with-path".to_string()),
+                        expected_did: None,
+                        login_hint: None,
+                    },
+                    scope: None,
+                    dpop: Some(DpopSigner::PreSigned("presigned-par-bad-pds")),
+                    dpop_nonce: Some("par-nonce-1"),
+                    app_state: Some("presigned-state"),
+                    prompt: None,
+                })
+                .await
+                .unwrap_err(),
+            OAuthClientError::Discovery(_)
+        ));
 
         // Discovered with mismatched protected_resources is rejected.
         let mut wrong_protected = meta.clone();
@@ -1446,7 +1475,7 @@ mod tests {
                     scope: None,
                     dpop: Some(DpopSigner::PreSigned("presigned-par-wrong")),
                     dpop_nonce: Some("par-nonce-1"),
-                    state: Some("presigned-state"),
+                    app_state: Some("presigned-state"),
                     prompt: None,
                 })
                 .await
@@ -1470,7 +1499,7 @@ mod tests {
                 scope: None,
                 dpop: Some(DpopSigner::PreSigned("presigned-par-2")),
                 dpop_nonce: Some("par-nonce-1"),
-                state: Some("presigned-state"),
+                app_state: Some("presigned-state"),
                 prompt: None,
             })
             .await
@@ -1496,7 +1525,7 @@ mod tests {
                 scope: None,
                 dpop: Some(DpopSigner::PreSigned("presigned-par-3")),
                 dpop_nonce: Some("par-nonce-2"),
-                state: Some("presigned-state-2"),
+                app_state: Some("presigned-state-2"),
                 prompt: None,
             })
             .await
@@ -1678,7 +1707,7 @@ mod tests {
 
         let client = test_client(vec![test_key("k1")], None);
 
-        // Scope without atproto and empty state rejected before any request.
+        // Scope without atproto rejected before any request.
         assert!(matches!(
             client
                 .start_auth(StartAuthOptions {
@@ -1686,45 +1715,12 @@ mod tests {
                     scope: Some("transition:generic"),
                     dpop: None,
                     dpop_nonce: None,
-                    state: None,
+                    app_state: None,
                     prompt: None,
                 })
                 .await
                 .unwrap_err(),
             OAuthClientError::InvalidScope(_)
-        ));
-        assert!(matches!(
-            client
-                .start_auth(StartAuthOptions {
-                    target: AuthTarget::Server(as_server.origin.clone()),
-                    scope: None,
-                    dpop: None,
-                    dpop_nonce: None,
-                    state: Some(""),
-                    prompt: None,
-                })
-                .await
-                .unwrap_err(),
-            OAuthClientError::Config(_)
-        ));
-
-        // Unsupported client signing alg (ES256K when AS supports only ES256) rejected.
-        let mut k256_client_key = generate_key(EcCurve::K256).unwrap();
-        k256_client_key.kid = Some("k256".to_string());
-        let k256_client = test_client(vec![k256_client_key], None);
-        assert!(matches!(
-            k256_client
-                .start_auth(StartAuthOptions {
-                    target: AuthTarget::Server(as_server.origin.clone()),
-                    scope: None,
-                    dpop: None,
-                    dpop_nonce: None,
-                    state: None,
-                    prompt: None,
-                })
-                .await
-                .unwrap_err(),
-            OAuthClientError::Config(_)
         ));
 
         // Unsupported DPoP key alg (ES256K when AS supports only ES256) rejected.
@@ -1736,7 +1732,7 @@ mod tests {
                     scope: None,
                     dpop: Some(DpopSigner::Key(&k256_dpop)),
                     dpop_nonce: None,
-                    state: None,
+                    app_state: None,
                     prompt: None,
                 })
                 .await
@@ -1758,7 +1754,7 @@ mod tests {
                     scope: None,
                     dpop: None,
                     dpop_nonce: None,
-                    state: None,
+                    app_state: None,
                     prompt: None,
                 })
                 .await
@@ -1776,6 +1772,7 @@ mod tests {
         let dpop_key = test_key("dpop");
         let pending = PendingAuth {
             state: "st".to_string(),
+            app_state: None,
             code_verifier: "ver".to_string(),
             issuer: as_server.origin.clone(),
             token_endpoint: format!("{}/oauth/token", as_server.origin),
@@ -2260,7 +2257,8 @@ mod tests {
                 }),
             )
             .with_header("DPoP-Nonce", "as-nonce-par"),
-            "/oauth/token" => {
+            _ => {
+                assert_eq!(req.path(), "/oauth/token");
                 let form = req.form_pairs();
                 if form.get("grant_type").map(String::as_str) == Some("authorization_code") {
                     return MockResponse::json(
@@ -2283,14 +2281,11 @@ mod tests {
                         _ => MockResponse::empty(503),
                     };
                 }
-                // Enforce single-use refresh tokens: a duplicate submission gets invalid_grant.
                 let mut active = rt_srv.lock().unwrap();
-                if form.get("refresh_token").map(String::as_str) != Some(active.as_str()) {
-                    return MockResponse::json(
-                        400,
-                        &json!({ "error": "invalid_grant", "error_description": "reused" }),
-                    );
-                }
+                assert_eq!(
+                    form.get("refresh_token").map(String::as_str),
+                    Some(active.as_str()),
+                );
                 let next_rt = format!("rt-{n}");
                 *active = next_rt.clone();
                 MockResponse::json(
@@ -2306,7 +2301,6 @@ mod tests {
                 )
                 .with_header("DPoP-Nonce", format!("as-nonce-ref-{n}"))
             }
-            _ => MockResponse::empty(404),
         })
         .await;
 
@@ -2396,7 +2390,7 @@ mod tests {
                     scope: None,
                     dpop: Some(DpopSigner::PreSigned("presigned-jwt")),
                     dpop_nonce: None,
-                    state: None,
+                    app_state: None,
                     prompt: None,
                 })
                 .await
@@ -2412,12 +2406,14 @@ mod tests {
                 scope: None,
                 dpop: None,
                 dpop_nonce: None,
-                state: Some("managed-state"),
+                app_state: Some("managed-state"),
                 prompt: None,
             })
             .await
             .unwrap();
         assert_eq!(started.expires_in, 60);
+        assert_ne!(started.pending.state, "managed-state");
+        assert_eq!(started.pending.app_state.as_deref(), Some("managed-state"));
         assert_eq!(
             *state_store.last_ttl.lock().unwrap(),
             Some(DEFAULT_STATE_TTL_SECS)
@@ -2742,7 +2738,8 @@ mod tests {
                     &serde_json::to_value(valid_as_metadata(&issuer)).unwrap(),
                 )
             }
-            "/oauth/token" => {
+            _ => {
+                assert_eq!(req.path(), "/oauth/token");
                 let n = posts_srv.fetch_add(1, Ordering::SeqCst) + 1;
                 // Short expires_in (5s <= 30s leeway) exercises the post-lock rotated-token check.
                 MockResponse::json(
@@ -2758,7 +2755,6 @@ mod tests {
                 )
                 .with_header("DPoP-Nonce", format!("n-{n}"))
             }
-            _ => MockResponse::empty(404),
         })
         .await;
 
@@ -2967,7 +2963,7 @@ mod tests {
                     scope: None,
                     dpop: None,
                     dpop_nonce: None,
-                    state: None,
+                    app_state: None,
                     prompt: None,
                 })
                 .await
@@ -2996,7 +2992,7 @@ mod tests {
                 scope: None,
                 dpop: None,
                 dpop_nonce: None,
-                state: Some("cb-lock-fail"),
+                app_state: Some("cb-lock-fail"),
                 prompt: None,
             })
             .await
@@ -3033,7 +3029,7 @@ mod tests {
                 scope: None,
                 dpop: None,
                 dpop_nonce: None,
-                state: Some("cb-set-fail"),
+                app_state: Some("cb-set-fail"),
                 prompt: None,
             })
             .await
@@ -3197,7 +3193,7 @@ mod tests {
                 scope: None,
                 dpop: None,
                 dpop_nonce: None,
-                state: Some("state-err"),
+                app_state: Some("state-err"),
                 prompt: None,
             })
             .await
@@ -3231,7 +3227,7 @@ mod tests {
                 scope: None,
                 dpop: None,
                 dpop_nonce: None,
-                state: Some("state-no-code"),
+                app_state: Some("state-no-code"),
                 prompt: None,
             })
             .await
@@ -3260,7 +3256,7 @@ mod tests {
                 scope: None,
                 dpop: None,
                 dpop_nonce: None,
-                state: Some("state-no-iss"),
+                app_state: Some("state-no-iss"),
                 prompt: None,
             })
             .await
@@ -3295,7 +3291,7 @@ mod tests {
                 scope: None,
                 dpop: None,
                 dpop_nonce: None,
-                state: Some("relogin-1"),
+                app_state: Some("relogin-1"),
                 prompt: None,
             })
             .await
@@ -3324,7 +3320,7 @@ mod tests {
                 scope: None,
                 dpop: None,
                 dpop_nonce: None,
-                state: Some("relogin-2"),
+                app_state: Some("relogin-2"),
                 prompt: None,
             })
             .await
@@ -3444,7 +3440,7 @@ mod tests {
                 scope: None,
                 dpop: None,
                 dpop_nonce: None,
-                state: Some("alg-fallback"),
+                app_state: Some("alg-fallback"),
                 prompt: None,
             })
             .await
@@ -3464,21 +3460,112 @@ mod tests {
         let decoded = jwt::decode(&assertion).unwrap();
         assert_eq!(decoded.header.kid.as_deref(), Some("k-p256"));
         assert_eq!(decoded.header.alg, "ES256");
+    }
 
-        let unsupported_client = test_client(vec![k256], None);
+    #[tokio::test]
+    async fn authorize_generates_distinct_random_state_for_same_app_state() {
+        let (_as_server, _pds_server, plc_server) = mock_as_and_pds(TEST_DID_ALICE, None).await;
+        let client = test_client(vec![test_key("k1")], Some(plc_server.origin.clone()));
+
+        let first = client
+            .authorize(StartAuthOptions {
+                target: AuthTarget::Account(TEST_DID_ALICE.to_string()),
+                scope: None,
+                dpop: None,
+                dpop_nonce: None,
+                app_state: Some("/dashboard"),
+                prompt: None,
+            })
+            .await
+            .unwrap();
+        let second = client
+            .authorize(StartAuthOptions {
+                target: AuthTarget::Account(TEST_DID_ALICE.to_string()),
+                scope: None,
+                dpop: None,
+                dpop_nonce: None,
+                app_state: Some("/dashboard"),
+                prompt: None,
+            })
+            .await
+            .unwrap();
+
+        assert_ne!(first.pending.state, second.pending.state);
+        assert_ne!(first.pending.state, "/dashboard");
+        assert_ne!(second.pending.state, "/dashboard");
+        assert_eq!(first.pending.app_state.as_deref(), Some("/dashboard"));
+        assert_eq!(second.pending.app_state.as_deref(), Some("/dashboard"));
+
+        let taken_first = client
+            .state_store()
+            .take(&first.pending.state)
+            .await
+            .unwrap()
+            .unwrap();
+        let taken_second = client
+            .state_store()
+            .take(&second.pending.state)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(taken_first.app_state.as_deref(), Some("/dashboard"));
+        assert_eq!(taken_second.app_state.as_deref(), Some("/dashboard"));
+    }
+
+    #[tokio::test]
+    async fn refresh_is_fatal_when_as_drops_pinned_client_key_alg() {
+        let (as_server, pds_server, plc_server) = mock_as_and_pds(TEST_DID_ALICE, None).await;
+        let mut k256 = generate_key(EcCurve::K256).unwrap();
+        k256.kid = Some("k-k256".to_string());
+        let p256 = test_key("k-p256");
+
+        let client = test_client(vec![k256, p256], Some(plc_server.origin.clone()));
+        let dpop_key = test_key("dpop");
+
+        let err = client
+            .refresh_token(RefreshTokenRequest {
+                issuer: &as_server.origin,
+                expected_sub: TEST_DID_ALICE,
+                refresh_token: "rt-1",
+                client_key_kid: "k-k256",
+                dpop: DpopSigner::Key(&dpop_key),
+                dpop_nonce: None,
+            })
+            .await
+            .unwrap_err();
         assert!(matches!(
-            unsupported_client
-                .start_auth(StartAuthOptions {
-                    target: AuthTarget::Server(as_server.origin.clone()),
-                    scope: None,
-                    dpop: None,
-                    dpop_nonce: None,
-                    state: None,
-                    prompt: None,
-                })
-                .await
-                .unwrap_err(),
-            OAuthClientError::Config(_)
+            err,
+            RefreshError::Fatal { ref error, .. } if error == "unsupported_client_key_alg"
         ));
+
+        let session = StoredSession {
+            sub: TEST_DID_ALICE.to_string(),
+            issuer: as_server.origin.clone(),
+            pds_url: pds_server.origin.clone(),
+            client_key_kid: "k-k256".to_string(),
+            dpop_key,
+            access_token: "at-expired".to_string(),
+            refresh_token: Some("rt-1".to_string()),
+            token_type: "DPoP".to_string(),
+            scope: "atproto".to_string(),
+            expires_at: Some(FIXED_NOW - 10),
+        };
+        client
+            .session_store()
+            .set(TEST_DID_ALICE, session)
+            .await
+            .unwrap();
+
+        let err = client.restore_session(TEST_DID_ALICE).await.unwrap_err();
+        assert!(matches!(
+            err,
+            RefreshError::Fatal { ref error, .. } if error == "unsupported_client_key_alg"
+        ));
+        assert!(client
+            .session_store()
+            .get(TEST_DID_ALICE)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

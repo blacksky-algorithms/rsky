@@ -8624,7 +8624,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-repo"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -8681,7 +8681,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-space"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "base64 0.22.1",
  "blake3",

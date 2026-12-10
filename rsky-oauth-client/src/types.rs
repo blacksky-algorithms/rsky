@@ -1,7 +1,7 @@
 use crate::error::OAuthClientError;
 use reqwest::header::HeaderMap;
 use reqwest::{Method, StatusCode};
-use rsky_oauth::jwk::{Jwk, JwkSet};
+use rsky_oauth::jwk::{EcCurve, Jwk, JwkSet};
 use rsky_oauth::types::SCOPE_ATPROTO;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -44,6 +44,7 @@ impl SigningKeyset {
         }
         let mut seen = HashSet::with_capacity(keys.len());
         let mut entries = Vec::with_capacity(keys.len());
+        let mut has_es256 = false;
         for mut key in keys {
             if !key.is_private() {
                 return Err(OAuthClientError::Config(
@@ -51,6 +52,9 @@ impl SigningKeyset {
                 ));
             }
             let curve = key.curve()?;
+            if curve == EcCurve::P256 {
+                has_es256 = true;
+            }
             let d = key.private_key_bytes()?;
             let derived = Jwk::from_private_key_bytes(curve, &d)?;
             if derived.x != key.x || derived.y != key.y {
@@ -89,6 +93,11 @@ impl SigningKeyset {
             }
             key.kid = Some(kid.clone());
             entries.push((kid, key));
+        }
+        if !has_es256 {
+            return Err(OAuthClientError::Config(
+                "signing keyset must contain at least one ES256 signing key".to_string(),
+            ));
         }
         Ok(Self { keys: entries })
     }
@@ -216,21 +225,8 @@ impl ClientConfig {
         let client_id = client_id.into();
         let redirect_uri = redirect_uri.into();
         let scope = scope.into();
-        let parsed_client_id = Url::parse(&client_id)
-            .map_err(|_| OAuthClientError::Config("client_id must be a valid URL".to_string()))?;
-        if parsed_client_id.scheme() != "https" {
-            return Err(OAuthClientError::Config(
-                "client_id must be an https URL".to_string(),
-            ));
-        }
-        if !parsed_client_id.username().is_empty()
-            || parsed_client_id.password().is_some()
-            || parsed_client_id.fragment().is_some()
-        {
-            return Err(OAuthClientError::Config(
-                "client_id must not contain credentials or a fragment".to_string(),
-            ));
-        }
+        rsky_oauth::client::validate_discoverable_client_id(&client_id)
+            .map_err(|err| OAuthClientError::Config(err.to_string()))?;
         validate_redirect_uri(&redirect_uri)?;
         if !scope_contains_atproto(&scope) {
             return Err(OAuthClientError::InvalidScope(
@@ -298,7 +294,7 @@ pub struct StartAuthOptions<'a> {
     pub scope: Option<&'a str>,
     pub dpop: Option<DpopSigner<'a>>,
     pub dpop_nonce: Option<&'a str>,
-    pub state: Option<&'a str>,
+    pub app_state: Option<&'a str>,
     pub prompt: Option<&'a str>,
 }
 
@@ -379,6 +375,8 @@ impl fmt::Debug for TokenResponse {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingAuth {
     pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_state: Option<String>,
     pub code_verifier: String,
     pub issuer: String,
     pub token_endpoint: String,
@@ -399,6 +397,7 @@ impl fmt::Debug for PendingAuth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingAuth")
             .field("state", &self.state)
+            .field("app_state", &self.app_state)
             .field("code_verifier", &"[REDACTED]")
             .field("issuer", &self.issuer)
             .field("token_endpoint", &self.token_endpoint)
@@ -671,6 +670,13 @@ mod tests {
             OAuthClientError::Config(_)
         ));
 
+        // Keyset without any ES256 key is rejected.
+        let k256_only = generate_key(EcCurve::K256).unwrap();
+        assert!(matches!(
+            SigningKeyset::new(vec![k256_only]).unwrap_err(),
+            OAuthClientError::Config(_)
+        ));
+
         let mut k1 = test_key("key-primary");
         k1.alg = Some("ES256".to_string());
         k1.r#use = Some("sig".to_string());
@@ -678,6 +684,7 @@ mod tests {
         let expected_k2_kid = k2.thumbprint();
 
         let keyset = SigningKeyset::new(vec![k1.clone(), k2]).unwrap();
+        assert!(keyset.select_for_algs(&["RS256".to_string()]).is_none());
         assert_eq!(keyset.primary_kid(), "key-primary");
         assert_eq!(keyset.primary().0, "key-primary");
         assert_eq!(keyset.get("key-primary").unwrap().x, k1.x);
@@ -732,9 +739,15 @@ mod tests {
 
         for bad_client_id in [
             "not a url",
-            "http://client.example.test/meta.json",
-            "https://user:pass@client.example.test/meta.json",
-            "https://client.example.test/meta.json#frag",
+            "http://client.example.com/meta.json",
+            "https://user:pass@client.example.com/meta.json",
+            "https://client.example.com/meta.json#frag",
+            "https://app.example.com",
+            "https://app.example.com/client/",
+            "https://203.0.113.5/client.json",
+            "https://localhost/client.json",
+            "https://client.example.test/meta.json",
+            "https://App.Example.com/client.json",
         ] {
             let err =
                 ClientConfig::new(bad_client_id, TEST_REDIRECT_URI, TEST_SCOPE, keyset.clone())
@@ -794,6 +807,7 @@ mod tests {
 
         let pending = PendingAuth {
             state: "st-1".to_string(),
+            app_state: Some("/dashboard".to_string()),
             code_verifier: verifier_secret.to_string(),
             issuer: "https://as.example.test".to_string(),
             token_endpoint: "https://as.example.test/oauth/token".to_string(),
@@ -839,7 +853,7 @@ mod tests {
             scope: Some("atproto"),
             dpop: Some(DpopSigner::PreSigned(presigned_secret)),
             dpop_nonce: None,
-            state: None,
+            app_state: Some("/dashboard"),
             prompt: None,
         };
         let refresh_req = RefreshTokenRequest {
