@@ -730,6 +730,50 @@ mod tests {
         );
     }
 
+    /// Lengths are encoded in the shortest form, as DAG-CBOR requires.
+    ///
+    /// `encode_head` went from the 2-byte form (additional info 25) straight
+    /// to the 8-byte one (27), skipping the 4-byte form (26). DAG-CBOR is a
+    /// canonical encoding: a head must be as short as it can be, so a length
+    /// that fits in 32 bits must use 26.
+    ///
+    /// The reference decodes with cborg's `strict: true`
+    /// (`lex-cbor/src/encoding.ts`), which refuses a non-minimal head, so
+    /// anything we encoded with a length of 65 536 or more was unreadable to
+    /// it -- not mis-read, refused outright, taking the whole archive with
+    /// it. Our own decoder accepts both widths, so nothing on this side ever
+    /// noticed.
+    ///
+    /// Found through the coverage gate: the 4-byte arm of the decoder was
+    /// unreachable from our own encoder's output, which is exactly what a
+    /// width we never emit looks like.
+    #[ignore = "bug: encode_head skips the 4-byte form, emitting a non-minimal head"]
+    #[test]
+    fn a_length_is_encoded_in_the_shortest_head_that_holds_it() {
+        // (length, expected additional info)
+        for (len, info) in [
+            (23usize, 23u8),
+            (24, 24),
+            (0xff, 24),
+            (0x100, 25),
+            (0xffff, 25),
+            (0x1_0000, 26),
+        ] {
+            let bytes = Drisl::Str("x".repeat(len)).encode_to_vec();
+            assert_eq!(
+                bytes[0] & 0x1f,
+                info,
+                "a string of {len} bytes took additional info {} instead of {info}",
+                bytes[0] & 0x1f
+            );
+            // And it still round-trips.
+            let mut pos = 0;
+            let back = Drisl::decode(&bytes, &mut pos).expect("decodes");
+            assert_eq!(back.as_str().map(str::len), Some(len));
+            assert_eq!(pos, bytes.len());
+        }
+    }
+
     /// Negative integers, arrays and the wider length headers round-trip.
     ///
     /// Three shapes the existing tests never reach, each a hole in the
