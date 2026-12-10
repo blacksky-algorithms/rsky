@@ -572,6 +572,106 @@ mod tests {
             .expect("a high-S signature must be accepted");
     }
 
+    /// Each malformed-header refusal, and the Debug that must not leak.
+    ///
+    /// Covers `http-signature.test.ts` cases 8 and 14 -- "rejects signature
+    /// input that does not parse" and "rejects a signature that is not a
+    /// byte sequence" -- which the reference tests and we did not.
+    ///
+    /// The `Debug` half is the one worth having. `CredentialHeaders` holds a
+    /// live credential in `authorization`, and its `Debug` redacts it. The
+    /// struct is exactly the sort of thing that ends up in a `tracing` field
+    /// or an `unwrap` panic while someone is debugging a signature, so the
+    /// redaction is all that stands between a failing request and a usable
+    /// credential in a log. Nothing asserted it.
+    #[test]
+    fn malformed_headers_are_refused_and_debug_redacts_the_credential() {
+        let key = signing_key(1);
+        let kid = did_key(&key);
+        let params =
+            "(\"authorization\" \"atproto-space-audience\");tag=\"atproto-space-credential\"";
+        let signed = |headers: &CredentialHeaders| {
+            let base = signature_base(&headers.authorization, &headers.audience, params);
+            let signature: Signature = key.sign(&base);
+            CredentialHeaders {
+                signature: format!("sig=:{}:", STANDARD.encode(signature.to_bytes())),
+                ..headers.clone()
+            }
+        };
+        let good = signed(&CredentialHeaders {
+            authorization: format!("{AUTH_SCHEME} {CREDENTIAL}"),
+            audience: AUDIENCE.to_string(),
+            signature_input: format!("sig={params}"),
+            signature: String::new(),
+        });
+        verify_credential_use(&request(&good), &kid)
+            .expect("the unmodified headers must verify, or the cases below prove nothing");
+
+        let refused_for = |headers: &CredentialHeaders| {
+            verify_credential_use(&request(headers), &kid)
+                .expect_err("these headers must be refused")
+                .to_string()
+        };
+
+        // Absent, and present-but-blank: `trim().is_empty()` covers both and
+        // only the blank form reaches it with a header actually sent.
+        let blank_auth = CredentialHeaders {
+            authorization: "   ".to_string(),
+            ..good.clone()
+        };
+        assert!(refused_for(&blank_auth).contains("missing authorization"));
+        let blank_audience = CredentialHeaders {
+            audience: String::new(),
+            ..good.clone()
+        };
+        assert!(refused_for(&blank_audience).contains("missing atproto-space-audience"));
+
+        // A bare item carrying the tag is not a signature at all: the tag
+        // search only ever selects an inner list, so this is "nothing is
+        // tagged" rather than "the member is not an inner list". The latter
+        // arm is unreachable -- see the note on `verify_credential_use`.
+        let not_a_list = CredentialHeaders {
+            signature_input: format!("sig=42;tag=\"{SIGNATURE_TAG}\""),
+            ..good.clone()
+        };
+        assert!(refused_for(&not_a_list).contains("no signature is tagged"));
+
+        // Signature whose member is a string rather than a byte sequence.
+        let not_bytes = CredentialHeaders {
+            signature: "sig=\"not-a-byte-sequence\"".to_string(),
+            ..good.clone()
+        };
+        assert!(refused_for(&not_bytes).contains("not a byte sequence"));
+
+        // An inner list carrying the right components under another tag.
+        let wrong_tag = CredentialHeaders {
+            signature_input:
+                "sig=(\"authorization\" \"atproto-space-audience\");tag=\"something-else\""
+                    .to_string(),
+            ..good.clone()
+        };
+        let message = refused_for(&wrong_tag);
+        assert!(
+            message.contains("tag") || message.contains("not found"),
+            "unexpected refusal for a foreign tag: {message}"
+        );
+
+        // And the credential never reaches a log through Debug.
+        let rendered = format!("{good:?}");
+        assert!(
+            !rendered.contains(CREDENTIAL),
+            "Debug leaked the credential: {rendered}"
+        );
+        assert!(
+            rendered.contains("<redacted>"),
+            "Debug did not mark the redaction: {rendered}"
+        );
+        assert!(
+            rendered.contains(AUDIENCE),
+            "Debug should still show the audience: {rendered}"
+        );
+    }
+
     /// A DER-encoded signature is refused; only the compact 64 bytes count.
     ///
     /// `http-signature.test.ts`, "rejects a DER-encoded signature". RFC 9421's
