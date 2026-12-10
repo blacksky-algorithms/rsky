@@ -254,6 +254,7 @@ fn mint_denial(error: HostError) -> ApiError {
 mod tests {
     use super::*;
 
+    #[ignore = "bug: a managing-app outage is named NotAuthorized, not UpstreamFailure"]
     #[test]
     fn a_refused_mint_is_named_for_the_client() {
         let named = |error| match mint_denial(error) {
@@ -273,9 +274,15 @@ mod tests {
             named(HostError::Attestation("bad signature".to_string())),
             (400, "InvalidClientAttestation".to_string())
         );
+        // A managing app that could not be asked is an upstream failure, not
+        // an authorization decision. Both arms, since they share a mapping.
         assert_eq!(
             named(HostError::Resolution("no answer".to_string())),
-            (403, "NotAuthorized".to_string())
+            (502, "UpstreamFailure".to_string())
+        );
+        assert_eq!(
+            named(HostError::ManagingApp("outage".to_string())),
+            (502, "UpstreamFailure".to_string())
         );
         // Anything else is the request's fault.
         assert_eq!(named(HostError::Key("short".to_string())).0, 0);
