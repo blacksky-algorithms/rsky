@@ -59,3 +59,11 @@ pub enum RefreshError {
     #[error("authorization server requires a fresh DPoP nonce")]
     UseDpopNonce { nonce: String },
 }
+
+#[derive(Debug, Error)]
+#[error("{error}")]
+pub struct CallbackError {
+    #[source]
+    pub error: OAuthClientError,
+    pub app_state: Option<String>,
+}

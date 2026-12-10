@@ -473,6 +473,12 @@ impl fmt::Debug for CallbackParams<'_> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallbackOutput {
+    pub session: StoredSession,
+    pub app_state: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct RevokeTokenRequest<'a> {
     pub issuer: &'a str,
@@ -884,6 +890,18 @@ mod tests {
             max_response_bytes: Some(1024),
         };
 
+        let callback_output = CallbackOutput {
+            session: stored_session.clone(),
+            app_state: Some("/dashboard".to_string()),
+        };
+        assert_eq!(callback_output.clone(), callback_output);
+        let callback_err = crate::error::CallbackError {
+            error: OAuthClientError::InvalidResponse("bad callback".to_string()),
+            app_state: Some("/dashboard".to_string()),
+        };
+        assert_eq!(callback_err.to_string(), callback_err.error.to_string());
+        assert!(std::error::Error::source(&callback_err).is_some());
+
         let rendered = [
             format!("{keyset:?}"),
             format!("{config:?}"),
@@ -892,6 +910,8 @@ mod tests {
             format!("{output:?}"),
             format!("{tokens:?}"),
             format!("{stored_session:?}"),
+            format!("{callback_output:?}"),
+            format!("{callback_err:?}"),
             format!("{start_opts:?}"),
             format!("{refresh_req:?}"),
             format!("{revoke_req:?}"),

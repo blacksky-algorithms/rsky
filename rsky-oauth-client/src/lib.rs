@@ -45,15 +45,15 @@ pub use discovery::{
     fetch_protected_resource_metadata, validate_authorization_server_metadata,
     verify_subject_issuer, IdentityResolver,
 };
-pub use error::{OAuthClientError, RefreshError};
+pub use error::{CallbackError, OAuthClientError, RefreshError};
 pub use rsky_oauth::normalize_htu;
 pub use store::{
     DpopNonceStore, LockGuard, MemoryDpopNonceStore, MemoryRefreshLock, MemorySessionStore,
     MemoryStateStore, RefreshLock, SessionStore, StateStore,
 };
 pub use types::{
-    AuthTarget, AuthorizationServerMetadata, CallbackParams, ClientConfig, Clock, DpopHttpRequest,
-    DpopResponse, DpopSigner, PendingAuth, ProtectedResourceMetadata, RefreshTokenRequest,
-    RevokeTokenRequest, SigningKeyset, StartAuthOptions, StartAuthOutput, StoredSession,
-    SystemClock, TokenResponse, TokenTypeHint,
+    AuthTarget, AuthorizationServerMetadata, CallbackOutput, CallbackParams, ClientConfig, Clock,
+    DpopHttpRequest, DpopResponse, DpopSigner, PendingAuth, ProtectedResourceMetadata,
+    RefreshTokenRequest, RevokeTokenRequest, SigningKeyset, StartAuthOptions, StartAuthOutput,
+    StoredSession, SystemClock, TokenResponse, TokenTypeHint,
 };

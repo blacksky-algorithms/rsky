@@ -3,7 +3,7 @@ use crate::discovery::{
     resolve_account_pds, validate_authorization_server_metadata, validate_origin_url,
     verify_protected_resource, verify_subject_issuer, IdentityResolver,
 };
-use crate::error::{OAuthClientError, RefreshError};
+use crate::error::{CallbackError, OAuthClientError, RefreshError};
 use crate::http::{
     dpop_client_post, parse_oauth_error, send_dpop_request, ClientPostParams, FormAnswer,
 };
@@ -13,10 +13,10 @@ use crate::store::{
     DEFAULT_NONCE_TTL_SECS,
 };
 use crate::types::{
-    scope_contains_atproto, AuthTarget, AuthorizationServerMetadata, CallbackParams, ClientConfig,
-    Clock, DpopHttpRequest, DpopResponse, DpopSigner, PendingAuth, RawTokenResponse,
-    RefreshTokenRequest, RevokeTokenRequest, StartAuthOptions, StartAuthOutput, StoredSession,
-    SystemClock, TokenResponse, TokenTypeHint,
+    scope_contains_atproto, AuthTarget, AuthorizationServerMetadata, CallbackOutput,
+    CallbackParams, ClientConfig, Clock, DpopHttpRequest, DpopResponse, DpopSigner, PendingAuth,
+    RawTokenResponse, RefreshTokenRequest, RevokeTokenRequest, StartAuthOptions, StartAuthOutput,
+    StoredSession, SystemClock, TokenResponse, TokenTypeHint,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -783,13 +783,44 @@ impl ConfidentialOAuthClient {
     /// exchanges the authorization code, verifies `sub -> DID -> PDS -> issuer`, persists the
     /// resulting session in [`SessionStore`] under [`RefreshLock`], and best-effort revokes any
     /// previously stored session for the same `sub`.
+    ///
+    /// Returns the stored session alongside the caller's `app_state` from [`StartAuthOptions`].
+    /// Any error raised after consuming the state entry carries `app_state` on [`CallbackError`].
     pub async fn callback(
         &self,
         params: CallbackParams<'_>,
+    ) -> Result<CallbackOutput, CallbackError> {
+        let pending = self
+            .state_store
+            .take(params.state)
+            .await
+            .map_err(|error| CallbackError {
+                error,
+                app_state: None,
+            })?
+            .ok_or_else(|| CallbackError {
+                error: OAuthClientError::InvalidResponse(
+                    "unknown or expired authorization state".to_string(),
+                ),
+                app_state: None,
+            })?;
+        match self.complete_callback(&pending, params).await {
+            Ok(session) => Ok(CallbackOutput {
+                session,
+                app_state: pending.app_state,
+            }),
+            Err(error) => Err(CallbackError {
+                error,
+                app_state: pending.app_state,
+            }),
+        }
+    }
+
+    async fn complete_callback(
+        &self,
+        pending: &PendingAuth,
+        params: CallbackParams<'_>,
     ) -> Result<StoredSession, OAuthClientError> {
-        let pending = self.state_store.take(params.state).await?.ok_or_else(|| {
-            OAuthClientError::InvalidResponse("unknown or expired authorization state".to_string())
-        })?;
         if let Some(error) = params.error.filter(|e| !e.is_empty()) {
             return Err(OAuthClientError::AuthorizationError {
                 error: error.to_string(),
@@ -813,7 +844,7 @@ impl ConfidentialOAuthClient {
             )
         })?;
         let now = self.clock.now();
-        let tokens = self.exchange_code(&pending, code, iss, None).await?;
+        let tokens = self.exchange_code(pending, code, iss, None).await?;
         let session = StoredSession {
             sub: tokens.sub.clone(),
             issuer: pending.issuer.clone(),
@@ -843,7 +874,7 @@ impl ConfidentialOAuthClient {
             Ok(previous) => previous,
             Err(err) => {
                 self.best_effort_revoke_after_rejection(
-                    &pending,
+                    pending,
                     &tokens,
                     DpopSigner::Key(&dpop_key),
                     tokens.dpop_nonce.as_deref(),
@@ -2413,7 +2444,7 @@ mod tests {
             Some("as-nonce-par")
         );
 
-        let session = client
+        let cb_out = client
             .callback(CallbackParams {
                 state: &started.pending.state,
                 code: Some("code-1"),
@@ -2422,6 +2453,8 @@ mod tests {
             })
             .await
             .unwrap();
+        assert_eq!(cb_out.app_state.as_deref(), Some("managed-state"));
+        let session = cb_out.session;
         assert_eq!(session.access_token, "at-0");
         assert_eq!(session.expires_at, Some(FIXED_NOW + 10));
         assert_eq!(
@@ -2435,18 +2468,20 @@ mod tests {
         );
 
         // Replaying the same callback state fails because StateStore::take is single-use.
+        let replay_err = client
+            .callback(CallbackParams {
+                state: &started.pending.state,
+                code: Some("code-1"),
+                iss: Some(&as_server.origin),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
         assert!(matches!(
-            client
-                .callback(CallbackParams {
-                    state: &started.pending.state,
-                    code: Some("code-1"),
-                    iss: Some(&as_server.origin),
-                    ..Default::default()
-                })
-                .await
-                .unwrap_err(),
+            replay_err.error,
             OAuthClientError::InvalidResponse(_)
         ));
+        assert_eq!(replay_err.app_state, None);
 
         // Callback fails with Config if the stored PendingAuth has no embedded dpop_key.
         let mut no_dpop_pending = started.pending.clone();
@@ -2456,18 +2491,17 @@ mod tests {
             .set("no-dpop", no_dpop_pending, 60)
             .await
             .unwrap();
-        assert!(matches!(
-            client
-                .callback(CallbackParams {
-                    state: "no-dpop",
-                    code: Some("code-1"),
-                    iss: Some(&as_server.origin),
-                    ..Default::default()
-                })
-                .await
-                .unwrap_err(),
-            OAuthClientError::Config(_)
-        ));
+        let no_dpop_err = client
+            .callback(CallbackParams {
+                state: "no-dpop",
+                code: Some("code-1"),
+                iss: Some(&as_server.origin),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(no_dpop_err.error, OAuthClientError::Config(_)));
+        assert_eq!(no_dpop_err.app_state.as_deref(), Some("managed-state"));
 
         // send_dpop_request populates and reuses the per-origin DpopNonceStore automatically.
         let resp = client
@@ -2955,18 +2989,17 @@ mod tests {
                 .unwrap_err(),
             OAuthClientError::Store(_)
         ));
-        assert!(matches!(
-            client
-                .callback(CallbackParams {
-                    state: "s",
-                    code: Some("c"),
-                    iss: Some(&as_server.origin),
-                    ..Default::default()
-                })
-                .await
-                .unwrap_err(),
-            OAuthClientError::Store(_)
-        ));
+        let take_err = client
+            .callback(CallbackParams {
+                state: "s",
+                code: Some("c"),
+                iss: Some(&as_server.origin),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(take_err.error, OAuthClientError::Store(_)));
+        assert_eq!(take_err.app_state, None);
 
         // callback revokes newly minted tokens when refresh_lock.acquire OR session_store.set fails.
         let cb_lock_fail = test_client(vec![test_key("k1")], Some(plc_server.origin.clone()))
@@ -2987,18 +3020,17 @@ mod tests {
             .iter()
             .filter(|r| r.path() == "/oauth/revoke")
             .count();
-        assert!(matches!(
-            cb_lock_fail
-                .callback(CallbackParams {
-                    state: &started_cb1.pending.state,
-                    code: Some("code-cb1"),
-                    iss: Some(&as_server.origin),
-                    ..Default::default()
-                })
-                .await
-                .unwrap_err(),
-            OAuthClientError::Store(_)
-        ));
+        let lock_err = cb_lock_fail
+            .callback(CallbackParams {
+                state: &started_cb1.pending.state,
+                code: Some("code-cb1"),
+                iss: Some(&as_server.origin),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(lock_err.error, OAuthClientError::Store(_)));
+        assert_eq!(lock_err.app_state.as_deref(), Some("cb-lock-fail"));
         let revokes_after_lock_fail = as_server
             .recorded()
             .iter()
@@ -3019,18 +3051,17 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(matches!(
-            cb_set_fail
-                .callback(CallbackParams {
-                    state: &started_cb2.pending.state,
-                    code: Some("code-cb2"),
-                    iss: Some(&as_server.origin),
-                    ..Default::default()
-                })
-                .await
-                .unwrap_err(),
-            OAuthClientError::Store(_)
-        ));
+        let set_err = cb_set_fail
+            .callback(CallbackParams {
+                state: &started_cb2.pending.state,
+                code: Some("code-cb2"),
+                iss: Some(&as_server.origin),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(set_err.error, OAuthClientError::Store(_)));
+        assert_eq!(set_err.app_state.as_deref(), Some("cb-set-fail"));
         let revokes_after_set_fail = as_server
             .recorded()
             .iter()
@@ -3193,12 +3224,13 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(
-            err,
+            err.error,
             OAuthClientError::AuthorizationError {
                 ref error,
                 description: Some(ref desc),
             } if error == "access_denied" && desc == "user declined"
         ));
+        assert_eq!(err.app_state.as_deref(), Some("state-err"));
         assert!(client
             .state_store()
             .take(&err_flow.pending.state)
@@ -3217,17 +3249,19 @@ mod tests {
             })
             .await
             .unwrap();
+        let no_code_err = client
+            .callback(CallbackParams {
+                state: &missing_code.pending.state,
+                iss: Some(&as_server.origin),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
         assert!(matches!(
-            client
-                .callback(CallbackParams {
-                    state: &missing_code.pending.state,
-                    iss: Some(&as_server.origin),
-                    ..Default::default()
-                })
-                .await
-                .unwrap_err(),
+            no_code_err.error,
             OAuthClientError::InvalidResponse(_)
         ));
+        assert_eq!(no_code_err.app_state.as_deref(), Some("state-no-code"));
         assert!(client
             .state_store()
             .take(&missing_code.pending.state)
@@ -3246,23 +3280,76 @@ mod tests {
             })
             .await
             .unwrap();
+        let no_iss_err = client
+            .callback(CallbackParams {
+                state: &missing_iss.pending.state,
+                code: Some("code-1"),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
         assert!(matches!(
-            client
-                .callback(CallbackParams {
-                    state: &missing_iss.pending.state,
-                    code: Some("code-1"),
-                    ..Default::default()
-                })
-                .await
-                .unwrap_err(),
+            no_iss_err.error,
             OAuthClientError::InvalidResponse(_)
         ));
+        assert_eq!(no_iss_err.app_state.as_deref(), Some("state-no-iss"));
         assert!(client
             .state_store()
             .take(&missing_iss.pending.state)
             .await
             .unwrap()
             .is_none());
+
+        let exchange_fail = client
+            .authorize(StartAuthOptions {
+                target: AuthTarget::Account(TEST_DID_ALICE.to_string()),
+                scope: None,
+                dpop: None,
+                dpop_nonce: None,
+                app_state: Some("state-bad-iss"),
+                prompt: None,
+            })
+            .await
+            .unwrap();
+        let bad_iss_err = client
+            .callback(CallbackParams {
+                state: &exchange_fail.pending.state,
+                code: Some("code-1"),
+                iss: Some("http://127.0.0.1:1"),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            bad_iss_err.error,
+            OAuthClientError::InvalidResponse(_)
+        ));
+        assert_eq!(bad_iss_err.app_state.as_deref(), Some("state-bad-iss"));
+
+        let no_app_state_err_flow = client
+            .authorize(StartAuthOptions {
+                target: AuthTarget::Account(TEST_DID_ALICE.to_string()),
+                scope: None,
+                dpop: None,
+                dpop_nonce: None,
+                app_state: None,
+                prompt: None,
+            })
+            .await
+            .unwrap();
+        let no_app_state_err = client
+            .callback(CallbackParams {
+                state: &no_app_state_err_flow.pending.state,
+                error: Some("access_denied"),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            no_app_state_err.error,
+            OAuthClientError::AuthorizationError { ref error, .. } if error == "access_denied"
+        ));
+        assert_eq!(no_app_state_err.app_state, None);
     }
 
     #[tokio::test]
@@ -3281,7 +3368,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let first_session = client
+        let first_cb = client
             .callback(CallbackParams {
                 state: &first_auth.pending.state,
                 code: Some("code-1"),
@@ -3290,6 +3377,8 @@ mod tests {
             })
             .await
             .unwrap();
+        assert_eq!(first_cb.app_state.as_deref(), Some("relogin-1"));
+        let first_session = first_cb.session;
         assert_eq!(
             as_server
                 .recorded()
@@ -3305,12 +3394,12 @@ mod tests {
                 scope: None,
                 dpop: None,
                 dpop_nonce: None,
-                app_state: Some("relogin-2"),
+                app_state: None,
                 prompt: None,
             })
             .await
             .unwrap();
-        let second_session = client
+        let second_cb = client
             .callback(CallbackParams {
                 state: &second_auth.pending.state,
                 code: Some("code-2"),
@@ -3319,6 +3408,8 @@ mod tests {
             })
             .await
             .unwrap();
+        assert_eq!(second_cb.app_state, None);
+        let second_session = second_cb.session;
         assert_ne!(second_session.access_token, first_session.access_token);
         let revokes_after_relogin: Vec<_> = as_server
             .recorded()
