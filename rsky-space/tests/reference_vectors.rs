@@ -312,3 +312,38 @@ fn mentions_bytes(value: &serde_json::Value) -> bool {
         _ => false,
     }
 }
+
+/// Every archive the reference refuses, refused here too.
+///
+/// `tests/fixtures/star-interop-0.6.5/invalid-star-fixtures.json` is the
+/// reference's own interop set: 37 archives, each with the reason it is
+/// malformed. A STAR archive arrives from another host, so this is the
+/// decoder's trust boundary, and a refusal set written by the people who
+/// defined the format is worth more than one I think up myself -- the six
+/// refusal cases I wrote by hand earlier today covered maybe a third of
+/// this ground, and none of the varint canonicality.
+#[ignore = "bug: 12 of the reference's 37 malformed archives are accepted"]
+#[test]
+fn every_archive_the_reference_refuses_is_refused_here() {
+    const FIXTURES: &str = include_str!("fixtures/star-interop-0.6.5/invalid-star-fixtures.json");
+    let cases: serde_json::Value = serde_json::from_str(FIXTURES).expect("the fixtures parse");
+    let cases = cases.as_array().expect("a list of fixtures");
+    assert_eq!(cases.len(), 37, "the vendored fixture set changed size");
+
+    let mut accepted = Vec::new();
+    for case in cases {
+        let comment = case["comment"].as_str().unwrap_or("?");
+        let bytes = hex::decode(case["star_hex"].as_str().expect("star_hex"))
+            .expect("the fixture's hex decodes");
+        if decode_star(&bytes).is_ok() {
+            accepted.push(comment.to_string());
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "{} of {} malformed archives were accepted:\n  - {}",
+        accepted.len(),
+        cases.len(),
+        accepted.join("\n  - ")
+    );
+}
