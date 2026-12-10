@@ -456,6 +456,64 @@ mod tests {
         }
     }
 
+    /// Each way a response MAC's headers can be wrong.
+    ///
+    /// Covers `mac.test.ts` case 5, "accepts an explicit hmac-sha256 alg",
+    /// which the reference tests and we did not: `alg` is optional, so a
+    /// peer that states it must be accepted rather than refused for saying
+    /// out loud what was already implied.
+    #[test]
+    fn a_response_mac_is_refused_when_its_headers_are_wrong() {
+        let good = commit_mac_headers(&commit(), &request(MacProfile::Commit), &SECRET).unwrap();
+        verify_commit_mac(&commit(), KEY_SHARE, &SECRET, headers(&good))
+            .expect("the unmodified MAC must verify, or none of this proves anything");
+
+        let refuse = |input: &str, signature: &str| {
+            verify_commit_mac(
+                &commit(),
+                KEY_SHARE,
+                &SECRET,
+                ResponseHeaders {
+                    covered: Some(&good.covered),
+                    signature_input: Some(input),
+                    signature: Some(signature),
+                },
+            )
+            .expect_err("these headers must be refused")
+            .to_string()
+        };
+
+        // Covering the wrong components.
+        let wrong_components = format!(
+            "mac=(\"atproto-space-record\";sf);keyid=\"{KEY_SHARE}\";tag=\"atproto-space-commit\""
+        );
+        assert!(refuse(&wrong_components, &good.signature).contains("must cover exactly"));
+
+        // Naming an algorithm that is not the one this profile uses.
+        let wrong_alg = format!(
+            "mac=(\"atproto-space-commit\";sf);keyid=\"{KEY_SHARE}\";tag=\"atproto-space-commit\";alg=\"hmac-sha512\""
+        );
+        assert!(refuse(&wrong_alg, &good.signature).contains("algorithm must be"));
+
+        // A signature member that is not a byte sequence.
+        assert!(refuse(&good.signature_input, "mac=\"not-bytes\"")
+            .contains("missing or malformed signature"));
+
+        // Stating the algorithm explicitly is accepted: `alg` is optional,
+        // and naming the right one is not an error. Built through
+        // `commit_mac_headers` so the signature covers the stated params.
+        let mut explicit = request(MacProfile::Commit);
+        explicit.signature_params = format!("{};alg=\"{MAC_ALG}\"", explicit.signature_params);
+        let stated = commit_mac_headers(&commit(), &explicit, &SECRET).unwrap();
+        assert!(
+            stated.signature_input.contains(MAC_ALG),
+            "the request's alg did not reach the header: {}",
+            stated.signature_input
+        );
+        verify_commit_mac(&commit(), KEY_SHARE, &SECRET, headers(&stated))
+            .expect("an explicit hmac-sha256 alg must be accepted");
+    }
+
     #[test]
     fn formats_the_accept_signature_header_for_each_profile() {
         assert_eq!(

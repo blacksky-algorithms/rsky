@@ -258,6 +258,14 @@ mod tests {
         assert_eq!(rid.author, AUTHOR);
         assert_eq!(rid.collection, "community.blacksky.feed.post");
         assert_eq!(rid.rkey, "3kabc");
+        // `display_uri` is "the form it was parsed from", so a beta uri must
+        // come back as one -- while `uri()` stays the alpha form the rest of
+        // the code addresses records by. Nothing checked either direction.
+        assert_eq!(rid.display_uri(), beta);
+        assert_eq!(
+            rid.uri(),
+            format!("at://{AUTH}/space/community.blacksky.feed/main/{AUTHOR}/community.blacksky.feed.post/3kabc")
+        );
     }
 
     /// Both DIDs must be DIDs, not handles, and only the space and record

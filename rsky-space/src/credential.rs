@@ -329,6 +329,25 @@ mod tests {
         ));
     }
 
+    /// Two space uris neither form can parse fall back to string equality.
+    ///
+    /// `names_space` compares parsed `SpaceId`s so the beta's `at:space/`
+    /// and the alpha's `at://` forms of one space match. When either side
+    /// will not parse there is nothing to compare, and the only honest
+    /// answer left is whether the two strings are the same -- which must
+    /// still say no for two different unparseable values, or an unparseable
+    /// `sub` would match any space at all.
+    #[test]
+    fn an_unparseable_space_uri_falls_back_to_string_equality() {
+        assert!(names_space("not a space uri", "not a space uri"));
+        assert!(!names_space("not a space uri", "also not one"));
+        // One side parseable, the other not: still not equal.
+        assert!(!names_space(
+            "at://did:plc:authority/space/community.blacksky.feed/main",
+            "not a space uri"
+        ));
+    }
+
     /// Expiry is checked against the reference's five-second clock skew.
     ///
     /// `credential.test.ts` fixes all three edges: a credential whose `iat`
