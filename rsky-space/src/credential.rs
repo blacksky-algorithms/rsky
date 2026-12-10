@@ -210,7 +210,7 @@ pub fn verify_delegation_token(
     if decoded.claims.aud.as_deref() != Some(want_aud.as_str()) {
         return Err(SpaceError::InvalidClaim("aud != space host".into()));
     }
-    if now >= decoded.claims.exp {
+    if now.saturating_sub(CLOCK_SKEW_SEC) >= decoded.claims.exp {
         return Err(SpaceError::Expired);
     }
     verify_signature(&decoded, user_signing_key)?;
@@ -230,6 +230,12 @@ pub fn verify_delegation_token(
 /// reads every repo in its space and is presented to each host in turn, so an
 /// unbound one is a shared secret any of those hosts could replay against the
 /// others: the binding is required, not optional (proposals#99).
+/// Tolerance for clock disagreement between the host that mints a token and
+/// the host that verifies it (reference: `CLOCK_SKEW_SEC`). A credential is
+/// expired once `now - CLOCK_SKEW_SEC >= exp`, and refused as issued in the
+/// future once `iat > now + CLOCK_SKEW_SEC`.
+pub const CLOCK_SKEW_SEC: u64 = 5;
+
 pub fn verify_space_credential(
     jwt: &str,
     space_uri: &str,
@@ -269,7 +275,10 @@ pub fn verify_space_credential_binding(
     if decoded.claims.iss != authority_did {
         return Err(SpaceError::InvalidClaim("iss != authority".into()));
     }
-    if now >= decoded.claims.exp {
+    if decoded.claims.iat > now + CLOCK_SKEW_SEC {
+        return Err(SpaceError::InvalidClaim("issued in the future".into()));
+    }
+    if now.saturating_sub(CLOCK_SKEW_SEC) >= decoded.claims.exp {
         return Err(SpaceError::Expired);
     }
     let binding = match &decoded.claims.cnf {
@@ -337,7 +346,6 @@ mod tests {
     /// The `iat` half is the opposite direction and we had no check for it:
     /// nothing refused a credential dated arbitrarily far in the future, and
     /// since its `exp` is further ahead still, `now >= exp` accepts it today.
-    #[ignore = "bug: expiry is checked with no clock skew, and iat is not checked at all"]
     #[test]
     fn expiry_is_judged_within_the_reference_s_clock_skew() {
         let space = "at://did:plc:authority/space/community.blacksky.feed/main";
