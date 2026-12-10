@@ -218,3 +218,97 @@ fn archives_a_live_reference_pds_served_are_read() {
         "the writers come last: {keys:?}"
     );
 }
+
+/// The reference's own data-model vectors, decoded and re-encoded here.
+///
+/// `tests/fixtures/lex-cbor-0.6.5/data-model-fixtures.json` is copied from
+/// `@atproto/lex-cbor`, the package the reference's STAR archives encode
+/// through. Each entry carries a JSON value, the canonical DAG-CBOR bytes it
+/// must produce, and the cid over those bytes.
+///
+/// This is the check the rest of this crate cannot give itself. Our encoder
+/// and decoder agreeing says nothing about either agreeing with the
+/// reference -- the point the module header already makes -- and until now
+/// the agreement was tested only at the archive layer. These vectors reach
+/// the layer underneath, where the bytes are decided:
+///
+/// - **map key order.** Canonical DAG-CBOR sorts keys by encoded length
+///   first and then bytewise, which is not the order anyone writes them in.
+///   Nothing here had checked ours against a foreign expectation.
+/// - **head widths**, the subject of the non-minimal-length fix: the vectors
+///   fix the exact bytes, so a head one byte too wide fails here.
+/// - **the cid**, which is what record identity and every commit digest rest
+///   on, and the value that would diverge silently rather than loudly.
+///
+/// Two contracts are tested, because `Drisl` has two entry points and they
+/// promise different things. Every vector goes through the codec: the
+/// reference's own bytes in, our value out, our bytes back, which must be
+/// identical. Only the vectors whose JSON is plain data also go through
+/// `from_json`, which is deliberately not a data-model decoder -- its doc
+/// says "JSON carries no byte strings, so `Bytes` only enters via decoding",
+/// and it converts `$link` but not `$bytes`. The PDS converts those before
+/// a record reaches here, so applying the data-model contract to `from_json`
+/// would be testing a promise it does not make.
+#[test]
+fn the_reference_s_data_model_vectors_round_trip_byte_for_byte() {
+    use base64::engine::general_purpose::STANDARD_NO_PAD as STANDARD;
+    use base64::Engine;
+
+    const FIXTURES: &str = include_str!("fixtures/lex-cbor-0.6.5/data-model-fixtures.json");
+    let cases: serde_json::Value = serde_json::from_str(FIXTURES).expect("the fixtures parse");
+    let cases = cases.as_array().expect("a list of vectors");
+    assert_eq!(cases.len(), 3, "the vendored fixture set changed size");
+
+    let mut through_json = 0;
+    for (i, case) in cases.iter().enumerate() {
+        let expected = STANDARD
+            .decode(case["cbor_base64"].as_str().expect("cbor_base64"))
+            .expect("the vector's bytes decode");
+
+        // The codec, against the reference's own bytes.
+        let mut pos = 0;
+        let value = Drisl::decode(&expected, &mut pos)
+            .unwrap_or_else(|e| panic!("vector {i}: we could not decode the reference: {e}"));
+        assert_eq!(pos, expected.len(), "vector {i}: trailing bytes");
+        assert_eq!(
+            hex::encode(value.encode_to_vec()),
+            hex::encode(&expected),
+            "vector {i}: re-encoding the reference's value changed its bytes"
+        );
+
+        // And the cid over them, which is what record identity is.
+        assert_eq!(
+            rsky_space::car::cid_for_block(0x71, &expected).to_string(),
+            case["cid"].as_str().expect("cid"),
+            "vector {i}: our cid over the reference's own bytes differs"
+        );
+
+        // The JSON path, for the vectors whose data it covers.
+        let json = &case["json"];
+        if !mentions_bytes(json) {
+            through_json += 1;
+            let built = Drisl::from_json(json)
+                .unwrap_or_else(|e| panic!("vector {i}: from_json refused the vector: {e}"));
+            assert_eq!(
+                hex::encode(built.encode_to_vec()),
+                hex::encode(&expected),
+                "vector {i}: built from json, our bytes differ from the reference's"
+            );
+        }
+    }
+    assert!(
+        through_json > 0,
+        "no vector exercised from_json, so its key ordering went unchecked"
+    );
+}
+
+/// Whether a JSON value carries the data model's `$bytes` form anywhere.
+fn mentions_bytes(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.contains_key("$bytes") || map.values().any(mentions_bytes)
+        }
+        serde_json::Value::Array(items) => items.iter().any(mentions_bytes),
+        _ => false,
+    }
+}
