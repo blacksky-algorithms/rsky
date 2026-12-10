@@ -2896,15 +2896,26 @@ async fn delete_space_flow() {
     )
     .await;
     assert_eq!(body["spaces"], json!([]), "{body}");
-    // deleting twice fails cleanly
-    let (status, _) = post_json(
+    // Deleting twice is accepted: the tombstone is there so an authority
+    // that lost the reply can retry. This assertion was the reverse until
+    // 505ce62a -- it expected `SpaceDeleted`, which this lexicon does not
+    // declare (`deleteSpace` lists only SpaceNotFound and NotAuthorized) and
+    // which the reference reserves for authorization requests against a
+    // deleted space, not for the delete that wrote the tombstone. See
+    // `a_delete_may_be_repeated_but_not_invented`, which also holds the other
+    // half: a space that never existed is still refused.
+    let (status, body) = post_json(
         &s.client,
         "/xrpc/com.atproto.space.deleteSpace",
         &s.author_token,
         json!({"space": s.space}),
     )
     .await;
-    assert_ne!(status, Status::Ok);
+    assert_eq!(
+        status,
+        Status::Ok,
+        "the repeated delete was refused: {body}"
+    );
     // drain the queue: the syncer notification attempt runs (and is logged)
     s.client
         .rocket()
