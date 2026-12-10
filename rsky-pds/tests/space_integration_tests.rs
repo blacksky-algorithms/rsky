@@ -7564,3 +7564,122 @@ async fn a_delete_may_be_repeated_but_not_invented() {
         "deleting a space that never existed was accepted: {body}"
     );
 }
+
+/// A repo rewritten while a syncer is paging moves to the end of the feed.
+///
+/// `sync.test.ts`, "pages by space revision, moving a rewritten repo to the
+/// end". Our existing `listRepos` coverage checks that the cursor is the last
+/// entry's `spaceRev` and that the feed past it is empty; neither notices
+/// whether the ordering survives a write that lands mid-pagination.
+///
+/// That is the property a syncer depends on. It pages until the feed is
+/// empty and treats that as caught up. If a repo it had already passed were
+/// to keep its old place when rewritten, its new revision would sit behind
+/// the cursor forever and the syncer would never learn of the write -- no
+/// error, no retry, just a repo silently frozen at a stale revision. Ordering
+/// by space revision, reassigned on every write, is what makes the feed safe
+/// to page under concurrent modification.
+#[tokio::test]
+async fn a_repo_rewritten_mid_page_moves_to_the_end() {
+    use rsky_common::tid::TID;
+    const LXM: &str = "com.atproto.space.notifyRepoUpdate";
+    let s = setup().await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let member_keypair = actor_keypair(&s.client, MEMBER_DID).await;
+    let credential = mint_credential(&s).await;
+
+    let now_micros = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as usize
+    };
+    let member_writes = |rev: String| {
+        let (client, keypair, beta) = (&s.client, &member_keypair, &beta);
+        async move {
+            let token = mint_space_service_token(keypair, MEMBER_DID, AUTHOR_DID, LXM).unwrap();
+            let (status, body) = post_json(
+                client,
+                "/xrpc/com.atproto.space.notifyRepoUpdate",
+                &token,
+                json!({
+                    "space": beta,
+                    "repo": MEMBER_DID,
+                    "repoRev": rev,
+                    "data": {"$bytes": "q83vEjRWeJCrze8SNFZ4kKvN7xI0VniQq83vEjRWeJA"}
+                }),
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "the member's write failed: {body}");
+        }
+    };
+    // One page of one, from a cursor: the dids it names, and the next cursor.
+    let page = |cursor: Option<String>| {
+        let (client, credential, space) = (&s.client, &credential, &s.space);
+        async move {
+            let mut url = format!("/xrpc/com.atproto.space.listRepos?space={space}&limit=1");
+            if let Some(cursor) = cursor {
+                url.push_str(&format!("&cursor={cursor}"));
+            }
+            let (status, body) = get_json(client, &url, credential).await;
+            assert_eq!(status, Status::Ok, "{body}");
+            let dids: Vec<String> = body["repos"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|r| r["did"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (dids, body["cursor"].as_str().map(str::to_string))
+        }
+    };
+
+    // The member writes; the syncer reads up to there and keeps the cursor.
+    member_writes(TID::from_time(now_micros(), 0).to_string()).await;
+    let (_, cursor) = page(None).await;
+
+    // Now the author writes, then the member again -- both behind that cursor.
+    create_post(&s, "3kpageauthor", "author writes").await;
+    member_writes(TID::from_time(now_micros(), 1).to_string()).await;
+
+    // Paging resumes. Whoever is next, the member writes again mid-page.
+    let (first, cursor) = page(cursor).await;
+    // The author's write is the older of the two behind the cursor, so it
+    // comes first. Pinning this is what keeps the assertion below honest: the
+    // syncer has now passed the member's second write, so the member can only
+    // reappear by being moved for its third.
+    assert_eq!(
+        first,
+        vec![AUTHOR_DID.to_string()],
+        "expected the author's write first: {first:?}"
+    );
+    member_writes(TID::from_time(now_micros(), 2).to_string()).await;
+
+    // Page to the end, collecting what the syncer would have seen.
+    let mut seen = first.clone();
+    let mut cursor = cursor;
+    for _ in 0..6 {
+        let (dids, next) = page(cursor.clone()).await;
+        if dids.is_empty() {
+            cursor = next;
+            break;
+        }
+        seen.extend(dids);
+        cursor = next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+
+    // The member wrote after the syncer had already passed it. If the feed
+    // did not move it, that write is behind the cursor and lost.
+    assert!(
+        seen.iter().any(|d| d == MEMBER_DID),
+        "the member rewrote its repo mid-page and never reappeared in the feed: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|d| d == AUTHOR_DID),
+        "the author's write never appeared in the feed: {seen:?}"
+    );
+}
