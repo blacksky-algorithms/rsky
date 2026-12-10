@@ -332,11 +332,7 @@ pub async fn discover_from_server_url(
             Ok((metadata, Some(origin)))
         }
         Err(first_err) => {
-            tracing::debug!(
-                server = %origin,
-                error = %first_err,
-                "protected resource discovery failed; falling back to direct authorization server metadata"
-            );
+            tracing::debug!(server = %origin, error = %first_err, "PRM failed; falling back to AS");
             let metadata = fetch_authorization_server_metadata(safe_client, &origin).await?;
             Ok((metadata, None))
         }
@@ -364,7 +360,8 @@ pub(crate) fn extract_pds_url(
                 doc.id
             ))
         })?;
-    validate_origin_url(strip_single_trailing_slash(endpoint), safe_client)
+    let parsed = safe_client.checked(endpoint)?;
+    Ok(parsed.origin().ascii_serialization())
 }
 
 pub(crate) fn did_doc_claims_handle(doc: &DidDocument, handle: &str) -> bool {
@@ -934,6 +931,26 @@ mod tests {
             extract_pds_url(&doc, &safe).unwrap(),
             "https://pds.example.com"
         );
+        for (raw, expected) in [
+            ("https://pds.example.com:443", "https://pds.example.com"),
+            ("https://PDS.Example.com/", "https://pds.example.com"),
+            ("https://pds.example.com/prefix", "https://pds.example.com"),
+            (
+                "https://PDS.Example.com:8443/prefix",
+                "https://pds.example.com:8443",
+            ),
+        ] {
+            let mut variant = doc.clone();
+            variant.service.as_mut().unwrap()[0].service_endpoint = raw.to_string();
+            assert_eq!(extract_pds_url(&variant, &safe).unwrap(), expected);
+        }
+        let mut bad_scheme = doc.clone();
+        bad_scheme.service.as_mut().unwrap()[0].service_endpoint =
+            "http://pds.example.com".to_string();
+        assert!(matches!(
+            extract_pds_url(&bad_scheme, &safe).unwrap_err(),
+            OAuthClientError::Fetch(_)
+        ));
         // Only the first at:// entry counts; non-at:// entries before it are ignored
         // and subsequent at:// entries (e.g. old handles) are rejected.
         assert!(did_doc_claims_handle(&doc, "alice.example.test"));

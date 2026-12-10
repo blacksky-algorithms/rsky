@@ -509,11 +509,7 @@ impl ConfidentialOAuthClient {
             })
             .await
         {
-            tracing::warn!(
-                issuer = %req.issuer,
-                error = %err,
-                "failed to revoke rejected token"
-            );
+            tracing::warn!(issuer = %req.issuer, error = %err, "failed to revoke rejected token");
         }
     }
 
@@ -657,10 +653,7 @@ impl ConfidentialOAuthClient {
 
         if answer.dpop_nonce.is_none() {
             // Keep an already-rotated single-use refresh token rather than stranding the session.
-            tracing::warn!(
-                issuer = %request.issuer,
-                "refresh token response missing DPoP-Nonce header"
-            );
+            tracing::warn!(issuer = %request.issuer, "refresh response missing DPoP-Nonce");
         }
 
         let raw: RawTokenResponse =
@@ -769,12 +762,8 @@ impl ConfidentialOAuthClient {
             match fetch_authorization_server_metadata(&self.safe_client, &session.issuer).await {
                 Ok(metadata) => metadata,
                 Err(err) => {
-                    tracing::warn!(
-                        sub = %session.sub,
-                        issuer = %session.issuer,
-                        error = %err,
-                        "failed to fetch authorization server metadata for session revocation"
-                    );
+                    let (sub, issuer) = (&session.sub, &session.issuer);
+                    tracing::warn!(%sub, %issuer, %err, "revocation metadata fetch failed");
                     return;
                 }
             };
@@ -902,12 +891,8 @@ impl ConfidentialOAuthClient {
             Ok(Some(session)) => {
                 if session.sub != sub {
                     if let Err(err) = self.session_store.delete(sub).await {
-                        tracing::warn!(
-                            sub = %sub,
-                            stored_sub = %session.sub,
-                            error = %err,
-                            "failed to delete corrupted session with mismatched sub"
-                        );
+                        let stored_sub = &session.sub;
+                        tracing::warn!(%sub, %stored_sub, %err, "corrupted session delete failed");
                     }
                     return Err(RefreshError::Fatal {
                         error: "sub_mismatch".to_string(),

@@ -451,10 +451,7 @@ pub(crate) async fn send_dpop_request(
                     store_dpop_nonce(nonce_store, &origin, server_nonce.as_deref()).await;
                     return Ok(resp);
                 }
-                tracing::debug!(
-                    url = %htu,
-                    "retrying DPoP resource request with fresh DPoP nonce"
-                );
+                tracing::debug!(url = %htu, "retrying DPoP resource request with fresh nonce");
                 drop(response);
                 let retry_proof = mint_dpop_proof(
                     dpop_key,
