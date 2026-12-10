@@ -430,7 +430,8 @@ async fn malformed_authorizations_are_refused_up_front() {
     }))
     .await;
     assert_eq!(status, Status::BadRequest, "{body}");
-    assert_eq!(body["error"], "InvalidRequest", "{body}");
+    // The name authorizeSpaceSync declares for a token it will not take.
+    assert_eq!(body["error"], "InvalidDelegationToken", "{body}");
     let (status, body) = post(json!({
         "space": "at://did:plc:notheldhereaaaaaaaaaaaaa/space/com.example.forum/main",
         "credentialKey": credential_key(),

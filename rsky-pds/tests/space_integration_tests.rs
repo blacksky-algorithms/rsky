@@ -3383,7 +3383,8 @@ async fn credential_edge_cases() {
     )
     .await;
     assert_eq!(status, Status::BadRequest);
-    assert_eq!(body["error"], "RecordExists");
+    // The name applyWrites declares, not the one this code used to invent.
+    assert_eq!(body["error"], "RecordAlreadyExists");
 
     // getSpaceCredential for a nonexistent space under a local authority
     let (_, body) = get_json(
@@ -6825,7 +6826,6 @@ async fn a_cursor_that_is_not_a_cursor_is_refused() {
 /// - `authorizeSpaceSync` declares `InvalidDelegationToken`; we answered a
 ///   generic `InvalidRequest`. The reference throws it at
 ///   `api/com/atproto/space/authorizeSpaceSync.ts:59`.
-#[ignore = "bug: RecordExists and InvalidRequest are not the names the lexicons declare"]
 #[tokio::test]
 async fn refusals_carry_the_names_the_lexicons_declare() {
     let s = setup().await;
@@ -6862,4 +6862,55 @@ async fn refusals_carry_the_names_the_lexicons_declare() {
         "a bad delegation token was accepted: {body}"
     );
     assert_eq!(body["error"], "InvalidDelegationToken", "{body}");
+}
+
+/// The other three reads that declare `InvalidCursor`.
+///
+/// `listRecords` was the first found and is covered above. The lexicons
+/// declare the same error for `listRepoOps`, `listSpaces` and
+/// `listMembers`, and each handled a bad cursor differently:
+///
+/// - `listRepoOps` refused one, but called it `InvalidRequest`.
+/// - `listSpaces` and `listMembers` compare the cursor with SQL `>` against
+///   an opaque string, so any value is "valid". A garbage cursor sorts past
+///   every row and the caller is handed an empty page — which reads exactly
+///   like reaching the end of the list.
+///
+/// The reference checks the shape in each case: `isSpaceRefString`
+/// (`reader.ts:79`), `isValidDid` (`reader.ts:336`), and a `rev/idx` parse
+/// (`listRepoOps.ts:94`).
+#[ignore = "bug: three more reads declare InvalidCursor and none of them answers it"]
+#[tokio::test]
+async fn every_read_that_declares_invalid_cursor_answers_it() {
+    let s = setup().await;
+    create_post(&s, "3ka", "first").await;
+
+    for (what, path) in [
+        (
+            "listRepoOps",
+            format!(
+                "/xrpc/com.atproto.space.listRepoOps?space={}&repo={AUTHOR_DID}&cursor=notanumber",
+                s.space
+            ),
+        ),
+        (
+            "listSpaces",
+            "/xrpc/com.atproto.space.listSpaces?cursor=notaspaceref".to_string(),
+        ),
+        (
+            "listMembers",
+            format!(
+                "/xrpc/com.atproto.memberspace.listMembers?space={}&cursor=notadid",
+                s.space
+            ),
+        ),
+    ] {
+        let (status, body) = get_json(&s.client, &path, &s.author_token).await;
+        assert_ne!(
+            status,
+            Status::Ok,
+            "{what} accepted a malformed cursor and answered {body}"
+        );
+        assert_eq!(body["error"], "InvalidCursor", "{what}: {body}");
+    }
 }
