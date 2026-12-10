@@ -223,8 +223,12 @@ pub(crate) async fn issue_credential(
 /// - a presented attestation that does not verify is
 ///   `400 InvalidClientAttestation`;
 /// - a managing app that could not be asked, or answered no decision, is
-///   `403 NotAuthorized`: undecided rather than refused, so a syncer backs
-///   off and retries instead of dropping the space.
+///   `502 UpstreamFailure`, as the reference names it (`access.test.ts`,
+///   "fails with UpstreamFailure when the managing app errors or cannot be
+///   resolved"): undecided rather than refused, so a syncer backs off and
+///   retries instead of dropping the space. `403` said the opposite to any
+///   client that had not read this comment -- it is the code for a settled
+///   authorization decision.
 fn mint_denial(error: HostError) -> ApiError {
     match error {
         HostError::NotAuthorized => {
@@ -244,7 +248,7 @@ fn mint_denial(error: HostError) -> ApiError {
             ApiError::BadRequest("InvalidDelegationToken".to_string(), reason)
         }
         HostError::ManagingApp(reason) | HostError::Resolution(reason) => {
-            ApiError::UpstreamResponse(403, "NotAuthorized".to_string(), reason)
+            ApiError::UpstreamResponse(502, "UpstreamFailure".to_string(), reason)
         }
         other => ApiError::InvalidRequest(other.to_string()),
     }
@@ -254,7 +258,6 @@ fn mint_denial(error: HostError) -> ApiError {
 mod tests {
     use super::*;
 
-    #[ignore = "bug: a managing-app outage is named NotAuthorized, not UpstreamFailure"]
     #[test]
     fn a_refused_mint_is_named_for_the_client() {
         let named = |error| match mint_denial(error) {

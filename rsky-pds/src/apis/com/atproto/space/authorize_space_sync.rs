@@ -243,7 +243,10 @@ mod tests {
     fn only_a_definite_refusal_denies_access() {
         let not_found = ApiError::BadRequest("SpaceNotFound".to_string(), String::new());
         let app = ApiError::UpstreamResponse(403, "AppNotAuthorized".to_string(), String::new());
-        let undecided = ApiError::UpstreamResponse(403, "NotAuthorized".to_string(), String::new());
+        // What a managing-app outage actually produces now; the predicate has
+        // always let it through, but the fixture said 403 NotAuthorized.
+        let undecided =
+            ApiError::UpstreamResponse(502, "UpstreamFailure".to_string(), String::new());
         let bad_token = ApiError::BadRequest("InvalidRequest".to_string(), String::new());
         assert!(denies_access(&not_found));
         assert!(denies_access(&app));
