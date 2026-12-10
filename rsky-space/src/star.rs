@@ -686,6 +686,125 @@ mod tests {
         .is_err());
     }
 
+    /// The accessors answer None off their own variant, and the two
+    /// length guards refuse what they are there to refuse.
+    ///
+    /// `as_str`/`as_int` are the shape every caller reads a decoded archive
+    /// through, so the None arm is the one that runs whenever an archive
+    /// carries a field of the wrong type -- the ordinary case for untrusted
+    /// input, not an exotic one.
+    ///
+    /// The varint guard matters for the same reason. A STAR archive frames
+    /// its sections with varints, and without the shift ceiling a run of
+    /// continuation bytes walks the shift off the end of a u64 rather than
+    /// stopping.
+    #[test]
+    fn accessors_and_length_guards() {
+        assert_eq!(Drisl::Str("x".into()).as_str(), Some("x"));
+        assert_eq!(Drisl::Int(1).as_str(), None);
+        assert_eq!(Drisl::Int(1).as_int(), Some(1));
+        assert_eq!(Drisl::Str("x".into()).as_int(), None);
+        assert_eq!(Drisl::Null.get("k"), None);
+
+        // Ten continuation bytes: shift passes 64 before any terminator.
+        let mut pos = 0usize;
+        let runaway = vec![0xffu8; 10];
+        let message = read_varint(&runaway, &mut pos)
+            .expect_err("a varint without a terminator must be refused")
+            .to_string();
+        assert!(message.contains("too long"), "unexpected: {message}");
+
+        // Metadata whose declared length covers more than the value in it.
+        let mut archive = encode_star(&Drisl::Null, &[("a".to_string(), vec![0])]);
+        let null_at = archive
+            .windows(1)
+            .position(|w| w == [0xf6])
+            .expect("the null metadata is in there");
+        archive.insert(null_at + 1, 0xf6);
+        let message = decode_star(&archive)
+            .expect_err("metadata with a second value must be refused")
+            .to_string();
+        assert!(
+            message.contains("trailing bytes") || message.contains("truncated"),
+            "unexpected: {message}"
+        );
+    }
+
+    /// Negative integers, arrays and the wider length headers round-trip.
+    ///
+    /// Three shapes the existing tests never reach, each a hole in the
+    /// encoder rather than an error path:
+    ///
+    /// - a negative integer takes DAG-CBOR major type 1, encoded as
+    ///   `-1 - n`, a different branch from every positive value tested here;
+    /// - arrays were exercised only as already-encoded bytes, so neither
+    ///   `from_json`/`to_json` nor `encode` had been run over one;
+    /// - a length under 24 rides in the head byte, and only longer values
+    ///   reach the 1-, 2- and 4-byte forms. A record with 300 entries or a
+    ///   70 000-byte blob is ordinary, so these are the sizes real data
+    ///   takes rather than edge cases.
+    #[test]
+    fn negatives_arrays_and_wide_lengths_round_trip() {
+        let roundtrip = |value: &Drisl| {
+            let bytes = value.encode_to_vec();
+            let mut pos = 0;
+            let back = Drisl::decode(&bytes, &mut pos).expect("decodes");
+            assert_eq!(pos, bytes.len(), "decode left trailing bytes");
+            assert_eq!(&back, value);
+        };
+
+        for n in [-1i64, -24, -25, -256, -65_537] {
+            roundtrip(&Drisl::Int(n));
+        }
+        // Through JSON too, which is the path from_json/to_json take.
+        let json = serde_json::json!([1, -1, "two", [3, [-4]]]);
+        let value = Drisl::from_json(&json).expect("an array of integers is drisl");
+        assert!(matches!(value, Drisl::Array(_)));
+        roundtrip(&value);
+        assert_eq!(value.to_json(), json);
+
+        // Lengths needing a 1-, 2- and 4-byte header.
+        for len in [24usize, 300, 70_000] {
+            roundtrip(&Drisl::Str("x".repeat(len)));
+            roundtrip(&Drisl::Bytes(vec![7u8; len]));
+        }
+        roundtrip(&Drisl::Array((0..300).map(Drisl::Int).collect()));
+    }
+
+    /// Every way decoding drisl can refuse the bytes it is given.
+    ///
+    /// A STAR archive arrives from another host, so this decoder is a trust
+    /// boundary: each of these stops a malformed or hostile archive rather
+    /// than catching a bug in our own encoder's output. None had a test.
+    #[test]
+    fn malformed_drisl_is_refused() {
+        let refused = |bytes: &[u8], note: &str| {
+            let mut pos = 0;
+            Drisl::decode(bytes, &mut pos)
+                .expect_err(&format!("{note}: must be refused"))
+                .to_string()
+        };
+
+        // Additional-info 31: indefinite length.
+        assert!(refused(&[0x1f], "indefinite length").contains("indefinite"));
+        // A text string promising more bytes than follow.
+        assert!(
+            refused(&[0x79, 0x01, 0x00, b'a'], "truncated 2-byte length").contains("truncated")
+        );
+        // A map whose key is not text.
+        assert!(refused(&[0xa1, 0x01, 0x01], "integer map key").contains("non-text"));
+        // A tag other than 42.
+        assert!(refused(&[0xd8, 0x2b, 0x40], "tag 43").contains("no tag but 42"));
+        // Tag 42 around something that is not a byte string.
+        assert!(refused(&[0xd8, 0x2a, 0x01], "tag 42 over an int").contains("byte string"));
+        // Tag 42 around bytes not starting with the identity prefix.
+        assert!(refused(
+            &[0xd8, 0x2a, 0x42, 0x01, 0x02],
+            "cid without identity prefix"
+        )
+        .contains("identity prefix"));
+    }
+
     /// `depth` one-item arrays (`0x81`) around a null (`0xf6`).
     fn nested_arrays(depth: usize) -> Vec<u8> {
         let mut bytes = vec![0x81; depth];
