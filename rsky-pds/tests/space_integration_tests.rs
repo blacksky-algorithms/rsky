@@ -7435,3 +7435,85 @@ async fn an_admin_can_read_a_record_from_a_taken_down_repo() {
         "an admin was refused a record from a repo it had taken down: {body}"
     );
 }
+
+/// A blob only a space record references is not public.
+///
+/// The reference asserts it -- `records.test.ts`, "does not serve a
+/// space-only blob through public sync": the cid is absent from public
+/// `sync.listBlobs`, and public `sync.getBlob` answers `BlobNotFound`.
+///
+/// It is a privacy boundary rather than a detail. Space records are private
+/// to the space; a blob they carry is as private as the record. Blobs are
+/// stored per account, not per space, so the public sync surface sees the
+/// same blobstore and has to filter by what the public repo references. A
+/// host that listed every blob the account holds would publish the contents
+/// of private records to anyone who asked, without ever serving the record
+/// itself.
+///
+/// `listBlobs` filters correctly; `sync.getBlob` does not. It answers
+/// `200 OK` with the blob's bytes to a request carrying no authentication at
+/// all.
+#[ignore = "bug: public sync.getBlob serves a blob only a space record references"]
+#[tokio::test]
+async fn a_blob_only_a_space_record_references_is_not_public() {
+    let s = setup().await;
+
+    let response = s
+        .client
+        .post("/xrpc/com.atproto.repo.uploadBlob")
+        .header(ContentType::PNG)
+        .header(bearer(&s.author_token))
+        .body(vec![0x89u8, 0x50, 0x4E, 0x47, 9, 9, 9, 9])
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let body: Value = response.into_json().await.unwrap();
+    let blob = body["blob"].clone();
+    let blob_cid = blob["ref"]["$link"].as_str().unwrap().to_string();
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({
+            "space": s.space,
+            "repo": AUTHOR_DID,
+            "collection": COLLECTION,
+            "rkey": "3kprivateblob",
+            "record": {"text": "private", "embed": blob},
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "the space write failed: {body}");
+
+    // Public listBlobs must not name it.
+    let (status, body) = get_json(
+        &s.client,
+        &format!("/xrpc/com.atproto.sync.listBlobs?did={AUTHOR_DID}"),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let listed: Vec<&str> = body["cids"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|c| c.as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        !listed.contains(&blob_cid.as_str()),
+        "public listBlobs named a blob only a space record references: {body}"
+    );
+
+    // And public getBlob must not serve it.
+    let response = s
+        .client
+        .get(format!(
+            "/xrpc/com.atproto.sync.getBlob?did={AUTHOR_DID}&cid={blob_cid}"
+        ))
+        .dispatch()
+        .await;
+    assert_ne!(
+        response.status(),
+        Status::Ok,
+        "public getBlob served a blob only a space record references"
+    );
+}
