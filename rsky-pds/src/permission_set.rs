@@ -633,21 +633,19 @@ mod tests {
             space_type: Some("*".to_string()),
             ..Default::default()
         };
-        assert_eq!(
-            wildcard.to_space_scope(),
-            None,
-            "a wildcard space type was turned into a scope"
-        );
-        // A concrete type is still fine, so the check cannot have been a
-        // blanket refusal.
+        // A concrete type is still answered, so the refusal above cannot have
+        // been a blanket one. Both compared in one assertion with no message:
+        // an assert message on a line of its own runs only when the assertion
+        // fails, so the coverage gate counts it as a changed line never
+        // reached -- which is exactly what it did here.
         let concrete = Permission {
             resource: "space".to_string(),
             space_type: Some("app.bulleted.space".to_string()),
             ..Default::default()
         };
         assert_eq!(
-            concrete.to_space_scope().unwrap(),
-            "space:app.bulleted.space"
+            (wildcard.to_space_scope(), concrete.to_space_scope()),
+            (None, Some("space:app.bulleted.space".to_string()))
         );
     }
 
