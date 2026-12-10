@@ -766,6 +766,143 @@ async fn create_session_matches_the_reference() {
     }
 }
 
+#[tokio::test]
+async fn takendown_session_can_only_report_and_appeal() {
+    let (fixture, _dir, client) = get_client_with_fixture_copy().await;
+    let password = fixture.account("carol")["password"].as_str().unwrap();
+    let (status, session) = post_json_with(
+        &client,
+        "/xrpc/com.atproto.server.createSession",
+        None,
+        Some(serde_json::json!({"identifier": "carol.fixture.test", "password": password, "allowTakendown": true})),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{session}");
+    let token = session["accessJwt"].as_str().unwrap();
+    assert_eq!(jwt_part(token, 1)["scope"], "com.atproto.takendown");
+
+    let appeal = serde_json::json!({
+        "reasonType": "com.atproto.moderation.defs#reasonAppeal",
+        "reason": "please review",
+        "subject": {"$type": "com.atproto.admin.defs#repoRef", "did": fixture.did("carol")}
+    });
+    let (status, body) = post_json_with(
+        &client,
+        "/xrpc/com.atproto.moderation.createReport",
+        Some(token),
+        Some(appeal),
+    )
+    .await;
+    assert_refused_at_proxy(status, &body);
+
+    let appeal_action = serde_json::json!({
+        "action": {"$type": "tools.ozone.inbox.appealActionedSubject#takedownRef"},
+        "subject": {"$type": "com.atproto.admin.defs#repoRef", "did": fixture.did("carol")},
+        "reason": "please review"
+    });
+    let (status, body) = post_json_with(
+        &client,
+        "/xrpc/tools.ozone.inbox.appealActionedSubject",
+        Some(token),
+        Some(appeal_action),
+    )
+    .await;
+    assert_refused_at_proxy(status, &body);
+    let (status, body) =
+        get_json_with(&client, "/xrpc/tools.ozone.inbox.getUnreadCount", token).await;
+    assert_refused_at_proxy(status, &body);
+
+    let (status, body) = post_json_with(
+        &client,
+        "/xrpc/com.atproto.moderation.createReport",
+        Some(token),
+        Some(serde_json::json!({
+            "reasonType": "com.atproto.moderation.defs#reasonRude",
+            "subject": {"$type": "com.atproto.admin.defs#repoRef", "did": fixture.did("alice")}
+        })),
+    )
+    .await;
+    assert_refused_at_proxy(status, &body);
+
+    for nsid in [
+        "tools.ozone.inbox",
+        "tools.ozone.inboxx.appealActionedSubject",
+        "TOOLS.OZONE.INBOX.appealActionedSubject",
+        "tools.ozone.inbox%2EappealActionedSubject",
+    ] {
+        let (status, body) = post_json_with(
+            &client,
+            &format!("/xrpc/{nsid}"),
+            Some(token),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, Status::BadRequest, "{nsid}: {body}");
+        assert_eq!(body["error"], "InvalidToken", "{nsid}: {body}");
+    }
+    let (status, body) = get_json_with(&client, "/xrpc/app.bsky.feed.getTimeline", token).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidToken", "{body}");
+
+    let alice = fixture.account("alice")["password"].as_str().unwrap();
+    let (status, alice_session) = post_json_with(
+        &client,
+        "/xrpc/com.atproto.server.createSession",
+        None,
+        Some(serde_json::json!({"identifier": "alice.fixture.test", "password": alice})),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{alice_session}");
+    let (status, body) = get_json_with(
+        &client,
+        "/xrpc/tools.ozone.inbox.getUnreadCount",
+        alice_session["accessJwt"].as_str().unwrap(),
+    )
+    .await;
+    assert_refused_at_proxy(status, &body);
+
+    let (status, body) = post_json_with(
+        &client,
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(token),
+        Some(serde_json::json!({
+            "event": {"$type": "tools.ozone.moderation.defs#modEventComment", "comment": "x"},
+            "subject": {"$type": "com.atproto.admin.defs#repoRef", "did": fixture.did("carol")},
+            "createdBy": fixture.did("carol")
+        })),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidToken", "{body}");
+
+    let (status, body) = post_json_with(
+        &client,
+        "/xrpc/com.atproto.repo.createRecord",
+        Some(token),
+        Some(serde_json::json!({
+            "repo": fixture.did("carol"),
+            "collection": "app.bsky.feed.post",
+            "record": {"$type": "app.bsky.feed.post", "text": "hi", "createdAt": "2026-01-01T00:00:00Z"}
+        })),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidToken", "{body}");
+}
+
+/// Auth passed; the outbound URL check refuses the request.
+fn assert_refused_at_proxy(status: Status, body: &Value) {
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRequest", "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Invalid service url"),
+        "{body}"
+    );
+}
+
 fn dpop_key(session: &Value) -> Jwk {
     serde_json::from_value(session["dpop"]["private_jwk"].clone()).unwrap()
 }

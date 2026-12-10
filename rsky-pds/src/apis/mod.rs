@@ -1,5 +1,5 @@
 use crate::auth_verifier::scope::{RpcProxy, Scoped};
-use crate::auth_verifier::{AuthError, AuthScope, Credentials};
+use crate::auth_verifier::{AccessProxy, AuthError, AuthScope, Credentials};
 use crate::handle;
 use crate::handle::errors::ErrorKind;
 use crate::pipethrough::{
@@ -305,7 +305,7 @@ pub async fn bsky_api_get_forwarder(
     nsid: Nsid,
     query: Option<&str>,
     _local: NotServedLocally,
-    auth: Scoped<RpcProxy>,
+    auth: Scoped<RpcProxy, AccessProxy>,
     req: ProxyRequest<'_>,
 ) -> Result<ProxyResponder, ApiError> {
     assert_valid_token_method(&nsid.0, auth.credentials().await?)?;
@@ -334,7 +334,7 @@ pub async fn bsky_api_get_forwarder(
 pub async fn bsky_api_post_forwarder(
     body: Data<'_>,
     nsid: Nsid,
-    auth: Scoped<RpcProxy>,
+    auth: Scoped<RpcProxy, AccessProxy>,
     req: ProxyRequest<'_>,
 ) -> Result<ProxyResponder, ApiError> {
     assert_valid_token_method(&nsid.0, auth.credentials().await?)?;
