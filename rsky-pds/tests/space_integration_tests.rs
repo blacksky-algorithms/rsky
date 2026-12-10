@@ -7680,7 +7680,6 @@ async fn a_repo_rewritten_mid_page_moves_to_the_end() {
     for _ in 0..6 {
         let (dids, next) = page(cursor.clone()).await;
         if dids.is_empty() {
-            cursor = next;
             break;
         }
         seen.extend(dids);

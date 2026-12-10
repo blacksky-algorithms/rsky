@@ -150,11 +150,7 @@ pub fn verify_credential_use(request: &SignedRequest<'_>, cnf_kid: &str) -> Resu
         return Err(refused("missing atproto-space-audience"));
     }
     let key = p256_verifying_key(cnf_kid)?;
-    let label = tagged_label(request.signature_input)?;
-    let input = match member(SIGNATURE_INPUT_HEADER, request.signature_input, &label)? {
-        ListEntry::InnerList(input) => input,
-        ListEntry::Item(_) => return Err(refused("signature-input member is not an inner list")),
-    };
+    let (label, input) = tagged_label(request.signature_input)?;
     let signature = match member(SIGNATURE_HEADER, request.signature, &label)? {
         ListEntry::Item(Item {
             bare_item: BareItem::ByteSequence(bytes),
@@ -172,10 +168,6 @@ pub fn verify_credential_use(request: &SignedRequest<'_>, cnf_kid: &str) -> Resu
         return Err(refused(
             "covered components must be exactly (\"authorization\" \"atproto-space-audience\")",
         ));
-    }
-    match input.params.get("tag") {
-        Some(BareItem::String(tag)) if tag.as_str() == SIGNATURE_TAG => {}
-        _ => return Err(refused("tag must be \"atproto-space-credential\"")),
     }
     match input.params.get("keyid") {
         None => {}
@@ -253,7 +245,7 @@ fn serialize_inner_list(input: &InnerList) -> String {
 
 /// The label of the one `Signature-Input` member tagged
 /// [`SIGNATURE_TAG`]. None, or more than one, is refused.
-fn tagged_label(signature_input: &str) -> Result<String> {
+fn tagged_label(signature_input: &str) -> Result<(String, InnerList)> {
     if signature_input.trim().is_empty() {
         return Err(refused(&format!("missing {SIGNATURE_INPUT_HEADER}")));
     }
@@ -264,7 +256,7 @@ fn tagged_label(signature_input: &str) -> Result<String> {
         matches!(entry, ListEntry::InnerList(input)
             if matches!(input.params.get("tag"), Some(BareItem::String(tag)) if tag.as_str() == SIGNATURE_TAG))
     });
-    let (label, _) = tagged
+    let (label, entry) = tagged
         .next()
         .ok_or_else(|| refused("no signature is tagged \"atproto-space-credential\""))?;
     if tagged.next().is_some() {
@@ -272,7 +264,30 @@ fn tagged_label(signature_input: &str) -> Result<String> {
             "more than one signature is tagged \"atproto-space-credential\"",
         ));
     }
-    Ok(label.as_str().to_string())
+    let label = label.as_str().to_string();
+    // The filter above selected an inner list, so this cannot be anything
+    // else; returning it is what lets the caller skip a second lookup that
+    // could only find this same entry.
+    let ListEntry::InnerList(input) = entry else {
+        unreachable!("the tag filter admits only an inner list")
+    };
+    // RFC 8941 keeps the last of two members under one label, which leaves
+    // open which one the client signed. The dictionary above has already
+    // collapsed them, so the raw header is counted instead. This check used
+    // to live in `member`, which the caller no longer reaches for this
+    // header.
+    let labelled = Parser::new(signature_input)
+        .parse_dictionary_with_visitor(LabelCount {
+            label: &label,
+            count: 0,
+        })
+        .map_err(|error| refused(&format!("malformed {SIGNATURE_INPUT_HEADER}: {error}")))?;
+    if labelled > 1 {
+        return Err(refused(&format!(
+            "{SIGNATURE_INPUT_HEADER} names {label} twice"
+        )));
+    }
+    Ok((label, input.clone()))
 }
 
 /// The `label` member of the dictionary in header `name`. Two members under
@@ -572,6 +587,27 @@ mod tests {
             .expect("a high-S signature must be accepted");
     }
 
+    /// The Signature header, too, refuses a label it carries twice.
+    ///
+    /// `tagged_label` now makes this check for `Signature-Input`, so
+    /// `member`'s own copy is reached only through the `Signature` header.
+    /// The rule is the same and the reason is the same: RFC 8941 keeps the
+    /// last of two members under one label, which leaves open which one the
+    /// client signed.
+    #[test]
+    fn a_signature_header_naming_its_label_twice_is_refused() {
+        let key = signing_key(1);
+        let mut headers = sign_credential_use(CREDENTIAL, AUDIENCE, &key);
+        headers.signature = format!("{}, {}", headers.signature, headers.signature);
+        let message = verify_credential_use(&request(&headers), &did_key(&key))
+            .expect_err("a Signature label named twice must be refused")
+            .to_string();
+        assert!(
+            message.contains("twice"),
+            "refused for the wrong reason: {message}"
+        );
+    }
+
     /// Each malformed-header refusal, and the Debug that must not leak.
     ///
     /// Covers `http-signature.test.ts` cases 8 and 14 -- "rejects signature
@@ -807,7 +843,17 @@ mod tests {
         let mut headers = sign_credential_use(CREDENTIAL, AUDIENCE, &key);
         headers.signature_input =
             format!("{}, {}", headers.signature_input, headers.signature_input);
-        assert!(verify_credential_use(&request(&headers), &did_key(&key)).is_err());
+        // By name, not merely `is_err`: the duplicate-label count moved from
+        // `member` into `tagged_label` when the caller stopped looking this
+        // header up twice, and a bare is_err would still pass if the request
+        // were refused for some other reason entirely.
+        let message = verify_credential_use(&request(&headers), &did_key(&key))
+            .expect_err("a label named twice must be refused")
+            .to_string();
+        assert!(
+            message.contains("twice"),
+            "refused for the wrong reason: {message}"
+        );
     }
 
     #[test]

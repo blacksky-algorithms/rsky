@@ -722,20 +722,97 @@ mod tests {
             .to_string();
         assert!(message.contains("too long"), "unexpected: {message}");
 
-        // Metadata whose declared length covers more than the value in it.
+        // Metadata whose declared length covers more than the value inside
+        // it. The layout is magic(4), a varint length, then that many bytes;
+        // `Drisl::Null` is the single byte 0xf6, so widening the length to
+        // two and adding a second 0xf6 leaves one byte the decoder reaches
+        // the end of its value without consuming.
         let mut archive = encode_star(&Drisl::Null, &[("a".to_string(), vec![0])]);
-        let null_at = archive
-            .windows(1)
-            .position(|w| w == [0xf6])
-            .expect("the null metadata is in there");
-        archive.insert(null_at + 1, 0xf6);
+        assert_eq!(
+            (archive[4], archive[5]),
+            (0x01, 0xf6),
+            "the metadata framing is not where this test assumes"
+        );
+        archive[4] = 0x02;
+        archive.insert(6, 0xf6);
         let message = decode_star(&archive)
             .expect_err("metadata with a second value must be refused")
             .to_string();
-        assert!(
-            message.contains("trailing bytes") || message.contains("truncated"),
-            "unexpected: {message}"
+        assert!(message.contains("trailing bytes"), "unexpected: {message}");
+    }
+
+    /// The widths and refusals that only foreign bytes reach.
+    ///
+    /// Our encoder emits the shortest head, so the 8-byte form and the
+    /// non-canonical cid-link widths never appear in anything we write.
+    /// They still have to be handled, because an archive arrives from
+    /// another host: the 8-byte form is legal DAG-CBOR for a length past
+    /// 4 GiB, and a cid link wider than two bytes is the malformed case this
+    /// decoder exists to refuse. `encode_head` only writes bytes, so the
+    /// 8-byte width can be driven with a huge length without allocating
+    /// anything.
+    #[test]
+    fn widths_and_refusals_only_foreign_bytes_reach() {
+        // The 8-byte encode arm, without a 4 GiB value behind it.
+        let mut out = Vec::new();
+        Drisl::encode_head(2, 0x1_0000_0000, &mut out);
+        assert_eq!(
+            out[0] & 0x1f,
+            27,
+            "a length past 4 GiB needs the 8-byte head"
         );
+        assert_eq!(out.len(), 9);
+        assert_eq!(&out[1..], &0x1_0000_0000u64.to_be_bytes());
+
+        // And its decode side, from bytes nobody here would have written: a
+        // byte string with an 8-byte length of 1.
+        let mut crafted = vec![0x5b];
+        crafted.extend(1u64.to_be_bytes());
+        crafted.push(0xaa);
+        let mut pos = 0;
+        assert_eq!(
+            Drisl::decode(&crafted, &mut pos).expect("an 8-byte length decodes"),
+            Drisl::Bytes(vec![0xaa])
+        );
+
+        // A cid link whose length takes a width the form does not allow.
+        let mut wide = vec![0xd8, 0x2a, 0x5a];
+        wide.extend(1u32.to_be_bytes());
+        wide.push(0x00);
+        let mut pos = 0;
+        let message = Drisl::decode(&wide, &mut pos)
+            .expect_err("a 4-byte cid-link length must be refused")
+            .to_string();
+        assert!(message.contains("not canonical"), "unexpected: {message}");
+
+        // The 2-byte cid-link width, which is allowed.
+        let cid_bytes = {
+            let mut v = vec![0x00];
+            v.extend([0x01, 0x71, 0x12, 0x20]);
+            v.extend([0x11u8; 32]);
+            v
+        };
+        let mut two_byte = vec![0xd8, 0x2a, 0x59];
+        two_byte.extend((cid_bytes.len() as u16).to_be_bytes());
+        two_byte.extend(&cid_bytes);
+        let mut pos = 0;
+        assert!(
+            matches!(Drisl::decode(&two_byte, &mut pos), Ok(Drisl::Link(_))),
+            "a 2-byte cid-link length must be accepted"
+        );
+
+        // A map nested past the depth limit. Arrays already have a test;
+        // maps carry their own check and had none.
+        let mut deep = Vec::new();
+        for _ in 0..=MAX_DRISL_DEPTH {
+            deep.extend([0xa1, 0x61, b'k']);
+        }
+        deep.push(0xf6);
+        let mut pos = 0;
+        let message = Drisl::decode(&deep, &mut pos)
+            .expect_err("a map nested too deeply must be refused")
+            .to_string();
+        assert!(message.contains("too deeply"), "unexpected: {message}");
     }
 
     /// Lengths are encoded in the shortest form, as DAG-CBOR requires.

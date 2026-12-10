@@ -456,6 +456,36 @@ mod tests {
         }
     }
 
+    /// `keyid` is optional, and `bare_item` ignores an inner list.
+    ///
+    /// Both are the quiet halves of checks whose loud halves are tested: a
+    /// MAC that omits `keyid` must verify, and a dictionary member that is
+    /// an inner list rather than an item must read as absent rather than
+    /// being mistaken for a value.
+    #[test]
+    fn an_absent_keyid_is_allowed_and_an_inner_list_is_not_a_bare_item() {
+        let mut without = request(MacProfile::Commit);
+        without.signature_params = without
+            .signature_params
+            .replace(&format!(";keyid=\"{KEY_SHARE}\""), "");
+        assert!(
+            !without.signature_params.contains("keyid"),
+            "the keyid did not come out: {}",
+            without.signature_params
+        );
+        let mac = commit_mac_headers(&commit(), &without, &SECRET).unwrap();
+        verify_commit_mac(&commit(), KEY_SHARE, &SECRET, headers(&mac))
+            .expect("a MAC without a keyid must verify");
+
+        let dictionary: Dictionary = Parser::new("a=(\"x\"), b=1").parse().unwrap();
+        assert!(
+            bare_item(&dictionary, "a").is_none(),
+            "an inner list is not a bare item"
+        );
+        assert!(bare_item(&dictionary, "b").is_some());
+        assert!(bare_item(&dictionary, "missing").is_none());
+    }
+
     /// Each way a response MAC's headers can be wrong.
     ///
     /// Covers `mac.test.ts` case 5, "accepts an explicit hmac-sha256 alg",

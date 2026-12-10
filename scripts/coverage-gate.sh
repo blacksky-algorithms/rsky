@@ -11,7 +11,8 @@
 # not gated, and neither are inline `#[cfg(test)]` modules, which are tests
 # living in a source file. Lines that carry no code of their own are not
 # gated either:
-# blank lines, comments, attributes, closing brackets, and struct or enum
+# blank lines, comments, attributes, closing brackets, `unreachable!` and its
+# kin, and struct or enum
 # headers, which is where llvm attributes the parts of derive-generated code
 # no test can reach (Rocket's FromForm error paths, askama's Display error
 # mapping). Function coverage is reported but not gated, since it counts
@@ -77,7 +78,13 @@ def touched_lines(path):
         lines.update(range(start, start + count))
     return lines
 
-NOT_CODE = re.compile(r"^\s*($|//|#!?\[|(pub(\(.*?\))?\s+)?(struct|enum)\s|[})\]]+[,;]?\s*$)")
+# `unreachable!` asserts that no execution arrives here, so a test that
+# covered it would be a test that the assertion is wrong. `todo!` and
+# `unimplemented!` say the same of code not written yet.
+NOT_CODE = re.compile(
+    r"^\s*($|//|#!?\[|(pub(\(.*?\))?\s+)?(struct|enum)\s|[})\]]+[,;]?\s*$"
+    r"|(unreachable|todo|unimplemented)!)"
+)
 
 def is_code(source, n):
     return n <= len(source) and not NOT_CODE.match(source[n - 1])
