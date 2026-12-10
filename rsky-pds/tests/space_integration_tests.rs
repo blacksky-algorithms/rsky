@@ -7323,3 +7323,110 @@ async fn the_authority_is_authorized_without_a_member_entry() {
         "the authority was enrolled as a member of its own space: {body}"
     );
 }
+
+/// Revoking the same credential twice is accepted.
+///
+/// The reference asserts this directly — `auth.test.ts`, "refuses a revoked
+/// credential, and accepts a repeated revocation", which calls `revoke` twice
+/// with the same `jti` and expects both to succeed.
+///
+/// It matters because the authority is told to deliver revocations
+/// reliably, which means retrying. A host that refused the second attempt
+/// would turn a dropped response into a permanent error, and the authority
+/// has no way to tell a lost reply from a rejected one. The store is already
+/// idempotent (`ON CONFLICT (space, jti) DO UPDATE`), but nothing said so.
+///
+/// Found by reading the reference's own test suite — 282 cases we had not
+/// used as a source. Its tests state intended behaviour as assertions, where
+/// its code only shows one implementation of it.
+#[tokio::test]
+async fn revoking_the_same_credential_twice_is_accepted() {
+    let s = setup().await;
+    create_post(&s, "3krevoke", "hello").await;
+    let credential = mint_credential(&s).await;
+    let jti = credential_claims(&credential)["jti"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let author_keypair = actor_keypair(&s.client, AUTHOR_DID).await;
+    for attempt in 1..=2 {
+        let token = mint_space_service_token(
+            &author_keypair,
+            AUTHOR_DID,
+            AUTHOR_DID,
+            rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM,
+        )
+        .unwrap();
+        let (status, body) = post_json(
+            &s.client,
+            NOTIFY_CREDENTIAL_REVOKED,
+            &token,
+            json!({"space": s.space, "credentials": [jti]}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            Status::Ok,
+            "revocation attempt {attempt} was refused: {body}"
+        );
+    }
+    assert!(credential_revoked(&s.client, &s.space, &jti).await);
+}
+
+/// An admin can read a space record from a taken-down repo.
+///
+/// The reference asserts it — `auth.test.ts`, "lets an admin read a
+/// taken-down repo", which calls `com.atproto.space.getRecord` with admin
+/// auth headers against a repo it has just taken down and expects the record.
+///
+/// It is the other half of the exception that let a taken-down account export
+/// its own spaces: `assert_repo_availability` takes one override, and
+/// `is_user_or_admin` answers true for the account **or** an admin. The
+/// account half is covered by
+/// `a_deactivated_account_can_still_export_its_own_space`; nothing exercised
+/// the admin half, which exists so moderation can look at what it has taken
+/// down.
+///
+/// It fails at the first read, before any takedown: `SpaceReadAuth` looks for
+/// a space credential, a DPoP token or a bearer token, and Basic admin auth
+/// is none of those, so the request is refused before the route runs. The
+/// admin arm of `is_space_user_or_admin` is therefore dead code today -- it
+/// was written by analogy with the public path without checking the analogy
+/// held.
+#[ignore = "bug: SpaceReadAuth does not accept admin auth, so the admin override is unreachable"]
+#[tokio::test]
+async fn an_admin_can_read_a_record_from_a_taken_down_repo() {
+    let s = setup().await;
+    create_post(&s, "3kadmin", "visible to moderation").await;
+
+    let path = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kadmin",
+        s.space
+    );
+    let admin = || vec![("authorization", common::get_admin_token())];
+
+    // Readable by an admin before the takedown, so a failure after cannot be
+    // mistaken for admin auth never having reached this route.
+    let (status, body) = get_with_headers(&s.client, &path, admin()).await;
+    assert_eq!(status, Status::Ok, "admin read before takedown: {body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.admin.updateSubjectStatus",
+        &common::get_admin_token(),
+        json!({
+            "subject": {"$type": "com.atproto.admin.defs#repoRef", "did": AUTHOR_DID},
+            "takedown": {"applied": true, "ref": "space-admin-read"},
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "takedown: {body}");
+
+    let (status, body) = get_with_headers(&s.client, &path, admin()).await;
+    assert_eq!(
+        status,
+        Status::Ok,
+        "an admin was refused a record from a repo it had taken down: {body}"
+    );
+}
