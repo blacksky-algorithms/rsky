@@ -6991,3 +6991,141 @@ async fn a_deactivated_account_can_still_export_its_own_space() {
         "a deactivated account was refused its own space data: {body}"
     );
 }
+
+/// Reads a vendored lexicon, as `space_lexicon_tests.rs` does.
+fn vendored_lexicon(group: &str, name: &str) -> Value {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("lexicons")
+        .join("com")
+        .join("atproto")
+        .join(group)
+        .join(format!("{name}.json"));
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{} is not vendored: {e}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The property names a lexicon's main output declares, and which are required.
+fn declared_output(group: &str, name: &str) -> (Vec<String>, Vec<String>) {
+    let doc = vendored_lexicon(group, name);
+    let schema = &doc["defs"]["main"]["output"]["schema"];
+    let props = schema["properties"]
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+    let required = schema["required"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    (props, required)
+}
+
+/// Every key a response carries is declared by its lexicon, and every key the
+/// lexicon requires is present.
+///
+/// This is the cross-crate check done as a round trip rather than a search.
+/// A grep for wire names cannot work: `#[serde(rename_all = "camelCase")]`
+/// means `publicWrite` never appears as a literal anywhere, it is
+/// `pub public_write` under such a struct. Only serde knows the answer, so
+/// the test asks serde — it drives the real routes and reads the real bodies.
+///
+/// Drift here is what Rudy's daemon findings were: the lexicon says `repo`,
+/// the Rust type says `did`, and nothing fails until another implementation
+/// tries to read it.
+#[tokio::test]
+async fn responses_carry_the_keys_their_lexicons_declare() {
+    let s = setup().await;
+    create_post(&s, "3kshape", "shape check").await;
+
+    let mut checked = 0usize;
+    for (group, method, path) in [
+        (
+            "space",
+            "listRecords",
+            format!(
+                "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}",
+                s.space
+            ),
+        ),
+        (
+            "space",
+            "getRecord",
+            format!(
+                "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kshape",
+                s.space
+            ),
+        ),
+        (
+            "space",
+            "getLatestCommit",
+            format!(
+                "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={AUTHOR_DID}",
+                s.space
+            ),
+        ),
+        (
+            "space",
+            "listSpaces",
+            "/xrpc/com.atproto.space.listSpaces".to_string(),
+        ),
+        (
+            "space",
+            "getSpace",
+            format!("/xrpc/com.atproto.space.getSpace?space={}", s.space),
+        ),
+        (
+            "memberspace",
+            "listMembers",
+            format!(
+                "/xrpc/com.atproto.memberspace.listMembers?space={}",
+                s.space
+            ),
+        ),
+    ] {
+        let (status, body) = get_json(&s.client, &path, &s.author_token).await;
+        assert_eq!(status, Status::Ok, "{group}.{method}: {body}");
+
+        let (declared, required) = declared_output(group, method);
+        let got: Vec<String> = body
+            .as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default();
+
+        // An undeclared key is a compatibility decision, not drift, so each
+        // one is named here with its reason rather than silently tolerated.
+        // A key that appears without being listed fails the test, which is
+        // the point: the next one has to be justified too.
+        //
+        // `getSpace` answers the beta's `space`/`policy` and also `uri`, for
+        // clients from before that field was renamed, and `config`, for
+        // simplespace clients -- which is what Acorn's feed service and
+        // Bulleted still speak. Both are deliberate; see
+        // `GetSpaceOutput::uri` and `::config`.
+        let allowed_extra: &[&str] = match (group, method) {
+            ("space", "getSpace") => &["uri", "config"],
+            _ => &[],
+        };
+        let undeclared: Vec<&String> = got
+            .iter()
+            .filter(|k| !declared.contains(k) && !allowed_extra.contains(&k.as_str()))
+            .collect();
+        assert!(
+            undeclared.is_empty(),
+            "{group}.{method} answered keys neither its lexicon nor this test declares: \
+             {undeclared:?} (declared: {declared:?}, allowed extra: {allowed_extra:?})"
+        );
+
+        let absent: Vec<&String> = required.iter().filter(|k| !got.contains(k)).collect();
+        assert!(
+            absent.is_empty(),
+            "{group}.{method} omitted required keys: {absent:?} (answered: {got:?})"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 6, "not every route was reached");
+}
