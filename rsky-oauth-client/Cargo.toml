@@ -1,0 +1,29 @@
+[package]
+name = "rsky-oauth-client"
+version = "0.1.0"
+authors = ["Rudy Fraser <him@rudyfraser.com>"]
+description = "Confidential AT Protocol OAuth client with DPoP and SSRF-safe HTTP transport"
+license = "Apache-2.0"
+edition = "2021"
+homepage = "https://blackskyweb.xyz"
+repository = "https://github.com/blacksky-algorithms/rsky/tree/main/rsky-oauth-client"
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false }
+rsky-crypto = { workspace = true }
+rsky-identity = { workspace = true }
+rsky-oauth = { path = "../rsky-oauth", version = "2.1.0" }
+rsky-syntax = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = "2.0.11"
+tokio = { version = "1.28.2", default-features = false, features = ["rt", "sync"] }
+tracing = "0.1.41"
+url = "2.5.4"
+
+[dev-dependencies]
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing-subscriber = "0.3.19"

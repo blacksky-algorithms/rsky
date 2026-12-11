@@ -1,7 +1,8 @@
 //! Framework-agnostic OAuth provider core for AT Protocol services.
 //!
-//! Scope: JOSE JWK/JWT primitives and DPoP proof validation (RFC 9449) only.
-//! Provider endpoints (PAR, authorize, token) build on this in a later phase.
+//! Scope: JOSE JWK/JWT primitives, DPoP proof validation and minting
+//! (RFC 9449), client assertions (RFC 7523), and provider core. No HTTP:
+//! hosts own transport.
 //!
 //! All time-dependent logic takes `now` (unix seconds) parameters so callers
 //! and tests stay deterministic.
@@ -14,6 +15,7 @@
 //! strict low-S.
 
 pub mod client;
+pub mod client_assertion;
 pub mod device;
 pub mod dpop;
 pub mod error;
@@ -26,11 +28,16 @@ pub mod token;
 pub mod types;
 
 pub use client::{Client, ClientManager, ClientMetadataFetcher, ParRequest};
+pub use client_assertion::{
+    generate_key, generate_pkce, jwk_thumbprint, mint_client_assertion, mint_dpop_proof,
+};
 pub use device::{
     generate_device_id, generate_session_id, AUTHENTICATION_MAX_AGE, DEVICE_TOUCH_INTERVAL,
     EPHEMERAL_SESSION_MAX_AGE,
 };
-pub use dpop::{DpopManager, DpopNonce, DpopProof, DpopRequest, InMemoryReplayStore, ReplayStore};
+pub use dpop::{
+    normalize_htu, DpopManager, DpopNonce, DpopProof, DpopRequest, InMemoryReplayStore, ReplayStore,
+};
 pub use error::OAuthError;
 pub use jwk::{EcCurve, Jwk, JwkSet};
 pub use jwt::{DecodedJwt, JwtClaims, JwtHeader};
@@ -40,4 +47,7 @@ pub use provider::{
     SignInResult, TokenRequest, VerifiedAccess,
 };
 pub use store::{AccountInfo, DeviceAccount, DeviceData, MemoryOAuthStore, OAuthStore};
-pub use types::{AuthorizationRequestParameters, ClientAuth, OAuthClientMetadata, TokenResponse};
+pub use types::{
+    AuthorizationRequestParameters, AuthorizationServerMetadata, ClientAuth, OAuthClientMetadata,
+    ProtectedResourceMetadata, TokenResponse,
+};
