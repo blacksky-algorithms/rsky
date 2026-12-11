@@ -452,3 +452,55 @@ fn every_archive_the_reference_accepts_decodes_the_same_way() {
         now_accepted.join("\n  - ")
     );
 }
+
+/// All five of the reference's codec vectors, decoded and re-encoded here.
+///
+/// `tests/fixtures/lex-cbor-0.6.5/codec-vectors.json` is extracted from
+/// `@atproto/lex-cbor`'s `tests/vectors.ts`, which carries five named
+/// vectors where the JSON fixture set beside it carries three. The two extra
+/// are the ones worth having.
+///
+/// `poorlyFormatted` is the data model's recognition boundary written down:
+/// a string that merely looks like a cid, a string that looks like base64, a
+/// `$link` map with a second key, a `$bytes` map with a second key, and the
+/// older IPLD `{"/": ...}` spellings. None of them is a link or a byte
+/// string, and every one would be if the check were "does it contain
+/// `$link`" rather than "is it a map of exactly one key named `$link`". Our
+/// `from_json` guards it with `map.len() == 1`; nothing asserted that the
+/// guard was there until now.
+///
+/// Tested through the codec rather than through `from_json`, for the reason
+/// the vector test above gives: `from_json` is not a data-model decoder and
+/// does not claim to convert `$bytes`.
+#[test]
+fn the_reference_s_codec_vectors_round_trip_byte_for_byte() {
+    use base64::engine::general_purpose::STANDARD_NO_PAD as STANDARD;
+    use base64::Engine;
+
+    const FIXTURES: &str = include_str!("fixtures/lex-cbor-0.6.5/codec-vectors.json");
+    let cases: serde_json::Value = serde_json::from_str(FIXTURES).expect("the fixtures parse");
+    let cases = cases.as_array().expect("a list of vectors");
+    assert_eq!(cases.len(), 5, "the vendored vector set changed size");
+
+    for case in cases {
+        let name = case["name"].as_str().unwrap_or("?");
+        let expected = STANDARD
+            .decode(case["cbor_base64"].as_str().expect("cbor_base64"))
+            .expect("the vector's bytes decode");
+
+        let mut pos = 0;
+        let value = Drisl::decode(&expected, &mut pos)
+            .unwrap_or_else(|e| panic!("{name}: we could not decode the reference: {e}"));
+        assert_eq!(pos, expected.len(), "{name}: trailing bytes");
+        assert_eq!(
+            hex::encode(value.encode_to_vec()),
+            hex::encode(&expected),
+            "{name}: re-encoding the reference's value changed its bytes"
+        );
+        assert_eq!(
+            rsky_space::car::cid_for_block(0x71, &expected).to_string(),
+            case["cid"].as_str().expect("cid"),
+            "{name}: our cid over the reference's own bytes differs"
+        );
+    }
+}
