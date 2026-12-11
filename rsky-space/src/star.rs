@@ -730,6 +730,53 @@ mod tests {
         .is_err());
     }
 
+    /// A key or value whose declared length is over the archive limit is
+    /// refused before the bytes are reached.
+    ///
+    /// The limits exist so a hostile archive cannot make this decoder
+    /// allocate on a declared length it never has to supply -- the check has
+    /// to come before the slice, or the declaration alone is enough to do
+    /// harm. These two bounds had no test, so nothing said the check ran
+    /// first rather than after.
+    #[test]
+    fn a_declared_length_over_the_archive_limit_is_refused() {
+        let mut varint = |n: u64, out: &mut Vec<u8>| {
+            let mut n = n;
+            loop {
+                let byte = (n & 0x7f) as u8;
+                n >>= 7;
+                if n == 0 {
+                    out.push(byte);
+                    return;
+                }
+                out.push(byte | 0x80);
+            }
+        };
+
+        // A key declaring more than MAX_KEY_BYTES, with no bytes behind it.
+        let mut archive = Vec::from(STAR_MAGIC);
+        let meta_bytes = meta().encode_to_vec();
+        varint(meta_bytes.len() as u64, &mut archive);
+        archive.extend(&meta_bytes);
+        archive.push(PAIR_MARKER);
+        let mut oversize = archive.clone();
+        varint(MAX_KEY_BYTES as u64 + 1, &mut oversize);
+        let message = decode_star(&oversize)
+            .expect_err("an oversized key must be refused")
+            .to_string();
+        assert!(message.contains("key over"), "unexpected: {message}");
+
+        // And a value, past a key short enough to pass.
+        let mut oversize = archive.clone();
+        varint(1, &mut oversize);
+        oversize.push(b'k');
+        varint(MAX_VALUE_BYTES as u64 + 1, &mut oversize);
+        let message = decode_star(&oversize)
+            .expect_err("an oversized value must be refused")
+            .to_string();
+        assert!(message.contains("value over"), "unexpected: {message}");
+    }
+
     /// The accessors answer None off their own variant, and the two
     /// length guards refuse what they are there to refuse.
     ///

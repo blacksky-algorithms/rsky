@@ -355,6 +355,35 @@ mod tests {
         assert!(open.permits_client(Some("https://anything.example")));
     }
 
+    /// A managed space is not asked about a request carrying no token.
+    ///
+    /// `authorizes` takes `user_did: Option<&str>` because a read may arrive
+    /// with no delegation token at all. Every other policy can answer that
+    /// from its own state; a managed one would have to ask its app about a
+    /// user it cannot name, so it answers no without making the call. The
+    /// call not being made is the half worth asserting -- an app asked about
+    /// `None` could answer anything.
+    #[tokio::test]
+    async fn a_managed_space_refuses_a_tokenless_request_without_asking() {
+        let app = Arc::new(RecordingApp {
+            allow: true,
+            seen: std::sync::Mutex::new(vec![]),
+        });
+        let policy = Policy::Managedspace {
+            service_id: "did:web:app.example#managing_app".to_string(),
+            publish_policy: false,
+            client: app.clone(),
+        };
+        assert!(!policy
+            .authorizes(SPACE, None, Access::Read, None)
+            .await
+            .expect("a tokenless request is answered, not an error"));
+        assert!(
+            app.seen.lock().unwrap().is_empty(),
+            "the managing app was asked about a user with no did"
+        );
+    }
+
     #[tokio::test]
     async fn managedspace_routes_the_decision_to_the_app() {
         let app = Arc::new(RecordingApp {

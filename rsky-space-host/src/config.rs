@@ -144,6 +144,43 @@ impl Config {
 mod tests {
     use super::*;
 
+    /// `--allowed-apps` is a comma list, and an empty one means unrestricted.
+    ///
+    /// The distinction is the point: `None` leaves the space open to any
+    /// client, while `Some(list)` gates it, so a parser that returned an
+    /// empty `Some` for a blank setting would lock every app out of a space
+    /// nobody meant to restrict.
+    #[test]
+    fn the_allowed_apps_list_separates_empty_from_unrestricted() {
+        let with = |apps: &str| {
+            Config::try_parse_from([
+                "rsky-space-host",
+                "--authority-did",
+                "did:plc:authority",
+                "--signing-key-hex",
+                "aa".repeat(32).as_str(),
+                "--allowed-apps",
+                apps,
+            ])
+            .expect("parses")
+            .allowed_app_list()
+        };
+        assert_eq!(with(""), None, "a blank setting must not gate the space");
+        assert_eq!(with("  ,  , "), None, "separators alone are still blank");
+        assert_eq!(
+            with("https://a.example"),
+            Some(vec!["https://a.example".to_string()])
+        );
+        assert_eq!(
+            with(" https://a.example , https://b.example "),
+            Some(vec![
+                "https://a.example".to_string(),
+                "https://b.example".to_string()
+            ]),
+            "entries are trimmed"
+        );
+    }
+
     // One sequential test: the env-var section mutates process-global state,
     // which would race sibling tests run in parallel.
     #[test]

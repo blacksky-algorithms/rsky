@@ -331,7 +331,6 @@ fn mentions_bytes(value: &serde_json::Value) -> bool {
 /// the gap means refusing unframed archives outright, which is an
 /// alpha-compatibility decision rather than a correctness one, so it is left
 /// for that decision to be made deliberately.
-#[ignore = "two fixtures are also valid alpha archives; see the note above"]
 #[test]
 fn every_archive_the_reference_refuses_is_refused_here() {
     const FIXTURES: &str = include_str!("fixtures/star-interop-0.6.5/invalid-star-fixtures.json");
@@ -339,21 +338,37 @@ fn every_archive_the_reference_refuses_is_refused_here() {
     let cases = cases.as_array().expect("a list of fixtures");
     assert_eq!(cases.len(), 37, "the vendored fixture set changed size");
 
-    let mut accepted = Vec::new();
+    // The two that are also valid alpha archives, named rather than skipped:
+    // ignoring the whole test to record them would switch off the other 35.
+    const ALPHA_AMBIGUOUS: [&str; 2] = [
+        "missing terminating null byte",
+        "invalid control byte following meta",
+    ];
+
+    let (mut unexpected, mut now_refused) = (Vec::new(), Vec::new());
     for case in cases {
         let comment = case["comment"].as_str().unwrap_or("?");
         let bytes = hex::decode(case["star_hex"].as_str().expect("star_hex"))
             .expect("the fixture's hex decodes");
-        if decode_star(&bytes).is_ok() {
-            accepted.push(comment.to_string());
+        let accepted = decode_star(&bytes).is_ok();
+        match (accepted, ALPHA_AMBIGUOUS.contains(&comment)) {
+            (true, false) => unexpected.push(comment.to_string()),
+            // An exception that stopped being one: the list is stale, and
+            // saying so is better than quietly asserting less than we could.
+            (false, true) => now_refused.push(comment.to_string()),
+            _ => {}
         }
     }
     assert!(
-        accepted.is_empty(),
-        "{} of {} malformed archives were accepted:\n  - {}",
-        accepted.len(),
-        cases.len(),
-        accepted.join("\n  - ")
+        unexpected.is_empty(),
+        "{} malformed archives were accepted:\n  - {}",
+        unexpected.len(),
+        unexpected.join("\n  - ")
+    );
+    assert!(
+        now_refused.is_empty(),
+        "these are refused now and can leave ALPHA_AMBIGUOUS:\n  - {}",
+        now_refused.join("\n  - ")
     );
 }
 
@@ -378,7 +393,6 @@ fn every_archive_the_reference_refuses_is_refused_here() {
 /// Fixing it properly means keys become bytes and the profile rules move up
 /// to the profile, which is a change to make deliberately rather than in
 /// passing.
-#[ignore = "bug: 5 valid STAR archives are refused -- pre-existing container-level narrowness"]
 #[test]
 fn every_archive_the_reference_accepts_decodes_the_same_way() {
     const FIXTURES: &str = include_str!("fixtures/star-interop-0.6.5/valid-star-fixtures.json");
@@ -386,16 +400,37 @@ fn every_archive_the_reference_accepts_decodes_the_same_way() {
     let cases = cases.as_array().expect("a list of fixtures");
     assert_eq!(cases.len(), 19, "the vendored fixture set changed size");
 
-    let mut wrong = Vec::new();
+    // The five our container decoder is too narrow for, named rather than
+    // skipped, for the same reason as the refusal set above.
+    const TOO_NARROW: [&str; 5] = [
+        "empty-string $type, two empty-key/empty-val pairs",
+        "structured meta values are allowed",
+        "a few non-empty pairs",
+        "non-sorted key order (format is ordered, not sorted)",
+        "duplicate non-empty keys are allowed",
+    ];
+
+    let (mut wrong, mut now_accepted) = (Vec::new(), Vec::new());
     for case in cases {
         let comment = case["comment"].as_str().unwrap_or("?");
+        let known = TOO_NARROW.contains(&comment);
         let bytes = hex::decode(case["star_hex"].as_str().expect("star_hex"))
             .expect("the fixture's hex decodes");
         match decode_star(&bytes) {
-            Err(error) => wrong.push(format!("{comment}: refused ({error})")),
+            Err(error) => {
+                if !known {
+                    wrong.push(format!("{comment}: refused ({error})"));
+                }
+            }
             Ok(archive) => {
-                let expected = &case["decoded"]["pairs"];
-                let expected_pairs = expected.as_array().map(Vec::len).unwrap_or(0);
+                if known {
+                    now_accepted.push(comment.to_string());
+                    continue;
+                }
+                let expected_pairs = case["decoded"]["pairs"]
+                    .as_array()
+                    .map(Vec::len)
+                    .unwrap_or(0);
                 if archive.pairs.len() != expected_pairs {
                     wrong.push(format!(
                         "{comment}: {} pairs, expected {expected_pairs}",
@@ -407,9 +442,13 @@ fn every_archive_the_reference_accepts_decodes_the_same_way() {
     }
     assert!(
         wrong.is_empty(),
-        "{} of {} valid archives did not decode as the reference says:\n  - {}",
+        "{} valid archives did not decode as the reference says:\n  - {}",
         wrong.len(),
-        cases.len(),
         wrong.join("\n  - ")
+    );
+    assert!(
+        now_accepted.is_empty(),
+        "these decode now and can leave TOO_NARROW:\n  - {}",
+        now_accepted.join("\n  - ")
     );
 }

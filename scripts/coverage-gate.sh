@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Coverage gate for rsky-pds, rsky-oauth and rsky-space: every line a change adds or
+# Coverage gate for rsky-pds, rsky-oauth, rsky-space, rsky-space-host and
+# rsky-daemon: every line a change adds or
 # rewrites must be covered by the tests. The crate-wide floor is enforced
 # separately by CI's cargo llvm-cov --fail-under-lines step.
 #
@@ -22,7 +23,7 @@
 # instead of running the tests again.
 set -euo pipefail
 BASE=$(git merge-base "${1:-origin/main}" HEAD)
-CRATES=(rsky-pds rsky-oauth rsky-space)
+CRATES=(rsky-pds rsky-oauth rsky-space rsky-space-host rsky-daemon)
 OUT=$(mktemp -t rsky-cov.XXXXXX.txt)
 trap 'rm -f "$OUT"' EXIT
 
@@ -38,8 +39,13 @@ if [ -z "${COVERAGE_GATE_REUSE_PROFILE:-}" ]; then
 fi
 cargo llvm-cov report --show-missing-lines "${args[@]}" > "$OUT" 2>/dev/null
 
-CHANGED=$(git diff --name-only "$BASE" -- 'rsky-pds/src/**/*.rs' 'rsky-pds/src/*.rs' 'rsky-oauth/src/**/*.rs' 'rsky-oauth/src/*.rs' 'rsky-space/src/**/*.rs' 'rsky-space/src/*.rs' 2>/dev/null \
-  | grep -vE '(^|/)tests?/|_tests?\.rs$' || true)
+# A binary's entry point is exercised by running the binary, not by unit
+# tests, so `main.rs` is not gated. Logic worth testing is extracted out of
+# it instead -- see rsky-space-host's `policy_from_config`.
+CHANGED=$(git diff --name-only "$BASE" -- 'rsky-pds/src/**/*.rs' 'rsky-pds/src/*.rs' 'rsky-oauth/src/**/*.rs' 'rsky-oauth/src/*.rs' 'rsky-space/src/**/*.rs' 'rsky-space/src/*.rs' \
+  'rsky-space-host/src/**/*.rs' 'rsky-space-host/src/*.rs' \
+  'rsky-daemon/src/**/*.rs' 'rsky-daemon/src/*.rs' 2>/dev/null \
+  | grep -vE '(^|/)tests?/|_tests?\.rs$|(^|/)main\.rs$' || true)
 
 python3 - "$OUT" "$BASE" $CHANGED <<'PY'
 import re, subprocess, sys
@@ -86,8 +92,17 @@ NOT_CODE = re.compile(
     r"|(unreachable|todo|unimplemented)!)"
 )
 
+# A public field declaration -- `pub name: Type,` -- carries no code of its
+# own, but a derive puts generated code on it (clap's `#[arg]` parsing,
+# serde's). Requiring `pub` keeps this away from a struct literal's
+# `field: expression,`, which is executable and must stay gated.
+FIELD_DECL = re.compile(r"^\s*pub(\(.*?\))?\s+\w+\s*:\s*[^=]+,\s*$")
+
 def is_code(source, n):
-    return n <= len(source) and not NOT_CODE.match(source[n - 1])
+    if n > len(source):
+        return False
+    line = source[n - 1]
+    return not NOT_CODE.match(line) and not FIELD_DECL.match(line)
 
 CFG_TEST = re.compile(r"^\s*#\[cfg\(test\)\]")
 

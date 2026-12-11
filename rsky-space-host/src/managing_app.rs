@@ -382,6 +382,14 @@ mod tests {
     const SPACE: &str = "at://did:plc:auth/space/community.blacksky.feed/main";
     const APP_DID: &str = "did:web:app.example.com";
 
+    struct FixedDoc(DidDocument);
+    #[async_trait]
+    impl DocSource for FixedDoc {
+        async fn did_document(&self, _did: &str) -> Result<DidDocument> {
+            Ok(self.0.clone())
+        }
+    }
+
     struct AppDoc(String);
     #[async_trait]
     impl DocSource for AppDoc {
@@ -417,6 +425,86 @@ mod tests {
             Arc::new(|| "jti-fixed".to_string()),
             timeout,
         )
+    }
+
+    /// Without a fragment, the document's first service is the endpoint.
+    ///
+    /// `managingApp` may name a bare DID rather than a `did#serviceId`, and
+    /// upstream `atproto-pds` resolves that to the document's first service
+    /// (`space::recipient`). A document with no services at all is a
+    /// resolution failure rather than a silent one, which matters because
+    /// the alternative is asking nobody and treating the answer as a refusal.
+    #[tokio::test]
+    async fn a_service_id_with_no_fragment_takes_the_first_service() {
+        let server = MockServer::start().await;
+        let with_doc = |doc: DidDocument| {
+            HttpManagingApp::with_timeout(
+                APP_DID.to_string(),
+                "did:plc:auth".to_string(),
+                test_signer(),
+                Arc::new(FixedDoc(doc)),
+                Arc::new(|| 1000),
+                Arc::new(|| "jti-fixed".to_string()),
+                Duration::from_secs(5),
+            )
+        };
+        let endpoint = server.uri();
+        let one_service = DidDocument {
+            context: None,
+            id: APP_DID.to_string(),
+            also_known_as: None,
+            verification_method: None,
+            service: Some(vec![Service {
+                id: format!("{APP_DID}#whatever"),
+                r#type: "ManagingApp".to_string(),
+                service_endpoint: endpoint.clone(),
+            }]),
+        };
+        assert_eq!(
+            with_doc(one_service).endpoint().await.expect("resolves"),
+            endpoint
+        );
+
+        for empty in [None, Some(vec![])] {
+            let doc = DidDocument {
+                context: None,
+                id: APP_DID.to_string(),
+                also_known_as: None,
+                verification_method: None,
+                service: empty,
+            };
+            let error = with_doc(doc)
+                .endpoint()
+                .await
+                .expect_err("a document with no service cannot resolve")
+                .to_string();
+            assert!(error.contains("no service"), "unexpected: {error}");
+        }
+    }
+
+    /// A space the addressing rules cannot parse is passed through as given.
+    ///
+    /// The beta's `checkAccess` takes a space-ref, which is derived from a
+    /// parsed space id. When the string will not parse there is nothing to
+    /// derive, and sending it unchanged lets the app decide rather than
+    /// having this host refuse on its behalf.
+    #[tokio::test]
+    async fn an_unparseable_space_is_sent_to_the_app_unchanged() {
+        let server = MockServer::start().await;
+        // Matching on the raw string is the assertion: the mock answers only
+        // if the request carried the space exactly as given. `expect(1)`,
+        // checked on drop, then says it was asked once. What the app replies
+        // does not matter here -- the point is which space reached it.
+        Mock::given(method("GET"))
+            .and(query_param("space", "not a space uri"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1..)
+            .mount(&server)
+            .await;
+        let app = client(&server.uri(), Duration::from_secs(5));
+        let _ = app
+            .check_user_access("not a space uri", "did:plc:member", Access::Read, None)
+            .await;
     }
 
     /// An app on the alpha's `checkUserAccess` only: `checkAccess`, asked

@@ -967,6 +967,47 @@ mod tests {
         assert_eq!(out["error"], "InvalidRequest");
     }
 
+    /// A write notice from a repo the policy does not admit is refused.
+    ///
+    /// The notice is signed correctly and names a real space -- the token
+    /// checks pass -- so the only thing standing between it and the writer
+    /// set is the write axis. Without that check any account whose PDS can
+    /// sign a service token could insert itself as a writer of someone
+    /// else's space, and from there be forwarded to every registered syncer.
+    #[tokio::test]
+    async fn notify_write_from_an_unauthorized_writer_is_refused() {
+        // No members: the space admits nobody's writes but the authority's.
+        let f = fixture(None, &[]);
+        let aud = format!("{}#atproto_pds", f.state.authority.authority_did());
+        let token = member_service_jwt(&aud, NOTIFY_WRITE_LXM);
+        let body = serde_json::json!({
+            "space": space_uri(),
+            "repo": MEMBER,
+            "rev": "3jzfcijpj2z2c",
+        });
+
+        let (status, _) = send(
+            &f.state,
+            post_req("/xrpc/com.atproto.space.notifyWrite", Some(&token), body),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK, "an unadmitted writer was accepted");
+
+        // And nothing was recorded: a refusal that still wrote the writer
+        // set would be worse than no refusal, since the space would carry a
+        // writer no policy admits.
+        let (repos, _) = f
+            .state
+            .writers
+            .list_writers(&space_uri(), None, 10)
+            .await
+            .unwrap();
+        assert!(
+            repos.is_empty(),
+            "the refused notice still reached the writer set: {repos:?}"
+        );
+    }
+
     #[tokio::test]
     async fn notify_write_updates_writers_and_fans_out() {
         let mut f = fixture(None, &[MEMBER]);
