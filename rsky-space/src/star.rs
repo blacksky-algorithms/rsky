@@ -730,6 +730,68 @@ mod tests {
         .is_err());
     }
 
+    /// A head wider than the value needs is refused.
+    ///
+    /// From `hyphacoop/dasl-testing`'s `short_form.json`, where every one of
+    /// these is `invalid_in`. DAG-CBOR is canonical, so a value has exactly
+    /// one encoding: `1801` says "integer, one following byte" for a 1 that
+    /// fits in the head byte as `01`.
+    ///
+    /// This is the decoding half of the non-minimal length fix, and the
+    /// worse half. Writing a wide head made our archives unreadable to a
+    /// strict decoder, which fails loudly. Reading one breaks the promise a
+    /// cid makes: we accept `1801`, re-encode it as `01`, and hand back a
+    /// different cid than the bytes we were given -- so a record can round
+    /// trip through this host and come out with another identity.
+    #[ignore = "bug: the decoder accepts non-minimal heads"]
+    #[test]
+    fn a_head_wider_than_its_value_needs_is_refused() {
+        for (bytes, note) in [
+            (vec![0x18u8, 0x01], "integer 1 in a 1-byte header"),
+            (vec![0x19, 0x00, 0x01], "integer 1 in a 2-byte header"),
+            (
+                vec![0x1a, 0x00, 0x00, 0x00, 0x01],
+                "integer 1 in a 4-byte header",
+            ),
+            (
+                vec![0x1b, 0, 0, 0, 0, 0, 0, 0, 1],
+                "integer 1 in an 8-byte header",
+            ),
+            (vec![0x38, 0x00], "-1 in a 1-byte header"),
+            (vec![0x58, 0x00], "byte string, 1-byte length of 0"),
+            (vec![0x78, 0x00], "text string, 1-byte length of 0"),
+            (vec![0x98, 0x00], "array, 1-byte length of 0"),
+            (
+                vec![0xb8, 0x01, 0x61, 0x61, 0x00],
+                "map, 1-byte length of 1",
+            ),
+        ] {
+            let mut pos = 0;
+            assert!(
+                Drisl::decode(&bytes, &mut pos).is_err(),
+                "{note} was accepted"
+            );
+        }
+
+        // The minimal spelling of each width is still accepted, so the check
+        // refuses the padding rather than the width.
+        for (bytes, note) in [
+            (vec![0x01u8], "1 in the head byte"),
+            (vec![0x18, 0x18], "24, the smallest needing one byte"),
+            (vec![0x19, 0x01, 0x00], "256, the smallest needing two"),
+            (
+                vec![0x1a, 0x00, 0x01, 0x00, 0x00],
+                "65536, the smallest needing four",
+            ),
+        ] {
+            let mut pos = 0;
+            assert!(
+                Drisl::decode(&bytes, &mut pos).is_ok(),
+                "{note} was refused"
+            );
+        }
+    }
+
     /// Declared lengths over the archive limit, and a framed archive that
     /// stops before its end byte.
     ///
