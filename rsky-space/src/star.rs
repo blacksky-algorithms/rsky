@@ -750,6 +750,75 @@ mod tests {
         .is_err());
     }
 
+    /// Everything `hyphacoop/dasl-testing` says a DAG-CBOR decoder must
+    /// refuse, refused here. No bug -- all twenty already were.
+    ///
+    /// Only the cases tagged `dag-cbor` or `basic`. The suite covers several
+    /// CBOR profiles at once and they disagree on purpose: `f93e00` is a
+    /// roundtrip under rfc8949 and invalid under dag-cbor, and `6365cc81`
+    /// (text not in Unicode NFC) is invalid under dCBOR and a roundtrip
+    /// under dag-cbor. Feeding another profile's rules to this decoder would
+    /// be testing a spec we do not implement.
+    ///
+    /// One place we are deliberately stricter than this suite's `dag-cbor`
+    /// profile: it round-trips `fb3ff8000000000000`, a 64-bit float, and we
+    /// have no float at all. That follows the reference, whose own encoder
+    /// comment says "Only safe integer numbers are allowed (no floats or
+    /// non-integer values)" -- atproto's data model narrows DAG-CBOR further
+    /// than DASL's profile does, and our `from_json` says the same in its
+    /// "non-integer numbers are not drisl".
+    #[test]
+    fn everything_dasl_testing_rejects_is_rejected_here() {
+        let mut accepted = Vec::new();
+        for (hex_s, note) in [
+            ("d8207368747470733a2f2f6578616d706c652e636f6d", "tag 32"),
+            ("d9d9f700", "tag 55799, self-describing"),
+            ("bfff", "indefinite map"),
+            ("9fff", "indefinite array"),
+            ("5fff", "indefinite byte string"),
+            ("7fff", "indefinite text string"),
+            ("f93e00", "16-bit float"),
+            ("fb7ff8000000000000", "long NaN"),
+            ("fb8000000000000000", "negative zero f64"),
+            ("f97e00", "short NaN"),
+            ("f97c00", "short Inf"),
+            ("fa7f800000", "32-bit Inf"),
+            ("fb7ff0000000000000", "64-bit Inf"),
+            ("f9fc00", "short -Inf"),
+            ("faff800000", "32-bit -Inf"),
+            ("fbfff0000000000000", "64-bit -Inf"),
+            ("f97d00", "signaling NaN"),
+            ("f7", "simple value undefined"),
+            ("e0", "unassigned simple value"),
+            ("62c328", "text that is not valid UTF-8"),
+        ] {
+            let bytes = hex::decode(hex_s).expect("the fixture's hex decodes");
+            let mut pos = 0;
+            if Drisl::decode(&bytes, &mut pos).is_ok() {
+                accepted.push(note);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "accepted what a DAG-CBOR decoder must refuse: {accepted:?}"
+        );
+
+        // And the cases that profile round-trips, which must still decode,
+        // so the refusals above are not a decoder that refuses everything.
+        for (hex_s, note) in [
+            ("630d0a09", "commonly escaped characters"),
+            ("6365cc81", "text not in Unicode NFC"),
+            ("a1616100", "a map with a string key"),
+        ] {
+            let bytes = hex::decode(hex_s).expect("the fixture's hex decodes");
+            let mut pos = 0;
+            assert!(
+                Drisl::decode(&bytes, &mut pos).is_ok(),
+                "{note} was refused"
+            );
+        }
+    }
+
     /// A head wider than the value needs is refused.
     ///
     /// From `hyphacoop/dasl-testing`'s `short_form.json`, where every one of
