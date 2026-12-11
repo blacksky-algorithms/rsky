@@ -308,6 +308,26 @@ impl Drisl {
                 _ => return Err(err("indefinite-length drisl")),
             })
         };
+        // A head must be the narrowest that holds its value: DAG-CBOR is
+        // canonical, so each value has one encoding. Accepting a wider one
+        // would let two byte strings decode to the same value -- and since
+        // we re-encode narrowly, a record could enter with one cid and leave
+        // with another.
+        let len = |pos: &mut usize| -> Result<u64, SpaceError> {
+            let value = len(pos)?;
+            let narrowest = match value {
+                0..=23 => 0,
+                24..=0xff => 24,
+                0x100..=0xffff => 25,
+                0x1_0000..=0xffff_ffff => 26,
+                _ => 27,
+            };
+            let used = if info <= 23 { 0 } else { info };
+            if used != narrowest {
+                return Err(err("drisl head is not minimally encoded"));
+            }
+            Ok(value)
+        };
         let take = |n: u64, pos: &mut usize| -> Result<&[u8], SpaceError> {
             let end = pos
                 .checked_add(n as usize)
@@ -743,7 +763,6 @@ mod tests {
     /// cid makes: we accept `1801`, re-encode it as `01`, and hand back a
     /// different cid than the bytes we were given -- so a record can round
     /// trip through this host and come out with another identity.
-    #[ignore = "bug: the decoder accepts non-minimal heads"]
     #[test]
     fn a_head_wider_than_its_value_needs_is_refused() {
         for (bytes, note) in [
@@ -922,16 +941,30 @@ mod tests {
         assert_eq!(out.len(), 9);
         assert_eq!(&out[1..], &0x1_0000_0000u64.to_be_bytes());
 
-        // And its decode side, from bytes nobody here would have written: a
-        // byte string with an 8-byte length of 1.
+        // And its decode side. The 8-byte width can only carry a length past
+        // 4 GiB -- a smaller one in that width is not minimally encoded and
+        // is refused -- so the head is read and then the body runs out. The
+        // error says "truncated" rather than "not minimally encoded", which
+        // is what shows the width itself was accepted.
         let mut crafted = vec![0x5b];
-        crafted.extend(1u64.to_be_bytes());
+        crafted.extend(0x1_0000_0000u64.to_be_bytes());
         crafted.push(0xaa);
         let mut pos = 0;
-        assert_eq!(
-            Drisl::decode(&crafted, &mut pos).expect("an 8-byte length decodes"),
-            Drisl::Bytes(vec![0xaa])
-        );
+        let message = Drisl::decode(&crafted, &mut pos)
+            .expect_err("a 4 GiB byte string is not there to be read")
+            .to_string();
+        assert!(message.contains("truncated"), "unexpected: {message}");
+
+        // The same width holding a value that does not need it is refused as
+        // non-minimal, before any attempt to read a body.
+        let mut narrow = vec![0x5b];
+        narrow.extend(1u64.to_be_bytes());
+        narrow.push(0xaa);
+        let mut pos = 0;
+        let message = Drisl::decode(&narrow, &mut pos)
+            .expect_err("an 8-byte head holding 1 is not minimal")
+            .to_string();
+        assert!(message.contains("minimally"), "unexpected: {message}");
 
         // A cid link whose length takes a width the form does not allow.
         let mut wide = vec![0xd8, 0x2a, 0x5a];
