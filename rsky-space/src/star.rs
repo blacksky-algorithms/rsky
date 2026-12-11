@@ -750,6 +750,69 @@ mod tests {
         .is_err());
     }
 
+    /// A cid link's contents are not validated, deliberately, because the
+    /// reference does not validate them either.
+    ///
+    /// `dasl-testing`'s `cid.json` marks all of these `invalid_in`, and we
+    /// accept six of them: a CIDv0, an empty cid, a 31- and a 33-byte
+    /// digest, the dag-pb codec, and a SHA-1 hash. By DASL's CID profile
+    /// that is wrong. By the reference's behaviour it is right, and the
+    /// reference is what we exchange archives with.
+    ///
+    /// The trail, because it is not obvious and the doc comment is
+    /// misleading. `lex-cbor`'s tag-42 handler calls `decodeCid(cidBytes)`
+    /// with no options; `decodeCid` -> `asCid` -> `isCid` -> `checkCid`,
+    /// whose first arm is `case undefined: return true`. No check runs.
+    /// `decodeCid`'s own doc says it "throws if the input do not represent a
+    /// valid DASL Cid" -- true only when a `flavor` is passed, which the
+    /// CBOR path does not do. The strict predicate `isDaslCid` (version 1,
+    /// raw or dag-cbor, SHA-256, 32-byte digest) exists and is never reached
+    /// from here.
+    ///
+    /// So this test exists to fail if someone tightens the cid path. Doing
+    /// so looks like an improvement, DASL's suite argues for it, and
+    /// `isDaslCid` reads like the intended rule -- and it would make us
+    /// refuse links the reference emits and accepts. If the tightening is
+    /// wanted, it belongs upstream in the reference first, and this test is
+    /// where to record that it moved.
+    #[test]
+    fn a_cid_link_is_taken_as_the_reference_takes_it() {
+        // Accepted here and by the reference, refused by DASL's profile.
+        for (hex_s, note) in [
+            (
+                "d82a582300122022ad631c69ee983095b5b8acd029ff94aff1dc6c48837878589a92b90dfea317",
+                "a CIDv0",
+            ),
+            (
+                "d82a58250001701220e9822efc7c48027a5429fdbd988d02b2b8e4eaee8f62c32bd1021dcf922e05de",
+                "the dag-pb codec",
+            ),
+            (
+                "d82a58190001551114f572d396fae9206628714fb2ce00f72e94f2258f",
+                "a SHA-1 hash",
+            ),
+        ] {
+            let bytes = hex::decode(hex_s).expect("the fixture's hex decodes");
+            let mut pos = 0;
+            assert!(
+                matches!(Drisl::decode(&bytes, &mut pos), Ok(Drisl::Link(_))),
+                "{note} was refused; the reference accepts it, so this now diverges"
+            );
+        }
+
+        // What we do refuse is the framing around the cid, which the
+        // reference refuses too: the leading 0x00 the tag requires.
+        let no_prefix = hex::decode(
+            "d82a5824015512205891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+        )
+        .expect("hex");
+        let mut pos = 0;
+        assert!(
+            Drisl::decode(&no_prefix, &mut pos).is_err(),
+            "a cid link without the identity prefix must be refused"
+        );
+    }
+
     /// Everything `hyphacoop/dasl-testing` says a DAG-CBOR decoder must
     /// refuse, refused here. No bug -- all twenty already were.
     ///
