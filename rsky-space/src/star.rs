@@ -730,8 +730,8 @@ mod tests {
         .is_err());
     }
 
-    /// A key or value whose declared length is over the archive limit is
-    /// refused before the bytes are reached.
+    /// Declared lengths over the archive limit, and a framed archive that
+    /// stops before its end byte.
     ///
     /// The limits exist so a hostile archive cannot make this decoder
     /// allocate on a declared length it never has to supply -- the check has
@@ -775,6 +775,19 @@ mod tests {
             .expect_err("an oversized value must be refused")
             .to_string();
         assert!(message.contains("value over"), "unexpected: {message}");
+
+        // A framed archive that simply stops: the pair marker commits it to
+        // the framed form, so running out of bytes is a truncation rather
+        // than an end. Without this the last pair of a cut-off transfer
+        // would read as a whole archive.
+        let mut truncated = archive.clone();
+        varint(1, &mut truncated);
+        truncated.push(b'k');
+        varint(0, &mut truncated);
+        let message = decode_star(&truncated)
+            .expect_err("a framed archive with no end byte must be refused")
+            .to_string();
+        assert!(message.contains("no end byte"), "unexpected: {message}");
     }
 
     /// The accessors answer None off their own variant, and the two
