@@ -254,6 +254,7 @@ jobs:
     if: |
       contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-pds') ||
       contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-oauth') ||
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-oauth-client') ||
       contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-space') ||
       contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-space-host') ||
       contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-daemon')
@@ -278,11 +279,11 @@ jobs:
       - name: Run the PDS crates' tests under coverage
         run: >-
           cargo llvm-cov --no-report --no-fail-fast
-          -p rsky-pds -p rsky-oauth -p rsky-space -p rsky-space-host -p rsky-daemon
+          -p rsky-pds -p rsky-oauth -p rsky-oauth-client -p rsky-space -p rsky-space-host -p rsky-daemon
       - name: Enforce the crate-wide line floor
         run: >-
           cargo llvm-cov report --fail-under-lines 90
-          -p rsky-pds -p rsky-oauth -p rsky-space -p rsky-space-host -p rsky-daemon
+          -p rsky-pds -p rsky-oauth -p rsky-oauth-client -p rsky-space -p rsky-space-host -p rsky-daemon
       # Every rsky-pds / rsky-oauth line the push added or rewrote must be covered.
       - name: Gate changed lines at 100% coverage
         env:

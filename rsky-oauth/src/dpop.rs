@@ -261,7 +261,7 @@ impl DpopManager {
         };
         let request_url = Url::parse(request.uri)
             .map_err(|_| OAuthError::InvalidRequest("invalid request URI".to_string()))?;
-        if parse_htu(htu)? != normalize_url(&request_url) {
+        if parse_htu(htu)? != normalize_htu(&request_url) {
             return Err(OAuthError::InvalidDpopProof(
                 "DPoP \"htu\" mismatch".to_string(),
             ));
@@ -330,9 +330,9 @@ fn extract_proof<'a>(headers: &'a [&'a str]) -> Result<Option<&'a str>, OAuthErr
     }
 }
 
-/// RFC 9449 section 4.3 syntax normalization: scheme + host (+ explicit
+/// RFC 9449 section 4.2/4.3 `htu` syntax normalization: scheme + host (+ explicit
 /// non-default port) + path, no query or fragment.
-fn normalize_url(url: &Url) -> String {
+pub fn normalize_htu(url: &Url) -> String {
     format!("{}{}", url.origin().ascii_serialization(), url.path())
 }
 
@@ -349,7 +349,7 @@ fn parse_htu(htu: &str) -> Result<String, OAuthError> {
             "DPoP \"htu\" must be http or https".to_string(),
         ));
     }
-    Ok(normalize_url(&url))
+    Ok(normalize_htu(&url))
 }
 
 #[cfg(test)]

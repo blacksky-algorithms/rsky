@@ -51,10 +51,19 @@ impl EcCurve {
 
 /// The key an authorization server signs its access tokens with: a private
 /// EC key, or a shared secret for HMAC-SHA256 (the reference PDS's scheme).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SigningKey {
     Ec(Jwk),
     Symmetric(Vec<u8>),
+}
+
+impl std::fmt::Debug for SigningKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ec(jwk) => f.debug_tuple("SigningKey::Ec").field(jwk).finish(),
+            Self::Symmetric(_) => f.write_str("SigningKey::Symmetric([REDACTED])"),
+        }
+    }
 }
 
 impl SigningKey {
@@ -88,7 +97,7 @@ impl SigningKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Jwk {
     pub kty: String,
     pub crv: String,
@@ -102,6 +111,21 @@ pub struct Jwk {
     pub alg: Option<String>,
     #[serde(rename = "use", default, skip_serializing_if = "Option::is_none")]
     pub r#use: Option<String>,
+}
+
+impl std::fmt::Debug for Jwk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Jwk")
+            .field("kty", &self.kty)
+            .field("crv", &self.crv)
+            .field("x", &self.x)
+            .field("y", &self.y)
+            .field("d", &self.d.as_ref().map(|_| "[REDACTED]"))
+            .field("kid", &self.kid)
+            .field("alg", &self.alg)
+            .field("use", &self.r#use)
+            .finish()
+    }
 }
 
 impl Jwk {
@@ -408,5 +432,29 @@ mod tests {
         let secret = SigningKey::Symmetric(b"secret".to_vec());
         assert!(secret.public_jwks().keys.is_empty());
         assert_eq!(secret.alg().unwrap(), "HS256");
+    }
+
+    #[test]
+    fn debug_redacts_private_key_material() {
+        let jwk = Jwk::from_private_key_bytes(EcCurve::P256, &[0x42u8; 32]).unwrap();
+        let raw_d = jwk.d.clone().unwrap();
+        let jwk_dbg = format!("{jwk:?}");
+        assert!(!jwk_dbg.contains(&raw_d));
+        assert!(jwk_dbg.contains("[REDACTED]"));
+
+        let pub_dbg = format!("{:?}", jwk.to_public());
+        assert!(pub_dbg.contains("d: None"));
+
+        let ec_dbg = format!("{:?}", SigningKey::Ec(jwk));
+        assert!(!ec_dbg.contains(&raw_d));
+        assert!(ec_dbg.contains("[REDACTED]"));
+
+        let sym_dbg = format!(
+            "{:?}",
+            SigningKey::Symmetric(b"super-secret-bytes".to_vec())
+        );
+        assert!(!sym_dbg.contains("super-secret-bytes"));
+        assert!(!sym_dbg.contains("115"));
+        assert_eq!(sym_dbg, "SigningKey::Symmetric([REDACTED])");
     }
 }

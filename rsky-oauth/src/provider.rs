@@ -1276,58 +1276,70 @@ impl OAuthProvider {
     /// RFC 8414 authorization server metadata document.
     pub fn authorization_server_metadata(&self) -> Value {
         let issuer = &self.issuer;
-        json!({
-            "issuer": issuer,
-            "scopes_supported": [
-                SCOPE_ATPROTO,
-                SCOPE_TRANSITION_EMAIL,
-                SCOPE_TRANSITION_GENERIC,
-                SCOPE_TRANSITION_CHAT_BSKY,
+        let metadata = AuthorizationServerMetadata {
+            issuer: issuer.clone(),
+            scopes_supported: vec![
+                SCOPE_ATPROTO.to_string(),
+                SCOPE_TRANSITION_EMAIL.to_string(),
+                SCOPE_TRANSITION_GENERIC.to_string(),
+                SCOPE_TRANSITION_CHAT_BSKY.to_string(),
             ],
-            "subject_types_supported": ["public"],
-            "response_types_supported": [RESPONSE_TYPE_CODE],
-            "response_modes_supported": ["query", "fragment"],
-            "grant_types_supported": [GRANT_AUTHORIZATION_CODE, GRANT_REFRESH_TOKEN],
-            "code_challenge_methods_supported": [CODE_CHALLENGE_METHOD_S256],
-            "ui_locales_supported": ["en-US"],
-            "display_values_supported": ["page", "popup", "touch"],
-            "prompt_values_supported": [
-                "none",
-                "login",
-                "consent",
-                "select_account",
-                "create",
+            subject_types_supported: Some(vec!["public".to_string()]),
+            response_types_supported: vec![RESPONSE_TYPE_CODE.to_string()],
+            response_modes_supported: Some(vec!["query".to_string(), "fragment".to_string()]),
+            grant_types_supported: vec![
+                GRANT_AUTHORIZATION_CODE.to_string(),
+                GRANT_REFRESH_TOKEN.to_string(),
             ],
-            "authorization_response_iss_parameter_supported": true,
-            "request_parameter_supported": false,
-            "request_uri_parameter_supported": true,
-            "require_request_uri_registration": true,
-            "jwks_uri": format!("{issuer}/oauth/jwks"),
-            "authorization_endpoint": format!("{issuer}/oauth/authorize"),
-            "token_endpoint": format!("{issuer}/oauth/token"),
-            "token_endpoint_auth_methods_supported": [
-                AUTH_METHOD_NONE,
-                AUTH_METHOD_PRIVATE_KEY_JWT,
+            code_challenge_methods_supported: vec![CODE_CHALLENGE_METHOD_S256.to_string()],
+            ui_locales_supported: Some(vec!["en-US".to_string()]),
+            display_values_supported: Some(vec![
+                "page".to_string(),
+                "popup".to_string(),
+                "touch".to_string(),
+            ]),
+            prompt_values_supported: Some(vec![
+                "none".to_string(),
+                "login".to_string(),
+                "consent".to_string(),
+                "select_account".to_string(),
+                "create".to_string(),
+            ]),
+            authorization_response_iss_parameter_supported: true,
+            request_parameter_supported: Some(false),
+            request_uri_parameter_supported: Some(true),
+            require_request_uri_registration: Some(true),
+            jwks_uri: Some(format!("{issuer}/oauth/jwks")),
+            authorization_endpoint: format!("{issuer}/oauth/authorize"),
+            token_endpoint: format!("{issuer}/oauth/token"),
+            token_endpoint_auth_methods_supported: vec![
+                AUTH_METHOD_NONE.to_string(),
+                AUTH_METHOD_PRIVATE_KEY_JWT.to_string(),
             ],
-            "token_endpoint_auth_signing_alg_values_supported": ["ES256", "ES256K"],
-            "revocation_endpoint": format!("{issuer}/oauth/revoke"),
-            "pushed_authorization_request_endpoint": format!("{issuer}/oauth/par"),
-            "require_pushed_authorization_requests": true,
-            "dpop_signing_alg_values_supported": ["ES256", "ES256K"],
-            "client_id_metadata_document_supported": true,
-            "protected_resources": [issuer],
-        })
+            token_endpoint_auth_signing_alg_values_supported: vec![
+                "ES256".to_string(),
+                "ES256K".to_string(),
+            ],
+            revocation_endpoint: Some(format!("{issuer}/oauth/revoke")),
+            pushed_authorization_request_endpoint: format!("{issuer}/oauth/par"),
+            require_pushed_authorization_requests: true,
+            dpop_signing_alg_values_supported: vec!["ES256".to_string(), "ES256K".to_string()],
+            client_id_metadata_document_supported: true,
+            protected_resources: Some(vec![issuer.clone()]),
+        };
+        serde_json::to_value(metadata).expect("authorization server metadata serializes")
     }
 
     /// RFC 9728 protected resource metadata document.
     pub fn protected_resource_metadata(&self) -> Value {
-        json!({
-            "resource": self.issuer,
-            "authorization_servers": [self.issuer],
-            "scopes_supported": [],
-            "bearer_methods_supported": ["header"],
-            "resource_documentation": "https://atproto.com",
-        })
+        let metadata = ProtectedResourceMetadata {
+            resource: self.issuer.clone(),
+            authorization_servers: vec![self.issuer.clone()],
+            scopes_supported: Some(vec![]),
+            bearer_methods_supported: Some(vec!["header".to_string()]),
+            resource_documentation: Some("https://atproto.com".to_string()),
+        };
+        serde_json::to_value(metadata).expect("protected resource metadata serializes")
     }
 }
 
@@ -3508,6 +3520,13 @@ mod tests {
         let resource = setup.provider.protected_resource_metadata();
         assert_eq!(resource["resource"], ISSUER);
         assert_eq!(resource["authorization_servers"], json!([ISSUER]));
+
+        let typed_as: AuthorizationServerMetadata = serde_json::from_value(metadata).unwrap();
+        assert_eq!(typed_as.issuer, ISSUER);
+        assert_eq!(typed_as.protected_resources, Some(vec![ISSUER.to_string()]));
+        let typed_prm: ProtectedResourceMetadata = serde_json::from_value(resource).unwrap();
+        assert_eq!(typed_prm.resource, ISSUER);
+        assert_eq!(typed_prm.authorization_servers, vec![ISSUER.to_string()]);
 
         let jwks = setup.provider.jwks();
         assert_eq!(jwks.keys.len(), 1);

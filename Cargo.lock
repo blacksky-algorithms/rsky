@@ -8422,7 +8422,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-oauth"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -8431,6 +8431,27 @@ dependencies = [
  "p256 0.13.2",
  "rsky-crypto",
  "secp256k1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.16",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "rsky-oauth-client"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "reqwest 0.12.23",
+ "rsky-crypto",
+ "rsky-identity",
+ "rsky-oauth",
+ "rsky-syntax",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -8615,7 +8636,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-repo"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -8735,7 +8756,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-syntax"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
