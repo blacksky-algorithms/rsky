@@ -571,6 +571,55 @@ mod tests {
 
     /// The user is decided before the app: a user the policy does not admit
     /// is refused as one, and so learns nothing of the space's `allowedApps`.
+    /// A valid attestation a space did not ask for does not spoil the
+    /// request.
+    ///
+    /// `cred.extra-assertion-not-rejected`, a `must` the conformance suite
+    /// catalogues and does not run against us: "getSpaceCredential with a
+    /// valid but unneeded client attestation still issues a credential."
+    ///
+    /// The policy here has no `allowed_apps`, so the app axis admits everyone
+    /// and the attestation is surplus. A host that treated anything it did
+    /// not need as something to refuse would break every client that attests
+    /// by habit rather than by configuration -- and an attestation is exactly
+    /// the kind of thing a client library attaches once and then sends
+    /// everywhere.
+    ///
+    /// Tested here rather than through `getSpaceCredential` over HTTP for a
+    /// specific reason: `verify_client_attestation` requires `client_id` to
+    /// start with `https://`, with no exemption for a loopback address, so a
+    /// local mock cannot stand in for the client's metadata host. Relaxing
+    /// that check to let a test reach the route would be trading a real
+    /// defence for coverage. `Authority::get_space_credential` takes the
+    /// fetcher as a parameter, so the behaviour is reachable one layer down
+    /// with the whole attestation path exercised.
+    #[tokio::test]
+    async fn an_unneeded_but_valid_attestation_still_mints() {
+        let auth = authority();
+        // No allowed_apps: nothing about this space asks for an attestation.
+        let policy = member_policy(&["did:plc:member"]);
+        let (delegation, user_key) = user_delegation(&auth, "did:plc:member", 1000);
+        let attestation = attestation_jwt(&auth, 1000);
+
+        let res = auth
+            .get_space_credential(
+                Some(&delegation),
+                Some(&attestation),
+                &policy,
+                &FixedKey(user_key),
+                &InlineJwksFetcher,
+                &InMemoryJtiStore::default(),
+                1000,
+                "jti".into(),
+                &Confirmation::jkt("test-jkt"),
+            )
+            .await;
+        assert!(
+            res.is_ok(),
+            "a valid attestation the space did not require was refused: {res:?}"
+        );
+    }
+
     #[tokio::test]
     async fn allowlist_refuses_a_non_member_as_a_user_first() {
         let auth = authority();
