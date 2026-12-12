@@ -340,6 +340,18 @@ pub struct ActorStore {
     inflight: Arc<Mutex<HashMap<String, usize>>>,
     /// DIDs whose deletion is in progress; no write is admitted for them.
     tombstones: crate::lifecycle::Tombstones,
+    /// Handed to each space store, for the notices it must deliver reliably.
+    notice_outbox: Option<crate::notice_outbox::NoticeOutbox>,
+}
+
+/// One actor's space tables, held for a write. The guards are released with
+/// it, so the actor's locks are held for exactly as long as the caller keeps
+/// this.
+pub struct SpaceTransaction {
+    pub space: SpaceStore,
+    _inflight: InflightGuard,
+    _file_lock: Option<FileLock>,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
 /// What identity work holds for its actor while it runs: the in-flight count
@@ -429,7 +441,19 @@ impl ActorStore {
             lock_dir: None,
             read_only: false,
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            notice_outbox: None,
         }
+    }
+    pub fn with_notice_outbox(mut self, outbox: crate::notice_outbox::NoticeOutbox) -> Self {
+        self.notice_outbox = Some(outbox);
+        self
+    }
+    /// The same stores, with no outbox to hand them. The outbox itself holds
+    /// one of these, to drop a registration it gave up on; without this the
+    /// two would hold each other.
+    pub fn without_notice_outbox(mut self) -> Self {
+        self.notice_outbox = None;
+        self
     }
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
@@ -717,14 +741,19 @@ impl ActorStore {
     ) -> Result<ActorStoreReader> {
         let db = self.open_db(&did, OpenMode::Read).await?;
         let key_location = self.get_location(&did)?.key_location;
-        Ok(ActorStoreReader::new(
+        Ok(self.with_space_outbox(ActorStoreReader::new(
             did,
             db,
             blobstore,
             self.background_queue.clone(),
             key_location,
             self.coexistence,
-        ))
+        )))
+    }
+
+    fn with_space_outbox(&self, mut reader: ActorStoreReader) -> ActorStoreReader {
+        reader.space = reader.space.with_outbox(self.notice_outbox.clone());
+        reader
     }
 
     pub async fn transact(
@@ -774,19 +803,44 @@ impl ActorStore {
         crate::lifecycle::assert_not_deleting(&self.tombstones, &did)?;
         let db = self.open_db(&did, OpenMode::Write).await?;
         let key_location = self.get_location(&did)?.key_location;
-        let reader = ActorStoreReader::new(
+        let reader = self.with_space_outbox(ActorStoreReader::new(
             did,
             db,
             blobstore,
             self.background_queue.clone(),
             key_location,
             self.coexistence,
-        );
+        ));
         let keypair = reader.keypair().await?;
         Ok(ActorStoreTransactor {
             reader,
             keypair,
             lifecycle: self.lifecycle.clone(),
+            _inflight: inflight,
+            _file_lock: file_lock,
+            _guard: guard,
+        })
+    }
+
+    /// Holds one actor's space tables for a write, under the same admission,
+    /// lifecycle and lock checks as any other write, but without opening a
+    /// blobstore or loading the signing key. The host-wide notice outbox
+    /// writes through this when it drops a registration whose expiry notice
+    /// it gave up on: it has no blob to reach and no commit to sign.
+    pub async fn transact_space(&self, did: &str) -> Result<SpaceTransaction> {
+        self.admission.admit_mutation(did)?;
+        crate::lifecycle::assert_not_deleting(&self.tombstones, did)?;
+        let inflight = InflightGuard::new(did, &self.inflight);
+        let guard = self.did_lock(did).lock_owned().await;
+        let file_lock = match &self.lock_dir {
+            Some(lock_dir) => Some(lock_dir.shared(did).await?),
+            None => None,
+        };
+        self.admission.admit_mutation(did)?;
+        crate::lifecycle::assert_not_deleting(&self.tombstones, did)?;
+        let db = self.open_db(did, OpenMode::Write).await?;
+        Ok(SpaceTransaction {
+            space: SpaceStore::new(did.to_string(), db),
             _inflight: inflight,
             _file_lock: file_lock,
             _guard: guard,
@@ -930,6 +984,30 @@ impl ActorStore {
         let key_location = key_location.unwrap_or_else(|| self.reserved_key_dir.join(&key_did));
         tokio::fs::create_dir_all(&self.reserved_key_dir).await?;
         tokio::fs::write(&key_location, secret_key.secret_bytes()).await?;
+        Ok(key_did)
+    }
+
+    /// `reserveKemKey`: a P-256 key kept beside the signing-key reservations,
+    /// under `{did}.kem` when a DID is given (so asking again answers the
+    /// same key) or else under the key's own did:key. Answers its did:key.
+    pub async fn reserve_kem_key(&self, did: Option<&str>) -> Result<String> {
+        let location = match did {
+            Some(did) => {
+                assert_safe_path_part(did)?;
+                let location = self.reserved_key_dir.join(format!("{did}.kem"));
+                if let Some(key) = read_kem_key(&location).await? {
+                    return crate::kem::kem_did_key(&key);
+                }
+                Some(location)
+            }
+            None => None,
+        };
+        // Bound first: a `thread_rng` temporary held across an await would make the future `!Send`.
+        let key = p256::SecretKey::random(&mut rand::thread_rng());
+        let key_did = crate::kem::kem_did_key(&key)?;
+        let location = location.unwrap_or_else(|| self.reserved_key_dir.join(&key_did));
+        tokio::fs::create_dir_all(&self.reserved_key_dir).await?;
+        atomic_write_key(&location, &key.to_bytes()).await?;
         Ok(key_did)
     }
 

@@ -205,6 +205,28 @@ fn verify_lexicon_commit(commit: &Value, did_key: &str, space_uri: &str, author:
     .expect("served commit must verify");
 }
 
+/// A served commit in the unsigned shape (2026-10-22 spaces alpha): the five
+/// commit fields, `data` a 32-byte digest, and no signature material -- the
+/// MAC header is what vouches for it.
+fn check_space_commit(commit: &Value, space_uri: &str, author: &str) {
+    use base64::engine::general_purpose::STANDARD_NO_PAD;
+    use base64::Engine;
+    assert_eq!(commit["ver"], 1, "{commit}");
+    assert_eq!(commit["repo"], author, "{commit}");
+    assert_eq!(commit["space"], space_uri, "{commit}");
+    assert!(!commit["rev"].as_str().unwrap().is_empty(), "{commit}");
+    let data = STANDARD_NO_PAD
+        .decode(commit["data"]["$bytes"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(data.len(), 32);
+    for signed_only in ["sig", "ikm", "mac", "hash"] {
+        assert!(
+            commit.get(signed_only).is_none(),
+            "{signed_only} in {commit}"
+        );
+    }
+}
+
 struct Setup {
     _dir: TempDir,
     client: Client,
@@ -220,9 +242,9 @@ async fn setup() -> Setup {
     let member_token = create_active_account(&client, MEMBER_DID, "spcmember").await;
     let (status, body) = post_json(
         &client,
-        "/xrpc/com.atproto.simplespace.createSpace",
+        "/xrpc/com.atproto.space.createSpace",
         &author_token,
-        json!({"type": SPACE_TYPE, "skey": "main"}),
+        json!({"spaceType": SPACE_TYPE, "skey": "main", "policy": {"$type": "com.atproto.memberspace.policy"}}),
     )
     .await;
     assert_eq!(status, Status::Ok, "{body}");
@@ -230,9 +252,9 @@ async fn setup() -> Setup {
     assert_eq!(space, format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/main"));
     let (status, _) = post_json(
         &client,
-        "/xrpc/com.atproto.simplespace.addMember",
+        "/xrpc/com.atproto.memberspace.putMember",
         &author_token,
-        json!({"space": space, "did": MEMBER_DID}),
+        json!({"space": space, "did": MEMBER_DID, "read": true, "write": true}),
     )
     .await;
     assert_eq!(status, Status::Ok);
@@ -290,28 +312,28 @@ async fn create_post(setup: &Setup, rkey: &str, text: &str) -> Value {
 }
 
 #[tokio::test]
-async fn simplespace_management() {
+async fn memberspace_management() {
     let s = setup().await;
 
     // duplicate creation is rejected
     let (status, body) = post_json(
         &s.client,
-        "/xrpc/com.atproto.simplespace.createSpace",
+        "/xrpc/com.atproto.space.createSpace",
         &s.author_token,
-        json!({"type": SPACE_TYPE, "skey": "main"}),
+        json!({"spaceType": SPACE_TYPE, "skey": "main", "policy": {"$type": "com.atproto.memberspace.policy"}}),
     )
     .await;
     assert_eq!(status, Status::BadRequest);
-    assert_eq!(body["error"], "SpaceExists");
+    assert_eq!(body["error"], "SpaceAlreadyExists");
 
     // invalid space type / skey are rejected
     for bad in [
-        json!({"type": "notannsid"}),
-        json!({"type": SPACE_TYPE, "skey": "bad/key"}),
+        json!({"spaceType": "notannsid"}),
+        json!({"spaceType": SPACE_TYPE, "skey": "bad/key"}),
     ] {
         let (status, _) = post_json(
             &s.client,
-            "/xrpc/com.atproto.simplespace.createSpace",
+            "/xrpc/com.atproto.space.createSpace",
             &s.author_token,
             bad,
         )
@@ -319,12 +341,24 @@ async fn simplespace_management() {
         assert_eq!(status, Status::BadRequest);
     }
 
-    // omitted skey defaults to a TID
+    // a body that does not parse is the caller's error, not a 500
     let (status, body) = post_json(
         &s.client,
-        "/xrpc/com.atproto.simplespace.createSpace",
+        "/xrpc/com.atproto.space.createSpace",
         &s.author_token,
-        json!({"type": "com.example.other"}),
+        json!({"policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRequest");
+
+    // omitted skey defaults to a TID; `type`, the name before `spaceType`,
+    // is still accepted
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"type": "com.example.other", "policy": {"$type": "com.atproto.memberspace.policy"}}),
     )
     .await;
     assert_eq!(status, Status::Ok);
@@ -336,18 +370,18 @@ async fn simplespace_management() {
     // non-authority cannot manage
     let (status, _) = post_json(
         &s.client,
-        "/xrpc/com.atproto.simplespace.addMember",
+        "/xrpc/com.atproto.memberspace.putMember",
         &s.member_token,
-        json!({"space": s.space, "did": MEMBER_DID}),
+        json!({"space": s.space, "did": MEMBER_DID, "read": true, "write": true}),
     )
     .await;
     assert_ne!(status, Status::Ok);
     // invalid member did
     let (status, _) = post_json(
         &s.client,
-        "/xrpc/com.atproto.simplespace.addMember",
+        "/xrpc/com.atproto.memberspace.putMember",
         &s.author_token,
-        json!({"space": s.space, "did": "not-a-did"}),
+        json!({"space": s.space, "did": "not-a-did", "read": true, "write": true}),
     )
     .await;
     assert_eq!(status, Status::BadRequest);
@@ -355,24 +389,23 @@ async fn simplespace_management() {
     let (status, body) = get_json(
         &s.client,
         &format!(
-            "/xrpc/com.atproto.simplespace.listMembers?space={}",
+            "/xrpc/com.atproto.memberspace.listMembers?space={}",
             s.space
         ),
         &s.author_token,
     )
     .await;
     assert_eq!(status, Status::Ok);
-    // The creator is seeded as the first member at create, so the list is
-    // the author plus the enrolled member, ordered by did.
+    // The authority is never on its own member list (2026-10-29 reference,
+    // upstream decision D6), so the list is the enrolled member alone.
     let members = body["members"].as_array().unwrap();
-    assert_eq!(members.len(), 2, "{body}");
-    let dids: Vec<&str> = members.iter().map(|m| m["did"].as_str().unwrap()).collect();
-    assert!(
-        dids.contains(&AUTHOR_DID) && dids.contains(&MEMBER_DID),
-        "{body}"
-    );
-    // The metadata clients render: when added, and at what rev.
+    assert_eq!(members.len(), 1, "{body}");
+    assert_eq!(members[0]["did"], MEMBER_DID);
+    // The spec-required read/write booleans, plus the metadata clients
+    // render: when added, and at what rev.
     for m in members {
+        assert_eq!(m["read"], true);
+        assert_eq!(m["write"], true);
         assert!(!m["memberRev"].as_str().unwrap().is_empty());
         assert!(!m["addedAt"].as_str().unwrap().is_empty());
     }
@@ -380,41 +413,40 @@ async fn simplespace_management() {
     // removeMember empties the list
     let (status, _) = post_json(
         &s.client,
-        "/xrpc/com.atproto.simplespace.removeMember",
+        "/xrpc/com.atproto.memberspace.removeMember",
         &s.author_token,
-        json!({"space": s.space, "did": MEMBER_DID}),
+        json!({"space": s.space, "did": MEMBER_DID, "read": true, "write": true}),
     )
     .await;
     assert_eq!(status, Status::Ok);
     let (_, body) = get_json(
         &s.client,
         &format!(
-            "/xrpc/com.atproto.simplespace.listMembers?space={}",
+            "/xrpc/com.atproto.memberspace.listMembers?space={}",
             s.space
         ),
         &s.author_token,
     )
     .await;
-    // removing the enrolled member leaves the seeded creator
+    // removing the enrolled member empties the list
     let members = body["members"].as_array().unwrap();
-    assert_eq!(members.len(), 1, "{body}");
-    assert_eq!(members[0]["did"], AUTHOR_DID);
+    assert!(members.is_empty(), "{body}");
 
     // managing-app policy requires a managingApp
     let (status, _) = post_json(
         &s.client,
-        "/xrpc/com.atproto.simplespace.updateSpace",
+        "/xrpc/com.atproto.space.updateSpace",
         &s.author_token,
-        json!({"space": s.space, "config": {"policy": "managing-app"}}),
+        json!({"space": s.space, "policy": {"$type": "com.atproto.managedspace.policy"}}),
     )
     .await;
     assert_eq!(status, Status::BadRequest);
     // a valid update round-trips through getSpace (checked in host tests)
     let (status, _) = post_json(
         &s.client,
-        "/xrpc/com.atproto.simplespace.updateSpace",
+        "/xrpc/com.atproto.space.updateSpace",
         &s.author_token,
-        json!({"space": s.space, "config": {"policy": "public"}}),
+        json!({"space": s.space, "policy": {"$type": "com.atproto.memberspace.policy", "publicRead": true, "publicWrite": true}}),
     )
     .await;
     assert_eq!(status, Status::Ok);
@@ -515,18 +547,17 @@ async fn credential_mint_flow() {
     assert_eq!(status, Status::BadRequest);
     assert_eq!(body["error"], "SpaceNotFound");
 
-    // allow-list app access requires an attestation
+    // allow-list app access requires an attestation: a member without one is
+    // refused on the app axis, 403 `AppNotAuthorized`, as upstream names it
     let (status, _) = post_json(
         &s.client,
-        "/xrpc/com.atproto.simplespace.updateSpace",
+        "/xrpc/com.atproto.space.updateSpace",
         &s.author_token,
         json!({
             "space": s.space,
-            "config": {
-                "appAccess": {
-                    "$type": "com.atproto.simplespace.defs#appAccessAllowList",
-                    "allowed": ["https://app.example.com/client-metadata.json"]
-                }
+            "policy": {
+                "$type": "com.atproto.memberspace.policy",
+                "allowedApps": ["https://app.example.com/client-metadata.json"]
             }
         }),
     )
@@ -549,8 +580,572 @@ async fn credential_mint_flow() {
         json!({ "space": s.space }),
     )
     .await;
+    assert_eq!(status, Status::Forbidden);
+    assert_eq!(body["error"], "AppNotAuthorized");
+}
+
+/// POST with no `Authorization` and no DPoP proof: the proposal's request.
+async fn post_unauthenticated(client: &Client, path: &str, body: Value) -> (Status, Value) {
+    let response = client
+        .post(path)
+        .header(ContentType::JSON)
+        .body(body.to_string())
+        .dispatch()
+        .await;
+    let status = response.status();
+    let body = response.into_json::<Value>().await.unwrap_or(Value::Null);
+    (status, body)
+}
+
+fn p256_did_key(seed: u8) -> String {
+    let signing_key = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+    let sec1 = signing_key
+        .verifying_key()
+        .to_encoded_point(false)
+        .as_bytes()
+        .to_vec();
+    rsky_crypto::did::format_did_key(rsky_crypto::constants::P256_JWT_ALG.to_string(), sec1)
+        .unwrap()
+}
+
+fn credential_claims(credential: &str) -> Value {
+    use base64::Engine;
+    let payload = credential.split('.').nth(1).unwrap();
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn fresh_delegation(s: &Setup) -> String {
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getDelegationToken?space={}",
+            s.space
+        ),
+        &s.member_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    body["token"].as_str().unwrap().to_string()
+}
+
+/// The 0016 beta's `authorizeSpaceSync` (proposal §Authorizing space sync):
+/// unauthenticated, everything in the body, it answers a credential bound to
+/// `credentialKey` and naming the space as the caller did, and the space's
+/// current `spaceRev`, omitted before its first update. The credential reads
+/// the space. A delegation token naming the space at:space/ is accepted; a
+/// deleted space is `SpaceDeleted` whatever the request carries.
+#[tokio::test]
+async fn authorize_space_sync_issues_a_credential_and_the_space_rev() {
+    let s = setup().await;
+    let path = "/xrpc/com.atproto.space.authorizeSpaceSync";
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let signing_key = p256::ecdsa::SigningKey::from_slice(&[0x41; 32]).unwrap();
+    let key = p256_did_key(0x41);
+    let beta_delegation = || async {
+        let (status, body) = get_json(
+            &s.client,
+            &format!("/xrpc/com.atproto.space.getDelegationToken?space={beta}"),
+            &s.member_token,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        let token = body["token"].as_str().unwrap().to_string();
+        assert_eq!(credential_claims(&token)["sub"], beta);
+        token
+    };
+
+    // Before the space's first update there is no spaceRev.
+    let (status, body) = post_unauthenticated(
+        &s.client,
+        path,
+        json!({"space": beta, "credentialKey": key, "delegationToken": beta_delegation().await}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert!(body.get("spaceRev").is_none(), "{body}");
+    let claims = credential_claims(body["credential"].as_str().unwrap());
+    assert_eq!(claims["sub"], beta);
+    assert_eq!(claims["iss"], AUTHOR_DID);
+    assert_eq!(claims["cnf"]["kid"], key);
+
+    // After a write, the space's revision.
+    create_post(&s, "3kauthorize", "authorized").await;
+    let (status, body) = post_unauthenticated(
+        &s.client,
+        path,
+        json!({"space": beta, "credentialKey": key, "delegationToken": beta_delegation().await}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let space_rev = body["spaceRev"].as_str().unwrap();
+    assert!(rsky_syntax::tid::is_valid_tid(space_rev), "{space_rev}");
+
+    // The credential reads the space.
+    let credential = body["credential"].as_str().unwrap();
+    let (status, body) = get_with_headers(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getRecord?space={beta}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kauthorize"
+        ),
+        signed_headers(credential, AUTHOR_DID, &signing_key),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["value"]["text"], "authorized");
+
+    // A deleted space is SpaceDeleted, even to a request with no token.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": "gone", "policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let gone = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/gone");
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": gone}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let (status, body) = post_unauthenticated(
+        &s.client,
+        path,
+        json!({"space": gone, "credentialKey": key}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "SpaceDeleted", "{body}");
+}
+
+#[tokio::test]
+async fn body_bound_credential_flow() {
+    let s = setup().await;
+    let path = "/xrpc/com.atproto.space.getSpaceCredential";
+
+    // The proposal's request: unauthenticated, everything in the body, and the
+    // credential bound to the named key as `cnf.kid`.
+    let key = p256_did_key(0x31);
+    let (status, body) = post_unauthenticated(
+        &s.client,
+        path,
+        json!({ "space": s.space, "credentialKey": key, "delegationToken": fresh_delegation(&s).await }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let claims = credential_claims(body["credential"].as_str().unwrap());
+    assert_eq!(claims["cnf"]["kid"], key);
+    assert!(claims["cnf"].get("jkt").is_none(), "{claims}");
+
+    // The proposal's prose names the field `credentialKid`.
+    let (status, body) = post_unauthenticated(
+        &s.client,
+        path,
+        json!({ "space": s.space, "credentialKid": key, "delegationToken": fresh_delegation(&s).await }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        credential_claims(body["credential"].as_str().unwrap())["cnf"]["kid"],
+        key
+    );
+
+    // A key that is not a P-256 did:key is refused before the delegation
+    // token is consumed, so the same token still works with a good key.
+    let delegation = fresh_delegation(&s).await;
+    let secp_key = encode_did_key(&actor_keypair(&s.client, MEMBER_DID).await.public_key());
+    for bad in [secp_key.as_str(), "not-a-did-key"] {
+        let (status, body) = post_unauthenticated(
+            &s.client,
+            path,
+            json!({ "space": s.space, "credentialKey": bad, "delegationToken": delegation }),
+        )
+        .await;
+        assert_eq!(status, Status::BadRequest, "{body}");
+        assert_eq!(body["error"], "InvalidRequest");
+    }
+    let (status, body) = post_unauthenticated(
+        &s.client,
+        path,
+        json!({ "space": s.space, "credentialKey": key, "delegationToken": delegation }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    // No key and no DPoP proof leaves nothing to bind to.
+    let (status, body) = post_unauthenticated(
+        &s.client,
+        path,
+        json!({ "space": s.space, "delegationToken": fresh_delegation(&s).await }),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert!(body["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("credentialKey"));
+}
+
+/// GET with the given headers and nothing else.
+async fn get_with_headers(
+    client: &Client,
+    path: &str,
+    headers: Vec<(&str, String)>,
+) -> (Status, Value) {
+    let mut request = client.get(path.to_string());
+    for (name, value) in headers {
+        request = request.header(Header::new(name.to_string(), value));
+    }
+    let response = request.dispatch().await;
+    let status = response.status();
+    let body = response.into_json::<Value>().await.unwrap_or(Value::Null);
+    (status, body)
+}
+
+fn signed_headers(
+    credential: &str,
+    audience: &str,
+    key: &p256::ecdsa::SigningKey,
+) -> Vec<(&'static str, String)> {
+    let headers = rsky_space::http_signature::sign_credential_use(credential, audience, key);
+    vec![
+        ("authorization", headers.authorization),
+        ("atproto-space-audience", headers.audience),
+        ("signature-input", headers.signature_input),
+        ("signature", headers.signature),
+    ]
+}
+
+/// Spec §Presenting a credential: the audience is "the audience DID derived
+/// from the request" — the repo's account when syncing a repo, the space
+/// authority when the request is against the space host. Replay against the
+/// same audience is allowed by design, so the audience must come from the
+/// route and never from something the caller supplies.
+///
+/// A member's repo host sees signatures audienced to that member. If a
+/// space-host route takes its audience from a `repo` query parameter it does
+/// not declare, that host can replay what it was sent to the authority by
+/// adding `?repo=<its own did>`.
+#[tokio::test]
+async fn a_space_host_route_will_not_take_its_audience_from_the_query() {
+    let s = setup().await;
+    create_post(&s, "3kreplay", "hello").await;
+    let key = p256::ecdsa::SigningKey::from_slice(&[0x33; 32]).unwrap();
+    let (status, body) = post_unauthenticated(
+        &s.client,
+        "/xrpc/com.atproto.space.getSpaceCredential",
+        json!({ "space": s.space, "credentialKey": p256_did_key(0x33), "delegationToken": fresh_delegation(&s).await }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let credential = body["credential"].as_str().unwrap().to_string();
+
+    // What a member's repo host legitimately receives: audienced to the member.
+    let captured = signed_headers(&credential, MEMBER_DID, &key);
+
+    // None of these routes takes a `repo`, so the authority is the only
+    // audience any of them can have. Replayed with `?repo=`, each must refuse.
+    for path in [
+        format!(
+            "/xrpc/com.atproto.space.listWriters?space={}&repo={MEMBER_DID}",
+            s.space
+        ),
+        format!(
+            "/xrpc/com.atproto.space.listRepos?space={}&repo={MEMBER_DID}",
+            s.space
+        ),
+        format!(
+            "/xrpc/com.atproto.space.getSpace?space={}&repo={MEMBER_DID}",
+            s.space
+        ),
+        format!(
+            "/xrpc/com.atproto.space.exportSpaceMeta?space={}&repo={MEMBER_DID}",
+            s.space
+        ),
+    ] {
+        let (status, body) = get_with_headers(&s.client, &path, captured.clone()).await;
+        assert_ne!(
+            status,
+            Status::Ok,
+            "{path} accepted a signature audienced to {MEMBER_DID}: {body}"
+        );
+    }
+
+    // registerNotify too, which the 12-07 review named beside the three GETs
+    // above and which this test did not reach. It is a POST carrying a body,
+    // so it exercises the same rule on a different shape of request: the
+    // guard asks whether the route's own definition declares `<repo>`, not
+    // what the query happens to carry, and that is independent of method.
+    let response = s
+        .client
+        .post(format!(
+            "/xrpc/com.atproto.space.registerNotify?repo={MEMBER_DID}"
+        ))
+        .header(ContentType::JSON)
+        .header(Header::new("authorization", captured[0].1.clone()))
+        .header(Header::new("atproto-space-audience", captured[1].1.clone()))
+        .header(Header::new("signature-input", captured[2].1.clone()))
+        .header(Header::new("signature", captured[3].1.clone()))
+        .body(json!({"space": s.space, "endpoint": "https://syncer.example.invalid"}).to_string())
+        .dispatch()
+        .await;
+    assert_ne!(
+        response.status(),
+        Status::Ok,
+        "registerNotify accepted a signature audienced to {MEMBER_DID}"
+    );
+
+    // The same routes still work when signed for the authority.
+    let path = format!("/xrpc/com.atproto.space.listRepos?space={}", s.space);
+    let (status, body) = get_with_headers(
+        &s.client,
+        &path,
+        signed_headers(&credential, AUTHOR_DID, &key),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+}
+
+#[tokio::test]
+async fn signed_credential_presentation() {
+    let s = setup().await;
+    create_post(&s, "3ksigned", "hello signed").await;
+    let key = p256::ecdsa::SigningKey::from_slice(&[0x31; 32]).unwrap();
+    let (status, body) = post_unauthenticated(
+        &s.client,
+        "/xrpc/com.atproto.space.getSpaceCredential",
+        json!({ "space": s.space, "credentialKey": p256_did_key(0x31), "delegationToken": fresh_delegation(&s).await }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let credential = body["credential"].as_str().unwrap().to_string();
+    let get_record = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3ksigned",
+        s.space
+    );
+    let list_repos = format!("/xrpc/com.atproto.space.listRepos?space={}", s.space);
+
+    // A repo read, signed for the repo's owner, and a space-host read, signed
+    // for the authority (the same DID here: the author owns the space).
+    let (status, body) = get_with_headers(
+        &s.client,
+        &get_record,
+        signed_headers(&credential, AUTHOR_DID, &key),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["value"]["text"], "hello signed");
+    let (status, body) = get_with_headers(
+        &s.client,
+        &list_repos,
+        signed_headers(&credential, AUTHOR_DID, &key),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    // A refused credential answers 400 InvalidToken, as rsky answers every
+    // credential that fails verification.
+    //
+    // The signature covers `Authorization` exactly as sent, scheme case
+    // included, so re-casing it after signing breaks the signature.
+    let mut lowered = signed_headers(&credential, AUTHOR_DID, &key);
+    lowered[0].1 = format!("atproto-space-credential {credential}");
+    let (status, body) = get_with_headers(&s.client, &get_record, lowered).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidToken");
+
+    // An audience other than this request's, a signature by another key, and
+    // no signature at all are each refused.
+    let other_key = p256::ecdsa::SigningKey::from_slice(&[0x32; 32]).unwrap();
+    for headers in [
+        signed_headers(&credential, MEMBER_DID, &key),
+        signed_headers(&credential, AUTHOR_DID, &other_key),
+        signed_headers(&credential, AUTHOR_DID, &key)
+            .into_iter()
+            .filter(|(name, _)| *name != "signature")
+            .collect(),
+    ] {
+        let (status, body) = get_with_headers(&s.client, &get_record, headers).await;
+        assert_eq!(status, Status::BadRequest, "{body}");
+        assert_eq!(body["error"], "InvalidToken");
+    }
+
+    // A cnf.kid credential is not accepted under the DPoP scheme.
+    let (status, body) = get_json(&s.client, &get_record, &credential).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidToken");
+
+    // A second Authorization, or a second audience, leaves open which one
+    // the signature covers.
+    for extra in [
+        (
+            "authorization",
+            format!("Atproto-Space-Credential {credential}"),
+        ),
+        ("atproto-space-audience", MEMBER_DID.to_string()),
+    ] {
+        let mut headers = signed_headers(&credential, AUTHOR_DID, &key);
+        headers.push((extra.0, extra.1));
+        let (status, _) = get_with_headers(&s.client, &get_record, headers).await;
+        assert_ne!(status, Status::Ok, "a second {}", extra.0);
+    }
+
+    // A credential bound to a DPoP key (cnf.jkt) is not accepted as a signed
+    // presentation.
+    let dpop_bound = mint_credential(&s).await;
+    let (status, body) = get_with_headers(
+        &s.client,
+        &get_record,
+        signed_headers(&dpop_bound, AUTHOR_DID, &key),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidToken");
+}
+
+/// The 0016 beta addresses a space as `at:space/{did}/{type}/{skey}`
+/// (proposal §Addressing). A space created through the alpha form is the
+/// same space under the beta form, and each caller gets URIs back in the form
+/// it used, so alpha clients keep working.
+#[tokio::test]
+async fn a_space_is_addressed_by_its_at_space_uri() {
+    let s = setup().await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.getSpace?space={beta}"),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["space"], beta);
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({
+            "space": beta,
+            "repo": AUTHOR_DID,
+            "collection": COLLECTION,
+            "rkey": "3kbeta",
+            "record": {"text": "written with the beta uri"}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        body["uri"],
+        format!("{beta}/{AUTHOR_DID}/{COLLECTION}/3kbeta")
+    );
+
+    // The record is in the same space, whichever form reads it, and getRecord
+    // answers its URI in the form the caller used.
+    for (space, prefix) in [(&beta, "at:space/"), (&s.space, "at://")] {
+        let (status, body) = get_json(
+            &s.client,
+            &format!(
+                "/xrpc/com.atproto.space.listRecords?space={space}&repo={AUTHOR_DID}&collection={COLLECTION}"
+            ),
+            &s.author_token,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        let records = body["records"].as_array().unwrap();
+        assert_eq!(records.len(), 1, "{body}");
+        assert_eq!(records[0]["value"]["text"], "written with the beta uri");
+
+        let (status, body) = get_json(
+            &s.client,
+            &format!(
+                "/xrpc/com.atproto.space.getRecord?space={space}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kbeta"
+            ),
+            &s.author_token,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        let uri = body["uri"].as_str().unwrap();
+        assert_eq!(uri, format!("{space}/{AUTHOR_DID}/{COLLECTION}/3kbeta"));
+        assert!(uri.starts_with(prefix), "{uri} answered to {space}");
+    }
+
+    // A handle is not a space authority.
+    let (status, _) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getSpace?space=at:space/spcauthor.test/{SPACE_TYPE}/main"
+        ),
+        &s.author_token,
+    )
+    .await;
     assert_eq!(status, Status::BadRequest);
-    assert_eq!(body["error"], "AttestationRequired");
+}
+
+/// putRecord and applyWrites answer record URIs in the form the caller used,
+/// like createRecord. createSpace is given no space URI, so it answers both:
+/// the alpha `uri`, for alpha clients, and the beta `space` the reference
+/// lexicon defines (`com.atproto.space.createSpace`, format `space-ref`).
+#[tokio::test]
+async fn writes_and_create_space_answer_the_beta_form() {
+    let s = setup().await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.putRecord",
+        &s.author_token,
+        json!({
+            "space": beta, "repo": AUTHOR_DID, "collection": COLLECTION,
+            "rkey": "3kbetaput", "record": {"text": "put"}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        body["uri"],
+        format!("{beta}/{AUTHOR_DID}/{COLLECTION}/3kbetaput")
+    );
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.applyWrites",
+        &s.author_token,
+        json!({
+            "space": beta, "repo": AUTHOR_DID,
+            "writes": [{"action": "create", "collection": COLLECTION,
+                        "rkey": "3kbetabatch", "value": {"text": "batch"}}]
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        body["results"][0]["uri"],
+        format!("{beta}/{AUTHOR_DID}/{COLLECTION}/3kbetabatch")
+    );
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": "second", "policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        body["uri"],
+        format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/second")
+    );
+    assert_eq!(
+        body["space"],
+        format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/second")
+    );
 }
 
 #[tokio::test]
@@ -578,7 +1173,10 @@ async fn record_write_and_read_flow() {
     )
     .await;
     assert_eq!(status, Status::Ok, "{body}");
-    assert_eq!(body["value"], json!({"text": "hello space"}));
+    assert_eq!(
+        body["value"],
+        json!({"$type": COLLECTION, "text": "hello space"})
+    );
     assert_eq!(body["cid"], first_cid);
 
     // wrong-cid param and missing records are not found
@@ -673,14 +1271,19 @@ async fn record_write_and_read_flow() {
     let ops = body["ops"].as_array().unwrap();
     assert_eq!(ops.len(), 3);
     assert_eq!(ops[0]["cid"], first_cid);
-    assert_eq!(ops[0]["value"], json!({"text": "hello space"}));
-    assert!(ops[0].get("prev").is_none());
+    assert_eq!(
+        ops[0]["value"],
+        json!({"$type": COLLECTION, "text": "hello space"})
+    );
+    assert!(ops[0]["prev"].is_null());
     // the deleted record's create is stale: no value inlined
     assert!(ops[1].get("value").is_none());
-    assert!(ops[2].get("cid").is_none());
+    assert!(ops[2]["cid"].is_null());
+    // The alpha form, so the alpha's signed commit; the beta form answers
+    // the unsigned one, which `check_space_commit` covers elsewhere.
     verify_lexicon_commit(&body["commit"], &author_key, &s.space, AUTHOR_DID);
 
-    // pagination: non-terminal pages omit the commit
+    // pagination: every page carries the commit (0016 beta)
     let (status, body) = get_json(
         &s.client,
         &format!(
@@ -691,7 +1294,7 @@ async fn record_write_and_read_flow() {
     )
     .await;
     assert_eq!(status, Status::Ok);
-    assert!(body.get("commit").is_none());
+    verify_lexicon_commit(&body["commit"], &author_key, &s.space, AUTHOR_DID);
     let cursor = body["cursor"].as_str().unwrap().to_string();
     let (status, body) = get_json(
         &s.client,
@@ -716,7 +1319,7 @@ async fn record_write_and_read_flow() {
     .await;
     assert_eq!(status, Status::BadRequest);
 
-    // getLatestCommit verifies
+    // getLatestCommit serves the unsigned commit
     let (status, body) = get_json(
         &s.client,
         &format!(
@@ -729,7 +1332,7 @@ async fn record_write_and_read_flow() {
     assert_eq!(status, Status::Ok);
     verify_lexicon_commit(&body["commit"], &author_key, &s.space, AUTHOR_DID);
 
-    // getRepoState is the same answer under the older name
+    // getRepoState, retired, still serves the signed commit for the same rev
     let (status, alias) = get_json(
         &s.client,
         &format!(
@@ -796,6 +1399,48 @@ async fn record_write_and_read_flow() {
     assert!(body["spaces"].as_array().unwrap().is_empty(), "{body}");
 }
 
+/// The lexicons give `getRepo` and `exportSpaceMeta` the encoding
+/// `application/vnd.dasl.star`, and the reference client refuses a response
+/// whose content type does not match what the lexicon declares
+/// (`lex-rpc/src/response.ts`). A live reference PDS 0.6.5 answers `getRepo`
+/// with it.
+#[tokio::test]
+async fn star_archives_are_served_as_the_lexicon_s_media_type() {
+    const STAR: &str = "application/vnd.dasl.star";
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kfirst", "hello space").await;
+
+    let path = format!(
+        "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
+        s.space
+    );
+    let mut request = s.client.get(&path);
+    for header in auth_headers(&s.client, "GET", &path, &credential) {
+        request = request.header(header);
+    }
+    let response = request.dispatch().await;
+    assert_eq!(response.status(), Status::Ok);
+    assert_eq!(
+        response.headers().get_one("content-type"),
+        Some(STAR),
+        "getRepo must answer the encoding its lexicon declares"
+    );
+
+    let path = format!("/xrpc/com.atproto.space.exportSpaceMeta?space={}", s.space);
+    let mut request = s.client.get(&path);
+    for header in auth_headers(&s.client, "GET", &path, &s.author_token) {
+        request = request.header(header);
+    }
+    let response = request.dispatch().await;
+    assert_eq!(response.status(), Status::Ok);
+    assert_eq!(
+        response.headers().get_one("content-type"),
+        Some(STAR),
+        "exportSpaceMeta must answer the encoding its lexicon declares"
+    );
+}
+
 #[tokio::test]
 async fn car_export_validates() {
     let s = setup().await;
@@ -808,7 +1453,11 @@ async fn car_export_validates() {
         "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
         s.space
     );
-    let mut request = s.client.get(&path);
+    // The CAR is served only to a client that asks for it; STAR is the default.
+    let mut request = s
+        .client
+        .get(&path)
+        .header(Header::new("accept", "application/vnd.ipld.car"));
     for header in auth_headers(&s.client, "GET", &path, &credential) {
         request = request.header(header);
     }
@@ -836,8 +1485,9 @@ async fn car_export_validates() {
     assert_eq!(records.len(), 2);
     assert_eq!(records[0].0, format!("{COLLECTION}/3kfirst"));
 
-    // a repo that does not exist in the space 404s
-    let (status, _) = get_json(
+    // A member who has not written has no repo in the space: `RepoNotFound`,
+    // the error the lexicon declares, which clients read as an empty repo.
+    let (status, body) = get_json(
         &s.client,
         &format!(
             "/xrpc/com.atproto.space.getRepo?space={}&repo={MEMBER_DID}",
@@ -846,7 +1496,327 @@ async fn car_export_validates() {
         &credential,
     )
     .await;
-    assert_ne!(status, Status::Ok);
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "RepoNotFound", "{body}");
+}
+
+#[tokio::test]
+async fn star_export_carries_the_commit_and_records() {
+    use rsky_space::star::{decode_star, Drisl};
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3ksecond", "more").await;
+    let last = create_post(&s, "3kfirst", "hello space").await;
+
+    let path = format!(
+        "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
+        s.space
+    );
+    let mut request = s.client.get(&path);
+    for header in auth_headers(&s.client, "GET", &path, &credential) {
+        request = request.header(header);
+    }
+    let response = request.dispatch().await;
+    assert_eq!(response.status(), Status::Ok);
+    assert_eq!(
+        response.headers().get_one("content-type"),
+        Some("application/vnd.dasl.star")
+    );
+    assert!(response
+        .headers()
+        .get_one("vary")
+        .unwrap_or_default()
+        .contains("Accept"));
+    let archive = decode_star(&response.into_bytes().await.unwrap()).unwrap();
+
+    // The metadata is the unsigned commit as of the last write.
+    let meta = &archive.metadata;
+    assert_eq!(
+        meta.get("$type"),
+        Some(&Drisl::Str("atproto-space-repo".to_string()))
+    );
+    assert_eq!(meta.get("ver"), Some(&Drisl::Int(1)));
+    assert_eq!(meta.get("repo"), Some(&Drisl::Str(AUTHOR_DID.to_string())));
+    assert_eq!(meta.get("space"), Some(&Drisl::Str(s.space.clone())));
+    assert_eq!(
+        meta.get("rev"),
+        Some(&Drisl::Str(
+            last["commit"]["rev"].as_str().unwrap().to_string()
+        ))
+    );
+    assert_eq!(
+        meta.get("data"),
+        Some(&Drisl::Bytes(
+            hex::decode(last["commit"]["hash"].as_str().unwrap()).unwrap()
+        ))
+    );
+
+    // Every record, in path order whatever order they were written in.
+    let keys: Vec<String> = archive.pairs.iter().map(|(key, _)| key.clone()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            format!("{COLLECTION}/3kfirst"),
+            format!("{COLLECTION}/3ksecond")
+        ]
+    );
+}
+
+/// The byte after a STAR archive's metadata: a framed archive's first
+/// marker, or an unframed one's first key length.
+fn byte_after_star_metadata(bytes: &[u8]) -> Option<u8> {
+    let (mut len, mut shift, mut pos) = (0usize, 0, 4);
+    loop {
+        let byte = *bytes.get(pos)?;
+        pos += 1;
+        len |= ((byte & 0x7f) as usize) << shift;
+        if byte & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    bytes.get(pos + len).copied()
+}
+
+/// getRepo given the space as at:space/ answers the 0016 beta's STAR: each
+/// pair framed by 0x01, the archive ended by 0x00, the space named at:space/
+/// (proposal §Repo serialization). Given the alpha form it answers as
+/// before, unframed with at:// metadata, so alpha syncers keep working.
+#[tokio::test]
+async fn get_repo_answers_the_beta_star_to_a_beta_request() {
+    use rsky_space::star::{decode_star, Drisl};
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kframed", "framed").await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+
+    for (space, framed) in [(beta, true), (s.space.clone(), false)] {
+        let path = format!("/xrpc/com.atproto.space.getRepo?space={space}&repo={AUTHOR_DID}");
+        let mut request = s.client.get(&path);
+        for header in auth_headers(&s.client, "GET", &path, &credential) {
+            request = request.header(header);
+        }
+        let response = request.dispatch().await;
+        assert_eq!(response.status(), Status::Ok, "{space}");
+        let bytes = response.into_bytes().await.unwrap();
+        assert_eq!(
+            byte_after_star_metadata(&bytes) == Some(0x01),
+            framed,
+            "{space}"
+        );
+        if framed {
+            assert_eq!(bytes.last(), Some(&0x00), "{space}");
+        }
+        let archive = decode_star(&bytes).unwrap();
+        assert_eq!(
+            archive.metadata.get("space"),
+            Some(&Drisl::Str(space.clone()))
+        );
+        let keys: Vec<String> = archive.pairs.iter().map(|(key, _)| key.clone()).collect();
+        assert_eq!(keys, vec![format!("{COLLECTION}/3kframed")], "{space}");
+    }
+}
+
+/// GET `path` with a credential and an `Accept-Signature` request, answering
+/// the status, the response's headers (lower-cased names) and its body.
+async fn get_with_accept_signature(
+    client: &Client,
+    path: &str,
+    credential: &str,
+    accept_signature: &str,
+) -> (Status, std::collections::HashMap<String, String>, Vec<u8>) {
+    let mut request = client.get(path.to_string()).header(Header::new(
+        "Accept-Signature",
+        accept_signature.to_string(),
+    ));
+    for header in auth_headers(client, "GET", path, credential) {
+        request = request.header(header);
+    }
+    let response = request.dispatch().await;
+    let status = response.status();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|header| {
+            (
+                header.name().as_str().to_ascii_lowercase(),
+                header.value().to_string(),
+            )
+        })
+        .collect();
+    (
+        status,
+        headers,
+        response.into_bytes().await.unwrap_or_default(),
+    )
+}
+
+/// A commit's fields from a response body's `commit`.
+fn commit_fields(commit: &Value) -> rsky_space::mac::CommitFields {
+    use base64::engine::general_purpose::STANDARD_NO_PAD;
+    use base64::Engine;
+    let data = STANDARD_NO_PAD
+        .decode(
+            commit["data"]["$bytes"]
+                .as_str()
+                .unwrap()
+                .trim_end_matches('='),
+        )
+        .unwrap();
+    rsky_space::mac::CommitFields {
+        ver: commit["ver"].as_i64().unwrap(),
+        repo: commit["repo"].as_str().unwrap().to_string(),
+        space: commit["space"].as_str().unwrap().to_string(),
+        rev: commit["rev"].as_str().unwrap().to_string(),
+        data: data.try_into().unwrap(),
+    }
+}
+
+/// The 0016 beta's response MACs (proposal §Requesting a MAC): a syncer
+/// encapsulates against the author's `#atproto_kem` key, asks with
+/// `Accept-Signature`, and gets the covered header and an `hmac-sha256`
+/// signature it verifies under its shared secret. getRecord answers the
+/// record profile; getLatestCommit, listRepoOps and getRepo the commit
+/// profile, the commit as the caller named the space. A request the host
+/// cannot fulfill is refused. (Atproto-Space-Want-Mac, the alpha's, is
+/// covered by the tests above.)
+#[tokio::test]
+async fn responses_carry_a_beta_mac_when_asked_with_accept_signature() {
+    use rsky_space::mac::{
+        format_mac_request, verify_commit_mac, verify_record_mac, MacProfile, ResponseHeaders,
+    };
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kmac", "mac me").await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let kem = s
+        .client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .ensure_kem_key(AUTHOR_DID)
+        .await
+        .unwrap();
+    let author_kem_key = rsky_pds::kem::kem_did_key(&kem).unwrap();
+    let headers_of = |h: &std::collections::HashMap<String, String>,
+                      covered: &str|
+     -> (Option<String>, Option<String>, Option<String>) {
+        (
+            h.get(covered).cloned(),
+            h.get("signature-input").cloned(),
+            h.get("signature").cloned(),
+        )
+    };
+
+    // getRecord: the record profile.
+    let sent = rsky_space::kem::encapsulate(&author_kem_key).unwrap();
+    let path = format!(
+        "/xrpc/com.atproto.space.getRecord?space={beta}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kmac"
+    );
+    let (status, headers, body) = get_with_accept_signature(
+        &s.client,
+        &path,
+        &credential,
+        &format_mac_request(MacProfile::Record, &sent.key_share),
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    assert!(
+        headers
+            .get("vary")
+            .is_some_and(|v| v.contains("Accept-Signature")),
+        "{headers:?}"
+    );
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let (covered, input, signature) = headers_of(&headers, "atproto-space-record");
+    verify_record_mac(
+        body["uri"].as_str().unwrap(),
+        body["cid"].as_str().unwrap(),
+        &sent.key_share,
+        &sent.shared_secret,
+        ResponseHeaders {
+            covered: covered.as_deref(),
+            signature_input: input.as_deref(),
+            signature: signature.as_deref(),
+        },
+    )
+    .unwrap();
+
+    // getLatestCommit and listRepoOps: the commit profile, over the commit in
+    // the body, named as the caller named the space.
+    for method in ["getLatestCommit", "listRepoOps"] {
+        let sent = rsky_space::kem::encapsulate(&author_kem_key).unwrap();
+        let path = format!("/xrpc/com.atproto.space.{method}?space={beta}&repo={AUTHOR_DID}");
+        let (status, headers, body) = get_with_accept_signature(
+            &s.client,
+            &path,
+            &credential,
+            &format_mac_request(MacProfile::Commit, &sent.key_share),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{method}");
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let commit = commit_fields(&body["commit"]);
+        assert_eq!(commit.space, beta, "{method}");
+        let (covered, input, signature) = headers_of(&headers, "atproto-space-commit");
+        verify_commit_mac(
+            &commit,
+            &sent.key_share,
+            &sent.shared_secret,
+            ResponseHeaders {
+                covered: covered.as_deref(),
+                signature_input: input.as_deref(),
+                signature: signature.as_deref(),
+            },
+        )
+        .unwrap_or_else(|error| panic!("{method}: {error}"));
+    }
+
+    // getRepo: the commit profile, over the archive's metadata.
+    let sent = rsky_space::kem::encapsulate(&author_kem_key).unwrap();
+    let path = format!("/xrpc/com.atproto.space.getRepo?space={beta}&repo={AUTHOR_DID}");
+    let (status, headers, bytes) = get_with_accept_signature(
+        &s.client,
+        &path,
+        &credential,
+        &format_mac_request(MacProfile::Commit, &sent.key_share),
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    let archive = rsky_space::star::decode_star(&bytes).unwrap();
+    use rsky_space::star::Drisl;
+    let meta = &archive.metadata;
+    let text = |key: &str| meta.get(key).and_then(Drisl::as_str).unwrap().to_string();
+    let commit = rsky_space::mac::CommitFields {
+        ver: meta.get("ver").and_then(Drisl::as_int).unwrap(),
+        repo: text("repo"),
+        space: text("space"),
+        rev: text("rev"),
+        data: match meta.get("data") {
+            Some(Drisl::Bytes(data)) => data.as_slice().try_into().unwrap(),
+            other => panic!("data: {other:?}"),
+        },
+    };
+    let (covered, input, signature) = headers_of(&headers, "atproto-space-commit");
+    verify_commit_mac(
+        &commit,
+        &sent.key_share,
+        &sent.shared_secret,
+        ResponseHeaders {
+            covered: covered.as_deref(),
+            signature_input: input.as_deref(),
+            signature: signature.as_deref(),
+        },
+    )
+    .unwrap();
+
+    // A request the host cannot fulfill: a keyid that is not a DID.
+    let bad = "mac=(\"atproto-space-record\";sf);keyid=\"key-1\";tag=\"atproto-space-record\"";
+    let path = format!(
+        "/xrpc/com.atproto.space.getRecord?space={beta}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kmac"
+    );
+    let (status, _, _) = get_with_accept_signature(&s.client, &path, &credential, bad).await;
+    assert_eq!(status, Status::BadRequest);
 }
 
 #[tokio::test]
@@ -983,13 +1953,585 @@ async fn put_and_apply_writes() {
     assert_eq!(status, Status::Ok, "{body}");
 }
 
+/// Turn `did`'s actor store back into the schema an account created under an
+/// older rsky-pds still has until its next write: before migration 006 the
+/// policy is a bare word (`member-list`) and members have no `read`/`write`.
+async fn downgrade_store_before_json_policies(client: &Client, did: &str) {
+    let location = client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .get_location(did)
+        .unwrap();
+    rusqlite::Connection::open(&location.db_location)
+        .unwrap()
+        .execute_batch(
+            "UPDATE space_def SET policy = 'member-list';\
+             ALTER TABLE space_member DROP COLUMN read;\
+             ALTER TABLE space_member DROP COLUMN write;\
+             DROP TABLE space_revoked;\
+             DROP INDEX space_writer_space_rev_idx;\
+             ALTER TABLE space_writer DROP COLUMN space_rev;\
+             ALTER TABLE space_writer DROP COLUMN removed;\
+             DELETE FROM migrations WHERE name IN ('006', '007', '008', '009');",
+        )
+        .unwrap();
+}
+
+/// A space created before the upgrade answers reads before its owner next
+/// writes (Rudy's review of #360, #4). The reads do not migrate the store to
+/// answer — a read-only instance could not — they read the older schema as
+/// migration 006 would have left it.
+#[tokio::test]
+async fn a_space_from_before_json_policies_answers_reads() {
+    let s = setup().await;
+    downgrade_store_before_json_policies(&s.client, AUTHOR_DID).await;
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.getSpace?space={}", s.space),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "getSpace: {body}");
+    assert_eq!(body["policy"]["$type"], "com.atproto.memberspace.policy");
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.memberspace.listMembers?space={}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "listMembers: {body}");
+    assert!(body.to_string().contains(MEMBER_DID), "listMembers: {body}");
+
+    // A member's credential, which checks the policy and the member's access.
+    let credential = mint_credential(&s).await;
+    assert_eq!(
+        credential_claims(&credential)["sub"],
+        s.space.as_str(),
+        "getSpaceCredential"
+    );
+}
+
+/// ...and a write to such a space still brings it forward itself, now that
+/// the reads no longer do it on the way past. Before this, `putMembers`
+/// worked only because the policy read ahead of it had migrated the store.
+#[tokio::test]
+async fn a_space_from_before_json_policies_takes_a_member_write() {
+    const LATE_MEMBER: &str = "did:plc:latemembereeeeeeeeeeeee";
+    let s = setup().await;
+    downgrade_store_before_json_policies(&s.client, AUTHOR_DID).await;
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.putMembers",
+        &s.author_token,
+        json!({"space": s.space, "members": [
+            {"did": LATE_MEMBER, "read": true, "write": false},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "putMembers: {body}");
+
+    // The access it wrote is the access that comes back, so the write
+    // brought the store to the schema that can hold it.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.memberspace.listMembers?space={}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "listMembers: {body}");
+    let late = body["members"]
+        .as_array()
+        .expect("members")
+        .iter()
+        .find(|member| member["did"] == LATE_MEMBER)
+        .unwrap_or_else(|| panic!("the new member is listed: {body}"));
+    assert_eq!(late["read"], json!(true), "{body}");
+    assert_eq!(late["write"], json!(false), "{body}");
+}
+
+/// A space's policy is its authority's own state: `allowedApps`,
+/// `managingApp` and the rest are not for other accounts on the host to
+/// read, members or not (reference `getSpace.ts`: `assertSpaceAuthority`).
+#[tokio::test]
+async fn get_space_answers_only_the_authority_s_session() {
+    let s = setup().await;
+    let path = format!("/xrpc/com.atproto.space.getSpace?space={}", s.space);
+    let (status, body) = get_json(&s.client, &path, &s.author_token).await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let stranger_token =
+        create_active_account(&s.client, "did:plc:spacestrangercccccccccc", "spcstranger").await;
+    for (who, token) in [
+        ("a member", &s.member_token),
+        ("a stranger", &stranger_token),
+    ] {
+        let (status, body) = get_json(&s.client, &path, token).await;
+        assert_ne!(status, Status::Ok, "{who}: {body}");
+        assert!(body.get("policy").is_none(), "{who}: {body}");
+    }
+}
+
+/// `TID::new` checks only that a revision is 13 characters once dashes are
+/// removed, not that those characters are in the base32-sortable alphabet, and
+/// `timestamp()` then unwraps a lookup into it. So a 13-character `repoRev`
+/// outside the alphabet reaches an unwrap and panics the handler. The lexicon
+/// requires a TID, and the reference parses it before comparing.
+#[tokio::test]
+async fn notify_repo_update_refuses_a_revision_that_is_not_a_tid() {
+    const LXM: &str = "com.atproto.space.notifyRepoUpdate";
+    let s = setup().await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let member_keypair = actor_keypair(&s.client, MEMBER_DID).await;
+
+    // Thirteen characters each, none a TID: uppercase, the digits the
+    // alphabet omits, and punctuation.
+    for rev in ["AAAAAAAAAAAAA", "0000000000001", "!!!!!!!!!!!!!"] {
+        let token = mint_space_service_token(&member_keypair, MEMBER_DID, AUTHOR_DID, LXM).unwrap();
+        let (status, body) = post_json(
+            &s.client,
+            "/xrpc/com.atproto.space.notifyRepoUpdate",
+            &token,
+            json!({
+                "space": beta,
+                "repo": MEMBER_DID,
+                "repoRev": rev,
+                "data": {"$bytes": "q83vEjRWeJCrze8SNFZ4kKvN7xI0VniQq83vEjRWeJA"}
+            }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            Status::BadRequest,
+            "repoRev {rev:?} must be refused, not panic: {body}"
+        );
+        assert_eq!(body["error"], "InvalidRequest", "{rev:?}: {body}");
+    }
+}
+
+/// The 0016 beta's notifyRepoUpdate (proposal §Write notifications): a repo
+/// host tells the space host that one of its accounts' repos advanced, with
+/// service auth from that account. The writer set advances as for the
+/// alpha's notifyWrite, an older revision is ignored, a revision too far in
+/// the future is `FutureRev`, and a token from another account is refused.
+#[tokio::test]
+async fn notify_repo_update_advances_the_writer_set() {
+    use rsky_common::tid::TID;
+    const LXM: &str = "com.atproto.space.notifyRepoUpdate";
+    let s = setup().await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let member_keypair = actor_keypair(&s.client, MEMBER_DID).await;
+    let credential = mint_credential(&s).await;
+    let notify = |issuer: &'static str, rev: String| {
+        let (client, keypair, beta) = (&s.client, &member_keypair, &beta);
+        async move {
+            let token = mint_space_service_token(keypair, issuer, AUTHOR_DID, LXM).unwrap();
+            post_json(
+                client,
+                "/xrpc/com.atproto.space.notifyRepoUpdate",
+                &token,
+                json!({
+                    "space": beta,
+                    "repo": MEMBER_DID,
+                    "repoRev": rev,
+                    "data": {"$bytes": "q83vEjRWeJCrze8SNFZ4kKvN7xI0VniQq83vEjRWeJA"}
+                }),
+            )
+            .await
+        }
+    };
+    let now_micros = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as usize
+    };
+    let writer_rev = || async {
+        let (status, body) = get_json(
+            &s.client,
+            &format!("/xrpc/com.atproto.space.listRepos?space={}", s.space),
+            &credential,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        body["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|repo| repo["did"] == MEMBER_DID)
+            .map(|repo| repo["repoRev"].as_str().unwrap().to_string())
+    };
+
+    let rev = TID::from_time(now_micros(), 0).to_string();
+    let (status, body) = notify(MEMBER_DID, rev.clone()).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(writer_rev().await, Some(rev.clone()));
+
+    // An older revision is ignored.
+    let older = TID::from_time(now_micros() - 60_000_000, 0).to_string();
+    let (status, body) = notify(MEMBER_DID, older).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(writer_rev().await, Some(rev.clone()));
+
+    // A revision a day ahead is too far in the future.
+    let future = TID::from_time(now_micros() + 86_400_000_000, 0).to_string();
+    let (status, body) = notify(MEMBER_DID, future).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "FutureRev", "{body}");
+    assert_eq!(writer_rev().await, Some(rev));
+
+    // Only the repo's own account may report it.
+    let (status, _) = notify(AUTHOR_DID, TID::from_time(now_micros(), 0).to_string()).await;
+    assert_ne!(status, Status::Ok);
+}
+
+/// The 0016 beta's writer set (proposal §The sync boundary): listWriters
+/// gives each repo's latest state as a `repoWrite`, ordered by spaceRev, with
+/// a cursor; removeWriter (taking `repo`) is sequenced like a write, so
+/// listWriters then gives a `repoRemoved` at a later spaceRev, while the
+/// alpha's listRepos leaves the account out. An authorized write adds it back.
+#[tokio::test]
+async fn the_writer_set_lists_writes_and_sequenced_removals() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    create_post(&s, "3kauthorpost", "author").await;
+    let member_post = |rkey: &'static str| {
+        let s = &s;
+        async move {
+            let (status, body) = post_json(
+                &s.client,
+                "/xrpc/com.atproto.space.createRecord",
+                &s.member_token,
+                json!({"space": s.space, "repo": MEMBER_DID, "collection": COLLECTION, "rkey": rkey, "record": {"text": rkey}}),
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+        }
+    };
+    member_post("3kmemberpost").await;
+    let list = |query: String| {
+        let (s, credential) = (&s, &credential);
+        async move {
+            let (status, body) = get_json(
+                &s.client,
+                &format!("/xrpc/com.atproto.space.listWriters?{query}"),
+                credential,
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+            body
+        }
+    };
+
+    let body = list(format!("space={beta}")).await;
+    let repos = body["repos"].as_array().unwrap().clone();
+    assert_eq!(repos.len(), 2, "{body}");
+    for repo in &repos {
+        assert_eq!(repo["$type"], "com.atproto.space.defs#repoWrite", "{repo}");
+        assert!(
+            repo["repoRev"].is_string() && repo["data"].is_object(),
+            "{repo}"
+        );
+        assert!(repo.get("prevSpaceRev").is_none(), "{repo}");
+    }
+    assert!(repos[0]["spaceRev"].as_str() < repos[1]["spaceRev"].as_str());
+    assert_eq!(repos[1]["repo"], MEMBER_DID);
+    let member_rev = repos[1]["spaceRev"].as_str().unwrap().to_string();
+
+    // A page at a time.
+    let first = list(format!("space={beta}&limit=1")).await;
+    assert_eq!(first["repos"].as_array().unwrap().len(), 1);
+    let cursor = first["cursor"].as_str().unwrap();
+    let next = list(format!("space={beta}&cursor={cursor}")).await;
+    assert_eq!(next["repos"].as_array().unwrap().len(), 1);
+    assert_eq!(next["repos"][0]["repo"], MEMBER_DID);
+
+    // A removal is sequenced.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.removeWriter",
+        &s.author_token,
+        json!({"space": beta, "repo": MEMBER_DID}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let body = list(format!("space={beta}")).await;
+    let removed = body["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|repo| repo["repo"] == MEMBER_DID)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        removed["$type"], "com.atproto.space.defs#repoRemoved",
+        "{body}"
+    );
+    assert!(
+        removed["spaceRev"].as_str().unwrap() > member_rev.as_str(),
+        "{body}"
+    );
+    assert!(removed.get("repoRev").is_none(), "{removed}");
+    let (status, body) = get_json(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.listRepos?space={}", s.space),
+        &credential,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let listed: Vec<&str> = body["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|repo| repo["did"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, vec![AUTHOR_DID], "{body}");
+
+    // An authorized write adds the account back.
+    member_post("3kmemberagain").await;
+    let body = list(format!("space={beta}")).await;
+    let back = body["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|repo| repo["repo"] == MEMBER_DID)
+        .unwrap()
+        .clone();
+    assert_eq!(back["$type"], "com.atproto.space.defs#repoWrite", "{body}");
+}
+
+/// The 0016 beta's batched member methods (proposal §Member management):
+/// putMembers adds members or changes their access in one call, and
+/// removeMembers drops several, ignoring DIDs that are not members. Revoking
+/// write, or removing, takes the account out of the writer set, so
+/// listWriters gives a `repoRemoved` for it. Both take the beta `at:space/`
+/// form, cap the list at 100, and answer PolicyMismatch outside a memberspace.
+#[tokio::test]
+async fn put_members_and_remove_members_change_the_member_list_in_one_call() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    const READER_A: &str = "did:plc:batchreaderaaaaaaaaaaaaa";
+    const READER_B: &str = "did:plc:batchreaderbbbbbbbbbbbbb";
+    // MEMBER_DID writes, so it is in the writer set.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.member_token,
+        json!({"space": s.space, "repo": MEMBER_DID, "collection": COLLECTION, "rkey": "3kbatchpost", "record": {"text": "hi"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let members = || {
+        let s = &s;
+        async move {
+            let (status, body) = get_json(
+                &s.client,
+                &format!(
+                    "/xrpc/com.atproto.memberspace.listMembers?space={}",
+                    s.space
+                ),
+                &s.author_token,
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+            let mut members: Vec<(String, bool, bool)> = body["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| {
+                    (
+                        m["did"].as_str().unwrap().to_string(),
+                        m["read"].as_bool().unwrap(),
+                        m["write"].as_bool().unwrap(),
+                    )
+                })
+                .collect();
+            members.sort();
+            members
+        }
+    };
+    let writer_type = |did: &'static str| {
+        let (s, credential, beta) = (&s, &credential, &beta);
+        async move {
+            let (status, body) = get_json(
+                &s.client,
+                &format!("/xrpc/com.atproto.space.listWriters?space={beta}"),
+                credential,
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+            body["repos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|repo| repo["repo"] == did)
+                .map(|repo| repo["$type"].as_str().unwrap().to_string())
+        }
+    };
+    assert_eq!(
+        writer_type(MEMBER_DID).await.as_deref(),
+        Some("com.atproto.space.defs#repoWrite")
+    );
+
+    // Two new readers and MEMBER_DID's write revoked, in one call.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.putMembers",
+        &s.author_token,
+        json!({"space": beta, "members": [
+            {"did": READER_A, "read": true, "write": false},
+            {"did": READER_B, "read": true, "write": false},
+            {"did": MEMBER_DID, "read": true, "write": false},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        members().await,
+        vec![
+            (READER_A.to_string(), true, false),
+            (READER_B.to_string(), true, false),
+            (MEMBER_DID.to_string(), true, false),
+        ]
+    );
+    assert_eq!(
+        writer_type(MEMBER_DID).await.as_deref(),
+        Some("com.atproto.space.defs#repoRemoved"),
+        "revoking write takes the account out of the writer set"
+    );
+    // A full page carries a cursor to the rest.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.memberspace.listMembers?space={}&limit=2",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["members"].as_array().unwrap().len(), 2, "{body}");
+    let cursor = body["cursor"].as_str().expect("a cursor").to_string();
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.memberspace.listMembers?space={}&limit=2&cursor={cursor}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["members"].as_array().unwrap().len(), 1, "{body}");
+    assert!(body.get("cursor").is_none(), "{body}");
+
+    // Two members dropped; a DID that is not a member is ignored.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.removeMembers",
+        &s.author_token,
+        json!({"space": beta, "dids": [READER_A, MEMBER_DID, "did:plc:neveramemberaaaaaaaaaaa"]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(members().await, vec![(READER_B.to_string(), true, false)]);
+
+    // At most 100 a call.
+    let many: Vec<Value> = (0..101)
+        .map(|i| json!({"did": format!("did:plc:many{i:020}"), "read": true, "write": false}))
+        .collect();
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.putMembers",
+        &s.author_token,
+        json!({"space": beta, "members": many}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRequest", "{body}");
+    let dids: Vec<String> = (0..101).map(|i| format!("did:plc:many{i:020}")).collect();
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.removeMembers",
+        &s.author_token,
+        json!({"space": beta, "dids": dids}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRequest", "{body}");
+    // A malformed DID refuses the whole call.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.putMembers",
+        &s.author_token,
+        json!({"space": beta, "members": [
+            {"did": READER_A, "read": true, "write": false},
+            {"did": "not-a-did", "read": true, "write": false},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(members().await, vec![(READER_B.to_string(), true, false)]);
+
+    // Only the authority manages the list.
+    let (status, _) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.removeMembers",
+        &s.member_token,
+        json!({"space": beta, "dids": [READER_B]}),
+    )
+    .await;
+    assert_ne!(status, Status::Ok);
+    assert_eq!(members().await, vec![(READER_B.to_string(), true, false)]);
+
+    // Outside a memberspace there is no member list.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": "solo", "policy": {"$type": "com.atproto.personalspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let solo = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/solo");
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.putMembers",
+        &s.author_token,
+        json!({"space": solo, "members": [{"did": READER_A, "read": true, "write": false}]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "PolicyMismatch", "{body}");
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.removeMembers",
+        &s.author_token,
+        json!({"space": solo, "dids": [READER_A]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "PolicyMismatch", "{body}");
+}
+
 #[tokio::test]
 async fn host_methods_and_notifications() {
     let s = setup().await;
     let credential = mint_credential(&s).await;
     create_post(&s, "3kfirst", "hello space").await;
 
-    // getSpace surfaces the simplespace config
+    // getSpace surfaces the space policy
     let (status, body) = get_json(
         &s.client,
         &format!("/xrpc/com.atproto.space.getSpace?space={}", s.space),
@@ -997,19 +2539,26 @@ async fn host_methods_and_notifications() {
     )
     .await;
     assert_eq!(status, Status::Ok, "{body}");
-    assert_eq!(body["config"]["policy"], "member-list");
+    assert_eq!(body["policy"]["$type"], "com.atproto.memberspace.policy");
+    // `space`, and `uri` with the same value for clients of the spaces
+    // specification before the field was renamed
+    assert_eq!(body["space"], s.space.as_str());
+    assert_eq!(body["uri"], body["space"]);
+    // and the policy as a simplespace `config`, for clients of that API
     assert_eq!(
-        body["config"]["appAccess"]["$type"],
-        "com.atproto.simplespace.defs#appAccessOpen"
+        body["config"]["$type"],
+        "com.atproto.simplespace.defs#config"
     );
-    // a session token is not a space credential
+    assert_eq!(body["config"]["policy"], "member-list");
+    // so is the authority's own session with read_self (spec §XRPC API);
+    // other accounts' sessions are not (`get_space_answers_only_the_authority_s_session`)
     let (status, _) = get_json(
         &s.client,
         &format!("/xrpc/com.atproto.space.getSpace?space={}", s.space),
-        &s.member_token,
+        &s.author_token,
     )
     .await;
-    assert_ne!(status, Status::Ok);
+    assert_eq!(status, Status::Ok);
 
     // a credential offered as a bearer token is refused even with a valid
     // proof beside it: the scheme is not an opt-out from the binding
@@ -1054,7 +2603,29 @@ async fn host_methods_and_notifications() {
     let repos = body["repos"].as_array().unwrap();
     assert_eq!(repos.len(), 1);
     assert_eq!(repos[0]["did"], AUTHOR_DID);
-    assert!(!repos[0]["rev"].as_str().unwrap().is_empty());
+    assert!(!repos[0]["repoRev"].as_str().unwrap().is_empty());
+    assert!(repos[0]["data"]["$bytes"].as_str().is_some());
+    // and, for syncers built before the writer set was sequenced, the same
+    // revision as `rev` and the digest as hex `hash`
+    assert_eq!(repos[0]["rev"], repos[0]["repoRev"]);
+    assert!(repos[0]["hash"]
+        .as_str()
+        .is_some_and(|hash| hex::decode(hash).is_ok()));
+    let space_rev = repos[0]["spaceRev"].as_str().unwrap().to_string();
+    // the cursor is the last entry's spaceRev, and past it the feed is empty
+    assert_eq!(body["cursor"], space_rev.as_str());
+    let (status, caught_up) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRepos?space={}&cursor={space_rev}",
+            s.space
+        ),
+        &credential,
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    assert!(caught_up["repos"].as_array().unwrap().is_empty());
+    assert!(caught_up.get("cursor").is_none());
 
     // registerNotify: repo-level and space-level
     let (status, body) = post_json(
@@ -1120,7 +2691,7 @@ async fn host_methods_and_notifications() {
     let service_token = mint_space_service_token(
         &member_keypair,
         MEMBER_DID,
-        &format!("{AUTHOR_DID}#atproto_space_host"),
+        &format!("{AUTHOR_DID}#atproto_pds"),
         NOTIFY_WRITE_LXM,
     )
     .unwrap();
@@ -1139,6 +2710,48 @@ async fn host_methods_and_notifications() {
     )
     .await;
     assert_eq!(body["repos"].as_array().unwrap().len(), 2);
+
+    // The current shape, `repoRev` and `data`, advances the member, and the
+    // notified digest is what listRepos reports; a notice that does not advance
+    // the member is accepted and ignored.
+    let member_entry = |body: &Value| {
+        body["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|repo| repo["did"] == MEMBER_DID)
+            .cloned()
+            .unwrap()
+    };
+    for (rev, advances) in [("3kmemberrew", true), ("3kmemberreu", false)] {
+        let token = mint_space_service_token(
+            &member_keypair,
+            MEMBER_DID,
+            &format!("{AUTHOR_DID}#atproto_pds"),
+            NOTIFY_WRITE_LXM,
+        )
+        .unwrap();
+        let (status, body) = post_json(
+            &s.client,
+            "/xrpc/com.atproto.space.notifyWrite",
+            &token,
+            json!({"space": s.space, "repo": MEMBER_DID, "repoRev": rev, "data": {"$bytes": "AQID"}}),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        let (_, body) = get_json(
+            &s.client,
+            &format!("/xrpc/com.atproto.space.listRepos?space={}", s.space),
+            &credential,
+        )
+        .await;
+        let member = member_entry(&body);
+        assert_eq!(
+            member["repoRev"], "3kmemberrew",
+            "{rev} advances: {advances}"
+        );
+        assert_eq!(member["data"]["$bytes"], "AQID");
+    }
 
     // an iss/did mismatch is rejected
     let bad_token =
@@ -1186,11 +2799,39 @@ async fn delete_space_flow() {
     )
     .await;
     assert_eq!(status, Status::Ok);
+    // The syncer's registration, read straight from the authority's store.
+    let author_db = s
+        .client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .get_location(AUTHOR_DID)
+        .unwrap()
+        .db_location;
+    let host_registrations = || -> i64 {
+        rusqlite::Connection::open(&author_db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM space_host_reg WHERE space_uri = ?1",
+                [&s.space],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(host_registrations(), 1);
+    // The member was enrolled by putMember, so the space is in their list.
+    let (_, body) = get_json(
+        &s.client,
+        "/xrpc/com.atproto.space.listSpaces",
+        &s.member_token,
+    )
+    .await;
+    assert_eq!(body["spaces"][0]["uri"], s.space, "{body}");
 
     // only the authority can delete
     let (status, _) = post_json(
         &s.client,
-        "/xrpc/com.atproto.simplespace.deleteSpace",
+        "/xrpc/com.atproto.space.deleteSpace",
         &s.member_token,
         json!({"space": s.space}),
     )
@@ -1199,12 +2840,14 @@ async fn delete_space_flow() {
 
     let (status, _) = post_json(
         &s.client,
-        "/xrpc/com.atproto.simplespace.deleteSpace",
+        "/xrpc/com.atproto.space.deleteSpace",
         &s.author_token,
         json!({"space": s.space}),
     )
     .await;
     assert_eq!(status, Status::Ok);
+    // Deletion ends the space's notify registrations.
+    assert_eq!(host_registrations(), 0);
 
     // the space no longer answers, and no new credentials are minted
     let (status, body) = get_json(
@@ -1234,7 +2877,7 @@ async fn delete_space_flow() {
     .await;
     assert_ne!(status, Status::Ok);
 
-    // the author's repo is flagged, not erased: reads fail with SpaceDeleted
+    // the author's repo is erased, its deletion kept: reads fail with SpaceDeleted
     let (status, body) = get_json(
         &s.client,
         &format!(
@@ -1269,15 +2912,34 @@ async fn delete_space_flow() {
     )
     .await;
     assert_eq!(body["spaces"], json!([]));
-    // deleting twice fails cleanly
-    let (status, _) = post_json(
+    // ...nor the member's: their enrollment went with the space
+    let (_, body) = get_json(
         &s.client,
-        "/xrpc/com.atproto.simplespace.deleteSpace",
+        "/xrpc/com.atproto.space.listSpaces",
+        &s.member_token,
+    )
+    .await;
+    assert_eq!(body["spaces"], json!([]), "{body}");
+    // Deleting twice is accepted: the tombstone is there so an authority
+    // that lost the reply can retry. This assertion was the reverse until
+    // 505ce62a -- it expected `SpaceDeleted`, which this lexicon does not
+    // declare (`deleteSpace` lists only SpaceNotFound and NotAuthorized) and
+    // which the reference reserves for authorization requests against a
+    // deleted space, not for the delete that wrote the tombstone. See
+    // `a_delete_may_be_repeated_but_not_invented`, which also holds the other
+    // half: a space that never existed is still refused.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
         &s.author_token,
         json!({"space": s.space}),
     )
     .await;
-    assert_ne!(status, Status::Ok);
+    assert_eq!(
+        status,
+        Status::Ok,
+        "the repeated delete was refused: {body}"
+    );
     // drain the queue: the syncer notification attempt runs (and is logged)
     s.client
         .rocket()
@@ -1288,8 +2950,11 @@ async fn delete_space_flow() {
         .await;
 }
 
+/// A notifySpaceDeleted an alpha host sends is verified and answered; the
+/// local repo stays the member's own and readable by them (0016 beta, §Space
+/// deletion), and only the space's authority may send it.
 #[tokio::test]
-async fn inbound_notify_space_deleted_flags_local_repos() {
+async fn inbound_notify_space_deleted_leaves_local_repos_readable() {
     let (_dir, client) = common::get_client().await;
     let author_token = create_active_account(&client, AUTHOR_DID, "spcauthor2").await;
 
@@ -1353,15 +3018,14 @@ async fn inbound_notify_space_deleted_flags_local_repos() {
     )
     .await;
     assert_eq!(status, Status::Ok);
-    // the repo is flagged
+    // the repo is not flagged: its owner still reads it
     let (status, body) = get_json(
         &client,
         &format!("/xrpc/com.atproto.space.listRepoOps?space={local_space}&repo={AUTHOR_DID}"),
         &author_token,
     )
     .await;
-    assert_eq!(status, Status::BadRequest);
-    assert_eq!(body["error"], "SpaceDeleted");
+    assert_eq!(status, Status::Ok, "{body}");
 
     // a non-authority issuer cannot delete someone else's space
     let token = mint_space_service_token(
@@ -1412,6 +3076,109 @@ async fn inbound_notify_space_deleted_flags_local_repos() {
         .dispatch()
         .await;
     assert_ne!(response.status(), Status::Ok);
+}
+
+/// Account migration (spec §Account migration) imports the repo first and
+/// copies the blobs afterwards, so on the new host a space record referencing
+/// a blob exists before that blob is uploaded. `uploadBlob` makes a blob
+/// permanent only when a record already references it, and it asks the public
+/// repo alone, so a blob only a space record references stays in temporary
+/// storage and `getBlob` answers `BlobNotFound`. The reference asks both
+/// (`hasRecordsForBlob` or `hasSpaceRecordsForBlob`).
+#[tokio::test]
+async fn a_blob_uploaded_after_its_space_record_becomes_readable() {
+    const PNG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 9, 9, 9, 9];
+    let s = setup().await;
+
+    // Source host: a blob, then a space record that references it.
+    let response = s
+        .client
+        .post("/xrpc/com.atproto.repo.uploadBlob")
+        .header(ContentType::PNG)
+        .header(bearer(&s.author_token))
+        .body(PNG.to_vec())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let body: Value = response.into_json().await.unwrap();
+    let blob = body["blob"].clone();
+    let blob_cid = blob["ref"]["$link"].as_str().unwrap().to_string();
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({
+            "space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION,
+            "rkey": "3kwithblob",
+            "record": {"$type": COLLECTION, "text": "with an image", "image": blob},
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, star) = get_bytes(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        &s.author_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    let (status, meta) = get_bytes(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.exportSpaceMeta?space={}", s.space),
+        &s.author_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+
+    // New host: the space, then the repo, then the blob — the spec's order.
+    let (_target_dir, target) = common::get_client().await;
+    let token = create_active_account(&target, AUTHOR_DID, "spcblobtarget").await;
+    let (status, body) = post_bytes(
+        &target,
+        "/xrpc/com.atproto.space.importSpaceMeta",
+        &token,
+        meta,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let (status, body) =
+        post_bytes(&target, "/xrpc/com.atproto.space.importRepo", &token, star).await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let response = target
+        .post("/xrpc/com.atproto.repo.uploadBlob")
+        .header(ContentType::PNG)
+        .header(bearer(&token))
+        .body(PNG.to_vec())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let body: Value = response.into_json().await.unwrap();
+    assert_eq!(body["blob"]["ref"]["$link"], blob_cid, "the same blob");
+
+    // The migrated record's image is readable on the new host.
+    let path = format!(
+        "/xrpc/com.atproto.space.getBlob?space={}&repo={AUTHOR_DID}&cid={blob_cid}",
+        s.space
+    );
+    let mut request = target.get(&path);
+    for header in auth_headers(&target, "GET", &path, &token) {
+        request = request.header(header);
+    }
+    let response = request.dispatch().await;
+    assert_eq!(
+        response.status(),
+        Status::Ok,
+        "the blob a migrated space record references must be readable"
+    );
+    assert_eq!(response.into_bytes().await.unwrap(), PNG.to_vec());
 }
 
 #[tokio::test]
@@ -1562,6 +3329,15 @@ async fn blob_upload_and_space_get_blob() {
 }
 
 fn craft_credential_jwt(iss: &str, sub: &str, keypair: Option<&secp256k1::Keypair>) -> String {
+    craft_credential_jwt_with_jti(iss, sub, "crafted", keypair)
+}
+
+fn craft_credential_jwt_with_jti(
+    iss: &str,
+    sub: &str,
+    jti: &str,
+    keypair: Option<&secp256k1::Keypair>,
+) -> String {
     use rsky_space::credential::{encode, JwtHeader, SpaceClaims, CREDENTIAL_TYP};
     let header = JwtHeader {
         typ: CREDENTIAL_TYP.to_string(),
@@ -1578,10 +3354,10 @@ fn craft_credential_jwt(iss: &str, sub: &str, keypair: Option<&secp256k1::Keypai
         aud: None,
         iat: now,
         exp: now + 3600,
-        jti: "crafted".to_string(),
-        cnf: Some(rsky_space::credential::Confirmation {
-            jkt: dpop_key().thumbprint(),
-        }),
+        jti: jti.to_string(),
+        cnf: Some(rsky_space::credential::Confirmation::jkt(
+            dpop_key().thumbprint(),
+        )),
     };
     encode(&header, &claims, |input| match keypair {
         Some(keypair) => rsky_pds::space_auth::sign_with_keypair(keypair, input),
@@ -1642,7 +3418,8 @@ async fn credential_edge_cases() {
     )
     .await;
     assert_eq!(status, Status::BadRequest);
-    assert_eq!(body["error"], "RecordExists");
+    // The name applyWrites declares, not the one this code used to invent.
+    assert_eq!(body["error"], "RecordAlreadyExists");
 
     // getSpaceCredential for a nonexistent space under a local authority
     let (_, body) = get_json(
@@ -1710,7 +3487,7 @@ async fn credential_edge_cases() {
         let claims = SpaceClaims {
             iss: "did:plc:notonthishost".to_string(),
             sub: s.space.clone(),
-            aud: Some(format!("{AUTHOR_DID}#atproto_space_host")),
+            aud: Some(format!("{AUTHOR_DID}#atproto_pds")),
             iat: now,
             exp: now + 60,
             jti: "foreign".to_string(),
@@ -1733,11 +3510,11 @@ async fn credential_edge_cases() {
     // managing-app policy: the app's service endpoint is unresolvable here
     let (status, _) = post_json(
         &s.client,
-        "/xrpc/com.atproto.simplespace.updateSpace",
+        "/xrpc/com.atproto.space.updateSpace",
         &s.author_token,
         json!({
             "space": s.space,
-            "config": {"policy": "managing-app", "managingApp": "did:plc:someapp#managing_app"}
+            "policy": {"$type": "com.atproto.managedspace.policy", "managingApp": "did:plc:someapp#managing_app"}
         }),
     )
     .await;
@@ -1745,9 +3522,9 @@ async fn credential_edge_cases() {
     // an invalid managingApp identifier is rejected
     let (status, _) = post_json(
         &s.client,
-        "/xrpc/com.atproto.simplespace.updateSpace",
+        "/xrpc/com.atproto.space.updateSpace",
         &s.author_token,
-        json!({"space": s.space, "config": {"managingApp": "not-a-service-id"}}),
+        json!({"space": s.space, "policy": {"$type": "com.atproto.managedspace.policy", "managingApp": "not-a-service-id"}}),
     )
     .await;
     assert_eq!(status, Status::BadRequest);
@@ -1818,16 +3595,14 @@ async fn notify_edges_and_allowlist_view() {
     // an allow-list config is surfaced through getSpace
     let (status, _) = post_json(
         &s.client,
-        "/xrpc/com.atproto.simplespace.updateSpace",
+        "/xrpc/com.atproto.space.updateSpace",
         &s.author_token,
         json!({
             "space": s.space,
             "repo": AUTHOR_DID,
-            "config": {
-                "appAccess": {
-                    "$type": "com.atproto.simplespace.defs#appAccessAllowList",
-                    "allowed": ["https://app.example.com/client-metadata.json"]
-                }
+            "policy": {
+                "$type": "com.atproto.memberspace.policy",
+                "allowedApps": ["https://app.example.com/client-metadata.json"]
             }
         }),
     )
@@ -1841,18 +3616,18 @@ async fn notify_edges_and_allowlist_view() {
     .await;
     assert_eq!(status, Status::Ok);
     assert_eq!(
-        body["config"]["appAccess"]["$type"],
-        "com.atproto.simplespace.defs#appAccessAllowList"
+        body["policy"]["allowedApps"],
+        json!(["https://app.example.com/client-metadata.json"])
     );
     // and switching back to open clears the list
     let (status, _) = post_json(
         &s.client,
-        "/xrpc/com.atproto.simplespace.updateSpace",
+        "/xrpc/com.atproto.space.updateSpace",
         &s.author_token,
         json!({
             "space": s.space,
             "repo": AUTHOR_DID,
-            "config": {"appAccess": {"$type": "com.atproto.simplespace.defs#appAccessOpen"}}
+            "policy": {"$type": "com.atproto.memberspace.policy"}
         }),
     )
     .await;
@@ -1863,14 +3638,15 @@ async fn notify_edges_and_allowlist_view() {
         &credential,
     )
     .await;
-    assert_eq!(
-        body["config"]["appAccess"]["$type"],
-        "com.atproto.simplespace.defs#appAccessOpen"
-    );
+    assert!(body["policy"]["allowedApps"].is_null(), "{body}");
 }
 
+/// Deleting a space tells its registered syncers and no one else: not a
+/// remote writer's host, nor one whose host cannot be found (0016 beta,
+/// §Space deletion; `space_registration_tests` shows no notice reaches a
+/// writer's host).
 #[tokio::test]
-async fn delete_space_notifies_remote_writers() {
+async fn delete_space_notifies_registered_syncers() {
     let s = setup().await;
     create_post(&s, "3kfirst", "hello").await;
 
@@ -1892,17 +3668,40 @@ async fn delete_space_notifies_remote_writers() {
         .upsert_writer(&s.space, "did:plc:remotewriterxyz", "3krev", None)
         .await
         .unwrap();
+    // and one whose host cannot be found, which is skipped
+    reader
+        .space
+        .upsert_writer(&s.space, "did:web:nowhere.invalid", "3krev", None)
+        .await
+        .unwrap();
+    // two syncers registered at the host level each get the notice once
+    for endpoint in [
+        "https://b.sync.example.invalid",
+        "https://a.sync.example.invalid",
+    ] {
+        reader
+            .space
+            .register_host_notify(
+                &s.space,
+                &rsky_pds::actor_store::space::Subscriber {
+                    endpoint: endpoint.to_string(),
+                    service: None,
+                },
+                "2999-01-01T00:00:00.000Z",
+            )
+            .await
+            .unwrap();
+    }
 
     let (status, _) = post_json(
         &s.client,
-        "/xrpc/com.atproto.simplespace.deleteSpace",
+        "/xrpc/com.atproto.space.deleteSpace",
         &s.author_token,
         json!({"space": s.space}),
     )
     .await;
     assert_eq!(status, Status::Ok);
-    // the background fan-out resolves the remote writer's host through the
-    // mock PLC (which advertises a PDS endpoint) and delivers best-effort
+    // the background fan-out delivers to the syncers, best-effort
     actor_store.background_queue.process_all().await;
 }
 
@@ -2017,23 +3816,58 @@ async fn missing_key_material_is_an_internal_error() {
     std::fs::remove_file(key_location).unwrap();
 
     // serve-time signing paths surface a 500, never a bogus commit
-    for path in [
-        format!(
-            "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={AUTHOR_DID}",
-            s.space
-        ),
-        format!(
-            "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
-            s.space
-        ),
-        format!(
+    let (status, _) = get_json(
+        &s.client,
+        &format!(
             "/xrpc/com.atproto.space.getDelegationToken?space={}",
             s.space
         ),
-    ] {
-        let (status, _) = get_json(&s.client, &path, &s.author_token).await;
-        assert_eq!(status, Status::InternalServerError, "{path}");
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::InternalServerError);
+    // The beta's getLatestCommit serves the unsigned commit, which needs no
+    // signing key. Asked in the alpha form it answers the alpha's signed
+    // commit, which cannot be made without one.
+    let (status, _) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getLatestCommit?space=at:space/{AUTHOR_DID}/{SPACE_TYPE}/main&repo={AUTHOR_DID}"
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    let (status, _) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::InternalServerError);
+    // The CAR form of getRepo carries a signed commit, so it cannot be served
+    // without the key. The STAR form carries the unsigned commit, which the MAC
+    // header vouches for, so it needs no signing key at all.
+    let get_repo = format!(
+        "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
+        s.space
+    );
+    let mut request = s
+        .client
+        .get(&get_repo)
+        .header(Header::new("accept", "application/vnd.ipld.car"));
+    for header in auth_headers(&s.client, "GET", &get_repo, &s.author_token) {
+        request = request.header(header);
     }
+    assert_eq!(
+        request.dispatch().await.status(),
+        Status::InternalServerError
+    );
+    let (status, _) = get_json(&s.client, &get_repo, &s.author_token).await;
+    assert_eq!(status, Status::Ok);
     // the host role cannot answer without its keypair either
     let (status, _) = post_json(
         &s.client,
@@ -2043,4 +3877,4178 @@ async fn missing_key_material_is_an_internal_error() {
     )
     .await;
     assert_eq!(status, Status::InternalServerError);
+}
+
+// ---------------------------------------------------------------------------
+// Account migration: exportSpaceMeta, importSpaceMeta, importRepo, and the
+// inbound notifyCredentialRevoked.
+// ---------------------------------------------------------------------------
+
+/// A read handle on a local account's store, for seeding and inspecting
+/// state the XRPC surface does not expose directly.
+async fn store_reader(client: &Client, did: &str) -> rsky_pds::actor_store::ActorStoreReader {
+    client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .read(
+            did.to_string(),
+            client
+                .rocket()
+                .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+                .unwrap()
+                .blobstore(did.to_string()),
+        )
+        .await
+        .unwrap()
+}
+
+/// GET an archive-serving method, optionally asking for a content type.
+async fn get_bytes(
+    client: &Client,
+    path: &str,
+    token: &str,
+    accept: Option<&str>,
+) -> (Status, Vec<u8>) {
+    let mut request = client.get(path);
+    if let Some(accept) = accept {
+        request = request.header(Header::new("accept", accept.to_string()));
+    }
+    for header in auth_headers(client, "GET", path, token) {
+        request = request.header(header);
+    }
+    let response = request.dispatch().await;
+    let status = response.status();
+    (status, response.into_bytes().await.unwrap_or_default())
+}
+
+/// POST an archive body to an import method.
+async fn post_bytes(client: &Client, path: &str, token: &str, body: Vec<u8>) -> (Status, Value) {
+    let mut request = client.post(path).header(ContentType::Binary);
+    for header in auth_headers(client, "POST", path, token) {
+        request = request.header(header);
+    }
+    let response = request.body(body).dispatch().await;
+    let status = response.status();
+    let body = response.into_json::<Value>().await.unwrap_or(Value::Null);
+    (status, body)
+}
+
+fn drisl(value: Value) -> Vec<u8> {
+    rsky_space::star::Drisl::from_json(&value)
+        .unwrap()
+        .encode_to_vec()
+}
+
+/// A space meta archive whose metadata names `space` (or nothing), holding
+/// `pairs` verbatim -- which lets a test hand the server malformed bodies.
+fn meta_archive(space: Option<&str>, pairs: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
+    let mut metadata = json!({"$type": rsky_space::star::PROFILE_SPACE_META, "ver": 1});
+    if let Some(space) = space {
+        metadata["space"] = json!(space);
+    }
+    let pairs: Vec<(String, Vec<u8>)> = pairs
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect();
+    rsky_space::star::encode_star(
+        &rsky_space::star::Drisl::from_json(&metadata).unwrap(),
+        &pairs,
+    )
+}
+
+fn memberspace_policy() -> Vec<u8> {
+    drisl(json!({"$type": "com.atproto.memberspace.policy"}))
+}
+
+const WRITER_BYTES_DID: &str = "did:plc:writerbytesccccccccccccc";
+const WRITER_STR_DID: &str = "did:plc:writerstrddddddddddddddd";
+const WRITER_NULL_DID: &str = "did:plc:writernulleeeeeeeeeeeeee";
+
+/// The 0016 beta's space meta archive (proposal §Space meta archive): asked
+/// for with an at:space/ space, the export is framed, names the space
+/// at:space/, and each writer entry carries `repoRev`, `data` and `spaceRev`.
+/// Imported on a fresh host, the writers keep their `spaceRev`, so
+/// listWriters reads the same after a migration. The alpha form exports as
+/// before (`rev`, `data`).
+#[tokio::test]
+async fn space_meta_round_trips_in_the_beta_form() {
+    use rsky_space::star::{decode_star, Drisl};
+    let s = setup().await;
+    let reader = store_reader(&s.client, AUTHOR_DID).await;
+    let hex_hash = "ab".repeat(32);
+    reader
+        .space
+        .upsert_writer(
+            &s.space,
+            WRITER_BYTES_DID,
+            "3kwriterrev",
+            Some(hex_hash.clone()),
+        )
+        .await
+        .unwrap();
+    let space_rev = reader
+        .space
+        .list_writers(&s.space, 10, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.did == WRITER_BYTES_DID)
+        .unwrap()
+        .space_rev;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let export = |space: &str| format!("/xrpc/com.atproto.space.exportSpaceMeta?space={space}");
+    let writer_key = format!("writer/{WRITER_BYTES_DID}");
+
+    let (status, archive) = get_bytes(&s.client, &export(&beta), &s.author_token, None).await;
+    assert_eq!(status, Status::Ok);
+    assert_eq!(byte_after_star_metadata(&archive), Some(0x01));
+    assert_eq!(archive.last(), Some(&0x00));
+    let decoded = decode_star(&archive).unwrap();
+    assert_eq!(
+        decoded.metadata.get("space"),
+        Some(&Drisl::Str(beta.clone()))
+    );
+    let (_, value) = decoded
+        .pairs
+        .iter()
+        .find(|(key, _)| key == &writer_key)
+        .unwrap();
+    let writer = Drisl::decode(value, &mut 0).unwrap();
+    assert_eq!(
+        writer.get("repoRev"),
+        Some(&Drisl::Str("3kwriterrev".to_string()))
+    );
+    assert_eq!(writer.get("spaceRev"), Some(&Drisl::Str(space_rev.clone())));
+    assert_eq!(
+        writer.get("data"),
+        Some(&Drisl::Bytes(hex::decode(&hex_hash).unwrap()))
+    );
+    assert_eq!(writer.get("rev"), None);
+
+    // The alpha form is as it was.
+    let (status, alpha) = get_bytes(&s.client, &export(&s.space), &s.author_token, None).await;
+    assert_eq!(status, Status::Ok);
+    let decoded = decode_star(&alpha).unwrap();
+    let (_, value) = decoded
+        .pairs
+        .iter()
+        .find(|(key, _)| key == &writer_key)
+        .unwrap();
+    let writer = Drisl::decode(value, &mut 0).unwrap();
+    assert_eq!(
+        writer.get("rev"),
+        Some(&Drisl::Str("3kwriterrev".to_string()))
+    );
+    assert_eq!(writer.get("repoRev"), None);
+
+    // Imported on a fresh host, the writer keeps its revisions.
+    let (_target_dir, target) = common::get_client().await;
+    let target_token = create_active_account(&target, AUTHOR_DID, "spcbetameta").await;
+    let (status, body) = post_bytes(
+        &target,
+        "/xrpc/com.atproto.space.importSpaceMeta",
+        &target_token,
+        archive,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let restored = store_reader(&target, AUTHOR_DID).await;
+    let writers = restored
+        .space
+        .list_writers(&s.space, 10, None)
+        .await
+        .unwrap();
+    assert_eq!(writers.len(), 1);
+    assert_eq!(writers[0].did, WRITER_BYTES_DID);
+    assert_eq!(writers[0].rev, "3kwriterrev");
+    assert_eq!(writers[0].space_rev, space_rev);
+}
+
+#[tokio::test]
+async fn space_meta_export_import_round_trip() {
+    use rsky_space::star::{decode_star, Drisl};
+    let s = setup().await;
+    // The writer set's digests take every shape an archive can carry: a
+    // hex digest (exported as bytes), a non-hex legacy value (exported as a
+    // string), and none at all (exported as null).
+    let reader = store_reader(&s.client, AUTHOR_DID).await;
+    let hex_hash = "ab".repeat(32);
+    for (did, hash) in [
+        (WRITER_BYTES_DID, Some(hex_hash.clone())),
+        (WRITER_STR_DID, Some("not-a-hex-digest".to_string())),
+        (WRITER_NULL_DID, None),
+    ] {
+        reader
+            .space
+            .upsert_writer(&s.space, did, "3kwriterrev", hash)
+            .await
+            .unwrap();
+    }
+
+    let (status, archive) = get_bytes(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.exportSpaceMeta?space={}", s.space),
+        &s.author_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    let decoded = decode_star(&archive).unwrap();
+    assert_eq!(
+        decoded.metadata.get("$type"),
+        Some(&Drisl::Str("atproto-space-meta".to_string()))
+    );
+    assert_eq!(decoded.metadata.get("ver"), Some(&Drisl::Int(1)));
+    assert_eq!(
+        decoded.metadata.get("space"),
+        Some(&Drisl::Str(s.space.clone()))
+    );
+    // Policy, member list and writer set, in key order.
+    let keys: Vec<&str> = decoded.pairs.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            format!("com.atproto.memberspace.member/{MEMBER_DID}").as_str(),
+            "policy",
+            format!("writer/{WRITER_BYTES_DID}").as_str(),
+            format!("writer/{WRITER_NULL_DID}").as_str(),
+            format!("writer/{WRITER_STR_DID}").as_str(),
+        ]
+    );
+    let value = |key: &str| -> Drisl {
+        let (_, bytes) = decoded.pairs.iter().find(|(k, _)| k == key).unwrap();
+        Drisl::decode(bytes, &mut 0).unwrap()
+    };
+    assert_eq!(
+        value("policy").to_json()["$type"],
+        "com.atproto.memberspace.policy"
+    );
+    let member = value(&format!("com.atproto.memberspace.member/{MEMBER_DID}")).to_json();
+    assert_eq!(member["read"], true, "{member}");
+    assert_eq!(member["write"], true, "{member}");
+    let writer = value(&format!("writer/{WRITER_BYTES_DID}"));
+    assert_eq!(
+        writer.get("rev"),
+        Some(&Drisl::Str("3kwriterrev".to_string()))
+    );
+    assert_eq!(
+        writer.get("data"),
+        Some(&Drisl::Bytes(hex::decode(&hex_hash).unwrap()))
+    );
+    assert_eq!(
+        value(&format!("writer/{WRITER_STR_DID}")).get("data"),
+        Some(&Drisl::Str("not-a-hex-digest".to_string()))
+    );
+    assert_eq!(
+        value(&format!("writer/{WRITER_NULL_DID}")).get("data"),
+        Some(&Drisl::Null)
+    );
+
+    // The archive restores the space on a fresh host: the definition is
+    // created, and members and writers come back as they were.
+    let (_target_dir, target) = common::get_client().await;
+    let target_token = create_active_account(&target, AUTHOR_DID, "spcmetatarget").await;
+    let import = "/xrpc/com.atproto.space.importSpaceMeta";
+    let (status, body) = post_bytes(&target, import, &target_token, archive.clone()).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let restored = store_reader(&target, AUTHOR_DID).await;
+    let def = restored.space.live_space_def(&s.space).await.unwrap();
+    assert_eq!(def.policy.type_name(), "com.atproto.memberspace.policy");
+    let members = restored
+        .space
+        .list_members(&s.space, 10, None)
+        .await
+        .unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].did, MEMBER_DID);
+    assert!(members[0].read && members[0].write);
+    let mut writers: Vec<(String, Option<String>)> = restored
+        .space
+        .list_writers(&s.space, 10, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.did, row.hash))
+        .collect();
+    writers.sort();
+    assert_eq!(
+        writers,
+        vec![
+            (WRITER_BYTES_DID.to_string(), Some(hex_hash.clone())),
+            (WRITER_NULL_DID.to_string(), None),
+            (
+                WRITER_STR_DID.to_string(),
+                Some("not-a-hex-digest".to_string())
+            ),
+        ]
+    );
+
+    // Importing over an existing definition replaces its state rather than
+    // conflicting: a second archive with no members and no writers clears
+    // both and swaps the policy.
+    let replacement = meta_archive(
+        Some(&s.space),
+        vec![(
+            "policy",
+            drisl(json!({"$type": "com.atproto.personalspace.policy"})),
+        )],
+    );
+    let (status, body) = post_bytes(&target, import, &target_token, replacement).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let def = restored.space.live_space_def(&s.space).await.unwrap();
+    assert_eq!(def.policy.type_name(), "com.atproto.personalspace.policy");
+    assert!(restored
+        .space
+        .list_members(&s.space, 10, None)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(restored
+        .space
+        .list_writers(&s.space, 10, None)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // A space whose policy keeps no member list exports just its policy.
+    let (status, archive) = get_bytes(
+        &target,
+        &format!("/xrpc/com.atproto.space.exportSpaceMeta?space={}", s.space),
+        &target_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    let keys: Vec<String> = decode_star(&archive)
+        .unwrap()
+        .pairs
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(keys, vec!["policy".to_string()]);
+}
+
+#[tokio::test]
+async fn export_space_meta_rejects_bad_requests() {
+    let s = setup().await;
+    let export = |space: &str| format!("/xrpc/com.atproto.space.exportSpaceMeta?space={space}");
+
+    // not a space URI
+    let (status, body) = get_json(&s.client, &export("not-a-space"), &s.author_token).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRequest", "{body}");
+
+    // only the authority may export, even a member with read access
+    let (status, body) = get_json(&s.client, &export(&s.space), &s.member_token).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "NotSpaceOwner", "{body}");
+
+    // a space the authority never created
+    let missing = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/missing");
+    let (status, body) = get_json(&s.client, &export(&missing), &s.author_token).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "SpaceNotFound", "{body}");
+
+    // a deleted space is not exported
+    let (status, _) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": s.space}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    let (status, body) = get_json(&s.client, &export(&s.space), &s.author_token).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "SpaceDeleted", "{body}");
+
+    // no session at all
+    let response = s.client.get(export(&s.space)).dispatch().await;
+    assert_ne!(response.status(), Status::Ok);
+}
+
+#[tokio::test]
+async fn import_space_meta_rejects_malformed_archives() {
+    let s = setup().await;
+    let import = "/xrpc/com.atproto.space.importSpaceMeta";
+    let space = s.space.as_str();
+    let member_key = format!("com.atproto.memberspace.member/{MEMBER_DID}");
+    let writer_key = format!("writer/{WRITER_BYTES_DID}");
+    let cases: Vec<(&str, Vec<u8>, &str, &str)> = vec![
+        (
+            "not a STAR archive",
+            b"definitely not an archive".to_vec(),
+            "InvalidSpaceMeta",
+            "bad space meta archive",
+        ),
+        (
+            "metadata without a space",
+            meta_archive(None, vec![("policy", memberspace_policy())]),
+            "InvalidSpaceMeta",
+            "without a space",
+        ),
+        (
+            "metadata naming something that is not a space",
+            meta_archive(Some("at://nope"), vec![("policy", memberspace_policy())]),
+            "InvalidRequest",
+            "invalid space uri",
+        ),
+        (
+            "a space with another authority",
+            meta_archive(
+                Some(&format!("at://{MEMBER_DID}/space/{SPACE_TYPE}/main")),
+                vec![("policy", memberspace_policy())],
+            ),
+            "NotSpaceOwner",
+            "only the space authority",
+        ),
+        (
+            "a value that is not DRISL",
+            meta_archive(Some(space), vec![("policy", vec![0xff])]),
+            "InvalidRequest",
+            "bad archive value",
+        ),
+        (
+            "an unknown policy",
+            meta_archive(
+                Some(space),
+                vec![("policy", drisl(json!({"$type": "com.example.nopolicy"})))],
+            ),
+            "UnsupportedPolicy",
+            "",
+        ),
+        (
+            "a member key that is not a DID",
+            meta_archive(
+                Some(space),
+                vec![
+                    (
+                        "com.atproto.memberspace.member/alice",
+                        drisl(json!({"read": true, "write": true})),
+                    ),
+                    ("policy", memberspace_policy()),
+                ],
+            ),
+            "InvalidRequest",
+            "malformed member key",
+        ),
+        (
+            "a member without its write flag",
+            meta_archive(
+                Some(space),
+                vec![
+                    (member_key.as_str(), drisl(json!({"read": true}))),
+                    ("policy", memberspace_policy()),
+                ],
+            ),
+            "InvalidRequest",
+            "malformed member value",
+        ),
+        (
+            "a writer key that is not a DID",
+            meta_archive(
+                Some(space),
+                vec![
+                    ("policy", memberspace_policy()),
+                    ("writer/bob", drisl(json!({"rev": "3k"}))),
+                ],
+            ),
+            "InvalidRequest",
+            "malformed writer key",
+        ),
+        (
+            "a writer without a rev",
+            meta_archive(
+                Some(space),
+                vec![
+                    ("policy", memberspace_policy()),
+                    (writer_key.as_str(), drisl(json!({"data": null}))),
+                ],
+            ),
+            "InvalidRequest",
+            "malformed writer value",
+        ),
+        (
+            "state this host does not implement",
+            meta_archive(
+                Some(space),
+                vec![
+                    ("com.example.unknown/thing", drisl(json!({}))),
+                    ("policy", memberspace_policy()),
+                ],
+            ),
+            "UnsupportedPolicy",
+            "unrecognized policy state key",
+        ),
+        (
+            "no policy",
+            meta_archive(
+                Some(space),
+                vec![(
+                    member_key.as_str(),
+                    drisl(json!({"read": true, "write": true})),
+                )],
+            ),
+            "InvalidRequest",
+            "without a policy",
+        ),
+    ];
+    for (case, archive, error, message) in cases {
+        let (status, body) = post_bytes(&s.client, import, &s.author_token, archive).await;
+        assert_eq!(status, Status::BadRequest, "{case}: {body}");
+        assert_eq!(body["error"], error, "{case}: {body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(message),
+            "{case}: {body}"
+        );
+    }
+
+    // None of the rejected archives touched the stored state.
+    let reader = store_reader(&s.client, AUTHOR_DID).await;
+    let def = reader.space.live_space_def(&s.space).await.unwrap();
+    assert_eq!(def.policy.type_name(), "com.atproto.memberspace.policy");
+    let members = reader.space.list_members(&s.space, 10, None).await.unwrap();
+    assert_eq!(members.len(), 1);
+
+    // no session at all
+    let response = s
+        .client
+        .post(import)
+        .header(ContentType::Binary)
+        .body(meta_archive(
+            Some(space),
+            vec![("policy", memberspace_policy())],
+        ))
+        .dispatch()
+        .await;
+    assert_ne!(response.status(), Status::Ok);
+}
+
+/// The STAR archive of `records` as `getRepo` would serve it, minus the
+/// commit digest unless one is given.
+fn repo_archive(
+    space: Option<&str>,
+    repo: &str,
+    data: Option<Vec<u8>>,
+    records: Vec<(&str, Vec<u8>)>,
+) -> Vec<u8> {
+    let mut metadata = vec![
+        (
+            "$type".to_string(),
+            rsky_space::star::Drisl::Str(rsky_space::star::PROFILE_SPACE_REPO.to_string()),
+        ),
+        (
+            "repo".to_string(),
+            rsky_space::star::Drisl::Str(repo.to_string()),
+        ),
+    ];
+    if let Some(space) = space {
+        metadata.push((
+            "space".to_string(),
+            rsky_space::star::Drisl::Str(space.to_string()),
+        ));
+    }
+    if let Some(data) = data {
+        metadata.push(("data".to_string(), rsky_space::star::Drisl::Bytes(data)));
+    }
+    let records: Vec<(String, Vec<u8>)> = records
+        .into_iter()
+        .map(|(path, value)| (path.to_string(), value))
+        .collect();
+    rsky_space::star::encode_star(&rsky_space::star::Drisl::Map(metadata), &records)
+}
+
+/// `repo_archive` with the commit digest a real export carries over `records`.
+fn digested_repo_archive(
+    space: Option<&str>,
+    repo: &str,
+    records: Vec<(&str, Vec<u8>)>,
+) -> Vec<u8> {
+    let mut lthash = rsky_space::lthash::LtHash::new();
+    for (path, value) in &records {
+        let (collection, rkey) = path.split_once('/').unwrap();
+        let cid = rsky_space::car::cid_for_block(0x71, value).to_string();
+        lthash.add(&rsky_space::lthash::element(collection, rkey, &cid));
+    }
+    repo_archive(space, repo, Some(lthash.hash().to_vec()), records)
+}
+
+fn post_record(text: &str) -> Vec<u8> {
+    drisl(json!({"$type": COLLECTION, "text": text}))
+}
+
+async fn list_rkeys(client: &Client, space: &str, repo: &str, token: &str) -> Vec<String> {
+    let (status, body) = get_json(
+        client,
+        &format!("/xrpc/com.atproto.space.listRecords?space={space}&repo={repo}"),
+        token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    body["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["rkey"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn import_repo_restores_star_and_car_archives() {
+    let s = setup().await;
+    create_post(&s, "3kfirst", "hello space").await;
+    create_post(&s, "3ksecond", "more").await;
+    let get_repo = format!(
+        "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
+        s.space
+    );
+    let (status, star) = get_bytes(&s.client, &get_repo, &s.author_token, None).await;
+    assert_eq!(status, Status::Ok);
+    let (status, car) = get_bytes(
+        &s.client,
+        &get_repo,
+        &s.author_token,
+        Some("application/vnd.ipld.car"),
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    let (status, meta) = get_bytes(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.exportSpaceMeta?space={}", s.space),
+        &s.author_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+
+    // Migrate to a fresh host: the authority's repo needs its space first.
+    let (_target_dir, target) = common::get_client().await;
+    let token = create_active_account(&target, AUTHOR_DID, "spcrepotarget").await;
+    let import = "/xrpc/com.atproto.space.importRepo";
+    let (status, body) = post_bytes(&target, import, &token, star.clone()).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "SpaceNotFound", "{body}");
+    let (status, body) = post_bytes(
+        &target,
+        "/xrpc/com.atproto.space.importSpaceMeta",
+        &token,
+        meta,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    // The STAR archive restores every record, its digest checked against
+    // the archive's commit.
+    let (status, body) = post_bytes(&target, import, &token, star).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        list_rkeys(&target, &s.space, AUTHOR_DID, &token).await,
+        vec!["3kfirst", "3ksecond"]
+    );
+
+    // An import replaces what the host holds: a one-record archive leaves
+    // one record behind.
+    let (status, body) = post_bytes(
+        &target,
+        import,
+        &token,
+        digested_repo_archive(
+            Some(&s.space),
+            AUTHOR_DID,
+            vec![(&format!("{COLLECTION}/3konly"), post_record("only"))],
+        ),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        list_rkeys(&target, &s.space, AUTHOR_DID, &token).await,
+        vec!["3konly"]
+    );
+
+    // The CAR stream names neither space nor repo: the space comes from the
+    // query and the repo is the caller's.
+    let (status, body) = post_bytes(&target, import, &token, car.clone()).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("a space is required"),
+        "{body}"
+    );
+    let (status, body) =
+        post_bytes(&target, &format!("{import}?space={}", s.space), &token, car).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        list_rkeys(&target, &s.space, AUTHOR_DID, &token).await,
+        vec!["3kfirst", "3ksecond"]
+    );
+
+    // A member's repo in a space anchored elsewhere needs no local space
+    // definition: only the space's authority must import the meta first.
+    let member_token = create_active_account(&target, MEMBER_DID, "spcrepomember").await;
+    let (status, body) = post_bytes(
+        &target,
+        import,
+        &member_token,
+        digested_repo_archive(
+            Some(&s.space),
+            MEMBER_DID,
+            vec![(
+                &format!("{COLLECTION}/3kmember"),
+                post_record("from a member"),
+            )],
+        ),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let member_reader = store_reader(&target, MEMBER_DID).await;
+    let space_id = rsky_space::space_id::SpaceId::parse(&s.space).unwrap();
+    assert!(member_reader
+        .space
+        .get_space_def(&space_id.uri())
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn import_repo_rejects_malformed_archives() {
+    let s = setup().await;
+    let import = "/xrpc/com.atproto.space.importRepo";
+    let space = s.space.as_str();
+    let record_path = format!("{COLLECTION}/3kone");
+    let cases: Vec<(&str, String, Vec<u8>, &str, &str)> = vec![
+        (
+            "a STAR archive that does not parse",
+            import.to_string(),
+            [rsky_space::star::STAR_MAGIC.as_slice(), &[0xff, 0xff]].concat(),
+            "InvalidRepoFile",
+            "bad repo archive",
+        ),
+        (
+            "a record path without a collection",
+            import.to_string(),
+            repo_archive(
+                Some(space),
+                AUTHOR_DID,
+                None,
+                vec![("norkey", post_record("x"))],
+            ),
+            "InvalidRepoFile",
+            "bad record path",
+        ),
+        (
+            "record bytes that are not DRISL",
+            import.to_string(),
+            repo_archive(
+                Some(space),
+                AUTHOR_DID,
+                None,
+                vec![(&record_path, vec![0xff])],
+            ),
+            "InvalidRepoFile",
+            "bad record bytes",
+        ),
+        (
+            "a STAR archive without a space",
+            import.to_string(),
+            repo_archive(
+                None,
+                AUTHOR_DID,
+                None,
+                vec![(&record_path, post_record("x"))],
+            ),
+            "InvalidRepoFile",
+            "does not name its space",
+        ),
+        (
+            "a space that does not parse",
+            import.to_string(),
+            repo_archive(
+                Some("at://nope"),
+                AUTHOR_DID,
+                None,
+                vec![(&record_path, post_record("x"))],
+            ),
+            "InvalidRepoFile",
+            "names an invalid space",
+        ),
+        (
+            "someone else's repo",
+            import.to_string(),
+            repo_archive(
+                Some(space),
+                MEMBER_DID,
+                None,
+                vec![(&record_path, post_record("x"))],
+            ),
+            "RepoMismatch",
+            "repo must equal the authenticated subject",
+        ),
+        (
+            "a digest that does not match the records",
+            import.to_string(),
+            repo_archive(
+                Some(space),
+                AUTHOR_DID,
+                Some(vec![0u8; 32]),
+                vec![(&record_path, post_record("x"))],
+            ),
+            "InvalidRepoFile",
+            "digest does not match",
+        ),
+        (
+            "neither STAR nor CAR",
+            format!("{import}?space={space}"),
+            b"definitely not an archive".to_vec(),
+            "InvalidRepoFile",
+            "bad repo archive",
+        ),
+    ];
+    for (case, path, archive, error, message) in cases {
+        let (status, body) = post_bytes(&s.client, &path, &s.author_token, archive).await;
+        assert_eq!(status, Status::BadRequest, "{case}: {body}");
+        assert_eq!(body["error"], error, "{case}: {body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(message),
+            "{case}: {body}"
+        );
+    }
+
+    // A CAR whose blocks are cut short is rejected before anything is
+    // replaced.
+    create_post(&s, "3kkept", "kept").await;
+    let get_repo = format!("/xrpc/com.atproto.space.getRepo?space={space}&repo={AUTHOR_DID}");
+    let (_, car) = get_bytes(
+        &s.client,
+        &get_repo,
+        &s.author_token,
+        Some("application/vnd.ipld.car"),
+    )
+    .await;
+    let (status, body) = post_bytes(
+        &s.client,
+        &format!("{import}?space={space}"),
+        &s.author_token,
+        car[..car.len() - 8].to_vec(),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(
+        list_rkeys(&s.client, space, AUTHOR_DID, &s.author_token).await,
+        vec!["3kkept"]
+    );
+
+    // no session at all
+    let response = s
+        .client
+        .post(import)
+        .header(ContentType::Binary)
+        .body(repo_archive(Some(space), AUTHOR_DID, None, vec![]))
+        .dispatch()
+        .await;
+    assert_ne!(response.status(), Status::Ok);
+}
+
+const NOTIFY_CREDENTIAL_REVOKED: &str = "/xrpc/com.atproto.space.notifyCredentialRevoked";
+
+/// Whether this host has recorded `jti` as revoked for `space`.
+async fn credential_revoked(client: &Client, space: &str, jti: &str) -> bool {
+    client
+        .rocket()
+        .state::<AccountManager>()
+        .unwrap()
+        .is_space_credential_revoked(space, jti)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn notify_credential_revoked_rejects_revoked_credentials() {
+    let s = setup().await;
+    create_post(&s, "3kfirst", "hello").await;
+    let credential = mint_credential(&s).await;
+    let jti = credential_claims(&credential)["jti"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let get_record = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kfirst",
+        s.space
+    );
+    let (status, body) = get_json(&s.client, &get_record, &credential).await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    // The authority tells its own repo host (itself) the credential is
+    // revoked: the credential no longer reads the repo.
+    let author_keypair = actor_keypair(&s.client, AUTHOR_DID).await;
+    let token = mint_space_service_token(
+        &author_keypair,
+        AUTHOR_DID,
+        AUTHOR_DID,
+        rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &token,
+        json!({"space": s.space, "credentials": [jti]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let (status, _) = get_json(&s.client, &get_record, &credential).await;
+    assert_ne!(status, Status::Ok);
+    assert!(credential_revoked(&s.client, &s.space, &jti).await);
+
+    // Addressed to a member's repo on the same host, the revocation is
+    // recorded for the whole host.
+    let token = mint_space_service_token(
+        &author_keypair,
+        AUTHOR_DID,
+        MEMBER_DID,
+        rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &token,
+        json!({"space": s.space, "credentials": ["jti-for-member"]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert!(credential_revoked(&s.client, &s.space, "jti-for-member").await);
+}
+
+const NOTIFY_CREDENTIALS_REVOKED: &str = "/xrpc/com.atproto.space.notifyCredentialsRevoked";
+const NOTIFY_CREDENTIALS_REVOKED_LXM: &str = "com.atproto.space.notifyCredentialsRevoked";
+
+/// The 0016 beta renames notifyCredentialRevoked to notifyCredentialsRevoked
+/// (same input; service auth bound to the new `lxm`). It takes the space in
+/// either form, and the revoked credential no longer reads. The alpha method
+/// stays. A token bound to the alpha `lxm` is refused here, and 1 to 100
+/// jtis are required.
+#[tokio::test]
+async fn notify_credentials_revoked_is_the_beta_name_for_revocation() {
+    let s = setup().await;
+    create_post(&s, "3kfirst", "hello").await;
+    let credential = mint_credential(&s).await;
+    let jti = credential_claims(&credential)["jti"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let get_record = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kfirst",
+        s.space
+    );
+    let (status, body) = get_json(&s.client, &get_record, &credential).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let author_keypair = actor_keypair(&s.client, AUTHOR_DID).await;
+    let token =
+        |lxm: &str| mint_space_service_token(&author_keypair, AUTHOR_DID, AUTHOR_DID, lxm).unwrap();
+
+    // A token for the alpha method does not authorize the beta one.
+    let (status, _) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIALS_REVOKED,
+        &token(
+            rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM,
+        ),
+        json!({"space": beta, "credentials": [jti]}),
+    )
+    .await;
+    assert_ne!(status, Status::Ok);
+    assert!(!credential_revoked(&s.client, &s.space, &jti).await);
+
+    // 1 to 100 jtis.
+    for credentials in [vec![], (0..101).map(|i| format!("jti-{i}")).collect()] {
+        let (status, body) = post_json(
+            &s.client,
+            NOTIFY_CREDENTIALS_REVOKED,
+            &token(NOTIFY_CREDENTIALS_REVOKED_LXM),
+            json!({"space": beta, "credentials": credentials}),
+        )
+        .await;
+        assert_eq!(status, Status::BadRequest, "{body}");
+        assert_eq!(body["error"], "InvalidRequest", "{body}");
+    }
+
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIALS_REVOKED,
+        &token(NOTIFY_CREDENTIALS_REVOKED_LXM),
+        json!({"space": beta, "credentials": [jti]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert!(credential_revoked(&s.client, &s.space, &jti).await);
+    let (status, _) = get_json(&s.client, &get_record, &credential).await;
+    assert_ne!(status, Status::Ok);
+
+    // Addressed to a repo this host does not keep, the notice is refused.
+    let elsewhere = mint_space_service_token(
+        &author_keypair,
+        AUTHOR_DID,
+        "did:plc:notheldhereaaaaaaaaaaaaa",
+        NOTIFY_CREDENTIALS_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, _) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIALS_REVOKED,
+        &elsewhere,
+        json!({"space": beta, "credentials": ["jti-elsewhere"]}),
+    )
+    .await;
+    assert_ne!(status, Status::Ok);
+    assert!(!credential_revoked(&s.client, &s.space, "jti-elsewhere").await);
+
+    // The alpha method still answers, with its own lxm.
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &token(
+            rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM,
+        ),
+        json!({"space": s.space, "credentials": ["jti-alpha"]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert!(credential_revoked(&s.client, &s.space, "jti-alpha").await);
+}
+
+const REMOTE_AUTHORITY: &str = "did:plc:remoteauthorityzzzzzzzz";
+
+/// A keypair for an account on another host, and its DID document in this
+/// host's resolver cache, so credentials and service tokens it signs verify
+/// here without a network.
+async fn remote_account(client: &Client, did: &str) -> secp256k1::Keypair {
+    use rsky_identity::types::{DidDocument, VerificationMethod};
+    let secp = secp256k1::Secp256k1::new();
+    let keypair = secp256k1::Keypair::from_secret_key(
+        &secp,
+        &secp256k1::SecretKey::from_slice(&[0x5au8; 32]).unwrap(),
+    );
+    let did_key = encode_did_key(&keypair.public_key());
+    let multibase = did_key.strip_prefix("did:key:").unwrap().to_string();
+    let method = |fragment: &str| VerificationMethod {
+        id: format!("{did}#{fragment}"),
+        r#type: "Multikey".to_string(),
+        controller: did.to_string(),
+        public_key_multibase: Some(multibase.clone()),
+    };
+    let doc = DidDocument {
+        context: None,
+        id: did.to_string(),
+        also_known_as: None,
+        verification_method: Some(vec![method("atproto"), method("atproto_space")]),
+        service: None,
+    };
+    let resolver = client
+        .rocket()
+        .state::<rsky_pds::SharedIdResolver>()
+        .unwrap();
+    let lock = resolver.id_resolver.read().await;
+    lock.did
+        .cache
+        .as_ref()
+        .expect("a DID cache")
+        .cache_did(did.to_string(), doc)
+        .await
+        .unwrap();
+    keypair
+}
+
+/// The case `notifyCredentialRevoked` exists for: the space's authority is
+/// on another host and a member's repo is here. Once the authority says a
+/// credential is revoked, every method that accepts the credential refuses
+/// it: the reads of the repo already did, a registration for its write
+/// notifications did not.
+#[tokio::test]
+async fn a_revoked_credential_from_a_remote_authority_is_refused() {
+    use rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM;
+    let (_dir, client) = common::get_client().await;
+    let author_token = create_active_account(&client, AUTHOR_DID, "spcremoterev").await;
+    let authority = remote_account(&client, REMOTE_AUTHORITY).await;
+    let space = format!("at://{REMOTE_AUTHORITY}/space/{SPACE_TYPE}/main");
+
+    // The local account's repo in the remote space.
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.createRecord",
+        &author_token,
+        json!({
+            "space": space,
+            "repo": AUTHOR_DID,
+            "collection": COLLECTION,
+            "rkey": "3kremote",
+            "record": {"text": "in a remote space"}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let credential =
+        craft_credential_jwt_with_jti(REMOTE_AUTHORITY, &space, "remote-jti", Some(&authority));
+    // Each method that takes the credential for the local repo: the reads,
+    // and a syncer's registration for the repo's write notifications.
+    let notify =
+        json!({"space": space, "repo": AUTHOR_DID, "endpoint": "https://syncer.example.com"});
+    let calls = [
+        (
+            "GET",
+            format!(
+                "/xrpc/com.atproto.space.getRecord?space={space}&repo={AUTHOR_DID}\
+                 &collection={COLLECTION}&rkey=3kremote"
+            ),
+        ),
+        (
+            "GET",
+            format!("/xrpc/com.atproto.space.getRepoState?space={space}&repo={AUTHOR_DID}"),
+        ),
+        ("POST", "/xrpc/com.atproto.space.registerNotify".to_string()),
+        (
+            "POST",
+            "/xrpc/com.atproto.space.unregisterNotify".to_string(),
+        ),
+    ];
+    let call = |method: &'static str, path: String| {
+        let (client, credential, notify) = (&client, &credential, &notify);
+        async move {
+            match method {
+                "GET" => get_json(client, &path, credential).await,
+                _ => post_json(client, &path, credential, notify.clone()).await,
+            }
+        }
+    };
+    for (method, path) in &calls {
+        let (status, body) = call(method, path.clone()).await;
+        assert_eq!(status, Status::Ok, "{path} before revocation: {body}");
+    }
+
+    let token = mint_space_service_token(
+        &authority,
+        REMOTE_AUTHORITY,
+        AUTHOR_DID,
+        NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &token,
+        json!({"space": space, "credentials": ["remote-jti"]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    for (method, path) in &calls {
+        let (status, body) = call(method, path.clone()).await;
+        assert_ne!(status, Status::Ok, "{path} after revocation: {body}");
+    }
+
+    // Addressed to the authority itself, which has no repo here, the notice
+    // is refused.
+    let token = mint_space_service_token(
+        &authority,
+        REMOTE_AUTHORITY,
+        REMOTE_AUTHORITY,
+        NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &token,
+        json!({"space": space, "credentials": ["remote-jti-2"]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidToken", "{body}");
+}
+
+/// A credential that names its space in the 0016 beta form (`sub` is
+/// `at:space/...`, as the reference PDS issues them) reads the space under
+/// either form, and a revocation holds whichever form named the space.
+#[tokio::test]
+async fn a_credential_naming_its_space_in_the_beta_form_is_accepted() {
+    use rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM;
+    let (_dir, client) = common::get_client().await;
+    let author_token = create_active_account(&client, AUTHOR_DID, "spcbetasub").await;
+    let authority = remote_account(&client, REMOTE_AUTHORITY).await;
+    let alpha = format!("at://{REMOTE_AUTHORITY}/space/{SPACE_TYPE}/main");
+    let beta = format!("at:space/{REMOTE_AUTHORITY}/{SPACE_TYPE}/main");
+
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.createRecord",
+        &author_token,
+        json!({
+            "space": alpha,
+            "repo": AUTHOR_DID,
+            "collection": COLLECTION,
+            "rkey": "3kbetasub",
+            "record": {"text": "read with a beta credential"}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let credential =
+        craft_credential_jwt_with_jti(REMOTE_AUTHORITY, &beta, "beta-jti", Some(&authority));
+    let read = |space: String| {
+        let (client, credential) = (&client, &credential);
+        async move {
+            get_json(
+                client,
+                &format!(
+                    "/xrpc/com.atproto.space.getRecord?space={space}&repo={AUTHOR_DID}\
+                     &collection={COLLECTION}&rkey=3kbetasub"
+                ),
+                credential,
+            )
+            .await
+        }
+    };
+    for space in [&alpha, &beta] {
+        let (status, body) = read(space.clone()).await;
+        assert_eq!(status, Status::Ok, "{space} before revocation: {body}");
+    }
+
+    let token = mint_space_service_token(
+        &authority,
+        REMOTE_AUTHORITY,
+        AUTHOR_DID,
+        NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &token,
+        json!({"space": alpha, "credentials": ["beta-jti"]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    for space in [&alpha, &beta] {
+        let (status, body) = read(space.clone()).await;
+        assert_ne!(status, Status::Ok, "{space} after revocation: {body}");
+    }
+}
+
+/// When the host cannot tell whether a credential was revoked, it must not
+/// assume it wasn't: the credential is refused. A revocations table whose
+/// `jti` column is gone stands in for a lookup that fails.
+#[tokio::test]
+async fn a_credential_is_refused_when_the_revocation_lookup_fails() {
+    use rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM;
+    let s = setup().await;
+    create_post(&s, "3kfirst", "hello").await;
+    let credential = mint_credential(&s).await;
+    let get_record = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kfirst",
+        s.space
+    );
+    let (status, body) = get_json(&s.client, &get_record, &credential).await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    // Another credential's revocation creates the table.
+    let token = mint_space_service_token(
+        &actor_keypair(&s.client, AUTHOR_DID).await,
+        AUTHOR_DID,
+        AUTHOR_DID,
+        NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &token,
+        json!({"space": s.space, "credentials": ["another-jti"]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    s.client
+        .rocket()
+        .state::<AccountManager>()
+        .unwrap()
+        .db
+        .run(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE rsky_revoked_space_credential RENAME COLUMN jti TO broken",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let (status, body) = get_json(&s.client, &get_record, &credential).await;
+    assert_ne!(status, Status::Ok, "{body}");
+}
+
+#[tokio::test]
+async fn notify_credential_revoked_rejects_bad_requests() {
+    use rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM;
+    let s = setup().await;
+    let author_keypair = actor_keypair(&s.client, AUTHOR_DID).await;
+    let valid = mint_space_service_token(
+        &author_keypair,
+        AUTHOR_DID,
+        AUTHOR_DID,
+        NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+
+    // No bearer token: the request is refused. (Which status it is refused
+    // with is pinned by `notify_credential_revoked_without_a_token_is_unauthorized`.)
+    let response = s
+        .client
+        .post(NOTIFY_CREDENTIAL_REVOKED)
+        .header(ContentType::JSON)
+        .body(json!({"space": s.space, "credentials": ["a"]}).to_string())
+        .dispatch()
+        .await;
+    assert_ne!(response.status(), Status::Ok);
+
+    // not a space URI
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &valid,
+        json!({"space": "not-a-space", "credentials": ["a"]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRequest", "{body}");
+
+    // between 1 and 100 jtis
+    let too_many: Vec<String> = (0..101).map(|n| format!("jti-{n}")).collect();
+    for credentials in [json!([]), json!(too_many)] {
+        let (status, body) = post_json(
+            &s.client,
+            NOTIFY_CREDENTIAL_REVOKED,
+            &valid,
+            json!({"space": s.space, "credentials": credentials}),
+        )
+        .await;
+        assert_eq!(status, Status::BadRequest, "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("1 to 100"),
+            "{body}"
+        );
+    }
+
+    // a token that is not a service JWT, or is for another method
+    let wrong_lxm =
+        mint_space_service_token(&author_keypair, AUTHOR_DID, AUTHOR_DID, NOTIFY_WRITE_LXM)
+            .unwrap();
+    for token in ["garbage", wrong_lxm.as_str()] {
+        let (status, _) = post_json(
+            &s.client,
+            NOTIFY_CREDENTIAL_REVOKED,
+            token,
+            json!({"space": s.space, "credentials": ["a"]}),
+        )
+        .await;
+        assert_ne!(status, Status::Ok);
+    }
+
+    // a validly signed token from someone other than the space's authority
+    let member_keypair = actor_keypair(&s.client, MEMBER_DID).await;
+    let not_authority = mint_space_service_token(
+        &member_keypair,
+        MEMBER_DID,
+        AUTHOR_DID,
+        NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &not_authority,
+        json!({"space": s.space, "credentials": ["a"]}),
+    )
+    .await;
+    assert_ne!(status, Status::Ok, "{body}");
+    assert_eq!(body["error"], "InvalidToken", "{body}");
+
+    // none of the rejected requests recorded anything
+    assert!(!credential_revoked(&s.client, &s.space, "a").await);
+}
+
+/// The bearer-token guard answers a missing token with 401, but unlike
+/// notifyWrite's guard it never records its `ApiError` in the request's local
+/// cache, so the default catcher has nothing to render and answers 500
+/// `InternalServerError` instead.
+#[tokio::test]
+async fn notify_credential_revoked_without_a_token_is_unauthorized() {
+    let s = setup().await;
+    let response = s
+        .client
+        .post(NOTIFY_CREDENTIAL_REVOKED)
+        .header(ContentType::JSON)
+        .body(json!({"space": s.space, "credentials": ["a"]}).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Unauthorized);
+    let body: Value = response.into_json().await.unwrap();
+    assert_eq!(body["error"], "AuthenticationRequired", "{body}");
+}
+
+/// A repo CAR in the shape `getRepo` serves, over arbitrary `(path, block)`
+/// entries. Its commit carries the index digest but no real signature:
+/// `importRepo` takes the caller's own repo on the session's word, so only
+/// the digest is checked.
+async fn crafted_car(entries: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
+    use rsky_space::car::{cid_for_block, repo_car_bytes};
+    let mut index = std::collections::BTreeMap::new();
+    let mut blocks = std::collections::HashMap::new();
+    let mut lthash = rsky_space::lthash::LtHash::new();
+    for (path, bytes) in entries {
+        let cid = cid_for_block(0x71, &bytes);
+        lthash.add(&format!("{path}/{cid}"));
+        index.insert(path.to_string(), cid);
+        blocks.insert(cid, bytes);
+    }
+    let commit = rsky_space::types::SignedCommit {
+        ver: 1,
+        hash: serde_bytes::ByteBuf::from(lthash.hash().to_vec()),
+        ikm: serde_bytes::ByteBuf::from(vec![0u8; 32]),
+        sig: serde_bytes::ByteBuf::from(vec![0u8; 64]),
+        mac: serde_bytes::ByteBuf::from(vec![0u8; 32]),
+        rev: "3kcraftedrev".to_string(),
+    };
+    repo_car_bytes(&commit, &index, |cid| blocks.get(cid).cloned())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn import_repo_rejects_malformed_car_records() {
+    let s = setup().await;
+    create_post(&s, "3kkept", "kept").await;
+    let import = format!("/xrpc/com.atproto.space.importRepo?space={}", s.space);
+
+    // The CAR is internally consistent, but its index names a record path
+    // with no collection.
+    let car = crafted_car(vec![("norkey", post_record("x"))]).await;
+    let (status, body) = post_bytes(&s.client, &import, &s.author_token, car).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("bad record path"),
+        "{body}"
+    );
+
+    // A record block whose CID matches but whose bytes are not DAG-CBOR is
+    // refused. (Which status it is refused with is pinned by
+    // `import_repo_answers_undecodable_car_records_as_a_client_error`.)
+    let car = crafted_car(vec![(&format!("{COLLECTION}/3kbad"), vec![0xff])]).await;
+    let (status, body) = post_bytes(&s.client, &import, &s.author_token, car).await;
+    assert_ne!(status, Status::Ok, "{body}");
+    // Neither import replaced what the host holds.
+    assert_eq!(
+        list_rkeys(&s.client, &s.space, AUTHOR_DID, &s.author_token).await,
+        vec!["3kkept"]
+    );
+}
+
+/// The STAR form of the same archive answers `InvalidRequest` ("bad record
+/// bytes"); the CAR form maps the decode failure to `RuntimeError`, a 500 that
+/// reads as a server fault and invites a migration tool to retry forever.
+#[tokio::test]
+async fn import_repo_answers_undecodable_car_records_as_a_client_error() {
+    let s = setup().await;
+    let import = format!("/xrpc/com.atproto.space.importRepo?space={}", s.space);
+    let car = crafted_car(vec![(&format!("{COLLECTION}/3kbad"), vec![0xff])]).await;
+    let (status, body) = post_bytes(&s.client, &import, &s.author_token, car).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRepoFile", "{body}");
+}
+
+#[tokio::test]
+async fn space_methods_report_a_missing_actor_store() {
+    use rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM;
+    let s = setup().await;
+    create_post(&s, "3kfirst", "hello").await;
+    let get_repo = format!(
+        "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
+        s.space
+    );
+    let (_, star) = get_bytes(&s.client, &get_repo, &s.author_token, None).await;
+    let export = format!("/xrpc/com.atproto.space.exportSpaceMeta?space={}", s.space);
+    let (_, meta) = get_bytes(&s.client, &export, &s.author_token, None).await;
+    let actor_store = s.client.rocket().state::<ActorStore>().unwrap();
+
+    // The member's store is present on disk but cannot be opened. The
+    // revocation addressed to it is recorded for the whole host, so it never
+    // needs the store.
+    actor_store.unlink(MEMBER_DID).await.unwrap();
+    let location = actor_store.get_location(MEMBER_DID).unwrap();
+    std::fs::create_dir_all(&location.directory).unwrap();
+    std::fs::write(&location.db_location, b"").unwrap();
+    let token = mint_space_service_token(
+        &actor_keypair(&s.client, AUTHOR_DID).await,
+        AUTHOR_DID,
+        MEMBER_DID,
+        NOTIFY_CREDENTIAL_REVOKED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &token,
+        json!({"space": s.space, "credentials": ["a"]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert!(credential_revoked(&s.client, &s.space, "a").await);
+
+    // The authority's store is gone while its session is still valid.
+    actor_store.unlink(AUTHOR_DID).await.unwrap();
+    let (status, body) = get_json(&s.client, &export, &s.author_token).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "RepoNotFound", "{body}");
+    for (path, archive) in [
+        ("/xrpc/com.atproto.space.importSpaceMeta", meta),
+        ("/xrpc/com.atproto.space.importRepo", star),
+    ] {
+        let (status, body) = post_bytes(&s.client, path, &s.author_token, archive).await;
+        assert_eq!(status, Status::BadRequest, "{path}: {body}");
+        assert_eq!(body["error"], "RepoNotFound", "{path}: {body}");
+    }
+}
+
+/// An upload that ends before its declared `Content-Length` cannot be read.
+/// The local client hands the server the whole body at once, so this speaks
+/// HTTP to a served instance over the same data directory.
+#[tokio::test]
+async fn import_methods_refuse_an_upload_cut_short() {
+    use rocket::tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (dir, client) = common::get_client().await;
+    let token = create_active_account(&client, AUTHOR_DID, "spcshortupload").await;
+    let port = common::serve_in(dir.path()).await;
+    for path in [
+        "/xrpc/com.atproto.space.importSpaceMeta",
+        "/xrpc/com.atproto.space.importRepo",
+    ] {
+        let mut stream = rocket::tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Authorization: Bearer {token}\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Length: 4096\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        // More than the 512 bytes Rocket peeks at before routing, so the
+        // short read surfaces inside the handler rather than in the peek.
+        stream.write_all(&[0u8; 1024]).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response).await;
+        let response = String::from_utf8_lossy(&response);
+        assert!(!response.starts_with("HTTP/1.1 200"), "{path}: {response}");
+    }
+}
+
+/// The deprecated `com.atproto.simplespace.*` methods stay served for clients
+/// of that API, each forwarding to its successor: createSpace and updateSpace
+/// translate the legacy `config` to a policy, and addMember / removeMember
+/// manage the member list with full access.
+#[tokio::test]
+async fn legacy_simplespace_methods_forward_to_their_successors() {
+    let s = setup().await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.simplespace.createSpace",
+        &s.author_token,
+        json!({"type": SPACE_TYPE, "skey": "legacy", "config": {"policy": "member-list"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let legacy = body["uri"].as_str().unwrap().to_string();
+    assert_eq!(
+        legacy,
+        format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/legacy")
+    );
+    let policy = || {
+        let (s, legacy) = (&s, &legacy);
+        async move {
+            let (status, body) = get_json(
+                &s.client,
+                &format!("/xrpc/com.atproto.space.getSpace?space={legacy}"),
+                &s.author_token,
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+            body["policy"].clone()
+        }
+    };
+    assert_eq!(policy().await["publicRead"], false);
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.simplespace.updateSpace",
+        &s.author_token,
+        json!({"space": legacy, "config": {"policy": "public"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(policy().await["publicRead"], true);
+
+    let members = || {
+        let (s, legacy) = (&s, &legacy);
+        async move {
+            let (status, body) = get_json(
+                &s.client,
+                &format!("/xrpc/com.atproto.memberspace.listMembers?space={legacy}"),
+                &s.author_token,
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+            body["members"].clone()
+        }
+    };
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.simplespace.addMember",
+        &s.author_token,
+        json!({"space": legacy, "did": MEMBER_DID}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let listed = members().await;
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed[0]["did"], MEMBER_DID);
+    assert_eq!(listed[0]["read"], true);
+    assert_eq!(listed[0]["write"], true);
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.simplespace.removeMember",
+        &s.author_token,
+        json!({"space": legacy, "did": MEMBER_DID}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(members().await, json!([]));
+}
+
+/// The alpha's response MACs (spec §Requesting a MAC): a syncer names an
+/// ephemeral P-256 key in `Atproto-Space-Want-Mac`, and the host answers
+/// with `Atproto-Space-Mac` under the secret it shares with the author's
+/// `#atproto_kem` key: getRecord the record MAC over the record's URI and
+/// CID, getRepo a commit MAC.
+#[tokio::test]
+async fn responses_carry_an_alpha_mac_when_asked_with_want_mac() {
+    use rsky_pds::space_mac::{
+        build_record_uri, derive_shared_secret_syncer, encode_p256_did_key, parse_mac_from_header,
+        MAC_HEADER_NAME, WANT_MAC_HEADER_NAME,
+    };
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kalphamac", "alpha mac").await;
+    let author_kem = s
+        .client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .ensure_kem_key(AUTHOR_DID)
+        .await
+        .unwrap();
+    let syncer = p256::SecretKey::random(&mut rand::thread_rng());
+    let key_share = encode_p256_did_key(&syncer.public_key());
+    let get = |path: String, mac_type: &'static str| {
+        let (s, credential, key_share) = (&s, &credential, &key_share);
+        async move {
+            let mut request = s.client.get(path.clone()).header(Header::new(
+                WANT_MAC_HEADER_NAME,
+                format!("type=\"{mac_type}\", ver=1, key_share=\"{key_share}\""),
+            ));
+            for header in auth_headers(&s.client, "GET", &path, credential) {
+                request = request.header(header);
+            }
+            let response = request.dispatch().await;
+            assert_eq!(response.status(), Status::Ok, "{path}");
+            let mac = response
+                .headers()
+                .get_one(MAC_HEADER_NAME)
+                .map(str::to_string);
+            (mac, response.into_bytes().await.unwrap_or_default())
+        }
+    };
+
+    let (mac, body) = get(
+        format!(
+            "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kalphamac",
+            s.space
+        ),
+        "atproto-space-record",
+    )
+    .await;
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let mac = parse_mac_from_header(&mac.expect("a record MAC")).unwrap();
+    let secret = derive_shared_secret_syncer(&syncer, &author_kem.public_key()).unwrap();
+    let cid: lexicon_cid::Cid = body["cid"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        mac,
+        rsky_space::compute_response_record_mac(
+            &secret,
+            &build_record_uri(&s.space, AUTHOR_DID, COLLECTION, "3kalphamac"),
+            &cid.to_bytes(),
+        )
+    );
+
+    let (mac, _) = get(
+        format!(
+            "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        "atproto-space-repo",
+    )
+    .await;
+    parse_mac_from_header(&mac.expect("a commit MAC")).unwrap();
+}
+
+/// Beta MAC requests the host cannot answer are refused: two
+/// `Accept-Signature` headers, a request with no MAC for the method's
+/// profile, and a MAC for an author whose `#atproto_kem` key is gone.
+#[tokio::test]
+async fn unanswerable_beta_mac_requests_are_refused() {
+    use rsky_space::mac::{format_mac_request, MacProfile};
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3knomac", "no mac").await;
+    let actor_store = s.client.rocket().state::<ActorStore>().unwrap();
+    let kem = actor_store.ensure_kem_key(AUTHOR_DID).await.unwrap();
+    let key_share = rsky_space::kem::encapsulate(&rsky_pds::kem::kem_did_key(&kem).unwrap())
+        .unwrap()
+        .key_share;
+    let path = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3knomac",
+        s.space
+    );
+    let get = |accept: Vec<String>| {
+        let (s, credential, path) = (&s, &credential, &path);
+        async move {
+            let mut request = s.client.get(path.clone());
+            for value in accept {
+                request = request.header(Header::new("Accept-Signature", value));
+            }
+            for header in auth_headers(&s.client, "GET", path, credential) {
+                request = request.header(header);
+            }
+            let response = request.dispatch().await;
+            let status = response.status();
+            (
+                status,
+                response.into_json::<Value>().await.unwrap_or(Value::Null),
+            )
+        }
+    };
+    let record = format_mac_request(MacProfile::Record, &key_share);
+
+    let (status, body) = get(vec![record.clone(), record.clone()]).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidSpaceMac", "{body}");
+
+    let (status, body) = get(vec![format_mac_request(MacProfile::Commit, &key_share)]).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidSpaceMac", "{body}");
+
+    let location = actor_store.get_location(AUTHOR_DID).unwrap();
+    tokio::fs::remove_file(&location.kem_key_location)
+        .await
+        .unwrap();
+    let (status, body) = get(vec![record]).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidSpaceMac", "{body}");
+}
+
+/// Everywhere else on this branch a space method answers in the form the
+/// caller addressed it in, which is what keeps rsky-daemon 0.10.x, Acorn and
+/// Bulleted working. `getLatestCommit` and `listRepoOps` do not: both answer
+/// the beta's unsigned commit (`repo`, `space`, `rev`, `data`) whatever the
+/// caller used, so an alpha client — the daemon among them — cannot parse the
+/// response and cannot sync at all.
+#[tokio::test]
+async fn the_commit_answers_in_the_caller_s_form() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kform", "hello").await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+
+    for (form, space) in [("alpha", s.space.clone()), ("beta", beta)] {
+        for nsid in ["getLatestCommit", "listRepoOps"] {
+            let (status, body) = get_json(
+                &s.client,
+                &format!("/xrpc/com.atproto.space.{nsid}?space={space}&repo={AUTHOR_DID}"),
+                &credential,
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{form} {nsid}: {body}");
+            let commit = &body["commit"];
+            assert!(!commit.is_null(), "{form} {nsid}: no commit: {body}");
+            if form == "alpha" {
+                assert!(
+                    commit["sig"].is_object() && commit["mac"].is_object(),
+                    "{form} {nsid} must answer the alpha's signed commit: {commit}"
+                );
+            } else {
+                assert!(
+                    commit["data"].is_object() && commit["space"].is_string(),
+                    "{form} {nsid} must answer the beta's commit: {commit}"
+                );
+            }
+        }
+    }
+}
+
+/// A client acts on the error names a lexicon declares, so a handler that
+/// invents its own leaves it unable to tell one failure from another.
+/// `getRecord` declares `InvalidSpaceMac`, `importRepo` declares
+/// `InvalidRepoFile`, and `importSpaceMeta` declares `InvalidSpaceMeta`.
+#[tokio::test]
+async fn space_errors_use_the_names_their_lexicons_declare() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3knames", "hello").await;
+
+    // A malformed Accept-Signature is a bad MAC request.
+    let path = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3knames",
+        s.space
+    );
+    let mut request = s
+        .client
+        .get(&path)
+        .header(Header::new("accept-signature", "not a structured field ,,"));
+    for header in auth_headers(&s.client, "GET", &path, &credential) {
+        request = request.header(header);
+    }
+    let response = request.dispatch().await;
+    assert_eq!(response.status(), Status::BadRequest);
+    let body: Value = response.into_json().await.unwrap_or(Value::Null);
+    assert_eq!(body["error"], "InvalidSpaceMac", "{body}");
+
+    // A body that is not a repo archive.
+    let (status, body) = post_bytes(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.importRepo?space={}", s.space),
+        &s.author_token,
+        b"not an archive at all".to_vec(),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRepoFile", "{body}");
+
+    // A body that is not a space meta archive.
+    let (status, body) = post_bytes(
+        &s.client,
+        "/xrpc/com.atproto.space.importSpaceMeta",
+        &s.author_token,
+        b"not an archive at all".to_vec(),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidSpaceMeta", "{body}");
+}
+
+/// Refusals on the member list and the writer set:
+/// - only the authority reads the member list;
+/// - the alpha's removeMember names a DID that is not a member;
+/// - a write notice from a member without write access is Forbidden, and
+///   leaves the writer set alone.
+#[tokio::test]
+async fn member_list_and_write_notice_refusals() {
+    use rsky_common::tid::TID;
+    const LXM: &str = "com.atproto.space.notifyRepoUpdate";
+    let s = setup().await;
+    let (status, _) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.memberspace.listMembers?space={}",
+            s.space
+        ),
+        &s.member_token,
+    )
+    .await;
+    assert_eq!(status, Status::Unauthorized);
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.removeMember",
+        &s.author_token,
+        json!({"space": s.space, "did": "did:plc:neveramemberaaaaaaaaaaa"}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "MemberNotFound", "{body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.putMember",
+        &s.author_token,
+        json!({"space": s.space, "did": MEMBER_DID, "read": true, "write": false}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let member_keypair = actor_keypair(&s.client, MEMBER_DID).await;
+    let token = mint_space_service_token(&member_keypair, MEMBER_DID, AUTHOR_DID, LXM).unwrap();
+    let rev = TID::from_time(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as usize,
+        0,
+    )
+    .to_string();
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.notifyRepoUpdate",
+        &token,
+        json!({
+            "space": format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main"),
+            "repo": MEMBER_DID,
+            "repoRev": rev,
+            "data": {"$bytes": "q83vEjRWeJCrze8SNFZ4kKvN7xI0VniQq83vEjRWeJA"}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Forbidden, "{body}");
+}
+
+/// A write by an account on the authority's host joins the space's writer
+/// set only when the policy admits it: not into the authority's personal
+/// space, and not into a space the authority never created.
+#[tokio::test]
+async fn a_local_write_the_policy_does_not_admit_is_not_tracked() {
+    let s = setup().await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": "mine", "policy": {"$type": "com.atproto.personalspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let actor_store = s.client.rocket().state::<ActorStore>().unwrap();
+    let authority = actor_store
+        .read(
+            AUTHOR_DID.to_string(),
+            s.client
+                .rocket()
+                .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+                .unwrap()
+                .blobstore(AUTHOR_DID.to_string()),
+        )
+        .await
+        .unwrap();
+    for skey in ["mine", "nevercreated"] {
+        let space = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/{skey}");
+        let (status, body) = post_json(
+            &s.client,
+            "/xrpc/com.atproto.space.createRecord",
+            &s.member_token,
+            json!({"space": space, "repo": MEMBER_DID, "collection": COLLECTION, "rkey": "3kuninvited", "record": {"text": "uninvited"}}),
+        )
+        .await;
+        // The member's own host keeps its repo; whether it is tracked is
+        // the authority's call.
+        assert_eq!(status, Status::Ok, "{skey}: {body}");
+        actor_store.background_queue.process_all().await;
+        let writers = authority
+            .space
+            .list_writers(&space, 100, None)
+            .await
+            .unwrap();
+        assert!(
+            writers.iter().all(|w| w.did != MEMBER_DID),
+            "{skey}: {writers:?}"
+        );
+    }
+}
+
+/// Space repo sync names an unavailable account as public sync does
+/// (0016 beta, §Takedowns): a taken-down writer's repo answers
+/// `RepoTakendown`, not `RepoNotFound`, until it is reinstated. A suspended
+/// authority's spaces answer `authorizeSpaceSync` and `listWriters` with
+/// `RepoDeactivated` (§Deactivation & deletion), while credentials already
+/// issued still read members' repos.
+#[tokio::test]
+async fn space_sync_names_a_taken_down_or_deactivated_account() {
+    use rsky_lexicon::com::atproto::admin::StatusAttr;
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.member_token,
+        json!({"space": s.space, "repo": MEMBER_DID, "collection": COLLECTION, "rkey": "3kmemberpost", "record": {"text": "member"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let account_manager = s.client.rocket().state::<AccountManager>().unwrap();
+    let get_record = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={MEMBER_DID}&collection={COLLECTION}&rkey=3kmemberpost",
+        s.space
+    );
+    let latest = format!(
+        "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={MEMBER_DID}",
+        s.space
+    );
+
+    account_manager
+        .takedown_account(
+            MEMBER_DID,
+            StatusAttr {
+                applied: true,
+                r#ref: Some("test-takedown".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    for path in [&get_record, &latest] {
+        let (status, body) = get_json(&s.client, path, &credential).await;
+        assert_eq!(status, Status::BadRequest, "{path}: {body}");
+        assert_eq!(body["error"], "RepoTakendown", "{path}: {body}");
+    }
+    account_manager
+        .takedown_account(
+            MEMBER_DID,
+            StatusAttr {
+                applied: false,
+                r#ref: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (status, body) = get_json(&s.client, &get_record, &credential).await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    account_manager
+        .deactivate_account(AUTHOR_DID, None)
+        .await
+        .unwrap();
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let (status, body) = get_json(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.listWriters?space={beta}"),
+        &credential,
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "RepoDeactivated", "{body}");
+    let (status, body) = post_unauthenticated(
+        &s.client,
+        "/xrpc/com.atproto.space.authorizeSpaceSync",
+        json!({"space": beta, "credentialKey": p256_did_key(0x41)}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "RepoDeactivated", "{body}");
+    // Members' repos are unaffected, and the credential already issued still
+    // reads them.
+    let (status, body) = get_json(&s.client, &get_record, &credential).await;
+    assert_eq!(status, Status::Ok, "{body}");
+}
+
+/// The 0016 beta's listSpaces entry is a `spaceView`: the space as a
+/// `space-ref` (`at:space/`), the caller's repo in it (`repoRev`, `data`)
+/// when it has one, and the space's `spaceRev` when the caller is its
+/// authority. The alpha's `uri`, `isOwner`, `isMember` and `createdAt` stay
+/// beside them for the clients that read those.
+#[tokio::test]
+async fn list_spaces_answers_the_beta_space_view() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kviewpost", "view").await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let entry = |token: String| {
+        let (s, beta) = (&s, &beta);
+        async move {
+            let (status, body) =
+                get_json(&s.client, "/xrpc/com.atproto.space.listSpaces", &token).await;
+            assert_eq!(status, Status::Ok, "{body}");
+            body["spaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["space"] == beta.as_str())
+                .unwrap_or_else(|| panic!("no entry for {beta}: {body}"))
+                .clone()
+        }
+    };
+
+    // The beta form, since this compares against listSpaces' beta space view:
+    // an alpha-form request answers the alpha's signed commit, which carries
+    // no `data`.
+    let (status, latest) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getLatestCommit?space=at:space/{AUTHOR_DID}/{SPACE_TYPE}/main&repo={AUTHOR_DID}"
+        ),
+        &credential,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{latest}");
+    let authority = entry(s.author_token.clone()).await;
+    assert_eq!(authority["uri"], s.space.as_str(), "{authority}");
+    assert_eq!(authority["isOwner"], true, "{authority}");
+    assert_eq!(authority["repoRev"], latest["commit"]["rev"], "{authority}");
+    assert_eq!(authority["data"], latest["commit"]["data"], "{authority}");
+    assert!(authority["spaceRev"].is_string(), "{authority}");
+
+    // An enrolled member who has not written: no repo, and not the authority.
+    let member = entry(s.member_token.clone()).await;
+    assert_eq!(member["isOwner"], false, "{member}");
+    for absent in ["repoRev", "data", "spaceRev"] {
+        assert!(member.get(absent).is_none(), "{absent}: {member}");
+    }
+}
+
+/// Every listRepoOps page carries the repo's current commit (0016 beta,
+/// §Incremental sync: "Every oplog response must include the member's
+/// current commit"; the lexicon makes it required), and so a MAC when one
+/// is asked for, not only the last page. The syncer still compares hashes
+/// only after the page without a cursor.
+#[tokio::test]
+async fn every_list_repo_ops_page_carries_the_commit() {
+    use rsky_space::mac::{format_mac_request, verify_commit_mac, MacProfile, ResponseHeaders};
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kpageone", "one").await;
+    create_post(&s, "3kpagetwo", "two").await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let kem = s
+        .client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .ensure_kem_key(AUTHOR_DID)
+        .await
+        .unwrap();
+    let author_kem_key = rsky_pds::kem::kem_did_key(&kem).unwrap();
+    let sent = rsky_space::kem::encapsulate(&author_kem_key).unwrap();
+
+    let (status, headers, body) = get_with_accept_signature(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.listRepoOps?space={beta}&repo={AUTHOR_DID}&limit=1"),
+        &credential,
+        &format_mac_request(MacProfile::Commit, &sent.key_share),
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    let first: Value = serde_json::from_slice(&body).unwrap();
+    assert!(first["cursor"].is_string(), "{first}");
+    assert!(
+        first["commit"].is_object(),
+        "the first page carries the commit: {first}"
+    );
+    verify_commit_mac(
+        &commit_fields(&first["commit"]),
+        &sent.key_share,
+        &sent.shared_secret,
+        ResponseHeaders {
+            covered: headers.get("atproto-space-commit").map(String::as_str),
+            signature_input: headers.get("signature-input").map(String::as_str),
+            signature: headers.get("signature").map(String::as_str),
+        },
+    )
+    .unwrap();
+
+    // The last page carries the same commit.
+    let cursor = first["cursor"].as_str().unwrap();
+    let (status, last) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRepoOps?space={beta}&repo={AUTHOR_DID}&limit=100&cursor={cursor}"
+        ),
+        &credential,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{last}");
+    assert!(last.get("cursor").is_none(), "{last}");
+    assert_eq!(last["commit"], first["commit"]);
+}
+
+/// A space record is encoded in the atproto data model, as a public record
+/// is: `{"$link": cid}` is a CID and `{"$bytes": base64}` is a byte string in
+/// its DAG-CBOR, so its CID is the one every other implementation computes.
+/// Reading it back gives the same JSON. The records and their CIDs are the
+/// happyproto/conformance suite's `fixtures/records/typed.json`, with the
+/// CIDs its own DRISL encoder computed.
+#[tokio::test]
+async fn space_records_with_links_and_bytes_are_encoded_in_the_data_model() {
+    const NOTE: &str = "com.example.conformance.note";
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    for (rkey, record, cid) in [
+        (
+            "3klink",
+            json!({"$type": NOTE, "ref": {"$link": "bafyreigbtj4x7ip5legnfznufuopl4sg4knzc2cof6duas4b3q2fy6swua"}}),
+            "bafyreibaqc4536cejdtbwogej27ac6hxwtv5i4r4ausdvsnq7wk6y2kkpy",
+        ),
+        (
+            "3kbytes",
+            json!({"$type": NOTE, "b": {"$bytes": "AAECAwQFBgcICQ"}}),
+            "bafyreih7l4pqycjqw6dgo5za2ahfom47knijygwzrox3xdrqvxqcdv5icm",
+        ),
+    ] {
+        let (status, body) = post_json(
+            &s.client,
+            "/xrpc/com.atproto.space.createRecord",
+            &s.author_token,
+            json!({"space": s.space, "repo": AUTHOR_DID, "collection": NOTE, "rkey": rkey, "record": record}),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(body["cid"], cid, "{rkey}: {body}");
+        let (status, body) = get_json(
+            &s.client,
+            &format!(
+                "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={NOTE}&rkey={rkey}",
+                s.space
+            ),
+            &credential,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(body["cid"], cid, "{rkey}: {body}");
+        assert_eq!(body["value"], record, "{rkey}: {body}");
+    }
+}
+
+/// listRepoOps entries carry `cid` and `prev` even when they are null: the
+/// lexicon's `opEntry` requires both, nullable (0016 beta). A create has
+/// `"prev": null`, a delete `"cid": null`. Caught by the happyproto/
+/// conformance suite's oplog.entry-shape.
+#[tokio::test]
+async fn list_repo_ops_entries_carry_null_cid_and_prev() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kopa", "a").await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3kopa"}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRepoOps?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        &credential,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let ops = body["ops"].as_array().unwrap();
+    assert_eq!(ops.len(), 2, "{body}");
+    for op in ops {
+        let mut keys: Vec<&str> = op
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .filter(|key| *key != "value")
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["cid", "collection", "prev", "rev", "rkey"], "{op}");
+    }
+    assert!(
+        ops[0]["cid"].is_string() && ops[0]["prev"].is_null(),
+        "{}",
+        ops[0]
+    );
+    assert!(
+        ops[1]["cid"].is_null() && ops[1]["prev"].is_string(),
+        "{}",
+        ops[1]
+    );
+}
+
+/// Space applyWrites takes its writes in the lexicon's shape, a closed
+/// union tagged by `$type` (`com.atproto.space.applyWrites#create`,
+/// `#update`, `#delete`), beside the `action` field rsky took before.
+/// Caught by the happyproto/conformance suite's records.apply-writes-atomic,
+/// which was refused "Request input could not be read".
+#[tokio::test]
+async fn apply_writes_takes_the_lexicon_s_type_tagged_writes() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    create_post(&s, "3kold", "old").await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.applyWrites",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "writes": [
+            {"$type": "com.atproto.space.applyWrites#create", "collection": COLLECTION, "rkey": "3knew", "value": {"text": "new"}},
+            {"$type": "com.atproto.space.applyWrites#create", "collection": COLLECTION, "value": {"text": "auto"}},
+            {"$type": "com.atproto.space.applyWrites#update", "collection": COLLECTION, "rkey": "3kold", "value": {"text": "updated"}},
+            {"$type": "com.atproto.space.applyWrites#delete", "collection": COLLECTION, "rkey": "3knew"},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let results = body["results"].as_array().unwrap();
+    let types: Vec<&str> = results
+        .iter()
+        .map(|r| r["$type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "com.atproto.space.applyWrites#createResult",
+            "com.atproto.space.applyWrites#createResult",
+            "com.atproto.space.applyWrites#updateResult",
+            "com.atproto.space.applyWrites#deleteResult",
+        ],
+        "{body}"
+    );
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}&collection={COLLECTION}",
+            s.space
+        ),
+        &credential,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let mut texts: Vec<&str> = body["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["value"]["text"].as_str().unwrap())
+        .collect();
+    texts.sort();
+    assert_eq!(texts, ["auto", "updated"], "{body}");
+
+    // A $type outside the union is refused.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.applyWrites",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "writes": [
+            {"$type": "com.atproto.repo.applyWrites#create", "collection": COLLECTION, "value": {"text": "x"}},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+}
+
+/// Deleting a space deletes the authority's own repo in it, along with all
+/// of its records (0016 beta, §Space deletion), keeping only the empty,
+/// flagged row as the record of the deletion. A member's records are the
+/// member's own data and stay; they just become unreadable to anyone else.
+#[tokio::test]
+async fn delete_space_deletes_the_authority_s_own_repo_and_keeps_members_records() {
+    let s = setup().await;
+    create_post(&s, "3kauthorpost", "author").await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.member_token,
+        json!({"space": s.space, "repo": MEMBER_DID, "collection": COLLECTION, "rkey": "3kmemberpost", "record": {"text": "member"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": s.space}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    s.client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .background_queue
+        .process_all()
+        .await;
+
+    let store = |did: &'static str| {
+        let client = &s.client;
+        async move {
+            client
+                .rocket()
+                .state::<ActorStore>()
+                .unwrap()
+                .read(
+                    did.to_string(),
+                    client
+                        .rocket()
+                        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+                        .unwrap()
+                        .blobstore(did.to_string()),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let authority = store(AUTHOR_DID).await;
+    assert!(
+        authority
+            .space
+            .all_records(&s.space)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the authority's records are deleted"
+    );
+    // The repo's row stays as the record of the deletion, empty, so reads
+    // answer SpaceDeleted.
+    let state = authority.space.repo_state(&s.space).await.unwrap().unwrap();
+    assert!(state.deleted, "the authority's repo is deleted");
+    assert_eq!(state.hash(), rsky_space::lthash::LtHash::new().hash());
+    let member = store(MEMBER_DID).await;
+    assert_eq!(
+        member.space.all_records(&s.space).await.unwrap().len(),
+        1,
+        "the member's records stay"
+    );
+}
+
+/// Using spaces does not publish an account's `#atproto_kem` key. A new
+/// account has it in its genesis operation; an account from before KEM keys
+/// gets it from the operator-run publisher (`PDS_SPACES_MIGRATION`), which
+/// also sequences `#identity`, not as a side effect of its first space write.
+#[tokio::test]
+async fn using_spaces_does_not_publish_the_kem_key() {
+    let s = setup().await;
+    let actor_store = s.client.rocket().state::<ActorStore>().unwrap();
+    // As an account from before KEM keys: no key, nothing published.
+    let location = actor_store.get_location(AUTHOR_DID).unwrap();
+    for file in [&location.kem_key_location, &location.kem_published_location] {
+        let _ = tokio::fs::remove_file(file).await;
+    }
+    assert!(actor_store
+        .kem_published(AUTHOR_DID)
+        .await
+        .unwrap()
+        .is_none());
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": "afterkem", "policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    create_post(&s, "3kafterkem", "a write").await;
+
+    assert!(
+        actor_store
+            .kem_published(AUTHOR_DID)
+            .await
+            .unwrap()
+            .is_none(),
+        "space use published the KEM key"
+    );
+    assert!(
+        actor_store.kem_key(AUTHOR_DID).await.unwrap().is_none(),
+        "space use made a KEM key"
+    );
+}
+
+const MOVED_AUTHORITY: &str = "did:plc:movedauthorityaaaaaaaaaa";
+const STAYED_AUTHORITY: &str = "did:plc:stayedauthorityaaaaaaaaa";
+const HOST_MEMBER: &str = "did:plc:hostmemberbbbbbbbbbbbbbb";
+
+/// An authority and a member both on this host, the authority's memberspace
+/// with the member as a writer, and one write by the member, which the
+/// authority's writer set tracks. Returns the client, the two sessions and
+/// the space.
+async fn local_authority_with_member(
+    authority: &str,
+) -> (tempfile::TempDir, Client, String, String, String) {
+    let (dir, client) = common::get_client().await;
+    let authority_token = create_active_account(&client, authority, "hostauthority").await;
+    let member_token = create_active_account(&client, HOST_MEMBER, "hostmember").await;
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.createSpace",
+        &authority_token,
+        json!({"spaceType": SPACE_TYPE, "skey": "hosted",
+               "policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let space = body["uri"].as_str().unwrap().to_string();
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.memberspace.putMembers",
+        &authority_token,
+        json!({"space": space, "members": [{"did": HOST_MEMBER, "read": true, "write": true}]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    member_write(&client, &member_token, &space, "3kbefore").await;
+    (dir, client, authority_token, member_token, space)
+}
+
+async fn member_write(client: &Client, member_token: &str, space: &str, rkey: &str) {
+    let (status, body) = post_json(
+        client,
+        "/xrpc/com.atproto.space.createRecord",
+        member_token,
+        json!({"space": space, "repo": HOST_MEMBER, "collection": COLLECTION,
+               "rkey": rkey, "record": {"text": rkey}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+}
+
+/// The rev this host's copy of `authority`'s writer set holds for the member.
+async fn tracked_member_rev(client: &Client, authority: &str, space: &str) -> Option<String> {
+    let blobstore = client
+        .rocket()
+        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+        .unwrap();
+    let reader = client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .read(
+            authority.to_string(),
+            blobstore.blobstore(authority.to_string()),
+        )
+        .await
+        .unwrap();
+    reader
+        .space
+        .list_writers(space, 100, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|writer| writer.did == HOST_MEMBER)
+        .map(|writer| writer.rev)
+}
+
+/// The hosts the member's repo has registered to tell of its writes in the
+/// space, once at least `count` are there or five seconds have passed.
+async fn member_registrations(client: &Client, space: &str, count: usize) -> Vec<String> {
+    let blobstore = client
+        .rocket()
+        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+        .unwrap();
+    let reader = client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .read(
+            HOST_MEMBER.to_string(),
+            blobstore.blobstore(HOST_MEMBER.to_string()),
+        )
+        .await
+        .unwrap();
+    let mut endpoints = Vec::new();
+    for _ in 0..50 {
+        endpoints = reader
+            .space
+            .repo_notify_endpoints(space, &rsky_common::now())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|subscriber| subscriber.endpoint)
+            .collect();
+        if endpoints.len() >= count {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    endpoints
+}
+
+async fn deactivate(client: &Client, token: &str) {
+    let (status, body) = post_json(
+        client,
+        "/xrpc/com.atproto.server.deactivateAccount",
+        token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+}
+
+/// An authority that moved to another host leaves its store here, deactivated,
+/// while its DID document names the new host. A member here writing in its
+/// space afterwards is a member writing in a remote space: this host's stale
+/// copy of the writer set is left alone, and the member's repo registers the
+/// authority's new host, from the DID document, to send it the write notice.
+#[tokio::test]
+async fn a_member_write_goes_to_the_host_an_authority_moved_to() {
+    let (_dir, client, authority_token, member_token, space) =
+        local_authority_with_member(MOVED_AUTHORITY).await;
+    let before = tracked_member_rev(&client, MOVED_AUTHORITY, &space).await;
+    assert!(before.is_some(), "the first write was not tracked");
+    // Moves away: deactivated here, and the mock directory's document for it
+    // names another host (the mock itself).
+    deactivate(&client, &authority_token).await;
+
+    member_write(&client, &member_token, &space, "3kafter").await;
+
+    let registered = member_registrations(&client, &space, 1).await;
+    assert_eq!(
+        tracked_member_rev(&client, MOVED_AUTHORITY, &space).await,
+        before,
+        "the stale copy here tracked the write"
+    );
+    assert!(
+        registered
+            .iter()
+            .any(|endpoint| endpoint.starts_with("http://127.0.0.1:")),
+        "the authority's new host was not registered: {registered:?}"
+    );
+}
+
+/// A deactivated authority whose DID document still names this host has not
+/// moved; its space stays here, and a member's write is tracked in place as
+/// before, with no registration elsewhere.
+#[tokio::test]
+async fn a_member_write_stays_with_a_deactivated_authority_still_hosted_here() {
+    let (_dir, client, authority_token, member_token, space) =
+        local_authority_with_member(STAYED_AUTHORITY).await;
+    common::set_pds_endpoint(STAYED_AUTHORITY, &public_url(&client));
+    let before = tracked_member_rev(&client, STAYED_AUTHORITY, &space).await;
+    deactivate(&client, &authority_token).await;
+
+    member_write(&client, &member_token, &space, "3kafter").await;
+
+    let after = tracked_member_rev(&client, STAYED_AUTHORITY, &space).await;
+    assert!(after.is_some() && after > before, "{before:?} -> {after:?}");
+    assert!(member_registrations(&client, &space, 1).await.is_empty());
+}
+
+const UNKNOWN_HOST_AUTHORITY: &str = "did:plc:lostauthorityaaaaaaaaaaa";
+
+/// A deactivated authority whose DID document names no host cannot be shown
+/// to have moved; its space stays here, and a member's write is tracked in
+/// place.
+#[tokio::test]
+async fn a_member_write_stays_with_a_deactivated_authority_whose_host_is_unknown() {
+    let (_dir, client, authority_token, member_token, space) =
+        local_authority_with_member(UNKNOWN_HOST_AUTHORITY).await;
+    common::set_pds_endpoint(UNKNOWN_HOST_AUTHORITY, "");
+    let before = tracked_member_rev(&client, UNKNOWN_HOST_AUTHORITY, &space).await;
+    deactivate(&client, &authority_token).await;
+
+    member_write(&client, &member_token, &space, "3kafter").await;
+
+    let after = tracked_member_rev(&client, UNKNOWN_HOST_AUTHORITY, &space).await;
+    assert!(after.is_some() && after > before, "{before:?} -> {after:?}");
+    assert!(member_registrations(&client, &space, 1).await.is_empty());
+}
+
+/// Deleting a space leaves a member's records with the member (0016 beta,
+/// §Space deletion): readable by the member's own account and no one else's.
+/// A credential issued before the deletion reads nothing afterwards.
+#[tokio::test]
+async fn a_deleted_space_leaves_a_member_s_records_readable_to_the_member_only() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.member_token,
+        json!({"space": s.space, "repo": MEMBER_DID, "collection": COLLECTION,
+               "rkey": "3kmemberpost", "record": {"text": "member"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let read = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={MEMBER_DID}&collection={COLLECTION}&rkey=3kmemberpost",
+        s.space
+    );
+    let (status, body) = get_json(&s.client, &read, &credential).await;
+    assert_eq!(status, Status::Ok, "before the deletion: {body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": s.space}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, body) = get_json(&s.client, &read, &s.member_token).await;
+    assert_eq!(status, Status::Ok, "the member's own read: {body}");
+    assert_eq!(body["value"]["text"], "member");
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={MEMBER_DID}&collection={COLLECTION}",
+            s.space
+        ),
+        &s.member_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "the member's own list: {body}");
+    assert_eq!(body["records"].as_array().unwrap().len(), 1, "{body}");
+    let (status, body) = get_json(&s.client, &read, &credential).await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "a credential still read the member's record: {body}"
+    );
+}
+
+/// A host that keeps the alpha's `notifySpaceDeleted` may still send it to a
+/// member's host. The member's records stay the member's (0016 beta, §Space
+/// deletion): the notice does not make them unreadable to the member.
+#[tokio::test]
+async fn an_alpha_space_deleted_notice_leaves_the_member_s_records_readable() {
+    use rsky_pds::space_auth::NOTIFY_SPACE_DELETED_LXM;
+    let (_dir, client) = common::get_client().await;
+    let member_token = create_active_account(&client, AUTHOR_DID, "spcalphadel").await;
+    let authority = remote_account(&client, REMOTE_AUTHORITY).await;
+    let space = format!("at://{REMOTE_AUTHORITY}/space/{SPACE_TYPE}/main");
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.createRecord",
+        &member_token,
+        json!({"space": space, "repo": AUTHOR_DID, "collection": COLLECTION,
+               "rkey": "3kmine", "record": {"text": "mine"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let token = mint_space_service_token(
+        &authority,
+        REMOTE_AUTHORITY,
+        AUTHOR_DID,
+        NOTIFY_SPACE_DELETED_LXM,
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.notifySpaceDeleted",
+        &token,
+        json!({"space": space}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, body) = get_json(
+        &client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={space}&repo={AUTHOR_DID}&collection={COLLECTION}"
+        ),
+        &member_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "the member's own list: {body}");
+    assert_eq!(body["records"].as_array().unwrap().len(), 1, "{body}");
+}
+
+/// A space record gets the checks a public record gets (`prepare_create`):
+/// one without `$type` is given its collection's, and one whose `$type` names
+/// another collection is refused unless `validate` is false, in createRecord,
+/// putRecord and applyWrites. The reference PDS runs space records through
+/// the same `prepareCreate` / `prepareUpdate` as public ones, with the
+/// request's `validate`.
+#[tokio::test]
+async fn space_records_are_checked_as_public_records_are() {
+    const OTHER: &str = "com.example.other";
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+
+    create_post(&s, "3kuntyped", "a").await;
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kuntyped",
+            s.space
+        ),
+        &credential,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["value"]["$type"], COLLECTION, "{body}");
+
+    let mistyped = json!({"$type": OTHER, "text": "a"});
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3kmistyped", "record": mistyped}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(
+        body["message"],
+        format!("Invalid $type: expected {COLLECTION}, got {OTHER}"),
+        "{body}"
+    );
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3kmistyped", "validate": false, "record": mistyped}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.putRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3kuntyped", "record": mistyped}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(
+        body["message"],
+        format!("Invalid $type: expected {COLLECTION}, got {OTHER}"),
+        "{body}"
+    );
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.applyWrites",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "writes": [
+            {"action": "create", "collection": COLLECTION, "rkey": "3kbatched", "value": mistyped}
+        ]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(
+        body["message"],
+        format!("Invalid $type: expected {COLLECTION}, got {OTHER}"),
+        "{body}"
+    );
+
+    // a record that is not an object, and one whose $type is not a string,
+    // are refused; the public path refuses the latter in assert_valid_record
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3knotobject", "record": "not an object"}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["message"], "record must be an object", "{body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3kbadtype", "record": {"$type": 1, "text": "a"}}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["message"], "No $type provided", "{body}");
+}
+
+/// A space record is capped as a public record is: the request body is JSON
+/// under Rocket's 1 MiB limit (the reference: `jsonLimit: 1_000_000`), which
+/// also keeps every record within a STAR archive's 1 MiB value limit, so
+/// `getRepo` can always export what was written.
+#[tokio::test]
+async fn a_space_record_over_one_mebibyte_is_refused() {
+    let s = setup().await;
+    let (status, _) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3kbig", "record": {"text": "a".repeat(1_100_000)}}),
+    )
+    .await;
+    assert_eq!(status, Status::PayloadTooLarge);
+}
+
+/// A cursor this host's own paging could never have produced is refused, not
+/// quietly dropped.
+///
+/// `listRecords` answers a `collection/rkey` cursor, and the reader takes one
+/// apart with `split_once('/')`. A cursor without a `/` yields `None` there,
+/// so the request is served as though no cursor had been sent at all: the
+/// client asks to continue and is handed the **first page** instead. Nothing
+/// tells it, so it re-processes what it already has, or loops.
+///
+/// The lexicon declares `InvalidCursor` for this, and the reference refuses a
+/// malformed cursor in four places — `actor-store/space/reader.ts:79`, `:159`
+/// and `:336`, and `api/com/atproto/space/listRepoOps.ts:94`.
+#[tokio::test]
+async fn a_cursor_that_is_not_a_cursor_is_refused() {
+    let s = setup().await;
+    create_post(&s, "3ka", "first").await;
+    create_post(&s, "3kb", "second").await;
+
+    // What a real cursor does, so the refusal below cannot be confused with
+    // paging being broken generally.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}&limit=1",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let real_cursor = body["cursor"].as_str().expect("a cursor").to_string();
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}&limit=1&cursor={real_cursor}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["records"][0]["rkey"], "3kb", "{body}");
+
+    // And what a malformed one must do. Answering 200 with the first page is
+    // the bug: the caller cannot tell it was ignored.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}&limit=1&cursor=notacursor",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "a malformed cursor was accepted and answered {body}"
+    );
+    assert_eq!(body["error"], "InvalidCursor", "{body}");
+}
+
+/// The wire names for two refusals the lexicons declare.
+///
+/// A client acts on the declared name, so a name we invent is a name it
+/// cannot handle. Both of these were found by sweeping every error name the
+/// vendored space lexicons declare against what this code emits.
+///
+/// - `applyWrites` declares `RecordAlreadyExists`; we answered `RecordExists`.
+///   The reference throws `RecordAlreadyExists`
+///   (`actor-store/space/transactor.ts:553`).
+/// - `authorizeSpaceSync` declares `InvalidDelegationToken`; we answered a
+///   generic `InvalidRequest`. The reference throws it at
+///   `api/com/atproto/space/authorizeSpaceSync.ts:59`.
+#[tokio::test]
+async fn refusals_carry_the_names_the_lexicons_declare() {
+    let s = setup().await;
+    create_post(&s, "3kdup", "first").await;
+
+    // Creating a record that is already there.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION,
+               "rkey": "3kdup", "record": {"text": "again"}}),
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "a duplicate create was accepted: {body}"
+    );
+    assert_eq!(body["error"], "RecordAlreadyExists", "{body}");
+
+    // Exchanging a delegation token that is not one.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.authorizeSpaceSync",
+        &s.author_token,
+        json!({"space": s.space, "credentialKey": p256_did_key(0x44),
+               "delegationToken": "not.a.token"}),
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "a bad delegation token was accepted: {body}"
+    );
+    assert_eq!(body["error"], "InvalidDelegationToken", "{body}");
+}
+
+/// The other three reads that declare `InvalidCursor`.
+///
+/// `listRecords` was the first found and is covered above. The lexicons
+/// declare the same error for `listRepoOps`, `listSpaces` and
+/// `listMembers`, and each handled a bad cursor differently:
+///
+/// - `listRepoOps` refused one, but called it `InvalidRequest`.
+/// - `listSpaces` and `listMembers` compare the cursor with SQL `>` against
+///   an opaque string, so any value is "valid". A garbage cursor sorts past
+///   every row and the caller is handed an empty page — which reads exactly
+///   like reaching the end of the list.
+///
+/// The reference checks the shape in each case: `isSpaceRefString`
+/// (`reader.ts:79`), `isValidDid` (`reader.ts:336`), and a `rev/idx` parse
+/// (`listRepoOps.ts:94`).
+#[tokio::test]
+async fn every_read_that_declares_invalid_cursor_answers_it() {
+    let s = setup().await;
+    create_post(&s, "3ka", "first").await;
+
+    for (what, path) in [
+        (
+            "listRepoOps",
+            format!(
+                "/xrpc/com.atproto.space.listRepoOps?space={}&repo={AUTHOR_DID}&cursor=notanumber",
+                s.space
+            ),
+        ),
+        (
+            "listSpaces",
+            "/xrpc/com.atproto.space.listSpaces?cursor=notaspaceref".to_string(),
+        ),
+        (
+            "listMembers",
+            format!(
+                "/xrpc/com.atproto.memberspace.listMembers?space={}&cursor=notadid",
+                s.space
+            ),
+        ),
+    ] {
+        let (status, body) = get_json(&s.client, &path, &s.author_token).await;
+        assert_ne!(
+            status,
+            Status::Ok,
+            "{what} accepted a malformed cursor and answered {body}"
+        );
+        assert_eq!(body["error"], "InvalidCursor", "{what}: {body}");
+    }
+}
+
+/// A deactivated account can still export its own space repo.
+///
+/// 0016 §Account migration: "An account taken down by its host should still
+/// be able to export its spaces through `listSpaces`, `exportSpaceMeta`,
+/// `getRepo`, `listBlobs`, and `getBlob`, just as it can export its public
+/// repo, so that it can migrate away."
+///
+/// Our public sync does this — `sync/get_repo.rs` asks
+/// `auth_verifier::is_user_or_admin(access, &did)` and passes the answer to
+/// `assert_repo_availability`. The space routes pass a hardcoded `false`, so
+/// the account is refused its own data. The reference asks
+/// `isSpaceUserOrAdmin(auth, repo)` on `getRepo`, `getBlob`, `getRecord` and
+/// `getLatestCommit`.
+///
+/// Without this the clause fails in the one case it exists for: moderation
+/// becomes data confiscation, because the account cannot take its spaces
+/// elsewhere.
+#[tokio::test]
+async fn a_deactivated_account_can_still_export_its_own_space() {
+    let s = setup().await;
+    create_post(&s, "3kexport", "mine to take with me").await;
+
+    // It works before deactivation, so a failure after cannot be mistaken for
+    // the export being broken generally.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.server.deactivateAccount",
+        &s.author_token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "deactivateAccount: {body}");
+
+    // The public repo is still exportable by its owner. That is the witness
+    // that this PDS knows the rule.
+    let response = s
+        .client
+        .get(format!("/xrpc/com.atproto.sync.getRepo?did={AUTHOR_DID}"))
+        .header(Header::new(
+            "Authorization",
+            format!("Bearer {}", s.author_token),
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(
+        response.status(),
+        Status::Ok,
+        "the public repo was refused to its own account"
+    );
+
+    // And the space must be too.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(
+        status,
+        Status::Ok,
+        "a deactivated account was refused its own space data: {body}"
+    );
+}
+
+/// Reads a vendored lexicon, as `space_lexicon_tests.rs` does.
+fn vendored_lexicon(group: &str, name: &str) -> Value {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("lexicons")
+        .join("com")
+        .join("atproto")
+        .join(group)
+        .join(format!("{name}.json"));
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{} is not vendored: {e}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The property names a lexicon's main output declares, and which are required.
+fn declared_output(group: &str, name: &str) -> (Vec<String>, Vec<String>) {
+    let doc = vendored_lexicon(group, name);
+    let schema = &doc["defs"]["main"]["output"]["schema"];
+    let props = schema["properties"]
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+    let required = schema["required"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    (props, required)
+}
+
+/// Every key a response carries is declared by its lexicon, and every key the
+/// lexicon requires is present.
+///
+/// This is the cross-crate check done as a round trip rather than a search.
+/// A grep for wire names cannot work: `#[serde(rename_all = "camelCase")]`
+/// means `publicWrite` never appears as a literal anywhere, it is
+/// `pub public_write` under such a struct. Only serde knows the answer, so
+/// the test asks serde — it drives the real routes and reads the real bodies.
+///
+/// Drift here is what Rudy's daemon findings were: the lexicon says `repo`,
+/// the Rust type says `did`, and nothing fails until another implementation
+/// tries to read it.
+#[tokio::test]
+async fn responses_carry_the_keys_their_lexicons_declare() {
+    let s = setup().await;
+    create_post(&s, "3kshape", "shape check").await;
+
+    let mut checked = 0usize;
+    for (group, method, path) in [
+        (
+            "space",
+            "listRecords",
+            format!(
+                "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}",
+                s.space
+            ),
+        ),
+        (
+            "space",
+            "getRecord",
+            format!(
+                "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kshape",
+                s.space
+            ),
+        ),
+        (
+            "space",
+            "getLatestCommit",
+            format!(
+                "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={AUTHOR_DID}",
+                s.space
+            ),
+        ),
+        (
+            "space",
+            "listSpaces",
+            "/xrpc/com.atproto.space.listSpaces".to_string(),
+        ),
+        (
+            "space",
+            "getSpace",
+            format!("/xrpc/com.atproto.space.getSpace?space={}", s.space),
+        ),
+        (
+            "memberspace",
+            "listMembers",
+            format!(
+                "/xrpc/com.atproto.memberspace.listMembers?space={}",
+                s.space
+            ),
+        ),
+    ] {
+        let (status, body) = get_json(&s.client, &path, &s.author_token).await;
+        assert_eq!(status, Status::Ok, "{group}.{method}: {body}");
+
+        let (declared, required) = declared_output(group, method);
+        let got: Vec<String> = body
+            .as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default();
+
+        // An undeclared key is a compatibility decision, not drift, so each
+        // one is named here with its reason rather than silently tolerated.
+        // A key that appears without being listed fails the test, which is
+        // the point: the next one has to be justified too.
+        //
+        // `getSpace` answers the beta's `space`/`policy` and also `uri`, for
+        // clients from before that field was renamed, and `config`, for
+        // simplespace clients -- which is what Acorn's feed service and
+        // Bulleted still speak. Both are deliberate; see
+        // `GetSpaceOutput::uri` and `::config`.
+        let allowed_extra: &[&str] = match (group, method) {
+            ("space", "getSpace") => &["uri", "config"],
+            _ => &[],
+        };
+        let undeclared: Vec<&String> = got
+            .iter()
+            .filter(|k| !declared.contains(k) && !allowed_extra.contains(&k.as_str()))
+            .collect();
+        assert!(
+            undeclared.is_empty(),
+            "{group}.{method} answered keys neither its lexicon nor this test declares: \
+             {undeclared:?} (declared: {declared:?}, allowed extra: {allowed_extra:?})"
+        );
+
+        let absent: Vec<&String> = required.iter().filter(|k| !got.contains(k)).collect();
+        assert!(
+            absent.is_empty(),
+            "{group}.{method} omitted required keys: {absent:?} (answered: {got:?})"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 6, "not every route was reached");
+}
+
+/// The JWT header of a compact token.
+fn jwt_header(token: &str) -> Value {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token.split('.').next().unwrap())
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// The two tokens carry the shape and the lifetime the spec names.
+///
+/// These are four rows happyproto/conformance catalogues and does not test:
+/// `cred.delegation-token-shape`, `cred.delegation-token-lifetime`,
+/// `cred.credential-shape` and `cred.credential-lifetime-default`.
+///
+/// They matter because this is the wire shape another implementation parses.
+/// Our constants are right — `DELEGATION_TTL_SECS` is 60 and
+/// `CREDENTIAL_TTL_SECS` is 600 — but a constant being right is not the same
+/// as the issued token carrying it, which is what this checks. Equally, the
+/// `aud` of a delegation token takes an `#atproto_pds` fragment while the
+/// audience header elsewhere is a bare DID; that distinction is easy to lose
+/// and only a shape test holds it.
+#[tokio::test]
+async fn the_two_tokens_carry_the_shape_and_lifetime_the_spec_names() {
+    let s = setup().await;
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getDelegationToken?space={}",
+            s.space
+        ),
+        &s.member_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let delegation = body["token"].as_str().expect("a token").to_string();
+
+    let header = jwt_header(&delegation);
+    assert_eq!(header["typ"], "atproto-space-delegation+jwt", "{header}");
+    assert_eq!(header["kid"], "#atproto", "{header}");
+
+    let claims = credential_claims(&delegation);
+    assert_eq!(claims["iss"], MEMBER_DID, "iss is the user: {claims}");
+    assert_eq!(claims["sub"], s.space, "sub is the space: {claims}");
+    assert_eq!(
+        claims["aud"],
+        format!("{AUTHOR_DID}#atproto_pds"),
+        "aud is the authority's pds, fragment and all: {claims}"
+    );
+    assert!(claims["jti"].is_string(), "{claims}");
+    assert!(
+        claims.get("cnf").is_none(),
+        "a grant carries no cnf: {claims}"
+    );
+    assert_eq!(
+        claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+        60,
+        "delegation token lifetime: {claims}"
+    );
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.getSpaceCredential",
+        &delegation,
+        json!({ "space": s.space }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let credential = body["credential"].as_str().expect("a credential");
+
+    let header = jwt_header(credential);
+    assert_eq!(header["typ"], "atproto-space-credential+jwt", "{header}");
+    assert_eq!(header["kid"], "#atproto", "{header}");
+
+    let claims = credential_claims(credential);
+    assert_eq!(claims["iss"], AUTHOR_DID, "iss is the authority: {claims}");
+    assert_eq!(claims["sub"], s.space, "sub is the space: {claims}");
+    assert!(claims["jti"].is_string(), "{claims}");
+    assert!(claims["cnf"].is_object(), "a credential is bound: {claims}");
+    assert_eq!(
+        claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+        600,
+        "credential lifetime: {claims}"
+    );
+}
+
+/// A delegation token is spent by its first use.
+///
+/// §Delegation token: the grant is single-use. `getSpaceCredential` consumes
+/// the token's `jti` before minting, so presenting the same token again must
+/// be refused however well-formed it is.
+///
+/// Catalogued as `cred.delegation-token-single-use`, a `must` on the
+/// space-host role, and tested nowhere — not by the conformance suite, and
+/// not here. The mechanism underneath is covered (`consume_jti` is an atomic
+/// `INSERT OR IGNORE`), but nothing checked that the route is wired to it.
+#[tokio::test]
+async fn a_delegation_token_is_spent_by_its_first_use() {
+    let s = setup().await;
+    let delegation = fresh_delegation(&s).await;
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.getSpaceCredential",
+        &delegation,
+        json!({ "space": s.space }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "the first use was refused: {body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.getSpaceCredential",
+        &delegation,
+        json!({ "space": s.space }),
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "the same delegation token minted a second credential: {body}"
+    );
+    assert_eq!(body["error"], "InvalidDelegationToken", "{body}");
+}
+
+/// The authority is authorized by being the authority, not by membership.
+///
+/// §Baseline policies anchors each on the creating user's own DID, so an
+/// authority never needs a member entry for its own space. The invariant has
+/// two halves and both matter: it gets a credential, and it does **not**
+/// appear on the member list — a PDS that quietly enrolled the authority
+/// would pass the first half and leak an entry no one added into every
+/// `listMembers` its clients render.
+///
+/// Catalogued as `policy.authority-always-authorized`, untested by the suite.
+#[tokio::test]
+async fn the_authority_is_authorized_without_a_member_entry() {
+    let s = setup().await;
+
+    // It can take a credential for its own space.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getDelegationToken?space={}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(
+        status,
+        Status::Ok,
+        "the authority was refused a grant: {body}"
+    );
+    let delegation = body["token"].as_str().expect("a token").to_string();
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.getSpaceCredential",
+        &delegation,
+        json!({ "space": s.space }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        Status::Ok,
+        "the authority was refused a credential for its own space: {body}"
+    );
+
+    // And it is not on the member list. Only the member setup() added is.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.memberspace.listMembers?space={}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let dids: Vec<&str> = body["members"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|m| m["did"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        dids.contains(&MEMBER_DID),
+        "the member setup added is missing: {body}"
+    );
+    assert!(
+        !dids.contains(&AUTHOR_DID),
+        "the authority was enrolled as a member of its own space: {body}"
+    );
+}
+
+/// Revoking the same credential twice is accepted.
+///
+/// The reference asserts this directly — `auth.test.ts`, "refuses a revoked
+/// credential, and accepts a repeated revocation", which calls `revoke` twice
+/// with the same `jti` and expects both to succeed.
+///
+/// It matters because the authority is told to deliver revocations
+/// reliably, which means retrying. A host that refused the second attempt
+/// would turn a dropped response into a permanent error, and the authority
+/// has no way to tell a lost reply from a rejected one. The store is already
+/// idempotent (`ON CONFLICT (space, jti) DO UPDATE`), but nothing said so.
+///
+/// Found by reading the reference's own test suite — 282 cases we had not
+/// used as a source. Its tests state intended behaviour as assertions, where
+/// its code only shows one implementation of it.
+#[tokio::test]
+async fn revoking_the_same_credential_twice_is_accepted() {
+    let s = setup().await;
+    create_post(&s, "3krevoke", "hello").await;
+    let credential = mint_credential(&s).await;
+    let jti = credential_claims(&credential)["jti"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let author_keypair = actor_keypair(&s.client, AUTHOR_DID).await;
+    for attempt in 1..=2 {
+        let token = mint_space_service_token(
+            &author_keypair,
+            AUTHOR_DID,
+            AUTHOR_DID,
+            rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM,
+        )
+        .unwrap();
+        let (status, body) = post_json(
+            &s.client,
+            NOTIFY_CREDENTIAL_REVOKED,
+            &token,
+            json!({"space": s.space, "credentials": [jti]}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            Status::Ok,
+            "revocation attempt {attempt} was refused: {body}"
+        );
+    }
+    assert!(credential_revoked(&s.client, &s.space, &jti).await);
+}
+
+/// An admin can read a space record from a taken-down repo.
+///
+/// The reference asserts it — `auth.test.ts`, "lets an admin read a
+/// taken-down repo", which calls `com.atproto.space.getRecord` with admin
+/// auth headers against a repo it has just taken down and expects the record.
+///
+/// It is the other half of the exception that let a taken-down account export
+/// its own spaces: `assert_repo_availability` takes one override, and
+/// `is_user_or_admin` answers true for the account **or** an admin. The
+/// account half is covered by
+/// `a_deactivated_account_can_still_export_its_own_space`; nothing exercised
+/// the admin half, which exists so moderation can look at what it has taken
+/// down.
+///
+/// It fails at the first read, before any takedown: `SpaceReadAuth` looks for
+/// a space credential, a DPoP token or a bearer token, and Basic admin auth
+/// is none of those, so the request is refused before the route runs. The
+/// admin arm of `is_space_user_or_admin` is therefore dead code today -- it
+/// was written by analogy with the public path without checking the analogy
+/// held.
+#[tokio::test]
+async fn an_admin_can_read_a_record_from_a_taken_down_repo() {
+    let s = setup().await;
+    create_post(&s, "3kadmin", "visible to moderation").await;
+
+    let path = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kadmin",
+        s.space
+    );
+    let admin = || vec![("authorization", common::get_admin_token())];
+
+    // Readable by an admin before the takedown, so a failure after cannot be
+    // mistaken for admin auth never having reached this route.
+    let (status, body) = get_with_headers(&s.client, &path, admin()).await;
+    assert_eq!(status, Status::Ok, "admin read before takedown: {body}");
+
+    // Sent directly: `post_json` wraps its token in `Bearer`, and admin auth
+    // is Basic.
+    let response = s
+        .client
+        .post("/xrpc/com.atproto.admin.updateSubjectStatus")
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", common::get_admin_token()))
+        .body(
+            json!({
+                "subject": {"$type": "com.atproto.admin.defs#repoRef", "did": AUTHOR_DID},
+                "takedown": {"applied": true, "ref": "space-admin-read"},
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok, "takedown was refused");
+
+    let (status, body) = get_with_headers(&s.client, &path, admin()).await;
+    assert_eq!(
+        status,
+        Status::Ok,
+        "an admin was refused a record from a repo it had taken down: {body}"
+    );
+}
+
+/// A blob only a space record references is not public.
+///
+/// The reference asserts it -- `records.test.ts`, "does not serve a
+/// space-only blob through public sync": the cid is absent from public
+/// `sync.listBlobs`, and public `sync.getBlob` answers `BlobNotFound`.
+///
+/// It is a privacy boundary rather than a detail. Space records are private
+/// to the space; a blob they carry is as private as the record. Blobs are
+/// stored per account, not per space, so the public sync surface sees the
+/// same blobstore and has to filter by what the public repo references. A
+/// host that listed every blob the account holds would publish the contents
+/// of private records to anyone who asked, without ever serving the record
+/// itself.
+///
+/// `listBlobs` filters correctly; `sync.getBlob` does not. It answers
+/// `200 OK` with the blob's bytes to a request carrying no authentication at
+/// all.
+#[tokio::test]
+async fn a_blob_only_a_space_record_references_is_not_public() {
+    let s = setup().await;
+
+    let response = s
+        .client
+        .post("/xrpc/com.atproto.repo.uploadBlob")
+        .header(ContentType::PNG)
+        .header(bearer(&s.author_token))
+        .body(vec![0x89u8, 0x50, 0x4E, 0x47, 9, 9, 9, 9])
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let body: Value = response.into_json().await.unwrap();
+    let blob = body["blob"].clone();
+    let blob_cid = blob["ref"]["$link"].as_str().unwrap().to_string();
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({
+            "space": s.space,
+            "repo": AUTHOR_DID,
+            "collection": COLLECTION,
+            "rkey": "3kprivateblob",
+            "record": {"text": "private", "embed": blob},
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "the space write failed: {body}");
+
+    // Public listBlobs must not name it.
+    let (status, body) = get_json(
+        &s.client,
+        &format!("/xrpc/com.atproto.sync.listBlobs?did={AUTHOR_DID}"),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let listed: Vec<&str> = body["cids"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|c| c.as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        !listed.contains(&blob_cid.as_str()),
+        "public listBlobs named a blob only a space record references: {body}"
+    );
+
+    // And public getBlob must not serve it.
+    let response = s
+        .client
+        .get(format!(
+            "/xrpc/com.atproto.sync.getBlob?did={AUTHOR_DID}&cid={blob_cid}"
+        ))
+        .dispatch()
+        .await;
+    assert_ne!(
+        response.status(),
+        Status::Ok,
+        "public getBlob served a blob only a space record references"
+    );
+}
+
+/// Deleting a space twice is accepted; deleting one that never existed is not.
+///
+/// The reference asserts both, as neighbours -- `policy.test.ts`, "accepts a
+/// repeated delete" and "refuses a space that was never created". The pair is
+/// the point: a deleted space leaves a tombstone the authority may delete
+/// again, which is what lets it retry a delete whose reply it lost, while a
+/// space nobody created is still an error rather than a silent success.
+///
+/// Ours refuses the second delete with `SpaceDeleted`. That error is the
+/// reference's answer to an *authorization* request against a deleted space
+/// (`policy.test.ts`, "answers SpaceDeleted to any authorization request"),
+/// not to the delete itself -- `delete_space` runs the tombstone guard
+/// `live_space_def` on its own way in.
+#[tokio::test]
+async fn a_delete_may_be_repeated_but_not_invented() {
+    let s = setup().await;
+
+    for attempt in 1..=2 {
+        let (status, body) = post_json(
+            &s.client,
+            "/xrpc/com.atproto.space.deleteSpace",
+            &s.author_token,
+            json!({"space": s.space}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            Status::Ok,
+            "delete attempt {attempt} was refused: {body}"
+        );
+    }
+
+    // A space that was never created is a different matter. The uri must be
+    // well-formed, or `parse_space_uri` refuses it before the lookup and the
+    // assertion passes without testing anything -- which is how this read
+    // until the coverage gate flagged the branch as unreached.
+    let invented = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/nevercreated");
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": invented}),
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "deleting a space that never existed was accepted: {body}"
+    );
+    assert_eq!(
+        body["error"], "SpaceNotFound",
+        "a space that never existed should be SpaceNotFound: {body}"
+    );
+}
+
+/// A repo rewritten while a syncer is paging moves to the end of the feed.
+///
+/// `sync.test.ts`, "pages by space revision, moving a rewritten repo to the
+/// end". Our existing `listRepos` coverage checks that the cursor is the last
+/// entry's `spaceRev` and that the feed past it is empty; neither notices
+/// whether the ordering survives a write that lands mid-pagination.
+///
+/// That is the property a syncer depends on. It pages until the feed is
+/// empty and treats that as caught up. If a repo it had already passed were
+/// to keep its old place when rewritten, its new revision would sit behind
+/// the cursor forever and the syncer would never learn of the write -- no
+/// error, no retry, just a repo silently frozen at a stale revision. Ordering
+/// by space revision, reassigned on every write, is what makes the feed safe
+/// to page under concurrent modification.
+#[tokio::test]
+async fn a_repo_rewritten_mid_page_moves_to_the_end() {
+    use rsky_common::tid::TID;
+    const LXM: &str = "com.atproto.space.notifyRepoUpdate";
+    let s = setup().await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let member_keypair = actor_keypair(&s.client, MEMBER_DID).await;
+    let credential = mint_credential(&s).await;
+
+    let now_micros = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as usize
+    };
+    let member_writes = |rev: String| {
+        let (client, keypair, beta) = (&s.client, &member_keypair, &beta);
+        async move {
+            let token = mint_space_service_token(keypair, MEMBER_DID, AUTHOR_DID, LXM).unwrap();
+            let (status, body) = post_json(
+                client,
+                "/xrpc/com.atproto.space.notifyRepoUpdate",
+                &token,
+                json!({
+                    "space": beta,
+                    "repo": MEMBER_DID,
+                    "repoRev": rev,
+                    "data": {"$bytes": "q83vEjRWeJCrze8SNFZ4kKvN7xI0VniQq83vEjRWeJA"}
+                }),
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "the member's write failed: {body}");
+        }
+    };
+    // One page of one, from a cursor: the dids it names, and the next cursor.
+    let page = |cursor: Option<String>| {
+        let (client, credential, space) = (&s.client, &credential, &s.space);
+        async move {
+            let mut url = format!("/xrpc/com.atproto.space.listRepos?space={space}&limit=1");
+            if let Some(cursor) = cursor {
+                url.push_str(&format!("&cursor={cursor}"));
+            }
+            let (status, body) = get_json(client, &url, credential).await;
+            assert_eq!(status, Status::Ok, "{body}");
+            let dids: Vec<String> = body["repos"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|r| r["did"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (dids, body["cursor"].as_str().map(str::to_string))
+        }
+    };
+
+    // The member writes; the syncer reads up to there and keeps the cursor.
+    member_writes(TID::from_time(now_micros(), 0).to_string()).await;
+    let (_, cursor) = page(None).await;
+
+    // Now the author writes, then the member again -- both behind that cursor.
+    create_post(&s, "3kpageauthor", "author writes").await;
+    member_writes(TID::from_time(now_micros(), 1).to_string()).await;
+
+    // Paging resumes. Whoever is next, the member writes again mid-page.
+    let (first, cursor) = page(cursor).await;
+    // The author's write is the older of the two behind the cursor, so it
+    // comes first. Pinning this is what keeps the assertion below honest: the
+    // syncer has now passed the member's second write, so the member can only
+    // reappear by being moved for its third.
+    assert_eq!(
+        first,
+        vec![AUTHOR_DID.to_string()],
+        "expected the author's write first: {first:?}"
+    );
+    member_writes(TID::from_time(now_micros(), 2).to_string()).await;
+
+    // Page to the end, collecting what the syncer would have seen.
+    let mut seen = first.clone();
+    let mut cursor = cursor;
+    for _ in 0..6 {
+        let (dids, next) = page(cursor.clone()).await;
+        if dids.is_empty() {
+            break;
+        }
+        seen.extend(dids);
+        cursor = next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+
+    // The member wrote after the syncer had already passed it. If the feed
+    // did not move it, that write is behind the cursor and lost.
+    assert!(
+        seen.iter().any(|d| d == MEMBER_DID),
+        "the member rewrote its repo mid-page and never reappeared in the feed: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|d| d == AUTHOR_DID),
+        "the author's write never appeared in the feed: {seen:?}"
+    );
+}
+
+/// An expired credential is refused even when its signature is good.
+///
+/// `cred.httpsig-expired`, a `must` the conformance suite catalogues and does
+/// not run against us: "An expired credential is refused even with a valid
+/// signature."
+///
+/// The two halves have to be separated or the test proves nothing. A
+/// credential that fails for any reason looks the same from outside, so this
+/// mints two that differ only in `exp` -- same issuer, same subject, same
+/// `cnf.kid`, both signed by the authority's own key, both presented under a
+/// correct RFC 9421 signature. The future one must read the space and the
+/// past one must not.
+#[tokio::test]
+async fn an_expired_credential_is_refused_despite_a_good_signature() {
+    let s = setup().await;
+    create_post(&s, "3kexpiry", "behind a credential").await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let signing_key = p256::ecdsa::SigningKey::from_slice(&[0x53; 32]).unwrap();
+    let credential_key = p256_did_key(0x53);
+    let authority = actor_keypair(&s.client, AUTHOR_DID).await;
+
+    // A credential the authority would really have issued, but for `exp`.
+    let crafted = |exp_offset: i64| {
+        use rsky_space::credential::{
+            encode, Confirmation, JwtHeader, SpaceClaims, CREDENTIAL_TYP,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let header = JwtHeader {
+            typ: CREDENTIAL_TYP.to_string(),
+            alg: "ES256K".to_string(),
+            // What this authority signs with; a credential naming any other
+            // key would be refused before `exp` was ever looked at.
+            kid: Some("#atproto".to_string()),
+        };
+        let claims = SpaceClaims {
+            iss: AUTHOR_DID.to_string(),
+            sub: beta.clone(),
+            aud: None,
+            iat: (now + exp_offset - 600).max(0) as u64,
+            exp: (now + exp_offset).max(0) as u64,
+            jti: format!("expiry-{exp_offset}"),
+            cnf: Some(Confirmation::kid(&credential_key).expect("a p256 did:key")),
+        };
+        encode(&header, &claims, |input| {
+            rsky_pds::space_auth::sign_with_keypair(&authority, input)
+        })
+        .unwrap()
+    };
+
+    let path = format!(
+        "/xrpc/com.atproto.space.getRecord?space={beta}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kexpiry"
+    );
+
+    // Still valid: it reads, which is what makes the refusal below meaningful.
+    let (status, body) = get_with_headers(
+        &s.client,
+        &path,
+        signed_headers(&crafted(600), AUTHOR_DID, &signing_key),
+    )
+    .await;
+    assert_eq!(
+        status,
+        Status::Ok,
+        "a crafted but unexpired credential was refused, so the expiry case below proves nothing: {body}"
+    );
+
+    // Expired well past the five-second skew.
+    let (status, body) = get_with_headers(
+        &s.client,
+        &path,
+        signed_headers(&crafted(-120), AUTHOR_DID, &signing_key),
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "an expired credential was accepted: {body}"
+    );
+}
+
+/// Changing a space's policy type discards the state that belonged to it.
+///
+/// `policy.type-change-discards-state`, catalogued as a `should` and not run
+/// against us: "Switching memberspace to managedspace and back leaves an
+/// empty member list."
+///
+/// A member list belongs to the memberspace policy. While the space is
+/// managed, the managing app decides who may read, and the old list means
+/// nothing; keeping it would leave a space whose members are whoever was
+/// enrolled before the switch, invisible until someone switched back. The
+/// list is cleared on the way out, not on the way back, so the round trip is
+/// what shows it: a space that returns to memberspace starts empty.
+#[tokio::test]
+async fn a_policy_type_change_discards_the_member_list() {
+    let s = setup().await;
+    let members = || async {
+        let (status, body) = get_json(
+            &s.client,
+            &format!(
+                "/xrpc/com.atproto.memberspace.listMembers?space={}",
+                s.space
+            ),
+            &s.author_token,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        body["members"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| m["did"].as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+
+    // setup() enrols a member, so there is state to lose.
+    assert!(
+        members().await.contains(&MEMBER_DID.to_string()),
+        "the member setup enrolled is missing, so this test would pass vacuously"
+    );
+
+    let update = |policy: Value| {
+        let (client, token, space) = (&s.client, &s.author_token, &s.space);
+        async move {
+            let (status, body) = post_json(
+                client,
+                "/xrpc/com.atproto.space.updateSpace",
+                token,
+                json!({"space": space, "policy": policy}),
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+        }
+    };
+
+    update(json!({
+        "$type": "com.atproto.managedspace.policy",
+        "managingApp": "did:plc:someapp#managing_app",
+    }))
+    .await;
+    update(json!({"$type": "com.atproto.memberspace.policy"})).await;
+
+    assert!(
+        members().await.is_empty(),
+        "the member list survived a round trip through another policy type"
+    );
+}
+
+/// A removed writer comes back when it writes again.
+///
+/// `writers.removed-writer-retracked`, a `must` the conformance suite
+/// catalogues and does not run against us: an account removed with
+/// `removeWriter` is back in `listRepos` after its next write.
+///
+/// `removeWriter` retires an entry, it does not bar an account. The existing
+/// coverage stops at the removal -- the repo is marked `repoRemoved` at a
+/// new space revision with no `repoRev` -- and a host that treated that as a
+/// ban would look identical until the account wrote again, at which point
+/// its writes would vanish from every syncer with nothing raised. The
+/// decision about who may write belongs to the policy; this entry is only a
+/// record of who has.
+#[tokio::test]
+async fn a_removed_writer_is_tracked_again_on_its_next_write() {
+    use rsky_common::tid::TID;
+    const LXM: &str = "com.atproto.space.notifyRepoUpdate";
+    let s = setup().await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let member_keypair = actor_keypair(&s.client, MEMBER_DID).await;
+    let credential = mint_credential(&s).await;
+
+    let now_micros = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as usize
+    };
+    let member_writes = |rev: String| {
+        let (client, keypair, beta) = (&s.client, &member_keypair, &beta);
+        async move {
+            let token = mint_space_service_token(keypair, MEMBER_DID, AUTHOR_DID, LXM).unwrap();
+            let (status, body) = post_json(
+                client,
+                "/xrpc/com.atproto.space.notifyRepoUpdate",
+                &token,
+                json!({
+                    "space": beta,
+                    "repo": MEMBER_DID,
+                    "repoRev": rev,
+                    "data": {"$bytes": "q83vEjRWeJCrze8SNFZ4kKvN7xI0VniQq83vEjRWeJA"}
+                }),
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "the member's write failed: {body}");
+        }
+    };
+    let entry = || async {
+        let (status, body) = get_json(
+            &s.client,
+            &format!("/xrpc/com.atproto.space.listRepos?space={}", s.space),
+            &credential,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        body["repos"].as_array().and_then(|a| {
+            // The entry names its account as `did` in one listing form
+            // and `repo` in the other; this test is about the entry, not
+            // about which spelling the route chose.
+            a.iter()
+                .find(|r| r["did"] == MEMBER_DID || r["repo"] == MEMBER_DID)
+                .cloned()
+        })
+    };
+
+    member_writes(TID::from_time(now_micros(), 0).to_string()).await;
+    assert!(
+        entry().await.is_some(),
+        "the member's first write was not tracked"
+    );
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.removeWriter",
+        &s.author_token,
+        json!({"space": beta, "repo": MEMBER_DID}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    // A plain listing simply drops it. The retired `repoRemoved` marker
+    // belongs to the sequenced view a syncer pages through from a cursor,
+    // which `notify_repo_update_advances_the_writer_set` already covers.
+    match entry().await {
+        None => {}
+        Some(e) => assert_eq!(
+            e["$type"], "com.atproto.space.defs#repoRemoved",
+            "the writer was neither dropped nor retired: {e}"
+        ),
+    }
+
+    // Writing again brings it back as a live writer, not a retired one.
+    let rev = TID::from_time(now_micros(), 1).to_string();
+    member_writes(rev.clone()).await;
+    let back = entry()
+        .await
+        .expect("the writer is missing after writing again");
+    assert_ne!(
+        back["$type"], "com.atproto.space.defs#repoRemoved",
+        "a removed writer stayed retired after writing again: {back}"
+    );
+    assert_eq!(
+        back["repoRev"], rev,
+        "the entry came back without the revision it was written at: {back}"
+    );
+}
+
+/// A space record is capped where the reference caps it.
+///
+/// The 12-01 review's parity comment: "0.6.0 validates space records the way
+/// public records are validated and caps them at 1 MiB." The reference sets
+/// `jsonLimit: 1_000_000` explicitly on `createRecord` and `putRecord`
+/// (`packages/pds/src/api/com/atproto/space/createRecord.ts:35`,
+/// `putRecord.ts:33`).
+///
+/// Ours was Rocket's default body limit, 1 MiB — 1,048,576 — which nobody
+/// chose for space records. The gap between the two is narrow and real: a
+/// record in it is writable here and refused there, so a repo could hold a
+/// record the reference will not accept on import and cannot round-trip.
+#[tokio::test]
+async fn a_record_is_capped_where_the_reference_caps_it() {
+    let s = setup().await;
+    let write = |rkey: &'static str, text: String| {
+        let (client, token, space) = (&s.client, &s.author_token, &s.space);
+        async move {
+            post_json(
+                client,
+                "/xrpc/com.atproto.space.createRecord",
+                token,
+                json!({
+                    "space": space,
+                    "repo": AUTHOR_DID,
+                    "collection": COLLECTION,
+                    "rkey": rkey,
+                    "record": {"text": text},
+                }),
+            )
+            .await
+        }
+    };
+
+    // Comfortably under the limit: accepted, so the refusal below is about
+    // the size and not about the shape of a large record.
+    let (status, body) = write("3kundercap", "x".repeat(900_000)).await;
+    assert_eq!(status, Status::Ok, "a 900 kB record was refused: {body}");
+
+    // Over the reference's 1,000,000: refused. This is inside Rocket's own
+    // 1 MiB default, so before the cap it was accepted.
+    let (status, body) = write("3kovercap", "x".repeat(1_010_000)).await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "a record over the reference's limit was accepted: {body}"
+    );
+
+    // applyWrites too. The reference's 0.6.5 changelog names it beside the
+    // other two -- "createRecord, putRecord and applyWrites" -- and it is the
+    // one of the three that carries records in a batch, so a cap that lived in
+    // either route handler rather than in the shared record path would miss it.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.applyWrites",
+        &s.author_token,
+        json!({
+            "space": s.space, "repo": AUTHOR_DID,
+            "writes": [{"action": "create", "collection": COLLECTION,
+                        "rkey": "3kbatchcap", "value": {"text": "x".repeat(1_010_000)}}]
+        }),
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "applyWrites took a record over the reference's limit: {body}"
+    );
 }

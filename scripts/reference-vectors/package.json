@@ -1,0 +1,13 @@
+{
+  "name": "rsky-reference-vectors",
+  "private": true,
+  "type": "module",
+  "description": "Generates the reference-implementation STAR vectors in rsky-space/tests/fixtures/reference-0.1.1.",
+  "scripts": {
+    "gen": "node gen.mjs"
+  },
+  "dependencies": {
+    "@atproto/space": "0.1.1",
+    "@atproto/star": "0.1.1"
+  }
+}

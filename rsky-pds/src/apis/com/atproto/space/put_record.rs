@@ -1,9 +1,12 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
+use crate::apis::com::atproto::space::publish::reject_managed_collections;
+use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{
-    apply_space_writes, commit_meta, parse_space_uri, require_repo_matches_subject, space_error,
-    valid_key_part,
+    apply_space_writes, commit_meta, parse_space_uri, prepare_space_record,
+    require_repo_matches_subject, space_error, valid_key_part,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
@@ -24,13 +27,14 @@ pub async fn space_put_record(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: AccountManager,
 ) -> Result<Json<PutRecordOutput>, ApiError> {
     let PutRecordInput {
         space,
         repo,
         collection,
         rkey,
-        validate: _,
+        validate,
         record,
         swap_record,
     } = body.into_inner();
@@ -38,6 +42,7 @@ pub async fn space_put_record(
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
     require_repo_matches_subject(&repo, &did)?;
+    reject_managed_collections(&space_id, &did, &collection)?;
     if ensure_valid_nsid(&collection).is_err() {
         return Err(ApiError::InvalidRequest(format!(
             "invalid collection: {collection}"
@@ -46,11 +51,12 @@ pub async fn space_put_record(
     if !valid_key_part(&rkey, 512) {
         return Err(ApiError::InvalidRequest(format!("invalid rkey: {rkey}")));
     }
+    let record = prepare_space_record(&collection, record, validate)?;
     let exists = {
         let reader = actor_store
             .read(did.clone(), blobstore_factory.blobstore(did.clone()))
             .await
-            .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
+            .map_err(repo_not_found)?;
         match reader.space.repo_state(&space_id.uri()).await {
             Ok(Some(state)) if state.deleted => {
                 return Err(space_error(
@@ -103,6 +109,7 @@ pub async fn space_put_record(
         actor_store,
         blobstore_factory,
         server_config,
+        &account_manager,
         &did,
         &space_id,
         vec![write],
@@ -110,7 +117,7 @@ pub async fn space_put_record(
     .await?;
     let cid = commit.results[0].cid.clone().expect("put has a cid");
     Ok(Json(PutRecordOutput {
-        uri: space_id.record_uri(&did, &collection, &rkey),
+        uri: space_id.display_record_uri(&did, &collection, &rkey),
         cid,
         commit: Some(commit_meta(&commit)),
     }))

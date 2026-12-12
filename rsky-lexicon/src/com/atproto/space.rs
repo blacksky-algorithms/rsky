@@ -1,4 +1,3 @@
-use crate::com::atproto::simplespace::Config as SimplespaceConfig;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
@@ -16,16 +15,18 @@ pub struct SignedCommit {
     pub rev: String,
 }
 
-/// Absent or null `cid` means a delete; absent `prev` means a create.
-/// Operations applied atomically share a `rev`.
+/// A null `cid` means a delete; a null `prev` means a create. Both are
+/// written, null or not, as the lexicon's `opEntry` requires them; a host
+/// that leaves them out still reads. Operations applied atomically share a
+/// `rev`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RepoOp {
     pub rev: String,
     pub collection: String,
     pub rkey: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub cid: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub prev: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
@@ -45,11 +46,101 @@ pub struct CommitMeta {
     pub hash: String,
 }
 
+/// A space commit as the 2026-10-22 spaces alpha defines it: unsigned, and
+/// vouched for per request by the `Atproto-Space-Mac` response header rather
+/// than by a signature. [`SignedCommit`] is the earlier shape, which rsky's
+/// daemon and standalone space host still speak.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceCommit {
+    pub ver: i64,
+    pub repo: String,
+    pub space: String,
+    pub rev: String,
+    /// `sha256` of the LtHash state.
+    #[serde(with = "crate::atproto_bytes")]
+    pub data: Vec<u8>,
+}
+
+/// `getLatestCommit`'s output with a [`SpaceCommit`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatestSpaceCommitOutput {
+    pub commit: SpaceCommit,
+}
+
+/// `listRepoOps`'s output with a [`SpaceCommit`], present on the page that
+/// reaches the head of the oplog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpaceRepoOpsOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    pub ops: Vec<RepoOp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<SpaceCommit>,
+}
+
+/// One repo in a space's sequenced writer set, as `listRepos` reports it.
+/// [`RepoRef`] is the earlier, unsequenced shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriterRef {
+    pub did: String,
+    /// The repo's latest revision the space host accepted.
+    #[serde(rename = "repoRev")]
+    pub repo_rev: String,
+    /// Its commit `data` at that revision. Unauthenticated: a reason for a
+    /// syncer to fetch the repo's head commit, never proof of it.
+    #[serde(with = "crate::atproto_bytes")]
+    pub data: Vec<u8>,
+    /// The space revision of its latest accepted update.
+    #[serde(rename = "spaceRev")]
+    pub space_rev: String,
+    /// The same revision as `repoRev`, under the name `listRepos` gave it
+    /// before the 2026-10-29 spaces alpha (see [`RepoRef`]).
+    ///
+    /// Backwards compatibility only. Syncers built before then require `rev`
+    /// and reject a row without it -- among them the rsky-daemon Acorn
+    /// deploys. Current syncers ignore it. Empty, and then omitted, unless set.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rev: String,
+    /// The digest `data` carries, as the hex string `listRepos` answered as
+    /// `hash` before the 2026-10-29 spaces alpha. Backwards compatibility
+    /// only, like `rev`; absent when the digest is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+}
+
+/// `listRepos`'s output as a feed in ascending `spaceRev` order. `cursor` is
+/// the last entry's `spaceRev`, present on every non-empty page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriterSetOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    pub repos: Vec<WriterRef>,
+}
+
+/// A space's policy object (spec §Space policy): a `$type`-tagged union of
+/// the baseline policies every PDS must support. Policy parsing happens at
+/// the API boundary, where an unrecognized `$type` is an `UnsupportedPolicy`
+/// error rather than a generic deserialization failure.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "$type")]
-pub enum SpaceConfig {
-    #[serde(rename = "com.atproto.simplespace.defs#config")]
-    Simplespace(SimplespaceConfig),
+pub enum Policy {
+    #[serde(rename = "com.atproto.personalspace.policy")]
+    Personalspace(crate::com::atproto::personalspace::Policy),
+    #[serde(rename = "com.atproto.memberspace.policy")]
+    Memberspace(crate::com::atproto::memberspace::Policy),
+    #[serde(rename = "com.atproto.managedspace.policy")]
+    Managedspace(crate::com::atproto::managedspace::Policy),
+}
+
+impl Policy {
+    /// The policy's `$type` identifier.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Policy::Personalspace(_) => "com.atproto.personalspace.policy",
+            Policy::Memberspace(_) => "com.atproto.memberspace.policy",
+            Policy::Managedspace(_) => "com.atproto.managedspace.policy",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,16 +148,181 @@ pub struct GetSpaceParams {
     pub space: String,
 }
 
+/// `getSpace`'s output. Build it with [`GetSpaceOutput::new`], which keeps
+/// `space` and `uri` equal.
+#[allow(deprecated)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetSpaceOutput {
     pub space: String,
-    pub config: SpaceConfig,
+    /// The same space URI as `space`, under the name an older version of the
+    /// atproto spaces specification gave it.
+    ///
+    /// Backwards compatibility only. Until 2026-11-04 the `getSpace` lexicon
+    /// named this output field `uri`; bluesky-social/atproto `6bfb3eba` renamed
+    /// it to `space`, on the spaces branches before they reached `main`.
+    /// Clients written against the earlier lexicon require `uri` and reject an
+    /// answer without it -- among them `atproto-space-client` up to at least
+    /// `be466e5a`, which Bulleted uses. Sending both lets those clients and
+    /// current ones read the same answer; current clients ignore `uri`, as the
+    /// Lexicon spec asks of fields a schema does not define.
+    ///
+    /// Remove it once the clients that matter accept `space`. `default` lets
+    /// rsky read an answer from a host that sends only `space`.
+    #[serde(default)]
+    pub uri: String,
+    pub policy: Policy,
+    /// `policy` translated to the `com.atproto.simplespace.defs#config` object
+    /// the `getSpace` answer carried before `config` was replaced by `policy`.
+    ///
+    /// Backwards compatibility only, like `uri`. Clients written against the
+    /// simplespace API read the space's configuration back from `config`;
+    /// among them Acorn, which on a `SpaceExists` from
+    /// `simplespace.createSpace` compares `config` against what it asked for.
+    /// Current clients ignore it. Absent unless set with
+    /// [`GetSpaceOutput::with_legacy_config`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<crate::com::atproto::simplespace::TypedConfig>,
+}
+
+#[allow(deprecated)]
+impl GetSpaceOutput {
+    /// An answer for `space`, with the backwards-compatible `uri` set to the
+    /// same URI.
+    pub fn new(space: String, policy: Policy) -> Self {
+        Self {
+            uri: space.clone(),
+            space,
+            policy,
+            config: None,
+        }
+    }
+
+    /// Also answer the policy as a legacy simplespace `config`.
+    pub fn with_legacy_config(mut self, config: crate::com::atproto::simplespace::Config) -> Self {
+        self.config = Some(crate::com::atproto::simplespace::TypedConfig::Config(
+            config,
+        ));
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSpaceInput {
+    /// `spaceType` on the wire; `type`, its name before the 2026-10-01 spaces
+    /// alpha, is still accepted on input.
+    #[serde(rename = "spaceType", alias = "type")]
+    pub space_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skey: Option<String>,
+    /// Raw policy object; decode to [`Policy`] at the boundary so an
+    /// unrecognized `$type` maps to `UnsupportedPolicy`. Absent is `Null`,
+    /// which fails the same way.
+    #[serde(default)]
+    pub policy: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSpaceOutput {
+    /// The space in the alpha form, `at://{did}/space/{type}/{skey}`.
+    pub uri: String,
+    /// The space in the 0016 beta form, `at:space/{did}/{type}/{skey}`
+    /// (the reference lexicon's only output field).
+    pub space: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateSpaceInput {
+    pub space: String,
+    /// Raw policy object; see [`CreateSpaceInput::policy`].
+    #[serde(default)]
+    pub policy: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteSpaceInput {
+    pub space: String,
+}
+
+/// `com.atproto.space.clearRecords`: delete every record in the
+/// authenticated account's space repo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearRecordsInput {
+    pub space: String,
+    /// The DID of the repo to clear; must equal the authenticated member.
+    pub repo: String,
+}
+
+/// `com.atproto.space.notifyCredentialRevoked`: jtis of credentials a repo
+/// host must now reject (service auth from the space authority).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyCredentialRevokedInput {
+    pub space: String,
+    /// The `jti` of each revoked credential (1–100).
+    pub credentials: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveWriterInput {
+    pub space: String,
+    /// The account to remove: the 0016 beta's `repo`, the alpha's `did`.
+    #[serde(rename = "repo", alias = "did")]
+    pub did: String,
+}
+
+/// `com.atproto.space.authorizeSpaceSync` (0016 beta): a credential for a
+/// space, its current revision, and optionally a notification registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizeSpaceSyncInput {
+    pub space: String,
+    /// The P-256 `did:key` the credential binds to, as its `cnf.kid`.
+    pub credential_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegation_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_attestation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify: Option<SpaceSyncNotify>,
+}
+
+/// Where and how to notify a syncer of updates to a space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceSyncNotify {
+    /// Base HTTPS URL that notification methods are called against.
+    pub endpoint: String,
+    /// Opaque secret included in each request to the endpoint.
+    pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizeSpaceSyncOutput {
+    pub credential: String,
+    /// The space's current revision; absent before its first update.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_rev: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetSpaceCredentialInput {
     pub space: String,
+    /// The P-256 `did:key` the credential binds to, as its `cnf.kid`. The
+    /// lexicon names it `credentialKey` and the proposal's prose
+    /// `credentialKid`; both are accepted. Absent, the credential binds to the
+    /// request's DPoP key instead.
+    #[serde(
+        rename = "credentialKey",
+        alias = "credentialKid",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub credential_key: Option<String>,
+    /// The delegation token, when the space requires one. Also accepted as
+    /// the request's bearer credential for pre-amendment clients; the body
+    /// field wins when both are sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegation_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_attestation: Option<String>,
 }
@@ -297,14 +553,17 @@ pub struct ApplyWritesInput {
     pub writes: Vec<ApplyWritesOp>,
 }
 
-/// One operation in a space `applyWrites` batch.
-///
-/// The space plane's writes are tagged by an `action` string, not the repo
-/// plane's `$type` union -- the two planes' applyWrites deliberately take
-/// different shapes, and the reference and its clients send `action`.
+/// One operation in a space `applyWrites` batch: the lexicon's closed union,
+/// tagged by `$type` (`com.atproto.space.applyWrites#create`, `#update`,
+/// `#delete`), or the `action` string rsky and its clients (Bulleted among
+/// them) sent before it. [`ApplyWritesOp::kind`] reads either.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApplyWritesOp {
-    /// `"create"` | `"update"` | `"delete"`.
+    /// The lexicon's tag.
+    #[serde(rename = "$type", default, skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<String>,
+    /// `"create"` | `"update"` | `"delete"`, when the write has no `$type`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub action: String,
     pub collection: String,
     /// Empty or omitted on create means auto-TID.
@@ -313,6 +572,17 @@ pub struct ApplyWritesOp {
     /// The record value; omitted for delete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
+}
+
+impl ApplyWritesOp {
+    /// `"create"`, `"update"` or `"delete"`, from the `$type` when there is
+    /// one, else from `action`. `None` for a `$type` outside the union.
+    pub fn kind(&self) -> Option<&str> {
+        match self.r#type.as_deref() {
+            Some(tag) => tag.strip_prefix("com.atproto.space.applyWrites#"),
+            None => Some(self.action.as_str()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -351,9 +621,19 @@ pub struct DeleteResult {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListSpacesParams {
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    /// `spaceType` and `spaceDid` on the wire; `type` and `did`, their earlier
+    /// names, are still accepted on input.
+    #[serde(
+        rename = "spaceType",
+        alias = "type",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub space_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "spaceDid",
+        alias = "did",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub did: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<i64>,
@@ -368,9 +648,28 @@ pub struct ListSpacesOutput {
     pub spaces: Vec<SpaceInfo>,
 }
 
-/// One entry in `listSpaces`: the space and the viewer's relationship to it.
+/// One entry in `listSpaces`: the 0016 beta's `spaceView` (`space`, and
+/// `repoRev`/`data`/`spaceRev` when they apply) beside the alpha's `uri` and
+/// the viewer's relationship to the space.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceInfo {
+    /// The space as a `space-ref` (`at:space/`).
+    pub space: String,
+    /// The current revision of the viewer's repo in the space, if it has one.
+    #[serde(rename = "repoRev", default, skip_serializing_if = "Option::is_none")]
+    pub repo_rev: Option<String>,
+    /// The current commit `data` of the viewer's repo in the space, if it has
+    /// one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::atproto_bytes::option"
+    )]
+    pub data: Option<Vec<u8>>,
+    /// The space's current revision; only for its authority.
+    #[serde(rename = "spaceRev", default, skip_serializing_if = "Option::is_none")]
+    pub space_rev: Option<String>,
+    /// The alpha's name for the space, `at://`.
     pub uri: String,
     #[serde(rename = "isOwner")]
     pub is_owner: bool,
@@ -403,11 +702,81 @@ pub struct RegisterNotifyOutput {
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `notifyWrite`'s body: `repo` advanced to `repoRev` in `space`, with its
+/// commit `data`. The same body travels both legs; a forward from the space
+/// host to a registered syncer also carries the `spaceRev` the host assigned
+/// and the `prevSpaceRev` before it, so a syncer can tell when it missed one.
+///
+/// The wire names follow the spaces alphas: `repoRev` was `rev` until the
+/// 2026-10-01 alpha, and `data` was `hash` until the 2026-10-22 one. The
+/// earlier names are still accepted on input, alone or beside the current
+/// ones, so a peer on either side of those renames is understood; output always
+/// uses the current names. See [`NotifyWriteWire`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "NotifyWriteWire")]
 pub struct NotifyWriteInput {
     pub space: String,
     pub repo: String,
+    #[serde(rename = "repoRev")]
     pub rev: String,
+    /// `sha256` of the repo's LtHash state after the write. Unauthenticated: a
+    /// reason for a syncer to fetch the head commit, never proof of it.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "crate::atproto_bytes::option"
+    )]
+    pub data: Option<Vec<u8>>,
+    #[serde(rename = "spaceRev", default, skip_serializing_if = "Option::is_none")]
+    pub space_rev: Option<String>,
+    #[serde(
+        rename = "prevSpaceRev",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub prev_space_rev: Option<String>,
+}
+
+/// [`NotifyWriteInput`] as read off the wire, each renamed field under both
+/// its current and its earlier name.
+///
+/// A serde `alias` would refuse a body carrying both names as a duplicate
+/// field, and rsky's space host sends both to syncers: `rev` beside `repoRev`,
+/// for syncers built before the rename. The current name wins when both are
+/// present.
+#[derive(Deserialize)]
+struct NotifyWriteWire {
+    space: String,
+    repo: String,
+    #[serde(rename = "repoRev", default)]
+    repo_rev: Option<String>,
+    #[serde(default)]
+    rev: Option<String>,
+    #[serde(default, with = "crate::atproto_bytes::option")]
+    data: Option<Vec<u8>>,
+    #[serde(default, with = "crate::atproto_bytes::option")]
+    hash: Option<Vec<u8>>,
+    #[serde(rename = "spaceRev", default)]
+    space_rev: Option<String>,
+    #[serde(rename = "prevSpaceRev", default)]
+    prev_space_rev: Option<String>,
+}
+
+impl TryFrom<NotifyWriteWire> for NotifyWriteInput {
+    type Error = &'static str;
+
+    fn try_from(wire: NotifyWriteWire) -> Result<Self, Self::Error> {
+        Ok(Self {
+            space: wire.space,
+            repo: wire.repo,
+            rev: wire
+                .repo_rev
+                .or(wire.rev)
+                .ok_or("missing field `repoRev`")?,
+            data: wire.data.or(wire.hash),
+            space_rev: wire.space_rev,
+            prev_space_rev: wire.prev_space_rev,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,7 +787,6 @@ pub struct NotifySpaceDeletedInput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::com::atproto::simplespace::{AppAccess, AppAccessOpen, Policy};
     use chrono::TimeZone;
     use serde::de::DeserializeOwned;
     use serde::Serialize;
@@ -476,7 +844,7 @@ mod tests {
     }
 
     #[test]
-    fn repo_op_delete_omits_cid_entirely() {
+    fn repo_op_delete_writes_a_null_cid() {
         let op = RepoOp {
             rev: "3jzfcijpj2z2a".to_string(),
             collection: "com.example.post".to_string(),
@@ -487,9 +855,15 @@ mod tests {
         };
         roundtrip(
             &op,
-            r#"{"rev":"3jzfcijpj2z2a","collection":"com.example.post","rkey":"3jzfcijpj2z2b","prev":"bafyreiaold"}"#,
+            r#"{"rev":"3jzfcijpj2z2a","collection":"com.example.post","rkey":"3jzfcijpj2z2b","cid":null,"prev":"bafyreiaold"}"#,
         );
         assert!(op.cid.is_none());
+        // A host that leaves the key out, as rsky did, still reads.
+        let omitted: RepoOp = serde_json::from_str(
+            r#"{"rev":"3jzfcijpj2z2a","collection":"com.example.post","rkey":"3jzfcijpj2z2b","prev":"bafyreiaold"}"#,
+        )
+        .unwrap();
+        assert_eq!(omitted, op);
     }
 
     #[test]
@@ -512,7 +886,7 @@ mod tests {
                 prev: None,
                 value: Some(json!({"text": "hi"})),
             },
-            r#"{"rev":"3jzfcijpj2z2a","collection":"com.example.post","rkey":"3jzfcijpj2z2b","cid":"bafyreianew","value":{"text":"hi"}}"#,
+            r#"{"rev":"3jzfcijpj2z2a","collection":"com.example.post","rkey":"3jzfcijpj2z2b","cid":"bafyreianew","prev":null,"value":{"text":"hi"}}"#,
         );
     }
 
@@ -544,16 +918,44 @@ mod tests {
             },
             r#"{"space":"at://did:plc:auth/space/com.example.forum/self"}"#,
         );
+        let policy = Policy::Memberspace(crate::com::atproto::memberspace::Policy {
+            public_read: Some(true),
+            ..Default::default()
+        });
+        // `uri` repeats `space` for clients written against the earlier
+        // lexicon, which named the field `uri`.
         roundtrip(
-            &GetSpaceOutput {
-                space: SPACE.to_string(),
-                config: SpaceConfig::Simplespace(SimplespaceConfig {
-                    policy: Some(Policy::MemberList),
-                    app_access: Some(AppAccess::Open(AppAccessOpen {})),
-                    managing_app: None,
-                }),
-            },
-            r#"{"space":"at://did:plc:auth/space/com.example.forum/self","config":{"$type":"com.atproto.simplespace.defs#config","policy":"member-list","appAccess":{"$type":"com.atproto.simplespace.defs#appAccessOpen"}}}"#,
+            &GetSpaceOutput::new(SPACE.to_string(), policy.clone()),
+            r#"{"space":"at://did:plc:auth/space/com.example.forum/self","uri":"at://did:plc:auth/space/com.example.forum/self","policy":{"$type":"com.atproto.memberspace.policy","publicRead":true}}"#,
+        );
+        // An answer with only `space`, as the current lexicon defines it, still
+        // reads.
+        let current: GetSpaceOutput = serde_json::from_str(
+            r#"{"space":"at://did:plc:auth/space/com.example.forum/self","policy":{"$type":"com.atproto.memberspace.policy","publicRead":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(current.space, SPACE);
+        assert_eq!(current.policy, policy);
+        assert_eq!(current.config, None);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn get_space_legacy_config() {
+        use crate::com::atproto::simplespace::{AppAccess, AppAccessOpen, Config};
+        let policy = Policy::Managedspace(crate::com::atproto::managedspace::Policy {
+            managing_app: "did:web:feeds.example#bsky_fg".to_string(),
+            publish_policy: None,
+        });
+        // The simplespace `config` rides beside `policy`, tagged with its
+        // `$type`, for clients that read the space back from `config`.
+        roundtrip(
+            &GetSpaceOutput::new(SPACE.to_string(), policy).with_legacy_config(Config {
+                policy: Some("managing-app".to_string()),
+                app_access: Some(AppAccess::Open(AppAccessOpen {})),
+                managing_app: Some("did:web:feeds.example#bsky_fg".to_string()),
+            }),
+            r#"{"space":"at://did:plc:auth/space/com.example.forum/self","uri":"at://did:plc:auth/space/com.example.forum/self","policy":{"$type":"com.atproto.managedspace.policy","managingApp":"did:web:feeds.example#bsky_fg"},"config":{"$type":"com.atproto.simplespace.defs#config","policy":"managing-app","appAccess":{"$type":"com.atproto.simplespace.defs#appAccessOpen"},"managingApp":"did:web:feeds.example#bsky_fg"}}"#,
         );
     }
 
@@ -562,9 +964,29 @@ mod tests {
         roundtrip(
             &GetSpaceCredentialInput {
                 space: SPACE.to_string(),
+                credential_key: None,
+                delegation_token: Some("dt.jwt".to_string()),
                 client_attestation: Some("ca.jwt".to_string()),
             },
-            r#"{"space":"at://did:plc:auth/space/com.example.forum/self","clientAttestation":"ca.jwt"}"#,
+            r#"{"space":"at://did:plc:auth/space/com.example.forum/self","delegationToken":"dt.jwt","clientAttestation":"ca.jwt"}"#,
+        );
+        let keyed = GetSpaceCredentialInput {
+            space: SPACE.to_string(),
+            credential_key: Some("did:key:zDnaeTest".to_string()),
+            delegation_token: Some("dt.jwt".to_string()),
+            client_attestation: None,
+        };
+        roundtrip(
+            &keyed,
+            r#"{"space":"at://did:plc:auth/space/com.example.forum/self","credentialKey":"did:key:zDnaeTest","delegationToken":"dt.jwt"}"#,
+        );
+        // The proposal's prose names the field `credentialKid`.
+        assert_eq!(
+            serde_json::from_str::<GetSpaceCredentialInput>(
+                r#"{"space":"at://did:plc:auth/space/com.example.forum/self","credentialKid":"did:key:zDnaeTest","delegationToken":"dt.jwt"}"#
+            )
+            .unwrap(),
+            keyed,
         );
         roundtrip(
             &GetSpaceCredentialOutput {
@@ -595,6 +1017,41 @@ mod tests {
             },
             r#"{"cursor":"c1","repos":[{"did":"did:plc:writer","rev":"3jzfcijpj2z2a"}]}"#,
         );
+        // The writer set, with the pre-alpha `rev` and `hash` beside the
+        // current fields when they are set, and without them when they are not.
+        let writer = WriterRef {
+            did: "did:plc:writer".to_string(),
+            repo_rev: "3jzfcijpj2z2a".to_string(),
+            data: vec![1, 2, 3],
+            space_rev: "3jzfcijpj2z2b".to_string(),
+            rev: String::new(),
+            hash: None,
+        };
+        roundtrip(
+            &WriterSetOutput {
+                cursor: Some("3jzfcijpj2z2b".to_string()),
+                repos: vec![writer.clone()],
+            },
+            r#"{"cursor":"3jzfcijpj2z2b","repos":[{"did":"did:plc:writer","repoRev":"3jzfcijpj2z2a","data":{"$bytes":"AQID"},"spaceRev":"3jzfcijpj2z2b"}]}"#,
+        );
+        roundtrip(
+            &WriterSetOutput {
+                cursor: None,
+                repos: vec![WriterRef {
+                    rev: "3jzfcijpj2z2a".to_string(),
+                    hash: Some("010203".to_string()),
+                    ..writer
+                }],
+            },
+            r#"{"repos":[{"did":"did:plc:writer","repoRev":"3jzfcijpj2z2a","data":{"$bytes":"AQID"},"spaceRev":"3jzfcijpj2z2b","rev":"3jzfcijpj2z2a","hash":"010203"}]}"#,
+        );
+        // A syncer built before the alpha reads the same row as a `RepoRef`.
+        let legacy: ListReposOutput = serde_json::from_str(
+            r#"{"repos":[{"did":"did:plc:writer","repoRev":"3jzfcijpj2z2a","data":{"$bytes":"AQID"},"spaceRev":"3jzfcijpj2z2b","rev":"3jzfcijpj2z2a","hash":"010203"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.repos[0].rev, "3jzfcijpj2z2a");
+        assert_eq!(legacy.repos[0].hash.as_deref(), Some("010203"));
     }
 
     #[test]
@@ -710,7 +1167,7 @@ mod tests {
                 }],
                 commit: Some(signed_commit()),
             },
-            r#"{"ops":[{"rev":"3jzfcijpj2z2c","collection":"com.example.post","rkey":"3jzfcijpj2z2b","cid":"bafyreianew"}],"commit":{"ver":1,"hash":{"$bytes":"AQID"},"ikm":{"$bytes":"BAUG"},"sig":{"$bytes":"BwgJ"},"mac":{"$bytes":"CgsM"},"rev":"3jzfcijpj2z2a"}}"#,
+            r#"{"ops":[{"rev":"3jzfcijpj2z2c","collection":"com.example.post","rkey":"3jzfcijpj2z2b","cid":"bafyreianew","prev":null}],"commit":{"ver":1,"hash":{"$bytes":"AQID"},"ikm":{"$bytes":"BAUG"},"sig":{"$bytes":"BwgJ"},"mac":{"$bytes":"CgsM"},"rev":"3jzfcijpj2z2a"}}"#,
         );
     }
 
@@ -812,18 +1269,21 @@ mod tests {
                 validate: None,
                 writes: vec![
                     ApplyWritesOp {
+                        r#type: None,
                         action: "create".to_string(),
                         collection: "com.example.post".to_string(),
                         rkey: None,
                         value: Some(json!({"text": "hi"})),
                     },
                     ApplyWritesOp {
+                        r#type: None,
                         action: "update".to_string(),
                         collection: "com.example.post".to_string(),
                         rkey: Some("3jzfcijpj2z2b".to_string()),
                         value: Some(json!({"text": "hello"})),
                     },
                     ApplyWritesOp {
+                        r#type: None,
                         action: "delete".to_string(),
                         collection: "com.example.post".to_string(),
                         rkey: Some("3jzfcijpj2z2d".to_string()),
@@ -840,7 +1300,14 @@ mod tests {
             r#"{"repo":"did:plc:ajbz7fsdsj3d5nfrspm7tco3","space":"at://did:plc:ajbz7fsdsj3d5nfrspm7tco3/space/app.bulleted.space/interop","writes":[{"action":"create","collection":"app.bulleted.node","rkey":"3mt2hejeu2lr3","value":{"$type":"app.bulleted.node","createdAt":"2026-08-14T15:18:25.406992798Z","layout":"bullet","sortKey":"a0","text":"rt2-1507-b"}}]}"#,
         )
         .expect("bulleted's captured applyWrites body must parse");
-        assert_eq!(bulleted.writes[0].action, "create");
+        assert_eq!(bulleted.writes[0].kind(), Some("create"));
+        // The lexicon's own shape, a $type union.
+        let typed: ApplyWritesInput = serde_json::from_str(
+            r#"{"space":"at:space/did:plc:auth/com.example.forum/self","repo":"did:plc:writer","writes":[{"$type":"com.atproto.space.applyWrites#create","collection":"com.example.post","value":{"text":"hi"}},{"$type":"com.atproto.space.applyWrites#delete","collection":"com.example.post","rkey":"3jzfcijpj2z2d"},{"$type":"com.atproto.repo.applyWrites#create","collection":"com.example.post","value":{}}]}"#,
+        )
+        .unwrap();
+        let kinds: Vec<Option<&str>> = typed.writes.iter().map(ApplyWritesOp::kind).collect();
+        assert_eq!(kinds, [Some("create"), Some("delete"), None]);
         roundtrip(
             &ApplyWritesOutput {
                 commit: Some(CommitMeta {
@@ -872,19 +1339,36 @@ mod tests {
                 limit: None,
                 cursor: Some("c1".to_string()),
             },
-            r#"{"type":"com.example.forum","did":"did:plc:auth","cursor":"c1"}"#,
+            r#"{"spaceType":"com.example.forum","spaceDid":"did:plc:auth","cursor":"c1"}"#,
+        );
+        // The names before the 2026-10-01 spaces alpha are still accepted.
+        assert_eq!(
+            serde_json::from_str::<ListSpacesParams>(
+                r#"{"type":"com.example.forum","did":"did:plc:auth","cursor":"c1"}"#
+            )
+            .unwrap(),
+            ListSpacesParams {
+                space_type: Some("com.example.forum".to_string()),
+                did: Some("did:plc:auth".to_string()),
+                limit: None,
+                cursor: Some("c1".to_string()),
+            },
         );
         roundtrip(
             &ListSpacesOutput {
                 cursor: None,
                 spaces: vec![SpaceInfo {
+                    space: "at:space/did:plc:auth/com.example.forum/self".to_string(),
+                    repo_rev: Some("3jzfcijpj2z2a".to_string()),
+                    data: Some(vec![0xab; 4]),
+                    space_rev: Some("3jzfcijpj2z2b".to_string()),
                     uri: SPACE.to_string(),
                     is_owner: true,
                     is_member: true,
                     created_at: "2026-01-01T00:00:00.000Z".to_string(),
                 }],
             },
-            r#"{"spaces":[{"uri":"at://did:plc:auth/space/com.example.forum/self","isOwner":true,"isMember":true,"createdAt":"2026-01-01T00:00:00.000Z"}]}"#,
+            r#"{"spaces":[{"space":"at:space/did:plc:auth/com.example.forum/self","repoRev":"3jzfcijpj2z2a","data":{"$bytes":"q6urqw"},"spaceRev":"3jzfcijpj2z2b","uri":"at://did:plc:auth/space/com.example.forum/self","isOwner":true,"isMember":true,"createdAt":"2026-01-01T00:00:00.000Z"}]}"#,
         );
     }
 
@@ -945,14 +1429,51 @@ mod tests {
 
     #[test]
     fn notify_inputs() {
+        // Leg 1, repo host to space host.
+        let leg1 = NotifyWriteInput {
+            space: SPACE.to_string(),
+            repo: "did:plc:writer".to_string(),
+            rev: "3jzfcijpj2z2c".to_string(),
+            data: Some(vec![1, 2, 3]),
+            ..Default::default()
+        };
+        roundtrip(
+            &leg1,
+            r#"{"space":"at://did:plc:auth/space/com.example.forum/self","repo":"did:plc:writer","repoRev":"3jzfcijpj2z2c","data":{"$bytes":"AQID"}}"#,
+        );
+        // Leg 2, space host to syncer, with the space's sequence.
         roundtrip(
             &NotifyWriteInput {
-                space: SPACE.to_string(),
-                repo: "did:plc:writer".to_string(),
-                rev: "3jzfcijpj2z2c".to_string(),
+                space_rev: Some("3jzfcijpj2z2d".to_string()),
+                prev_space_rev: Some("3jzfcijpj2z2b".to_string()),
+                ..leg1.clone()
             },
-            r#"{"space":"at://did:plc:auth/space/com.example.forum/self","repo":"did:plc:writer","rev":"3jzfcijpj2z2c"}"#,
+            r#"{"space":"at://did:plc:auth/space/com.example.forum/self","repo":"did:plc:writer","repoRev":"3jzfcijpj2z2c","data":{"$bytes":"AQID"},"spaceRev":"3jzfcijpj2z2d","prevSpaceRev":"3jzfcijpj2z2b"}"#,
         );
+        // The names before the 2026-10-01 (`rev`) and 2026-10-22 (`hash`)
+        // alphas are still read, and a body with neither digest still reads.
+        let earlier: NotifyWriteInput = serde_json::from_str(
+            r#"{"space":"at://did:plc:auth/space/com.example.forum/self","repo":"did:plc:writer","rev":"3jzfcijpj2z2c","hash":{"$bytes":"AQID"}}"#,
+        )
+        .unwrap();
+        assert_eq!(earlier, leg1);
+        let bare: NotifyWriteInput = serde_json::from_str(
+            r#"{"space":"at://did:plc:auth/space/com.example.forum/self","repo":"did:plc:writer","rev":"3jzfcijpj2z2c"}"#,
+        )
+        .unwrap();
+        assert_eq!(bare.data, None);
+        // Both names at once, as rsky's space host sends syncers, read too;
+        // the current name wins.
+        let both: NotifyWriteInput = serde_json::from_str(
+            r#"{"space":"at://did:plc:auth/space/com.example.forum/self","repo":"did:plc:writer","repoRev":"3jzfcijpj2z2c","rev":"3jzfcijpj2z2a","data":{"$bytes":"AQID"},"hash":{"$bytes":"BAUG"}}"#,
+        )
+        .unwrap();
+        assert_eq!(both, leg1);
+        // Neither revision name is an error.
+        assert!(serde_json::from_str::<NotifyWriteInput>(
+            r#"{"space":"at://did:plc:auth/space/com.example.forum/self","repo":"did:plc:writer"}"#,
+        )
+        .is_err());
         roundtrip(
             &NotifySpaceDeletedInput {
                 space: SPACE.to_string(),

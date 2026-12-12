@@ -1,21 +1,23 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
-use crate::actor_store::space::SpaceDefRow;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::simplespace::{merge_config, require_manage, space_error};
-use crate::apis::com::atproto::space::host::{APP_ACCESS_OPEN, POLICY_MEMBER_LIST};
-use crate::apis::com::atproto::space::valid_key_part;
+use crate::apis::com::atproto::simplespace::adapters::{config_to_policy, new_create_error_to_old};
+use crate::apis::com::atproto::space::create_space::space_create_space;
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
-use crate::space_scope::ManageOp;
+use crate::config::ServerConfig;
 use rocket::serde::json::Json;
 use rocket::State;
-use rsky_common::tid::TID;
+#[allow(deprecated)]
 use rsky_lexicon::com::atproto::simplespace::{CreateSpaceInput, CreateSpaceOutput};
-use rsky_space::space_id::SpaceId;
-use rsky_syntax::nsid::ensure_valid_nsid;
+use rsky_lexicon::com::atproto::space as new_space;
 
-/// Create a space anchored on the caller's DID: the caller becomes the
-/// authority. Defaults: `member-list` policy, `open` app access.
+/// DEPRECATED: Create a space using old simplespace API.
+///
+/// This endpoint is maintained for backward compatibility. New applications
+/// should use com.atproto.space.createSpace instead.
+///
+/// Supported indefinitely (legacy API)
 #[tracing::instrument(skip_all)]
 #[rocket::post(
     "/xrpc/com.atproto.simplespace.createSpace",
@@ -27,55 +29,48 @@ pub async fn simplespace_create_space(
     auth: AccessSpace,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
+    server_config: &State<ServerConfig>,
+    account_manager: AccountManager,
 ) -> Result<Json<CreateSpaceOutput>, ApiError> {
+    // Legacy API - supported indefinitely
+    // Translates old format to new and forwards
+
     let CreateSpaceInput {
         space_type,
         skey,
         config,
     } = body.into_inner();
-    let credentials = auth.access.credentials.expect("credentials populated");
-    let did = credentials.did.clone().expect("did populated");
-    if ensure_valid_nsid(&space_type).is_err() {
-        return Err(ApiError::InvalidRequest(format!(
-            "invalid space type: {space_type}"
-        )));
-    }
-    let skey = match skey {
-        Some(skey) if valid_key_part(&skey, 512) => skey,
-        Some(skey) => return Err(ApiError::InvalidRequest(format!("invalid skey: {skey}"))),
-        None => TID::next_str(None).map_err(|_| ApiError::RuntimeError)?,
-    };
-    let space = SpaceId::new(did.clone(), space_type.clone(), skey.clone());
-    require_manage(&credentials, &did, &space, ManageOp::Create)?;
 
-    let mut def = SpaceDefRow {
-        space_uri: space.uri(),
+    // Translate old config format to new policy format
+    // Note: config is Option<Config> in CreateSpaceInput - use default if None
+    let config = config.unwrap_or_default();
+    let policy = config_to_policy(&config)?;
+
+    // Serialize policy to Value for the new API
+    let policy_value = serde_json::to_value(&policy).expect("a policy serializes");
+
+    // Build new API request
+    let new_input = new_space::CreateSpaceInput {
         space_type,
         skey,
-        policy: POLICY_MEMBER_LIST.to_string(),
-        app_access: APP_ACCESS_OPEN.to_string(),
-        allowed_clients: None,
-        managing_app: None,
-        deleted: false,
+        policy: policy_value,
     };
-    if let Some(ref config) = config {
-        def = merge_config(def, config)?;
-    }
-    let reader = actor_store
-        .read(did.clone(), blobstore_factory.blobstore(did.clone()))
-        .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
-    reader
-        .space
-        .create_space_def(def)
-        .await
-        .map_err(space_error)?;
-    // The creator is the first member, as the reference seeds it: the
-    // authority must pass their own member-list policy for whole-space reads.
-    reader
-        .space
-        .add_member(&space.uri(), &did)
-        .await
-        .map_err(space_error)?;
-    Ok(Json(CreateSpaceOutput { uri: space.uri() }))
+
+    // Forward to new implementation, reporting a duplicate under the legacy
+    // `SpaceExists` name
+    let result = space_create_space(
+        Json(new_input),
+        auth,
+        actor_store,
+        blobstore_factory,
+        server_config,
+        account_manager,
+    )
+    .await
+    .map_err(new_create_error_to_old)?;
+
+    // Return response
+    Ok(Json(CreateSpaceOutput {
+        uri: result.into_inner().uri,
+    }))
 }

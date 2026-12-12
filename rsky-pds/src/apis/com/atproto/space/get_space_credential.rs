@@ -1,7 +1,8 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
+use crate::actor_store::space::SpaceStore;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::host::{
-    def_app_access, def_policy, local_space_def, ActorJtiStore, FixedKeyResolver,
+    def_policy, local_space_def, ActorJtiStore, FixedKeyResolver,
 };
 use crate::apis::com::atproto::space::{internal_error, parse_space_uri};
 use crate::apis::ApiError;
@@ -15,25 +16,31 @@ use rocket::serde::json::Json;
 use rocket::State;
 use rsky_common::get_random_str;
 use rsky_lexicon::com::atproto::space::{GetSpaceCredentialInput, GetSpaceCredentialOutput};
-use rsky_space::credential::decode;
+use rsky_space::credential::{decode, Confirmation};
+use rsky_space::space_id::SpaceId;
 use rsky_space_host::attestation::HttpMetadataFetcher;
 use rsky_space_host::authority::Authority;
 use rsky_space_host::error::HostError;
 use rsky_space_host::signing::Signer;
 use secp256k1::SecretKey;
 
-/// The delegation token, presented as this request's bearer credential, and
-/// the thumbprint of the DPoP key the minted credential binds to.
+/// The delegation token, when presented as this request's bearer credential,
+/// and the thumbprint of the DPoP key, when the request carries a proof.
 ///
-/// The thumbprint comes from the verified proof's own `jwk`, never from a
-/// request field: a field would be an assertion anyone holding a delegation
-/// token could make about a key someone else controls. The proof carries no
-/// `ath` -- a delegation token is a grant, not a bound token -- and is checked
-/// before the grant is consumed, so a caller with a bad proof does not burn
-/// its single-use token finding out.
+/// Two bindings are accepted. The proposal's is unauthenticated: the body names
+/// a P-256 `did:key` (`credentialKey`, or `credentialKid` in the proposal's
+/// prose) and the credential binds to it as `cnf.kid`. The earlier one binds to
+/// the DPoP key as `cnf.jkt`, and that thumbprint comes from the verified
+/// proof's own `jwk`, never from a request field. A proof, when sent, carries
+/// no `ath` -- a delegation token is a grant, not a bound token -- and is
+/// checked before the grant is consumed, so a caller with a bad proof does not
+/// burn its single-use token finding out.
 pub struct Issuance {
-    pub delegation_token: String,
-    pub dpop_jkt: String,
+    /// Absent under a policy that requires no user assertion (e.g. a
+    /// `memberspace` with `publicRead`).
+    pub delegation_token: Option<String>,
+    /// Absent when the request carries no DPoP proof.
+    pub dpop_jkt: Option<String>,
 }
 
 #[rocket::async_trait]
@@ -41,8 +48,15 @@ impl<'r> FromRequest<'r> for Issuance {
     type Error = ApiError;
 
     async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        if req.headers().get_one("dpop").is_none() {
+            // The proposal's unauthenticated request: everything is in the body.
+            return Outcome::Success(Issuance {
+                delegation_token: None,
+                dpop_jkt: None,
+            });
+        }
         let dpop_jkt = match verify_issuance_proof(req).await {
-            Ok(jkt) => jkt,
+            Ok(jkt) => Some(jkt),
             Err(error) => {
                 tracing::debug!(%error, "credential issuance proof rejected");
                 let error = ApiError::AuthRequiredError(format!("InvalidDpopProof: {error}"));
@@ -50,17 +64,13 @@ impl<'r> FromRequest<'r> for Issuance {
                 return Outcome::Error((rocket::http::Status::Unauthorized, error));
             }
         };
-        match crate::auth_verifier::bearer_token_from_req(req) {
-            Ok(Some(delegation_token)) => Outcome::Success(Issuance {
-                delegation_token,
-                dpop_jkt,
-            }),
-            _ => {
-                let error = ApiError::AuthRequiredError("delegation token required".to_string());
-                req.local_cache(|| Some(error.clone()));
-                Outcome::Error((rocket::http::Status::Unauthorized, error))
-            }
-        }
+        let delegation_token = crate::auth_verifier::bearer_token_from_req(req)
+            .ok()
+            .flatten();
+        Outcome::Success(Issuance {
+            delegation_token,
+            dpop_jkt,
+        })
     }
 }
 
@@ -82,38 +92,97 @@ pub async fn space_get_space_credential(
 ) -> Result<Json<GetSpaceCredentialOutput>, ApiError> {
     let GetSpaceCredentialInput {
         space,
+        credential_key,
+        delegation_token: body_token,
         client_attestation,
     } = body.into_inner();
     let Issuance {
-        delegation_token,
+        delegation_token: bearer_token,
         dpop_jkt,
     } = issuance;
+    // Settled before the delegation token is consumed, so a request that
+    // names no usable key does not burn its single-use grant finding out. A
+    // body key wins over a DPoP proof sent beside it.
+    let binding = match (credential_key, dpop_jkt) {
+        (Some(key), _) => {
+            Confirmation::kid(&key).map_err(|error| ApiError::InvalidRequest(error.to_string()))?
+        }
+        (None, Some(jkt)) => Confirmation::jkt(jkt),
+        (None, None) => {
+            return Err(ApiError::InvalidRequest(
+                "credentialKey is required without a DPoP proof".to_string(),
+            ))
+        }
+    };
     let space_id = parse_space_uri(&space)?;
-    let (def, space_store, keypair) =
-        local_space_def(actor_store, blobstore_factory, &space_id).await?;
+    // The body field wins over the bearer credential (spec §Requesting a
+    // space credential); a `publicRead` space requires neither.
+    let (credential, _) = issue_credential(
+        &space_id,
+        &binding,
+        body_token.or(bearer_token),
+        client_attestation,
+        actor_store,
+        blobstore_factory,
+        server_config,
+        id_resolver,
+    )
+    .await?;
+    Ok(Json(GetSpaceCredentialOutput { credential }))
+}
 
-    // The delegation token is single-use: consume its jti up front.
-    let decoded = decode(&delegation_token)
-        .map_err(|error| ApiError::InvalidRequest(format!("bad delegation token: {error}")))?;
-    let user_did = decoded.claims.iss.clone();
-    let fresh = space_store
-        .consume_jti(
-            &decoded.claims.jti,
-            decoded.claims.exp as i64,
-            now_secs() as i64,
-        )
-        .await
-        .map_err(internal_error("jti store failure"))?;
-    if !fresh {
-        return Err(ApiError::InvalidRequest(
-            "delegation token replayed".to_string(),
-        ));
-    }
-    let user_key = resolve_signing_did_key(actor_store, id_resolver, &user_did, ATPROTO_KEY_IDS)
-        .await
-        .map_err(|error| {
-            ApiError::InvalidRequest(format!("could not resolve {user_did}: {error}"))
-        })?;
+/// Mint a credential for `space_id`, bound to `binding`, once the delegation
+/// token (consumed here: it is single-use) and client attestation satisfy the
+/// space's policy. Shared by `getSpaceCredential` and the 0016 beta's
+/// `authorizeSpaceSync`. Answers the authority's space store beside it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn issue_credential(
+    space_id: &SpaceId,
+    binding: &Confirmation,
+    delegation_token: Option<String>,
+    client_attestation: Option<String>,
+    actor_store: &State<ActorStore>,
+    blobstore_factory: &State<BlobstoreFactory>,
+    server_config: &State<ServerConfig>,
+    id_resolver: &State<SharedIdResolver>,
+) -> Result<(String, SpaceStore), ApiError> {
+    let (def, space_store, keypair) =
+        local_space_def(actor_store, blobstore_factory, space_id).await?;
+
+    let user_key = match &delegation_token {
+        Some(token) => {
+            // The delegation token is single-use: consume its jti up front.
+            let decoded = decode(token).map_err(|error| {
+                ApiError::BadRequest(
+                    "InvalidDelegationToken".to_string(),
+                    format!("bad delegation token: {error}"),
+                )
+            })?;
+            let fresh = space_store
+                .consume_jti(
+                    &decoded.claims.jti,
+                    decoded.claims.exp as i64,
+                    now_secs() as i64,
+                )
+                .await
+                .map_err(internal_error("jti store failure"))?;
+            if !fresh {
+                return Err(ApiError::BadRequest(
+                    "InvalidDelegationToken".to_string(),
+                    "delegation token replayed".to_string(),
+                ));
+            }
+            let user_did = decoded.claims.iss.clone();
+            Some(
+                resolve_signing_did_key(actor_store, id_resolver, &user_did, ATPROTO_KEY_IDS)
+                    .await
+                    .map_err(|error| {
+                        ApiError::InvalidRequest(format!("could not resolve {user_did}: {error}"))
+                    })?,
+            )
+        }
+        None => None,
+    };
 
     let signer = Signer::from_secret(
         SecretKey::from_slice(&keypair.secret_bytes()).expect("actor key is a valid secret"),
@@ -126,32 +195,99 @@ pub async fn space_get_space_credential(
         &server_config.identity.plc_url,
     )
     .await?;
-    let authority = Authority::new(space_id.clone(), signer, def_app_access(&def));
+    let authority = Authority::new(space_id.clone(), signer);
     let credential = authority
         .get_space_credential(
-            &delegation_token,
+            delegation_token.as_deref(),
             client_attestation.as_deref(),
             &policy,
-            &FixedKeyResolver(user_key),
+            &FixedKeyResolver(user_key.unwrap_or_default()),
             &HttpMetadataFetcher::new(),
-            &ActorJtiStore(space_store),
+            &ActorJtiStore(space_store.clone()),
             now_secs(),
             get_random_str(),
-            &dpop_jkt,
+            binding,
         )
         .await
-        .map_err(|error| match error {
-            HostError::NotAuthorized => {
-                ApiError::AuthRequiredError("user not authorized for this space".to_string())
-            }
-            HostError::ClientNotAuthorized => {
-                ApiError::AuthRequiredError("client not authorized for this space".to_string())
-            }
-            HostError::AttestationRequired => ApiError::BadRequest(
-                "AttestationRequired".to_string(),
-                "this space requires a client attestation".to_string(),
-            ),
-            other => ApiError::InvalidRequest(other.to_string()),
-        })?;
-    Ok(Json(GetSpaceCredentialOutput { credential }))
+        .map_err(mint_denial)?;
+    Ok((credential, space_store))
+}
+
+/// A refused mint, named as the 2026-10-29 reference and upstream
+/// `atproto-pds` name it, so a client can act on the name:
+///
+/// - a user the policy does not admit is `400 SpaceNotFound`, in the words an
+///   absent space gets, so the refusal discloses nothing about the space;
+/// - an app `allowedApps` does not admit, attested or not, is
+///   `403 AppNotAuthorized`;
+/// - a presented attestation that does not verify is
+///   `400 InvalidClientAttestation`;
+/// - a managing app that could not be asked, or answered no decision, is
+///   `502 UpstreamFailure`, as the reference names it (`access.test.ts`,
+///   "fails with UpstreamFailure when the managing app errors or cannot be
+///   resolved"): undecided rather than refused, so a syncer backs off and
+///   retries instead of dropping the space. `403` said the opposite to any
+///   client that had not read this comment -- it is the code for a settled
+///   authorization decision.
+fn mint_denial(error: HostError) -> ApiError {
+    match error {
+        HostError::NotAuthorized => {
+            ApiError::BadRequest("SpaceNotFound".to_string(), "Space not found".to_string())
+        }
+        HostError::ClientNotAuthorized | HostError::AttestationRequired => {
+            ApiError::UpstreamResponse(
+                403,
+                "AppNotAuthorized".to_string(),
+                "Application not authorized for this space".to_string(),
+            )
+        }
+        HostError::Attestation(reason) => {
+            ApiError::BadRequest("InvalidClientAttestation".to_string(), reason)
+        }
+        HostError::Delegation(reason) => {
+            ApiError::BadRequest("InvalidDelegationToken".to_string(), reason)
+        }
+        HostError::ManagingApp(reason) | HostError::Resolution(reason) => {
+            ApiError::UpstreamResponse(502, "UpstreamFailure".to_string(), reason)
+        }
+        other => ApiError::InvalidRequest(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_mint_is_named_for_the_client() {
+        let named = |error| match mint_denial(error) {
+            ApiError::BadRequest(name, _) => (400, name),
+            ApiError::UpstreamResponse(status, name, _) => (status, name),
+            other => (0, format!("{other:?}")),
+        };
+        assert_eq!(
+            named(HostError::NotAuthorized),
+            (400, "SpaceNotFound".to_string())
+        );
+        assert_eq!(
+            named(HostError::AttestationRequired),
+            (403, "AppNotAuthorized".to_string())
+        );
+        assert_eq!(
+            named(HostError::Attestation("bad signature".to_string())),
+            (400, "InvalidClientAttestation".to_string())
+        );
+        // A managing app that could not be asked is an upstream failure, not
+        // an authorization decision. Both arms, since they share a mapping.
+        assert_eq!(
+            named(HostError::Resolution("no answer".to_string())),
+            (502, "UpstreamFailure".to_string())
+        );
+        assert_eq!(
+            named(HostError::ManagingApp("outage".to_string())),
+            (502, "UpstreamFailure".to_string())
+        );
+        // Anything else is the request's fault.
+        assert_eq!(named(HostError::Key("short".to_string())).0, 0);
+    }
 }

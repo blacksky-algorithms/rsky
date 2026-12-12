@@ -95,6 +95,15 @@ impl Permission {
             return None;
         }
         let space_type = self.space_type.as_deref()?;
+        // 0016 §Permission sets: a set permission must name a concrete space
+        // type. A cross-type grant is expressible only as a standalone
+        // `space:` scope requested directly, so that breadth is named at
+        // consent rather than arriving inside a set included by reference.
+        // The reference drops the permission rather than narrowing it, and
+        // calls that a security feature (`isParentAuthorityOf`).
+        if space_type == "*" {
+            return None;
+        }
         let mut scope = format!("{}{space_type}", crate::space_scope::SPACE_SCOPE_PREFIX);
         let mut params: Vec<String> = Vec::new();
         if let Some(authority) = &self.authority {
@@ -600,6 +609,44 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(bare.to_space_scope().unwrap(), "space:app.bulleted.space");
+    }
+
+    /// A set may not carry a cross-type space grant.
+    ///
+    /// 0016 §Permission sets: "A set permission must name a concrete space
+    /// type ... the `spaceType` parameter may **not** be a wildcard inside a
+    /// permission set ... A cross-type grant (`spaceType=*`) is expressible
+    /// only as a standalone `space:` scope requested directly."
+    ///
+    /// The restriction has teeth because a set is included by reference: a
+    /// grant that broad must be named at consent, not arrive inside something
+    /// the user agreed to for other reasons.
+    ///
+    /// The reference drops the permission rather than narrowing it, and calls
+    /// that a security feature: `isParentAuthorityOf` returns false for `*`
+    /// (`include-scope.ts:148`), with the test "wildcard space type (too
+    /// broad for a permission-set)" asserting it compiles to nothing.
+    #[test]
+    fn a_set_cannot_carry_a_cross_type_space_grant() {
+        let wildcard = Permission {
+            resource: "space".to_string(),
+            space_type: Some("*".to_string()),
+            ..Default::default()
+        };
+        // A concrete type is still answered, so the refusal above cannot have
+        // been a blanket one. Both compared in one assertion with no message:
+        // an assert message on a line of its own runs only when the assertion
+        // fails, so the coverage gate counts it as a changed line never
+        // reached -- which is exactly what it did here.
+        let concrete = Permission {
+            resource: "space".to_string(),
+            space_type: Some("app.bulleted.space".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            (wildcard.to_space_scope(), concrete.to_space_scope()),
+            (None, Some("space:app.bulleted.space".to_string()))
+        );
     }
 
     #[test]

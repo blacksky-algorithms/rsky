@@ -1,8 +1,11 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
+use crate::apis::com::atproto::space::publish::reject_managed_collections;
 use crate::apis::com::atproto::space::{
-    apply_space_writes, commit_meta, parse_space_uri, require_repo_matches_subject, valid_key_part,
+    apply_space_writes, commit_meta, parse_space_uri, prepare_space_record,
+    require_repo_matches_subject, valid_key_part,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
@@ -34,11 +37,12 @@ pub async fn space_apply_writes(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: AccountManager,
 ) -> Result<Json<ApplyWritesOutput>, ApiError> {
     let ApplyWritesInput {
         space,
         repo,
-        validate: _,
+        validate,
         writes,
     } = body.into_inner();
     let space_id = parse_space_uri(&space)?;
@@ -52,13 +56,14 @@ pub async fn space_apply_writes(
     }
     let mut prepared = Vec::with_capacity(writes.len());
     for write in writes {
-        let action = match write.action.as_str() {
-            "create" => SpaceAction::Create,
-            "update" => SpaceAction::Update,
-            "delete" => SpaceAction::Delete,
-            other => {
+        let action = match write.kind() {
+            Some("create") => SpaceAction::Create,
+            Some("update") => SpaceAction::Update,
+            Some("delete") => SpaceAction::Delete,
+            _ => {
                 return Err(ApiError::InvalidRequest(format!(
-                    "invalid write action: {other}"
+                    "invalid write: {}",
+                    write.r#type.as_deref().unwrap_or(&write.action)
                 )))
             }
         };
@@ -86,9 +91,13 @@ pub async fn space_apply_writes(
                 "invalid collection: {collection}"
             )));
         }
+        reject_managed_collections(&space_id, &did, &collection)?;
         if !valid_key_part(&rkey, 512) {
             return Err(ApiError::InvalidRequest(format!("invalid rkey: {rkey}")));
         }
+        let value = value
+            .map(|value| prepare_space_record(&collection, value, validate))
+            .transpose()?;
         if !session_permits(
             &credentials,
             &did,
@@ -125,6 +134,7 @@ pub async fn space_apply_writes(
         actor_store,
         blobstore_factory,
         server_config,
+        &account_manager,
         &did,
         &space_id,
         prepared,
@@ -134,7 +144,7 @@ pub async fn space_apply_writes(
         .results
         .iter()
         .map(|result| {
-            let uri = space_id.record_uri(&did, &result.collection, &result.rkey);
+            let uri = space_id.display_record_uri(&did, &result.collection, &result.rkey);
             match (&result.cid, &result.prev) {
                 (Some(cid), None) => ApplyWritesResult::Create(CreateResult {
                     uri,

@@ -1,14 +1,22 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::simplespace::{require_manage, space_error};
-use crate::apis::com::atproto::space::parse_space_uri;
+use crate::apis::com::atproto::memberspace::put_member::memberspace_put_member;
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
-use crate::space_scope::ManageOp;
+use crate::config::ServerConfig;
 use rocket::serde::json::Json;
 use rocket::State;
+use rsky_lexicon::com::atproto::memberspace as new_memberspace;
+#[allow(deprecated)]
 use rsky_lexicon::com::atproto::simplespace::AddMemberInput;
 
+/// DEPRECATED: Add member using old simplespace API.
+///
+/// Old API granted full read+write access. This translates to read=true,
+/// write=true in the new API.
+///
+/// Supported indefinitely (legacy API)
 #[tracing::instrument(skip_all)]
 #[rocket::post(
     "/xrpc/com.atproto.simplespace.addMember",
@@ -20,42 +28,33 @@ pub async fn simplespace_add_member(
     auth: AccessSpace,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
+    server_config: &State<ServerConfig>,
+    account_manager: AccountManager,
 ) -> Result<(), ApiError> {
-    let AddMemberInput { space, did: member } = body.into_inner();
-    let space_id = parse_space_uri(&space)?;
-    let credentials = auth.access.credentials.expect("credentials populated");
-    let did = credentials.did.clone().expect("did populated");
-    require_manage(&credentials, &did, &space_id, ManageOp::Update)?;
-    if !member.starts_with("did:") {
-        return Err(ApiError::InvalidRequest(format!("invalid did: {member}")));
-    }
-    let reader = actor_store
-        .read(did.clone(), blobstore_factory.blobstore(did.clone()))
-        .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
-    reader
-        .space
-        .live_space_def(&space_id.uri())
-        .await
-        .map_err(space_error)?;
-    reader
-        .space
-        .add_member(&space_id.uri(), &member)
-        .await
-        .map_err(space_error)?;
-    // A membership must be discoverable through the member's own listSpaces
-    // before their first write creates a repo row. Only a local member's
-    // store can be written from here; a remote member's PDS learns through
-    // its own flows.
-    if actor_store.exists(&member).await.unwrap_or(false) {
-        if let Ok(member_reader) = actor_store
-            .read(member.clone(), blobstore_factory.blobstore(member.clone()))
-            .await
-        {
-            if let Err(error) = member_reader.space.record_joined(&space_id).await {
-                tracing::warn!(%error, "failed to index membership on the member's store");
-            }
-        }
-    }
-    Ok(())
+    // Legacy API - supported indefinitely
+    // Translates old format to new and forwards
+
+    let AddMemberInput {
+        space,
+        did: member_did,
+    } = body.into_inner();
+
+    // Old API granted full access - translate to read=true, write=true
+    let new_input = new_memberspace::PutMemberInput {
+        space,
+        did: member_did,
+        read: true,
+        write: true,
+    };
+
+    // Forward to new implementation
+    memberspace_put_member(
+        Json(new_input),
+        auth,
+        actor_store,
+        blobstore_factory,
+        server_config,
+        account_manager,
+    )
+    .await
 }

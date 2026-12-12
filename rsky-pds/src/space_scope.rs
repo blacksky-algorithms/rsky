@@ -302,9 +302,76 @@ pub fn authorize(
     })
 }
 
+/// Whether `scopes` cover a `listSpaces` filter (0016 beta, §XRPC API): a
+/// `read_self` grant for every space key, whose space type is `*` or the
+/// filter's, and whose authority is `*` or the filter's (`self` being the
+/// session's DID). An unfiltered listing thus needs `space:*?authority=*`.
+pub fn authorize_listing(
+    scopes: &[SpaceScope],
+    session_did: &str,
+    space_type: Option<&str>,
+    authority: Option<&str>,
+) -> bool {
+    scopes.iter().any(|scope| {
+        let type_ok = scope.space_type == "*" || Some(scope.space_type.as_str()) == space_type;
+        let authority_ok = match scope.authority.as_str() {
+            "*" => true,
+            "self" => authority == Some(session_did),
+            grant => Some(grant) == authority,
+        };
+        type_ok && authority_ok && scope.skey == "*" && scope.permits_read_self(None)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listing_is_covered_by_read_self_matching_its_filter() {
+        let grants = |s: &str| vec![scope(s)];
+        let named = grants(&format!(
+            "space:{FORUM}?authority={OTHER_AUTH}&action=read_self"
+        ));
+        assert!(authorize_listing(
+            &named,
+            SELF_DID,
+            Some(FORUM),
+            Some(OTHER_AUTH)
+        ));
+        assert!(!authorize_listing(
+            &named,
+            SELF_DID,
+            Some(FORUM),
+            Some(SELF_DID)
+        ));
+        assert!(!authorize_listing(&named, SELF_DID, Some(FORUM), None));
+        let own = grants(&format!("space:{FORUM}?action=read_self"));
+        assert!(authorize_listing(
+            &own,
+            SELF_DID,
+            Some(FORUM),
+            Some(SELF_DID)
+        ));
+        assert!(!authorize_listing(&own, SELF_DID, None, Some(SELF_DID)));
+        // One space key is not every space.
+        let one_key = grants(&format!("space:{FORUM}?skey=main&action=read_self"));
+        assert!(!authorize_listing(
+            &one_key,
+            SELF_DID,
+            Some(FORUM),
+            Some(SELF_DID)
+        ));
+        let all = grants("space:*?authority=*&action=read_self");
+        assert!(authorize_listing(&all, SELF_DID, None, None));
+        let write_only = grants(&format!("space:{FORUM}?action=create&collection={THREAD}"));
+        assert!(!authorize_listing(
+            &write_only,
+            SELF_DID,
+            Some(FORUM),
+            Some(SELF_DID)
+        ));
+    }
 
     const SELF_DID: &str = "did:plc:granter";
     const OTHER_AUTH: &str = "did:plc:abc123";
@@ -443,6 +510,94 @@ mod tests {
     }
 
     // §Examples: `space:com.example.bookmarks`
+    /// Each manage op is granted on its own and never stands in for another.
+    ///
+    /// Three `must` rows the conformance suite catalogues and does not run
+    /// against us, which share one semantic: `scope.manage-create-required`
+    /// (createSpace without `manage=create`), `scope.manage-update-required`
+    /// (updateSpace, putMember, removeMember and removeWriter without
+    /// `manage=update`) and `scope.manage-delete-required` (deleteSpace
+    /// without `manage=delete`).
+    ///
+    /// The routes already ask for the right op -- createSpace for Create,
+    /// the four membership and policy routes for Update, deleteSpace for
+    /// Delete. What nothing said is that holding one does not confer
+    /// another. That is the whole value of splitting them: a session granted
+    /// `manage=update` to maintain a member list should not be able to
+    /// delete the space, and the failure would be silent, since a consent
+    /// screen naming only "update" would look exactly the same.
+    #[test]
+    fn a_manage_op_is_granted_alone_and_covers_no_other() {
+        use ManageOp::{Create, Delete, Update};
+        let ops = [Create, Update, Delete];
+        for granted in ops {
+            let name = match granted {
+                Create => "create",
+                Update => "update",
+                Delete => "delete",
+            };
+            let s = format!("space:com.atmoboards.forum?manage={name}");
+            for op in ops {
+                let want = op == granted;
+                assert_eq!(
+                    allowed(&s, SELF_DID, &SpaceRequest::Manage(op)),
+                    want,
+                    "a grant of manage={name} {} manage={op:?}",
+                    if want { "must carry" } else { "must not carry" }
+                );
+            }
+        }
+
+        // Several named together carry exactly those.
+        let two = "space:com.atmoboards.forum?manage=create&manage=delete";
+        assert!(allowed(two, SELF_DID, &SpaceRequest::Manage(Create)));
+        assert!(allowed(two, SELF_DID, &SpaceRequest::Manage(Delete)));
+        assert!(
+            !allowed(two, SELF_DID, &SpaceRequest::Manage(Update)),
+            "naming two ops granted a third"
+        );
+    }
+
+    /// A grant that names no action carries all four.
+    ///
+    /// `scope.omitted-action-all`, a `must` the conformance suite catalogues
+    /// and does not run against us: "A grant with no action reads, creates,
+    /// updates and deletes."
+    ///
+    /// `actions: None` is documented to mean the default set, and the test
+    /// below shows a collection-scoped bare grant creating. Only creating,
+    /// though -- a default set that had quietly narrowed to read and create
+    /// would pass every test here. The four are asserted together because
+    /// the claim is about the set, and a consent screen that said "full
+    /// access" while delete had dropped out would be wrong in the direction
+    /// users notice last.
+    #[test]
+    fn a_grant_naming_no_action_carries_all_four() {
+        let s = "space:com.atmoboards.forum?collection=com.atmoboards.thread";
+        assert_eq!(scope(s).actions, None, "this grant is meant to name none");
+        assert!(allowed(s, SELF_DID, &SpaceRequest::Read), "read");
+        for action in [
+            SpaceAction::Create,
+            SpaceAction::Update,
+            SpaceAction::Delete,
+        ] {
+            assert!(
+                allowed(s, SELF_DID, &write(action, THREAD)),
+                "{action:?} is not in the default action set"
+            );
+        }
+
+        // And naming one action narrows to it, so the default is a default
+        // rather than the only behaviour.
+        let only_read = "space:com.atmoboards.forum?collection=com.atmoboards.thread&action=read";
+        assert!(allowed(only_read, SELF_DID, &SpaceRequest::Read));
+        assert!(!allowed(
+            only_read,
+            SELF_DID,
+            &write(SpaceAction::Delete, THREAD)
+        ));
+    }
+
     #[test]
     fn bare_scope_covers_own_spaces_with_full_access() {
         let s = "space:com.atmoboards.forum";

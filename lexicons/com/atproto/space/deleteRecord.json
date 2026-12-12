@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Delete a record from the caller's permissioned repo for a space, or ensure it doesn't exist. Requires auth, implemented by PDS.",
+      "description": "Delete a record from a space repo, or ensure it doesn't exist. Requires auth, implemented by PDS.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -13,27 +13,19 @@
           "properties": {
             "space": {
               "type": "string",
-              "description": "Permissioned space URI, in the form at://{authority}/space/{spaceType}/{skey}. Not a standard at-uri."
+              "format": "space-ref"
             },
             "repo": {
               "type": "string",
-              "format": "did",
-              "description": "The DID of the repo to write to. Must be the authenticated account."
+              "format": "did"
             },
             "collection": {
               "type": "string",
-              "format": "nsid",
-              "description": "The NSID of the record collection."
+              "format": "nsid"
             },
             "rkey": {
               "type": "string",
-              "format": "record-key",
-              "description": "The Record Key."
-            },
-            "swapRecord": {
-              "type": "string",
-              "format": "cid",
-              "description": "Compare and swap with the previous record by CID."
+              "format": "record-key"
             }
           }
         }
@@ -42,15 +34,14 @@
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "properties": {
-            "commit": {
-              "type": "ref",
-              "ref": "com.atproto.space.defs#commitMeta"
-            }
-          }
+          "properties": {}
         }
       },
-      "errors": [{ "name": "InvalidSwap" }, { "name": "SpaceNotFound" }]
+      "errors": [
+        {
+          "name": "SpaceNotFound"
+        }
+      ]
     }
   }
 }

@@ -15,10 +15,12 @@
 //! the session's scope carrier; every route already evaluates through
 //! [`session_permits`].
 
+use crate::account_manager::AccountManager;
 use crate::actor_store::ActorStore;
 use crate::apis::ApiError;
 use crate::auth_verifier::{
-    bearer_token_from_req, dpop_token_from_req, validate_access_token, AuthScope, Credentials,
+    access_check, bearer_token_from_req, dpop_token_from_req, AdminToken, AuthError, AuthScope,
+    Credentials,
 };
 use crate::space_scope::{self, SpaceRequest, SpaceScope};
 use crate::SharedIdResolver;
@@ -36,6 +38,7 @@ use rsky_oauth::dpop::{DpopManager, InMemoryReplayStore};
 use rsky_space::credential::{
     self, JwtHeader, SpaceClaims, CREDENTIAL_TYP, DELEGATION_TTL_SECS, DELEGATION_TYP,
 };
+use rsky_space::http_signature;
 use rsky_space::space_id::SpaceId;
 use secp256k1::{Keypair, Message};
 use serde::{Deserialize, Serialize};
@@ -118,6 +121,8 @@ pub async fn verify_bound_proof(
 }
 
 pub const NOTIFY_WRITE_LXM: &str = "com.atproto.space.notifyWrite";
+/// The 0016 beta's write notice, from a repo host to the space host.
+pub const NOTIFY_REPO_UPDATE_LXM: &str = "com.atproto.space.notifyRepoUpdate";
 pub const NOTIFY_SPACE_DELETED_LXM: &str = "com.atproto.space.notifySpaceDeleted";
 pub const SPACE_SERVICE_TOKEN_TTL_SECS: u64 = 60;
 /// Allowance for clock drift between the issuer and this PDS when checking
@@ -149,13 +154,31 @@ pub async fn resolve_signing_did_key(
     did: &str,
     key_ids: &[&str],
 ) -> Result<String> {
+    resolve_signing_did_key_cached(actor_store, id_resolver, did, key_ids, false).await
+}
+
+/// The key `did` signs with, optionally ignoring the cached DID document.
+///
+/// A signing key is rotated like any other: the document says which key is
+/// current, and a host that answers from a cached copy keeps checking against
+/// the key from before. `force_refresh` is for the one moment that matters --
+/// a signature that did not verify, where the document may have moved on.
+async fn resolve_signing_did_key_cached(
+    actor_store: &ActorStore,
+    id_resolver: &SharedIdResolver,
+    did: &str,
+    key_ids: &[&str],
+    force_refresh: bool,
+) -> Result<String> {
     if actor_store.exists(did).await.unwrap_or(false) {
         let keypair = actor_store.keypair(did).await?;
         return Ok(encode_did_key(&keypair.public_key()));
     }
     let did_doc = {
         let lock = id_resolver.id_resolver.read().await;
-        lock.did.ensure_resolve(&did.to_string(), None).await?
+        lock.did
+            .ensure_resolve(&did.to_string(), Some(force_refresh))
+            .await?
     };
     for key_id in key_ids {
         if let Some(material) = get_verification_material(&did_doc, key_id) {
@@ -167,11 +190,82 @@ pub async fn resolve_signing_did_key(
     bail!("no usable signing key in DID document for {did}")
 }
 
-/// Signing-key fragments for verifying space credentials: `#atproto_space`
-/// with `#atproto` fallback (spec §Space authority).
-pub const SPACE_KEY_IDS: &[&str] = &["atproto_space", "atproto"];
+/// `did`'s signing key resolved again with the cache bypassed, when it differs
+/// from `stale` -- the key a check has just failed against.
+///
+/// `None` when the document has not moved, so a caller does not repeat a
+/// check that can only fail the same way. Errors are `None` too: a refresh
+/// that cannot be had leaves the original verdict standing, which is a
+/// refusal, rather than turning a bad signature into a 500.
+///
+/// Only the failure path reaches here, so a wrong signature costs one extra
+/// resolution and a correct one costs none.
+async fn refreshed_signing_did_key(
+    actor_store: &ActorStore,
+    id_resolver: &SharedIdResolver,
+    did: &str,
+    key_ids: &[&str],
+    stale: &str,
+) -> Option<String> {
+    let fresh = resolve_signing_did_key_cached(actor_store, id_resolver, did, key_ids, true)
+        .await
+        .ok()?;
+    (fresh != stale).then_some(fresh)
+}
+
+/// The 0016 alpha's dedicated space signing key, which the beta drops. Still
+/// resolved for a credential that names it, since this host answers alpha
+/// callers.
+pub const SPACE_KEY_IDS: &[&str] = &["atproto_space"];
 /// Delegation tokens are always signed by the account `#atproto` key.
 pub const ATPROTO_KEY_IDS: &[&str] = &["atproto"];
+
+/// The DID-document fragment a space credential is verified with: the one its
+/// own `kid` names, and no other.
+///
+/// The beta fixes that at `#atproto` and the reference refuses anything else
+/// (`parseSpaceToken`). The alpha signed with `#atproto_space` and named it.
+/// Trying one and then the other would check a credential against a key it
+/// did not name.
+pub fn credential_key_ids(kid: Option<&str>) -> &'static [&'static str] {
+    match kid.map(|kid| kid.trim_start_matches('#')) {
+        Some("atproto_space") => SPACE_KEY_IDS,
+        _ => ATPROTO_KEY_IDS,
+    }
+}
+
+/// A space credential is verified with the key its own `kid` names, and with
+/// no other. The 0016 beta fixes that at `#atproto` and the reference refuses
+/// anything else (`parseSpaceToken` in `packages/space/src/credential.ts`
+/// compares for equality); the alpha signed with a dedicated `#atproto_space`
+/// key and named it, and this branch still answers alpha callers.
+///
+/// Trying one and then the other, as `SPACE_KEY_IDS` did, means a credential
+/// from an authority that publishes both is checked against a key it did not
+/// name.
+#[cfg(test)]
+mod credential_key_tests {
+    use super::*;
+
+    #[test]
+    fn a_credential_is_verified_with_the_key_it_names_and_no_other() {
+        assert_eq!(credential_key_ids(Some("#atproto")), ["atproto"]);
+        assert_eq!(credential_key_ids(Some("atproto")), ["atproto"]);
+        assert_eq!(
+            credential_key_ids(Some("#atproto_space")),
+            ["atproto_space"]
+        );
+        // A credential naming no key is the beta's, which fixes it at
+        // `#atproto`.
+        assert_eq!(credential_key_ids(None), ["atproto"]);
+        // Neither choice falls through to the other: each names one key.
+        let tried: Vec<usize> = [Some("#atproto"), Some("#atproto_space"), None]
+            .into_iter()
+            .map(|kid| credential_key_ids(kid).len())
+            .collect();
+        assert_eq!(tried, [1, 1, 1], "each kid may try exactly one key");
+    }
+}
 
 fn jwt_typ(token: &str) -> Option<String> {
     let header_b64 = token.split('.').next()?;
@@ -188,6 +282,69 @@ fn jwt_typ(token: &str) -> Option<String> {
 pub struct SpaceCredentialAuth {
     pub space_uri: String,
     pub authority: String,
+    pub jti: String,
+}
+
+/// The credential in a request's `Authorization`, when it is presented under
+/// the `Atproto-Space-Credential` scheme (recognised in any case). `None` when
+/// the scheme is another, or when `Authorization` arrived more than once: the
+/// signature covers one value, and two leave open which.
+fn signed_space_credential_from_req(req: &Request<'_>) -> Option<String> {
+    let mut values = req.headers().get("authorization");
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    http_signature::credential_from_authorization(value).map(str::to_string)
+}
+
+/// Check the HTTP Message Signature beside a credential bound by `cnf.kid`,
+/// and that its audience is the one this request is addressed to: the repo's
+/// owner for a repo operation, which names it as `repo`, and otherwise the
+/// space authority (proposal §Presenting a space credential).
+fn verify_signed_presentation(req: &Request<'_>, cnf_kid: &str, authority: &str) -> Result<()> {
+    let headers = req.headers();
+    // Only called once `signed_space_credential_from_req` has found exactly
+    // one `Authorization`, carrying the credential.
+    let authorization_value = headers.get_one("authorization").unwrap_or_default();
+    let mut audience = headers.get(http_signature::AUDIENCE_HEADER);
+    let (Some(audience_value), None) = (audience.next(), audience.next()) else {
+        bail!("exactly one atproto-space-audience header is required");
+    };
+    let signature_input: Vec<&str> = headers
+        .get(http_signature::SIGNATURE_INPUT_HEADER)
+        .collect();
+    let signature: Vec<&str> = headers.get(http_signature::SIGNATURE_HEADER).collect();
+    http_signature::verify_credential_use(
+        &http_signature::SignedRequest {
+            authorization: authorization_value,
+            audience: audience_value,
+            signature_input: &signature_input.join(", "),
+            signature: &signature.join(", "),
+        },
+        cnf_kid,
+    )
+    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    // Spec §Presenting a credential: the audience is the repo's account when
+    // syncing a repo and the space authority otherwise, "derived from the
+    // request". Replay against the same audience is allowed by design, so the
+    // audience must come from the route and never from the query alone: a
+    // member's repo host holds signatures audienced to that member, and would
+    // otherwise replay one here by adding `?repo=` to a route that takes none.
+    let route_takes_repo = req
+        .route()
+        .is_some_and(|route| route.uri.to_string().contains("<repo>"));
+    let expected = match req
+        .query_value::<String>("repo")
+        .filter(|_| route_takes_repo)
+    {
+        Some(Ok(repo)) => repo,
+        _ => authority.to_string(),
+    };
+    if audience_value.trim() != expected {
+        bail!("atproto-space-audience does not name this request's audience");
+    }
+    Ok(())
 }
 
 async fn verify_space_credential_token(
@@ -196,9 +353,14 @@ async fn verify_space_credential_token(
 ) -> Result<SpaceCredentialAuth> {
     // Scheme discipline: a credential reads every repo in its space, so
     // presenting one as a bearer token makes it a shared secret. `Bearer` is
-    // refused even with a valid proof beside it.
-    if dpop_token_from_req(req).as_deref() != Some(token) {
-        bail!("space credentials must be presented under the DPoP scheme");
+    // refused even with a valid proof beside it; a credential arrives under the
+    // DPoP scheme or the `Atproto-Space-Credential` one, and its binding below
+    // decides which it must have been.
+    let signed = signed_space_credential_from_req(req).as_deref() == Some(token);
+    if !signed && dpop_token_from_req(req).as_deref() != Some(token) {
+        bail!(
+            "space credentials must be presented under the DPoP or Atproto-Space-Credential scheme"
+        );
     }
     let decoded = credential::decode(token).map_err(|e| anyhow::anyhow!(e.to_string()))?;
     if decoded.header.typ != CREDENTIAL_TYP {
@@ -218,16 +380,95 @@ async fn verify_space_credential_token(
         .guard::<&State<SharedIdResolver>>()
         .await
         .expect("SharedIdResolver managed");
-    let did_key =
-        resolve_signing_did_key(actor_store, id_resolver, &authority, SPACE_KEY_IDS).await?;
-    let bound_jkt =
-        credential::verify_space_credential(token, &space_uri, &authority, &did_key, now_secs())
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    verify_bound_proof(req, token, &bound_jkt).await?;
+    let key_ids = credential_key_ids(decoded.header.kid.as_deref());
+    let did_key = resolve_signing_did_key(actor_store, id_resolver, &authority, key_ids).await?;
+    let bind = |key: &String| {
+        credential::verify_space_credential_binding(token, &space_uri, &authority, key, now_secs())
+            .map_err(|e| anyhow::anyhow!(e.to_string()))
+    };
+    let binding = match bind(&did_key) {
+        Ok(binding) => binding,
+        Err(error) => {
+            // The authority may have rotated its key since this document was
+            // cached, which looks exactly like a bad signature. Try once more
+            // against the document resolved without the cache, and only when
+            // it names a different key.
+            match refreshed_signing_did_key(actor_store, id_resolver, &authority, key_ids, &did_key)
+                .await
+            {
+                Some(fresh) => bind(&fresh)?,
+                None => return Err(error),
+            }
+        }
+    };
+    // The binding above checks the credential's own `sub` as written. From
+    // here on the space is named by its stored key, so a credential naming it
+    // in either form (the 0016 beta `at:space/` or the alpha `at://`) matches
+    // the space and its revocations.
+    let space_uri = space.uri();
+    let jti = decoded.claims.jti.clone();
+    // Revocations from every authority, local or not, are kept host-wide
+    // (com.atproto.space.notifyCredentialRevoked; reference
+    // `auth-verifier.ts`). A lookup that fails refuses the credential: not
+    // knowing whether it was revoked is no reason to accept it.
+    let account_manager = req
+        .guard::<&State<AccountManager>>()
+        .await
+        .expect("AccountManager managed");
+    if account_manager
+        .is_space_credential_revoked(&space_uri, &jti)
+        .await?
+    {
+        bail!("space credential has been revoked");
+    }
+    // A space its authority deleted here reads nothing, whatever credential
+    // was issued before (0016 beta, §Space deletion): members' records become
+    // "unreadable to everyone but the member's own account". A lookup that
+    // fails refuses, as for revocations.
+    let blobstore_factory = req
+        .guard::<&State<crate::actor_store::blobstore::BlobstoreFactory>>()
+        .await
+        .expect("BlobstoreFactory managed");
+    if crate::apis::com::atproto::space::host::space_is_deleted(
+        actor_store,
+        blobstore_factory,
+        &space,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?
+    {
+        return Err(crate::actor_store::space::SpaceStoreError::SpaceDeleted(space_uri).into());
+    }
+    match (&binding.kid, signed) {
+        (Some(cnf_kid), true) => verify_signed_presentation(req, cnf_kid, &authority)?,
+        (None, false) => verify_bound_proof(req, token, &binding.jkt).await?,
+        (Some(_), false) => {
+            bail!("a cnf.kid credential must be presented as Atproto-Space-Credential")
+        }
+        (None, true) => bail!("a cnf.jkt credential must be presented under the DPoP scheme"),
+    }
     Ok(SpaceCredentialAuth {
         space_uri,
         authority,
+        jti,
     })
+}
+
+/// How a refused space credential is answered. A deleted space says so
+/// explicitly, since a syncer keeps its copy after any other refusal (0016
+/// beta, §Space deletion); anything else is an invalid token.
+fn credential_refusal(error: anyhow::Error) -> (Status, ApiError) {
+    tracing::debug!(%error, "space credential rejected");
+    match error.downcast_ref() {
+        Some(crate::actor_store::space::SpaceStoreError::SpaceDeleted(_)) => (
+            Status::BadRequest,
+            ApiError::BadRequest("SpaceDeleted".to_string(), error.to_string()),
+        ),
+        _ => (
+            Status::Unauthorized,
+            ApiError::InvalidToken("Token is invalid".to_string()),
+        ),
+    }
 }
 
 #[rocket::async_trait]
@@ -235,7 +476,8 @@ impl<'r> FromRequest<'r> for SpaceCredentialAuth {
     type Error = ApiError;
 
     async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        let token = match dpop_token_from_req(req) {
+        let token = match signed_space_credential_from_req(req).or_else(|| dpop_token_from_req(req))
+        {
             Some(token) => token,
             None => {
                 let error = ApiError::AuthRequiredError("space credential required".to_string());
@@ -246,12 +488,34 @@ impl<'r> FromRequest<'r> for SpaceCredentialAuth {
         match verify_space_credential_token(req, &token).await {
             Ok(auth) => Outcome::Success(auth),
             Err(error) => {
-                tracing::debug!(%error, "space credential rejected");
-                let error = ApiError::InvalidToken("Token is invalid".to_string());
+                let (status, error) = credential_refusal(error);
                 req.local_cache(|| Some(error.clone()));
-                Outcome::Error((Status::Unauthorized, error))
+                Outcome::Error((status, error))
             }
         }
+    }
+}
+
+/// Whether this request is the repo's own account, or an admin.
+///
+/// 0016 §Account migration: an account taken down by its host "should still
+/// be able to export its spaces ... just as it can export its public repo, so
+/// that it can migrate away". `assert_repo_availability` takes this as its
+/// override, exactly as `com.atproto.sync.getRepo` does for the public repo.
+/// A space credential is held by a syncer, never by the account, so it is
+/// never the exception.
+#[must_use]
+pub fn is_space_user_or_admin(auth: &SpaceReadAuth, repo: &str) -> bool {
+    match auth {
+        SpaceReadAuth::Session { did, credentials } => {
+            // `r#type`, not `did`: the admin guard builds its credentials with
+            // `r#type: "admin_token"` and `did: None`, so comparing `did`
+            // never matches. `auth_verifier::is_user_or_admin` compares `did`
+            // and has the same dead arm, which is where this was copied from.
+            did == repo || credentials.r#type == "admin_token"
+        }
+        SpaceReadAuth::Admin => true,
+        SpaceReadAuth::Credential(_) => false,
     }
 }
 
@@ -263,6 +527,10 @@ pub enum SpaceReadAuth {
         credentials: Credentials,
     },
     Credential(SpaceCredentialAuth),
+    /// Basic admin auth. The reference accepts it on space reads -- its
+    /// `auth.test.ts` asserts "lets an admin read a taken-down repo" -- so
+    /// moderation can look at what it has taken down.
+    Admin,
 }
 
 #[rocket::async_trait]
@@ -270,7 +538,16 @@ impl<'r> FromRequest<'r> for SpaceReadAuth {
     type Error = ApiError;
 
     async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        let token = match dpop_token_from_req(req).or(bearer_token_from_req(req).ok().flatten()) {
+        // Basic admin auth carries no bearer, DPoP or credential token, so it
+        // is recognised before the hunt below, which would otherwise refuse
+        // the request as unauthenticated.
+        if let Outcome::Success(_) = AdminToken::from_request(req).await {
+            return Outcome::Success(SpaceReadAuth::Admin);
+        }
+        let token = match signed_space_credential_from_req(req)
+            .or_else(|| dpop_token_from_req(req))
+            .or(bearer_token_from_req(req).ok().flatten())
+        {
             Some(token) => token,
             None => {
                 let error = ApiError::AuthRequiredError("authentication required".to_string());
@@ -282,14 +559,17 @@ impl<'r> FromRequest<'r> for SpaceReadAuth {
             return match verify_space_credential_token(req, &token).await {
                 Ok(auth) => Outcome::Success(SpaceReadAuth::Credential(auth)),
                 Err(error) => {
-                    tracing::debug!(%error, "space credential rejected");
-                    let error = ApiError::InvalidToken("Token is invalid".to_string());
+                    let (status, error) = credential_refusal(error);
                     req.local_cache(|| Some(error.clone()));
-                    Outcome::Error((Status::Unauthorized, error))
+                    Outcome::Error((status, error))
                 }
             };
         }
-        match validate_access_token(
+        // The same verification, and the same statuses, as `AccessSpace`: a
+        // DPoP nonce challenge is 401 with `WWW-Authenticate: DPoP
+        // error="use_dpop_nonce"` (RFC 9449 §9), not a 400, and an expired
+        // session stays 400 `ExpiredToken` so clients know to refresh.
+        match access_check(
             req,
             vec![
                 AuthScope::Access,
@@ -300,16 +580,17 @@ impl<'r> FromRequest<'r> for SpaceReadAuth {
         )
         .await
         {
-            Ok(access) => {
+            Outcome::Success(access) => {
                 let credentials = access.credentials.expect("credentials populated");
                 let did = credentials.did.clone().expect("did populated");
                 Outcome::Success(SpaceReadAuth::Session { did, credentials })
             }
-            Err(error) => {
-                let error = ApiError::InvalidRequest(error.to_string());
+            Outcome::Error((status, error)) => {
+                let error = ApiError::from(&error);
                 req.local_cache(|| Some(error.clone()));
-                Outcome::Error((Status::BadRequest, error))
+                Outcome::Error((status, error))
             }
+            Outcome::Forward(status) => Outcome::Forward(status),
         }
     }
 }
@@ -373,6 +654,21 @@ pub fn session_permits(
     }
 }
 
+/// Whether the session may run a `listSpaces` filtered by `space_type` and
+/// `authority` (either `None` when not filtered). A session without space
+/// scopes (full access) may.
+pub fn session_permits_listing(
+    credentials: &Credentials,
+    session_did: &str,
+    space_type: Option<&str>,
+    authority: Option<&str>,
+) -> bool {
+    match session_space_scopes(credentials) {
+        Some(scopes) => space_scope::authorize_listing(&scopes, session_did, space_type, authority),
+        None => true,
+    }
+}
+
 /// Authorize a read/sync request against a repo in a space. A credential
 /// grants whole-space access; a session reads only the holder's own repo.
 pub fn authorize_space_read(
@@ -382,6 +678,11 @@ pub fn authorize_space_read(
     request: &SpaceRequest,
 ) -> Result<(), ApiError> {
     match auth {
+        // The reference admits admin auth on exactly the seven read routes
+        // that reach a repo -- getRecord, getRepo, getBlob, listBlobs,
+        // listRecords, listRepoOps, getLatestCommit -- all of which land
+        // here. `getSpace` is not one of them and refuses it in its handler.
+        SpaceReadAuth::Admin => Ok(()),
         SpaceReadAuth::Credential(credential) => {
             if credential.space_uri == space.uri() {
                 Ok(())
@@ -418,8 +719,8 @@ pub fn mint_delegation_token(keypair: &Keypair, user_did: &str, space: &SpaceId)
     };
     let claims = SpaceClaims {
         iss: user_did.to_string(),
-        sub: space.uri(),
-        aud: Some(format!("{}#atproto_space_host", space.authority)),
+        sub: space.display_uri(),
+        aud: Some(format!("{}#atproto_pds", space.authority)),
         iat: now,
         exp: now + DELEGATION_TTL_SECS,
         jti: get_random_str(),
@@ -483,21 +784,21 @@ pub async fn verify_space_service_token(
 ) -> Result<SpaceServiceClaims> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
-        bail!("poorly formatted jwt");
+        bail!(AuthError::AuthRequired("poorly formatted jwt".to_string()));
     }
     let claims: SpaceServiceClaims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1])?)?;
     let now = now_secs();
     if claims.exp <= now {
-        bail!("jwt expired");
+        bail!(AuthError::AuthRequired("jwt expired".to_string()));
     }
     // iat must be present and recent: not from the future (small skew) and
     // not older than the token's own lifetime (XRPC service-auth semantics).
     if claims.iat > now + SPACE_SERVICE_CLOCK_SKEW_SECS {
-        bail!("jwt iat in the future");
+        bail!(AuthError::AuthRequired("jwt iat in the future".to_string()));
     }
     if now.saturating_sub(claims.iat) > SPACE_SERVICE_TOKEN_TTL_SECS + SPACE_SERVICE_CLOCK_SKEW_SECS
     {
-        bail!("jwt iat too old");
+        bail!(AuthError::AuthRequired("jwt iat too old".to_string()));
     }
     // aud must name the recipient (recipient audience validation): the bare
     // DID of the token audience must be the recipient this PDS acts as, or
@@ -505,10 +806,12 @@ pub async fn verify_space_service_token(
     // local subscriber rather than the caller's expected recipient).
     let aud_did = claims.aud.split('#').next().unwrap_or(&claims.aud);
     if aud_did != expected_aud && !actor_store.exists(aud_did).await.unwrap_or(false) {
-        bail!("bad jwt audience");
+        bail!(AuthError::BadJwtAudience(claims.aud.clone()));
     }
     if claims.lxm != expected_lxm {
-        bail!("bad lxm: expected {expected_lxm}");
+        bail!(AuthError::AuthRequired(format!(
+            "bad lxm: expected {expected_lxm}"
+        )));
     }
     let iss_did = claims.iss.split('#').next().unwrap_or(&claims.iss);
     let did_key =
@@ -516,10 +819,22 @@ pub async fn verify_space_service_token(
     let signing_input = format!("{}.{}", parts[0], parts[1]);
     let digest = Sha256::digest(signing_input.as_bytes());
     let sig = URL_SAFE_NO_PAD.decode(parts[2])?;
-    let valid = rsky_crypto::verify::verify_signature_digest(&did_key, &digest, &sig, None)
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let check = |key: &String| {
+        rsky_crypto::verify::verify_signature_digest(key, &digest, &sig, None)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))
+    };
+    let mut valid = check(&did_key)?;
     if !valid {
-        bail!("bad jwt signature");
+        // The issuer may have rotated its key since this document was cached.
+        if let Some(fresh) =
+            refreshed_signing_did_key(actor_store, id_resolver, iss_did, ATPROTO_KEY_IDS, &did_key)
+                .await
+        {
+            valid = check(&fresh)?;
+        }
+    }
+    if !valid {
+        bail!(AuthError::AuthRequired("bad jwt signature".to_string()));
     }
     Ok(claims)
 }
@@ -774,7 +1089,7 @@ mod tests {
         let token = mint_space_service_token(
             &keypair,
             "did:plc:writer",
-            "did:plc:auth#atproto_space_host",
+            "did:plc:auth#atproto_pds",
             NOTIFY_WRITE_LXM,
         )
         .unwrap();
@@ -788,7 +1103,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(claims.iss, "did:plc:writer");
-        assert_eq!(claims.aud, "did:plc:auth#atproto_space_host");
+        assert_eq!(claims.aud, "did:plc:auth#atproto_pds");
 
         // wrong lxm
         let err = verify_space_service_token(
@@ -875,10 +1190,14 @@ mod tests {
         .is_err());
 
         // local key resolution shortcut yields the account key
-        let did_key =
-            resolve_signing_did_key(&actor_store, &id_resolver, "did:plc:writer", SPACE_KEY_IDS)
-                .await
-                .unwrap();
+        let did_key = resolve_signing_did_key(
+            &actor_store,
+            &id_resolver,
+            "did:plc:writer",
+            ATPROTO_KEY_IDS,
+        )
+        .await
+        .unwrap();
         assert_eq!(did_key, encode_did_key(&keypair.public_key()));
     }
 }

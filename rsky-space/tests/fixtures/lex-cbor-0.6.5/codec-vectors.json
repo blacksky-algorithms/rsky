@@ -1,0 +1,27 @@
+[
+  {
+    "name": "basic",
+    "cbor_base64": "p2Rib29s9WRudWxs9mVhcnJheYNjYWJjY2RlZmNnaGlmb2JqZWN0pGNhcnKDY2FiY2NkZWZjZ2hpZGJvb2z1Zm51bWJlchh7ZnN0cmluZ2NhYmNmc3RyaW5nY2FiY2dpbnRlZ2VyGHtndW5pY29kZXgvYX7DtsOxwqnivZjimI7wk4uT8J+YgPCfkajigI3wn5Gp4oCN8J+Rp+KAjfCfkac",
+    "cid": "bafyreiclp443lavogvhj3d2ob2cxbfuscni2k5jk7bebjzg7khl3esabwq"
+  },
+  {
+    "name": "ipld",
+    "cbor_base64": "o2Fh2CpYJQABcRIgZQYqWloA/BbXPGlEI3zLwVscSnI0SJM2iR0JF0GiOdBhYlggnFERjvLLiw9qm45JrqH9QTzyC2Lu1Xb4ne6+sBrCzI1hY6RjcmVm2CpYJQABVRIgQljP/3j2E2l2l1Y/kmyR5dNXTS6iWuftktbr/COjiJ5kc2l6ZRknEGUkdHlwZWRibG9iaG1pbWVUeXBlamltYWdlL2pwZWc",
+    "cid": "bafyreihldkhcwijkde7gx4rpkkuw7pl6lbyu5gieunyc7ihactn5bkd2nm"
+  },
+  {
+    "name": "ipldArray",
+    "cbor_base64": "hNgqWCUAAXESIGUGKlpaAPwW1zxpRCN8y8FbHEpyNEiTNokdCRdBojnQ2CpYJQABcRIgzrz9yBj4nlUfIV+FZ5F9eMTRDtwhi5QbpdaWrP/VjvTYKlglAAFxEiAIzholtghy4fDgr0pmaGW8kWMjN/nRzl8F3KTHZSG/UdgqWCUAAXESIKPluTFHs10vn7pJm1xSlrOTDDgIsSo8SqRk49evril+",
+    "cid": "bafyreiaj3udmqlqrcbjxjayzuxwp64gt64olcbjfrkldzoqponpru6gq4m"
+  },
+  {
+    "name": "ipldNested",
+    "cbor_base64": "oWFhoWFigaJhZILYKlglAAFxEiBlBipaWgD8Ftc8aUQjfMvBWxxKcjRIkzaJHQkXQaI50NgqWCUAAXESIGUGKlpaAPwW1zxpRCN8y8FbHEpyNEiTNokdCRdBojnQYWWCWCCcURGO8suLD2qbjkmuof1BPPILYu7Vdvid7r6wGsLMjVggiE+sPoHobU9tSIqGI+309LLCcWQIRmEXwxcoDt19tas",
+    "cid": "bafyreid3imdulnhgeytpf6uk7zahjvrsqlofkmm5b5ub2maw4kqus6jp4i"
+  },
+  {
+    "name": "poorlyFormatted",
+    "cbor_base64": "pmFheDtiYWZ5cmVpZGZheXZmdXdxYTdxbG5vcGRqaXFyeHpzNmJsbW9ldTRydWpjanRuY2k1YmVsdWRpcnoyYWFieCtuRkVSanZMTGl3OXFtNDVKcnFIOVFUenlDMkx1MVhiNG5lNitzQnJDekkwYWOiZSRsaW5reDtiYWZ5cmVpZ294dDY0cWdoeXR6a3I2aWs3cXZ0emM3bHl5dGlxNXhiYnJva2J4am93czJ3cDd2bW82cWdhbm90aGVyaWJhZCB2YWx1ZWFkomYkYnl0ZXN4K25GRVJqdkxMaXc5cW00NUpycUg5UVR6eUMyTHUxWGI0bmU2K3NCckN6STBnYW5vdGhlcmliYWQgdmFsdWVhZaFhL3g7YmFmeXJlaWdveHQ2NHFnaHl0emtyNmlrN3F2dHpjN2x5eXRpcTV4YmJyb2tieGpvd3Myd3A3dm1vNnFhZqFhL6FlYnl0ZXN4K25GRVJqdkxMaXc5cW00NUpycUg5UVR6eUMyTHUxWGI0bmU2K3NCckN6STA",
+    "cid": "bafyreico7wgbbfe6dpfsuednrtrlh6t2yjl6xq5rf32gl3pgwhwxk77cn4"
+  }
+]

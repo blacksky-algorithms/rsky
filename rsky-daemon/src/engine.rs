@@ -92,6 +92,12 @@ pub async fn sync_repo(
             last_rev = Some(op.rev.clone());
         }
 
+        // A beta host puts the commit on every page; it describes the repo
+        // after the last one, so it is checked only once there are no more.
+        if let Some(next) = page.cursor {
+            cursor = Some(next);
+            continue;
+        }
         if let Some(commit) = &page.commit {
             let author_key = keys.signing_key(did).await?;
             // Authenticate the commit: signature over ctx + MAC binding its hash.
@@ -117,10 +123,7 @@ pub async fn sync_repo(
                 rev: Some(commit.rev.clone()),
             });
         }
-        match page.cursor {
-            Some(next) => cursor = Some(next),
-            None => break,
-        }
+        break;
     }
 
     // Exhausted the oplog without a terminal commit: advance to the last op's
@@ -448,6 +451,45 @@ mod tests {
                 cursor: None,
             },
         ]);
+        let index = InMemoryIndex::new();
+        let keys = FixedKey(a.did_key.clone());
+
+        let outcome = sync_repo(&host, &index, &keys, SPACE, AUTHOR)
+            .await
+            .unwrap();
+        assert_eq!(outcome.ops_applied, 3);
+        assert!(outcome.commit_verified);
+        assert_eq!(outcome.rev.as_deref(), Some("3rev3"));
+        assert_eq!(index.record_count(AUTHOR), 3);
+    }
+
+    /// A 0016 beta repo host puts the current commit on every page. It is
+    /// checked once, after the last page (the one without a cursor): earlier
+    /// pages' ops have not all been applied yet.
+    #[tokio::test]
+    async fn a_commit_on_every_page_is_checked_after_the_last() {
+        let a = author();
+        let coll = "community.blacksky.feed.post";
+        let elements = vec![
+            (coll.to_string(), "3ka".to_string(), "bafyA".to_string()),
+            (coll.to_string(), "3kb".to_string(), "bafyB".to_string()),
+            (coll.to_string(), "3kc".to_string(), "bafyC".to_string()),
+        ];
+        let commit = signed_commit(&a, &elements, "3rev3");
+        let host = StaticHost(
+            [
+                ("3ka", "bafyA", "3rev1"),
+                ("3kb", "bafyB", "3rev2"),
+                ("3kc", "bafyC", "3rev3"),
+            ]
+            .into_iter()
+            .map(|(rkey, cid, rev)| OplogPage {
+                ops: vec![op(coll, rkey, Some(cid), rev)],
+                commit: Some(commit.clone()),
+                cursor: None,
+            })
+            .collect(),
+        );
         let index = InMemoryIndex::new();
         let keys = FixedKey(a.did_key.clone());
 

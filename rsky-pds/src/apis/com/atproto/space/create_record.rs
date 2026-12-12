@@ -1,8 +1,11 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
+use crate::apis::com::atproto::space::publish::reject_managed_collections;
 use crate::apis::com::atproto::space::{
-    apply_space_writes, commit_meta, parse_space_uri, require_repo_matches_subject, valid_key_part,
+    apply_space_writes, commit_meta, parse_space_uri, prepare_space_record,
+    require_repo_matches_subject, valid_key_part,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
@@ -27,19 +30,21 @@ pub async fn space_create_record(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     server_config: &State<ServerConfig>,
+    account_manager: AccountManager,
 ) -> Result<Json<CreateRecordOutput>, ApiError> {
     let CreateRecordInput {
         space,
         repo,
         collection,
         rkey,
-        validate: _,
+        validate,
         record,
     } = body.into_inner();
     let space_id = parse_space_uri(&space)?;
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
     require_repo_matches_subject(&repo, &did)?;
+    reject_managed_collections(&space_id, &did, &collection)?;
     if ensure_valid_nsid(&collection).is_err() {
         return Err(ApiError::InvalidRequest(format!(
             "invalid collection: {collection}"
@@ -50,6 +55,7 @@ pub async fn space_create_record(
         Some(rkey) => return Err(ApiError::InvalidRequest(format!("invalid rkey: {rkey}"))),
         None => TID::next_str(None).map_err(|_| ApiError::RuntimeError)?,
     };
+    let record = prepare_space_record(&collection, record, validate)?;
     if !session_permits(
         &credentials,
         &did,
@@ -67,6 +73,7 @@ pub async fn space_create_record(
         actor_store,
         blobstore_factory,
         server_config,
+        &account_manager,
         &did,
         &space_id,
         vec![SpaceWrite::Create {
@@ -78,7 +85,7 @@ pub async fn space_create_record(
     .await?;
     let cid = commit.results[0].cid.clone().expect("create has a cid");
     Ok(Json(CreateRecordOutput {
-        uri: space_id.record_uri(&did, &collection, &rkey),
+        uri: space_id.display_record_uri(&did, &collection, &rkey),
         cid,
         commit: Some(commit_meta(&commit)),
     }))

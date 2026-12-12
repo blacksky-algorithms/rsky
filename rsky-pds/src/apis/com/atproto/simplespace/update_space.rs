@@ -1,14 +1,20 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::simplespace::{merge_config, require_manage, space_error};
-use crate::apis::com::atproto::space::parse_space_uri;
+use crate::apis::com::atproto::simplespace::adapters::config_to_policy;
+use crate::apis::com::atproto::space::update_space::space_update_space;
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
-use crate::space_scope::ManageOp;
+use crate::config::ServerConfig;
 use rocket::serde::json::Json;
 use rocket::State;
+#[allow(deprecated)]
 use rsky_lexicon::com::atproto::simplespace::UpdateSpaceInput;
+use rsky_lexicon::com::atproto::space as new_space;
 
+/// DEPRECATED: Update space config using old simplespace API.
+///
+/// Supported indefinitely (legacy API)
 #[tracing::instrument(skip_all)]
 #[rocket::post(
     "/xrpc/com.atproto.simplespace.updateSpace",
@@ -20,26 +26,31 @@ pub async fn simplespace_update_space(
     auth: AccessSpace,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
+    server_config: &State<ServerConfig>,
+    account_manager: AccountManager,
 ) -> Result<(), ApiError> {
+    // Legacy API - supported indefinitely
+    // Translates old format to new and forwards
+
     let UpdateSpaceInput { space, config } = body.into_inner();
-    let space_id = parse_space_uri(&space)?;
-    let credentials = auth.access.credentials.expect("credentials populated");
-    let did = credentials.did.clone().expect("did populated");
-    require_manage(&credentials, &did, &space_id, ManageOp::Update)?;
-    let reader = actor_store
-        .read(did.clone(), blobstore_factory.blobstore(did.clone()))
-        .await
-        .map_err(|error| ApiError::BadRequest("RepoNotFound".to_string(), error.to_string()))?;
-    let def = reader
-        .space
-        .live_space_def(&space_id.uri())
-        .await
-        .map_err(space_error)?;
-    let def = merge_config(def, &config)?;
-    reader
-        .space
-        .update_space_def(def)
-        .await
-        .map_err(space_error)?;
-    Ok(())
+
+    // Translate config to policy
+    let policy = config_to_policy(&config)?;
+
+    // Serialize policy to Value for the new API
+    let policy_value = serde_json::to_value(&policy).expect("a policy serializes");
+
+    // Forward to new implementation
+    space_update_space(
+        Json(new_space::UpdateSpaceInput {
+            space,
+            policy: policy_value,
+        }),
+        auth,
+        actor_store,
+        blobstore_factory,
+        server_config,
+        account_manager,
+    )
+    .await
 }

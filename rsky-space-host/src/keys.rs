@@ -1,7 +1,10 @@
 //! DID-document resolution: signing keys and service endpoints.
 //!
-//! Spec §Space authority: the `#atproto_space` verification method is preferred
-//! and the account's `#atproto` signing key is the fallback.
+//! The tokens this host receives — a repo host's service JWT, a user's
+//! delegation token — are signed by the account's `#atproto` signing key, and
+//! say so in their `kid`. That is the key resolved here. The 0016 alpha had a
+//! dedicated `#atproto_space` key for an authority to sign credentials with;
+//! the beta dropped it, and this resolver never wanted it in the first place.
 
 use async_trait::async_trait;
 use rsky_identity::did::atproto_data::{get_did_key_from_multibase, VerificationMaterial};
@@ -46,16 +49,15 @@ fn fragment_of(id: &str) -> Option<&str> {
     id.rsplit_once('#').map(|(_, frag)| frag)
 }
 
-/// The `did:key` for a doc's signing key: prefer `#atproto_space`, fall back to
-/// `#atproto`.
+/// The `did:key` for a document's account signing key, `#atproto`.
 pub fn signing_did_key_from_doc(doc: &DidDocument) -> Result<String> {
     let methods = doc
         .verification_method
         .as_deref()
         .ok_or_else(|| HostError::Resolution(format!("{}: no verification methods", doc.id)))?;
-    let method = ["atproto_space", "atproto"]
+    let method = methods
         .iter()
-        .find_map(|frag| methods.iter().find(|m| fragment_of(&m.id) == Some(frag)))
+        .find(|m| fragment_of(&m.id) == Some("atproto"))
         .ok_or_else(|| HostError::Resolution(format!("{}: no atproto signing key", doc.id)))?;
     let multibase = method
         .public_key_multibase
@@ -142,15 +144,28 @@ mod tests {
         )
     }
 
+    /// Replaces `prefers_atproto_space_over_atproto`, which pinned the alpha's
+    /// rule. This resolver is asked for a key twice, and both times the token
+    /// it verifies is signed by the account's own `#atproto` key: a repo
+    /// host's service JWT (`notifyWrite`), and a user's delegation token,
+    /// whose `kid` the 0016 beta fixes at `#atproto` — the reference refuses
+    /// any other (`SPACE_TOKEN_TYPES.delegation` in `packages/space/
+    /// src/credential.ts`). An account that also publishes a legacy
+    /// `#atproto_space` key must not have those tokens checked against it:
+    /// that is a key they never named.
     #[test]
-    fn prefers_atproto_space_over_atproto() {
-        let (space_m, space_key) = multikey_method("did:plc:subject#atproto_space", [0x41; 32]);
+    fn the_account_key_is_used_even_when_a_space_key_is_published() {
+        let (space_m, _space_key) = multikey_method("did:plc:subject#atproto_space", [0x41; 32]);
         let (atp_m, atp_key) = multikey_method("#atproto", [0x42; 32]);
-        let d = doc(vec![atp_m.clone(), space_m], vec![]);
-        assert_eq!(signing_did_key_from_doc(&d).unwrap(), space_key);
+        let d = doc(vec![atp_m.clone(), space_m.clone()], vec![]);
+        assert_eq!(signing_did_key_from_doc(&d).unwrap(), atp_key);
 
         let d = doc(vec![atp_m], vec![]);
         assert_eq!(signing_did_key_from_doc(&d).unwrap(), atp_key);
+
+        // And a document naming no account key names nothing this resolver
+        // can use: every atproto account publishes `#atproto`.
+        assert!(signing_did_key_from_doc(&doc(vec![space_m], vec![])).is_err());
     }
 
     #[test]

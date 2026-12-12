@@ -3,7 +3,7 @@ use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::{open_local_repo, parse_space_uri, space_error};
 use crate::apis::ApiError;
-use crate::space_auth::{authorize_space_read, SpaceReadAuth};
+use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceReadAuth};
 use crate::space_scope::SpaceRequest;
 use rocket::serde::json::Json;
 use rocket::State;
@@ -40,7 +40,7 @@ pub async fn space_list_blobs(
         blobstore_factory,
         &account_manager,
         &repo,
-        false,
+        is_space_user_or_admin(&auth, &repo),
     )
     .await?;
     // Proves the repo exists in this space before any listing is returned.

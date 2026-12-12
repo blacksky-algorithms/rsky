@@ -1,20 +1,29 @@
 use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
+use crate::actor_store::space::commit::{sign_commit, to_lexicon};
 use crate::actor_store::space::decode_record;
 use crate::actor_store::ActorStore;
+use crate::apis::com::atproto::space::get_latest_commit::{commit_fields, space_commit};
+use crate::apis::com::atproto::space::kem::ActorKemKeys;
 use crate::apis::com::atproto::space::{
-    internal_error, open_local_repo, parse_space_uri, serve_commit, space_error,
+    internal_error, open_local_repo, parse_space_uri, space_error,
 };
 use crate::apis::ApiError;
-use crate::space_auth::{authorize_space_read, SpaceReadAuth};
+use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceReadAuth};
+use crate::space_mac::{
+    beta_mac, compute_response_mac, AcceptSignatureHeader, MacResponse, MacType, WantMacHeader,
+};
 use crate::space_scope::SpaceRequest;
 use rocket::serde::json::Json;
 use rocket::State;
-use rsky_lexicon::com::atproto::space::{ListRepoOpsOutput, RepoOp};
+use rsky_lexicon::com::atproto::space::{RepoOp, SpaceRepoOpsOutput};
+use rsky_space::mac::{commit_mac_headers, MacProfile};
+use rsky_space::space_id::UriForm;
 
 /// A repo's operation log since a revision, inlining current record values by
-/// default. The terminal page carries the current signed commit
-/// (spec §Incremental sync).
+/// default. Every page carries the repo's current commit, unsigned and
+/// vouched for by the MAC (0016 beta, §Incremental sync); a syncer compares it
+/// with its own set hash after the last page, the one without a cursor.
 #[tracing::instrument(skip_all)]
 #[rocket::get(
     "/xrpc/com.atproto.space.listRepoOps?<space>&<repo>&<since>&<cursor>&<limit>&<excludeValues>"
@@ -28,10 +37,12 @@ pub async fn space_list_repo_ops(
     limit: Option<i64>,
     excludeValues: Option<bool>,
     auth: SpaceReadAuth,
+    want_mac: WantMacHeader,
+    accept_signature: AcceptSignatureHeader,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     account_manager: AccountManager,
-) -> Result<Json<ListRepoOpsOutput>, ApiError> {
+) -> Result<MacResponse<Json<serde_json::Value>>, ApiError> {
     let space_id = parse_space_uri(&space)?;
     authorize_space_read(
         &auth,
@@ -42,11 +53,13 @@ pub async fn space_list_repo_ops(
     let limit = limit.unwrap_or(100).clamp(1, 1000) as usize;
     let exclude_values = excludeValues.unwrap_or(false);
     let cursor = match cursor {
-        Some(cursor) => Some(
-            cursor
-                .parse::<i64>()
-                .map_err(|_| ApiError::InvalidRequest(format!("invalid cursor: {cursor}")))?,
-        ),
+        Some(cursor) => Some(cursor.parse::<i64>().map_err(|_| {
+            // The name listRepoOps declares.
+            ApiError::BadRequest(
+                "InvalidCursor".to_string(),
+                format!("invalid cursor: {cursor}"),
+            )
+        })?),
         None => None,
     };
     let reader = open_local_repo(
@@ -54,7 +67,7 @@ pub async fn space_list_repo_ops(
         blobstore_factory,
         &account_manager,
         &repo,
-        false,
+        is_space_user_or_admin(&auth, &repo),
     )
     .await?;
     let (rows, has_more) = reader
@@ -87,14 +100,85 @@ pub async fn space_list_repo_ops(
             })
         })
         .collect::<Result<Vec<RepoOp>, ApiError>>()?;
-    let commit = if has_more {
-        None
+
+    // Every page carries the commit, unsigned and vouched for by the MAC.
+    let state = reader
+        .space
+        .live_repo_state(&space_id.uri())
+        .await
+        .map_err(space_error)?;
+    let hash = state.hash();
+    let rev = state.rev.clone();
+    // The commit names the space as the caller did, as its MAC does.
+    let commit = space_commit(&space_id.display_uri(), &reader.did, &rev, &hash);
+
+    let mac = if let Some(ref want) = want_mac.0 {
+        // Validate MAC type matches method
+        if want.mac_type != MacType::Commit {
+            return Err(ApiError::BadRequest(
+                "MacTypeMismatch".to_string(),
+                format!(
+                    "listRepoOps requires type=\"atproto-space-repo\", got {:?}",
+                    want.mac_type
+                ),
+            ));
+        }
+
+        // MAC under the author's `#atproto_kem` key; an account that has none
+        // yet answers without a MAC.
+        let kem_provider = ActorKemKeys(actor_store);
+        compute_response_mac(
+            &kem_provider,
+            want,
+            &repo,
+            &space,
+            &repo,
+            Some(&rev),
+            Some(&hash),
+            None,
+            None,
+        )
+        .await
+        .ok() // Gracefully handle missing KEM key
     } else {
-        Some(serve_commit(&reader, &space_id.uri()).await?)
+        None
     };
-    Ok(Json(ListRepoOpsOutput {
-        cursor: next_cursor,
-        ops,
-        commit,
-    }))
+
+    // The 0016 beta MAC covers the commit.
+    let fields = commit_fields(&commit);
+    let beta = beta_mac(
+        actor_store,
+        &repo,
+        &accept_signature,
+        MacProfile::Commit,
+        |request, secret| commit_mac_headers(&fields, request, secret),
+    )
+    .await?;
+
+    // Answer in the form the caller addressed the space in, as getLatestCommit
+    // and the archive methods do: an alpha client cannot parse the beta's
+    // unsigned commit, and rsky-daemon 0.10.x reads this page's commit.
+    let body = match space_id.form {
+        UriForm::Beta => serde_json::to_value(SpaceRepoOpsOutput {
+            cursor: next_cursor,
+            ops,
+            commit: Some(commit),
+        })
+        .map_err(internal_error("repo ops encoding"))?,
+        UriForm::Alpha => {
+            let keypair = reader
+                .keypair()
+                .await
+                .map_err(internal_error("missing actor keypair"))?;
+            let signed = sign_commit(&keypair, &space_id.uri(), &reader.did, &rev, &hash)
+                .map_err(internal_error("commit signing failed"))?;
+            serde_json::json!({
+                "cursor": next_cursor,
+                "ops": ops,
+                "commit": to_lexicon(&signed),
+            })
+        }
+    };
+
+    Ok(MacResponse::new(Json(body), mac, &want_mac).with_beta(beta))
 }

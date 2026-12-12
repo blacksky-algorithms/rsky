@@ -6,7 +6,7 @@ use crate::apis::ApiError;
 use crate::auth_verifier;
 use crate::auth_verifier::OptionalAccessOrAdminToken;
 use crate::exports::{BlobBody, ExportGuard, Exports};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use lexicon_cid::Cid;
 use rocket::State;
@@ -32,6 +32,18 @@ async fn inner_get_blob(
     let actor_store = actor_store
         .read(did.clone(), blobstore_factory.blobstore(did.clone()))
         .await?;
+
+    // A blob only a space record references is private: space records are
+    // private to their space, and the blobstore is shared per account, so the
+    // public surface has to ask whether a PUBLIC record references it.
+    // `listBlobs` gets this right for free by reading `record_blob`; this
+    // path reached the blobstore directly and served the bytes to anyone who
+    // knew the cid. The reference gates on the same predicate
+    // (`sync/getBlob.ts`: `hasRecordsForBlob`), with no owner or admin
+    // exemption -- those only affect `assert_repo_availability` above.
+    if !actor_store.blob.has_records_for_blob(cid).await? {
+        bail!(BlobNotFoundError);
+    }
 
     let found = actor_store.blob.get_blob(cid).await?;
     Ok(BlobBody::new(

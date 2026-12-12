@@ -152,6 +152,99 @@ mod tests {
         assert_eq!(restored.hash(), lt.hash());
     }
 
+    /// The empty set digests to the value the spec publishes.
+    ///
+    /// `lifecycle.clear-records-empty-digest`, a `must` the conformance
+    /// suite catalogues and does not run against us: after `clearRecords`,
+    /// `getLatestCommit`'s `data` is
+    /// `e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad`.
+    ///
+    /// This is a second cross-implementation anchor beside the known-set
+    /// vector below, and the one a repo reaches most often: every cleared
+    /// repo, and every repo that has never been written, carries exactly
+    /// this digest. If ours differed, two hosts would disagree about every
+    /// empty repo in the network -- the most common state there is -- and
+    /// the disagreement would look like a sync fault rather than a hash
+    /// mismatch.
+    ///
+    /// `empty_state_is_all_zeroes` pins the state; this pins what that state
+    /// hashes to, which is the value that actually travels.
+    #[test]
+    fn the_empty_set_digests_to_the_published_constant() {
+        assert_eq!(
+            hex::encode(LtHash::new().hash()),
+            "e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad"
+        );
+
+        // And a set emptied by removal reaches the same value, which is what
+        // makes a cleared repo indistinguishable from one never written.
+        let mut cleared = LtHash::new();
+        cleared.add(&element("c", "r", "cid"));
+        cleared.remove(&element("c", "r", "cid"));
+        assert_eq!(
+            hex::encode(cleared.hash()),
+            "e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad"
+        );
+    }
+
+    /// Adding the same element twice does not cancel it out.
+    ///
+    /// `lthash.test.ts`, "is a multiset: adding an element twice does not
+    /// cancel out". The guard is against the obvious wrong construction: an
+    /// XOR-style accumulator satisfies add-then-remove and order-independence
+    /// -- the two properties the tests above check -- while silently erasing
+    /// any element added an even number of times. LtHash adds per-chunk with
+    /// wrapping arithmetic instead, so a double add is a genuinely different
+    /// state.
+    ///
+    /// It matters because a space digest is built from records, and nothing
+    /// forbids two records hashing to the same element; under an XOR-style
+    /// hash a pair of them would vanish from the digest entirely.
+    #[test]
+    fn adding_an_element_twice_does_not_cancel_it_out() {
+        let mut once = LtHash::new();
+        once.add("one");
+        let mut twice = LtHash::new();
+        twice.add("one");
+        twice.add("one");
+        assert_ne!(once.hash(), twice.hash(), "a double add collapsed");
+
+        let empty = LtHash::new();
+        assert_ne!(
+            twice.hash(),
+            empty.hash(),
+            "a double add cancelled out to the empty state"
+        );
+
+        // And it is a multiset, not a set: removing once leaves one behind.
+        let mut removed = LtHash::new();
+        removed.add("one");
+        removed.add("one");
+        removed.remove("one");
+        assert_eq!(removed.hash(), once.hash());
+    }
+
+    /// The reference's own vector, from `lthash.test.ts`, "digests a known
+    /// set to a fixed value".
+    ///
+    /// Every other test here is self-referential: it compares one of our
+    /// digests against another of our digests, so a uniformly wrong LtHash
+    /// would pass all of them. This is the only one that can fail if our
+    /// construction differs from the reference's -- and a difference of a
+    /// single byte would make every space digest disagree between
+    /// implementations, so a repo would look modified to every syncer that
+    /// is not us, forever, with no error anywhere.
+    #[test]
+    fn digests_the_reference_s_known_set_to_its_fixed_value() {
+        let mut hash = LtHash::new();
+        hash.add("one");
+        hash.add("two");
+        assert_eq!(
+            hex::encode(hash.hash()),
+            "ae05cb6d224379d9710c290c8529945c5b0e0fde9ead30b9699057ce701c63e7"
+        );
+    }
+
     #[test]
     fn distinct_sets_differ() {
         let mut x = LtHash::new();

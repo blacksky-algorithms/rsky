@@ -39,6 +39,7 @@ pub mod logging;
 pub mod mailer;
 pub mod metrics;
 pub mod models;
+pub mod notice_outbox;
 pub mod oauth;
 pub mod oauth_scope;
 pub mod outbound;
@@ -53,6 +54,7 @@ pub mod repo;
 pub mod rotate_keys;
 pub mod sequencer;
 pub mod space_auth;
+pub mod space_mac;
 pub mod space_scope;
 pub mod spaces_migration;
 pub mod spool;
@@ -582,6 +584,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .expect("Failed to open lifecycle database");
 
     let background_queue = BackgroundQueue::default();
+    let notice_outbox = notice_outbox::NoticeOutbox::new(account_db.clone());
     let account_manager = AccountManager::new(account_db);
     let branding = ui::branding::Branding::from_env(&cfg.service.hostname)
         .expect("the branding environment must parse");
@@ -726,7 +729,17 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .with_coexistence(cfg.service.coexistence)
         .with_admission(admission.clone())
         .with_lock_dir(lock_dir)
-        .with_read_only(read_only);
+        .with_read_only(read_only)
+        .with_notice_outbox(notice_outbox.clone());
+    // The outbox needs the stores to drop a registration whose expiry notice
+    // it gave up on, and the stores hold the outbox, so it is handed them
+    // here rather than at its construction — without an outbox of their own,
+    // so the two do not keep each other alive. The delivery passes start
+    // after this, so none runs without them.
+    notice_outbox.attach_stores(actor_store.clone().without_notice_outbox());
+    if !read_only {
+        notice_outbox::spawn_passes(notice_outbox.clone(), notice_outbox::PASS_INTERVAL);
+    }
     let shared_oauth_provider = oauth::SharedOAuthProvider::new(
         account_manager::oauth_store::PdsOAuthStore::new(
             account_manager.db.clone(),
@@ -878,14 +891,33 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
                 com::atproto::server::reset_password::reset_password,
                 com::atproto::server::revoke_app_password::revoke_app_password,
                 com::atproto::server::update_email::update_email,
+                com::atproto::server::reserve_kem_key::reserve_kem_key,
                 com::atproto::server::reserve_signing_key::reserve_signing_key,
-                com::atproto::simplespace::add_member::simplespace_add_member,
-                com::atproto::simplespace::create_space::simplespace_create_space,
-                com::atproto::simplespace::delete_space::simplespace_delete_space,
-                com::atproto::simplespace::list_members::simplespace_list_members,
-                com::atproto::simplespace::remove_member::simplespace_remove_member,
-                com::atproto::simplespace::update_space::simplespace_update_space,
+                com::atproto::memberspace::list_members::memberspace_list_members,
+                com::atproto::memberspace::put_member::memberspace_put_member,
+                com::atproto::memberspace::put_members::memberspace_put_members,
+                com::atproto::memberspace::remove_member::memberspace_remove_member,
+                com::atproto::memberspace::remove_members::memberspace_remove_members,
+                // Legacy simplespace endpoints (backward compatibility - 6 endpoints)
+                // NOTE: getSpace NOT included - didn't exist in old API
+                // NOTE: checkUserAccess NOT included - served by managing apps
+                com::atproto::simplespace::simplespace_create_space,
+                com::atproto::simplespace::simplespace_update_space,
+                com::atproto::simplespace::simplespace_delete_space,
+                com::atproto::simplespace::simplespace_add_member,
+                com::atproto::simplespace::simplespace_list_members,
+                com::atproto::simplespace::simplespace_remove_member,
                 com::atproto::space::apply_writes::space_apply_writes,
+                com::atproto::space::clear_records::space_clear_records,
+                com::atproto::space::export_space_meta::space_export_space_meta,
+                com::atproto::space::import_repo::space_import_repo,
+                com::atproto::space::import_space_meta::space_import_space_meta,
+                com::atproto::space::notify_credential_revoked::space_notify_credential_revoked,
+                com::atproto::space::notify_credential_revoked::space_notify_credentials_revoked,
+                com::atproto::space::create_space::space_create_space,
+                com::atproto::space::delete_space::space_delete_space,
+                com::atproto::space::remove_writer::space_remove_writer,
+                com::atproto::space::update_space::space_update_space,
                 com::atproto::space::create_record::space_create_record,
                 com::atproto::space::delete_record::space_delete_record,
                 com::atproto::space::get_blob::space_get_blob,
@@ -895,6 +927,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
                 com::atproto::space::get_repo::space_get_repo,
                 com::atproto::space::get_repo_state::space_get_repo_state,
                 com::atproto::space::get_space::space_get_space,
+                com::atproto::space::authorize_space_sync::space_authorize_space_sync,
                 com::atproto::space::get_space_credential::space_get_space_credential,
                 com::atproto::space::list_blobs::space_list_blobs,
                 com::atproto::space::list_records::space_list_records,
@@ -903,6 +936,8 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
                 com::atproto::space::list_spaces::space_list_spaces,
                 com::atproto::space::notify_space_deleted::space_notify_space_deleted,
                 com::atproto::space::notify_write::space_notify_write,
+                com::atproto::space::notify_write::space_notify_repo_update,
+                com::atproto::space::list_writers::space_list_writers,
                 com::atproto::space::put_record::space_put_record,
                 com::atproto::space::register_notify::space_register_notify,
                 com::atproto::space::unregister_notify::space_unregister_notify,
@@ -965,6 +1000,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .manage(local_viewer)
         .manage(app_view_agent)
         .manage(account_manager)
+        .manage(notice_outbox)
         .manage(shared_oauth_provider)
         .manage(ui_state)
         .manage(crate::space_auth::SharedSpaceDpop::default())
