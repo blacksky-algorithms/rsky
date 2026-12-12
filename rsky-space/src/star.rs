@@ -899,6 +899,58 @@ mod tests {
         }
     }
 
+    /// `dasl-testing`'s remaining map-key and sequence cases. No bug.
+    ///
+    /// The map cases exercise, on that suite's own bytes, the two rules the
+    /// canonical-order fix added: keys sorted by length then bytewise, and
+    /// no duplicates. They pass, which is worth having separately from the
+    /// tests written when those rules went in -- those used bytes I chose.
+    ///
+    /// `concat.json`'s single case is a CBOR sequence, `0000`: two zeros
+    /// where one value is expected. `Drisl::decode` reports where it stopped
+    /// rather than refusing, and every caller checks that it consumed the
+    /// whole input -- `decode_star`'s metadata reads it and answers
+    /// "trailing bytes in metadata". The test asserts that contract rather
+    /// than an error, because the error belongs to the caller.
+    ///
+    /// `numeric_reduction.json` is skipped entirely: all four of its cases
+    /// are tagged dCBOR or CBOR-Core and none dag-cbor. They are about
+    /// reducing floats to integers, a dCBOR rule, and we have no float.
+    #[test]
+    fn the_last_dasl_testing_cases_behave() {
+        let decode = |hex_s: &str| {
+            let bytes = hex::decode(hex_s).expect("the fixture's hex decodes");
+            let mut pos = 0;
+            let got = Drisl::decode(&bytes, &mut pos);
+            (got, pos, bytes.len())
+        };
+
+        // A sequence is not refused outright; it is reported as unconsumed.
+        let (got, pos, len) = decode("0000");
+        assert!(got.is_ok(), "the first value of a sequence still decodes");
+        assert!(
+            pos < len,
+            "a CBOR sequence must leave bytes unconsumed for the caller to catch"
+        );
+
+        for (hex_s, note) in [
+            ("a1616100", "a map with a string key"),
+            ("a361610161620262616103", "map keys in canonical order"),
+        ] {
+            let (got, pos, len) = decode(hex_s);
+            assert!(got.is_ok() && pos == len, "{note} was not accepted whole");
+        }
+
+        for (hex_s, note) in [
+            ("a10000", "a map with an int key"),
+            ("a2616201616100", "map keys out of canonical order"),
+            ("a2616100616101", "duplicate map keys"),
+        ] {
+            let (got, _, _) = decode(hex_s);
+            assert!(got.is_err(), "{note} was accepted");
+        }
+    }
+
     /// An integer that will not fit an i64 is refused, not wrapped.
     ///
     /// `Drisl::Int` is an `i64` and the decoder reached it with `as i64`, a
