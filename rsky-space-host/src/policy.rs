@@ -355,6 +355,55 @@ mod tests {
         assert!(open.permits_client(Some("https://anything.example")));
     }
 
+    /// An empty `allowedApps` admits nobody; absent means unrestricted.
+    ///
+    /// Rudy's review flagged this semantic on the adapter that converts a
+    /// policy for simplespace clients, and that conversion has a test. The
+    /// decision itself does not, and the two are a layer apart: this is the
+    /// one that actually refuses a client.
+    ///
+    /// The distinction is easy to get backwards, because an empty list
+    /// reads like "no restrictions" in most settings and means the opposite
+    /// here. `permits_client` relies on `[].iter().any(..)` being false,
+    /// which is correct and silent -- someone rewriting the arm to treat an
+    /// empty list as unrestricted would open every app-gated space, and the
+    /// adapter's test would still pass because it checks a different
+    /// conversion.
+    #[tokio::test]
+    async fn an_empty_allowed_apps_list_admits_nobody() {
+        let gated = |allowed: Vec<String>| Policy::Memberspace {
+            public_read: true,
+            public_write: false,
+            allowed_apps: Some(allowed),
+            publish_policy: false,
+            publish_members: false,
+            members: Arc::new(InMemoryMembership::new(Vec::<String>::new())),
+        };
+
+        // Empty: no client, attested or not, is admitted.
+        let none_allowed = gated(vec![]);
+        assert!(!none_allowed.permits_client(Some("https://client.example")));
+        assert!(!none_allowed.permits_client(None));
+
+        // Non-empty: the listed client only.
+        let one_allowed = gated(vec!["https://client.example".to_string()]);
+        assert!(one_allowed.permits_client(Some("https://client.example")));
+        assert!(!one_allowed.permits_client(Some("https://other.example")));
+        assert!(!one_allowed.permits_client(None));
+
+        // Absent is the opposite of empty, which is the whole point.
+        let unrestricted = Policy::Memberspace {
+            public_read: true,
+            public_write: false,
+            allowed_apps: None,
+            publish_policy: false,
+            publish_members: false,
+            members: Arc::new(InMemoryMembership::new(Vec::<String>::new())),
+        };
+        assert!(unrestricted.permits_client(Some("https://anything.example")));
+        assert!(unrestricted.permits_client(None));
+    }
+
     /// A managed space is not asked about a request carrying no token.
     ///
     /// `authorizes` takes `user_did: Option<&str>` because a read may arrive
