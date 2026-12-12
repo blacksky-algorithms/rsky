@@ -877,6 +877,30 @@ async fn a_space_host_route_will_not_take_its_audience_from_the_query() {
         );
     }
 
+    // registerNotify too, which the 12-07 review named beside the three GETs
+    // above and which this test did not reach. It is a POST carrying a body,
+    // so it exercises the same rule on a different shape of request: the
+    // guard asks whether the route's own definition declares `<repo>`, not
+    // what the query happens to carry, and that is independent of method.
+    let response = s
+        .client
+        .post(format!(
+            "/xrpc/com.atproto.space.registerNotify?repo={MEMBER_DID}"
+        ))
+        .header(ContentType::JSON)
+        .header(Header::new("authorization", captured[0].1.clone()))
+        .header(Header::new("atproto-space-audience", captured[1].1.clone()))
+        .header(Header::new("signature-input", captured[2].1.clone()))
+        .header(Header::new("signature", captured[3].1.clone()))
+        .body(json!({"space": s.space, "endpoint": "https://syncer.example.invalid"}).to_string())
+        .dispatch()
+        .await;
+    assert_ne!(
+        response.status(),
+        Status::Ok,
+        "registerNotify accepted a signature audienced to {MEMBER_DID}"
+    );
+
     // The same routes still work when signed for the authority.
     let path = format!("/xrpc/com.atproto.space.listRepos?space={}", s.space);
     let (status, body) = get_with_headers(
