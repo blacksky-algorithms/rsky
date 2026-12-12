@@ -337,8 +337,25 @@ impl Drisl {
             Ok(slice)
         };
         Ok(match major {
-            0 => Drisl::Int(len(pos)? as i64),
-            1 => Drisl::Int(-1 - len(pos)? as i64),
+            // Both integer majors carry a 64-bit magnitude, and `Drisl::Int`
+            // is an i64, so half of each range has nowhere to land. `as i64`
+            // wrapped it: u64::MAX arrived as -1 and re-encoded to one byte.
+            // Refusing keeps a misread value from being given a cid.
+            0 => Drisl::Int(
+                i64::try_from(len(pos)?).map_err(|_| err("drisl integer is out of range"))?,
+            ),
+            1 => {
+                let magnitude = len(pos)?;
+                // -1 - magnitude, which reaches i64::MIN exactly when
+                // magnitude is i64::MAX, and nothing beyond it.
+                let magnitude =
+                    i64::try_from(magnitude).map_err(|_| err("drisl integer is out of range"))?;
+                Drisl::Int(
+                    (-1i64)
+                        .checked_sub(magnitude)
+                        .ok_or_else(|| err("drisl integer is out of range"))?,
+                )
+            }
             2 => Drisl::Bytes(take(len(pos)?, pos)?.to_vec()),
             3 => {
                 let raw = take(len(pos)?, pos)?;
@@ -902,7 +919,6 @@ mod tests {
     /// integer beyond `i64`, and a loud refusal is better than a quiet
     /// wrong answer. Widening `Drisl::Int` would be the other repair and a
     /// much larger change.
-    #[ignore = "bug: an out-of-range integer wraps instead of being refused"]
     #[test]
     fn an_integer_too_large_for_i64_is_refused() {
         for (hex_s, note) in [
