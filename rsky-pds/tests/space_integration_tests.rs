@@ -7783,3 +7783,72 @@ async fn an_expired_credential_is_refused_despite_a_good_signature() {
         "an expired credential was accepted: {body}"
     );
 }
+
+/// Changing a space's policy type discards the state that belonged to it.
+///
+/// `policy.type-change-discards-state`, catalogued as a `should` and not run
+/// against us: "Switching memberspace to managedspace and back leaves an
+/// empty member list."
+///
+/// A member list belongs to the memberspace policy. While the space is
+/// managed, the managing app decides who may read, and the old list means
+/// nothing; keeping it would leave a space whose members are whoever was
+/// enrolled before the switch, invisible until someone switched back. The
+/// list is cleared on the way out, not on the way back, so the round trip is
+/// what shows it: a space that returns to memberspace starts empty.
+#[tokio::test]
+async fn a_policy_type_change_discards_the_member_list() {
+    let s = setup().await;
+    let members = || async {
+        let (status, body) = get_json(
+            &s.client,
+            &format!(
+                "/xrpc/com.atproto.memberspace.listMembers?space={}",
+                s.space
+            ),
+            &s.author_token,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        body["members"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| m["did"].as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+
+    // setup() enrols a member, so there is state to lose.
+    assert!(
+        members().await.contains(&MEMBER_DID.to_string()),
+        "the member setup enrolled is missing, so this test would pass vacuously"
+    );
+
+    let update = |policy: Value| {
+        let (client, token, space) = (&s.client, &s.author_token, &s.space);
+        async move {
+            let (status, body) = post_json(
+                client,
+                "/xrpc/com.atproto.space.updateSpace",
+                token,
+                json!({"space": space, "policy": policy}),
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "{body}");
+        }
+    };
+
+    update(json!({
+        "$type": "com.atproto.managedspace.policy",
+        "managingApp": "did:plc:someapp#managing_app",
+    }))
+    .await;
+    update(json!({"$type": "com.atproto.memberspace.policy"})).await;
+
+    assert!(
+        members().await.is_empty(),
+        "the member list survived a round trip through another policy type"
+    );
+}
