@@ -95,6 +95,7 @@ subtle = "2.6.1"
 
 
 [dev-dependencies]
+rsky-daemon = { path = "../rsky-daemon", default-features = false }
 tempfile = "3.10"
 # A syncer endpoint for the space registration tests.
 wiremock = "0.6"

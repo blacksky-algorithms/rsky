@@ -1,46 +1,58 @@
 [package]
 name = "rsky-daemon"
-version = "0.4.4"
+version = "0.5.0"
 authors = ["Rudy Fraser <him@rudyfraser.com>"]
-description = "atproto permissioned-data syncer daemon: pulls, verifies, and indexes permissioned repos from members' PDSes"
+description = "atproto 0016-beta permissioned-data syncer library and CLI"
 edition = "2021"
 publish = false
 license = "Apache-2.0"
 
+[features]
+default = ["sqlite", "server"]
+sqlite = ["dep:rusqlite"]
+server = ["dep:axum", "dep:clap", "dep:tracing-subscriber"]
+
 [[bin]]
 name = "rsky-daemon"
 path = "src/main.rs"
+required-features = ["server"]
 
 [dependencies]
 rsky-space = { path = "../rsky-space", version = "0.6.0" }
-rsky-oauth = { path = "../rsky-oauth", version = "2.2.0" }
-rand = { workspace = true }
 rsky-lexicon = { workspace = true }
 rsky-common = { workspace = true }
 rsky-crypto = { workspace = true }
 rsky-identity = { workspace = true }
 rsky-syntax = { workspace = true }
+lexicon_cid = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_bytes = { workspace = true }
-rusqlite = { workspace = true }
 thiserror = "1.0"
 async-trait = "0.1"
+bytes = "1"
+url = "2.5"
+hmac = "0.12"
+subtle = "2"
 hex = "0.4"
-tokio = { workspace = true }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-clap = { version = "4", features = ["derive", "env"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
-chrono = { version = "0.4", features = ["serde"] }
-axum = "0.7"
 base64 = "0.22"
 sha2 = { workspace = true }
+rand = { workspace = true }
+p256 = { version = "0.13.2", features = ["ecdsa"] }
+chrono = { version = "0.4", features = ["serde"] }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+
+rusqlite = { workspace = true, optional = true }
+axum = { version = "0.7", optional = true }
+clap = { version = "4", features = ["derive", "env"], optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optional = true }
 
 [dev-dependencies]
 secp256k1 = { workspace = true }
+axum = "0.7"
 tokio = { workspace = true, features = ["test-util"] }
-lexicon_cid = { workspace = true }
 wiremock = "=0.6.3"
 tower = { version = "0.4", features = ["util"] }
 tempfile = "3"
