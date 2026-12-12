@@ -8030,4 +8030,25 @@ async fn a_record_is_capped_where_the_reference_caps_it() {
         Status::Ok,
         "a record over the reference's limit was accepted: {body}"
     );
+
+    // applyWrites too. The reference's 0.6.5 changelog names it beside the
+    // other two -- "createRecord, putRecord and applyWrites" -- and it is the
+    // one of the three that carries records in a batch, so a cap that lived in
+    // either route handler rather than in the shared record path would miss it.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.applyWrites",
+        &s.author_token,
+        json!({
+            "space": s.space, "repo": AUTHOR_DID,
+            "writes": [{"action": "create", "collection": COLLECTION,
+                        "rkey": "3kbatchcap", "value": {"text": "x".repeat(1_010_000)}}]
+        }),
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "applyWrites took a record over the reference's limit: {body}"
+    );
 }
