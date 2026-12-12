@@ -882,6 +882,61 @@ mod tests {
         }
     }
 
+    /// An integer that will not fit an i64 is refused, not wrapped.
+    ///
+    /// `Drisl::Int` is an `i64` and the decoder reached it with `as i64`, a
+    /// cast that wraps silently. CBOR's major types 0 and 1 both carry a
+    /// 64-bit magnitude, so half of each type's range has no `i64` to land
+    /// in: `1bffffffffffffffff` is 18446744073709551615 and arrived as
+    /// `-1`, re-encoding to the single byte `20`.
+    ///
+    /// Worse than the two non-minimal-head bugs, which re-spelled a value
+    /// while preserving it. This one changes the value, so a record is
+    /// misread, re-encoded to different bytes, and given a different cid --
+    /// all without an error anywhere.
+    ///
+    /// Refusing is the conservative repair. The reference preserves these
+    /// instead, decoding with cborg's `allowBigInt: true`, so an archive
+    /// carrying one would be read there and refused here. That is a
+    /// divergence worth taking: atproto's data model has no use for an
+    /// integer beyond `i64`, and a loud refusal is better than a quiet
+    /// wrong answer. Widening `Drisl::Int` would be the other repair and a
+    /// much larger change.
+    #[ignore = "bug: an out-of-range integer wraps instead of being refused"]
+    #[test]
+    fn an_integer_too_large_for_i64_is_refused() {
+        for (hex_s, note) in [
+            ("1b8000000000000000", "2^63, one past i64::MAX"),
+            ("1bffffffffffffffff", "u64::MAX"),
+            ("3b8000000000000000", "major 1 past what i64 holds"),
+            ("3bffffffffffffffff", "major 1 at u64::MAX"),
+        ] {
+            let bytes = hex::decode(hex_s).expect("the hex decodes");
+            let mut pos = 0;
+            assert!(
+                Drisl::decode(&bytes, &mut pos).is_err(),
+                "{note} was accepted; it cannot be represented and wraps"
+            );
+        }
+
+        // The edges that do fit are still accepted, and still round-trip, so
+        // the check refuses what overflows rather than what is merely large.
+        for (hex_s, note) in [
+            ("1b7fffffffffffffff", "i64::MAX"),
+            ("3b7ffffffffffffffe", "near i64::MIN"),
+        ] {
+            let bytes = hex::decode(hex_s).expect("the hex decodes");
+            let mut pos = 0;
+            let value = Drisl::decode(&bytes, &mut pos)
+                .unwrap_or_else(|e| panic!("{note} was refused: {e}"));
+            assert_eq!(
+                hex::encode(value.encode_to_vec()),
+                hex_s,
+                "{note} did not round-trip"
+            );
+        }
+    }
+
     /// A head wider than the value needs is refused.
     ///
     /// From `hyphacoop/dasl-testing`'s `short_form.json`, where every one of
