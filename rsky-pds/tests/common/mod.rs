@@ -473,6 +473,16 @@ impl Fixture {
 }
 
 #[allow(dead_code)]
+/// Homes for rsky's own journals, one per client, kept for the life of the
+/// process so each directory outlives the client built over it.
+///
+/// They are deliberately not in the fixture. `rsky/` does not ship with it:
+/// the journals are created and migrated on first open, so two tests
+/// starting at once raced to create the same files and one lost with
+/// SQLITE_BUSY. They are rsky's own state, not the reference PDS's, and
+/// nothing in these tests reads them across clients.
+static JOURNAL_DIRS: Mutex<Vec<TempDir>> = Mutex::new(Vec::new());
+
 static FIXTURE: std::sync::OnceLock<(TempDir, Fixture)> = std::sync::OnceLock::new();
 
 #[allow(dead_code)]
@@ -605,22 +615,38 @@ pub async fn get_client_with_fixture() -> (&'static Fixture, Client) {
     let fixture = fixture();
     init_env();
     let path = |name: &str| fixture.data(name).to_str().unwrap().to_owned();
+    // The reference PDS's own files stay shared and read-only; rsky's
+    // journals get a private directory per client. Sharing those was the
+    // cause of the "database is locked" startup failures.
+    let journals = TempDir::new().expect("a directory for rsky's journals");
+    let journal = |name: &str| {
+        journals
+            .path()
+            .join(name)
+            .to_str()
+            .expect("a utf-8 temp path")
+            .to_owned()
+    };
     let rocket_cfg = RocketConfig {
         service_db: Some(ServiceDbConfig {
             account_db_location: path("account.sqlite"),
             sequencer_db_location: path("sequencer.sqlite"),
             did_cache_db_location: path("did_cache.sqlite"),
-            lifecycle_db_location: path("rsky/lifecycle.sqlite"),
-            lock_dir: path("rsky/locks"),
-            blob_attempts_db_location: path("rsky/blob-attempts.sqlite"),
-            blob_generations_db_location: path("rsky/blob-generations.sqlite"),
-            repair_db_location: path("rsky/repair.sqlite"),
+            lifecycle_db_location: journal("lifecycle.sqlite"),
+            lock_dir: journal("locks"),
+            blob_attempts_db_location: journal("blob-attempts.sqlite"),
+            blob_generations_db_location: journal("blob-generations.sqlite"),
+            repair_db_location: journal("repair.sqlite"),
         }),
         actor_store_directory: Some(path("actors")),
     };
     let client = Client::untracked(build_rocket(Some(rocket_cfg)).await)
         .await
         .expect("Valid Rocket instance");
+    JOURNAL_DIRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(journals);
     (fixture, client)
 }
 
