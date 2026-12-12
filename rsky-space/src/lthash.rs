@@ -152,6 +152,41 @@ mod tests {
         assert_eq!(restored.hash(), lt.hash());
     }
 
+    /// The empty set digests to the value the spec publishes.
+    ///
+    /// `lifecycle.clear-records-empty-digest`, a `must` the conformance
+    /// suite catalogues and does not run against us: after `clearRecords`,
+    /// `getLatestCommit`'s `data` is
+    /// `e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad`.
+    ///
+    /// This is a second cross-implementation anchor beside the known-set
+    /// vector below, and the one a repo reaches most often: every cleared
+    /// repo, and every repo that has never been written, carries exactly
+    /// this digest. If ours differed, two hosts would disagree about every
+    /// empty repo in the network -- the most common state there is -- and
+    /// the disagreement would look like a sync fault rather than a hash
+    /// mismatch.
+    ///
+    /// `empty_state_is_all_zeroes` pins the state; this pins what that state
+    /// hashes to, which is the value that actually travels.
+    #[test]
+    fn the_empty_set_digests_to_the_published_constant() {
+        assert_eq!(
+            hex::encode(LtHash::new().hash()),
+            "e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad"
+        );
+
+        // And a set emptied by removal reaches the same value, which is what
+        // makes a cleared repo indistinguishable from one never written.
+        let mut cleared = LtHash::new();
+        cleared.add(&element("c", "r", "cid"));
+        cleared.remove(&element("c", "r", "cid"));
+        assert_eq!(
+            hex::encode(cleared.hash()),
+            "e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad"
+        );
+    }
+
     /// Adding the same element twice does not cancel it out.
     ///
     /// `lthash.test.ts`, "is a multiset: adding an element twice does not
