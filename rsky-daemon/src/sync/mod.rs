@@ -18,6 +18,7 @@ use rsky_lexicon::com::atproto::space::{
 };
 use std::sync::Arc;
 use tokio::sync::{Mutex, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 pub use notify::confirm_registration;
 
@@ -69,6 +70,7 @@ pub struct SpaceSyncer<S: SpaceStore> {
     pub(crate) resources: SyncerResources,
     pub(crate) credential: Mutex<Option<SpaceCredential>>,
     auth_lock: Mutex<()>,
+    deleted: CancellationToken,
 }
 
 impl<S: SpaceStore> SpaceSyncer<S> {
@@ -85,7 +87,22 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             resources,
             credential: Mutex::new(None),
             auth_lock: Mutex::new(()),
+            deleted: CancellationToken::new(),
         }
+    }
+
+    /// Token cancelled as soon as confirmed `SpaceDeleted` purges local state
+    /// (whether triggered by `authorize`, `sweep`, or inbound `notifySpaceUpdate`).
+    #[must_use]
+    pub fn deleted_token(&self) -> CancellationToken {
+        self.deleted.clone()
+    }
+
+    pub(crate) async fn mark_deleted_and_purge(&self) -> Result<(), DaemonError> {
+        *self.credential.lock().await = None;
+        self.store.purge_space().await?;
+        self.deleted.cancel();
+        Ok(())
     }
 
     pub fn config(&self) -> &SpaceSyncerConfig {
@@ -184,8 +201,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
         {
             Ok(res) => res,
             Err(DaemonError::SpaceDeleted) => {
-                *self.credential.lock().await = None;
-                self.store.purge_space().await?;
+                self.mark_deleted_and_purge().await?;
                 return Err(DaemonError::SpaceDeleted);
             }
             Err(e) => return Err(e),

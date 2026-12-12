@@ -2,14 +2,20 @@
 
 pub mod auth;
 pub mod client;
+pub mod driver;
 pub mod error;
 pub mod identity;
 pub mod metrics;
+#[cfg(feature = "server")]
+pub mod server;
 pub mod store;
 pub mod sync;
 pub mod types;
 
 pub use auth::{NoopAuthProvider, SyncAssertions, SyncAuthProvider};
+pub use driver::{
+    DriverConfig, DriverStopReason, FailureAction, FailurePolicy, FailureState, SpaceDriver,
+};
 pub use error::{DaemonError, ErrorDisposition};
 pub use identity::{IdentityResolver, ResolvedIdentity, RskyIdentityResolver};
 pub use metrics::{NoopMetrics, SyncMetrics};

@@ -49,8 +49,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
                     .await?
             }
             Err(DaemonError::SpaceDeleted) => {
-                *self.credential.lock().await = None;
-                self.store.purge_space().await?;
+                self.mark_deleted_and_purge().await?;
                 return Err(DaemonError::SpaceDeleted);
             }
             Err(e) => return Err(e),
