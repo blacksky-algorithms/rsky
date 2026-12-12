@@ -351,8 +351,9 @@ impl SafeClient {
                 }
             }
             url::Host::Domain(name) => {
-                let loopback_name = name.eq_ignore_ascii_case("localhost")
-                    || name.to_ascii_lowercase().ends_with(".localhost");
+                let host = name.trim_end_matches('.');
+                let loopback_name = host.eq_ignore_ascii_case("localhost")
+                    || host.to_ascii_lowercase().ends_with(".localhost");
                 if loopback_name && !self.policy.allow_loopback {
                     return Err(refuse("loopback name"));
                 }
@@ -402,6 +403,18 @@ impl SafeClient {
                 .map_err(|_| FetchError::InvalidUrl(location.to_owned()))?;
             hops += 1;
         }
+    }
+
+    /// Sends an arbitrary `reqwest::Request` after checking its URL against the
+    /// policy. Redirects are not followed, and DNS resolution is filtered by
+    /// the policy's `SafeResolver`.
+    pub async fn send(&self, req: reqwest::Request) -> Result<Response, FetchError> {
+        let url = req.url().clone();
+        self.check(&url)?;
+        self.client
+            .execute(req)
+            .await
+            .map_err(|err| classify(err, &url))
     }
 
     /// Reads a body up to `limit` bytes.
@@ -817,5 +830,53 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, FetchError::Transport(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn send_checks_url_and_executes_custom_requests() {
+        let public = SafeClient::new(NetworkPolicy::PUBLIC, Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            public.checked("https://localhost./").unwrap_err(),
+            FetchError::Refused { .. }
+        ));
+        let req = public
+            .transport()
+            .post("http://127.0.0.1:8080/xrpc/test")
+            .build()
+            .unwrap();
+        assert!(matches!(
+            public.send(req).await.unwrap_err(),
+            FetchError::Refused { .. }
+        ));
+
+        let server = Listener::serve(200, "", "accepted").await;
+        let lookup = TableLookup::new(&[
+            ("allowed.test", vec![vec![v4(127, 0, 0, 1)]]),
+            ("private.test", vec![vec![v4(10, 0, 0, 1)]]),
+        ]);
+        let client =
+            SafeClient::with_lookup(LOOPBACK_ONLY, Duration::from_secs(5), lookup).unwrap();
+
+        let ok_req = client
+            .transport()
+            .post(format!("http://allowed.test:{}/xrpc/test", server.port))
+            .header("x-custom", "1")
+            .body("hello")
+            .build()
+            .unwrap();
+        let response = client.send(ok_req).await.unwrap();
+        let (status, body) = SafeClient::read_bounded(response, 64).await.unwrap();
+        assert_eq!(status.as_u16(), 200);
+        assert_eq!(body, b"accepted");
+
+        let blocked_req = client
+            .transport()
+            .get(format!("http://private.test:{}/", server.port))
+            .build()
+            .unwrap();
+        assert!(matches!(
+            client.send(blocked_req).await.unwrap_err(),
+            FetchError::Refused { .. }
+        ));
     }
 }

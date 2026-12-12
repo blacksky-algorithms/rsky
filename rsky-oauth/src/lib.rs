@@ -29,7 +29,8 @@ pub mod types;
 
 pub use client::{Client, ClientManager, ClientMetadataFetcher, ParRequest};
 pub use client_assertion::{
-    generate_key, generate_pkce, jwk_thumbprint, mint_client_assertion, mint_dpop_proof,
+    generate_key, generate_pkce, jwk_thumbprint, mint_client_assertion, mint_client_attestation,
+    mint_dpop_proof, CLIENT_ATTESTATION_TYP,
 };
 pub use device::{
     generate_device_id, generate_session_id, AUTHENTICATION_MAX_AGE, DEVICE_TOUCH_INTERVAL,

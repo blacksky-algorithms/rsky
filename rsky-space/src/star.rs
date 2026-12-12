@@ -16,8 +16,34 @@
 //! long, so `0x00` and `0x01` there can only be the beta's markers.
 
 use crate::error::SpaceError;
+use crate::lthash::{element as lthash_element, LtHash};
+use base64::alphabet;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD_NO_PAD};
+use base64::engine::DecodePaddingMode;
+use base64::Engine;
 use lexicon_cid::Cid;
 use serde_json::Value;
+
+const BASE64_PADDING_OPTIONAL: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
+/// DAG-CBOR multicodec code for record CIDs.
+const DAG_CBOR_CODEC: u64 = 0x71;
+
+/// Parse a canonical ATProto CID string, refusing `/ipfs/` path prefixes and
+/// trailing garbage bytes that `cid::Cid::try_from(&str)` would otherwise accept.
+fn parse_cid_str(s: &str) -> Result<Cid, SpaceError> {
+    if s.contains('/') {
+        return Err(err("cid must not contain path separators"));
+    }
+    let cid = Cid::try_from(s).map_err(|_| err("invalid cid"))?;
+    if cid.to_string() != s {
+        return Err(err("cid is not canonically encoded"));
+    }
+    Ok(cid)
+}
 
 /// DAG-CBOR's tag for a CID link.
 const CID_TAG: u64 = 42;
@@ -112,8 +138,13 @@ pub enum Drisl {
 }
 
 impl Drisl {
-    /// JSON carries no byte strings, so `Bytes` only enters via decoding.
+    /// Convert an ATProto JSON value (recognizing `{"$link": cid}` and
+    /// `{"$bytes": base64}`) into canonical DRISL.
     pub fn from_json(value: &Value) -> Result<Self, SpaceError> {
+        Self::from_json_at(value, 0)
+    }
+
+    fn from_json_at(value: &Value, depth: usize) -> Result<Self, SpaceError> {
         Ok(match value {
             Value::Null => Drisl::Null,
             Value::Bool(b) => Drisl::Bool(*b),
@@ -122,41 +153,61 @@ impl Drisl {
                     .ok_or_else(|| err("non-integer numbers are not drisl"))?,
             ),
             Value::String(s) => Drisl::Str(s.clone()),
-            Value::Array(items) => Drisl::Array(
-                items
-                    .iter()
-                    .map(Drisl::from_json)
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-            // The data model's JSON form for a link, so that a record read
-            // back out of JSON keeps its links as links rather than as a map
-            // with a `$link` key, which would encode to different bytes.
-            Value::Object(map) if map.len() == 1 => match map.get("$link") {
-                Some(Value::String(cid)) => {
-                    Drisl::Link(Cid::try_from(cid.as_str()).map_err(|_| err("$link is not a cid"))?)
+            Value::Array(items) => {
+                if depth >= MAX_DRISL_DEPTH {
+                    return Err(err("drisl nested too deeply"));
                 }
-                _ => Drisl::Map(
-                    map.iter()
-                        .map(|(k, v)| Drisl::from_json(v).map(|d| (k.clone(), d)))
+                Drisl::Array(
+                    items
+                        .iter()
+                        .map(|item| Drisl::from_json_at(item, depth + 1))
                         .collect::<Result<Vec<_>, _>>()?,
-                ),
-            },
-            Value::Object(map) => Drisl::Map(
-                map.iter()
-                    .map(|(k, v)| Drisl::from_json(v).map(|d| (k.clone(), d)))
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
+                )
+            }
+            // The data model's JSON forms for a link (`{"$link": "..."}`) and
+            // byte string (`{"$bytes": "..."}`), so records round-trip between
+            // ATProto JSON and canonical DAG-CBOR without changing CIDs.
+            Value::Object(map) => {
+                if map.len() == 1 {
+                    if let Some(Value::String(cid)) = map.get("$link") {
+                        return Ok(Drisl::Link(
+                            parse_cid_str(cid).map_err(|_| err("$link is not a cid"))?,
+                        ));
+                    }
+                    if let Some(Value::String(b64)) = map.get("$bytes") {
+                        return Ok(Drisl::Bytes(
+                            BASE64_PADDING_OPTIONAL
+                                .decode(b64)
+                                .map_err(|_| err("$bytes is not valid base64"))?,
+                        ));
+                    }
+                }
+                if depth >= MAX_DRISL_DEPTH {
+                    return Err(err("drisl nested too deeply"));
+                }
+                Drisl::Map(
+                    map.iter()
+                        .map(|(k, v)| Drisl::from_json_at(v, depth + 1).map(|d| (k.clone(), d)))
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            }
         })
     }
 
-    /// Lossy view back as JSON; byte strings become arrays of integers, which
-    /// only ever matters for tests and logging.
+    /// Convert to ATProto JSON (`{"$link": cid}` for links, `{"$bytes": base64}` for bytes).
     pub fn to_json(&self) -> Value {
         match self {
             Drisl::Null => Value::Null,
             Drisl::Bool(b) => Value::Bool(*b),
             Drisl::Int(i) => Value::Number((*i).into()),
-            Drisl::Bytes(b) => Value::Array(b.iter().map(|b| Value::Number((*b).into())).collect()),
+            Drisl::Bytes(b) => {
+                let mut map = serde_json::Map::new();
+                map.insert(
+                    "$bytes".to_string(),
+                    Value::String(STANDARD_NO_PAD.encode(b)),
+                );
+                Value::Object(map)
+            }
             Drisl::Str(s) => Value::String(s.clone()),
             Drisl::Array(items) => Value::Array(items.iter().map(Drisl::to_json).collect()),
             Drisl::Map(entries) => Value::Object(
@@ -165,8 +216,6 @@ impl Drisl {
                     .map(|(k, v)| (k.clone(), v.to_json()))
                     .collect(),
             ),
-            // The data model's JSON form for a link, which is what
-            // `blob_refs_in_record` reads a blob's `ref` from.
             Drisl::Link(cid) => {
                 let mut map = serde_json::Map::new();
                 map.insert("$link".to_string(), Value::String(cid.to_string()));
@@ -272,6 +321,16 @@ impl Drisl {
         Drisl::decode_at(bytes, pos, 0)
     }
 
+    /// Decode a complete DRISL item from `bytes`, rejecting trailing bytes.
+    pub fn decode_exact(bytes: &[u8]) -> Result<Drisl, SpaceError> {
+        let mut pos = 0usize;
+        let value = Drisl::decode(bytes, &mut pos)?;
+        if pos != bytes.len() {
+            return Err(err("trailing bytes in drisl value"));
+        }
+        Ok(value)
+    }
+
     fn decode_at(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Drisl, SpaceError> {
         let initial = *bytes.get(*pos).ok_or_else(|| err("truncated drisl"))?;
         *pos += 1;
@@ -370,7 +429,10 @@ impl Drisl {
                     return Err(err("drisl nested too deeply"));
                 }
                 let n = len(pos)?;
-                let mut items = Vec::with_capacity(n.min(1 << 20) as usize);
+                let cap = usize::try_from(n)
+                    .unwrap_or(usize::MAX)
+                    .min(bytes.len().saturating_sub(*pos));
+                let mut items = Vec::with_capacity(cap);
                 for _ in 0..n {
                     items.push(Drisl::decode_at(bytes, pos, depth + 1)?);
                 }
@@ -381,7 +443,10 @@ impl Drisl {
                     return Err(err("drisl nested too deeply"));
                 }
                 let n = len(pos)?;
-                let mut entries: Vec<(String, Drisl)> = Vec::with_capacity(n.min(1 << 20) as usize);
+                let cap = usize::try_from(n)
+                    .unwrap_or(usize::MAX)
+                    .min(bytes.len().saturating_sub(*pos));
+                let mut entries: Vec<(String, Drisl)> = Vec::with_capacity(cap);
                 for _ in 0..n {
                     let key = match Drisl::decode_at(bytes, pos, depth + 1)? {
                         Drisl::Str(s) => s,
@@ -425,14 +490,10 @@ impl Drisl {
                         24 => {
                             let b = *bytes.get(at).ok_or_else(|| err("truncated drisl"))?;
                             at += 1;
+                            if b < 24 {
+                                return Err(err("a cid link's length is not canonical"));
+                            }
                             b as u64
-                        }
-                        25 => {
-                            let b = bytes
-                                .get(at..at + 2)
-                                .ok_or_else(|| err("truncated drisl"))?;
-                            at += 2;
-                            u16::from_be_bytes(b.try_into().unwrap()) as u64
                         }
                         _ => return Err(err("a cid link's length is not canonical")),
                     };
@@ -441,9 +502,14 @@ impl Drisl {
                 };
                 let raw = take(n, pos)?;
                 match raw.split_first() {
-                    Some((0x00, cid)) => Drisl::Link(
-                        Cid::try_from(cid).map_err(|_| err("a cid link holds an invalid cid"))?,
-                    ),
+                    Some((0x00, cid)) => {
+                        let parsed = Cid::try_from(cid)
+                            .map_err(|_| err("a cid link holds an invalid cid"))?;
+                        if parsed.encoded_len() != cid.len() {
+                            return Err(err("a cid link has trailing bytes"));
+                        }
+                        Drisl::Link(parsed)
+                    }
                     _ => return Err(err("a cid link must start with the identity prefix")),
                 }
             }
@@ -560,6 +626,16 @@ pub fn space_meta_section(key: &str) -> u8 {
 /// non-text metadata, duplicate or out-of-order key, an item over the archive
 /// limits, a framed archive without its end byte, or bytes after it.
 pub fn decode_star(bytes: &[u8]) -> Result<StarArchive, SpaceError> {
+    decode_star_inner(bytes, false)
+}
+
+/// Parse a strictly framed 0016-beta STAR archive (`0x01` before each pair,
+/// `0x00` end byte). Unframed alpha archives are rejected.
+pub fn decode_star_framed(bytes: &[u8]) -> Result<StarArchive, SpaceError> {
+    decode_star_inner(bytes, true)
+}
+
+fn decode_star_inner(bytes: &[u8], require_framed: bool) -> Result<StarArchive, SpaceError> {
     if bytes.len() < 4 || bytes[..4] != STAR_MAGIC {
         return Err(err("bad star magic"));
     }
@@ -600,6 +676,9 @@ pub fn decode_star(bytes: &[u8]) -> Result<StarArchive, SpaceError> {
             .and_then(Drisl::as_str)
             .is_some_and(|space| space.starts_with(crate::space_id::SPACE_URI_PREFIX));
     let framed = matches!(bytes.get(pos), Some(&PAIR_MARKER) | Some(&END_MARKER));
+    if require_framed && !framed {
+        return Err(err("star archive must be framed"));
+    }
     let mut pairs: Vec<(String, Vec<u8>)> = Vec::new();
     loop {
         if framed {
@@ -650,6 +729,183 @@ pub fn decode_star(bytes: &[u8]) -> Result<StarArchive, SpaceError> {
         pairs.push((key, value));
     }
     Ok(StarArchive { metadata, pairs })
+}
+
+/// Encode an ATProto JSON value to canonical DRISL / DAG-CBOR bytes.
+pub fn json_to_canonical_cbor(value: &Value) -> Result<Vec<u8>, SpaceError> {
+    Ok(Drisl::from_json(value)?.encode_to_vec())
+}
+
+/// Decode canonical DRISL / DAG-CBOR bytes to ATProto JSON, rejecting trailing
+/// bytes.
+pub fn canonical_cbor_to_json(bytes: &[u8]) -> Result<Value, SpaceError> {
+    Ok(Drisl::decode_exact(bytes)?.to_json())
+}
+
+/// One validated record from a 0016-beta `atproto-space-repo` STAR archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedRepoRecord {
+    pub collection: String,
+    pub rkey: String,
+    pub cid: Cid,
+    pub cbor: Vec<u8>,
+}
+
+/// A fully validated 0016-beta `atproto-space-repo` STAR archive: strictly
+/// framed, canonical DRISL records, and verified LtHash commitment matching
+/// metadata `data`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedRepoStar {
+    pub ver: i64,
+    pub repo: String,
+    pub space: String,
+    pub rev: String,
+    pub data: [u8; 32],
+    pub records: Vec<ValidatedRepoRecord>,
+    pub lthash_state: [u8; 2048],
+}
+
+/// Validate a 0016-beta `atproto-space-repo` STAR archive:
+/// - rejects unframed (alpha) archives;
+/// - checks metadata `$type`, `ver`, DID `repo`, 0016-beta `at:space/...` `space`,
+///   TID `rev`, and 32-byte `data`;
+/// - validates every `{collection}/{rkey}` NSID/rkey path and canonical DRISL map value;
+/// - computes each record's DAG-CBOR CID and checks the folded `LtHash`
+///   against metadata `data`.
+///
+/// Callers must additionally verify the HTTP-signature commit MAC on the
+/// response and check that `validated.repo` and `validated.space` match the
+/// requested repo and space.
+pub fn validate_repo_star(bytes: &[u8]) -> Result<ValidatedRepoStar, SpaceError> {
+    let archive = decode_star_framed(bytes)?;
+    let profile = archive.metadata.get("$type").and_then(Drisl::as_str);
+    if profile != Some(PROFILE_SPACE_REPO) {
+        return Err(err("star archive is not atproto-space-repo"));
+    }
+    let ver = archive
+        .metadata
+        .get("ver")
+        .and_then(Drisl::as_int)
+        .ok_or_else(|| err("repo star metadata missing ver"))?;
+    if ver != REPO_COMMIT_VERSION {
+        return Err(err("unsupported repo star commit version"));
+    }
+    let repo = archive
+        .metadata
+        .get("repo")
+        .and_then(Drisl::as_str)
+        .ok_or_else(|| err("repo star metadata missing repo"))?
+        .to_string();
+    rsky_syntax::did::ensure_valid_did(&repo)
+        .map_err(|_| err("repo star metadata repo is not a valid did"))?;
+    let space = archive
+        .metadata
+        .get("space")
+        .and_then(Drisl::as_str)
+        .ok_or_else(|| err("repo star metadata missing space"))?
+        .to_string();
+    if !space.starts_with(crate::space_id::SPACE_URI_PREFIX)
+        || crate::space_id::SpaceId::parse(&space).is_err()
+    {
+        return Err(err(
+            "repo star metadata space is not a valid beta space ref",
+        ));
+    }
+    let rev = archive
+        .metadata
+        .get("rev")
+        .and_then(Drisl::as_str)
+        .ok_or_else(|| err("repo star metadata missing rev"))?
+        .to_string();
+    rsky_syntax::tid::ensure_valid_tid(&rev)
+        .map_err(|_| err("repo star metadata rev is not a valid tid"))?;
+    let data: [u8; 32] = match archive.metadata.get("data") {
+        Some(Drisl::Bytes(b)) => b
+            .as_slice()
+            .try_into()
+            .map_err(|_| err("repo star metadata data must be 32 bytes"))?,
+        _ => return Err(err("repo star metadata missing data")),
+    };
+
+    let mut lthash = LtHash::new();
+    let mut records = Vec::with_capacity(archive.pairs.len());
+    for (key, value) in archive.pairs {
+        let Some((collection, rkey)) = key.split_once('/') else {
+            return Err(err("repo star key must be collection/rkey"));
+        };
+        if rsky_syntax::nsid::ensure_valid_nsid(collection).is_err()
+            || rsky_syntax::record_key::ensure_valid_record_key(rkey).is_err()
+        {
+            return Err(err("repo star key is not a valid collection/rkey"));
+        }
+        let record = Drisl::decode_exact(&value)?;
+        if !matches!(record, Drisl::Map(_)) {
+            return Err(err("repo star record must be a map"));
+        }
+        let cid = crate::car::cid_for_block(DAG_CBOR_CODEC, &value);
+        lthash.add(&lthash_element(collection, rkey, &cid.to_string()));
+        records.push(ValidatedRepoRecord {
+            collection: collection.to_string(),
+            rkey: rkey.to_string(),
+            cid,
+            cbor: value,
+        });
+    }
+
+    if lthash.hash() != data {
+        return Err(SpaceError::IndexHashMismatch);
+    }
+
+    Ok(ValidatedRepoStar {
+        ver,
+        repo,
+        space,
+        rev,
+        data,
+        records,
+        lthash_state: lthash.state_bytes(),
+    })
+}
+
+/// Collect all blob CIDs referenced by a decoded DRISL record, sorted and
+/// deduplicated. Recognizes typed blobs (`{"$type": "blob", "ref": Link}`) and
+/// legacy untyped blobs (`{"cid": "...", "mimeType": "..."}`).
+pub fn extract_blob_cids(value: &Drisl) -> Vec<Cid> {
+    fn walk(value: &Drisl, out: &mut Vec<Cid>) {
+        match value {
+            Drisl::Map(entries) => {
+                let record_type = value.get("$type").and_then(Drisl::as_str);
+                if record_type == Some("blob") {
+                    if let Some(Drisl::Link(cid)) = value.get("ref") {
+                        out.push(*cid);
+                    }
+                } else if value.get("$type").is_none() {
+                    if let (Some(cid_str), Some(_)) = (
+                        value.get("cid").and_then(Drisl::as_str),
+                        value.get("mimeType").and_then(Drisl::as_str),
+                    ) {
+                        if let Ok(cid) = parse_cid_str(cid_str) {
+                            out.push(cid);
+                        }
+                    }
+                }
+                for (_, child) in entries {
+                    walk(child, out);
+                }
+            }
+            Drisl::Array(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(value, &mut out);
+    out.sort_by_key(|a| a.to_bytes());
+    out.dedup();
+    out
 }
 
 #[cfg(test)]
@@ -1024,7 +1280,7 @@ mod tests {
     /// first rather than after.
     #[test]
     fn a_declared_length_over_the_archive_limit_is_refused() {
-        let mut varint = |n: u64, out: &mut Vec<u8>| {
+        let varint = |n: u64, out: &mut Vec<u8>| {
             let mut n = n;
             loop {
                 let byte = (n & 0x7f) as u8;
@@ -1179,7 +1435,7 @@ mod tests {
             .to_string();
         assert!(message.contains("not canonical"), "unexpected: {message}");
 
-        // The 2-byte cid-link width, which is allowed.
+        // A 2-byte cid-link width for a 37-byte CID is non-canonical and must be refused.
         let cid_bytes = {
             let mut v = vec![0x00];
             v.extend([0x01, 0x71, 0x12, 0x20]);
@@ -1191,8 +1447,8 @@ mod tests {
         two_byte.extend(&cid_bytes);
         let mut pos = 0;
         assert!(
-            matches!(Drisl::decode(&two_byte, &mut pos), Ok(Drisl::Link(_))),
-            "a 2-byte cid-link length must be accepted"
+            Drisl::decode(&two_byte, &mut pos).is_err(),
+            "a non-canonical 2-byte cid-link length must be refused"
         );
 
         // A map nested past the depth limit. Arrays already have a test;
@@ -1630,7 +1886,7 @@ mod tests {
         let big_meta = Drisl::Bytes(vec![0; 65_537]);
         let long_key = format!("app.x.post/{}", "k".repeat(4_096));
         let big_value = vec![0u8; 1_048_577];
-        let cases: Vec<(Drisl, Vec<(String, Vec<u8>)>)> = vec![
+        let cases = [
             (big_meta, vec![]),
             (Drisl::Null, vec![(long_key, vec![0xf4])]),
             (Drisl::Null, vec![("app.x.post/3ka".to_string(), big_value)]),
@@ -1646,5 +1902,340 @@ mod tests {
         // At the limits exactly, both forms read.
         let at_limit = vec![("app.x.post/3ka".to_string(), vec![0u8; 1_048_576])];
         decode_star(&encode_star(&meta(), &at_limit)).unwrap();
+    }
+
+    #[test]
+    fn bytes_round_trip_through_atproto_json_and_drisl() {
+        let raw = vec![0u8, 1, 2, 255];
+        let json = serde_json::json!({
+            "$type": "com.example.bin",
+            "payload": {"$bytes": "AAEC/w"},
+            "padded": {"$bytes": "AAEC/w=="},
+            "plain": {"$bytes": 42},
+        });
+        let drisl = Drisl::from_json(&json).unwrap();
+        let cbor = json_to_canonical_cbor(&json).unwrap();
+        assert_eq!(cbor, drisl.encode_to_vec());
+
+        let back = canonical_cbor_to_json(&cbor).unwrap();
+        assert_eq!(back["payload"], serde_json::json!({"$bytes": "AAEC/w"}));
+        assert_eq!(back["padded"], serde_json::json!({"$bytes": "AAEC/w"}));
+        assert_eq!(back["plain"], serde_json::json!({"$bytes": 42}));
+        assert_eq!(
+            Drisl::Bytes(raw).to_json(),
+            serde_json::json!({"$bytes": "AAEC/w"})
+        );
+
+        // Invalid base64 and non-canonical / path-prefixed $link are rejected.
+        assert!(Drisl::from_json(&serde_json::json!({"$bytes": "not!base64"})).is_err());
+        let valid_cid = "bafkreibme22gw2h7y2h7tg2fhqotaqjucnbc24deqo72b6mkl2egezxhvy";
+        assert!(
+            Drisl::from_json(&serde_json::json!({"$link": format!("/ipfs/{valid_cid}")})).is_err()
+        );
+        assert!(Drisl::from_json(&serde_json::json!({"$link": valid_cid.to_uppercase()})).is_err());
+
+        // Non-canonical Tag-42 head widths and trailing bytes inside Tag-42 are rejected.
+        let cid_bytes = Cid::try_from(valid_cid).unwrap().to_bytes();
+        let mut wide_24 = vec![0xd8, 42, 0x58, 5, 0x00, 1, 2, 3, 4];
+        assert!(Drisl::decode_exact(&wide_24).is_err());
+        let mut wide_25 = vec![0xd8, 42, 0x59, 0x00, (cid_bytes.len() + 1) as u8, 0x00];
+        wide_25.extend_from_slice(&cid_bytes);
+        assert!(Drisl::decode_exact(&wide_25).is_err());
+        wide_24.clear();
+        let mut trailing_cid = vec![0xd8, 42, 0x58, (cid_bytes.len() + 2) as u8, 0x00];
+        trailing_cid.extend_from_slice(&cid_bytes);
+        trailing_cid.push(0xde);
+        assert!(Drisl::decode_exact(&trailing_cid).is_err());
+
+        // Trailing bytes rejected by canonical_cbor_to_json.
+        let mut trailing = cbor.clone();
+        trailing.push(0x00);
+        assert!(canonical_cbor_to_json(&trailing).is_err());
+
+        // Nesting depth enforced in from_json for arrays, 1-key maps, and multi-key maps.
+        let mut deep_arr = serde_json::json!(1);
+        for _ in 0..=MAX_DRISL_DEPTH {
+            deep_arr = serde_json::json!([deep_arr]);
+        }
+        assert!(Drisl::from_json(&deep_arr).is_err());
+
+        let mut deep_one_key = serde_json::json!(1);
+        for _ in 0..=MAX_DRISL_DEPTH {
+            deep_one_key = serde_json::json!({"a": deep_one_key});
+        }
+        assert!(Drisl::from_json(&deep_one_key).is_err());
+
+        let mut deep_multi_key = serde_json::json!(1);
+        for _ in 0..=MAX_DRISL_DEPTH {
+            deep_multi_key = serde_json::json!({"a": deep_multi_key, "b": 0});
+        }
+        assert!(Drisl::from_json(&deep_multi_key).is_err());
+    }
+
+    #[test]
+    fn validate_repo_star_accepts_valid_framed_and_rejects_unframed_or_corrupt() {
+        let space = "at:space/did:plc:auth/com.example.f/x";
+        let repo = "did:plc:alice";
+        let rev = "3jzfcijpj2z2a";
+        let rec_a =
+            json_to_canonical_cbor(&serde_json::json!({"$type": "com.example.post", "text": "a"}))
+                .unwrap();
+        let rec_b =
+            json_to_canonical_cbor(&serde_json::json!({"$type": "com.example.post", "text": "b"}))
+                .unwrap();
+        let cid_a = crate::car::cid_for_block(DAG_CBOR_CODEC, &rec_a);
+        let cid_b = crate::car::cid_for_block(DAG_CBOR_CODEC, &rec_b);
+        let mut lthash = LtHash::new();
+        lthash.add(&lthash_element(
+            "com.example.post",
+            "3ka",
+            &cid_a.to_string(),
+        ));
+        lthash.add(&lthash_element(
+            "com.example.post",
+            "3kb",
+            &cid_b.to_string(),
+        ));
+        let data = lthash.hash();
+
+        let pairs = vec![
+            ("com.example.post/3ka".to_string(), rec_a.clone()),
+            ("com.example.post/3kb".to_string(), rec_b.clone()),
+        ];
+
+        // Framed valid archive succeeds.
+        let valid =
+            encode_repo_star(StarFraming::Framed, space, repo, rev, &data, pairs.clone()).unwrap();
+        let validated = validate_repo_star(&valid).unwrap();
+        assert_eq!(validated.ver, 1);
+        assert_eq!(validated.repo, repo);
+        assert_eq!(validated.space, space);
+        assert_eq!(validated.rev, rev);
+        assert_eq!(validated.data, data);
+        assert_eq!(validated.lthash_state, lthash.state_bytes());
+        assert_eq!(validated.records.len(), 2);
+        assert_eq!(validated.records[0].cid, cid_a);
+        assert_eq!(validated.records[1].cid, cid_b);
+
+        // Unframed alpha archive is rejected (both non-empty and empty).
+        let unframed = encode_repo_star(
+            StarFraming::Unframed,
+            space,
+            repo,
+            rev,
+            &data,
+            pairs.clone(),
+        )
+        .unwrap();
+        assert!(validate_repo_star(&unframed).is_err());
+        let empty_unframed = encode_repo_star(
+            StarFraming::Unframed,
+            space,
+            repo,
+            rev,
+            &LtHash::new().hash(),
+            vec![],
+        )
+        .unwrap();
+        assert!(validate_repo_star(&empty_unframed).is_err());
+
+        // Empty framed archive with empty LtHash succeeds.
+        let empty_framed = encode_repo_star(
+            StarFraming::Framed,
+            space,
+            repo,
+            rev,
+            &LtHash::new().hash(),
+            vec![],
+        )
+        .unwrap();
+        assert!(validate_repo_star(&empty_framed)
+            .unwrap()
+            .records
+            .is_empty());
+
+        // Wrong LtHash digest fails with IndexHashMismatch.
+        let bad_hash =
+            encode_repo_star(StarFraming::Framed, space, repo, rev, &[9u8; 32], pairs).unwrap();
+        assert!(matches!(
+            validate_repo_star(&bad_hash),
+            Err(SpaceError::IndexHashMismatch)
+        ));
+
+        // Wrong $type rejected.
+        let wrong_profile = encode_star_as(StarFraming::Framed, &meta(), &[]);
+        assert!(validate_repo_star(&wrong_profile).is_err());
+
+        // Metadata missing / invalid fields rejected.
+        let base_meta = |omit: &str| {
+            let mut entries = vec![
+                (
+                    "$type".to_string(),
+                    Drisl::Str(PROFILE_SPACE_REPO.to_string()),
+                ),
+                ("ver".to_string(), Drisl::Int(1)),
+                ("repo".to_string(), Drisl::Str(repo.to_string())),
+                ("space".to_string(), Drisl::Str(space.to_string())),
+                ("rev".to_string(), Drisl::Str(rev.to_string())),
+                (
+                    "data".to_string(),
+                    Drisl::Bytes(LtHash::new().hash().to_vec()),
+                ),
+            ];
+            entries.retain(|(k, _)| k != omit);
+            Drisl::Map(entries)
+        };
+        for field in ["ver", "repo", "space", "rev", "data"] {
+            let bytes = encode_star_as(StarFraming::Framed, &base_meta(field), &[]);
+            assert!(
+                validate_repo_star(&bytes).is_err(),
+                "missing {field} must fail"
+            );
+        }
+        let bad_ver = Drisl::Map(vec![
+            (
+                "$type".to_string(),
+                Drisl::Str(PROFILE_SPACE_REPO.to_string()),
+            ),
+            ("ver".to_string(), Drisl::Int(2)),
+            ("repo".to_string(), Drisl::Str(repo.to_string())),
+            ("space".to_string(), Drisl::Str(space.to_string())),
+            ("rev".to_string(), Drisl::Str(rev.to_string())),
+            (
+                "data".to_string(),
+                Drisl::Bytes(LtHash::new().hash().to_vec()),
+            ),
+        ]);
+        assert!(validate_repo_star(&encode_star_as(StarFraming::Framed, &bad_ver, &[])).is_err());
+        let short_data = Drisl::Map(vec![
+            (
+                "$type".to_string(),
+                Drisl::Str(PROFILE_SPACE_REPO.to_string()),
+            ),
+            ("ver".to_string(), Drisl::Int(1)),
+            ("repo".to_string(), Drisl::Str(repo.to_string())),
+            ("space".to_string(), Drisl::Str(space.to_string())),
+            ("rev".to_string(), Drisl::Str(rev.to_string())),
+            ("data".to_string(), Drisl::Bytes(vec![0u8; 16])),
+        ]);
+        assert!(
+            validate_repo_star(&encode_star_as(StarFraming::Framed, &short_data, &[])).is_err()
+        );
+
+        // Malformed metadata identifiers (non-DID repo, alpha space URI, non-TID rev) rejected.
+        let bad_repo = encode_repo_star(
+            StarFraming::Framed,
+            space,
+            "not-a-did",
+            rev,
+            &LtHash::new().hash(),
+            vec![],
+        )
+        .unwrap();
+        assert!(validate_repo_star(&bad_repo).is_err());
+        let alpha_space = encode_repo_star(
+            StarFraming::Framed,
+            "at://did:plc:auth/space/com.example.f/x",
+            repo,
+            rev,
+            &LtHash::new().hash(),
+            vec![],
+        )
+        .unwrap();
+        assert!(validate_repo_star(&alpha_space).is_err());
+        let bad_rev = encode_repo_star(
+            StarFraming::Framed,
+            space,
+            repo,
+            "not-a-tid",
+            &LtHash::new().hash(),
+            vec![],
+        )
+        .unwrap();
+        assert!(validate_repo_star(&bad_rev).is_err());
+
+        // Malformed record keys and values rejected.
+        for bad_key in ["noslash", "/rkey", "col/", "col/rk/extra"] {
+            let bytes = encode_repo_star(
+                StarFraming::Framed,
+                space,
+                repo,
+                rev,
+                &data,
+                vec![(bad_key.to_string(), rec_a.clone())],
+            )
+            .unwrap();
+            assert!(
+                validate_repo_star(&bytes).is_err(),
+                "bad key {bad_key} must fail"
+            );
+        }
+        let mut trailing_rec = rec_a.clone();
+        trailing_rec.push(0x00);
+        let trailing_bytes = encode_repo_star(
+            StarFraming::Framed,
+            space,
+            repo,
+            rev,
+            &data,
+            vec![("com.example.post/3ka".to_string(), trailing_rec)],
+        )
+        .unwrap();
+        assert!(validate_repo_star(&trailing_bytes).is_err());
+        let non_map_bytes = encode_repo_star(
+            StarFraming::Framed,
+            space,
+            repo,
+            rev,
+            &data,
+            vec![(
+                "com.example.post/3ka".to_string(),
+                Drisl::Int(7).encode_to_vec(),
+            )],
+        )
+        .unwrap();
+        assert!(validate_repo_star(&non_map_bytes).is_err());
+    }
+
+    #[test]
+    fn extract_blob_cids_finds_typed_and_legacy_blobs_deduped() {
+        let cid1 = "bafkreibme22gw2h7y2h7tg2fhqotaqjucnbc24deqo72b6mkl2egezxhvy";
+        let cid2 = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        let record = Drisl::from_json(&serde_json::json!({
+            "$type": "com.example.post",
+            "images": [
+                {
+                    "$type": "blob",
+                    "ref": {"$link": cid1},
+                    "mimeType": "image/jpeg",
+                    "size": 100
+                },
+                {
+                    "$type": "blob",
+                    "ref": {"$link": cid1},
+                    "mimeType": "image/jpeg",
+                    "size": 100
+                }
+            ],
+            "legacy": {
+                "cid": cid2,
+                "mimeType": "image/png"
+            },
+            "badLegacy": {
+                "cid": "not-a-cid",
+                "mimeType": "image/png"
+            },
+            "notABlob": {
+                "$type": "other",
+                "ref": {"$link": cid2},
+                "cid": cid2,
+                "mimeType": "image/png"
+            }
+        }))
+        .unwrap();
+        let cids = extract_blob_cids(&record);
+        let mut expected = vec![Cid::try_from(cid1).unwrap(), Cid::try_from(cid2).unwrap()];
+        expected.sort_by_key(|a| a.to_bytes());
+        assert_eq!(cids, expected);
     }
 }

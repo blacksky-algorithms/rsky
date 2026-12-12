@@ -12,8 +12,8 @@ name = "rsky-daemon"
 path = "src/main.rs"
 
 [dependencies]
-rsky-space = { path = "../rsky-space", version = "0.5.0" }
-rsky-oauth = { path = "../rsky-oauth", version = "2.0.0" }
+rsky-space = { path = "../rsky-space", version = "0.6.0" }
+rsky-oauth = { path = "../rsky-oauth", version = "2.2.0" }
 rand = { workspace = true }
 rsky-lexicon = { workspace = true }
 rsky-common = { workspace = true }

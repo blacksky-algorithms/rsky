@@ -111,7 +111,7 @@ fn p256_key(did_key: &str) -> Result<PublicKey> {
         .map_err(|_| SpaceError::Crypto("invalid KEM key".to_string()))
 }
 
-fn p256_did_key(key: &PublicKey) -> Result<String> {
+pub(crate) fn p256_did_key(key: &PublicKey) -> Result<String> {
     rsky_crypto::did::format_did_key(
         rsky_crypto::constants::P256_JWT_ALG.to_string(),
         key.to_encoded_point(true).as_bytes().to_vec(),

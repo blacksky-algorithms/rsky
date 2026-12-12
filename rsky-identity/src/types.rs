@@ -104,8 +104,8 @@ pub struct MemoryCache {
 impl MemoryCache {
     pub fn new(stale_ttl: Option<Duration>, max_ttl: Option<Duration>) -> Self {
         Self {
-            stale_ttl: stale_ttl.unwrap_or_else(|| Duration::new(HOUR as u64, 0)),
-            max_ttl: max_ttl.unwrap_or_else(|| Duration::new(DAY as u64, 0)),
+            stale_ttl: stale_ttl.unwrap_or_else(|| Duration::from_millis(HOUR as u64)),
+            max_ttl: max_ttl.unwrap_or_else(|| Duration::from_millis(DAY as u64)),
             cache: RwLock::new(BTreeMap::new()),
         }
     }
@@ -270,5 +270,12 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn memory_cache_default_ttls_are_hour_and_day() {
+        let cache = MemoryCache::new(None, None);
+        assert_eq!(cache.stale_ttl, Duration::from_secs(3_600));
+        assert_eq!(cache.max_ttl, Duration::from_secs(86_400));
     }
 }
