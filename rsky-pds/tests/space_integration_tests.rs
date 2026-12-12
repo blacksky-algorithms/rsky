@@ -7982,3 +7982,52 @@ async fn a_removed_writer_is_tracked_again_on_its_next_write() {
         "the entry came back without the revision it was written at: {back}"
     );
 }
+
+/// A space record is capped where the reference caps it.
+///
+/// The 12-01 review's parity comment: "0.6.0 validates space records the way
+/// public records are validated and caps them at 1 MiB." The reference sets
+/// `jsonLimit: 1_000_000` explicitly on `createRecord` and `putRecord`
+/// (`packages/pds/src/api/com/atproto/space/createRecord.ts:35`,
+/// `putRecord.ts:33`).
+///
+/// Ours was Rocket's default body limit, 1 MiB — 1,048,576 — which nobody
+/// chose for space records. The gap between the two is narrow and real: a
+/// record in it is writable here and refused there, so a repo could hold a
+/// record the reference will not accept on import and cannot round-trip.
+#[tokio::test]
+async fn a_record_is_capped_where_the_reference_caps_it() {
+    let s = setup().await;
+    let write = |rkey: &'static str, text: String| {
+        let (client, token, space) = (&s.client, &s.author_token, &s.space);
+        async move {
+            post_json(
+                client,
+                "/xrpc/com.atproto.space.createRecord",
+                token,
+                json!({
+                    "space": space,
+                    "repo": AUTHOR_DID,
+                    "collection": COLLECTION,
+                    "rkey": rkey,
+                    "record": {"text": text},
+                }),
+            )
+            .await
+        }
+    };
+
+    // Comfortably under the limit: accepted, so the refusal below is about
+    // the size and not about the shape of a large record.
+    let (status, body) = write("3kundercap", "x".repeat(900_000)).await;
+    assert_eq!(status, Status::Ok, "a 900 kB record was refused: {body}");
+
+    // Over the reference's 1,000,000: refused. This is inside Rocket's own
+    // 1 MiB default, so before the cap it was accepted.
+    let (status, body) = write("3kovercap", "x".repeat(1_010_000)).await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "a record over the reference's limit was accepted: {body}"
+    );
+}

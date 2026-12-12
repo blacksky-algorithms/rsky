@@ -789,11 +789,38 @@ pub fn valid_key_part(part: &str, max_len: usize) -> bool {
 /// public one: a record without `$type` is given its collection's and,
 /// unless `validate` is false, one whose `$type` is not its collection is
 /// refused. The reference PDS runs space records through the same checks.
+/// What `createRecord` and `putRecord` will take for one record.
+///
+/// The reference sets `jsonLimit: 1_000_000` on both routes
+/// (`packages/pds/src/api/com/atproto/space/createRecord.ts:35`,
+/// `putRecord.ts:33`). Ours was Rocket's default body limit of 1 MiB --
+/// 1,048,576 -- which nobody chose for space records, leaving a band where a
+/// record is writable here and refused there.
+///
+/// The reference counts the whole request body; this counts the record. The
+/// envelope `createRecord` adds around it (`space`, `repo`, `collection`,
+/// `rkey`) is a few hundred bytes, so at the very top of the range this is
+/// still marginally the more permissive of the two. Counting the record is
+/// what makes the number mean the same thing on both sides for the part that
+/// travels: a record moves between hosts inside a STAR archive, where no
+/// request envelope goes with it.
+pub const MAX_RECORD_BYTES: usize = 1_000_000;
+
 pub fn prepare_space_record(
     collection: &str,
     mut record: serde_json::Value,
     validate: Option<bool>,
 ) -> Result<serde_json::Value, ApiError> {
+    // Before anything else, as the reference's limit is applied before its
+    // handler runs.
+    let size = serde_json::to_vec(&record)
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX);
+    if size > MAX_RECORD_BYTES {
+        return Err(ApiError::InvalidRequest(format!(
+            "record is {size} bytes, over the {MAX_RECORD_BYTES} byte limit"
+        )));
+    }
     let Some(fields) = record.as_object_mut() else {
         return Err(ApiError::InvalidRequest(
             "record must be an object".to_string(),
