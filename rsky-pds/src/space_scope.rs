@@ -510,6 +510,94 @@ mod tests {
     }
 
     // §Examples: `space:com.example.bookmarks`
+    /// Each manage op is granted on its own and never stands in for another.
+    ///
+    /// Three `must` rows the conformance suite catalogues and does not run
+    /// against us, which share one semantic: `scope.manage-create-required`
+    /// (createSpace without `manage=create`), `scope.manage-update-required`
+    /// (updateSpace, putMember, removeMember and removeWriter without
+    /// `manage=update`) and `scope.manage-delete-required` (deleteSpace
+    /// without `manage=delete`).
+    ///
+    /// The routes already ask for the right op -- createSpace for Create,
+    /// the four membership and policy routes for Update, deleteSpace for
+    /// Delete. What nothing said is that holding one does not confer
+    /// another. That is the whole value of splitting them: a session granted
+    /// `manage=update` to maintain a member list should not be able to
+    /// delete the space, and the failure would be silent, since a consent
+    /// screen naming only "update" would look exactly the same.
+    #[test]
+    fn a_manage_op_is_granted_alone_and_covers_no_other() {
+        use ManageOp::{Create, Delete, Update};
+        let ops = [Create, Update, Delete];
+        for granted in ops {
+            let name = match granted {
+                Create => "create",
+                Update => "update",
+                Delete => "delete",
+            };
+            let s = format!("space:com.atmoboards.forum?manage={name}");
+            for op in ops {
+                let want = op == granted;
+                assert_eq!(
+                    allowed(&s, SELF_DID, &SpaceRequest::Manage(op)),
+                    want,
+                    "a grant of manage={name} {} manage={op:?}",
+                    if want { "must carry" } else { "must not carry" }
+                );
+            }
+        }
+
+        // Several named together carry exactly those.
+        let two = "space:com.atmoboards.forum?manage=create&manage=delete";
+        assert!(allowed(two, SELF_DID, &SpaceRequest::Manage(Create)));
+        assert!(allowed(two, SELF_DID, &SpaceRequest::Manage(Delete)));
+        assert!(
+            !allowed(two, SELF_DID, &SpaceRequest::Manage(Update)),
+            "naming two ops granted a third"
+        );
+    }
+
+    /// A grant that names no action carries all four.
+    ///
+    /// `scope.omitted-action-all`, a `must` the conformance suite catalogues
+    /// and does not run against us: "A grant with no action reads, creates,
+    /// updates and deletes."
+    ///
+    /// `actions: None` is documented to mean the default set, and the test
+    /// below shows a collection-scoped bare grant creating. Only creating,
+    /// though -- a default set that had quietly narrowed to read and create
+    /// would pass every test here. The four are asserted together because
+    /// the claim is about the set, and a consent screen that said "full
+    /// access" while delete had dropped out would be wrong in the direction
+    /// users notice last.
+    #[test]
+    fn a_grant_naming_no_action_carries_all_four() {
+        let s = "space:com.atmoboards.forum?collection=com.atmoboards.thread";
+        assert_eq!(scope(s).actions, None, "this grant is meant to name none");
+        assert!(allowed(s, SELF_DID, &SpaceRequest::Read), "read");
+        for action in [
+            SpaceAction::Create,
+            SpaceAction::Update,
+            SpaceAction::Delete,
+        ] {
+            assert!(
+                allowed(s, SELF_DID, &write(action, THREAD)),
+                "{action:?} is not in the default action set"
+            );
+        }
+
+        // And naming one action narrows to it, so the default is a default
+        // rather than the only behaviour.
+        let only_read = "space:com.atmoboards.forum?collection=com.atmoboards.thread&action=read";
+        assert!(allowed(only_read, SELF_DID, &SpaceRequest::Read));
+        assert!(!allowed(
+            only_read,
+            SELF_DID,
+            &write(SpaceAction::Delete, THREAD)
+        ));
+    }
+
     #[test]
     fn bare_scope_covers_own_spaces_with_full_access() {
         let s = "space:com.atmoboards.forum";
