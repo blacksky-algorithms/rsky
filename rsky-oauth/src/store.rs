@@ -185,6 +185,26 @@ pub trait OAuthStore: Send + Sync {
         client_id: &str,
     ) -> Result<Option<String>, OAuthError>;
     async fn delete_authorized_clients(&self, did: &str) -> Result<(), OAuthError>;
+
+    async fn is_unacknowledged_previous_refresh_token(
+        &self,
+        _token_id: &str,
+        _refresh_token: &str,
+    ) -> Result<bool, OAuthError> {
+        Ok(false)
+    }
+
+    async fn mark_token_used(&self, _token_id: &str) -> Result<(), OAuthError> {
+        Ok(())
+    }
+
+    async fn extend_token_expiry(
+        &self,
+        _token_id: &str,
+        _expires_at: u64,
+    ) -> Result<bool, OAuthError> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -200,6 +220,7 @@ struct MemoryState {
     /// Insertion order of token ids, so listings are stable.
     token_order: Vec<String>,
     used_refresh_tokens: HashMap<String, String>,
+    unacknowledged_previous_refresh_tokens: HashMap<String, String>,
     accounts: HashMap<String, (AccountInfo, String)>,
     devices: HashMap<String, DeviceData>,
     device_accounts: HashMap<(String, String), Membership>,
@@ -406,10 +427,16 @@ impl OAuthStore for MemoryOAuthStore {
         let Some((mut data, refresh)) = state.tokens.remove(token_id) else {
             return Err(OAuthError::ServerError("unknown token".to_string()));
         };
+        state
+            .unacknowledged_previous_refresh_tokens
+            .remove(token_id);
         if let Some(refresh) = refresh {
             state
                 .used_refresh_tokens
-                .insert(refresh, new_token_id.to_string());
+                .insert(refresh.clone(), new_token_id.to_string());
+            state
+                .unacknowledged_previous_refresh_tokens
+                .insert(new_token_id.to_string(), refresh);
         }
         // rewire previously-used refresh tokens to the rotated id
         for used_token_id in state.used_refresh_tokens.values_mut() {
@@ -441,6 +468,9 @@ impl OAuthStore for MemoryOAuthStore {
         state
             .used_refresh_tokens
             .retain(|_, used_token_id| used_token_id != token_id);
+        state
+            .unacknowledged_previous_refresh_tokens
+            .remove(token_id);
         Ok(())
     }
 
@@ -465,6 +495,9 @@ impl OAuthStore for MemoryOAuthStore {
             .collect();
         for token_id in &removed {
             state.tokens.remove(token_id);
+            state
+                .unacknowledged_previous_refresh_tokens
+                .remove(token_id);
         }
         state
             .token_order
@@ -641,6 +674,41 @@ impl OAuthStore for MemoryOAuthStore {
             .authorized_clients
             .retain(|(linked_did, _), _| linked_did != did);
         Ok(())
+    }
+
+    async fn is_unacknowledged_previous_refresh_token(
+        &self,
+        token_id: &str,
+        refresh_token: &str,
+    ) -> Result<bool, OAuthError> {
+        let state = self.state.lock().expect("memory store lock poisoned");
+        Ok(state
+            .unacknowledged_previous_refresh_tokens
+            .get(token_id)
+            .is_some_and(|previous| previous == refresh_token))
+    }
+
+    async fn mark_token_used(&self, token_id: &str) -> Result<(), OAuthError> {
+        let mut state = self.state.lock().expect("memory store lock poisoned");
+        state
+            .unacknowledged_previous_refresh_tokens
+            .remove(token_id);
+        Ok(())
+    }
+
+    async fn extend_token_expiry(
+        &self,
+        token_id: &str,
+        expires_at: u64,
+    ) -> Result<bool, OAuthError> {
+        let mut state = self.state.lock().expect("memory store lock poisoned");
+        let Some((data, _)) = state.tokens.get_mut(token_id) else {
+            return Ok(false);
+        };
+        if data.expires_at < expires_at {
+            data.expires_at = expires_at;
+        }
+        Ok(true)
     }
 }
 
@@ -1117,6 +1185,78 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(found.token_id, "tok-4");
+
+        for (token_id, refresh, expected) in [
+            ("tok-4", "ref-2", true),
+            ("tok-4", "ref-1", false),
+            ("tok-4", "ref-4", false),
+            ("tok-2", "ref-1", false),
+        ] {
+            assert_eq!(
+                store
+                    .is_unacknowledged_previous_refresh_token(token_id, refresh)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        assert!(store.extend_token_expiry("tok-4", 100).await.unwrap());
+        assert_eq!(
+            store
+                .read_token("tok-4")
+                .await
+                .unwrap()
+                .unwrap()
+                .data
+                .expires_at,
+            100
+        );
+        assert!(store.extend_token_expiry("tok-4", 50).await.unwrap());
+        assert_eq!(
+            store
+                .read_token("tok-4")
+                .await
+                .unwrap()
+                .unwrap()
+                .data
+                .expires_at,
+            100
+        );
+        assert!(!store.extend_token_expiry("tok-missing", 200).await.unwrap());
+
+        store.mark_token_used("tok-4").await.unwrap();
+        assert!(!store
+            .is_unacknowledged_previous_refresh_token("tok-4", "ref-2")
+            .await
+            .unwrap());
+
+        store
+            .rotate_token("tok-4", "tok-5", "ref-5", 5, 6, None)
+            .await
+            .unwrap();
+        assert!(store
+            .is_unacknowledged_previous_refresh_token("tok-5", "ref-4")
+            .await
+            .unwrap());
+        store.delete_token("tok-5").await.unwrap();
+        assert!(!store
+            .is_unacknowledged_previous_refresh_token("tok-5", "ref-4")
+            .await
+            .unwrap());
+
+        store
+            .create_token("tok-6", &token, Some("ref-6"))
+            .await
+            .unwrap();
+        store
+            .rotate_token("tok-6", "tok-7", "ref-7", 7, 8, None)
+            .await
+            .unwrap();
+        store.remove_tokens_by_did("did:plc:alice").await.unwrap();
+        assert!(!store
+            .is_unacknowledged_previous_refresh_token("tok-7", "ref-6")
+            .await
+            .unwrap());
     }
 
     #[test]

@@ -98,6 +98,7 @@ Mount a volume at `PDS_DATA_DIRECTORY` to persist data.
 | `PDS_LOCK_DIR` | Per-account advisory locks shared with the maintenance drain (default `<PDS_DATA_DIRECTORY>/rsky/locks`) |
 | `PDS_BLOB_ATTEMPTS_DB` | The journal of every physical S3 write (default `<PDS_DATA_DIRECTORY>/rsky/blob-attempts.sqlite`); never restore it from a backup |
 | `PDS_REPAIR_DB` | The repair and quarantine journal (default `<PDS_DATA_DIRECTORY>/rsky/repair.sqlite`) |
+| `PDS_OAUTH_GRACE_DB` | Unacknowledged OAuth refresh rotation journal (default `<PDS_DATA_DIRECTORY>/rsky/oauth-grace.sqlite`) |
 | `PDS_REDIS_SCRATCH_ADDRESS` | `host:port` of a redis used to track DPoP proof replay across processes (with `PDS_REDIS_SCRATCH_PASSWORD`); in-memory when unset |
 | `PDS_RECOVERY_DID_KEY` | Optional additional PLC rotation key |
 
@@ -146,6 +147,7 @@ Mount a volume at `PDS_DATA_DIRECTORY` to persist data.
 | `PDS_OAUTH_TRUSTED_CLIENTS` | Comma-separated client IDs shown by name and logo on the consent page and allowed to keep their `prompt` |
 | `PDS_OAUTH_FIRST_PARTY_CLIENTS` | Comma-separated client IDs operated by this deployment; the identity-takeover warning on consent is not shown for one that is also trusted |
 | `PDS_DPOP_SECRET` | 32 hex bytes keying DPoP nonces; random per process when unset |
+| `PDS_OAUTH_REFRESH_GRACE` | Accept the immediately previous refresh token until this writer observes the rotated token pair used, up to 7 days after rotation (default `true`; `false` disables and clears stored entries; acknowledgements are only recorded by this writer, not `PDS_READ_ONLY` replicas, a coexisting reference PDS, or a rolled-back binary) |
 
 ### Browser pages
 

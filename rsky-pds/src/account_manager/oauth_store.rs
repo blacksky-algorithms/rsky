@@ -1,5 +1,6 @@
 use crate::account_manager::helpers::account::AvailabilityFlags;
 use crate::account_manager::helpers::{account, password};
+use crate::account_manager::oauth_grace::OAuthGraceDb;
 use crate::account_manager::profile::Profiles;
 use crate::db::sqlite::Db;
 use anyhow::Result;
@@ -19,6 +20,7 @@ pub struct PdsOAuthStore {
     db: Db,
     service_did: String,
     profiles: Profiles,
+    grace: Option<OAuthGraceDb>,
 }
 
 impl PdsOAuthStore {
@@ -27,7 +29,17 @@ impl PdsOAuthStore {
             db,
             service_did,
             profiles,
+            grace: None,
         }
+    }
+
+    pub fn with_grace(mut self, grace: OAuthGraceDb) -> Self {
+        self.grace = Some(grace);
+        self
+    }
+
+    pub fn has_grace(&self) -> bool {
+        self.grace.is_some()
     }
 
     async fn account_info(&self, actor: account::ActorAccount) -> AccountInfo {
@@ -50,6 +62,32 @@ impl PdsOAuthStore {
 
 fn server_error(err: impl std::fmt::Display) -> OAuthError {
     OAuthError::ServerError(err.to_string())
+}
+
+async fn best_effort_stage_grace_rotation(
+    grace: &OAuthGraceDb,
+    new_token_id: &str,
+    previous: &str,
+) -> bool {
+    match grace.stage_rotation(new_token_id, previous).await {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(token_id = new_token_id, %err, "failed to stage oauth grace entry");
+            false
+        }
+    }
+}
+
+async fn best_effort_remove_grace_token(grace: &OAuthGraceDb, token_id: &str) {
+    if let Err(err) = grace.remove_token(token_id).await {
+        tracing::warn!(token_id, %err, "failed to clear oauth grace entry");
+    }
+}
+
+async fn best_effort_remove_grace_tokens(grace: &OAuthGraceDb, token_ids: &[String]) {
+    if let Err(err) = grace.remove_tokens(token_ids).await {
+        tracing::warn!(count = token_ids.len(), %err, "failed to clear oauth grace entries");
+    }
 }
 
 fn secs_to_iso(secs: u64) -> String {
@@ -453,30 +491,40 @@ impl OAuthStore for PdsOAuthStore {
         refresh_token: &str,
     ) -> Result<Option<TokenInfo>, OAuthError> {
         let refresh = refresh_token.to_string();
-        let used_token_pk: Option<i64> = self
+        let row: Option<TokenRow> = self
             .db
             .run(move |conn| {
-                Ok(conn
+                let used_token_pk: Option<i64> = conn
                     .query_row(
                         "SELECT \"tokenId\" FROM used_refresh_token WHERE \"refreshToken\" = ?1",
                         params![refresh],
                         |row| row.get(0),
                     )
-                    .optional()?)
+                    .optional()?;
+                let row = match used_token_pk {
+                    Some(pk) => conn
+                        .query_row(
+                            &format!("SELECT {} FROM token WHERE id = ?1", TokenRow::COLUMNS),
+                            params![pk],
+                            TokenRow::from_row,
+                        )
+                        .optional()?,
+                    None => conn
+                        .query_row(
+                            &format!(
+                                "SELECT {} FROM token WHERE \"currentRefreshToken\" = ?1",
+                                TokenRow::COLUMNS
+                            ),
+                            params![refresh],
+                            TokenRow::from_row,
+                        )
+                        .optional()?,
+                };
+                Ok(row)
             })
             .await
             .map_err(server_error)?;
-        match used_token_pk {
-            Some(pk) => find_token_where(&self.db, "id = ?1", pk.to_string()).await,
-            None => {
-                find_token_where(
-                    &self.db,
-                    "\"currentRefreshToken\" = ?1",
-                    refresh_token.to_string(),
-                )
-                .await
-            }
-        }
+        row.map(TokenRow::into_token_info).transpose()
     }
 
     async fn find_token_by_code(&self, code: &str) -> Result<Option<TokenInfo>, OAuthError> {
@@ -492,23 +540,53 @@ impl OAuthStore for PdsOAuthStore {
         expires_at: u64,
         scope: Option<&str>,
     ) -> Result<(), OAuthError> {
-        let token_id = token_id.to_string();
-        let new_token_id = new_token_id.to_string();
+        let staged_previous = if let Some(grace) = &self.grace {
+            let lookup_id = token_id.to_string();
+            let current_refresh_token: Option<String> = self
+                .db
+                .run(move |conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT \"currentRefreshToken\" FROM token WHERE \"tokenId\" = ?1",
+                            params![lookup_id],
+                            |row| row.get::<_, Option<String>>(0),
+                        )
+                        .optional()?
+                        .flatten())
+                })
+                .await
+                .map_err(server_error)?;
+            if let Some(previous) = current_refresh_token {
+                best_effort_stage_grace_rotation(grace, new_token_id, &previous)
+                    .await
+                    .then_some(previous)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let old_token_id = token_id.to_string();
+        let next_token_id = new_token_id.to_string();
         let new_refresh_token = new_refresh_token.to_string();
         let scope = scope.map(String::from);
-        self.db
+        let expected_refresh = staged_previous.clone();
+        let rotate_result = self
+            .db
             .tx(move |tx| {
                 let row: Option<(i64, Option<String>)> = tx
                     .query_row(
-                        "SELECT id, \"currentRefreshToken\" FROM token WHERE \"tokenId\" = ?1",
-                        params![token_id],
+                        "SELECT id, \"currentRefreshToken\" FROM token \
+                         WHERE \"tokenId\" = ?1 AND (?2 IS NULL OR \"currentRefreshToken\" = ?2)",
+                        params![old_token_id, expected_refresh],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()?;
                 let Some((pk, current_refresh_token)) = row else {
                     anyhow::bail!("unknown token");
                 };
-                if let Some(current_refresh_token) = current_refresh_token {
+                if let Some(ref current_refresh_token) = current_refresh_token {
                     tx.execute(
                         "INSERT INTO used_refresh_token (\"refreshToken\", \"tokenId\") \
                          VALUES (?1, ?2) ON CONFLICT DO NOTHING",
@@ -529,7 +607,7 @@ impl OAuthStore for PdsOAuthStore {
                      WHERE id = ?1",
                     params![
                         pk,
-                        new_token_id,
+                        next_token_id,
                         new_refresh_token,
                         secs_to_iso(updated_at),
                         secs_to_iso(expires_at),
@@ -539,7 +617,21 @@ impl OAuthStore for PdsOAuthStore {
                 Ok(())
             })
             .await
-            .map_err(server_error)
+            .map_err(server_error);
+
+        match (&self.grace, rotate_result) {
+            (Some(grace), Ok(())) => {
+                best_effort_remove_grace_token(grace, token_id).await;
+                Ok(())
+            }
+            (Some(grace), Err(err)) => {
+                if staged_previous.is_some() {
+                    best_effort_remove_grace_token(grace, new_token_id).await;
+                }
+                Err(err)
+            }
+            (None, result) => result,
+        }
     }
 
     async fn delete_token(&self, token_id: &str) -> Result<(), OAuthError> {
@@ -548,8 +640,11 @@ impl OAuthStore for PdsOAuthStore {
             "DELETE FROM token WHERE \"tokenId\" = ?1",
             token_id.to_string(),
         )
-        .await
-        .map(drop)
+        .await?;
+        if let Some(grace) = &self.grace {
+            best_effort_remove_grace_token(grace, token_id).await;
+        }
+        Ok(())
     }
 
     async fn list_account_tokens(&self, did: &str) -> Result<Vec<TokenInfo>, OAuthError> {
@@ -572,13 +667,23 @@ impl OAuthStore for PdsOAuthStore {
     }
 
     async fn remove_tokens_by_did(&self, did: &str) -> Result<(), OAuthError> {
-        execute_where(
-            &self.db,
-            "DELETE FROM token WHERE did = ?1",
-            did.to_string(),
-        )
-        .await
-        .map(drop)
+        let did = did.to_string();
+        let removed: Vec<String> = self
+            .db
+            .run(move |conn| {
+                let mut stmt =
+                    conn.prepare("DELETE FROM token WHERE did = ?1 RETURNING \"tokenId\"")?;
+                let rows = stmt
+                    .query_map(params![did], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<String>, rusqlite::Error>>()?;
+                Ok(rows)
+            })
+            .await
+            .map_err(server_error)?;
+        if let Some(grace) = &self.grace {
+            best_effort_remove_grace_tokens(grace, &removed).await;
+        }
+        Ok(())
     }
 
     async fn authenticate_account(
@@ -943,6 +1048,52 @@ impl OAuthStore for PdsOAuthStore {
         )
         .await
         .map(drop)
+    }
+
+    async fn is_unacknowledged_previous_refresh_token(
+        &self,
+        token_id: &str,
+        refresh_token: &str,
+    ) -> Result<bool, OAuthError> {
+        let Some(grace) = &self.grace else {
+            return Ok(false);
+        };
+        match grace.is_unacknowledged(token_id, refresh_token).await {
+            Ok(unacknowledged) => Ok(unacknowledged),
+            Err(err) => {
+                tracing::warn!(token_id, %err, "failed to read oauth grace entry");
+                Ok(false)
+            }
+        }
+    }
+
+    async fn mark_token_used(&self, token_id: &str) -> Result<(), OAuthError> {
+        if let Some(grace) = &self.grace {
+            best_effort_remove_grace_token(grace, token_id).await;
+        }
+        Ok(())
+    }
+
+    async fn extend_token_expiry(
+        &self,
+        token_id: &str,
+        expires_at: u64,
+    ) -> Result<bool, OAuthError> {
+        let token_id = token_id.to_string();
+        let expires_at = secs_to_iso(expires_at);
+        let updated = self
+            .db
+            .run(move |conn| {
+                Ok(conn.execute(
+                    "UPDATE token \
+                     SET \"expiresAt\" = CASE WHEN \"expiresAt\" < ?2 THEN ?2 ELSE \"expiresAt\" END \
+                     WHERE \"tokenId\" = ?1",
+                    params![token_id, expires_at],
+                )?)
+            })
+            .await
+            .map_err(server_error)?;
+        Ok(updated > 0)
     }
 }
 
@@ -1596,5 +1747,259 @@ mod tests {
             .unwrap();
         let account = store.get_account(DID).await.unwrap().unwrap();
         assert_eq!((account.email, account.email_verified), (None, None));
+    }
+
+    #[tokio::test]
+    async fn refresh_grace_and_expiry_extension() {
+        let (dir, plain) = test_store().await;
+        plain
+            .create_token("tok-plain", &token_data(), Some("ref-plain-1"))
+            .await
+            .unwrap();
+        plain
+            .rotate_token(
+                "tok-plain",
+                "tok-plain-2",
+                "ref-plain-2",
+                NOW + 10,
+                NOW + 3610,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!plain
+            .is_unacknowledged_previous_refresh_token("tok-plain-2", "ref-plain-1")
+            .await
+            .unwrap());
+        plain.mark_token_used("tok-plain-2").await.unwrap();
+        assert!(plain
+            .extend_token_expiry("tok-plain-2", NOW + 7200)
+            .await
+            .unwrap());
+        assert_eq!(
+            plain
+                .read_token("tok-plain-2")
+                .await
+                .unwrap()
+                .unwrap()
+                .data
+                .expires_at,
+            NOW + 7200
+        );
+        assert!(plain
+            .extend_token_expiry("tok-plain-2", NOW + 4000)
+            .await
+            .unwrap());
+        assert_eq!(
+            plain
+                .read_token("tok-plain-2")
+                .await
+                .unwrap()
+                .unwrap()
+                .data
+                .expires_at,
+            NOW + 7200
+        );
+        assert!(!plain
+            .extend_token_expiry("tok-missing", NOW + 7200)
+            .await
+            .unwrap());
+        plain.delete_token("tok-plain-2").await.unwrap();
+
+        let grace_path = dir.path().join("rsky").join("oauth-grace.sqlite");
+        let grace = OAuthGraceDb::open(&grace_path).await.unwrap();
+        let store = plain.with_grace(grace);
+
+        store
+            .create_token("tok-1", &token_data(), Some("ref-1"))
+            .await
+            .unwrap();
+        store
+            .rotate_token("tok-1", "tok-2", "ref-2", NOW + 100, NOW + 3700, None)
+            .await
+            .unwrap();
+        assert!(store
+            .is_unacknowledged_previous_refresh_token("tok-2", "ref-1")
+            .await
+            .unwrap());
+        assert!(!store
+            .is_unacknowledged_previous_refresh_token("tok-2", "ref-2")
+            .await
+            .unwrap());
+
+        assert!(store
+            .rotate_token("tok-2", "tok-failed", "ref-1", NOW + 150, NOW + 3750, None)
+            .await
+            .is_err());
+        assert!(!store
+            .is_unacknowledged_previous_refresh_token("tok-failed", "ref-2")
+            .await
+            .unwrap());
+        assert!(store
+            .is_unacknowledged_previous_refresh_token("tok-2", "ref-1")
+            .await
+            .unwrap());
+        let reopened_grace = OAuthGraceDb::open(&grace_path).await.unwrap();
+        assert!(!reopened_grace
+            .is_unacknowledged("tok-failed", "ref-2")
+            .await
+            .unwrap());
+        assert!(reopened_grace
+            .is_unacknowledged("tok-2", "ref-1")
+            .await
+            .unwrap());
+
+        assert!(store
+            .rotate_token(
+                "tok-missing",
+                "tok-missing-2",
+                "ref-x",
+                NOW + 160,
+                NOW + 3760,
+                None
+            )
+            .await
+            .is_err());
+
+        store
+            .rotate_token("tok-2", "tok-3", "ref-3", NOW + 200, NOW + 3800, None)
+            .await
+            .unwrap();
+        assert!(!store
+            .is_unacknowledged_previous_refresh_token("tok-3", "ref-1")
+            .await
+            .unwrap());
+        assert!(store
+            .is_unacknowledged_previous_refresh_token("tok-3", "ref-2")
+            .await
+            .unwrap());
+
+        store.mark_token_used("tok-3").await.unwrap();
+        assert!(!store
+            .is_unacknowledged_previous_refresh_token("tok-3", "ref-2")
+            .await
+            .unwrap());
+
+        store
+            .rotate_token("tok-3", "tok-4", "ref-4", NOW + 300, NOW + 3900, None)
+            .await
+            .unwrap();
+        store.delete_token("tok-4").await.unwrap();
+        assert!(!store
+            .is_unacknowledged_previous_refresh_token("tok-4", "ref-3")
+            .await
+            .unwrap());
+
+        store
+            .create_token("tok-5", &token_data(), Some("ref-5"))
+            .await
+            .unwrap();
+        store
+            .rotate_token("tok-5", "tok-6", "ref-6", NOW + 400, NOW + 4000, None)
+            .await
+            .unwrap();
+        assert!(store
+            .is_unacknowledged_previous_refresh_token("tok-6", "ref-5")
+            .await
+            .unwrap());
+        store.remove_tokens_by_did(DID).await.unwrap();
+        assert!(!store
+            .is_unacknowledged_previous_refresh_token("tok-6", "ref-5")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn concurrent_lookup_and_rotation_never_loses_session() {
+        let (dir, plain) = test_store().await;
+        let grace = OAuthGraceDb::open(dir.path().join("rsky").join("oauth-grace.sqlite"))
+            .await
+            .unwrap();
+        let store = plain.with_grace(grace);
+        store
+            .create_token("tok-0", &token_data(), Some("ref-0"))
+            .await
+            .unwrap();
+
+        for i in 0..20u64 {
+            let cur_tok = format!("tok-{i}");
+            let next_tok = format!("tok-{}", i + 1);
+            let cur_ref = format!("ref-{i}");
+            let next_ref = format!("ref-{}", i + 1);
+            let (rotated, found) = tokio::join!(
+                store.rotate_token(
+                    &cur_tok,
+                    &next_tok,
+                    &next_ref,
+                    NOW + i + 1,
+                    NOW + i + 3601,
+                    None,
+                ),
+                store.find_token_by_refresh_token(&cur_ref),
+            );
+            rotated.unwrap();
+            let found = found.unwrap().expect("refresh token lookup returned None");
+            if found.token_id == next_tok {
+                assert!(store
+                    .is_unacknowledged_previous_refresh_token(&next_tok, &cur_ref)
+                    .await
+                    .unwrap());
+            } else {
+                assert_eq!(found.token_id, cur_tok);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn grace_db_errors_do_not_fail_oauth_operations() {
+        let (dir, plain) = test_store().await;
+        let grace_path = dir.path().join("rsky").join("oauth-grace.sqlite");
+        let grace = OAuthGraceDb::open(&grace_path).await.unwrap();
+        let store = plain.with_grace(grace.clone());
+
+        let mut extra_data = token_data();
+        extra_data.code = None;
+        store
+            .create_token("tok-1", &token_data(), Some("ref-1"))
+            .await
+            .unwrap();
+        store
+            .create_token("tok-2", &extra_data, Some("ref-2"))
+            .await
+            .unwrap();
+        store
+            .create_token("tok-3", &extra_data, Some("ref-3"))
+            .await
+            .unwrap();
+        grace.stage_rotation("tok-1", "ref-0").await.unwrap();
+        grace.stage_rotation("tok-2", "ref-0").await.unwrap();
+        grace.stage_rotation("tok-3", "ref-0").await.unwrap();
+
+        {
+            let conn = rusqlite::Connection::open(&grace_path).unwrap();
+            conn.execute("DROP TABLE unacknowledged_rotation", [])
+                .unwrap();
+        }
+
+        assert!(!store
+            .is_unacknowledged_previous_refresh_token("tok-1", "ref-0")
+            .await
+            .unwrap());
+
+        store.mark_token_used("tok-1").await.unwrap();
+
+        store
+            .rotate_token("tok-1", "tok-1b", "ref-1b", NOW + 10, NOW + 3610, None)
+            .await
+            .unwrap();
+        let rotated = store.read_token("tok-1b").await.unwrap().unwrap();
+        assert_eq!(rotated.current_refresh_token.as_deref(), Some("ref-1b"));
+
+        store.delete_token("tok-3").await.unwrap();
+        assert!(store.read_token("tok-3").await.unwrap().is_none());
+
+        store.remove_tokens_by_did(DID).await.unwrap();
+        assert!(store.read_token("tok-1b").await.unwrap().is_none());
+        assert!(store.read_token("tok-2").await.unwrap().is_none());
     }
 }

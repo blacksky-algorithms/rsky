@@ -44,7 +44,7 @@ pub use jwt::{DecodedJwt, JwtClaims, JwtHeader};
 pub use provider::{
     AccountProof, ActiveOAuthSession, AuthorizeOutcome, AuthorizePageData, ClientCredentials,
     OAuthProvider, OAuthProviderConfig, ParResponse, ScopeExpandError, ScopeExpander, SessionInfo,
-    SignInResult, TokenRequest, VerifiedAccess,
+    SignInResult, TokenRequest, VerifiedAccess, DEFAULT_REFRESH_GRACE_MAX_AGE,
 };
 pub use store::{AccountInfo, DeviceAccount, DeviceData, MemoryOAuthStore, OAuthStore};
 pub use types::{

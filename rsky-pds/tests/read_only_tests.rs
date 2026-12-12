@@ -132,4 +132,5 @@ async fn read_only_mode_serves_reads_and_writes_nothing() {
     // the control journals stay writable: the exports above recorded
     // their exposure there
     assert!(data.join("rsky").join("lifecycle.sqlite").exists());
+    assert!(!data.join("rsky").join("oauth-grace.sqlite").exists());
 }

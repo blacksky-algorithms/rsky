@@ -293,10 +293,37 @@ async fn oauth_full_flow_with_dpop_bound_resource_access() {
         .await;
     assert_eq!(response.status(), Status::Ok);
     let rotated: Value = serde_json::from_str(&response.into_string().await.unwrap()).unwrap();
+    let new_access_token = rotated["access_token"].as_str().unwrap().to_string();
     let new_refresh_token = rotated["refresh_token"].as_str().unwrap().to_string();
     assert_ne!(new_refresh_token, refresh_token);
 
-    // replaying the rotated-out refresh token kills the session
+    let response = client
+        .post("/oauth/token")
+        .header(ContentType::Form)
+        .header(Header::new(
+            "DPoP",
+            dpop_proof(&key, "POST", &token_htu, Some(&nonce), None),
+        ))
+        .body(form_encode(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+            ("client_id", LOOPBACK_CLIENT_ID),
+        ]))
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let retried: Value = serde_json::from_str(&response.into_string().await.unwrap()).unwrap();
+    assert_eq!(retried["refresh_token"], new_refresh_token.as_str());
+
+    let (status, _) = dpop_get(
+        &client,
+        &key,
+        &new_access_token,
+        "/xrpc/com.atproto.server.getSession",
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+
     let response = client
         .post("/oauth/token")
         .header(ContentType::Form)
@@ -314,6 +341,15 @@ async fn oauth_full_flow_with_dpop_bound_resource_access() {
     assert_eq!(response.status(), Status::BadRequest);
     let body: Value = serde_json::from_str(&response.into_string().await.unwrap()).unwrap();
     assert_eq!(body["error"], "invalid_grant");
+
+    let (status, _) = dpop_get(
+        &client,
+        &key,
+        &new_access_token,
+        "/xrpc/com.atproto.server.getSession",
+    )
+    .await;
+    assert_eq!(status, Status::Unauthorized);
     // Whether this refresh_token grant (or any other) bumps
     // pds_session_created_total is proven by
     // `oauth::routes::tests::is_new_oauth_session_only_true_for_authorization_code`,
@@ -2373,4 +2409,194 @@ async fn deactivation_from_the_pages_revokes_credentials() {
         format!("{error:?}").contains("Account not found"),
         "{error:?}"
     );
+}
+
+async fn post_refresh(client: &Client, key: &Jwk, refresh_token: &str) -> (Status, Value) {
+    let token_htu = format!("{}/oauth/token", public_url(client));
+    let challenge = client
+        .post("/oauth/token")
+        .header(ContentType::Form)
+        .header(Header::new(
+            "DPoP",
+            dpop_proof(key, "POST", &token_htu, None, None),
+        ))
+        .body(form_encode(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", LOOPBACK_CLIENT_ID),
+        ]))
+        .dispatch()
+        .await;
+    let nonce = challenge
+        .headers()
+        .get_one("DPoP-Nonce")
+        .unwrap()
+        .to_string();
+    let response = client
+        .post("/oauth/token")
+        .header(ContentType::Form)
+        .header(Header::new(
+            "DPoP",
+            dpop_proof(key, "POST", &token_htu, Some(&nonce), None),
+        ))
+        .body(form_encode(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", LOOPBACK_CLIENT_ID),
+        ]))
+        .dispatch()
+        .await;
+    let status = response.status();
+    let body: Value = serde_json::from_str(&response.into_string().await.unwrap()).unwrap();
+    (status, body)
+}
+
+#[tokio::test]
+async fn oauth_unacknowledged_refresh_recovers_after_access_expiry_and_restart() {
+    let (dir, client) = get_oauth_client().await;
+    create_active_account(&client).await;
+    activate_test_account(&client).await;
+    let key = dpop_key();
+
+    let (request_uri, nonce) = run_par(&client, &key).await;
+    let mut session = open_authorize_page(&client, &request_uri).await;
+    let code = sign_in_and_accept(&client, &request_uri, &mut session).await;
+    let tokens = exchange_code(&client, &key, &code, &nonce).await;
+    let first_refresh = tokens["refresh_token"].as_str().unwrap().to_string();
+
+    let (status, rotated) = post_refresh(&client, &key, &first_refresh).await;
+    assert_eq!(status, Status::Ok, "{rotated}");
+    let second_refresh = rotated["refresh_token"].as_str().unwrap().to_string();
+
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("account.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE token SET \"expiresAt\" = '2020-01-01T00:00:00.000Z'",
+            [],
+        )
+        .unwrap();
+    }
+
+    drop(client);
+    let client = common::get_client_in(dir.path()).await;
+
+    let (status, recovered) = post_refresh(&client, &key, &first_refresh).await;
+    assert_eq!(status, Status::Ok, "{recovered}");
+    assert_eq!(recovered["refresh_token"], second_refresh.as_str());
+    assert_eq!(recovered["expires_in"], rsky_oauth::token::TOKEN_MAX_AGE);
+    let fresh_access = recovered["access_token"].as_str().unwrap().to_string();
+
+    let (status, body) = dpop_get(
+        &client,
+        &key,
+        &fresh_access,
+        "/xrpc/com.atproto.server.getSession",
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    drop(client);
+    let client = common::get_client_in(dir.path()).await;
+
+    let (status, err) = post_refresh(&client, &key, &first_refresh).await;
+    assert_eq!(status, Status::BadRequest, "{err}");
+    assert_eq!(err["error"], "invalid_grant");
+
+    let (status, _) = dpop_get(
+        &client,
+        &key,
+        &fresh_access,
+        "/xrpc/com.atproto.server.getSession",
+    )
+    .await;
+    assert_eq!(status, Status::Unauthorized);
+}
+
+#[tokio::test]
+async fn oauth_disabling_refresh_grace_clears_stale_entries_before_reenable() {
+    let (dir, client) = get_oauth_client().await;
+    create_active_account(&client).await;
+    activate_test_account(&client).await;
+    let key = dpop_key();
+
+    let (request_uri, nonce) = run_par(&client, &key).await;
+    let mut session = open_authorize_page(&client, &request_uri).await;
+    let code = sign_in_and_accept(&client, &request_uri, &mut session).await;
+    let tokens = exchange_code(&client, &key, &code, &nonce).await;
+    let first_refresh = tokens["refresh_token"].as_str().unwrap().to_string();
+
+    let (status, rotated) = post_refresh(&client, &key, &first_refresh).await;
+    assert_eq!(status, Status::Ok, "{rotated}");
+    let second_refresh = rotated["refresh_token"].as_str().unwrap().to_string();
+
+    drop(client);
+    let account_db = rsky_pds::db::sqlite::Db::open(dir.path().join("account.sqlite")).unwrap();
+    assert!(
+        rsky_pds::account_manager::oauth_grace::OAuthGraceDb::initialize(
+            dir.path().join("rsky/oauth-grace.sqlite"),
+            &account_db,
+            false,
+            false,
+            rsky_oauth::DEFAULT_REFRESH_GRACE_MAX_AGE,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    drop(account_db);
+
+    let client = common::get_client_in(dir.path()).await;
+    let (status, err) = post_refresh(&client, &key, &first_refresh).await;
+    assert_eq!(status, Status::BadRequest, "{err}");
+    assert_eq!(err["error"], "invalid_grant");
+
+    let (status, err) = post_refresh(&client, &key, &second_refresh).await;
+    assert_eq!(status, Status::BadRequest, "{err}");
+    assert_eq!(err["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn oauth_expired_access_token_keeps_session_refreshable() {
+    let (dir, client) = get_oauth_client().await;
+    create_active_account(&client).await;
+    activate_test_account(&client).await;
+    let key = dpop_key();
+
+    let (request_uri, nonce) = run_par(&client, &key).await;
+    let mut session = open_authorize_page(&client, &request_uri).await;
+    let code = sign_in_and_accept(&client, &request_uri, &mut session).await;
+    let tokens = exchange_code(&client, &key, &code, &nonce).await;
+    let access_token = tokens["access_token"].as_str().unwrap().to_string();
+    let refresh_token = tokens["refresh_token"].as_str().unwrap().to_string();
+
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("account.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE token SET \"expiresAt\" = '2020-01-01T00:00:00.000Z'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let (status, body) = dpop_get(
+        &client,
+        &key,
+        &access_token,
+        "/xrpc/com.atproto.server.getSession",
+    )
+    .await;
+    assert_eq!(status, Status::Unauthorized, "{body}");
+
+    let (status, refreshed) = post_refresh(&client, &key, &refresh_token).await;
+    assert_eq!(status, Status::Ok, "{refreshed}");
+    let next_access = refreshed["access_token"].as_str().unwrap();
+
+    let (status, body) = dpop_get(
+        &client,
+        &key,
+        next_access,
+        "/xrpc/com.atproto.server.getSession",
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
 }

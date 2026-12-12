@@ -250,6 +250,7 @@ pub async fn get_client_in(dir: &std::path::Path) -> Client {
             blob_attempts_db_location: path("rsky/blob-attempts.sqlite"),
             blob_generations_db_location: path("rsky/blob-generations.sqlite"),
             repair_db_location: path("rsky/repair.sqlite"),
+            oauth_grace_db_location: path("rsky/oauth-grace.sqlite"),
         }),
         actor_store_directory: Some(path("actors")),
     };
@@ -539,6 +540,7 @@ pub async fn get_client_with_fixture() -> (&'static Fixture, Client) {
             blob_attempts_db_location: path("rsky/blob-attempts.sqlite"),
             blob_generations_db_location: path("rsky/blob-generations.sqlite"),
             repair_db_location: path("rsky/repair.sqlite"),
+            oauth_grace_db_location: path("rsky/oauth-grace.sqlite"),
         }),
         actor_store_directory: Some(path("actors")),
     };
@@ -575,6 +577,7 @@ pub async fn get_client_with_fixture_copy() -> (&'static Fixture, TempDir, Clien
             blob_attempts_db_location: path("rsky/blob-attempts.sqlite"),
             blob_generations_db_location: path("rsky/blob-generations.sqlite"),
             repair_db_location: path("rsky/repair.sqlite"),
+            oauth_grace_db_location: path("rsky/oauth-grace.sqlite"),
         }),
         actor_store_directory: Some(path("actors")),
     };
@@ -636,7 +639,8 @@ pub fn pds_binary(dir: &std::path::Path) -> std::process::Command {
             "PDS_BLOB_GENERATIONS_DB",
             path("rsky/blob-generations.sqlite"),
         )
-        .env("PDS_REPAIR_DB", path("rsky/repair.sqlite"));
+        .env("PDS_REPAIR_DB", path("rsky/repair.sqlite"))
+        .env("PDS_OAUTH_GRACE_DB", path("rsky/oauth-grace.sqlite"));
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
         command.env("LLVM_PROFILE_FILE", profile);
     }
