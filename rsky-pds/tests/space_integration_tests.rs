@@ -7700,3 +7700,86 @@ async fn a_repo_rewritten_mid_page_moves_to_the_end() {
         "the author's write never appeared in the feed: {seen:?}"
     );
 }
+
+/// An expired credential is refused even when its signature is good.
+///
+/// `cred.httpsig-expired`, a `must` the conformance suite catalogues and does
+/// not run against us: "An expired credential is refused even with a valid
+/// signature."
+///
+/// The two halves have to be separated or the test proves nothing. A
+/// credential that fails for any reason looks the same from outside, so this
+/// mints two that differ only in `exp` -- same issuer, same subject, same
+/// `cnf.kid`, both signed by the authority's own key, both presented under a
+/// correct RFC 9421 signature. The future one must read the space and the
+/// past one must not.
+#[tokio::test]
+async fn an_expired_credential_is_refused_despite_a_good_signature() {
+    let s = setup().await;
+    create_post(&s, "3kexpiry", "behind a credential").await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let signing_key = p256::ecdsa::SigningKey::from_slice(&[0x53; 32]).unwrap();
+    let credential_key = p256_did_key(0x53);
+    let authority = actor_keypair(&s.client, AUTHOR_DID).await;
+
+    // A credential the authority would really have issued, but for `exp`.
+    let crafted = |exp_offset: i64| {
+        use rsky_space::credential::{
+            encode, Confirmation, JwtHeader, SpaceClaims, CREDENTIAL_TYP,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let header = JwtHeader {
+            typ: CREDENTIAL_TYP.to_string(),
+            alg: "ES256K".to_string(),
+            // What this authority signs with; a credential naming any other
+            // key would be refused before `exp` was ever looked at.
+            kid: Some("#atproto".to_string()),
+        };
+        let claims = SpaceClaims {
+            iss: AUTHOR_DID.to_string(),
+            sub: beta.clone(),
+            aud: None,
+            iat: (now + exp_offset - 600).max(0) as u64,
+            exp: (now + exp_offset).max(0) as u64,
+            jti: format!("expiry-{exp_offset}"),
+            cnf: Some(Confirmation::kid(&credential_key).expect("a p256 did:key")),
+        };
+        encode(&header, &claims, |input| {
+            rsky_pds::space_auth::sign_with_keypair(&authority, input)
+        })
+        .unwrap()
+    };
+
+    let path = format!(
+        "/xrpc/com.atproto.space.getRecord?space={beta}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kexpiry"
+    );
+
+    // Still valid: it reads, which is what makes the refusal below meaningful.
+    let (status, body) = get_with_headers(
+        &s.client,
+        &path,
+        signed_headers(&crafted(600), AUTHOR_DID, &signing_key),
+    )
+    .await;
+    assert_eq!(
+        status,
+        Status::Ok,
+        "a crafted but unexpired credential was refused, so the expiry case below proves nothing: {body}"
+    );
+
+    // Expired well past the five-second skew.
+    let (status, body) = get_with_headers(
+        &s.client,
+        &path,
+        signed_headers(&crafted(-120), AUTHOR_DID, &signing_key),
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "an expired credential was accepted: {body}"
+    );
+}
