@@ -376,3 +376,59 @@ async fn space_methods_refuse_an_app_password_session() {
     .await;
     assert_eq!(status, Status::Ok, "{body}");
 }
+
+/// The published records sit at the exact paths the spec names.
+///
+/// `policy.publish-records`, a `must` the conformance suite catalogues and
+/// does not run against us: with `publishPolicy` and `publishMembers`, a
+/// `com.atproto.space.policy/self` record and a
+/// `com.atproto.memberspace.member/<did>` record appear in the authority's
+/// repo in the space.
+///
+/// The tests above check that these records are published, rewritten and
+/// taken down, which is the behaviour. None of them checks *where*. A reader
+/// fetches the policy by its path, so moving it -- to a TID, say, as every
+/// other record in a repo uses -- would break every reader while leaving the
+/// publish logic working and its tests green.
+#[tokio::test]
+async fn published_records_sit_at_the_paths_the_spec_names() {
+    const POLICY_COLLECTION: &str = "com.atproto.space.policy";
+    let (_dir, client, token) = setup(json!({
+        "$type": "com.atproto.memberspace.policy",
+        "publishPolicy": true,
+        "publishMembers": true,
+    }))
+    .await;
+
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.memberspace.putMember",
+        &token,
+        json!({"space": space_uri(), "did": MEMBER, "read": true, "write": true}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    // The policy, at `self` -- one record per space, not one per revision.
+    let policy = records(&client, &token, POLICY_COLLECTION).await;
+    assert_eq!(
+        policy
+            .iter()
+            .map(|(rkey, _)| rkey.as_str())
+            .collect::<Vec<_>>(),
+        vec!["self"],
+        "the policy record is not the single `self` record readers fetch"
+    );
+
+    // The member, keyed by the member's own did, so a reader can fetch one
+    // member without listing the collection.
+    let members = records(&client, &token, MEMBER_COLLECTION).await;
+    assert_eq!(
+        members
+            .iter()
+            .map(|(rkey, _)| rkey.as_str())
+            .collect::<Vec<_>>(),
+        vec![MEMBER],
+        "the member record is not keyed by the member's did"
+    );
+}
