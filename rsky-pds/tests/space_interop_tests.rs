@@ -1,10 +1,11 @@
-//! rsky reading a space from the reference PDS, over the wire.
+//! rsky and the reference PDS reading each other's spaces, over the wire.
 //!
 //! The vectors in `rsky-space/tests/reference_vectors.rs` check our codec
 //! against archives the reference wrote. This checks the protocol around them:
 //! a credential obtained from `authorizeSpaceSync`, presented with an RFC 9421
 //! signature, a MAC keyed by an HPKE shared secret, and the archives that come
-//! back from `getRepo` and `exportSpaceMeta`.
+//! back from `getRepo` and `exportSpaceMeta`. Then the reverse: an archive
+//! this crate encoded, which the reference's `importRepo` has to accept.
 //!
 //! Needs Docker and `TS_PDS_IMAGE`, an `@atproto/pds` 0.6.x image (build one
 //! with `docker buildx bake pds` in a checkout of bluesky-social/atproto; see
@@ -16,7 +17,9 @@ mod common;
 use common::start_container_reachable_plc;
 use rsky_space::kem::encapsulate;
 use rsky_space::mac::{verify_commit_mac, CommitFields, MacProfile, ResponseHeaders};
-use rsky_space::star::{decode_star, Drisl, PROFILE_SPACE_META, PROFILE_SPACE_REPO};
+use rsky_space::star::{
+    decode_star, encode_star_as, Drisl, StarFraming, PROFILE_SPACE_META, PROFILE_SPACE_REPO,
+};
 use serde_json::{json, Value};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -175,7 +178,7 @@ async fn post(
 }
 
 #[tokio::test]
-async fn rsky_reads_a_space_the_reference_pds_serves() {
+async fn rsky_and_the_reference_pds_read_each_other() {
     let Ok(image) = std::env::var("TS_PDS_IMAGE") else {
         eprintln!("TS_PDS_IMAGE is not set; skipping the space interop test");
         return;
@@ -404,5 +407,47 @@ async fn rsky_reads_a_space_the_reference_pds_serves() {
             &format!("writer/{did}")[..],
         ],
         "the reference orders the meta body by section"
+    );
+
+    // ---- The other direction: the reference taking what rsky writes. ----
+    //
+    // The 12-01 parity comment asked for the round trip "in both directions".
+    // Everything above is rsky reading the reference. Nothing until now put
+    // bytes this crate produced in front of the reference and made it accept
+    // them, which is the half that matters for account migration: a member
+    // moving to a reference PDS arrives carrying an archive we wrote.
+
+    // Re-encoding what was just decoded must reproduce the reference's bytes
+    // exactly. Both sides claim canonical encoding, so a disagreement about
+    // head width, key order or pair framing shows up here as a byte
+    // difference rather than later as a refusal with no diagnosis. The
+    // archive came off the wire framed, so it is re-encoded framed.
+    let reencoded = encode_star_as(StarFraming::Framed, &repo.metadata, &repo.pairs);
+    assert_eq!(
+        reencoded.len(),
+        archive.len(),
+        "re-encoding the reference's repo archive changed its length"
+    );
+    assert!(
+        reencoded == archive,
+        "re-encoding the reference's repo archive did not reproduce it byte for byte"
+    );
+
+    // And the reference accepts it back. importRepo carries the archive as
+    // its body and names no space: the space is read out of the archive's own
+    // metadata, so this also checks that what we write identifies itself.
+    let res = client
+        .post(pds.url("/xrpc/com.atproto.space.importRepo"))
+        .bearer_auth(&token)
+        .header("content-type", "application/vnd.dasl.star")
+        .body(reencoded)
+        .send()
+        .await
+        .expect("importRepo");
+    let status = res.status();
+    let body = res.text().await.unwrap_or_default();
+    assert!(
+        status.is_success(),
+        "the reference refused an archive this crate encoded: importRepo -> {status}: {body}"
     );
 }
