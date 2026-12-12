@@ -481,4 +481,11 @@ mod tests {
         assert!(cfg.notify.is_none());
         assert!(cfg.clock.now().timestamp() > 0);
     }
+
+    #[test]
+    #[should_panic(expected = "notify token HMAC secret must not be empty")]
+    fn notify_token_derive_rejects_empty_secret() {
+        let space = SpaceId::parse("at:space/did:plc:auth/com.example.f/main").unwrap();
+        let _ = NotifyToken::derive(b"", &space);
+    }
 }

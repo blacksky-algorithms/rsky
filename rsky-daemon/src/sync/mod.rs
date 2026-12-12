@@ -1,18 +1,25 @@
+pub mod notify;
+pub mod repo;
+pub mod writers;
+
 use crate::auth::SyncAuthProvider;
+use crate::client::repo_host::HttpRepoHost;
+use crate::client::space_host::HttpSpaceHost;
 use crate::error::DaemonError;
 use crate::identity::IdentityResolver;
 use crate::metrics::SyncMetrics;
 use crate::store::SpaceStore;
-use crate::types::{Did, NotifyToken, SpaceCredential, SpaceSyncerConfig, Tid};
+use crate::types::{Did, SpaceCredential, SpaceSyncerConfig, Tid};
 use bytes::Bytes;
 use lexicon_cid::Cid;
 use rsky_identity::safe_fetch::SafeClient;
 use rsky_lexicon::com::atproto::space::{
     ConfirmRegistrationInput, ConfirmRegistrationOutput, NotifySpaceUpdateInput,
 };
-use rsky_space::SpaceId;
 use std::sync::Arc;
 use tokio::sync::{Mutex, Semaphore};
+
+pub use notify::confirm_registration;
 
 /// Shared cross-space resource governance passed into every [`SpaceSyncer`] by
 /// a multi-space host.
@@ -54,38 +61,14 @@ pub enum UpdateAction {
     Ignored,
 }
 
-/// Statelessly verify a `com.atproto.space.confirmRegistration` request against
-/// the expected space and [`NotifyToken`], echoing the challenge on success.
-///
-/// Multi-replica hosts (e.g., `acorn-syncer`) can call this directly from any
-/// replica without instantiating a [`SpaceSyncer`].
-pub fn confirm_registration(
-    expected_space: &SpaceId,
-    expected_token: &NotifyToken,
-    input: &ConfirmRegistrationInput,
-) -> Result<ConfirmRegistrationOutput, DaemonError> {
-    if !expected_token.verify(&input.token) {
-        return Err(DaemonError::InvalidNotifyToken);
-    }
-    let incoming = SpaceId::parse(&input.space)?;
-    if &incoming != expected_space {
-        return Err(DaemonError::SpaceMismatch {
-            expected: expected_space.space_ref(),
-            actual: input.space.clone(),
-        });
-    }
-    Ok(ConfirmRegistrationOutput {
-        challenge: input.challenge.clone(),
-    })
-}
-
 /// Pure, deterministic single-space 0016-beta sync state machine (zero `tokio::sleep`).
 pub struct SpaceSyncer<S: SpaceStore> {
-    config: SpaceSyncerConfig,
-    store: Arc<S>,
-    auth: Arc<dyn SyncAuthProvider>,
-    resources: SyncerResources,
-    credential: Mutex<Option<SpaceCredential>>,
+    pub(crate) config: SpaceSyncerConfig,
+    pub(crate) store: Arc<S>,
+    pub(crate) auth: Arc<dyn SyncAuthProvider>,
+    pub(crate) resources: SyncerResources,
+    pub(crate) credential: Mutex<Option<SpaceCredential>>,
+    auth_lock: Mutex<()>,
 }
 
 impl<S: SpaceStore> SpaceSyncer<S> {
@@ -101,6 +84,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             auth,
             resources,
             credential: Mutex::new(None),
+            auth_lock: Mutex::new(()),
         }
     }
 
@@ -125,35 +109,137 @@ impl<S: SpaceStore> SpaceSyncer<S> {
         self.credential.lock().await.clone()
     }
 
+    /// Ensure a valid, non-stale credential is cached, renewing automatically at
+    /// 80% of `(exp - iat)` or when the authority's `#atproto_pds` migrates.
+    pub(crate) async fn ensure_credential(&self) -> Result<SpaceCredential, DaemonError> {
+        let authority_did = Did::parse(&self.config.space.authority)?;
+        let authority_id = self
+            .resources
+            .resolver
+            .resolve(&authority_did, false)
+            .await?;
+        let meta = self.store.space_meta().await?;
+        let migrated = meta
+            .authority_pds
+            .as_ref()
+            .is_some_and(|prev| prev != &authority_id.pds_url);
+
+        let now = self.config.clock.now().timestamp().max(0) as u64;
+        if !migrated {
+            let guard = self.credential.lock().await;
+            if let Some(ref cred) = *guard {
+                if now < cred.renew_at() {
+                    return Ok(cred.clone());
+                }
+            }
+        }
+        let _auth_guard = self.auth_lock.lock().await;
+        // Re-check once inside single-flight lock in case another caller just renewed.
+        let now2 = self.config.clock.now().timestamp().max(0) as u64;
+        let meta2 = self.store.space_meta().await?;
+        let migrated2 = meta2
+            .authority_pds
+            .as_ref()
+            .is_some_and(|prev| prev != &authority_id.pds_url);
+        if !migrated2 {
+            let guard = self.credential.lock().await;
+            if let Some(ref cred) = *guard {
+                if now2 < cred.renew_at() {
+                    return Ok(cred.clone());
+                }
+            }
+        }
+        let (cred, _) = self.authorize_locked().await?;
+        Ok(cred)
+    }
+
     /// Authorize (or reauthorize) sync for this space with a fresh ephemeral P-256 key.
     pub async fn authorize(&self) -> Result<(SpaceCredential, Option<Tid>), DaemonError> {
-        todo!("implemented in S1a")
+        let _auth_guard = self.auth_lock.lock().await;
+        self.authorize_locked().await
+    }
+
+    async fn authorize_locked(&self) -> Result<(SpaceCredential, Option<Tid>), DaemonError> {
+        let authority_did = Did::parse(&self.config.space.authority)?;
+        let authority_id = self
+            .resources
+            .resolver
+            .resolve(&authority_did, false)
+            .await?;
+        let authority_aud = format!("{}#atproto_pds", self.config.space.authority);
+        let assertions = self
+            .auth
+            .auth_assertions(&self.config.space, &authority_aud)
+            .await?;
+
+        let space_host = HttpSpaceHost::new(&self.resources.safe_http);
+        let (cred, space_rev) = match space_host
+            .authorize_space_sync(
+                &authority_id.pds_url,
+                &self.config.space,
+                &assertions,
+                self.config.notify.as_ref(),
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(DaemonError::SpaceDeleted) => {
+                *self.credential.lock().await = None;
+                self.store.purge_space().await?;
+                return Err(DaemonError::SpaceDeleted);
+            }
+            Err(e) => return Err(e),
+        };
+
+        *self.credential.lock().await = Some(cred.clone());
+        let mut meta = self.store.space_meta().await?;
+        if meta.authority_pds.as_ref() != Some(&authority_id.pds_url) {
+            meta.authority_pds = Some(authority_id.pds_url);
+            self.store.save_space_meta(&meta).await?;
+        }
+        Ok((cred, space_rev))
     }
 
     /// Run a full or incremental `listWriters` sweep and sync every updated writer repo.
     pub async fn sweep(&self) -> Result<SweepReport, DaemonError> {
-        todo!("implemented in S1a")
+        self.sweep_inner().await
     }
 
     /// Incrementally sync a single writer repo via `listRepoOps`, falling back to
     /// framed STAR recovery if history is unavailable or diverged.
-    pub async fn sync_repo(&self, _repo: &Did) -> Result<(), DaemonError> {
-        todo!("implemented in S1a")
+    pub async fn sync_repo(&self, repo: &Did) -> Result<(), DaemonError> {
+        self.sync_repo_inner(repo).await
     }
 
     /// Force a full-state framed STAR recovery (`getRepo`) for a single writer repo.
-    pub async fn recover_repo(&self, _repo: &Did) -> Result<(), DaemonError> {
-        todo!("implemented in S1a")
+    pub async fn recover_repo(&self, repo: &Did) -> Result<(), DaemonError> {
+        self.recover_repo_inner(repo).await
     }
 
     /// Enumerate blob CIDs in a writer's space repo with cycle protection.
-    pub async fn list_blobs(&self, _repo: &Did) -> Result<Vec<Cid>, DaemonError> {
-        todo!("implemented in S1a")
+    pub async fn list_blobs(&self, repo: &Did) -> Result<Vec<Cid>, DaemonError> {
+        let cred = self.ensure_credential().await?;
+        let id = self.resources.resolver.resolve(repo, false).await?;
+        let client = HttpRepoHost::new(&self.resources.safe_http);
+        client
+            .list_blobs(&id.pds_url, &self.config.space, repo, &cred)
+            .await
     }
 
     /// Fetch and CIDv1-raw-SHA256-verify a single blob from a writer's repo host.
-    pub async fn fetch_blob(&self, _repo: &Did, _cid: &Cid) -> Result<Bytes, DaemonError> {
-        todo!("implemented in S1a")
+    pub async fn fetch_blob(&self, repo: &Did, cid: &Cid) -> Result<Bytes, DaemonError> {
+        let _permit = self
+            .resources
+            .blob_transfer_limiter
+            .acquire()
+            .await
+            .map_err(|_| DaemonError::Store("blob limiter closed".into()))?;
+        let cred = self.ensure_credential().await?;
+        let id = self.resources.resolver.resolve(repo, false).await?;
+        let client = HttpRepoHost::new(&self.resources.safe_http);
+        client
+            .get_blob(&id.pds_url, &self.config.space, repo, cid, &cred)
+            .await
     }
 
     /// Statelessly validate a `com.atproto.space.confirmRegistration` request.
@@ -170,9 +256,9 @@ impl<S: SpaceStore> SpaceSyncer<S> {
     /// Validate and process an inbound `com.atproto.space.notifySpaceUpdate`.
     pub async fn handle_space_update(
         &self,
-        _input: NotifySpaceUpdateInput,
+        input: NotifySpaceUpdateInput,
     ) -> Result<UpdateAction, DaemonError> {
-        todo!("implemented in S1a")
+        self.handle_space_update_inner(input).await
     }
 }
 
@@ -183,9 +269,10 @@ mod tests {
     use crate::identity::ResolvedIdentity;
     use crate::metrics::NoopMetrics;
     use crate::store::InMemoryStore;
-    use crate::types::NotifyConfig;
+    use crate::types::{NotifyConfig, NotifyToken};
     use async_trait::async_trait;
     use rsky_identity::safe_fetch::NetworkPolicy;
+    use rsky_space::SpaceId;
     use std::time::Duration;
     use url::Url;
 
@@ -208,7 +295,6 @@ mod tests {
         let other_space = SpaceId::parse("at:space/did:plc:auth/com.example.f/other").unwrap();
         let token = NotifyToken::derive(b"secret", &space);
 
-        // Without notify configured, confirm_registration rejects.
         let cfg_no_notify = SpaceSyncerConfig::new(space.clone());
         let store = Arc::new(InMemoryStore::new(space.clone()));
         let auth = Arc::new(NoopAuthProvider);
@@ -234,7 +320,6 @@ mod tests {
             Err(DaemonError::InvalidNotifyToken)
         ));
 
-        // With notify configured, echoes valid challenge and rejects wrong token/space.
         let mut cfg = SpaceSyncerConfig::new(space.clone());
         cfg.notify = Some(NotifyConfig {
             endpoint: Url::parse("https://syncer.example").unwrap(),
@@ -272,5 +357,83 @@ mod tests {
             }),
             Err(DaemonError::SpaceMismatch { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn ensure_credential_single_flights_concurrent_callers() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        struct UrlResolver(Url);
+        #[async_trait::async_trait]
+        impl IdentityResolver for UrlResolver {
+            async fn resolve(
+                &self,
+                _did: &Did,
+                _force_refresh: bool,
+            ) -> Result<ResolvedIdentity, DaemonError> {
+                Ok(ResolvedIdentity {
+                    pds_url: self.0.clone(),
+                    kem_key: None,
+                    signing_key: None,
+                })
+            }
+        }
+
+        let server = MockServer::start().await;
+        let space = SpaceId::parse("at:space/did:plc:auth/com.example.f/main").unwrap();
+        let sp_ref = space.space_ref();
+        let sp_auth = space.authority.clone();
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.space.authorizeSpaceSync"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let kid = body["credentialKey"].as_str().unwrap().to_string();
+                let h = base64::Engine::encode(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                    serde_json::to_vec(
+                        &serde_json::json!({"typ": "atproto-space-credential+jwt", "alg": "ES256K"}),
+                    )
+                    .unwrap(),
+                );
+                let p = base64::Engine::encode(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                    serde_json::to_vec(&serde_json::json!({
+                        "iss": sp_auth,
+                        "sub": sp_ref,
+                        "jti": "j1",
+                        "iat": 1,
+                        "exp": 4102444800u64,
+                        "cnf": {"kid": kid}
+                    }))
+                    .unwrap(),
+                );
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(50))
+                    .set_body_json(serde_json::json!({"credential": format!("{h}.{p}.sig")}))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let resources = SyncerResources {
+            recovery_limiter: Arc::new(Semaphore::new(1)),
+            blob_transfer_limiter: Arc::new(Semaphore::new(1)),
+            safe_http: SafeClient::new(
+                NetworkPolicy::PERMISSIVE,
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap(),
+            resolver: Arc::new(UrlResolver(Url::parse(&server.uri()).unwrap())),
+            metrics: Arc::new(NoopMetrics),
+        };
+        let syncer = SpaceSyncer::new(
+            SpaceSyncerConfig::new(space.clone()),
+            Arc::new(InMemoryStore::new(space)),
+            Arc::new(NoopAuthProvider),
+            resources,
+        );
+        let (c1, c2) = tokio::join!(syncer.ensure_credential(), syncer.ensure_credential());
+        assert_eq!(c1.unwrap().credential_key, c2.unwrap().credential_key);
     }
 }

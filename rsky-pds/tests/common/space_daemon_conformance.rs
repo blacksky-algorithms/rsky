@@ -65,8 +65,12 @@ impl IdentityResolver for PlcIdentityResolver {
         let mut pds_url = Url::parse(&pds_str).map_err(|e| DaemonError::Identity(e.to_string()))?;
         // Docker containers publish `host.docker.internal` for cross-container
         // reachability; host-side syncer tests connect via loopback.
-        if pds_url.host_str() == Some("host.docker.internal") {
+        if matches!(
+            pds_url.host_str(),
+            Some("host.docker.internal") | Some("127.0.0.1") | Some("localhost")
+        ) {
             let _ = pds_url.set_host(Some("127.0.0.1"));
+            let _ = pds_url.set_scheme("http");
         }
         let extract_key = |fragment: &str| -> Option<String> {
             doc.verification_method

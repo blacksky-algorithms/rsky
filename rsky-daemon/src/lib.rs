@@ -1,6 +1,7 @@
 //! Strictly ATProto 0016-beta single-space permissioned-data syncer library.
 
 pub mod auth;
+pub mod client;
 pub mod error;
 pub mod identity;
 pub mod metrics;
@@ -10,9 +11,11 @@ pub mod types;
 
 pub use auth::{NoopAuthProvider, SyncAssertions, SyncAuthProvider};
 pub use error::{DaemonError, ErrorDisposition};
-pub use identity::{IdentityResolver, ResolvedIdentity};
+pub use identity::{IdentityResolver, ResolvedIdentity, RskyIdentityResolver};
 pub use metrics::{NoopMetrics, SyncMetrics};
 pub use rsky_space::SpaceId;
+#[cfg(feature = "sqlite")]
+pub use store::SqliteStore;
 pub use store::{InMemoryStore, NotifyingStore, SpaceStore};
 pub use sync::{confirm_registration, SpaceSyncer, SweepReport, SyncerResources, UpdateAction};
 pub use types::{

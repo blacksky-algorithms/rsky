@@ -514,8 +514,7 @@ async fn p8_space_deleted_confirms_before_purging() {
     );
     syncer.sweep().await.unwrap();
 
-    // (b) Authority returns 500 -> retain local copy.
-    pds.state.write().unwrap().faults.auth_500 = true;
+    // (a0) Authority still serves space -> DeletionUnconfirmed, retain local copy.
     let act = syncer
         .handle_space_update(NotifySpaceUpdateInput {
             space: space.space_ref(),
@@ -525,6 +524,19 @@ async fn p8_space_deleted_confirms_before_purging() {
         .await
         .unwrap();
     assert_eq!(act, UpdateAction::DeletionUnconfirmed);
+    assert!(!store.is_purged());
+
+    // (b) Authority returns 500 -> propagate retryable error (do not ACK), retain local copy.
+    pds.state.write().unwrap().faults.auth_500 = true;
+    let err = syncer
+        .handle_space_update(NotifySpaceUpdateInput {
+            space: space.space_ref(),
+            token: token_str.clone(),
+            update: SpaceUpdateEvent::SpaceDeleted,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DaemonError::UpstreamHttp { status: 500, .. }));
     assert!(!store.is_purged());
 
     // (a) Authority confirms SpaceDeleted -> purge local copy.
@@ -596,6 +608,21 @@ async fn p9_writer_lifecycle_isolation_and_removal() {
         g.faults
             .writer_errors
             .insert(CAROL.into(), (404, "RepoNotFound".into()));
+        // Carol cleared her repo and was subsequently GC'd, so listWriters advertises
+        // a newer repoRev with the empty digest.
+        g.writers.retain(|w| match w {
+            rsky_lexicon::com::atproto::space::WriterEntry::RepoWrite { repo, .. }
+            | rsky_lexicon::com::atproto::space::WriterEntry::RepoRemoved { repo, .. } => {
+                repo != CAROL
+            }
+        });
+        g.writers
+            .push(rsky_lexicon::com::atproto::space::WriterEntry::RepoWrite {
+                repo: CAROL.into(),
+                repo_rev: "3jzfcijpj2z2e".into(),
+                data: rsky_space::LtHash::new().hash().to_vec(),
+                space_rev: "3jzfcijpj2z2f".into(),
+            });
     }
 
     let report = syncer.sweep().await.unwrap();
@@ -616,7 +643,7 @@ async fn p9_writer_lifecycle_isolation_and_removal() {
         .unwrap()
         .is_none());
 
-    pds.mark_writer_removed(ALICE, "3jzfcijpj2z2e");
+    pds.mark_writer_removed(ALICE, "3jzfcijpj2z2g");
     syncer.sweep().await.unwrap();
     assert!(store
         .repo_head(&Did::parse(ALICE).unwrap())

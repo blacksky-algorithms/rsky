@@ -10,14 +10,12 @@ mod common;
 mod conformance;
 
 use common::start_container_reachable_plc;
-use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 struct DockerPds {
     name: String,
     port: u16,
-    data: PathBuf,
 }
 
 impl DockerPds {
@@ -31,7 +29,6 @@ impl Drop for DockerPds {
         let _ = Command::new("docker")
             .args(["rm", "-f", &self.name])
             .output();
-        let _ = std::fs::remove_dir_all(&self.data);
     }
 }
 
@@ -46,17 +43,6 @@ fn free_port() -> u16 {
 async fn start_ts_pds(image: &str, plc_port: u16, suffix: &str) -> DockerPds {
     let port = free_port();
     let name = format!("rsky-daemon-interop-{}-{suffix}", std::process::id());
-    let data = std::env::temp_dir().join(&name);
-    std::fs::create_dir_all(data.join("blocks")).expect("create pds data dir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for dir in [data.as_path(), &data.join("blocks")] {
-            let mut perms = std::fs::metadata(dir).unwrap().permissions();
-            perms.set_mode(0o777);
-            std::fs::set_permissions(dir, perms).unwrap();
-        }
-    }
     let hex = "c".repeat(64);
     let mut cmd = Command::new("docker");
     cmd.args(["run", "-d", "--name", &name]);
@@ -65,10 +51,10 @@ async fn start_ts_pds(image: &str, plc_port: u16, suffix: &str) -> DockerPds {
     }
     let out = cmd
         .args(["-p", &format!("127.0.0.1:{port}:{port}")])
-        .args(["-v", &format!("{}:/pds", data.display())])
+        .args(["--tmpfs", "/pds:rw,mode=1777"])
         .args(["--add-host", "host.docker.internal:host-gateway"])
         .args(["-e", &format!("PDS_PORT={port}")])
-        .args(["-e", &format!("PDS_HOSTNAME=host.docker.internal:{port}")])
+        .args(["-e", "PDS_HOSTNAME=localhost"])
         .args([
             "-e",
             "PDS_DATA_DIRECTORY=/pds",
@@ -109,9 +95,9 @@ async fn start_ts_pds(image: &str, plc_port: u16, suffix: &str) -> DockerPds {
         "docker run failed for {image}:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let pds = DockerPds { name, port, data };
+    let pds = DockerPds { name, port };
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(90) {
+    while started.elapsed() < Duration::from_secs(30) {
         if let Ok(res) = reqwest::get(format!("{}/xrpc/_health", pds.url())).await {
             if res.status().is_success() {
                 return pds;
@@ -119,7 +105,21 @@ async fn start_ts_pds(image: &str, plc_port: u16, suffix: &str) -> DockerPds {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    panic!("TS_PDS_IMAGE container {} did not become healthy", pds.name);
+    let logs = Command::new("docker")
+        .args(["logs", &pds.name])
+        .output()
+        .map(|o| {
+            format!(
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        })
+        .unwrap_or_default();
+    panic!(
+        "TS_PDS_IMAGE container {} did not become healthy:\n{logs}",
+        pds.name
+    );
 }
 
 #[tokio::test]
@@ -135,10 +135,25 @@ async fn tier2b_rsky_daemon_against_ts_pds_and_cross_pds_federation() {
     let ts_pds = start_ts_pds(&image, plc_port, "ts").await;
     conformance::run_live_conformance(&ts_pds.url(), &ts_pds.url(), &plc_url, "ts2ts").await;
 
-    // Matrix 3: Cross-PDS federation (rsky-pds <-> @atproto/pds in both directions)
+    // Matrix 3: Cross-PDS federation (rsky-pds <-> @atproto/pds in both directions).
+    // `common::serve_in_on` binds 127.0.0.1, so forward a 0.0.0.0 port to it for container reachability.
     let rsky_port = free_port();
+    let proxy_listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = proxy_listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(mut outbound) =
+                    tokio::net::TcpStream::connect(("127.0.0.1", rsky_port)).await
+                {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+
     std::env::set_var("PDS_DID_PLC_URL", &plc_url);
-    std::env::set_var("PDS_HOSTNAME", format!("host.docker.internal:{rsky_port}"));
+    std::env::set_var("PDS_HOSTNAME", format!("host.docker.internal:{proxy_port}"));
     std::env::set_var("PDS_PORT", rsky_port.to_string());
     std::env::set_var("PDS_SERVICE_HANDLE_DOMAINS", ".test");
     std::env::set_var("PDS_INVITE_REQUIRED", "false");

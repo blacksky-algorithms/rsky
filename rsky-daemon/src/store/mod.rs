@@ -1,4 +1,6 @@
 pub mod memory;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 
 use crate::error::DaemonError;
 use crate::types::{
@@ -9,6 +11,8 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 
 pub use memory::InMemoryStore;
+#[cfg(feature = "sqlite")]
+pub use sqlite::SqliteStore;
 
 /// Single atomic durability boundary for one space (Option B).
 ///
