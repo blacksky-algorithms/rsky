@@ -7852,3 +7852,109 @@ async fn a_policy_type_change_discards_the_member_list() {
         "the member list survived a round trip through another policy type"
     );
 }
+
+/// A removed writer comes back when it writes again.
+///
+/// `writers.removed-writer-retracked`, a `must` the conformance suite
+/// catalogues and does not run against us: an account removed with
+/// `removeWriter` is back in `listRepos` after its next write.
+///
+/// `removeWriter` retires an entry, it does not bar an account. The existing
+/// coverage stops at the removal -- the repo is marked `repoRemoved` at a
+/// new space revision with no `repoRev` -- and a host that treated that as a
+/// ban would look identical until the account wrote again, at which point
+/// its writes would vanish from every syncer with nothing raised. The
+/// decision about who may write belongs to the policy; this entry is only a
+/// record of who has.
+#[tokio::test]
+async fn a_removed_writer_is_tracked_again_on_its_next_write() {
+    use rsky_common::tid::TID;
+    const LXM: &str = "com.atproto.space.notifyRepoUpdate";
+    let s = setup().await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+    let member_keypair = actor_keypair(&s.client, MEMBER_DID).await;
+    let credential = mint_credential(&s).await;
+
+    let now_micros = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as usize
+    };
+    let member_writes = |rev: String| {
+        let (client, keypair, beta) = (&s.client, &member_keypair, &beta);
+        async move {
+            let token = mint_space_service_token(keypair, MEMBER_DID, AUTHOR_DID, LXM).unwrap();
+            let (status, body) = post_json(
+                client,
+                "/xrpc/com.atproto.space.notifyRepoUpdate",
+                &token,
+                json!({
+                    "space": beta,
+                    "repo": MEMBER_DID,
+                    "repoRev": rev,
+                    "data": {"$bytes": "q83vEjRWeJCrze8SNFZ4kKvN7xI0VniQq83vEjRWeJA"}
+                }),
+            )
+            .await;
+            assert_eq!(status, Status::Ok, "the member's write failed: {body}");
+        }
+    };
+    let entry = || async {
+        let (status, body) = get_json(
+            &s.client,
+            &format!("/xrpc/com.atproto.space.listRepos?space={}", s.space),
+            &credential,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        body["repos"].as_array().and_then(|a| {
+            // The entry names its account as `did` in one listing form
+            // and `repo` in the other; this test is about the entry, not
+            // about which spelling the route chose.
+            a.iter()
+                .find(|r| r["did"] == MEMBER_DID || r["repo"] == MEMBER_DID)
+                .cloned()
+        })
+    };
+
+    member_writes(TID::from_time(now_micros(), 0).to_string()).await;
+    assert!(
+        entry().await.is_some(),
+        "the member's first write was not tracked"
+    );
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.removeWriter",
+        &s.author_token,
+        json!({"space": beta, "repo": MEMBER_DID}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    // A plain listing simply drops it. The retired `repoRemoved` marker
+    // belongs to the sequenced view a syncer pages through from a cursor,
+    // which `notify_repo_update_advances_the_writer_set` already covers.
+    match entry().await {
+        None => {}
+        Some(e) => assert_eq!(
+            e["$type"], "com.atproto.space.defs#repoRemoved",
+            "the writer was neither dropped nor retired: {e}"
+        ),
+    }
+
+    // Writing again brings it back as a live writer, not a retired one.
+    let rev = TID::from_time(now_micros(), 1).to_string();
+    member_writes(rev.clone()).await;
+    let back = entry()
+        .await
+        .expect("the writer is missing after writing again");
+    assert_ne!(
+        back["$type"], "com.atproto.space.defs#repoRemoved",
+        "a removed writer stayed retired after writing again: {back}"
+    );
+    assert_eq!(
+        back["repoRev"], rev,
+        "the entry came back without the revision it was written at: {back}"
+    );
+}
