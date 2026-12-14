@@ -2983,8 +2983,24 @@ async fn inbound_notify_space_deleted_leaves_local_repos_readable() {
         .await;
 
     // A personal space anchored on the local account exercises the
-    // service-auth verification path hermetically.
+    // service-auth verification path hermetically. It is created before it is
+    // written to: the authority may not write into a space that does not
+    // exist, as the reference refuses that in `ensureRepo`. This test used to
+    // rely on the first write creating the space, which left a repo with no
+    // definition behind it.
     let local_space = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/self");
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.createSpace",
+        &author_token,
+        json!({
+            "spaceType": SPACE_TYPE,
+            "skey": "self",
+            "policy": {"$type": "com.atproto.personalspace.policy"},
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
     let (status, _) = post_json(
         &client,
         "/xrpc/com.atproto.space.createRecord",
@@ -8129,5 +8145,85 @@ async fn a_space_that_was_never_created_is_refused() {
         status,
         Status::Ok,
         "a defined space did not answer getSpace: {body}"
+    );
+}
+
+/// The authority cannot write into a space it never created.
+///
+/// The reference refuses this in `ensureRepo`
+/// (`packages/pds/src/actor-store/space/transactor.ts:452`):
+///
+/// ```text
+/// if (ref.spaceDid === this.did) {
+///   const existing = await this.getSpace(ref.toString())
+///   if (!existing || existing.deletedAt) throw SpaceNotFound
+/// }
+/// await this.ensureSpace(ref)
+/// ```
+///
+/// The guard is deliberately narrow: it fires only when the writer is the
+/// space's own authority. A member writing into someone else's space
+/// legitimately starts with an empty repo, which is what `ensureSpace` is
+/// for, so the check must not reach that case.
+///
+/// This branch has no such check -- `put_record` authorizes with
+/// `session_permits`, which reads OAuth scopes and never looks for a space
+/// definition -- so the write succeeds and leaves a `space_repo` row with no
+/// `space_def` row behind it. That orphan is then invisible to `getSpace` and
+/// `authorizeSpaceSync`, which resolve through the definition, while
+/// `listSpaces` still advertises it from its `space_repo` arm.
+///
+/// Found on the droplet: Colibri wrote a user's preferences into
+/// `social.colibri.beta.actor.preferences/self` without creating it, and the
+/// row it left (2 records, 6 oplog entries, no definition) is what sent two
+/// rounds of diagnosis chasing a policy bug that was not there.
+#[tokio::test]
+async fn the_authority_cannot_write_into_a_space_it_never_created() {
+    let s = setup().await;
+    let undefined = format!("at:space/{AUTHOR_DID}/com.example.nevercreated/self");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({
+            "space": undefined,
+            "repo": AUTHOR_DID,
+            "collection": COLLECTION,
+            "rkey": "3korphan",
+            "record": {"text": "into a space that was never created"},
+        }),
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "the authority wrote into a space that was never created: {body}"
+    );
+    assert_eq!(
+        body["error"], "SpaceNotFound",
+        "expected SpaceNotFound, got: {body}"
+    );
+
+    // The write must leave nothing behind: no repo for a space with no
+    // definition, so `listSpaces` cannot advertise what `getSpace` denies.
+    let (status, body) = get_json(
+        &s.client,
+        "/xrpc/com.atproto.space.listSpaces",
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let listed = body["spaces"]
+        .as_array()
+        .map(|spaces| {
+            spaces
+                .iter()
+                .any(|entry| entry["space"].as_str() == Some(undefined.as_str()))
+        })
+        .unwrap_or(false);
+    assert!(
+        !listed,
+        "listSpaces advertises a space that was never created: {body}"
     );
 }

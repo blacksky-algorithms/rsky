@@ -279,6 +279,22 @@ pub async fn apply_space_writes(
     space: &SpaceId,
     writes: Vec<SpaceWrite>,
 ) -> Result<SpaceCommitResult, ApiError> {
+    // The authority may not write into a space it never created. The
+    // reference refuses this in `ensureRepo`
+    // (`packages/pds/src/actor-store/space/transactor.ts:452`), and the guard
+    // there is narrow in the same way: it fires only when the writer is the
+    // space's own authority. A member writing into someone else's space
+    // legitimately starts with an empty repo, so this must not reach that
+    // case.
+    //
+    // Without it the write succeeds and leaves a `space_repo` row with no
+    // `space_def` behind it. That orphan is invisible to `getSpace` and
+    // `authorizeSpaceSync`, which resolve through the definition, while
+    // `listSpaces` still advertises it from its own `space_repo` arm -- so
+    // the account is told it has a space that nothing else will serve.
+    if did == space.authority {
+        host::local_space_def(actor_store, blobstore_factory, space).await?;
+    }
     let transactor = actor_store
         .transact(
             did.to_string(),
