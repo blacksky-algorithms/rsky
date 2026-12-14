@@ -488,16 +488,20 @@ async fn repo_lifecycle_flags_and_listing() {
     let space = space();
     let uri = space.uri();
 
+    // Both of these read the repo table, so a store with no repo row reports
+    // RepoNotFound. SpaceNotFound is for a missing *definition*, which
+    // `live_space_def` raises; the two were one variant until the lexicon's
+    // own distinction was restored.
     assert!(store.repo_state(&uri).await.unwrap().is_none());
     let err = store.live_repo_state(&uri).await.unwrap_err();
     assert!(matches!(
         err.downcast_ref::<SpaceStoreError>(),
-        Some(SpaceStoreError::SpaceNotFound(_))
+        Some(SpaceStoreError::RepoNotFound(_))
     ));
     let err = store.list_repo_ops(&uri, None, None, 10).await.unwrap_err();
     assert!(matches!(
         err.downcast_ref::<SpaceStoreError>(),
-        Some(SpaceStoreError::SpaceNotFound(_))
+        Some(SpaceStoreError::RepoNotFound(_))
     ));
 
     store

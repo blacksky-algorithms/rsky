@@ -79,6 +79,24 @@ async fn compacted_history_is_unavailable_over_the_wire() {
     let auth = Header::new("Authorization", format!("Bearer {token}"));
 
     let space = format!("at://{DID}/space/{SPACE_TYPE}/self");
+    // Created before it is written to: the authority may not write into a
+    // space that does not exist. This test used to rely on the first write
+    // bringing the space into being, which left a repo with no definition.
+    let created = client
+        .post("/xrpc/com.atproto.space.createSpace")
+        .header(ContentType::JSON)
+        .header(auth.clone())
+        .body(
+            json!({
+                "spaceType": SPACE_TYPE,
+                "skey": "self",
+                "policy": {"$type": "com.atproto.personalspace.policy"},
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    assert_eq!(created.status(), Status::Ok);
     let mut revs: Vec<String> = Vec::new();
     for i in 0..5 {
         let response = client
