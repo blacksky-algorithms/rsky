@@ -8052,3 +8052,82 @@ async fn a_record_is_capped_where_the_reference_caps_it() {
         "applyWrites took a record over the reference's limit: {body}"
     );
 }
+
+/// A space that was never created is refused, and says so distinctly from a
+/// space whose repo is missing.
+///
+/// Found through Colibri, an independent AppView, whose `authorizeSpaceSync`
+/// for a user's personal space was refused while the same burst of calls for
+/// six community spaces succeeded. Reading the store settled it: that space
+/// had a `space_repo` row and no `space_def` row, so there was no policy to
+/// evaluate, and the refusal was right. The reference refuses it too --
+/// `getActiveSpacePolicy` wants both the space row and the policy row
+/// (`packages/pds/src/actor-store/space/reader.ts:55`).
+///
+/// What cost the time was the wording. `SpaceStoreError::SpaceNotFound` reads
+/// "no repo for `{0}`" and is raised by `live_space_def` for a missing
+/// definition as well as by `live_repo_state` for a missing repo, so the
+/// message named the wrong one of its two causes and sent two rounds of
+/// diagnosis the wrong way. This pins the behaviour so a later reading of
+/// that message cannot quietly change what the routes do.
+#[tokio::test]
+async fn a_space_that_was_never_created_is_refused() {
+    let s = setup().await;
+    let undefined = format!("at:space/{AUTHOR_DID}/com.example.neverdefined/self");
+
+    // getSpace, as the authority, on a space with no definition.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getSpace?space={}",
+            urlencoding::encode(&undefined)
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "a space that was never created answered getSpace: {body}"
+    );
+    assert_eq!(
+        body["error"], "SpaceNotFound",
+        "expected SpaceNotFound for an undefined space, got: {body}"
+    );
+
+    // The same space, for the credential path the AppView uses. It must refuse
+    // for the same reason rather than minting against an absent policy.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.authorizeSpaceSync",
+        &s.author_token,
+        json!({
+            "space": undefined,
+            "credentialKey": "did:key:zDnaeUKTWUXc1mxSkAuSkuDpohfBpeHUKvEBXtYVCPDj9EJ5n",
+        }),
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "a space that was never created minted a credential: {body}"
+    );
+
+    // And the contrast: the suite's own space, which does have a definition,
+    // answers getSpace. Without this the assertions above would pass against a
+    // route that refused everything.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getSpace?space={}",
+            urlencoding::encode(&s.space)
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(
+        status,
+        Status::Ok,
+        "a defined space did not answer getSpace: {body}"
+    );
+}
