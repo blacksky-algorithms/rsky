@@ -8227,3 +8227,115 @@ async fn the_authority_cannot_write_into_a_space_it_never_created() {
         "listSpaces advertises a space that was never created: {body}"
     );
 }
+
+/// A space that exists but holds no repo for this account answers
+/// `RepoNotFound`, not `SpaceNotFound`.
+///
+/// The lexicon declares both, and they mean different things: `SpaceNotFound`
+/// for a space that does not exist, `RepoNotFound` for one that does while
+/// this account has written nothing into it. The reference keeps them apart --
+/// `listRepoOps.ts:56` throws `RepoNotFound` with "Could not find repo for
+/// space" when the commit is absent, and reserves `SpaceNotFound` for a
+/// missing space.
+///
+/// This branch collapses both into `SpaceNotFound`, because
+/// `live_repo_state` (`actor_store/space/mod.rs:430`) raises
+/// `SpaceStoreError::SpaceNotFound` when the repo row is missing, and eight
+/// routes read through it -- getRecord, listRecords, listRepoOps, getBlob,
+/// listBlobs, getLatestCommit and registerNotify among them.
+///
+/// Found through Colibri: its community has a `moderation` space and a voice
+/// channel that nothing has written to yet, and `listRepoOps` on those told
+/// it the space did not exist. A client acting on the declared names reads
+/// that as "the space is gone" rather than "nothing to sync yet", which is
+/// the misreading Rudy's 12-07 item 5 was about.
+#[tokio::test]
+async fn an_empty_space_says_repo_not_found_not_space_not_found() {
+    let s = setup().await;
+
+    // A space that exists and has never been written to. `createSpace` writes
+    // the definition without creating a repo.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({
+            "spaceType": "com.example.emptyspace",
+            "skey": "self",
+            "policy": {"$type": "com.atproto.personalspace.policy"},
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let empty = format!("at:space/{AUTHOR_DID}/com.example.emptyspace/self");
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRepoOps?space={}&repo={AUTHOR_DID}",
+            urlencoding::encode(&empty)
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_ne!(status, Status::Ok, "an empty space listed ops: {body}");
+    assert_eq!(
+        body["error"], "RepoNotFound",
+        "an existing space with no repo must not claim the space is missing: {body}"
+    );
+
+    // `listRepoOps` does not separate the two cases, and neither does the
+    // reference: it reaches `if (!commit) throw RepoNotFound` whether the
+    // space is merely empty or was never created, because `assertSpaceRead`
+    // is an auth check and the store read does not look for the space. So a
+    // space that does not exist answers the same way here.
+    let undefined = format!("at:space/{AUTHOR_DID}/com.example.notaspace/self");
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRepoOps?space={}&repo={AUTHOR_DID}",
+            urlencoding::encode(&undefined)
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_ne!(status, Status::Ok, "{body}");
+    assert_eq!(
+        body["error"], "RepoNotFound",
+        "listRepoOps does not distinguish the two, as the reference does not: {body}"
+    );
+
+    // The distinction is kept where it exists. `getSpace` resolves through
+    // the definition, so it still separates a space that was never created
+    // from one that is merely empty.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getSpace?space={}",
+            urlencoding::encode(&undefined)
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_ne!(status, Status::Ok, "{body}");
+    assert_eq!(
+        body["error"], "SpaceNotFound",
+        "getSpace must still call a space that was never created SpaceNotFound: {body}"
+    );
+
+    // ... and answers for the empty one, which does have a definition.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getSpace?space={}",
+            urlencoding::encode(&empty)
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(
+        status,
+        Status::Ok,
+        "getSpace did not answer for an existing but empty space: {body}"
+    );
+}

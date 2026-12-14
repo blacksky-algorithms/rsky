@@ -112,6 +112,12 @@ pub fn space_error(error: anyhow::Error) -> ApiError {
         Some(SpaceStoreError::SpaceNotFound(_)) => {
             ApiError::BadRequest("SpaceNotFound".to_string(), error.to_string())
         }
+        // Declared beside SpaceNotFound and distinct from it: the space is
+        // here, this account just has nothing in it yet. The reference throws
+        // this one from `listRepoOps.ts:56`.
+        Some(SpaceStoreError::RepoNotFound(_)) => {
+            ApiError::BadRequest("RepoNotFound".to_string(), error.to_string())
+        }
         Some(SpaceStoreError::SpaceDeleted(_)) => {
             ApiError::BadRequest("SpaceDeleted".to_string(), error.to_string())
         }

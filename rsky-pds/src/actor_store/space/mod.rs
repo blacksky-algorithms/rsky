@@ -26,8 +26,14 @@ pub fn oplog_window() -> usize {
 
 #[derive(Error, Debug, PartialEq, Eq)]
 pub enum SpaceStoreError {
-    #[error("SpaceNotFound: no repo for `{0}`")]
+    /// The space itself is unknown here: no definition for it.
+    #[error("SpaceNotFound: no space `{0}`")]
     SpaceNotFound(String),
+    /// The space exists; this account has no repo in it yet. The lexicons
+    /// declare both names and they mean different things, so a client can
+    /// tell "nothing written yet" from "the space is gone".
+    #[error("RepoNotFound: no repo for `{0}`")]
+    RepoNotFound(String),
     #[error("SpaceDeleted: `{0}` belongs to a deleted space")]
     SpaceDeleted(String),
     #[error("MemberNotFound: `{0}` is not a member")]
@@ -427,7 +433,7 @@ impl SpaceStore {
         let state = self
             .repo_state(space_uri)
             .await?
-            .ok_or_else(|| SpaceStoreError::SpaceNotFound(space_uri.to_string()))?;
+            .ok_or_else(|| SpaceStoreError::RepoNotFound(space_uri.to_string()))?;
         if state.deleted {
             return Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into());
         }
