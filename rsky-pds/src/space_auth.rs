@@ -624,26 +624,25 @@ impl SpaceReadAuth {
             AuthScope::AppPassPrivileged,
         ];
         scopes.extend_from_slice(additional);
-        match access_check(req, scopes, None).await {
-            Outcome::Success(access) => {
-                let credentials = access.credentials.expect("credentials populated");
-                if !may_use_spaces(&credentials, additional) {
-                    let error = ApiError::from(&AuthError::BadJwt(
-                        "space methods require an OAuth session".to_string(),
-                    ));
-                    req.local_cache(|| Some(error.clone()));
-                    return Outcome::Error((Status::BadRequest, error));
-                }
-                let did = credentials.did.clone().expect("did populated");
-                Outcome::Success(SpaceReadAuth::Session { did, credentials })
-            }
-            Outcome::Error((status, error)) => {
-                let error = ApiError::from(&error);
-                req.local_cache(|| Some(error.clone()));
-                Outcome::Error((status, error))
-            }
-            Outcome::Forward(status) => Outcome::Forward(status),
+        let checked = access_check(req, scopes, None).await;
+        if let Outcome::Error((status, error)) = checked {
+            let error = ApiError::from(&error);
+            req.local_cache(|| Some(error.clone()));
+            return Outcome::Error((status, error));
         }
+        let Outcome::Success(access) = checked else {
+            unreachable!("access_check never forwards")
+        };
+        let credentials = access.credentials.expect("credentials populated");
+        if !may_use_spaces(&credentials, additional) {
+            let error = ApiError::from(&AuthError::BadJwt(
+                "space methods require an OAuth session".to_string(),
+            ));
+            req.local_cache(|| Some(error.clone()));
+            return Outcome::Error((Status::BadRequest, error));
+        }
+        let did = credentials.did.clone().expect("did populated");
+        Outcome::Success(SpaceReadAuth::Session { did, credentials })
     }
 }
 

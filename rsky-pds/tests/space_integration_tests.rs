@@ -7480,6 +7480,29 @@ async fn a_forged_copy_does_not_spend_a_delegation_token() {
     assert_eq!(status, Status::Ok, "the forged copy spent it: {body}");
 }
 
+/// A delegation token whose issuer's DID document cannot be fetched is not
+/// refused: it may verify once the document can be read again.
+#[tokio::test]
+async fn a_delegation_token_is_not_refused_while_its_issuer_cannot_be_looked_up() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let s = setup().await;
+    let delegation = fresh_delegation(&s).await;
+    let mut claims = credential_claims(&delegation);
+    claims["iss"] = json!("did:web:localhost%3A1");
+    let parts: Vec<&str> = delegation.split('.').collect();
+    let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.getSpaceCredential",
+        &format!("{}.{claims}.{}", parts[0], parts[2]),
+        json!({ "space": s.space }),
+    )
+    .await;
+    assert_eq!(status, Status::BadGateway, "{body}");
+    assert_eq!(body["error"], "UpstreamFailure", "{body}");
+}
+
 /// A write notice for a managed space whose app cannot be asked is neither
 /// accepted nor refused. The writer's host stops at a refusal and retries an
 /// upstream failure, so answering 403 here would lose the write.
