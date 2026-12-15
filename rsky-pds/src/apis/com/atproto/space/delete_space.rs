@@ -58,26 +58,10 @@ pub async fn space_delete_space(
     if existing.deleted {
         return Ok(());
     }
-    reader
-        .space
-        .flag_space_def_deleted(&space_id.uri())
-        .await
-        .map_err(space_def_error)?;
-    // The authority's own repo goes, with its records (§Space deletion);
-    // members keep theirs.
-    reader
-        .space
-        .delete_repo(&space_id.uri())
-        .await
-        .map_err(space_def_error)?;
-    // Every syncer registered through authorizeSpaceSync, lapsed or not.
-    crate::apis::com::atproto::space::space_update::notify_registered_syncers(
-        &reader.space,
-        &space_id,
-        crate::apis::com::atproto::space::space_update::SpaceUpdate::SpaceDeleted,
-    )
-    .await;
-
+    // Everything that can fail is read before anything is deleted, and the
+    // deletion itself is one transaction. A retry answers from the tombstone
+    // alone, so nothing that could still fail may come after it: what follows
+    // the transaction is best-effort or cannot fail.
     let now = rsky_common::now();
     let mut endpoints = reader
         .space
@@ -89,6 +73,27 @@ pub async fn space_delete_space(
         .list_writers(&space_id.uri(), usize::MAX >> 1, None)
         .await
         .map_err(space_def_error)?;
+    let members = reader
+        .space
+        .list_members(&space_id.uri(), usize::MAX >> 1, None)
+        .await
+        .map_err(space_def_error)?;
+    let keypair = actor_keypair(actor_store, &did).await?;
+    // The tombstone, and the authority's own repo with its records
+    // (§Space deletion); members keep theirs.
+    reader
+        .space
+        .delete_space(&space_id.uri())
+        .await
+        .map_err(space_def_error)?;
+    // Every syncer registered through authorizeSpaceSync, lapsed or not.
+    crate::apis::com::atproto::space::space_update::notify_registered_syncers(
+        &reader.space,
+        &space_id,
+        crate::apis::com::atproto::space::space_update::SpaceUpdate::SpaceDeleted,
+    )
+    .await;
+
     // A local writer's repo stops telling the space's syncers of its writes;
     // its records stay the writer's.
     for writer in writers {
@@ -117,11 +122,6 @@ pub async fn space_delete_space(
     // store so `listSpaces` shows the space before their first write. That
     // index has to go with the space, or every local member keeps listing it,
     // and a member who never wrote has no repo row for the loop above to reach.
-    let members = reader
-        .space
-        .list_members(&space_id.uri(), usize::MAX >> 1, None)
-        .await
-        .map_err(space_def_error)?;
     for member in members {
         if member.did == did || !actor_store.exists(&member.did).await.unwrap_or(false) {
             continue;
@@ -148,7 +148,6 @@ pub async fn space_delete_space(
     {
         tracing::warn!(%error, space = %space_id.uri(), "failed to clear notify registrations");
     }
-    let keypair = actor_keypair(actor_store, &did).await?;
     endpoints.sort_by(|a, b| a.endpoint.cmp(&b.endpoint));
     endpoints.dedup_by(|a, b| a.endpoint == b.endpoint);
     queue_space_deleted_notifications(

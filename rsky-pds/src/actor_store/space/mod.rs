@@ -710,29 +710,37 @@ impl SpaceStore {
             .await
     }
 
-    /// Delete this account's repo in a space: all of its records, blob
-    /// references and operation log, the authority's own repo when it deletes
-    /// the space (0016 beta, §Space deletion). The repo's row stays, empty and
-    /// flagged deleted, as the record of the deletion the beta has the
-    /// authority keep, so reads answer `SpaceDeleted`. The blobs' bytes are
-    /// left to the blob collector, as other unreferenced blobs are. Answers
-    /// whether there was a repo.
-    pub async fn delete_repo(&self, space_uri: &str) -> Result<bool> {
+    /// Delete a space this account is the authority for: tombstone its
+    /// definition and delete the authority's own repo in it -- its records,
+    /// blob references and operation log -- in one transaction (0016 beta,
+    /// §Space deletion). The repo's row stays, empty and flagged deleted, as
+    /// the record of the deletion the beta has the authority keep, so reads
+    /// answer `SpaceDeleted`. The blobs' bytes are left to the blob
+    /// collector, as other unreferenced blobs are.
+    ///
+    /// Together, because `deleteSpace` answers a retry from the tombstone
+    /// alone. Were the two separate, a delete that stopped between them would
+    /// be reported as done ever after, with the records still stored.
+    pub async fn delete_space(&self, space_uri: &str) -> Result<()> {
         let space_uri = space_uri.to_string();
         let empty = LtHash::new().state_bytes().to_vec();
         self.db
             .tx(move |tx| {
+                tx.execute(
+                    "UPDATE space_def SET deleted = 1 WHERE space_uri = ?1",
+                    [&space_uri],
+                )?;
                 for table in ["space_record", "space_blob_ref", "space_oplog"] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE space_uri = ?1"),
                         [&space_uri],
                     )?;
                 }
-                let n = tx.execute(
+                tx.execute(
                     "UPDATE space_repo SET deleted = 1, lthash_state = ?2 WHERE space_uri = ?1",
                     params![space_uri, empty],
                 )?;
-                Ok(n > 0)
+                Ok(())
             })
             .await
     }
@@ -958,19 +966,6 @@ impl SpaceStore {
                     return Err(SpaceStoreError::SpaceNotFound(def.space_uri.clone()).into());
                 }
                 Ok(())
-            })
-            .await
-    }
-
-    pub async fn flag_space_def_deleted(&self, space_uri: &str) -> Result<bool> {
-        let space_uri = space_uri.to_string();
-        self.db
-            .run(move |conn| {
-                let n = conn.execute(
-                    "UPDATE space_def SET deleted = 1 WHERE space_uri = ?1 AND deleted = 0",
-                    [&space_uri],
-                )?;
-                Ok(n > 0)
             })
             .await
     }

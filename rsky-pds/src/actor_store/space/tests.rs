@@ -707,9 +707,10 @@ async fn space_def_crud_and_members() {
     store.clear_members(&uri).await.unwrap();
     assert!(store.list_members(&uri, 10, None).await.unwrap().is_empty());
 
-    // deletion flags and blocks re-creation and updates
-    assert!(store.flag_space_def_deleted(&uri).await.unwrap());
-    assert!(!store.flag_space_def_deleted(&uri).await.unwrap());
+    // deletion flags and blocks re-creation and updates; a second delete
+    // finds nothing left to do
+    store.delete_space(&uri).await.unwrap();
+    store.delete_space(&uri).await.unwrap();
     let err = store.live_space_def(&uri).await.unwrap_err();
     assert!(matches!(
         err.downcast_ref::<SpaceStoreError>(),
