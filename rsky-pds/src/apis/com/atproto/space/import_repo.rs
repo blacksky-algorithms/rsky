@@ -86,8 +86,7 @@ pub async fn space_import_repo(
                 .split_once('/')
                 .ok_or_else(|| invalid_repo_file(format!("bad record path: {path}")))?;
             let cid = cid_for_block(DAG_CBOR, value).to_string();
-            let mut pos = 0;
-            let decoded = Drisl::decode(value, &mut pos)
+            let decoded = Drisl::decode_all(value)
                 .map_err(|error| invalid_repo_file(format!("bad record bytes: {error}")))?;
             records.push(ImportedRecord {
                 collection: collection.to_string(),

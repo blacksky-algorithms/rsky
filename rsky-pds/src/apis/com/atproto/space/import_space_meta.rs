@@ -15,6 +15,12 @@ use rsky_space::star::{decode_star, Drisl};
 
 const MAX_ARCHIVE: usize = 16 * 1024 * 1024;
 
+/// The name importSpaceMeta's lexicon declares for a body that is not a space
+/// meta archive, whichever part of it is wrong.
+fn invalid_space_meta(message: impl Into<String>) -> ApiError {
+    ApiError::BadRequest("InvalidSpaceMeta".to_string(), message.into())
+}
+
 /// `com.atproto.space.importSpaceMeta`: restore a space's host-side state
 /// from an `atproto-space-meta` STAR archive during account migration
 /// (spec §Space meta archive).
@@ -29,19 +35,10 @@ pub async fn space_import_space_meta(
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
     let bytes = read_archive(body, MAX_ARCHIVE).await?;
-    let archive = decode_star(&bytes).map_err(|error| {
-        // The name importSpaceMeta's lexicon declares for a body that is
-        // not a space meta archive.
-        ApiError::BadRequest(
-            "InvalidSpaceMeta".to_string(),
-            format!("bad space meta archive: {error}"),
-        )
-    })?;
+    let archive = decode_star(&bytes)
+        .map_err(|error| invalid_space_meta(format!("bad space meta archive: {error}")))?;
     let Some(space) = archive.metadata.get("space").and_then(Drisl::as_str) else {
-        return Err(ApiError::BadRequest(
-            "InvalidSpaceMeta".to_string(),
-            "space meta archive without a space".to_string(),
-        ));
+        return Err(invalid_space_meta("space meta archive without a space"));
     };
     let space_id = parse_space_uri(space)?;
     if space_id.authority != did {
@@ -59,17 +56,14 @@ pub async fn space_import_space_meta(
     let mut members: Vec<(String, bool, bool)> = Vec::new();
     let mut writers: Vec<ImportedWriter> = Vec::new();
     for (key, value) in &archive.pairs {
-        let mut pos = 0;
-        let decoded = Drisl::decode(value, &mut pos)
-            .map_err(|error| ApiError::InvalidRequest(format!("bad archive value: {error}")))?;
+        let decoded = Drisl::decode_all(value)
+            .map_err(|error| invalid_space_meta(format!("bad archive value: {error}")))?;
         let value_json = decoded.to_json();
         if key == "policy" {
             policy = Some(parse_policy(value_json)?);
         } else if let Some(member) = key.strip_prefix("com.atproto.memberspace.member/") {
             if !member.starts_with("did:") {
-                return Err(ApiError::InvalidRequest(format!(
-                    "malformed member key: {key}"
-                )));
+                return Err(invalid_space_meta(format!("malformed member key: {key}")));
             }
             let read = value_json["read"].as_bool();
             let write = value_json["write"].as_bool();
@@ -77,17 +71,11 @@ pub async fn space_import_space_meta(
                 (Some(read), Some(write)) => {
                     members.push((member.to_string(), read, write));
                 }
-                _ => {
-                    return Err(ApiError::InvalidRequest(format!(
-                        "malformed member value: {key}"
-                    )))
-                }
+                _ => return Err(invalid_space_meta(format!("malformed member value: {key}"))),
             }
         } else if let Some(writer) = key.strip_prefix("writer/") {
             if !writer.starts_with("did:") {
-                return Err(ApiError::InvalidRequest(format!(
-                    "malformed writer key: {key}"
-                )));
+                return Err(invalid_space_meta(format!("malformed writer key: {key}")));
             }
             // The 0016 beta names the repo revision `repoRev` and adds the
             // writer's `spaceRev`; the alpha named it `rev`.
@@ -95,9 +83,7 @@ pub async fn space_import_space_meta(
                 .as_str()
                 .or_else(|| value_json["rev"].as_str())
             else {
-                return Err(ApiError::InvalidRequest(format!(
-                    "malformed writer value: {key}"
-                )));
+                return Err(invalid_space_meta(format!("malformed writer value: {key}")));
             };
             let space_rev = match &value_json["spaceRev"] {
                 serde_json::Value::Null => None,
@@ -107,7 +93,7 @@ pub async fn space_import_space_meta(
                     Some(space_rev.clone())
                 }
                 _ => {
-                    return Err(ApiError::InvalidRequest(format!(
+                    return Err(invalid_space_meta(format!(
                         "malformed writer spaceRev: {key}"
                     )))
                 }
@@ -131,9 +117,7 @@ pub async fn space_import_space_meta(
         }
     }
     let Some(policy) = policy else {
-        return Err(ApiError::InvalidRequest(
-            "space meta archive without a policy".to_string(),
-        ));
+        return Err(invalid_space_meta("space meta archive without a policy"));
     };
 
     // The policy, members and writers are one state: replaced together, in

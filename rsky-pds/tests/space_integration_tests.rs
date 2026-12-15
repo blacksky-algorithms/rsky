@@ -4322,7 +4322,7 @@ async fn import_space_meta_rejects_malformed_archives() {
         (
             "a value that is not DRISL",
             meta_archive(Some(space), vec![("policy", vec![0xff])]),
-            "InvalidRequest",
+            "InvalidSpaceMeta",
             "bad archive value",
         ),
         (
@@ -4346,7 +4346,7 @@ async fn import_space_meta_rejects_malformed_archives() {
                     ("policy", memberspace_policy()),
                 ],
             ),
-            "InvalidRequest",
+            "InvalidSpaceMeta",
             "malformed member key",
         ),
         (
@@ -4358,7 +4358,7 @@ async fn import_space_meta_rejects_malformed_archives() {
                     ("policy", memberspace_policy()),
                 ],
             ),
-            "InvalidRequest",
+            "InvalidSpaceMeta",
             "malformed member value",
         ),
         (
@@ -4370,7 +4370,7 @@ async fn import_space_meta_rejects_malformed_archives() {
                     ("writer/bob", drisl(json!({"rev": "3k"}))),
                 ],
             ),
-            "InvalidRequest",
+            "InvalidSpaceMeta",
             "malformed writer key",
         ),
         (
@@ -4382,8 +4382,34 @@ async fn import_space_meta_rejects_malformed_archives() {
                     (writer_key.as_str(), drisl(json!({"data": null}))),
                 ],
             ),
-            "InvalidRequest",
+            "InvalidSpaceMeta",
             "malformed writer value",
+        ),
+        (
+            "a writer whose spaceRev is not a TID",
+            meta_archive(
+                Some(space),
+                vec![
+                    ("policy", memberspace_policy()),
+                    (
+                        writer_key.as_str(),
+                        drisl(json!({"repoRev": "3kqcb45gzpk2c", "spaceRev": "not-a-tid"})),
+                    ),
+                ],
+            ),
+            "InvalidSpaceMeta",
+            "malformed writer spaceRev",
+        ),
+        (
+            // The value is one DRISL item; the reference's decoder refuses
+            // anything after it.
+            "a value followed by a stray byte",
+            meta_archive(
+                Some(space),
+                vec![("policy", [memberspace_policy(), vec![0x00]].concat())],
+            ),
+            "InvalidSpaceMeta",
+            "bad archive value",
         ),
         (
             "state this host does not implement",
@@ -4406,7 +4432,7 @@ async fn import_space_meta_rejects_malformed_archives() {
                     drisl(json!({"read": true, "write": true})),
                 )],
             ),
-            "InvalidRequest",
+            "InvalidSpaceMeta",
             "without a policy",
         ),
     ];
@@ -4666,6 +4692,18 @@ async fn import_repo_rejects_malformed_archives() {
                 AUTHOR_DID,
                 None,
                 vec![(&record_path, vec![0xff])],
+            ),
+            "InvalidRepoFile",
+            "bad record bytes",
+        ),
+        (
+            "record bytes followed by a stray byte",
+            import.to_string(),
+            repo_archive(
+                Some(space),
+                AUTHOR_DID,
+                None,
+                vec![(&record_path, [post_record("x"), vec![0x00]].concat())],
             ),
             "InvalidRepoFile",
             "bad record bytes",
