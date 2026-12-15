@@ -278,6 +278,17 @@ impl Drisl {
         Drisl::decode_at(bytes, pos, 0)
     }
 
+    /// Decode a value that must be the whole of `bytes`, as an archive's
+    /// record values are: bytes after the value are refused.
+    pub fn decode_all(bytes: &[u8]) -> Result<Drisl, SpaceError> {
+        let mut pos = 0;
+        let value = Drisl::decode(bytes, &mut pos)?;
+        if pos != bytes.len() {
+            return Err(err("bytes after the drisl value"));
+        }
+        Ok(value)
+    }
+
     fn decode_at(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Drisl, SpaceError> {
         let initial = *bytes.get(*pos).ok_or_else(|| err("truncated drisl"))?;
         *pos += 1;
@@ -1467,6 +1478,18 @@ mod tests {
         let mut bytes = vec![0x81; depth];
         bytes.push(0xf6);
         bytes
+    }
+
+    /// A record's value is one item and nothing else. `a0 00` is an empty
+    /// map followed by a stray byte, which the reference's decoder refuses.
+    #[test]
+    fn decode_all_refuses_bytes_after_the_value() {
+        assert_eq!(Drisl::decode_all(&[0xa0]).unwrap(), Drisl::Map(vec![]));
+        let message = Drisl::decode_all(&[0xa0, 0x00])
+            .expect_err("a byte after the value must be refused")
+            .to_string();
+        assert!(message.contains("after the drisl value"), "{message}");
+        assert!(Drisl::decode_all(&[]).is_err(), "no value at all");
     }
 
     /// Nesting a real record uses still decodes.
