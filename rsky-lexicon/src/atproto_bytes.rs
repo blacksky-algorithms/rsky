@@ -106,6 +106,28 @@ mod tests {
         data: Vec<u8>,
     }
 
+    /// `option` is meant to sit beside `skip_serializing_if`, which leaves a
+    /// `None` out. Without it the field is still written, as a null.
+    #[test]
+    fn an_optional_field_serializes_none_as_null_and_some_as_bytes() {
+        #[derive(Serialize)]
+        struct Optional {
+            #[serde(with = "crate::atproto_bytes::option")]
+            data: Option<Vec<u8>>,
+        }
+        assert_eq!(
+            serde_json::to_string(&Optional { data: None }).unwrap(),
+            r#"{"data":null}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Optional {
+                data: Some(vec![1, 2, 3])
+            })
+            .unwrap(),
+            r#"{"data":{"$bytes":"AQID"}}"#
+        );
+    }
+
     #[test]
     fn json_serializes_to_bytes_object() {
         let wrapper = Wrapper {

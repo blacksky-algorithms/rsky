@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Coverage gate for rsky-pds, rsky-oauth, rsky-oauth-client, rsky-space,
-# rsky-space-host and rsky-daemon: every line a change adds or
+# rsky-space-host, rsky-daemon and rsky-lexicon: every line a change adds or
 # rewrites must be covered by the tests. The crate-wide floor is enforced
 # separately by CI's cargo llvm-cov --fail-under-lines step.
 #
@@ -23,7 +23,7 @@
 # instead of running the tests again.
 set -euo pipefail
 BASE=$(git merge-base "${1:-origin/main}" HEAD)
-CRATES=(rsky-pds rsky-oauth rsky-oauth-client rsky-space rsky-space-host rsky-daemon)
+CRATES=(rsky-pds rsky-oauth rsky-oauth-client rsky-space rsky-space-host rsky-daemon rsky-lexicon)
 OUT=$(mktemp -t rsky-cov.XXXXXX.txt)
 trap 'rm -f "$OUT"' EXIT
 
@@ -46,7 +46,8 @@ CHANGED=$(git diff --name-only "$BASE" -- 'rsky-pds/src/**/*.rs' 'rsky-pds/src/*
   'rsky-oauth-client/src/**/*.rs' 'rsky-oauth-client/src/*.rs' \
   'rsky-space/src/**/*.rs' 'rsky-space/src/*.rs' \
   'rsky-space-host/src/**/*.rs' 'rsky-space-host/src/*.rs' \
-  'rsky-daemon/src/**/*.rs' 'rsky-daemon/src/*.rs' 2>/dev/null \
+  'rsky-daemon/src/**/*.rs' 'rsky-daemon/src/*.rs' \
+  'rsky-lexicon/src/**/*.rs' 'rsky-lexicon/src/*.rs' 2>/dev/null \
   | grep -vE '(^|/)tests?/|_tests?\.rs$|(^|/)main\.rs$' || true)
 
 python3 - "$OUT" "$BASE" $CHANGED <<'PY'

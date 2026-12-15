@@ -795,6 +795,24 @@ mod tests {
 
     const SPACE: &str = "at://did:plc:auth/space/com.example.forum/self";
 
+    /// `type_name` is the `$type` the policy is written with, for each of
+    /// the three: the two are separate lists and could drift.
+    #[test]
+    fn a_policy_names_the_type_it_is_tagged_with() {
+        for policy in [
+            json!({"$type": "com.atproto.personalspace.policy"}),
+            json!({"$type": "com.atproto.memberspace.policy"}),
+            json!({"$type": "com.atproto.managedspace.policy", "managingApp": "did:web:app"}),
+        ] {
+            let parsed: Policy = serde_json::from_value(policy.clone()).unwrap();
+            assert_eq!(policy["$type"], parsed.type_name());
+            assert_eq!(
+                serde_json::to_value(&parsed).unwrap()["$type"],
+                policy["$type"]
+            );
+        }
+    }
+
     fn roundtrip<T>(value: &T, expected: &str)
     where
         T: Serialize + DeserializeOwned + PartialEq + Debug + Clone,

@@ -272,7 +272,8 @@ jobs:
       contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-oauth-client') ||
       contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-space') ||
       contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-space-host') ||
-      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-daemon')
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-daemon') ||
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-lexicon')
     steps:
       - name: Clean up large directories
         run: |
@@ -291,15 +292,19 @@ jobs:
           shared-key: coverage-pds
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
+      # rsky-lexicon runs here for the changed-line gate below. It is not in
+      # the floor step: the floor is over the PDS crates, and the lexicon
+      # crate's generated-style types would move it without meaning anything.
       - name: Run the PDS crates' tests under coverage
         run: >-
           cargo llvm-cov --no-report --no-fail-fast
           -p rsky-pds -p rsky-oauth -p rsky-oauth-client -p rsky-space -p rsky-space-host -p rsky-daemon
+          -p rsky-lexicon
       - name: Enforce the crate-wide line floor
         run: >-
           cargo llvm-cov report --fail-under-lines 90
           -p rsky-pds -p rsky-oauth -p rsky-oauth-client -p rsky-space -p rsky-space-host -p rsky-daemon
-      # Every rsky-pds / rsky-oauth line the push added or rewrote must be covered.
+      # Every line the push added or rewrote in the gated crates must be covered.
       - name: Gate changed lines at 100% coverage
         env:
           COVERAGE_GATE_REUSE_PROFILE: 1
