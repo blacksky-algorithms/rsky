@@ -134,33 +134,13 @@ pub async fn space_get_repo(
     // answers `RepoNotFound`, the error the getRepo lexicon declares. Clients
     // read it as an empty repo; `SpaceNotFound` would read as being refused.
     // A deleted space's repo still answers `SpaceDeleted`.
-    let state = match reader
+    let (state, rows) = reader
         .space
-        .repo_state(&space_id.uri())
-        .await
-        .map_err(space_error)?
-    {
-        None => {
-            return Err(ApiError::BadRequest(
-                "RepoNotFound".to_string(),
-                format!("{repo} has no commit in {}", space_id.uri()),
-            ))
-        }
-        Some(state) if state.deleted => {
-            return Err(ApiError::BadRequest(
-                "SpaceDeleted".to_string(),
-                format!("`{}` belongs to a deleted space", space_id.uri()),
-            ))
-        }
-        Some(state) => state,
-    };
-    let hash = state.hash();
-    let rev = state.rev.clone();
-    let rows = reader
-        .space
-        .all_records(&space_id.uri())
+        .export_repo(&space_id.uri())
         .await
         .map_err(space_error)?;
+    let hash = state.hash();
+    let rev = state.rev;
     let wants_car = accept.is_some_and(|accept| {
         accept
             .media_types()

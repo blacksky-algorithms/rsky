@@ -6437,7 +6437,7 @@ async fn delete_space_deletes_the_authority_s_own_repo_and_keeps_members_records
     assert!(
         authority
             .space
-            .all_records(&s.space)
+            .list_records(&s.space, None, 10, None)
             .await
             .unwrap()
             .is_empty(),
@@ -6449,11 +6449,8 @@ async fn delete_space_deletes_the_authority_s_own_repo_and_keeps_members_records
     assert!(state.deleted, "the authority's repo is deleted");
     assert_eq!(state.hash(), rsky_space::lthash::LtHash::new().hash());
     let member = store(MEMBER_DID).await;
-    assert_eq!(
-        member.space.all_records(&s.space).await.unwrap().len(),
-        1,
-        "the member's records stay"
-    );
+    let (_, kept) = member.space.export_repo(&s.space).await.unwrap();
+    assert_eq!(kept.len(), 1, "the member's records stay");
 }
 
 /// Using spaces does not publish an account's `#atproto_kem` key. A new

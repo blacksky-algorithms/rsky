@@ -158,6 +158,16 @@ impl Db {
         .await?
     }
 
+    /// Runs `f` against one unchanging view of the database, whatever is
+    /// written meanwhile.
+    pub async fn snapshot<F, T>(&self, f: F) -> Result<T>
+    where
+        F: Fn(&Transaction) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.run(move |conn| f(&conn.transaction()?)).await
+    }
+
     /// Runs `f` inside a `BEGIN IMMEDIATE` transaction, committing on Ok
     /// and rolling back on Err. The entire transaction is retried while
     /// sqlite reports busy.
@@ -209,6 +219,32 @@ mod tests {
         assert_eq!(journal_mode, "wal");
         assert_eq!(synchronous, 1);
         assert_eq!(foreign_keys, 1);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_does_not_see_later_writes() {
+        let (dir, db) = temp_db();
+        db.run(|conn| Ok(conn.execute_batch("CREATE TABLE t (val INTEGER)")?))
+            .await
+            .unwrap();
+        let writer = Connection::open(dir.path().join("test.sqlite")).unwrap();
+        let writer = Mutex::new(writer);
+        let count = |conn: &Connection| -> Result<i64> {
+            Ok(conn.query_row("SELECT count(*) FROM t", [], |row| row.get(0))?)
+        };
+        let seen = db
+            .snapshot(move |tx| {
+                let before = count(tx)?;
+                writer
+                    .lock()
+                    .unwrap()
+                    .execute("INSERT INTO t VALUES (1)", [])?;
+                Ok((before, count(tx)?))
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, (0, 0));
+        assert_eq!(db.run(move |conn| count(conn)).await.unwrap(), 1);
     }
 
     #[tokio::test]

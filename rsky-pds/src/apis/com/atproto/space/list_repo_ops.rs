@@ -1,7 +1,7 @@
 use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::commit::{sign_commit, to_lexicon};
-use crate::actor_store::space::decode_record;
+use crate::actor_store::space::{decode_record, SpaceStoreError};
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::get_latest_commit::{commit_fields, space_commit};
 use crate::apis::com::atproto::space::kem::ActorKemKeys;
@@ -70,17 +70,23 @@ pub async fn space_list_repo_ops(
         is_space_user_or_admin(&auth, &repo),
     )
     .await?;
-    let (rows, has_more) = reader
+    let page = reader
         .space
-        .list_repo_ops(&space_id.uri(), since, cursor, limit)
+        .list_repo_ops(&space_id.uri(), since.clone(), cursor, limit)
         .await
         .map_err(space_error)?;
-    let next_cursor = if has_more {
-        rows.last().map(|row| row.id.to_string())
+    // The beta declares no such error: a syncer learns from the commit that
+    // the log it was given does not reach back far enough.
+    if space_id.form == UriForm::Alpha && !page.repo.has_history_since(since.as_deref()) {
+        return Err(space_error(SpaceStoreError::HistoryUnavailable.into()));
+    }
+    let next_cursor = if page.has_more {
+        page.ops.last().map(|row| row.id.to_string())
     } else {
         None
     };
-    let ops = rows
+    let ops = page
+        .ops
         .into_iter()
         .map(|row| {
             let value = match (&row.value, exclude_values) {
@@ -102,13 +108,8 @@ pub async fn space_list_repo_ops(
         .collect::<Result<Vec<RepoOp>, ApiError>>()?;
 
     // Every page carries the commit, unsigned and vouched for by the MAC.
-    let state = reader
-        .space
-        .live_repo_state(&space_id.uri())
-        .await
-        .map_err(space_error)?;
-    let hash = state.hash();
-    let rev = state.rev.clone();
+    let hash = page.repo.hash();
+    let rev = page.repo.rev;
     // The commit names the space as the caller did, as its MAC does.
     let commit = space_commit(&space_id.display_uri(), &reader.did, &rev, &hash);
 

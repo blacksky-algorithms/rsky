@@ -132,6 +132,14 @@ impl SpaceRepoState {
     pub fn hash(&self) -> [u8; 32] {
         self.lthash().hash()
     }
+
+    /// Whether the operation log still holds every operation after `since`.
+    pub fn has_history_since(&self, since: Option<&str>) -> bool {
+        match &self.oplog_floor_rev {
+            Some(floor) => since.is_some_and(|since| since >= floor.as_str()),
+            None => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +161,15 @@ pub struct SpaceOplogRow {
     pub prev: Option<String>,
     /// Current record bytes, inlined only when this op's cid is still current.
     pub value: Option<Vec<u8>>,
+}
+
+/// A page of a repo's operation log, with the repo as it was when the page was
+/// read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceOplogPage {
+    pub ops: Vec<SpaceOplogRow>,
+    pub has_more: bool,
+    pub repo: SpaceRepoState,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -440,14 +457,10 @@ impl SpaceStore {
 
     /// Repo state, erroring on missing/deleted repos.
     pub async fn live_repo_state(&self, space_uri: &str) -> Result<SpaceRepoState> {
-        let state = self
-            .repo_state(space_uri)
-            .await?
-            .ok_or_else(|| SpaceStoreError::RepoNotFound(space_uri.to_string()))?;
-        if state.deleted {
-            return Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into());
-        }
-        Ok(state)
+        let space_uri = space_uri.to_string();
+        self.db
+            .run(move |conn| live_repo_state_in(conn, &space_uri))
+            .await
     }
 
     pub async fn get_record(
@@ -548,33 +561,45 @@ impl SpaceStore {
             .await
     }
 
-    /// Every record in a repo, in `(collection, rkey)` order (CAR export).
-    pub async fn all_records(&self, space_uri: &str) -> Result<Vec<SpaceRecordRow>> {
-        self.list_records(space_uri, None, usize::MAX >> 1, None)
+    /// A repo, erroring when it is missing or deleted, with every record in it
+    /// in `(collection, rkey)` order. They are read together, so the repo's
+    /// digest is that of the records.
+    pub async fn export_repo(
+        &self,
+        space_uri: &str,
+    ) -> Result<(SpaceRepoState, Vec<SpaceRecordRow>)> {
+        let space_uri = space_uri.to_string();
+        self.db
+            .snapshot(move |tx| {
+                let repo = live_repo_state_in(tx, &space_uri)?;
+                let mut stmt = tx.prepare(
+                    "SELECT collection, rkey, cid, rev, value FROM space_record \
+                     WHERE space_uri = ?1 ORDER BY collection, rkey",
+                )?;
+                let records = stmt
+                    .query_map([&space_uri], row_to_record)?
+                    .collect::<Result<Vec<SpaceRecordRow>, rusqlite::Error>>()?;
+                Ok((repo, records))
+            })
             .await
     }
 
-    /// Oplog entries after `since` (all history when `None`), paginated by row
-    /// id. Errors with [`SpaceStoreError::HistoryUnavailable`] when compaction
-    /// dropped revisions at or after the requested start.
+    /// Oplog entries after `since` (all that are kept when `None`), paginated
+    /// by row id. Compaction may have dropped some of them: see
+    /// [`SpaceRepoState::has_history_since`]. The page and its repo are read
+    /// together, so the last page leads to exactly the repo's digest.
     pub async fn list_repo_ops(
         &self,
         space_uri: &str,
         since: Option<String>,
         cursor: Option<i64>,
         limit: usize,
-    ) -> Result<(Vec<SpaceOplogRow>, bool)> {
-        let state = self.live_repo_state(space_uri).await?;
-        if let Some(floor) = state.oplog_floor_rev {
-            match since {
-                Some(ref since) if since.as_str() >= floor.as_str() => {}
-                _ => return Err(SpaceStoreError::HistoryUnavailable.into()),
-            }
-        }
+    ) -> Result<SpaceOplogPage> {
         let space_uri = space_uri.to_string();
         self.db
-            .run(move |conn| {
-                let mut stmt = conn.prepare(
+            .snapshot(move |tx| {
+                let repo = live_repo_state_in(tx, &space_uri)?;
+                let mut stmt = tx.prepare(
                     "SELECT o.id, o.rev, o.collection, o.rkey, o.cid, o.prev, \
                             (SELECT r.value FROM space_record r \
                              WHERE r.space_uri = o.space_uri AND r.collection = o.collection \
@@ -584,7 +609,7 @@ impl SpaceStore {
                        AND (?3 IS NULL OR o.id > ?3) \
                      ORDER BY o.id LIMIT ?4",
                 )?;
-                let mut rows = stmt
+                let mut ops = stmt
                     .query_map(
                         params![space_uri, since, cursor, (limit + 1) as i64],
                         |row| {
@@ -600,9 +625,13 @@ impl SpaceStore {
                         },
                     )?
                     .collect::<Result<Vec<SpaceOplogRow>, rusqlite::Error>>()?;
-                let has_more = rows.len() > limit;
-                rows.truncate(limit);
-                Ok((rows, has_more))
+                let has_more = ops.len() > limit;
+                ops.truncate(limit);
+                Ok(SpaceOplogPage {
+                    ops,
+                    has_more,
+                    repo,
+                })
             })
             .await
     }
@@ -2112,6 +2141,16 @@ fn repo_state_in(conn: &Connection, space_uri: &str) -> Result<Option<SpaceRepoS
             },
         )
         .optional()?)
+}
+
+fn live_repo_state_in(conn: &Connection, space_uri: &str) -> Result<SpaceRepoState> {
+    match repo_state_in(conn, space_uri)? {
+        Some(repo) if repo.deleted => {
+            Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into())
+        }
+        Some(repo) => Ok(repo),
+        None => Err(SpaceStoreError::RepoNotFound(space_uri.to_string()).into()),
+    }
 }
 
 /// Stores a repo's revision and digest, starting the repo on its first commit.

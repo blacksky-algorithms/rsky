@@ -50,7 +50,7 @@ fn delete(rkey: &str) -> SpaceWrite {
 /// LtHash over the current record rows, recomputed from scratch.
 async fn from_scratch_hash(store: &SpaceStore, space_uri: &str) -> [u8; 32] {
     let mut lt = LtHash::new();
-    for row in store.all_records(space_uri).await.unwrap() {
+    for row in store.export_repo(space_uri).await.unwrap().1 {
         lt.add(&element(&row.collection, &row.rkey, &row.cid));
     }
     lt.hash()
@@ -337,8 +337,13 @@ async fn oplog_records_batches_under_one_rev() {
         .unwrap();
     assert!(second.rev > first.rev);
 
-    let (ops, has_more) = store.list_repo_ops(&uri, None, None, 10).await.unwrap();
-    assert!(!has_more);
+    let page = store.list_repo_ops(&uri, None, None, 10).await.unwrap();
+    assert!(!page.has_more);
+    assert_eq!(
+        (page.repo.rev.as_str(), page.repo.hash()),
+        (second.rev.as_str(), second.hash)
+    );
+    let ops = page.ops;
     assert_eq!(ops.len(), 4);
     assert_eq!(ops[0].rev, first.rev);
     assert_eq!(ops[1].rev, first.rev);
@@ -355,27 +360,27 @@ async fn oplog_records_batches_under_one_rev() {
     assert!(ops[3].value.is_none());
 
     // since filters by rev
-    let (ops, _) = store
-        .list_repo_ops(&uri, Some(first.rev.clone()), None, 10)
+    let since = Some(first.rev.clone());
+    let ops = store
+        .list_repo_ops(&uri, since, None, 10)
         .await
-        .unwrap();
+        .unwrap()
+        .ops;
     assert_eq!(ops.len(), 2);
     assert!(ops.iter().all(|op| op.rev == second.rev));
 
     // cursor pages within the result
-    let (page, has_more) = store.list_repo_ops(&uri, None, None, 1).await.unwrap();
-    assert!(has_more);
-    assert_eq!(page.len(), 1);
-    let (rest, has_more) = store
-        .list_repo_ops(&uri, None, Some(page[0].id), 10)
-        .await
-        .unwrap();
-    assert!(!has_more);
-    assert_eq!(rest.len(), 3);
+    let page = store.list_repo_ops(&uri, None, None, 1).await.unwrap();
+    assert!(page.has_more);
+    assert_eq!(page.ops.len(), 1);
+    let cursor = Some(page.ops[0].id);
+    let rest = store.list_repo_ops(&uri, None, cursor, 10).await.unwrap();
+    assert!(!rest.has_more);
+    assert_eq!(rest.ops.len(), 3);
 }
 
 #[tokio::test]
-async fn compaction_advances_floor_and_gates_history() {
+async fn compaction_advances_the_floor_of_the_history() {
     let (_dir, store) = store().await;
     let space = space();
     let uri = space.uri();
@@ -388,30 +393,20 @@ async fn compaction_advances_floor_and_gates_history() {
         revs.push(commit.rev);
     }
     let state = store.live_repo_state(&uri).await.unwrap();
-    let floor = state.oplog_floor_rev.clone().unwrap();
-    assert_eq!(floor, revs[2]);
+    assert_eq!(state.oplog_floor_rev.as_ref(), Some(&revs[2]));
 
-    // full history is gone
-    let err = store.list_repo_ops(&uri, None, None, 10).await.unwrap_err();
-    assert!(matches!(
-        err.downcast_ref::<SpaceStoreError>(),
-        Some(SpaceStoreError::HistoryUnavailable)
-    ));
-    // since below the floor is gone
-    let err = store
-        .list_repo_ops(&uri, Some(revs[0].clone()), None, 10)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err.downcast_ref::<SpaceStoreError>(),
-        Some(SpaceStoreError::HistoryUnavailable)
-    ));
-    // since at the floor is servable
-    let (ops, _) = store
-        .list_repo_ops(&uri, Some(floor), None, 10)
-        .await
-        .unwrap();
-    assert_eq!(ops.len(), 3);
+    // What is kept is served; the repo says whether that is all there was.
+    for (since, whole) in [
+        (None, false),
+        (Some(revs[0].clone()), false),
+        (Some(revs[2].clone()), true),
+    ] {
+        let page = store.list_repo_ops(&uri, since.clone(), None, 10);
+        let page = page.await.unwrap();
+        let kept: Vec<&str> = page.ops.iter().map(|op| op.rev.as_str()).collect();
+        assert_eq!(kept, revs[3..]);
+        assert_eq!(page.repo.has_history_since(since.as_deref()), whole);
+    }
 }
 
 #[tokio::test]
@@ -467,7 +462,7 @@ async fn list_records_pagination_and_filters() {
     assert_eq!(rest.len(), 1);
     assert_eq!(rest[0].rkey, "b");
 
-    assert_eq!(store.all_records(&uri).await.unwrap().len(), 3);
+    assert_eq!(store.export_repo(&uri).await.unwrap().1.len(), 3);
 }
 
 /// The shapes the reference's `enumBlobRefs` and `isLegacyBlobRef` tell apart.
