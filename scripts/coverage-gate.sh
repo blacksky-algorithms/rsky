@@ -12,8 +12,8 @@
 # not gated, and neither are inline `#[cfg(test)]` modules, which are tests
 # living in a source file. Lines that carry no code of their own are not
 # gated either:
-# blank lines, comments, attributes, closing brackets, `unreachable!` and its
-# kin, and struct or enum
+# blank lines, comments, attributes, closing brackets, `unreachable!`, and
+# struct or enum
 # headers, which is where llvm attributes the parts of derive-generated code
 # no test can reach (Rocket's FromForm error paths, askama's Display error
 # mapping). Function coverage is reported but not gated, since it counts
@@ -40,8 +40,8 @@ fi
 cargo llvm-cov report --show-missing-lines "${args[@]}" > "$OUT" 2>/dev/null
 
 # A binary's entry point is exercised by running the binary, not by unit
-# tests, so `main.rs` is not gated. Logic worth testing is extracted out of
-# it instead -- see rsky-space-host's `policy_from_config`.
+# tests, so `main.rs` is not gated. Logic worth testing is kept out of it
+# -- see rsky-space-host's `Config::policy`.
 CHANGED=$(git diff --name-only "$BASE" -- 'rsky-pds/src/**/*.rs' 'rsky-pds/src/*.rs' 'rsky-oauth/src/**/*.rs' 'rsky-oauth/src/*.rs' \
   'rsky-oauth-client/src/**/*.rs' 'rsky-oauth-client/src/*.rs' \
   'rsky-space/src/**/*.rs' 'rsky-space/src/*.rs' \
@@ -88,10 +88,11 @@ def touched_lines(path):
 
 # `unreachable!` asserts that no execution arrives here, so a test that
 # covered it would be a test that the assertion is wrong. `todo!` and
-# `unimplemented!` say the same of code not written yet.
+# `unimplemented!` are not the same: they mark code that is missing, and a
+# change that adds one is gated like any other line.
 NOT_CODE = re.compile(
     r"^\s*($|//|#!?\[|(pub(\(.*?\))?\s+)?(struct|enum)\s|[})\]]+[,;]?\s*$"
-    r"|(unreachable|todo|unimplemented)!)"
+    r"|unreachable!)"
 )
 
 # A public field declaration -- `pub name: Type,` -- carries no code of its

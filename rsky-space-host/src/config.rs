@@ -1,6 +1,12 @@
 //! Configuration for the space-host service (env prefix `SPACEHOST_`).
 
+use crate::keys::ResolverDocSource;
+use crate::managing_app::HttpManagingApp;
+use crate::membership::InMemoryMembership;
+use crate::policy::Policy;
+use crate::signing::Signer;
 use clap::Parser;
+use std::sync::Arc;
 
 /// The Blacksky community space (v1: a single typed space under the authority).
 pub const SPACE_TYPE: &str = "community.blacksky.feed";
@@ -127,6 +133,45 @@ impl Config {
         (!list.is_empty()).then_some(list)
     }
 
+    /// The space's policy, as configured.
+    ///
+    /// The one piece of real decision-making in the startup path -- which
+    /// reads are public, which writes are, and which apps may ask at all --
+    /// so it lives here rather than in `main`, where no test reaches.
+    /// Transposing two of those fields would be a security bug that compiles,
+    /// runs, and looks right.
+    pub fn policy(
+        &self,
+        signer: &Signer,
+        docs: &Arc<ResolverDocSource>,
+        now: &Arc<dyn Fn() -> u64 + Send + Sync>,
+        jti: &Arc<dyn Fn() -> String + Send + Sync>,
+    ) -> Policy {
+        match self.policy {
+            PolicyMode::Personalspace => Policy::Personalspace,
+            PolicyMode::Memberspace => Policy::Memberspace {
+                public_read: self.public_read,
+                public_write: self.public_write,
+                allowed_apps: self.allowed_app_list(),
+                publish_policy: false,
+                publish_members: false,
+                members: Arc::new(InMemoryMembership::new(self.member_dids())),
+            },
+            PolicyMode::Managedspace => Policy::Managedspace {
+                service_id: self.managing_app.clone(),
+                publish_policy: false,
+                client: Arc::new(HttpManagingApp::new(
+                    self.managing_app.clone(),
+                    self.authority_did.clone(),
+                    signer.clone(),
+                    docs.clone(),
+                    now.clone(),
+                    jti.clone(),
+                )),
+            },
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.policy == PolicyMode::Managedspace && !self.managing_app.contains('#') {
             return Err(
@@ -143,6 +188,8 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rsky_identity::did::did_resolver::DidResolver;
+    use rsky_identity::types::{DidResolverOpts, MemoryCache};
 
     /// `--allowed-apps` is a comma list, and an empty one means unrestricted.
     ///
@@ -262,5 +309,94 @@ mod tests {
         let mut invalid = cfg;
         invalid.managing_app = String::new();
         assert!(invalid.validate().is_err());
+    }
+
+    fn cfg_from(args: &[&str]) -> Config {
+        let mut all = vec![
+            "rsky-space-host",
+            "--authority-did",
+            "did:plc:authority",
+            "--signing-key-hex",
+        ];
+        let key = "aa".repeat(32);
+        all.push(&key);
+        all.extend_from_slice(args);
+        Config::try_parse_from(all).expect("parses")
+    }
+
+    fn deps() -> (
+        Signer,
+        Arc<ResolverDocSource>,
+        Arc<dyn Fn() -> u64 + Send + Sync>,
+        Arc<dyn Fn() -> String + Send + Sync>,
+    ) {
+        let signer = Signer::from_hex(&"aa".repeat(32)).expect("a valid key");
+        let docs = Arc::new(ResolverDocSource::new(DidResolver::new(DidResolverOpts {
+            timeout: None,
+            plc_url: Some("https://plc.example".to_string()),
+            did_cache: std::sync::Arc::new(MemoryCache::new(None, None)),
+        })));
+        let now: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(|| 1000);
+        let jti: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(|| "jti".to_string());
+        (signer, docs, now, jti)
+    }
+
+    /// Each mode builds the policy it names, and the two public flags do not
+    /// cross.
+    ///
+    /// This is the only decision the startup path makes. `public_read` and
+    /// `public_write` are the same type, sit next to each other, and are set
+    /// from fields of the same name -- which is exactly the shape of a
+    /// transposition that compiles, runs, and quietly opens a space's writes
+    /// to anyone. The test sets them differently so a swap cannot pass.
+    #[test]
+    fn the_policy_follows_the_configured_mode() {
+        let (signer, docs, now, jti) = deps();
+        let build = |args: &[&str]| cfg_from(args).policy(&signer, &docs, &now, &jti);
+
+        assert!(matches!(
+            build(&["--policy", "personalspace"]),
+            Policy::Personalspace
+        ));
+
+        // Deliberately asymmetric: read public, write not.
+        match build(&["--policy", "memberspace", "--public-read"]) {
+            Policy::Memberspace {
+                public_read,
+                public_write,
+                allowed_apps,
+                ..
+            } => {
+                assert!(public_read, "--public-read did not reach public_read");
+                assert!(!public_write, "write was opened by a read-only flag");
+                assert_eq!(allowed_apps, None, "no --allowed-apps must not gate");
+            }
+            _ => panic!("expected a memberspace policy"),
+        }
+
+        // And the other way round, so neither flag can stand in for the other.
+        match build(&["--policy", "memberspace", "--public-write"]) {
+            Policy::Memberspace {
+                public_read,
+                public_write,
+                ..
+            } => {
+                assert!(!public_read, "read was opened by a write-only flag");
+                assert!(public_write, "--public-write did not reach public_write");
+            }
+            _ => panic!("expected a memberspace policy"),
+        }
+
+        match build(&[
+            "--policy",
+            "managedspace",
+            "--managing-app",
+            "did:web:app.example#managing_app",
+        ]) {
+            Policy::Managedspace { service_id, .. } => {
+                assert_eq!(service_id, "did:web:app.example#managing_app");
+            }
+            _ => panic!("expected a managedspace policy"),
+        }
     }
 }
