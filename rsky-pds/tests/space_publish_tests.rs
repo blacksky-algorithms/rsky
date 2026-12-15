@@ -375,6 +375,29 @@ async fn space_methods_refuse_an_app_password_session() {
     )
     .await;
     assert_eq!(status, Status::Ok, "{body}");
+    // Reads hold to the same rule: the record just written is there for the
+    // one session and not for the other.
+    let query = format!("space={}&repo={DID}", space_uri());
+    for path in [
+        format!(
+            "/xrpc/com.atproto.space.getRecord?{query}&collection=com.example.post&rkey=3kfullpass"
+        ),
+        format!("/xrpc/com.atproto.space.listRecords?{query}"),
+        format!("/xrpc/com.atproto.space.getLatestCommit?{query}"),
+        format!("/xrpc/com.atproto.space.listRepoOps?{query}"),
+        format!("/xrpc/com.atproto.space.getRepo?{query}"),
+        format!("/xrpc/com.atproto.space.listBlobs?{query}"),
+        "/xrpc/com.atproto.space.listSpaces".to_string(),
+    ] {
+        for (session, expected) in [(&token, Status::Ok), (&app_token, Status::BadRequest)] {
+            let response = client
+                .get(&path)
+                .header(Header::new("Authorization", format!("Bearer {session}")))
+                .dispatch()
+                .await;
+            assert_eq!(response.status(), expected, "{path}");
+        }
+    }
 }
 
 /// The published records sit at the exact paths the spec names.

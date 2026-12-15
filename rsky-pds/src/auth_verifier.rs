@@ -357,6 +357,17 @@ impl<'r> FromRequest<'r> for AccessSpaceAllowTakendown {
     }
 }
 
+/// Whether a session may use space methods at all: one with full access or an
+/// `additional` scope, or an OAuth session, whose grants each request is then
+/// checked against. An app password is neither (0016 §Legacy sessions).
+pub(crate) fn may_use_spaces(credentials: &Credentials, additional: &[AuthScope]) -> bool {
+    let full_access = credentials
+        .scope
+        .as_ref()
+        .is_some_and(|scope| *scope == AuthScope::Access || additional.contains(scope));
+    full_access || credentials.granted_scopes.is_some()
+}
+
 impl AccessSpace {
     /// The guard, admitting `additional` session scopes as full access
     /// beside the usual ones.
@@ -373,14 +384,11 @@ impl AccessSpace {
         let outcome = access_check(req, scopes, None).await;
         match outcome {
             Outcome::Success(access) => {
-                let credentials = access.credentials.as_ref();
-                let scope = credentials.and_then(|c| c.scope.as_ref());
-                let is_full = scope == Some(&AuthScope::Access)
-                    || scope.is_some_and(|scope| additional.contains(scope));
-                let speaks_grammar = credentials
-                    .map(|c| c.granted_scopes.is_some())
-                    .unwrap_or(false);
-                if is_full || speaks_grammar {
+                if access
+                    .credentials
+                    .as_ref()
+                    .is_some_and(|credentials| may_use_spaces(credentials, additional))
+                {
                     Outcome::Success(AccessSpace { access })
                 } else {
                     let error =

@@ -19,8 +19,8 @@ use crate::account_manager::AccountManager;
 use crate::actor_store::ActorStore;
 use crate::apis::ApiError;
 use crate::auth_verifier::{
-    access_check, bearer_token_from_req, dpop_token_from_req, AdminToken, AuthError, AuthScope,
-    Credentials,
+    access_check, bearer_token_from_req, dpop_token_from_req, may_use_spaces, AdminToken,
+    AuthError, AuthScope, Credentials,
 };
 use crate::space_scope::{self, SpaceRequest, SpaceScope};
 use crate::SharedIdResolver;
@@ -627,6 +627,13 @@ impl SpaceReadAuth {
         match access_check(req, scopes, None).await {
             Outcome::Success(access) => {
                 let credentials = access.credentials.expect("credentials populated");
+                if !may_use_spaces(&credentials, additional) {
+                    let error = ApiError::from(&AuthError::BadJwt(
+                        "space methods require an OAuth session".to_string(),
+                    ));
+                    req.local_cache(|| Some(error.clone()));
+                    return Outcome::Error((Status::BadRequest, error));
+                }
                 let did = credentials.did.clone().expect("did populated");
                 Outcome::Success(SpaceReadAuth::Session { did, credentials })
             }
