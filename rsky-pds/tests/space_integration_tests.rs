@@ -7480,6 +7480,46 @@ async fn a_forged_copy_does_not_spend_a_delegation_token() {
     assert_eq!(status, Status::Ok, "the forged copy spent it: {body}");
 }
 
+/// A write notice for a managed space whose app cannot be asked is neither
+/// accepted nor refused. The writer's host stops at a refusal and retries an
+/// upstream failure, so answering 403 here would lose the write.
+#[tokio::test]
+async fn a_write_notice_is_not_refused_when_the_managing_app_is_out() {
+    let s = setup().await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.updateSpace",
+        &s.author_token,
+        json!({
+            "space": s.space,
+            "policy": {
+                "$type": "com.atproto.managedspace.policy",
+                "managingApp": "did:web:localhost%3A1#managing_app",
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let lxm = rsky_pds::space_auth::NOTIFY_REPO_UPDATE_LXM;
+    let member = actor_keypair(&s.client, MEMBER_DID).await;
+    let notice = mint_space_service_token(&member, MEMBER_DID, AUTHOR_DID, lxm).unwrap();
+    let (status, body) = post_json(
+        &s.client,
+        &format!("/xrpc/{lxm}"),
+        &notice,
+        json!({
+            "space": s.space,
+            "repo": MEMBER_DID,
+            "repoRev": rsky_common::tid::TID::next_str(None).unwrap(),
+            "data": {"$bytes": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::BadGateway, "{body}");
+    assert_eq!(body["error"], "UpstreamFailure", "{body}");
+}
+
 /// The authority is authorized by being the authority, not by membership.
 ///
 /// §Baseline policies anchors each on the creating user's own DID, so an

@@ -1,5 +1,6 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
+use crate::apis::com::atproto::space::get_space_credential::host_error;
 use crate::apis::com::atproto::space::host::{def_policy, local_space_def};
 use crate::apis::com::atproto::space::space_update::{notify_registered_syncers, SpaceUpdate};
 use crate::apis::com::atproto::space::{
@@ -208,7 +209,7 @@ async fn accept_write_notice(
     let authorized = policy
         .authorizes(&space_id.uri(), Some(&repo), Access::Write, None)
         .await
-        .unwrap_or(false);
+        .map_err(host_error)?;
     if !authorized {
         tracing::debug!(space = %space, %repo, %rev, "write notice from unauthorized writer rejected");
         return Err(ApiError::Forbidden(format!(
