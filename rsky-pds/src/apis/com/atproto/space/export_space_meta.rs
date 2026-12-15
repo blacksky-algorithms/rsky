@@ -7,7 +7,7 @@ use crate::apis::com::atproto::space::{
     internal_error, parse_space_uri, require_read_self, space_def_error,
 };
 use crate::apis::ApiError;
-use crate::auth_verifier::AccessSpace;
+use crate::auth_verifier::AccessSpaceAllowTakendown;
 use rocket::http::Header;
 use rocket::{Responder, State};
 use rsky_space::space_id::UriForm;
@@ -27,7 +27,7 @@ pub struct OctetResponder(Vec<u8>, Header<'static>);
 #[rocket::get("/xrpc/com.atproto.space.exportSpaceMeta?<space>")]
 pub async fn space_export_space_meta(
     space: String,
-    auth: AccessSpace,
+    auth: AccessSpaceAllowTakendown,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
 ) -> Result<OctetResponder, ApiError> {

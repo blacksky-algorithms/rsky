@@ -3,7 +3,7 @@ use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::{open_local_repo, parse_space_uri, space_error};
 use crate::apis::ApiError;
-use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceReadAuth};
+use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceExportAuth};
 use crate::space_scope::SpaceRequest;
 use rocket::serde::json::Json;
 use rocket::State;
@@ -22,11 +22,12 @@ pub async fn space_list_blobs(
     repo: String,
     limit: Option<i64>,
     cursor: Option<String>,
-    auth: SpaceReadAuth,
+    auth: SpaceExportAuth,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     account_manager: AccountManager,
 ) -> Result<Json<ListBlobsOutput>, ApiError> {
+    let SpaceExportAuth(auth) = auth;
     let space_id = parse_space_uri(&space)?;
     authorize_space_read(
         &auth,

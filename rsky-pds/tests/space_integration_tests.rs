@@ -7084,6 +7084,116 @@ async fn a_deactivated_account_can_still_export_its_own_space() {
     );
 }
 
+/// A taken-down account can still export its spaces.
+///
+/// 0016 §Account migration names five methods: `listSpaces`,
+/// `exportSpaceMeta`, `getRepo`, `listBlobs` and `getBlob`. A taken-down
+/// account's session carries the `com.atproto.takendown` scope rather than
+/// full access, so those five have to admit that scope, and the reference
+/// adds it on exactly those. The deactivated case above runs on an ordinary
+/// session and says nothing about this one.
+#[tokio::test]
+async fn a_taken_down_account_can_still_export_its_spaces() {
+    use rsky_lexicon::com::atproto::admin::StatusAttr;
+    let s = setup().await;
+    create_post(&s, "3kexport", "mine to take with me").await;
+
+    s.client
+        .rocket()
+        .state::<AccountManager>()
+        .unwrap()
+        .takedown_account(
+            AUTHOR_DID,
+            StatusAttr {
+                applied: true,
+                r#ref: Some("test-takedown".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+    // The only session a taken-down account can open.
+    let domain = s
+        .client
+        .rocket()
+        .state::<ServerConfig>()
+        .unwrap()
+        .identity
+        .service_handle_domains
+        .first()
+        .unwrap()
+        .clone();
+    let response = s
+        .client
+        .post("/xrpc/com.atproto.server.createSession")
+        .header(ContentType::JSON)
+        .body(
+            json!({
+                "identifier": format!("spcauthor{domain}"),
+                "password": "password",
+                "allowTakendown": true,
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok, "createSession");
+    let session: Value = response.into_json().await.unwrap();
+    let token = session["accessJwt"].as_str().unwrap().to_string();
+
+    let space = &s.space;
+    for path in [
+        "/xrpc/com.atproto.space.listSpaces".to_string(),
+        format!("/xrpc/com.atproto.space.exportSpaceMeta?space={space}"),
+        format!("/xrpc/com.atproto.space.getRepo?space={space}&repo={AUTHOR_DID}"),
+        format!("/xrpc/com.atproto.space.listBlobs?space={space}&repo={AUTHOR_DID}"),
+    ] {
+        let (status, body) = get_bytes(&s.client, &path, &token, None).await;
+        assert_eq!(
+            status,
+            Status::Ok,
+            "{path}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    // getBlob is admitted too: it gets as far as looking for the blob, which
+    // this space has none of.
+    let (_, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getBlob?space={space}&repo={AUTHOR_DID}\
+             &cid=bafkreibjfgx2gprinfvicegelk5kosd6y2frmqpqzwqkg7usac74l3t2v4"
+        ),
+        &token,
+    )
+    .await;
+    assert_eq!(body["error"], "BlobNotFound", "{body}");
+
+    // Export, and nothing else: the same session neither reads records one
+    // at a time nor writes.
+    let (status, body) = get_json(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.listRecords?space={space}&repo={AUTHOR_DID}"),
+        &token,
+    )
+    .await;
+    assert_ne!(status, Status::Ok, "listRecords: {body}");
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &token,
+        json!({
+            "space": space,
+            "repo": AUTHOR_DID,
+            "collection": COLLECTION,
+            "rkey": "3kafter",
+            "record": {"text": "no"}
+        }),
+    )
+    .await;
+    assert_ne!(status, Status::Ok, "createRecord: {body}");
+}
+
 /// Reads a vendored lexicon, as `space_lexicon_tests.rs` does.
 fn vendored_lexicon(group: &str, name: &str) -> Value {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

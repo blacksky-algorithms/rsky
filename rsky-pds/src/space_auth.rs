@@ -538,6 +538,36 @@ impl<'r> FromRequest<'r> for SpaceReadAuth {
     type Error = ApiError;
 
     async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        SpaceReadAuth::from_request_admitting(req, &[]).await
+    }
+}
+
+/// [`SpaceReadAuth`] that also admits a taken-down account's own session.
+///
+/// 0016 §Account migration: an account taken down by its host "should still
+/// be able to export its spaces through `listSpaces`, `exportSpaceMeta`,
+/// `getRepo`, `listBlobs`, and `getBlob`". Those three of the five that read
+/// a repo take this guard; the other reads keep [`SpaceReadAuth`], as the
+/// reference adds the scope on these routes only.
+pub struct SpaceExportAuth(pub SpaceReadAuth);
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for SpaceExportAuth {
+    type Error = ApiError;
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        SpaceReadAuth::from_request_admitting(req, &[AuthScope::Takendown])
+            .await
+            .map(SpaceExportAuth)
+    }
+}
+
+impl SpaceReadAuth {
+    /// The guard, admitting `additional` session scopes beside the usual ones.
+    async fn from_request_admitting(
+        req: &Request<'_>,
+        additional: &[AuthScope],
+    ) -> Outcome<Self, ApiError> {
         // Basic admin auth carries no bearer, DPoP or credential token, so it
         // is recognised before the hunt below, which would otherwise refuse
         // the request as unauthenticated.
@@ -569,17 +599,13 @@ impl<'r> FromRequest<'r> for SpaceReadAuth {
         // DPoP nonce challenge is 401 with `WWW-Authenticate: DPoP
         // error="use_dpop_nonce"` (RFC 9449 §9), not a 400, and an expired
         // session stays 400 `ExpiredToken` so clients know to refresh.
-        match access_check(
-            req,
-            vec![
-                AuthScope::Access,
-                AuthScope::AppPass,
-                AuthScope::AppPassPrivileged,
-            ],
-            None,
-        )
-        .await
-        {
+        let mut scopes = vec![
+            AuthScope::Access,
+            AuthScope::AppPass,
+            AuthScope::AppPassPrivileged,
+        ];
+        scopes.extend_from_slice(additional);
+        match access_check(req, scopes, None).await {
             Outcome::Success(access) => {
                 let credentials = access.credentials.expect("credentials populated");
                 let did = credentials.did.clone().expect("did populated");

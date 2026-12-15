@@ -7,7 +7,7 @@ use crate::apis::com::atproto::space::{
     internal_error, open_local_repo, parse_space_uri, space_error,
 };
 use crate::apis::ApiError;
-use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceReadAuth};
+use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceExportAuth};
 use crate::space_mac::{
     append_vary_header, beta_mac, compute_response_mac, format_mac_header, set_beta_mac_headers,
     AcceptSignatureHeader, MacType, WantMacHeader, MAC_HEADER_NAME,
@@ -105,7 +105,7 @@ impl<'r> Responder<'r, 'static> for CarResponder {
 pub async fn space_get_repo(
     space: String,
     repo: String,
-    auth: SpaceReadAuth,
+    auth: SpaceExportAuth,
     want_mac: WantMacHeader,
     accept_signature: AcceptSignatureHeader,
     accept: Option<&rocket::http::Accept>,
@@ -113,6 +113,7 @@ pub async fn space_get_repo(
     blobstore_factory: &State<BlobstoreFactory>,
     account_manager: AccountManager,
 ) -> Result<CarResponder, ApiError> {
+    let SpaceExportAuth(auth) = auth;
     let space_id = parse_space_uri(&space)?;
     authorize_space_read(
         &auth,

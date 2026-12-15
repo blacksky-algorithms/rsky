@@ -3,7 +3,7 @@ use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::space_error;
 use crate::apis::ApiError;
-use crate::auth_verifier::AccessSpace;
+use crate::auth_verifier::AccessSpaceAllowTakendown;
 use rocket::form::FromForm;
 use rocket::serde::json::Json;
 use rocket::State;
@@ -32,7 +32,7 @@ pub struct ListSpacesQuery {
 #[rocket::get("/xrpc/com.atproto.space.listSpaces?<query..>")]
 pub async fn space_list_spaces(
     query: ListSpacesQuery,
-    auth: AccessSpace,
+    auth: AccessSpaceAllowTakendown,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
 ) -> Result<Json<ListSpacesOutput>, ApiError> {

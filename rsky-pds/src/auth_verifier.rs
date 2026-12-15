@@ -330,21 +330,53 @@ impl<'r> FromRequest<'r> for AccessSpace {
     type Error = AuthError;
 
     async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        let outcome = access_check(
-            req,
-            vec![
-                AuthScope::Access,
-                AuthScope::AppPass,
-                AuthScope::AppPassPrivileged,
-            ],
-            None,
-        )
-        .await;
+        AccessSpace::from_request_admitting(req, &[]).await
+    }
+}
+
+/// [`AccessSpace`] that also admits a taken-down account's own session.
+///
+/// 0016 §Account migration: a taken-down account "should still be able to
+/// export its spaces through `listSpaces`, `exportSpaceMeta`, `getRepo`,
+/// `listBlobs`, and `getBlob`". The first two take this guard. No other
+/// space method does, so a taken-down account still cannot write.
+pub struct AccessSpaceAllowTakendown {
+    pub access: AccessOutput,
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for AccessSpaceAllowTakendown {
+    type Error = AuthError;
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        AccessSpace::from_request_admitting(req, &[AuthScope::Takendown])
+            .await
+            .map(|space| AccessSpaceAllowTakendown {
+                access: space.access,
+            })
+    }
+}
+
+impl AccessSpace {
+    /// The guard, admitting `additional` session scopes as full access
+    /// beside the usual ones.
+    async fn from_request_admitting(
+        req: &Request<'_>,
+        additional: &[AuthScope],
+    ) -> Outcome<Self, AuthError> {
+        let mut scopes = vec![
+            AuthScope::Access,
+            AuthScope::AppPass,
+            AuthScope::AppPassPrivileged,
+        ];
+        scopes.extend_from_slice(additional);
+        let outcome = access_check(req, scopes, None).await;
         match outcome {
             Outcome::Success(access) => {
                 let credentials = access.credentials.as_ref();
-                let is_full =
-                    credentials.and_then(|c| c.scope.as_ref()) == Some(&AuthScope::Access);
+                let scope = credentials.and_then(|c| c.scope.as_ref());
+                let is_full = scope == Some(&AuthScope::Access)
+                    || scope.is_some_and(|scope| additional.contains(scope));
                 let speaks_grammar = credentials
                     .map(|c| c.granted_scopes.is_some())
                     .unwrap_or(false);
