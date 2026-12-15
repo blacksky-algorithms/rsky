@@ -442,6 +442,11 @@ impl Drisl {
                         }
                         _ => return Err(err("a cid link's length is not canonical")),
                     };
+                    // The narrowest head that holds the length, as every
+                    // other length is held to.
+                    if (info == 24 && value < 24) || (info == 25 && value < 0x100) {
+                        return Err(err("a cid link's length is not canonical"));
+                    }
                     *pos = at;
                     value
                 };
@@ -1252,7 +1257,9 @@ mod tests {
             .to_string();
         assert!(message.contains("not canonical"), "unexpected: {message}");
 
-        // The 2-byte cid-link width, which is allowed.
+        // A cid link's length is held to the narrowest head too. A 37-byte
+        // cid fits the 1-byte width, so the 2-byte one is a second spelling
+        // of the same link, which the reference's strict decoder refuses.
         let cid_bytes = {
             let mut v = vec![0x00];
             v.extend([0x01, 0x71, 0x12, 0x20]);
@@ -1263,10 +1270,38 @@ mod tests {
         two_byte.extend((cid_bytes.len() as u16).to_be_bytes());
         two_byte.extend(&cid_bytes);
         let mut pos = 0;
+        let message = Drisl::decode(&two_byte, &mut pos)
+            .expect_err("a 2-byte length holding 37 must be refused")
+            .to_string();
+        assert!(message.contains("not canonical"), "unexpected: {message}");
+
+        // The 1-byte width holding a length the head itself could carry.
+        let mut short = vec![0xd8, 0x2a, 0x58, 0x17];
+        short.extend([0u8; 0x17]);
+        let mut pos = 0;
+        let message = Drisl::decode(&short, &mut pos)
+            .expect_err("a 1-byte length holding 23 must be refused")
+            .to_string();
+        assert!(message.contains("not canonical"), "unexpected: {message}");
+
+        // The narrowest form reads.
+        let mut one_byte = vec![0xd8, 0x2a, 0x58, cid_bytes.len() as u8];
+        one_byte.extend(&cid_bytes);
+        let mut pos = 0;
         assert!(
-            matches!(Drisl::decode(&two_byte, &mut pos), Ok(Drisl::Link(_))),
-            "a 2-byte cid-link length must be accepted"
+            matches!(Drisl::decode(&one_byte, &mut pos), Ok(Drisl::Link(_))),
+            "a 1-byte cid-link length must be accepted"
         );
+
+        // The 2-byte width is still read when the length needs it. No cid
+        // is that long, so what follows is refused as a cid, not as a head.
+        let mut long = vec![0xd8, 0x2a, 0x59, 0x01, 0x00, 0x00];
+        long.extend([0xffu8; 255]);
+        let mut pos = 0;
+        let message = Drisl::decode(&long, &mut pos)
+            .expect_err("256 bytes are not a cid")
+            .to_string();
+        assert!(message.contains("invalid cid"), "unexpected: {message}");
 
         // A map nested past the depth limit. Arrays already have a test;
         // maps carry their own check and had none.
