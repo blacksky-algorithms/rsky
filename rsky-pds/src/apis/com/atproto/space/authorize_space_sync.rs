@@ -6,7 +6,6 @@ use crate::apis::com::atproto::space::get_space_credential::issue_credential;
 use crate::apis::com::atproto::space::host::{require_authority_active, space_is_deleted};
 use crate::apis::com::atproto::space::{internal_error, parse_space_uri};
 use crate::apis::ApiError;
-use crate::config::ServerConfig;
 use crate::SharedIdResolver;
 use rocket::serde::json::Json;
 use rocket::State;
@@ -40,7 +39,6 @@ pub async fn space_authorize_space_sync(
     body: Json<AuthorizeSpaceSyncInput>,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
     id_resolver: &State<SharedIdResolver>,
     account_manager: AccountManager,
 ) -> Result<Json<AuthorizeSpaceSyncOutput>, ApiError> {
@@ -73,7 +71,6 @@ pub async fn space_authorize_space_sync(
         client_attestation,
         actor_store,
         blobstore_factory,
-        server_config,
         id_resolver,
     )
     .await;

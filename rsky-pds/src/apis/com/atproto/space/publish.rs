@@ -7,14 +7,13 @@
 //! sync to readers like any other record. The config stays the source of
 //! truth; the records are a copy the PDS keeps in sync.
 
-use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::{MemberRow, SpacePolicy, SpaceStore, SpaceWrite};
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{apply_space_writes, space_def_error};
 use crate::apis::ApiError;
-use crate::config::ServerConfig;
+use crate::write_notices::WriteNotices;
 use rocket::State;
 use rsky_space::space_id::SpaceId;
 use serde_json::{json, Value};
@@ -118,8 +117,7 @@ async fn upsert(
 async fn apply_published(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
-    account_manager: &AccountManager,
+    write_notices: &State<WriteNotices>,
     authority_did: &str,
     space: &SpaceId,
     writes: Vec<SpaceWrite>,
@@ -130,8 +128,7 @@ async fn apply_published(
     apply_space_writes(
         actor_store,
         blobstore_factory,
-        server_config,
-        account_manager,
+        write_notices,
         authority_did,
         space,
         writes,
@@ -208,8 +205,7 @@ pub async fn published_creates(
 pub async fn reconcile_published(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
-    account_manager: &AccountManager,
+    write_notices: &State<WriteNotices>,
     space_store: &SpaceStore,
     authority_did: &str,
     space: &SpaceId,
@@ -289,8 +285,7 @@ pub async fn reconcile_published(
     apply_published(
         actor_store,
         blobstore_factory,
-        server_config,
-        account_manager,
+        write_notices,
         authority_did,
         space,
         writes,
@@ -303,8 +298,7 @@ pub async fn reconcile_published(
 pub async fn publish_members(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
-    account_manager: &AccountManager,
+    write_notices: &State<WriteNotices>,
     authority_did: &str,
     space: &SpaceId,
     policy: &SpacePolicy,
@@ -336,8 +330,7 @@ pub async fn publish_members(
     apply_published(
         actor_store,
         blobstore_factory,
-        server_config,
-        account_manager,
+        write_notices,
         authority_did,
         space,
         writes,
@@ -350,8 +343,7 @@ pub async fn publish_members(
 pub async fn unpublish_members(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
-    account_manager: &AccountManager,
+    write_notices: &State<WriteNotices>,
     authority_did: &str,
     space: &SpaceId,
     members: &[String],
@@ -385,8 +377,7 @@ pub async fn unpublish_members(
     apply_published(
         actor_store,
         blobstore_factory,
-        server_config,
-        account_manager,
+        write_notices,
         authority_did,
         space,
         writes,

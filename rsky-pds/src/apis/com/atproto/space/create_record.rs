@@ -1,4 +1,3 @@
-use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
@@ -9,9 +8,9 @@ use crate::apis::com::atproto::space::{
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
-use crate::config::ServerConfig;
 use crate::space_auth::session_permits;
 use crate::space_scope::{SpaceAction, SpaceRequest};
+use crate::write_notices::WriteNotices;
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_common::tid::TID;
@@ -29,8 +28,7 @@ pub async fn space_create_record(
     auth: AccessSpace,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
-    account_manager: AccountManager,
+    write_notices: &State<WriteNotices>,
 ) -> Result<Json<CreateRecordOutput>, ApiError> {
     let CreateRecordInput {
         space,
@@ -72,8 +70,7 @@ pub async fn space_create_record(
     let commit = apply_space_writes(
         actor_store,
         blobstore_factory,
-        server_config,
-        &account_manager,
+        write_notices,
         &did,
         &space_id,
         vec![SpaceWrite::Create {

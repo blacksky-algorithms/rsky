@@ -5,17 +5,14 @@ use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::commit::{sign_commit, to_lexicon};
 use crate::actor_store::space::{
-    blob_refs_in_record, oplog_window, SpaceCommitResult, SpaceStore, SpaceStoreError, SpaceWrite,
-    Subscriber, WriterAdvance,
+    blob_refs_in_record, oplog_window, SpaceCommitResult, SpaceStoreError, SpaceWrite, Subscriber,
 };
 use crate::actor_store::{ActorStore, ActorStoreReader};
 use crate::apis::com::atproto::repo::assert_repo_availability;
 use crate::apis::ApiError;
-use crate::config::ServerConfig;
-use crate::space_auth::{
-    mint_space_service_token, session_permits, NOTIFY_SPACE_DELETED_LXM, NOTIFY_WRITE_LXM,
-};
+use crate::space_auth::{mint_space_service_token, session_permits, NOTIFY_SPACE_DELETED_LXM};
 use crate::space_scope::{ManageOp, SpaceRequest};
+use crate::write_notices::WriteNotices;
 use anyhow::Result;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::CommitMeta;
@@ -285,13 +282,12 @@ fn deleted_as_not_found(error: ApiError) -> ApiError {
     }
 }
 
-/// Apply writes to the caller's repo in a space, then fan out best-effort
-/// write notifications (spec §Write notifications).
+/// Apply writes to the caller's repo in a space, then tell the space's host
+/// (spec §Write notifications).
 pub async fn apply_space_writes(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
-    account_manager: &AccountManager,
+    write_notices: &State<WriteNotices>,
     did: &str,
     space: &SpaceId,
     writes: Vec<SpaceWrite>,
@@ -357,363 +353,11 @@ pub async fn apply_space_writes(
             .await
             .map_err(|error| ApiError::BadRequest("BlobNotFound".to_string(), error.to_string()))?;
     }
-    notify_after_write(
-        actor_store,
-        blobstore_factory,
-        server_config,
-        account_manager,
-        transactor.keypair,
-        transactor.space.clone(),
-        did,
-        space,
-        &commit,
-    )
-    .await;
+    let own_space = transactor.space.clone();
+    // The transactor holds the account's write lock.
+    drop(transactor);
+    write_notices.tell(&own_space, space, &commit).await;
     Ok(commit)
-}
-
-/// The policy of a space whose authority is hosted here.
-async fn local_space_policy(
-    actor_store: &State<ActorStore>,
-    blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
-    space: &SpaceId,
-) -> Result<rsky_space_host::policy::Policy, ApiError> {
-    let (def, space_store, keypair) =
-        host::local_space_def(actor_store, blobstore_factory, space).await?;
-    let signer = rsky_space_host::signing::Signer::from_secret(
-        secp256k1::SecretKey::from_slice(&keypair.secret_bytes())
-            .expect("actor key is a valid secret"),
-    );
-    host::def_policy(
-        &def,
-        &space_store,
-        signer,
-        &space.authority,
-        &server_config.identity.plc_url,
-    )
-    .await
-}
-
-/// Whether the space's policy authorizes `did` to write, as the authority
-/// decides it for a remote writer's `notifyWrite`. Fails closed: a space that
-/// cannot be loaded, or a managing app that cannot be asked, authorizes no one.
-async fn writer_authorized(
-    actor_store: &State<ActorStore>,
-    blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
-    space: &SpaceId,
-    did: &str,
-) -> bool {
-    let Ok(policy) = local_space_policy(actor_store, blobstore_factory, server_config, space).await
-    else {
-        return false;
-    };
-    policy
-        .authorizes(
-            &space.uri(),
-            Some(did),
-            rsky_lexicon::com::atproto::managedspace::Access::Write,
-            None,
-        )
-        .await
-        .unwrap_or(false)
-}
-
-/// Whether the space's authority is hosted here: its store is here, and its
-/// account is active here or its DID document still names this host. An
-/// account that moved to another host leaves its store here, deactivated; its
-/// spaces are the new host's then. Only a deactivated (or taken-down) account
-/// costs a DID document lookup, and one that cannot be resolved stays here.
-pub async fn authority_hosted_here(
-    actor_store: &State<ActorStore>,
-    account_manager: &AccountManager,
-    server_config: &State<ServerConfig>,
-    authority: &str,
-) -> bool {
-    if !actor_store.exists(authority).await.unwrap_or(false) {
-        return false;
-    }
-    if crate::apis::com::atproto::repo::assert_repo_availability(authority, false, account_manager)
-        .await
-        .is_ok()
-    {
-        return true;
-    }
-    match resolve_space_host_endpoint(&server_config.identity.plc_url, authority).await {
-        Ok(endpoint) => {
-            endpoint.trim_end_matches('/') == server_config.service.public_url.trim_end_matches('/')
-        }
-        Err(_) => true,
-    }
-}
-
-/// Update the writer set and queue notifyWrite deliveries. The authority's
-/// space host is auto-registered as a subscriber on the first write into a
-/// shared space; an authority hosted here is updated in place instead.
-#[allow(clippy::too_many_arguments)]
-pub async fn notify_after_write(
-    actor_store: &State<ActorStore>,
-    blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
-    account_manager: &AccountManager,
-    keypair: Keypair,
-    own_space_store: SpaceStore,
-    did: &str,
-    space: &SpaceId,
-    commit: &SpaceCommitResult,
-) {
-    // Two legs with different issuers: registrations held by the authority
-    // (syncers) get leg 2 signed by the authority; registrations held by the
-    // writing repo (the auto-registered space host) get leg 1 signed by the
-    // writer.
-    let mut host_subscribers: Vec<Subscriber> = Vec::new();
-    let mut repo_subscribers: Vec<Subscriber> = Vec::new();
-    let mut authority_keypair: Option<Keypair> = None;
-    // Where the update sits in the space's sequence, when the authority is
-    // hosted here and so assigns it; leg 2 carries it to syncers.
-    let mut advance: Option<WriterAdvance> = None;
-    let now = rsky_common::now();
-    let authority_here = authority_hosted_here(
-        actor_store,
-        account_manager,
-        server_config,
-        &space.authority,
-    )
-    .await;
-    // The authority's view of the space: writer set + registered syncers.
-    if authority_here {
-        match actor_store
-            .read(
-                space.authority.clone(),
-                blobstore_factory.blobstore(space.authority.clone()),
-            )
-            .await
-        {
-            Ok(authority_reader) => {
-                // A writer on this host is held to the space's write axis as
-                // a remote writer's `notifyWrite` is (`notify_write.rs`):
-                // tracked, and forwarded to syncers, only when the policy
-                // authorizes the write. Without this, a write into a personal
-                // space or a members-only one by any account on the
-                // authority's own host joined its writer set.
-                let authorized = did == space.authority
-                    || writer_authorized(actor_store, blobstore_factory, server_config, space, did)
-                        .await;
-                if authorized {
-                    advance = authority_reader
-                        .space
-                        .upsert_writer(
-                            &space.uri(),
-                            did,
-                            &commit.rev,
-                            Some(hex::encode(commit.hash)),
-                        )
-                        .await
-                        .inspect_err(space_update::warn_store_fault)
-                        .ok()
-                        .flatten();
-                    if let Some(advance) = &advance {
-                        space_update::notify_registered_syncers(
-                            &authority_reader.space,
-                            space,
-                            space_update::SpaceUpdate::RepoWrite {
-                                repo: did.to_string(),
-                                repo_rev: commit.rev.clone(),
-                                data: commit.hash.to_vec(),
-                                space_rev: advance.space_rev.clone(),
-                                prev_space_rev: advance.prev_space_rev.clone(),
-                            },
-                        )
-                        .await;
-                    }
-                    host_subscribers.extend(
-                        authority_reader
-                            .space
-                            .host_notify_endpoints(&space.uri(), &now)
-                            .await
-                            .inspect_err(space_update::warn_store_fault)
-                            .unwrap_or_default(),
-                    );
-                } else {
-                    tracing::debug!(space = %space.uri(), %did, "write by an unauthorized writer not tracked");
-                }
-                match authority_reader.keypair().await {
-                    Ok(kp) => authority_keypair = Some(kp),
-                    Err(error) => tracing::warn!(%error, "missing authority keypair"),
-                }
-            }
-            Err(error) => tracing::warn!(%error, "failed to open authority store"),
-        }
-    }
-    match own_space_store
-        .repo_notify_endpoints(&space.uri(), &now)
-        .await
-    {
-        Ok(repo_endpoints) => repo_subscribers.extend(repo_endpoints),
-        Err(error) => tracing::warn!(%error, "failed to load repo notify registrations"),
-    }
-    host_subscribers.sort_by(|a, b| a.endpoint.cmp(&b.endpoint));
-    host_subscribers.dedup_by(|a, b| a.endpoint == b.endpoint);
-    repo_subscribers.sort_by(|a, b| a.endpoint.cmp(&b.endpoint));
-    repo_subscribers.dedup_by(|a, b| a.endpoint == b.endpoint);
-    repo_subscribers.retain(|s| !host_subscribers.iter().any(|h| h.endpoint == s.endpoint));
-
-    let remote_authority = space.authority != did && !authority_here;
-    let ctx = NotifyWriteTask {
-        keypair,
-        authority_keypair,
-        own_space_store,
-        did: did.to_string(),
-        space: space.clone(),
-        rev: commit.rev.clone(),
-        data: commit.hash.to_vec(),
-        advance,
-        host_subscribers,
-        repo_subscribers,
-        plc_url: server_config.identity.plc_url.clone(),
-        auto_register_authority: remote_authority,
-    };
-    actor_store
-        .background_queue
-        .add(async move { ctx.run().await });
-}
-
-struct NotifyWriteTask {
-    keypair: Keypair,
-    authority_keypair: Option<Keypair>,
-    own_space_store: SpaceStore,
-    did: String,
-    space: SpaceId,
-    rev: String,
-    /// The commit `data` after the write: `sha256` of the LtHash state.
-    data: Vec<u8>,
-    advance: Option<WriterAdvance>,
-    host_subscribers: Vec<Subscriber>,
-    repo_subscribers: Vec<Subscriber>,
-    plc_url: String,
-    auto_register_authority: bool,
-}
-
-impl NotifyWriteTask {
-    async fn run(mut self) -> Result<()> {
-        if self.auto_register_authority {
-            match resolve_space_host_endpoint(&self.plc_url, &self.space.authority).await {
-                Ok(endpoint) => {
-                    // The authority is the audience for leg 1, and it is the
-                    // one identity here that is known without being told.
-                    let subscriber = Subscriber {
-                        endpoint,
-                        service: Some(self.space.authority.clone()),
-                    };
-                    let expires_at = format_expiry(&notify_expiry());
-                    if let Err(error) = self
-                        .own_space_store
-                        .register_repo_notify(&self.space.uri(), &subscriber, &expires_at)
-                        .await
-                    {
-                        tracing::warn!(%error, "failed to auto-register space host");
-                    }
-                    if !self
-                        .repo_subscribers
-                        .iter()
-                        .any(|s| s.endpoint == subscriber.endpoint)
-                    {
-                        self.repo_subscribers.push(subscriber);
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!(%error, authority = %self.space.authority,
-                        "could not resolve space host for auto-registration");
-                }
-            }
-        }
-        // Serialize the typed input rather than hand-building the JSON, so the
-        // wire field names cannot drift from the lexicon (`repo`, `repoRev`,
-        // `data`).
-        let notice = rsky_lexicon::com::atproto::space::NotifyWriteInput {
-            space: self.space.uri(),
-            repo: self.did.clone(),
-            rev: self.rev.clone(),
-            data: Some(self.data.clone()),
-            ..Default::default()
-        };
-        // Leg 1: the writing repo's host tells the space host the repo
-        // advanced, issued by the writer: the 0016 beta's notifyRepoUpdate,
-        // or notifyWrite to an alpha host, retried with backoff
-        // (`delivery.rs`).
-        for subscriber in &self.repo_subscribers {
-            delivery::spawn_write_notice(
-                self.keypair,
-                self.did.clone(),
-                subscriber
-                    .service
-                    .clone()
-                    .unwrap_or_else(|| self.space.authority.clone()),
-                subscriber.endpoint.clone(),
-                self.space.clone(),
-                self.rev.clone(),
-                self.data.clone(),
-            );
-        }
-        // Leg 2: the space host forwards to registered syncers, issued by the
-        // authority. Only populated when the authority is hosted here. It also
-        // carries the space's sequence, so a syncer can tell when it missed a
-        // notice.
-        if !self.host_subscribers.is_empty() {
-            if let Some(authority_keypair) = &self.authority_keypair {
-                let forward = rsky_lexicon::com::atproto::space::NotifyWriteInput {
-                    space_rev: self.advance.as_ref().map(|a| a.space_rev.clone()),
-                    prev_space_rev: self.advance.as_ref().and_then(|a| a.prev_space_rev.clone()),
-                    ..notice
-                };
-                let forward = syncer_notice_body(&forward);
-                deliver_notifications(
-                    authority_keypair,
-                    &self.space.authority,
-                    &self.space.authority,
-                    NOTIFY_WRITE_LXM,
-                    &self.host_subscribers,
-                    &forward,
-                )
-                .await;
-            } else {
-                tracing::warn!(space = %self.space.uri(),
-                    "leg-2 notifications skipped: no authority keypair");
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Resolve the authority's `#atproto_pds` service endpoint, falling
-/// back to its `#atproto_space_host` endpoint (spec §Space authority).
-pub async fn resolve_space_host_endpoint(plc_url: &str, authority: &str) -> Result<String> {
-    use rsky_identity::did::did_resolver::DidResolver;
-    use rsky_identity::types::{DidResolverOpts, MemoryCache};
-    use std::sync::Arc;
-
-    let resolver = DidResolver::new(DidResolverOpts {
-        timeout: None,
-        plc_url: Some(plc_url.to_string()),
-        did_cache: Arc::new(MemoryCache::new(None, None)),
-    });
-    let doc = resolver
-        .ensure_resolve(&authority.to_string(), None)
-        .await?;
-    let services = doc
-        .service
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("no services in DID document for {authority}"))?;
-    for fragment in ["atproto_pds", "atproto_space_host"] {
-        if let Some(service) = services
-            .iter()
-            .find(|s| s.id.rsplit_once('#').map(|(_, f)| f) == Some(fragment) || s.id == fragment)
-        {
-            return Ok(service.service_endpoint.clone());
-        }
-    }
-    anyhow::bail!("no space host endpoint in DID document for {authority}")
 }
 
 /// The `notifyWrite` body a space host forwards to its registered syncers
@@ -823,10 +467,6 @@ pub fn valid_key_part(part: &str, max_len: usize) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '~'))
 }
 
-/// Readies a space record as `prepare_create` / `prepare_update` ready a
-/// public one: a record without `$type` is given its collection's and,
-/// unless `validate` is false, one whose `$type` is not its collection is
-/// refused. The reference PDS runs space records through the same checks.
 /// What `createRecord` and `putRecord` will take for one record.
 ///
 /// The reference sets `jsonLimit: 1_000_000` on both routes
@@ -844,6 +484,10 @@ pub fn valid_key_part(part: &str, max_len: usize) -> bool {
 /// request envelope goes with it.
 pub const MAX_RECORD_BYTES: usize = 1_000_000;
 
+/// Readies a space record as `prepare_create` / `prepare_update` ready a
+/// public one: a record without `$type` is given its collection's and,
+/// unless `validate` is false, one whose `$type` is not its collection is
+/// refused. The reference PDS runs space records through the same checks.
 pub fn prepare_space_record(
     collection: &str,
     mut record: serde_json::Value,

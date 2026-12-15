@@ -242,6 +242,81 @@ fn init_env() {
     });
 }
 
+/// Creates and activates an account for `did`, named `prefix` on this host,
+/// and signs it in. Returns its access token.
+#[allow(dead_code)] // only the space test binaries drive this
+pub async fn create_active_account(client: &Client, did: &str, prefix: &str) -> String {
+    let domain = client
+        .rocket()
+        .state::<ServerConfig>()
+        .unwrap()
+        .identity
+        .service_handle_domains
+        .first()
+        .unwrap()
+        .clone();
+    let invite = client
+        .post("/xrpc/com.atproto.server.createInviteCode")
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", get_admin_token()))
+        .body(json!({"useCount": 1}).to_string())
+        .dispatch()
+        .await
+        .into_json::<serde_json::Value>()
+        .await
+        .unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let response = client
+        .post("/xrpc/com.atproto.server.createAccount")
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", get_admin_token()))
+        .body(
+            json!({
+                "did": did,
+                "email": format!("{prefix}@example.com"),
+                "handle": format!("{prefix}{domain}"),
+                "password": "password",
+                "inviteCode": invite
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    assert_eq!(
+        response.status(),
+        rocket::http::Status::Ok,
+        "createAccount for {did}"
+    );
+    client
+        .rocket()
+        .state::<rsky_pds::account_manager::AccountManager>()
+        .unwrap()
+        .activate_account(did)
+        .await
+        .unwrap();
+    let response = client
+        .post("/xrpc/com.atproto.server.createSession")
+        .header(ContentType::JSON)
+        .body(
+            json!({
+                "identifier": format!("{prefix}{domain}"),
+                "password": "password",
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    assert_eq!(
+        response.status(),
+        rocket::http::Status::Ok,
+        "createSession for {did}"
+    );
+    let body: serde_json::Value = response.into_json().await.unwrap();
+    body["accessJwt"].as_str().unwrap().to_string()
+}
+
 /**
     Fetch PDS_ADMIN_PASS to be used for creating initial accounts
 */

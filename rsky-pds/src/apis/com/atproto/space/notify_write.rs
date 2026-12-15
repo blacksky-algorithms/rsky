@@ -1,23 +1,16 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::space::get_space_credential::host_error;
-use crate::apis::com::atproto::space::host::{def_policy, local_space_def};
-use crate::apis::com::atproto::space::space_update::{notify_registered_syncers, SpaceUpdate};
-use crate::apis::com::atproto::space::{
-    deliver_notifications, parse_space_uri, space_error, syncer_notice_body,
-};
+use crate::apis::com::atproto::space::host::local_space_def;
+use crate::apis::com::atproto::space::{parse_space_uri, space_error};
 use crate::apis::ApiError;
 use crate::auth_verifier::bearer_token_from_req;
-use crate::config::ServerConfig;
 use crate::space_auth::{verify_space_service_token, NOTIFY_REPO_UPDATE_LXM, NOTIFY_WRITE_LXM};
+use crate::write_notices::{WriteNotice, WriteNotices};
 use crate::SharedIdResolver;
 use rocket::request::{FromRequest, Outcome, Request};
 use rocket::serde::json::Json;
 use rocket::State;
-use rsky_lexicon::com::atproto::managedspace::Access;
 use rsky_lexicon::com::atproto::space::NotifyWriteInput;
-use rsky_space_host::signing::Signer;
-use secp256k1::SecretKey;
 
 pub struct BearerToken(pub String);
 
@@ -52,7 +45,7 @@ pub async fn space_notify_write(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     id_resolver: &State<SharedIdResolver>,
-    server_config: &State<ServerConfig>,
+    write_notices: &State<WriteNotices>,
 ) -> Result<(), ApiError> {
     accept_write_notice(
         body.into_inner(),
@@ -61,7 +54,7 @@ pub async fn space_notify_write(
         actor_store,
         blobstore_factory,
         id_resolver,
-        server_config,
+        write_notices,
     )
     .await
 }
@@ -82,7 +75,7 @@ pub async fn space_notify_repo_update(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     id_resolver: &State<SharedIdResolver>,
-    server_config: &State<ServerConfig>,
+    write_notices: &State<WriteNotices>,
 ) -> Result<(), ApiError> {
     accept_write_notice(
         body.into_inner(),
@@ -91,7 +84,7 @@ pub async fn space_notify_repo_update(
         actor_store,
         blobstore_factory,
         id_resolver,
-        server_config,
+        write_notices,
     )
     .await
 }
@@ -140,7 +133,7 @@ async fn accept_write_notice(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     id_resolver: &State<SharedIdResolver>,
-    server_config: &State<ServerConfig>,
+    write_notices: &State<WriteNotices>,
 ) -> Result<(), ApiError> {
     // A space host ignores any sequence fields a repo host sends; it assigns
     // its own below.
@@ -179,9 +172,9 @@ async fn accept_write_notice(
     if claims.iss != repo {
         return Err(ApiError::InvalidToken("Token is invalid".to_string()));
     }
-    let (def, space_store, keypair) =
-        local_space_def(actor_store, blobstore_factory, &space_id).await?;
-    let fresh = space_store
+    let hosted = local_space_def(actor_store, blobstore_factory, &space_id).await?;
+    let fresh = hosted
+        .1
         .consume_jti(
             &claims.jti,
             claims.exp as i64,
@@ -195,87 +188,17 @@ async fn accept_write_notice(
     // The space's write axis decides whether this writer is tracked and their
     // notice forwarded; an unauthorized writer's notice is rejected (spec
     // §Baseline policies).
-    let signer = Signer::from_secret(
-        SecretKey::from_slice(&keypair.secret_bytes()).expect("actor key is a valid secret"),
-    );
-    let policy = def_policy(
-        &def,
-        &space_store,
-        signer,
-        &space_id.authority,
-        &server_config.identity.plc_url,
-    )
-    .await?;
-    let authorized = policy
-        .authorizes(&space_id.uri(), Some(&repo), Access::Write, None)
-        .await
-        .map_err(host_error)?;
-    if !authorized {
-        tracing::debug!(space = %space, %repo, %rev, "write notice from unauthorized writer rejected");
-        return Err(ApiError::Forbidden(format!(
-            "repo {repo} is not authorized to write in this space"
-        )));
-    }
-    // The notified `data` is kept so `listRepos` reports the writer's real
-    // digest. An update that does not advance the writer is ignored, and so
-    // not forwarded.
-    let Some(advance) = space_store
-        .upsert_writer(
-            &space_id.uri(),
-            &repo,
-            &rev,
-            data.as_deref().map(hex::encode),
-        )
-        .await
-        .map_err(space_error)?
-    else {
-        tracing::debug!(space = %space, %repo, %rev, "write notice does not advance the writer; ignored");
-        return Ok(());
+    let notice = WriteNotice {
+        space: space_id,
+        repo,
+        repo_rev: rev,
+        data,
     };
-    // The 0016 beta's registered syncers, told with notifySpaceUpdate. A
-    // notice without its data (allowed by the alpha) cannot make a repoWrite.
-    if let Some(data) = &data {
-        notify_registered_syncers(
-            &space_store,
-            &space_id,
-            SpaceUpdate::RepoWrite {
-                repo: repo.clone(),
-                repo_rev: rev.clone(),
-                data: data.clone(),
-                space_rev: advance.space_rev.clone(),
-                prev_space_rev: advance.prev_space_rev.clone(),
-            },
-        )
-        .await;
-    }
-    let endpoints = space_store
-        .host_notify_endpoints(&space_id.uri(), &rsky_common::now())
-        .await
-        .map_err(space_error)?;
-    if !endpoints.is_empty() {
-        let authority = space_id.authority.clone();
-        // Leg 2 carries the space's sequence, so a syncer can tell when it
-        // missed a notice.
-        let body = syncer_notice_body(&NotifyWriteInput {
-            space: space_id.uri(),
-            repo,
-            rev,
-            data,
-            space_rev: Some(advance.space_rev),
-            prev_space_rev: advance.prev_space_rev,
-        });
-        actor_store.background_queue.add(async move {
-            deliver_notifications(
-                &keypair,
-                &authority,
-                &authority,
-                NOTIFY_WRITE_LXM,
-                &endpoints,
-                &body,
-            )
-            .await;
-            Ok(())
-        });
+    if !write_notices.record(hosted, &notice).await? {
+        return Err(ApiError::Forbidden(format!(
+            "repo {} is not authorized to write in this space",
+            notice.repo
+        )));
     }
     Ok(())
 }

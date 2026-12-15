@@ -1,4 +1,3 @@
-use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::memberspace::{
@@ -9,8 +8,8 @@ use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{parse_space_uri, require_manage, space_def_error};
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
-use crate::config::ServerConfig;
 use crate::space_scope::ManageOp;
+use crate::write_notices::WriteNotices;
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::memberspace::RemoveMembersInput;
@@ -29,8 +28,7 @@ pub async fn memberspace_remove_members(
     auth: AccessSpace,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
-    account_manager: AccountManager,
+    write_notices: &State<WriteNotices>,
 ) -> Result<(), ApiError> {
     let RemoveMembersInput { space, dids } = body.into_inner();
     let space_id = parse_space_uri(&space)?;
@@ -65,8 +63,7 @@ pub async fn memberspace_remove_members(
     unpublish_members(
         actor_store,
         blobstore_factory,
-        server_config,
-        &account_manager,
+        write_notices,
         &did,
         &space_id,
         &removed,

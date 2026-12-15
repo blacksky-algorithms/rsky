@@ -1,17 +1,16 @@
-use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::host::local_space_def;
 use crate::apis::com::atproto::space::publish::MANAGED_COLLECTIONS;
 use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{
-    notify_after_write, parse_space_uri, require_repo_matches_subject, space_error,
+    parse_space_uri, require_repo_matches_subject, space_error,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
-use crate::config::ServerConfig;
 use crate::space_auth::session_permits;
 use crate::space_scope::{SpaceAction, SpaceRequest};
+use crate::write_notices::WriteNotices;
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::ClearRecordsInput;
@@ -32,8 +31,7 @@ pub async fn space_clear_records(
     auth: AccessSpace,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
-    account_manager: AccountManager,
+    write_notices: &State<WriteNotices>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ClearRecordsInput { space, repo } = body.into_inner();
     let space_id = parse_space_uri(&space)?;
@@ -85,17 +83,9 @@ pub async fn space_clear_records(
         .clear_repo(&space_id, keep)
         .await
         .map_err(space_error)?;
-    notify_after_write(
-        actor_store,
-        blobstore_factory,
-        server_config,
-        &account_manager,
-        transactor.keypair,
-        transactor.space.clone(),
-        &did,
-        &space_id,
-        &commit,
-    )
-    .await;
+    let own_space = transactor.space.clone();
+    // The transactor holds the account's write lock.
+    drop(transactor);
+    write_notices.tell(&own_space, &space_id, &commit).await;
     Ok(Json(serde_json::json!({})))
 }

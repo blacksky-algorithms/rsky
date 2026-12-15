@@ -6,7 +6,6 @@ use crate::apis::com::atproto::space::host::{
 };
 use crate::apis::com::atproto::space::parse_space_uri;
 use crate::apis::ApiError;
-use crate::config::ServerConfig;
 use crate::outbound;
 use crate::space_auth::{
     now_secs, refreshed_signing_did_key, resolve_signing_did_key, signer_is_unknown,
@@ -89,7 +88,6 @@ pub async fn space_get_space_credential(
     issuance: Issuance,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
     id_resolver: &State<SharedIdResolver>,
 ) -> Result<Json<GetSpaceCredentialOutput>, ApiError> {
     let GetSpaceCredentialInput {
@@ -126,7 +124,6 @@ pub async fn space_get_space_credential(
         client_attestation,
         actor_store,
         blobstore_factory,
-        server_config,
         id_resolver,
     )
     .await?;
@@ -145,7 +142,6 @@ pub(crate) async fn issue_credential(
     client_attestation: Option<String>,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
     id_resolver: &State<SharedIdResolver>,
 ) -> Result<(String, SpaceStore), ApiError> {
     let (def, space_store, keypair) =
@@ -159,14 +155,14 @@ pub(crate) async fn issue_credential(
     let signer = Signer::from_secret(
         SecretKey::from_slice(&keypair.secret_bytes()).expect("actor key is a valid secret"),
     );
+    let resolver = id_resolver.id_resolver.read().await.did.clone();
     let policy = def_policy(
         &def,
         &space_store,
         signer.clone(),
         &space_id.authority,
-        &server_config.identity.plc_url,
-    )
-    .await?;
+        &resolver,
+    );
     let authority = Authority::new(space_id.clone(), signer);
     let credential = authority
         .get_space_credential(

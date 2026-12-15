@@ -169,6 +169,7 @@ impl BlobStore for UnavailableBlobStore {
 }
 
 /// Builds the configured blobstore implementation for a given actor.
+#[derive(Clone)]
 pub struct BlobstoreFactory {
     cfg: BlobstoreConfig,
     aws_cfg: SdkConfig,

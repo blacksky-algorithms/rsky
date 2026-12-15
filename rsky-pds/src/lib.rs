@@ -61,6 +61,7 @@ pub mod spool;
 pub mod telemetry;
 pub mod ui;
 pub mod well_known;
+pub mod write_notices;
 pub mod xrpc_server;
 use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
@@ -740,6 +741,16 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
     if !read_only {
         notice_outbox::spawn_passes(notice_outbox.clone(), notice_outbox::PASS_INTERVAL);
     }
+    let write_notices = write_notices::WriteNotices::new(
+        account_manager.clone(),
+        actor_store.clone(),
+        blobstore_factory.clone(),
+        id_resolver.id_resolver.read().await.did.clone(),
+        cfg.service.public_url.clone(),
+    );
+    if !read_only {
+        write_notices::spawn_passes(write_notices.clone(), write_notices::PASS_INTERVAL);
+    }
     let shared_oauth_provider = oauth::SharedOAuthProvider::new(
         account_manager::oauth_store::PdsOAuthStore::new(
             account_manager.db.clone(),
@@ -1001,6 +1012,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .manage(app_view_agent)
         .manage(account_manager)
         .manage(notice_outbox)
+        .manage(write_notices)
         .manage(shared_oauth_provider)
         .manage(ui_state)
         .manage(crate::space_auth::SharedSpaceDpop::default())

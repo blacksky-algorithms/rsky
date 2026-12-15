@@ -10,6 +10,10 @@
 //! The policy is kept apart from HTTP: each attempt is a closure answering
 //! the status, or the network error, so it is tested without a network.
 
+use crate::space_auth::mint_space_service_token;
+use crate::write_notices::WriteNotice;
+use rsky_lexicon::com::atproto::space::NotifyWriteInput;
+use secp256k1::Keypair;
 use std::future::Future;
 use std::time::Duration;
 
@@ -88,56 +92,59 @@ pub const WRITE_NOTICE_BACKOFF: Backoff = Backoff {
     attempts: 12,
 };
 
-/// Send `did`'s write notice for `space` to the space host at `endpoint`,
-/// retrying as [`with_retries`] does, in a task of its own: retries can take
-/// half an hour, and must not hold a slot in the background queue. Issued by
-/// the writer, addressed to `aud`. Not kept across a restart.
-pub fn spawn_write_notice(
-    keypair: secp256k1::Keypair,
-    did: String,
-    aud: String,
-    endpoint: String,
-    space: rsky_space::space_id::SpaceId,
-    rev: String,
-    data: Vec<u8>,
-) {
+/// Send `notice` to the space host, or the subscriber, at `endpoint`: issued
+/// by the writer, and addressed to `aud`. Answers the status, or why there was
+/// no answer.
+pub async fn post_write_notice(
+    keypair: &Keypair,
+    notice: &WriteNotice,
+    aud: &str,
+    endpoint: &str,
+) -> Result<u16, String> {
+    let client = crate::outbound::client();
+    send_write_notice(|nsid| {
+        // The beta's notice names the space at:space/; the alpha's the way
+        // alpha hosts read it.
+        let space = if nsid == NOTIFY_REPO_UPDATE {
+            notice.space.space_ref()
+        } else {
+            notice.space.uri()
+        };
+        let body = serde_json::to_value(NotifyWriteInput {
+            space,
+            repo: notice.repo.clone(),
+            rev: notice.repo_rev.clone(),
+            data: notice.data.clone(),
+            ..Default::default()
+        })
+        .expect("NotifyWriteInput serializes");
+        let token = mint_space_service_token(keypair, &notice.repo, aud, nsid);
+        let url = format!("{}/xrpc/{nsid}", endpoint.trim_end_matches('/'));
+        async move {
+            let token = token.map_err(|error| error.to_string())?;
+            let url = client.checked(&url).map_err(|error| error.to_string())?;
+            client
+                .transport()
+                .post(url)
+                .timeout(Duration::from_secs(10))
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+                .await
+                .map(|response| response.status().as_u16())
+                .map_err(|error| error.to_string())
+        }
+    })
+    .await
+}
+
+/// [`post_write_notice`], retried as [`with_retries`] does, in a task of its
+/// own: retries can take half an hour, and must not hold a slot in the
+/// background queue. Not kept across a restart.
+pub fn spawn_write_notice(keypair: Keypair, notice: WriteNotice, aud: String, endpoint: String) {
     tokio::spawn(async move {
-        let client = crate::outbound::client();
         let outcome = with_retries(&WRITE_NOTICE_BACKOFF, |_| {
-            send_write_notice(|nsid| {
-                // The beta's notice names the space at:space/; the alpha's
-                // the way alpha hosts read it.
-                let space = if nsid == NOTIFY_REPO_UPDATE {
-                    space.space_ref()
-                } else {
-                    space.uri()
-                };
-                let body =
-                    serde_json::to_value(rsky_lexicon::com::atproto::space::NotifyWriteInput {
-                        space,
-                        repo: did.clone(),
-                        rev: rev.clone(),
-                        data: Some(data.clone()),
-                        ..Default::default()
-                    })
-                    .expect("NotifyWriteInput serializes");
-                let token = crate::space_auth::mint_space_service_token(&keypair, &did, &aud, nsid);
-                let url = format!("{}/xrpc/{nsid}", endpoint.trim_end_matches('/'));
-                async move {
-                    let token = token.map_err(|error| error.to_string())?;
-                    let url = client.checked(&url).map_err(|error| error.to_string())?;
-                    client
-                        .transport()
-                        .post(url)
-                        .timeout(Duration::from_secs(10))
-                        .bearer_auth(token)
-                        .json(&body)
-                        .send()
-                        .await
-                        .map(|response| response.status().as_u16())
-                        .map_err(|error| error.to_string())
-                }
-            })
+            post_write_notice(&keypair, &notice, &aud, &endpoint)
         })
         .await;
         match outcome {
