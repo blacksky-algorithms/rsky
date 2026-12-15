@@ -293,6 +293,7 @@ async fn clearing_a_space_releases_the_photos_of_what_it_clears() {
     alice
         .with_blob_work(alice.space.clear_repo(&space(), &["com.example.kept"]))
         .await
+        .unwrap()
         .unwrap();
     drop(alice);
     assert!(world.serves(&kept).await);

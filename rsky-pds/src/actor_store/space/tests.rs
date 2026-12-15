@@ -6,6 +6,7 @@ const DID: &str = "did:plc:author";
 const AUTHORITY: &str = "did:plc:auth";
 const SPACE_TYPE: &str = "com.example.forum";
 const SKEY: &str = "self";
+const POST: &str = "com.example.post";
 const BLOB: &str = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 const OTHER_BLOB: &str = "bafkreibjfgx2gprinfvicegelk5kosd6y2frmqpqzwqkg7usac74l3t2v4";
 
@@ -23,7 +24,7 @@ fn space() -> SpaceId {
 
 fn create(rkey: &str, text: &str) -> SpaceWrite {
     SpaceWrite::Create {
-        collection: "com.example.post".to_string(),
+        collection: POST.to_string(),
         rkey: rkey.to_string(),
         value: json!({"text": text}),
     }
@@ -1232,17 +1233,87 @@ async fn oplog_window_env_override() {
     std::env::remove_var("PDS_SPACE_OPLOG_WINDOW");
 }
 
-/// clearRecords on a space the account has not written in yet starts its
-/// repo at the fresh rev, over no records.
+/// clearRecords changes nothing where there is no record to delete
+/// (reference `records.test.ts`, "is a no-op on an empty or unwritten repo").
 #[tokio::test]
-async fn clearing_a_repo_that_does_not_exist_yet_starts_it() {
+async fn clearing_a_repo_with_no_records_changes_nothing() {
     let (_dir, store) = store().await;
     let space = space();
-    assert!(store.repo_state(&space.uri()).await.unwrap().is_none());
-    let commit = store.clear_repo(&space, &[]).await.unwrap();
-    let state = store.repo_state(&space.uri()).await.unwrap().unwrap();
-    assert_eq!(state.rev, commit.rev);
+    let uri = space.uri();
+    assert_eq!(store.clear_repo(&space, &[]).await.unwrap(), None);
+    assert_eq!(store.repo_state(&uri).await.unwrap(), None);
+
+    let window = DEFAULT_OPLOG_WINDOW;
+    let created = vec![create("a", "one")];
+    store
+        .apply_writes(&space, created, vec![], window)
+        .await
+        .unwrap();
+    let written = store.repo_state(&uri).await.unwrap();
+    assert_eq!(store.clear_repo(&space, &[POST]).await.unwrap(), None);
+    assert_eq!(store.repo_state(&uri).await.unwrap(), written);
+    let commit = store.clear_repo(&space, &[]).await.unwrap().unwrap();
+    let cleared = store.repo_state(&uri).await.unwrap();
+    assert_eq!(cleared.as_ref().unwrap().rev, commit.rev);
     assert_eq!(commit.hash, LtHash::new().hash());
+    assert_eq!(store.clear_repo(&space, &[]).await.unwrap(), None);
+    assert_eq!(store.repo_state(&uri).await.unwrap(), cleared);
+}
+
+/// A repo's revisions only go up, even when its last one is ahead of this
+/// host's clock: syncers ignore a revision that does not.
+#[tokio::test]
+async fn clearing_and_importing_advance_past_the_current_revision() {
+    let (_dir, store) = store().await;
+    let space = space();
+    let uri = space.uri();
+    let window = DEFAULT_OPLOG_WINDOW;
+    let ahead = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as usize
+        + 3_600_000_000;
+    let mut current = TID::from_time(ahead, 0).to_string();
+    let created = vec![create("a", "one")];
+    store
+        .apply_writes(&space, created, vec![], window)
+        .await
+        .unwrap();
+    let (ahead_uri, ahead_rev) = (uri.clone(), current.clone());
+    store
+        .db
+        .run(move |conn| {
+            conn.execute(
+                "UPDATE space_repo SET rev = ?2 WHERE space_uri = ?1",
+                [&ahead_uri, &ahead_rev],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let imported = || ImportedRecord {
+        collection: POST.to_string(),
+        rkey: "b".to_string(),
+        cid: "bafyreiimportedrecord".to_string(),
+        bytes: vec![0xa0],
+        blob_cids: vec![],
+    };
+    for imports in [false, true] {
+        let commit = if imports {
+            let records = vec![imported()];
+            store
+                .replace_repo(&space, records, vec![], vec![], window)
+                .await
+                .unwrap()
+        } else {
+            store.clear_repo(&space, &[]).await.unwrap().unwrap()
+        };
+        assert!(commit.rev > current, "{} after {current}", commit.rev);
+        current = commit.rev;
+        let state = store.live_repo_state(&uri).await.unwrap();
+        assert_eq!(state.rev, current);
+    }
 }
 
 /// An imported repo's records keep their blob references, so the blobs stay

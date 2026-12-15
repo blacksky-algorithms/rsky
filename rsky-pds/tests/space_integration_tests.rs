@@ -6222,6 +6222,43 @@ async fn space_records_with_links_and_bytes_are_encoded_in_the_data_model() {
     }
 }
 
+/// A request that writes nothing makes no revision, so syncers hear of none:
+/// an empty batch (reference `applyWrites.ts`, "Null for an empty batch"), and
+/// clearing a repo that holds no records (`records.test.ts`, "is a no-op on an
+/// empty or unwritten repo").
+#[tokio::test]
+async fn a_request_that_writes_nothing_makes_no_revision() {
+    let s = setup().await;
+    let target = || json!({"space": s.space, "repo": AUTHOR_DID});
+    let latest = || async {
+        let commit = format!(
+            "/xrpc/com.atproto.space.getLatestCommit?space=at:space/{AUTHOR_DID}/{SPACE_TYPE}/main&repo={AUTHOR_DID}"
+        );
+        let (status, body) = get_json(&s.client, &commit, &s.author_token).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        body
+    };
+    create_post(&s, "3knothing", "one").await;
+    let written = latest().await;
+    let mut empty_batch = target();
+    empty_batch["writes"] = json!([]);
+    let apply_writes = "/xrpc/com.atproto.space.applyWrites";
+    let (status, body) = post_json(&s.client, apply_writes, &s.author_token, empty_batch).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body, json!({"results": []}));
+    assert_eq!(latest().await, written);
+
+    let mut cleared = Vec::new();
+    for _ in 0..2 {
+        let clear_records = "/xrpc/com.atproto.space.clearRecords";
+        let (status, body) = post_json(&s.client, clear_records, &s.author_token, target()).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        cleared.push(latest().await);
+    }
+    assert_ne!(cleared[0], written);
+    assert_eq!(cleared[1], cleared[0]);
+}
+
 /// listRepoOps entries carry `cid` and `prev` even when they are null: the
 /// lexicon's `opEntry` requires both, nullable (0016 beta). A create has
 /// `"prev": null`, a delete `"cid": null`. Caught by the happyproto/

@@ -128,6 +128,12 @@ pub async fn space_apply_writes(
             },
         });
     }
+    if prepared.is_empty() {
+        return Ok(Json(ApplyWritesOutput {
+            commit: None,
+            results: Some(Vec::new()),
+        }));
+    }
     let commit = apply_space_writes(
         actor_store,
         blobstore_factory,

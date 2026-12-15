@@ -14,7 +14,7 @@ use rsky_common::tid::TID;
 use rsky_repo::types::{BlobConstraint, PreparedBlobRef};
 use rsky_space::lthash::{element, LtHash};
 use rsky_space::space_id::SpaceId;
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::Value as JsonValue;
 use std::collections::BTreeSet;
 use std::str::FromStr;
@@ -123,10 +123,14 @@ pub struct SpaceRepoState {
 }
 
 impl SpaceRepoState {
-    pub fn hash(&self) -> [u8; 32] {
+    fn lthash(&self) -> LtHash {
         let mut state = [0u8; 2048];
         state.copy_from_slice(&self.lthash_state);
-        LtHash::from_state_bytes(&state).hash()
+        LtHash::from_state_bytes(&state)
+    }
+
+    pub fn hash(&self) -> [u8; 32] {
+        self.lthash().hash()
     }
 }
 
@@ -430,25 +434,7 @@ impl SpaceStore {
     pub async fn repo_state(&self, space_uri: &str) -> Result<Option<SpaceRepoState>> {
         let space_uri = space_uri.to_string();
         self.db
-            .run(move |conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT space_uri, authority, rev, lthash_state, oplog_floor_rev, deleted \
-                         FROM space_repo WHERE space_uri = ?1",
-                        [&space_uri],
-                        |row| {
-                            Ok(SpaceRepoState {
-                                space_uri: row.get(0)?,
-                                authority: row.get(1)?,
-                                rev: row.get(2)?,
-                                lthash_state: row.get(3)?,
-                                oplog_floor_rev: row.get(4)?,
-                                deleted: row.get::<_, i64>(5)? != 0,
-                            })
-                        },
-                    )
-                    .optional()?)
-            })
+            .run(move |conn| repo_state_in(conn, &space_uri))
             .await
     }
 
@@ -1248,20 +1234,29 @@ impl SpaceStore {
 
     /// `clearRecords`: drop every record except the `keep` collections (the
     /// published policy/member records in the authority's own repo), advance
-    /// to a fresh rev whose digest covers only what remains, and empty the
-    /// operation log (spec §Repo lifecycle).
-    pub async fn clear_repo(&self, space: &SpaceId, keep: &[&str]) -> Result<SpaceCommitResult> {
-        let rev = TID::next_str(None)?;
+    /// to the next rev, whose digest covers only what remains, and empty the
+    /// operation log (spec §Repo lifecycle). When there is no record to drop,
+    /// nothing changes and the answer is `None`, as in the reference.
+    pub async fn clear_repo(
+        &self,
+        space: &SpaceId,
+        keep: &[&str],
+    ) -> Result<Option<SpaceCommitResult>> {
         let keep = serde_json::to_string(keep)?;
-        let space_uri = space.uri();
-        let (authority, space_type, skey) = (
-            space.authority.clone(),
-            space.space_type.clone(),
-            space.skey.clone(),
-        );
+        let space = space.clone();
         let coexistence = self.coexistence;
         self.db
             .tx(move |tx| {
+                let space_uri = space.uri();
+                let now = rsky_common::now();
+                let dropped = tx.execute(
+                    "DELETE FROM space_record WHERE space_uri = ?1 \
+                     AND collection NOT IN (SELECT value FROM json_each(?2))",
+                    params![space_uri, keep],
+                )?;
+                if dropped == 0 {
+                    return Ok(None);
+                }
                 let dereferenced = query_strings(
                     tx,
                     "DELETE FROM space_blob_ref WHERE space_uri = ?1 \
@@ -1269,12 +1264,7 @@ impl SpaceStore {
                      RETURNING blob_cid",
                     &[&space_uri, &keep],
                 )?;
-                release_blobs_in(tx, &dereferenced, coexistence, &rsky_common::now())?;
-                tx.execute(
-                    "DELETE FROM space_record WHERE space_uri = ?1 \
-                     AND collection NOT IN (SELECT value FROM json_each(?2))",
-                    params![space_uri, keep],
-                )?;
+                release_blobs_in(tx, &dereferenced, coexistence, &now)?;
                 let mut lthash = LtHash::new();
                 let mut kept = tx.prepare(
                     "SELECT collection, rkey, cid FROM space_record WHERE space_uri = ?1",
@@ -1285,36 +1275,19 @@ impl SpaceStore {
                         (record.get(0)?, record.get(1)?, record.get(2)?);
                     lthash.add(&element(&collection, &rkey, &cid));
                 }
-                tx.execute(
-                    "DELETE FROM space_oplog WHERE space_uri = ?1",
-                    params![space_uri],
-                )?;
-                let state = lthash.state_bytes().to_vec();
-                let n = tx.execute(
-                    "UPDATE space_repo SET rev = ?2, lthash_state = ?3, oplog_floor_rev = NULL \
-                     WHERE space_uri = ?1",
-                    params![space_uri, rev, state],
-                )?;
-                if n == 0 {
-                    tx.execute(
-                        "INSERT INTO space_repo \
-                         (space_uri, authority, space_type, skey, rev, lthash_state, oplog_floor_rev, deleted, created_at) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, ?7)",
-                        params![space_uri, authority, space_type, skey, rev, state, rsky_common::now()],
-                    )?;
-                }
-                Ok(SpaceCommitResult {
-                    rev: rev.clone(),
+                let rev = restart_repo_in(tx, &space, &lthash, &now)?;
+                Ok(Some(SpaceCommitResult {
+                    rev,
                     hash: lthash.hash(),
                     results: Vec::new(),
-                })
+                }))
             })
             .await
     }
 
     /// Replace a repo wholesale from an imported archive (spec §Repo
-    /// lifecycle): drop records, blob refs, and the oplog, rebuild under a
-    /// fresh rev. The digest is recomputed from the imported records, so a
+    /// lifecycle): drop records, blob refs, and the oplog, rebuild under the
+    /// next rev. The digest is recomputed from the imported records, so a
     /// well-formed archive lands on the commit data it carried. `published`
     /// (the authority's policy and member records, republished from its
     /// configuration) is then applied as a commit of its own, in the same
@@ -1328,7 +1301,6 @@ impl SpaceStore {
         published: Vec<SpaceWrite>,
         window: usize,
     ) -> Result<SpaceCommitResult> {
-        let rev = TID::next_str(None)?;
         let published = prepare_writes(published)?;
         let space = space.clone();
         let coexistence = self.coexistence;
@@ -1341,11 +1313,11 @@ impl SpaceStore {
                     params![space_uri],
                 )?;
                 let dereferenced = dereference_space_blobs_in(tx, &space_uri)?;
-                tx.execute(
-                    "DELETE FROM space_oplog WHERE space_uri = ?1",
-                    params![space_uri],
-                )?;
                 let mut lthash = LtHash::new();
+                for record in &records {
+                    lthash.add(&element(&record.collection, &record.rkey, &record.cid));
+                }
+                let rev = restart_repo_in(tx, &space, &lthash, &now)?;
                 for record in &records {
                     tx.execute(
                         "INSERT INTO space_record (space_uri, collection, rkey, cid, rev, value) \
@@ -1366,37 +1338,14 @@ impl SpaceStore {
                             params![space_uri, blob_cid, record.collection, record.rkey],
                         )?;
                     }
-                    lthash.add(&element(&record.collection, &record.rkey, &record.cid));
                 }
                 record_promotions_in(tx, &promoted, coexistence, &now)?;
                 release_blobs_in(tx, &dereferenced, coexistence, &now)?;
-                let state = lthash.state_bytes().to_vec();
-                let n = tx.execute(
-                    "UPDATE space_repo SET rev = ?2, lthash_state = ?3, oplog_floor_rev = NULL \
-                     WHERE space_uri = ?1",
-                    params![space_uri, rev, state],
-                )?;
-                if n == 0 {
-                    tx.execute(
-                        "INSERT INTO space_repo \
-                         (space_uri, authority, space_type, skey, rev, lthash_state, oplog_floor_rev, deleted, created_at) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, ?7)",
-                        params![
-                            space_uri,
-                            space.authority,
-                            space.space_type,
-                            space.skey,
-                            rev,
-                            state,
-                            now
-                        ],
-                    )?;
-                }
                 if !published.is_empty() {
                     return apply_writes_tx(tx, &space, &published, window, coexistence);
                 }
                 Ok(SpaceCommitResult {
-                    rev: rev.clone(),
+                    rev,
                     hash: lthash.hash(),
                     results: Vec::new(),
                 })
@@ -2145,6 +2094,73 @@ fn dereference_space_blobs_in(tx: &Transaction, space_uri: &str) -> Result<Vec<S
     )
 }
 
+fn repo_state_in(conn: &Connection, space_uri: &str) -> Result<Option<SpaceRepoState>> {
+    Ok(conn
+        .query_row(
+            "SELECT space_uri, authority, rev, lthash_state, oplog_floor_rev, deleted \
+             FROM space_repo WHERE space_uri = ?1",
+            [space_uri],
+            |row| {
+                Ok(SpaceRepoState {
+                    space_uri: row.get(0)?,
+                    authority: row.get(1)?,
+                    rev: row.get(2)?,
+                    lthash_state: row.get(3)?,
+                    oplog_floor_rev: row.get(4)?,
+                    deleted: row.get::<_, i64>(5)? != 0,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Stores a repo's revision and digest, starting the repo on its first commit.
+fn put_repo_state_in(
+    tx: &Transaction,
+    space: &SpaceId,
+    rev: &str,
+    lthash: &LtHash,
+    now: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO space_repo \
+         (space_uri, authority, space_type, skey, rev, lthash_state, oplog_floor_rev, deleted, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, ?7) \
+         ON CONFLICT (space_uri) DO UPDATE \
+         SET rev = excluded.rev, lthash_state = excluded.lthash_state",
+        params![
+            space.uri(),
+            space.authority,
+            space.space_type,
+            space.skey,
+            rev,
+            lthash.state_bytes().to_vec(),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+/// Advances a repo to the revision after its current one with an empty
+/// operation log, and answers that revision.
+fn restart_repo_in(
+    tx: &Transaction,
+    space: &SpaceId,
+    lthash: &LtHash,
+    now: &str,
+) -> Result<String> {
+    let space_uri = space.uri();
+    let current = repo_state_in(tx, &space_uri)?;
+    let rev = TID::next_str(current.map(|repo| repo.rev))?;
+    put_repo_state_in(tx, space, &rev, lthash, now)?;
+    tx.execute(
+        "UPDATE space_repo SET oplog_floor_rev = NULL WHERE space_uri = ?1",
+        [&space_uri],
+    )?;
+    tx.execute("DELETE FROM space_oplog WHERE space_uri = ?1", [&space_uri])?;
+    Ok(rev)
+}
+
 fn apply_writes_tx(
     tx: &Transaction,
     space: &SpaceId,
@@ -2154,25 +2170,14 @@ fn apply_writes_tx(
 ) -> Result<SpaceCommitResult> {
     let space_uri = space.uri();
     let space_uri = space_uri.as_str();
-    let existing: Option<(String, Vec<u8>, i64)> = tx
-        .query_row(
-            "SELECT rev, lthash_state, deleted FROM space_repo WHERE space_uri = ?1",
-            [space_uri],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    let (prev_rev, mut lthash) = match existing {
-        Some((_, _, deleted)) if deleted != 0 => {
+    let (prev_rev, mut lthash) = match repo_state_in(tx, space_uri)? {
+        Some(repo) if repo.deleted => {
             return Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into())
         }
-        Some((rev, state, _)) => {
-            let mut buf = [0u8; 2048];
-            buf.copy_from_slice(&state);
-            (Some(rev), LtHash::from_state_bytes(&buf))
-        }
+        Some(repo) => (Some(repo.rev.clone()), repo.lthash()),
         None => (None, LtHash::new()),
     };
-    let rev = TID::next_str(prev_rev.clone())?;
+    let rev = TID::next_str(prev_rev)?;
     let now = rsky_common::now();
     let mut dereferenced = Vec::new();
     let mut results = Vec::with_capacity(writes.len());
@@ -2247,28 +2252,7 @@ fn apply_writes_tx(
         });
     }
     release_blobs_in(tx, &dereferenced, coexistence, &now)?;
-    let state = lthash.state_bytes().to_vec();
-    if prev_rev.is_some() {
-        tx.execute(
-            "UPDATE space_repo SET rev = ?2, lthash_state = ?3 WHERE space_uri = ?1",
-            params![space_uri, rev, state],
-        )?;
-    } else {
-        tx.execute(
-            "INSERT INTO space_repo \
-             (space_uri, authority, space_type, skey, rev, lthash_state, oplog_floor_rev, deleted, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, ?7)",
-            params![
-                space_uri,
-                space.authority,
-                space.space_type,
-                space.skey,
-                rev,
-                state,
-                now
-            ],
-        )?;
-    }
+    put_repo_state_in(tx, space, &rev, &lthash, &now)?;
     compact_oplog(tx, space_uri, window)?;
     Ok(SpaceCommitResult {
         rev,

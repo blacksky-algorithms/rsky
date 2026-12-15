@@ -16,7 +16,7 @@ use rocket::State;
 use rsky_lexicon::com::atproto::space::ClearRecordsInput;
 
 /// `com.atproto.space.clearRecords`: delete every record in the
-/// authenticated account's space repo. The repo advances to a fresh rev with
+/// authenticated account's space repo. The repo advances to its next rev with
 /// the remaining records' digest and its oplog is emptied; in the space
 /// authority's own repo the published policy/member records are kept (spec
 /// §Repo lifecycle).
@@ -78,13 +78,15 @@ pub async fn space_clear_records(
             ));
         }
     }
-    let commit = transactor
+    let cleared = transactor
         .with_blob_work(transactor.space.clear_repo(&space_id, keep))
         .await
         .map_err(space_error)?;
     let own_space = transactor.space.clone();
     // The transactor holds the account's write lock.
     drop(transactor);
-    write_notices.tell(&own_space, &space_id, &commit).await;
+    if let Some(commit) = cleared {
+        write_notices.tell(&own_space, &space_id, &commit).await;
+    }
     Ok(Json(serde_json::json!({})))
 }
