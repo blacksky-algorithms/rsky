@@ -67,6 +67,7 @@ async fn publish_authority(plc_port: u16, did: &str, key: &Keypair) {
 }
 
 struct Harness {
+    plc_port: u16,
     pds_port: u16,
     account_did: String,
     authority_did: String,
@@ -101,6 +102,7 @@ async fn harness() -> (tempfile::TempDir, Harness) {
     (
         dir,
         Harness {
+            plc_port,
             pds_port,
             account_did,
             authority_did,
@@ -194,6 +196,26 @@ async fn service_auth_from_an_authority_we_do_not_host() {
     a_foreign_authority_may_revoke(&h).await;
     a_refused_token_is_an_auth_failure(&h).await;
     every_way_a_token_is_refused(&h).await;
+    a_directory_that_does_not_answer_is_not_a_refusal(&h).await;
+}
+
+/// A token is refused for what is wrong with it. When this host cannot find
+/// out -- the issuer's directory does not answer -- that is the host's
+/// failure, and it answers 500, not 401: an authority that retries a
+/// revocation on 5xx and gives up on 401 must not be told to give up.
+async fn a_directory_that_does_not_answer_is_not_a_refusal(h: &Harness) {
+    let now = now_secs();
+    // A did:web whose host refuses the connection: nothing listens on port 1.
+    let token = mint_claims(
+        &h.key,
+        "did:web:localhost%3A1",
+        &h.account_did,
+        REVOKED_LXM,
+        now,
+        now + 60,
+    );
+    let (status, body) = revoke_nothing(h, &token).await;
+    assert_eq!(status, 500, "an unreachable directory answered: {body}");
 }
 
 /// The control call of the conformance row `cred.service-auth-after-key-change`:
@@ -252,8 +274,29 @@ async fn every_way_a_token_is_refused(h: &Harness) {
     let segments: Vec<&str> = minted.split('.').collect();
     let (header, payload) = (segments[0], segments[1]);
 
+    // An issuer that is published, with a document that names no key this
+    // host can read.
+    let keyless = "did:plc:keylessissuer272727272727";
+    let status = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/{keyless}", h.plc_port))
+        .json(&json!({
+            "alsoKnownAs": ["at://keyless.authority.test"],
+            "verificationMethods": {},
+            "rotationKeys": [],
+            "services": {},
+        }))
+        .send()
+        .await
+        .expect("publish the keyless issuer")
+        .status();
+    assert!(status.is_success(), "test plc refused the op: {status}");
+
     let cases: Vec<(&str, String)> = vec![
         ("not three segments", "one.two".to_string()),
+        (
+            "an issuer whose document names no usable key",
+            mint_claims(&h.key, keyless, &h.account_did, REVOKED_LXM, now, now + 60),
+        ),
         (
             "a payload that is not base64",
             format!("{header}.!!!.{}", segments[2]),

@@ -182,12 +182,31 @@ async fn resolve_signing_did_key_cached(
     };
     for key_id in key_ids {
         if let Some(material) = get_verification_material(&did_doc, key_id) {
-            if let Some(did_key) = get_did_key_from_multibase(material)? {
+            // A key the document names but this host cannot read is no key:
+            // the next name is tried, and failing that the DID has none.
+            if let Ok(Some(did_key)) = get_did_key_from_multibase(material) {
                 return Ok(did_key);
             }
         }
     }
-    bail!("no usable signing key in DID document for {did}")
+    bail!(NoSigningKey(did.to_string()))
+}
+
+/// A DID whose document names no key this host can verify with.
+#[derive(Debug, thiserror::Error)]
+#[error("no usable signing key in DID document for {0}")]
+pub struct NoSigningKey(pub String);
+
+/// Whether a failure to resolve `did`'s signing key says the DID cannot be
+/// authenticated at all -- it has no document, is not a DID this host can
+/// resolve, or its document names no usable key -- rather than that this
+/// host could not find out. The directory not answering, or a local key that
+/// will not read, is the second kind: the same request may succeed later.
+pub(crate) fn signer_is_unknown(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<NoSigningKey>().is_some()
+        || error
+            .downcast_ref::<rsky_identity::errors::Error>()
+            .is_some()
 }
 
 /// `did`'s signing key resolved again with the cache bypassed, when it differs
@@ -200,7 +219,7 @@ async fn resolve_signing_did_key_cached(
 ///
 /// Only the failure path reaches here, so a wrong signature costs one extra
 /// resolution and a correct one costs none.
-async fn refreshed_signing_did_key(
+pub(crate) async fn refreshed_signing_did_key(
     actor_store: &ActorStore,
     id_resolver: &SharedIdResolver,
     did: &str,
@@ -812,9 +831,9 @@ pub async fn verify_space_service_token(
     if parts.len() != 3 {
         bail!(AuthError::AuthRequired("poorly formatted jwt".to_string()));
     }
-    // Every refusal below is an `AuthError`, so each answers 401. Anything
-    // else that left this function would answer 500, to a caller that has
-    // shown no credentials yet.
+    // Every refusal below is an `AuthError`, so each answers 401. Only a
+    // failure of this host's own -- it could not reach the directory, say --
+    // leaves as anything else, and answers 500.
     let claims: SpaceServiceClaims = URL_SAFE_NO_PAD
         .decode(parts[1])
         .ok()
@@ -847,13 +866,16 @@ pub async fn verify_space_service_token(
         )));
     }
     let iss_did = claims.iss.split('#').next().unwrap_or(&claims.iss);
-    let Ok(did_key) =
-        resolve_signing_did_key(actor_store, id_resolver, iss_did, ATPROTO_KEY_IDS).await
-    else {
-        bail!(AuthError::AuthRequired(
-            "could not resolve the jwt's issuer".to_string()
-        ));
-    };
+    let did_key =
+        match resolve_signing_did_key(actor_store, id_resolver, iss_did, ATPROTO_KEY_IDS).await {
+            Ok(did_key) => did_key,
+            Err(error) if signer_is_unknown(&error) => bail!(AuthError::AuthRequired(
+                "could not resolve the jwt's issuer".to_string()
+            )),
+            // Not a verdict on the token. Left a server error, so a sender
+            // that retries on 5xx and gives up on 401 retries.
+            Err(error) => return Err(error),
+        };
     let signing_input = format!("{}.{}", parts[0], parts[1]);
     let digest = Sha256::digest(signing_input.as_bytes());
     let Ok(sig) = URL_SAFE_NO_PAD.decode(parts[2]) else {
