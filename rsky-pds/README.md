@@ -59,12 +59,17 @@ must have no writer — and run this against each
 -- Space policies become the scalars 1.15.3 reads, in the columns it reads
 -- them from. A personal space has no scalar form; it becomes a member list,
 -- which (with no members) means the same thing: only the authority writes.
+--
+-- Every value comes from the JSON policy and none from the column's old
+-- contents. A space made before the upgrade still has those columns as 1.15.3
+-- left them, and 1.16.0 does not keep them up to date, so they may name an
+-- app that has since been removed.
 UPDATE space_def SET
-    managing_app    = COALESCE(managing_app, json_extract(policy, '$.managingApp')),
-    allowed_clients = COALESCE(allowed_clients, json_extract(policy, '$.allowedApps')),
+    managing_app    = json_extract(policy, '$.managingApp'),
+    allowed_clients = json_extract(policy, '$.allowedApps'),
     app_access      = CASE
-        WHEN json_extract(policy, '$.allowedApps') IS NOT NULL OR allowed_clients IS NOT NULL
-        THEN 'allow-list' ELSE app_access END
+        WHEN json_extract(policy, '$.allowedApps') IS NOT NULL
+        THEN 'allow-list' ELSE 'open' END
 WHERE json_valid(policy);
 
 UPDATE space_def SET policy = CASE

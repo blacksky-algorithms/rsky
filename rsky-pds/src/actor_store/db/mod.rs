@@ -588,6 +588,12 @@ mod tests {
             .unwrap();
 
         // One space of each policy, and the rows only 006 to 009 can hold.
+        //
+        // The three `stale-` spaces were made on 1.15.3 and changed on 1.16.0.
+        // Migration 006 folds the legacy columns into the JSON policy and
+        // leaves them as they were, and a policy update writes only the JSON,
+        // so each still holds what 1.15.3 last wrote: a managing app since
+        // replaced, an allow-list since shortened, one since removed.
         db.run(|conn| {
             conn.execute_batch(
                 "INSERT INTO space_def \
@@ -608,7 +614,20 @@ mod tests {
                   'open', NULL, NULL, '2026-12-08T00:00:00Z'), \
                  ('at:space/own', 'personalspace', 'own', \
                   '{\"$type\":\"com.atproto.personalspace.policy\"}', \
-                  'open', NULL, NULL, '2026-12-08T00:00:00Z');\
+                  'open', NULL, NULL, '2026-12-08T00:00:00Z'), \
+                 ('at:space/stale-app', 'managedspace', 'stale-app', \
+                  '{\"$type\":\"com.atproto.managedspace.policy\",\
+                    \"managingApp\":\"did:web:new\"}', \
+                  'open', NULL, 'did:web:old', '2026-11-01T00:00:00Z'), \
+                 ('at:space/stale-list', 'memberspace', 'stale-list', \
+                  '{\"$type\":\"com.atproto.memberspace.policy\",\
+                    \"allowedApps\":[\"did:web:kept\"]}', \
+                  'allow-list', '[\"did:web:kept\",\"did:web:dropped\"]', NULL, \
+                  '2026-11-01T00:00:00Z'), \
+                 ('at:space/stale-open', 'memberspace', 'stale-open', \
+                  '{\"$type\":\"com.atproto.memberspace.policy\"}', \
+                  'allow-list', '[\"did:web:dropped\"]', NULL, \
+                  '2026-11-01T00:00:00Z');\
                  INSERT INTO space_member (space_uri, did, read, write) \
                  VALUES ('at:space/list', 'did:plc:a', 1, 0);\
                  INSERT INTO space_writer (space_uri, did, rev, hash, space_rev, removed) \
@@ -665,7 +684,8 @@ mod tests {
             .run(|conn| {
                 let mut stmt = conn.prepare(
                     "SELECT space_uri, policy, allowed_clients, app_access \
-                     FROM space_def ORDER BY space_uri",
+                     FROM space_def WHERE space_uri NOT LIKE 'at:space/stale-%' \
+                     ORDER BY space_uri",
                 )?;
                 let rows = stmt
                     .query_map([], |row| {
@@ -700,6 +720,49 @@ mod tests {
                 (
                     "at:space/own".to_string(),
                     "member-list".to_string(),
+                    None,
+                    "open".to_string()
+                ),
+            ]
+        );
+
+        // The legacy columns take the JSON policy's values, not whatever they
+        // held before. Read the other way round, the downgrade would hand
+        // 1.15.3 the app a space had replaced and the apps it had dropped.
+        let legacy: Vec<(String, Option<String>, Option<String>, String)> = db
+            .run(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT space_uri, managing_app, allowed_clients, app_access \
+                     FROM space_def WHERE space_uri LIKE 'at:space/stale-%' \
+                     ORDER BY space_uri",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?
+                    .collect::<Result<Vec<_>, rusqlite::Error>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            legacy,
+            vec![
+                (
+                    "at:space/stale-app".to_string(),
+                    Some("did:web:new".to_string()),
+                    None,
+                    "open".to_string()
+                ),
+                (
+                    "at:space/stale-list".to_string(),
+                    None,
+                    Some("[\"did:web:kept\"]".to_string()),
+                    "allow-list".to_string()
+                ),
+                (
+                    "at:space/stale-open".to_string(),
+                    None,
                     None,
                     "open".to_string()
                 ),
