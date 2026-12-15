@@ -274,6 +274,17 @@ pub fn commit_meta(commit: &SpaceCommitResult) -> CommitMeta {
     }
 }
 
+/// `SpaceDeleted` renamed `SpaceNotFound`, for the methods whose lexicons
+/// declare only the latter.
+fn deleted_as_not_found(error: ApiError) -> ApiError {
+    match error {
+        ApiError::BadRequest(name, message) if name == "SpaceDeleted" => {
+            ApiError::BadRequest("SpaceNotFound".to_string(), message)
+        }
+        other => other,
+    }
+}
+
 /// Apply writes to the caller's repo in a space, then fan out best-effort
 /// write notifications (spec §Write notifications).
 pub async fn apply_space_writes(
@@ -298,8 +309,13 @@ pub async fn apply_space_writes(
     // `authorizeSpaceSync`, which resolve through the definition, while
     // `listSpaces` still advertises it from its own `space_repo` arm -- so
     // the account is told it has a space that nothing else will serve.
+    //
+    // A deleted space answers the same name: the write lexicons declare only
+    // `SpaceNotFound`, and `ensureRepo` makes no distinction either.
     if did == space.authority {
-        host::local_space_def(actor_store, blobstore_factory, space).await?;
+        host::local_space_def(actor_store, blobstore_factory, space)
+            .await
+            .map_err(deleted_as_not_found)?;
     }
     let transactor = actor_store
         .transact(

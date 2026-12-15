@@ -2890,7 +2890,7 @@ async fn delete_space_flow() {
     assert_eq!(status, Status::BadRequest);
     assert_eq!(body["error"], "SpaceDeleted");
     // writes are refused
-    let (status, _) = post_json(
+    let (status, body) = post_json(
         &s.client,
         "/xrpc/com.atproto.space.createRecord",
         &s.author_token,
@@ -2903,7 +2903,10 @@ async fn delete_space_flow() {
         }),
     )
     .await;
-    assert_ne!(status, Status::Ok);
+    assert_eq!(status, Status::BadRequest, "{body}");
+    // The name createRecord's lexicon declares, and the one the reference's
+    // `ensureRepo` answers for a deleted space as for a missing one.
+    assert_eq!(body["error"], "SpaceNotFound", "{body}");
     // listSpaces no longer includes it
     let (_, body) = get_json(
         &s.client,
