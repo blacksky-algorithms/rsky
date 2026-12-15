@@ -1564,9 +1564,13 @@ mod tests {
     fn the_framed_form_must_end_with_its_end_byte_and_nothing_after() {
         let pairs: &[(&str, &[u8])] = &[("app.x.post/3ka", &[0xf4])];
         for end in [&[][..], &[0x00, 0x00][..], &[0x00, 0x01][..], &[0x02][..]] {
+            let message = decode_star(&framed(&meta(), pairs, end))
+                .expect_err("a bad end must be refused")
+                .to_string();
+            // Refused for its end, not for anything before it.
             assert!(
-                decode_star(&framed(&Drisl::Null, pairs, end)).is_err(),
-                "end {end:?}"
+                message.contains("end") || message.contains("pair"),
+                "end {end:?}: {message}"
             );
         }
     }
@@ -1756,18 +1760,31 @@ mod tests {
         let big_meta = Drisl::Bytes(vec![0; 65_537]);
         let long_key = format!("app.x.post/{}", "k".repeat(4_096));
         let big_value = vec![0u8; 1_048_577];
-        let cases: Vec<(Drisl, Vec<(String, Vec<u8>)>)> = vec![
-            (big_meta, vec![]),
-            (Drisl::Null, vec![(long_key, vec![0xf4])]),
-            (Drisl::Null, vec![("app.x.post/3ka".to_string(), big_value)]),
+        // Each case names the limit it must be refused for, so a case that
+        // is refused earlier for something else fails here.
+        let no_pairs: Vec<(String, Vec<u8>)> = vec![];
+        let cases = vec![
+            (big_meta, no_pairs, "metadata over"),
+            (meta(), vec![(long_key, vec![0xf4])], "key over"),
+            (
+                meta(),
+                vec![("app.x.post/3ka".to_string(), big_value)],
+                "value over",
+            ),
         ];
-        for (metadata, pairs) in cases {
-            assert!(decode_star(&encode_star(&metadata, &pairs)).is_err());
+        for (metadata, pairs, limit) in cases {
+            let unframed = decode_star(&encode_star(&metadata, &pairs))
+                .expect_err("over the limit")
+                .to_string();
+            assert!(unframed.contains(limit), "{limit}: {unframed}");
             let borrowed: Vec<(&str, &[u8])> = pairs
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_slice()))
                 .collect();
-            assert!(decode_star(&framed(&metadata, &borrowed, &[0x00])).is_err());
+            let in_frame = decode_star(&framed(&metadata, &borrowed, &[0x00]))
+                .expect_err("over the limit")
+                .to_string();
+            assert!(in_frame.contains(limit), "{limit}: {in_frame}");
         }
         // At the limits exactly, both forms read.
         let at_limit = vec![("app.x.post/3ka".to_string(), vec![0u8; 1_048_576])];
