@@ -7,11 +7,11 @@
 //! - A lapsed registration is sent `registrationExpired` in place of the
 //!   next update, once, and then nothing until it reauthorizes; that notice
 //!   is retried.
-//! - `spaceDeleted` goes to every registration, lapsed or not, retried.
+//! - `spaceDeleted` goes to every registration, lapsed or not, retried, and
+//!   the registration is dropped once its notice is kept.
 //!
-//! Retries use the write notices' backoff (about half an hour), in tasks of
-//! their own; they are not kept across a restart. The proposal asks for at
-//! least 72 hours for the expiry and deletion notices.
+//! The retried notices go through the outbox ([`crate::notice_outbox`]), for
+//! the 72 hours the proposal asks for.
 
 use crate::actor_store::space::{SpaceStore, SyncRegistration};
 use crate::apis::com::atproto::space::delivery::{with_retries, Backoff, WRITE_NOTICE_BACKOFF};
@@ -153,10 +153,22 @@ pub async fn notify_registered_syncers(
         // server has one.
         match (space_store.outbox(), reliable) {
             (Some(outbox), true) => {
-                let _ = outbox
+                let kept = outbox
                     .enqueue_and_send(&registration.endpoint, notice)
                     .await
                     .inspect_err(warn_store_fault);
+                // A deleted space's registration is owed this notice and
+                // nothing else, and the outbox holds it now.
+                if kept.is_ok() && matches!(update, SpaceUpdate::SpaceDeleted) {
+                    let _ = space_store
+                        .drop_sync_registration(
+                            &space.uri(),
+                            &registration.endpoint,
+                            &registration.token,
+                        )
+                        .await
+                        .inspect_err(warn_store_fault);
+                }
             }
             _ => spawn_space_update(
                 registration.endpoint,

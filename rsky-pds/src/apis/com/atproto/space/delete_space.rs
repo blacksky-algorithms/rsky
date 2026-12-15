@@ -1,6 +1,7 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::repo_not_found;
+use crate::apis::com::atproto::space::space_update::{notify_registered_syncers, SpaceUpdate};
 use crate::apis::com::atproto::space::{
     actor_keypair, parse_space_uri, queue_space_deleted_notifications, require_manage,
     space_def_error,
@@ -56,6 +57,9 @@ pub async fn space_delete_space(
             )
         })?;
     if existing.deleted {
+        // A delete that stopped before every syncer's notice was kept left
+        // the registrations still owed one.
+        notify_registered_syncers(&reader.space, &space_id, SpaceUpdate::SpaceDeleted).await;
         return Ok(());
     }
     // Everything that can fail is read before anything is deleted, and the
@@ -68,44 +72,27 @@ pub async fn space_delete_space(
         .host_notify_endpoints(&space_id.uri(), &now)
         .await
         .map_err(space_def_error)?;
-    let writers = reader
-        .space
-        .list_writers(&space_id.uri(), usize::MAX >> 1, None)
-        .await
-        .map_err(space_def_error)?;
-    let members = reader
-        .space
-        .list_members(&space_id.uri(), usize::MAX >> 1, None)
-        .await
-        .map_err(space_def_error)?;
     let keypair = actor_keypair(actor_store, &did).await?;
     // The tombstone, and the authority's own repo with its records
-    // (§Space deletion); members keep theirs.
-    reader
+    // (§Space deletion); members keep theirs. It answers who was in the
+    // space at that moment, for the clean-up below.
+    let deleted = reader
         .space
         .delete_space(&space_id.uri())
         .await
         .map_err(space_def_error)?;
     // Every syncer registered through authorizeSpaceSync, lapsed or not.
-    crate::apis::com::atproto::space::space_update::notify_registered_syncers(
-        &reader.space,
-        &space_id,
-        crate::apis::com::atproto::space::space_update::SpaceUpdate::SpaceDeleted,
-    )
-    .await;
+    notify_registered_syncers(&reader.space, &space_id, SpaceUpdate::SpaceDeleted).await;
 
     // A local writer's repo stops telling the space's syncers of its writes;
     // its records stay the writer's.
-    for writer in writers {
-        if writer.did == did {
+    for writer in deleted.writers {
+        if writer == did {
             continue;
         }
-        if actor_store.exists(&writer.did).await.unwrap_or(false) {
+        if actor_store.exists(&writer).await.unwrap_or(false) {
             if let Ok(writer_reader) = actor_store
-                .read(
-                    writer.did.clone(),
-                    blobstore_factory.blobstore(writer.did.clone()),
-                )
+                .read(writer.clone(), blobstore_factory.blobstore(writer.clone()))
                 .await
             {
                 if let Err(error) = writer_reader
@@ -113,7 +100,7 @@ pub async fn space_delete_space(
                     .clear_notify_registrations(&space_id.uri())
                     .await
                 {
-                    tracing::warn!(%error, did = %writer.did, "failed to clear writer's notify registrations");
+                    tracing::warn!(%error, did = %writer, "failed to clear writer's notify registrations");
                 }
             }
         }
@@ -122,19 +109,16 @@ pub async fn space_delete_space(
     // store so `listSpaces` shows the space before their first write. That
     // index has to go with the space, or every local member keeps listing it,
     // and a member who never wrote has no repo row for the loop above to reach.
-    for member in members {
-        if member.did == did || !actor_store.exists(&member.did).await.unwrap_or(false) {
+    for member in deleted.members {
+        if member == did || !actor_store.exists(&member).await.unwrap_or(false) {
             continue;
         }
         if let Ok(member_reader) = actor_store
-            .read(
-                member.did.clone(),
-                blobstore_factory.blobstore(member.did.clone()),
-            )
+            .read(member.clone(), blobstore_factory.blobstore(member.clone()))
             .await
         {
             if let Err(error) = member_reader.space.remove_joined(&space_id.uri()).await {
-                tracing::warn!(%error, did = %member.did, "failed to clear member's enrollment");
+                tracing::warn!(%error, did = %member, "failed to clear member's enrollment");
             }
         }
     }

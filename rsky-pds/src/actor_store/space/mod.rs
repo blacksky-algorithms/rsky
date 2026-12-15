@@ -328,6 +328,14 @@ pub fn blob_cids_in_record(value: &JsonValue) -> Vec<String> {
         .collect()
 }
 
+/// Who was in a space when it was deleted: the DIDs on its member list and
+/// in its writer set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedSpace {
+    pub members: Vec<String>,
+    pub writers: Vec<String>,
+}
+
 /// Reader/writer for one actor's permissioned repos and (when the actor is a
 /// space authority) its space definitions.
 #[derive(Clone)]
@@ -721,16 +729,38 @@ impl SpaceStore {
     /// Together, because `deleteSpace` answers a retry from the tombstone
     /// alone. Were the two separate, a delete that stopped between them would
     /// be reported as done ever after, with the records still stored.
-    pub async fn delete_space(&self, space_uri: &str) -> Result<()> {
+    ///
+    /// The member list and the writer set go with it, and are answered as
+    /// they stood: a member added a moment before is in the list, and none
+    /// can be added after. A second delete finds neither.
+    pub async fn delete_space(&self, space_uri: &str) -> Result<DeletedSpace> {
         let space_uri = space_uri.to_string();
         let empty = LtHash::new().state_bytes().to_vec();
         self.db
             .tx(move |tx| {
+                let dids = |table: &str| -> Result<Vec<String>> {
+                    let mut stmt =
+                        tx.prepare(&format!("SELECT did FROM {table} WHERE space_uri = ?1"))?;
+                    let dids = stmt
+                        .query_map([&space_uri], |row| row.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()?;
+                    Ok(dids)
+                };
+                let deleted = DeletedSpace {
+                    members: dids("space_member")?,
+                    writers: dids("space_writer")?,
+                };
                 tx.execute(
                     "UPDATE space_def SET deleted = 1 WHERE space_uri = ?1",
                     [&space_uri],
                 )?;
-                for table in ["space_record", "space_blob_ref", "space_oplog"] {
+                for table in [
+                    "space_record",
+                    "space_blob_ref",
+                    "space_oplog",
+                    "space_member",
+                    "space_writer",
+                ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE space_uri = ?1"),
                         [&space_uri],
@@ -740,7 +770,7 @@ impl SpaceStore {
                     "UPDATE space_repo SET deleted = 1, lthash_state = ?2 WHERE space_uri = ?1",
                     params![space_uri, empty],
                 )?;
-                Ok(())
+                Ok(deleted)
             })
             .await
     }
@@ -984,7 +1014,10 @@ impl SpaceStore {
         self.ensure_json_policies().await?;
         let (space_uri, did) = (space_uri.to_string(), did.to_string());
         self.db
-            .run(move |conn| put_member_row(conn, &space_uri, &did, read, write))
+            .tx(move |tx| {
+                require_not_deleted(tx, &space_uri)?;
+                put_member_row(tx, &space_uri, &did, read, write)
+            })
             .await
     }
 
@@ -1015,6 +1048,7 @@ impl SpaceStore {
         let space_uri = space_uri.to_string();
         self.db
             .tx(move |tx| {
+                require_not_deleted(tx, &space_uri)?;
                 for (did, read, write) in &members {
                     put_member_row(tx, &space_uri, did, *read, *write)?;
                 }
@@ -1077,19 +1111,18 @@ impl SpaceStore {
             .await
     }
 
-    /// Drop an account from the writer set (`com.atproto.space.removeWriter`,
-    /// and the `removeMember`/`putMember` write-revocation SHOULD).
-    /// Remove `did` from the writer set, sequenced like a write (0016 beta,
-    /// proposal §The sync boundary): its row is marked removed and takes the
-    /// space's next revision, which is answered. `None` when it was not in the
-    /// writer set. An authorized write adds it back.
+    /// Remove `did` from the writer set (`com.atproto.space.removeWriter`, and
+    /// the `removeMember`/`putMember` write-revocation SHOULD), sequenced like
+    /// a write (0016 beta, proposal §The sync boundary): its row is marked
+    /// removed and takes the space's next revision, which is answered. `None`
+    /// when it was not in the writer set. An authorized write adds it back.
     pub async fn remove_writer(&self, space_uri: &str, did: &str) -> Result<Option<WriterAdvance>> {
         self.ensure_sequenced_writer_set().await?;
         let (space_uri, did) = (space_uri.to_string(), did.to_string());
         self.db
-            .run(move |conn| {
-                collect_removed_writers(conn, &space_uri)?;
-                let latest: Option<String> = conn.query_row(
+            .tx(move |tx| {
+                collect_removed_writers(tx, &space_uri)?;
+                let latest: Option<String> = tx.query_row(
                     "SELECT MAX(space_rev) FROM space_writer WHERE space_uri = ?1",
                     params![space_uri],
                     |row| row.get(0),
@@ -1099,7 +1132,7 @@ impl SpaceStore {
                     .clone()
                     .and_then(|latest| rsky_common::tid::TID::next_str(Some(latest)).ok())
                     .map_or_else(|| rsky_common::tid::TID::next_str(None), Ok)?;
-                let changed = conn.execute(
+                let changed = tx.execute(
                     "UPDATE space_writer SET removed = 1, space_rev = ?3 \
                      WHERE space_uri = ?1 AND did = ?2 AND removed = 0",
                     params![space_uri, did, space_rev],
@@ -1543,7 +1576,10 @@ impl SpaceStore {
         self.ensure_sequenced_writer_set().await?;
         let (space_uri, did, rev) = (space_uri.to_string(), did.to_string(), rev.to_string());
         self.db
-            .run(move |conn| upsert_writer_row(conn, &space_uri, &did, &rev, hash.clone()))
+            .tx(move |tx| {
+                require_not_deleted(tx, &space_uri)?;
+                upsert_writer_row(tx, &space_uri, &did, &rev, hash.clone())
+            })
             .await
     }
 
@@ -2001,7 +2037,22 @@ fn put_member_row(
     Ok(())
 }
 
-/// [`SpaceStore::upsert_writer`] on a connection or transaction.
+/// Refuse a change to a space its authority has deleted, as part of the
+/// transaction making it.
+fn require_not_deleted(tx: &Transaction, space_uri: &str) -> Result<()> {
+    let deleted: Option<bool> = tx
+        .query_row(
+            "SELECT deleted FROM space_def WHERE space_uri = ?1",
+            [space_uri],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if deleted == Some(true) {
+        return Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into());
+    }
+    Ok(())
+}
+
 /// Whether the store has made its registration table (made by the first
 /// registration).
 fn has_sync_registration_table(conn: &rusqlite::Connection) -> Result<bool> {
@@ -2036,6 +2087,7 @@ fn collect_removed_writers(conn: &rusqlite::Connection, space_uri: &str) -> Resu
     Ok(())
 }
 
+/// [`SpaceStore::upsert_writer`] on a connection or transaction.
 fn upsert_writer_row(
     conn: &rusqlite::Connection,
     space_uri: &str,

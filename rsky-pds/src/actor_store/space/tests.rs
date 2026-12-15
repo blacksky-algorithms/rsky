@@ -707,10 +707,37 @@ async fn space_def_crud_and_members() {
     store.clear_members(&uri).await.unwrap();
     assert!(store.list_members(&uri, 10, None).await.unwrap().is_empty());
 
-    // deletion flags and blocks re-creation and updates; a second delete
-    // finds nothing left to do
-    store.delete_space(&uri).await.unwrap();
-    store.delete_space(&uri).await.unwrap();
+    // deletion flags and blocks re-creation and updates, and answers who
+    // was in the space, keeping no list of them
+    store
+        .put_member(&uri, "did:plc:m3", true, true)
+        .await
+        .unwrap();
+    store
+        .upsert_writer(&uri, "did:plc:w1", "3kwriterrev", None)
+        .await
+        .unwrap();
+    let deleted = store.delete_space(&uri).await.unwrap();
+    assert_eq!(deleted.members, vec!["did:plc:m3"]);
+    assert_eq!(deleted.writers, vec!["did:plc:w1"]);
+    assert!(store.list_writers(&uri, 10, None).await.unwrap().is_empty());
+    let again = store.delete_space(&uri).await.unwrap();
+    assert!(again.members.is_empty() && again.writers.is_empty());
+    for late in [
+        store.put_member(&uri, "did:plc:m4", true, true).await,
+        store
+            .put_members(&uri, vec![("did:plc:m4".to_string(), true, true)])
+            .await,
+        store
+            .upsert_writer(&uri, "did:plc:w1", "3kwriterrew", None)
+            .await
+            .map(|_| ()),
+    ] {
+        assert!(matches!(
+            late.unwrap_err().downcast_ref::<SpaceStoreError>(),
+            Some(SpaceStoreError::SpaceDeleted(_))
+        ));
+    }
     let err = store.live_space_def(&uri).await.unwrap_err();
     assert!(matches!(
         err.downcast_ref::<SpaceStoreError>(),

@@ -975,6 +975,57 @@ async fn a_deletion_notice_is_kept_until_the_syncer_takes_it() {
     assert_eq!(response.status(), Status::Ok);
     first_attempt(&server).await;
     assert_eq!(outbox.pending().await.unwrap(), 1);
+    // The registration was owed that notice and no other: repeating the
+    // delete keeps no second one.
+    assert_eq!(registrations(&client).await, vec![]);
+    assert_eq!(delete_space(&client, &token).await, Status::Ok);
+    assert_eq!(outbox.pending().await.unwrap(), 1);
+}
+
+async fn delete_space(client: &Client, token: &str) -> Status {
+    client
+        .post("/xrpc/com.atproto.space.deleteSpace")
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .body(json!({"space": space()}).to_string())
+        .dispatch()
+        .await
+        .status()
+}
+
+/// A delete that stopped after the space was deleted and before its syncers'
+/// notices were kept is finished by repeating it.
+#[tokio::test]
+async fn repeating_an_interrupted_delete_tells_the_syncers_it_did_not() {
+    use rsky_pds::actor_store::ActorStore;
+    let (_dir, client, token) = setup_with_token().await;
+    let server = syncer(true).await;
+    put_registration(&client, &server.uri(), "owed", "2999-01-01T00:00:00.000Z").await;
+    let blobstore = client
+        .rocket()
+        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+        .unwrap();
+    client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .read(DID.to_string(), blobstore.blobstore(DID.to_string()))
+        .await
+        .unwrap()
+        .space
+        .delete_space(&format!("at://{DID}/space/{SPACE_TYPE}/main"))
+        .await
+        .unwrap();
+    assert!(space_updates(&server, 0).await.is_empty());
+
+    assert_eq!(delete_space(&client, &token).await, Status::Ok);
+    let updates = space_updates(&server, 1).await;
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(
+        updates[0]["update"]["$type"],
+        "com.atproto.space.notifySpaceUpdate#spaceDeleted"
+    );
+    assert_eq!(registrations(&client).await, vec![]);
 }
 
 const REMOTE_WRITER: &str = "did:plc:remotewriteraaaaaaaaaaaa";
