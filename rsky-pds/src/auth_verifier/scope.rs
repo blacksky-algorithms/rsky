@@ -26,9 +26,9 @@
 
 use super::{
     AccessFull, AccessFullAllowTakendown, AccessFullCheckTakedown, AccessFullImport,
-    AccessOrUserServiceAuth, AccessOutput, AccessPrivileged, AccessStandard,
-    AccessStandardCheckTakedown, AccessStandardIncludeChecks, AccessStandardSignupQueued,
-    AuthError, Credentials,
+    AccessOrUserServiceAuth, AccessOutput, AccessPrivileged, AccessProxy, AccessStandard,
+    AccessStandardAllowTakendown, AccessStandardCheckTakedown, AccessStandardIncludeChecks,
+    AccessStandardSignupQueued, AuthError, Credentials,
 };
 use crate::apis::ApiError;
 use crate::oauth_scope::{AccountAction, RepoAction};
@@ -73,6 +73,8 @@ macro_rules! access_tier {
 
 access_tier!(
     AccessStandard,
+    AccessStandardAllowTakendown,
+    AccessProxy,
     AccessStandardCheckTakedown,
     AccessStandardIncludeChecks,
     AccessStandardSignupQueued,
