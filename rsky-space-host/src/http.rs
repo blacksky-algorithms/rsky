@@ -8,6 +8,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rsky_identity::safe_fetch::SafeClient;
 use rsky_lexicon::com::atproto::space::{
     GetSpaceCredentialInput, GetSpaceCredentialOutput, GetSpaceOutput, GetSpaceParams,
     ListReposOutput, ListReposParams, NotifyWriteInput, RegisterNotifyInput, RegisterNotifyOutput,
@@ -20,7 +21,6 @@ use crate::attestation::{JtiStore, MetadataFetcher};
 use crate::authority::{Authority, KeyResolver};
 use crate::error::HostError;
 use crate::keys::DocSource;
-use crate::managing_app::require_https;
 use crate::notify::{fan_out_write, Notifier, NOTIFY_WRITE_LXM};
 use crate::policy::{Access, Policy};
 use crate::service_jwt;
@@ -42,6 +42,8 @@ pub struct AppState {
     /// Resolves a subscriber's service identifier to its delivery endpoint.
     pub docs: Arc<dyn DocSource>,
     pub notifier: Arc<dyn Notifier>,
+    /// Checks an endpoint a subscriber registers before it is stored.
+    pub outbound: SafeClient,
     /// Verifies DPoP proofs on the credential-issuance and credential-presenting
     /// paths. Space issuance does not challenge with nonces, so this manager
     /// carries none; the replay store is what makes a proof single-use.
@@ -359,8 +361,10 @@ async fn register_notify(
             service: Some(service.clone()),
         },
         (None, Some(endpoint)) => {
-            require_https(endpoint)
-                .map_err(|_| ApiError::invalid_request("endpoint must be https"))?;
+            state
+                .outbound
+                .checked(endpoint)
+                .map_err(|e| ApiError::invalid_request(format!("invalid endpoint: {e}")))?;
             Subscriber {
                 endpoint: endpoint.clone(),
                 service: None,
@@ -442,10 +446,12 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
+    use rsky_identity::safe_fetch::NetworkPolicy;
     use rsky_lexicon::com::atproto::space::NotifySpaceDeletedInput;
     use rsky_space::credential::{encode, JwtHeader, SpaceClaims, DELEGATION_TYP};
     use rsky_space::jwk::JwkSet;
     use rsky_space::space_id::SpaceId;
+    use std::time::Duration;
     use tower::ServiceExt;
 
     const NOW: u64 = 1000;
@@ -571,6 +577,7 @@ mod tests {
             registrations: Arc::new(InMemoryRegistrations::default()),
             docs: Arc::new(NoDocs),
             notifier: Arc::new(RecordingNotifier { tx }),
+            outbound: SafeClient::new(NetworkPolicy::PUBLIC, Duration::from_secs(1)).unwrap(),
             dpop: Arc::new(rsky_oauth::dpop::DpopManager::new(
                 None,
                 Box::new(rsky_oauth::dpop::InMemoryReplayStore::default()),

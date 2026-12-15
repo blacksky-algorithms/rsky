@@ -6,6 +6,7 @@ use crate::membership::InMemoryMembership;
 use crate::policy::Policy;
 use crate::signing::Signer;
 use clap::Parser;
+use rsky_identity::safe_fetch::{NetworkPolicy, SafeClient};
 use std::sync::Arc;
 
 /// The Blacksky community space (v1: a single typed space under the authority).
@@ -103,6 +104,11 @@ pub struct Config {
         default_value = "http://localhost:3600"
     )]
     pub public_url: String,
+
+    /// Permit outbound requests to private addresses and over plain http, for
+    /// development against local services.
+    #[arg(long, env = "SPACEHOST_DEV_MODE")]
+    pub dev_mode: bool,
 }
 
 impl Config {
@@ -144,6 +150,7 @@ impl Config {
         &self,
         signer: &Signer,
         docs: &Arc<ResolverDocSource>,
+        outbound: &SafeClient,
         now: &Arc<dyn Fn() -> u64 + Send + Sync>,
         jti: &Arc<dyn Fn() -> String + Send + Sync>,
     ) -> Policy {
@@ -165,10 +172,20 @@ impl Config {
                     self.authority_did.clone(),
                     signer.clone(),
                     docs.clone(),
+                    outbound.clone(),
                     now.clone(),
                     jti.clone(),
                 )),
             },
+        }
+    }
+
+    /// Where requests to an address someone else chose may go.
+    pub fn network_policy(&self) -> NetworkPolicy {
+        if self.dev_mode {
+            NetworkPolicy::PERMISSIVE
+        } else {
+            NetworkPolicy::PUBLIC
         }
     }
 
@@ -190,6 +207,17 @@ mod tests {
     use super::*;
     use rsky_identity::did::did_resolver::DidResolver;
     use rsky_identity::types::{DidResolverOpts, MemoryCache};
+    use std::time::Duration;
+
+    /// Private addresses are out of reach unless development mode asks.
+    #[test]
+    fn only_development_mode_reaches_private_addresses() {
+        assert_eq!(cfg_from(&[]).network_policy(), NetworkPolicy::PUBLIC);
+        assert_eq!(
+            cfg_from(&["--dev-mode"]).network_policy(),
+            NetworkPolicy::PERMISSIVE
+        );
+    }
 
     /// `--allowed-apps` is a comma list, and an empty one means unrestricted.
     ///
@@ -352,7 +380,8 @@ mod tests {
     #[test]
     fn the_policy_follows_the_configured_mode() {
         let (signer, docs, now, jti) = deps();
-        let build = |args: &[&str]| cfg_from(args).policy(&signer, &docs, &now, &jti);
+        let outbound = SafeClient::new(NetworkPolicy::PUBLIC, Duration::from_secs(1)).unwrap();
+        let build = |args: &[&str]| cfg_from(args).policy(&signer, &docs, &outbound, &now, &jti);
 
         assert!(matches!(
             build(&["--policy", "personalspace"]),

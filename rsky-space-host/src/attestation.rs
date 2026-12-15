@@ -7,15 +7,14 @@
 //! attestation's `kid`. `jti` is single-use.
 
 use async_trait::async_trait;
+use rsky_identity::safe_fetch::{Redirects, SafeClient};
 use rsky_space::credential::{self, ATTESTATION_TYP};
 use rsky_space::jwk::{verify_es256, JwkSet};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use crate::error::{HostError, Result};
-use crate::managing_app::require_https;
 
 /// Maximum tolerated clock skew for a future `iat`.
 pub const MAX_IAT_SKEW_SECS: u64 = 60;
@@ -135,50 +134,38 @@ pub async fn verify_client_attestation(
 }
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// HTTPS [`MetadataFetcher`] with a response-size cap.
+/// HTTPS [`MetadataFetcher`]. The attestation being checked names the URL, so
+/// it is only reached through the [`SafeClient`]: no redirects, and a bounded
+/// body.
 pub struct HttpMetadataFetcher {
-    http: reqwest::Client,
-}
-
-impl Default for HttpMetadataFetcher {
-    fn default() -> Self {
-        Self::new()
-    }
+    client: SafeClient,
 }
 
 impl HttpMetadataFetcher {
-    pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(FETCH_TIMEOUT)
-            .build()
-            .expect("reqwest client");
-        Self { http }
+    pub fn new(client: SafeClient) -> Self {
+        Self { client }
     }
 
     async fn fetch_capped(&self, url: &str) -> Result<Vec<u8>> {
-        require_https(url).map_err(|_| HostError::Attestation(format!("url not https: {url}")))?;
-        let mut response = self.http.get(url).send().await.map_err(transport_err)?;
-        if !response.status().is_success() {
-            return Err(HostError::Attestation(format!(
-                "{url} returned {}",
-                response.status()
-            )));
+        let failed = |reason: String| HostError::Attestation(format!("{url}: {reason}"));
+        let target = self
+            .client
+            .checked(url)
+            .map_err(|e| failed(e.to_string()))?;
+        let response = self
+            .client
+            .get(target, Redirects::None)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        let (status, body) = SafeClient::read_bounded(response, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        if !status.is_success() {
+            return Err(failed(format!("returned {status}")));
         }
-        let mut buf = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport_err)? {
-            if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err(HostError::Attestation(format!("{url} response too large")));
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        Ok(buf)
+        Ok(body)
     }
-}
-
-fn transport_err(e: reqwest::Error) -> HostError {
-    HostError::Attestation(e.to_string())
 }
 
 #[async_trait]
@@ -505,8 +492,14 @@ mod tests {
 
     mod http_fetcher {
         use super::*;
+        use rsky_identity::safe_fetch::NetworkPolicy;
+        use std::time::Duration;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn fetcher(policy: NetworkPolicy) -> HttpMetadataFetcher {
+            HttpMetadataFetcher::new(SafeClient::new(policy, Duration::from_secs(10)).unwrap())
+        }
 
         #[tokio::test]
         async fn fetches_metadata_and_jwks() {
@@ -530,7 +523,7 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let fetcher = HttpMetadataFetcher::default();
+            let fetcher = fetcher(NetworkPolicy::PERMISSIVE);
             let url = format!("{}/client-metadata.json", server.uri());
             let got = fetcher.client_metadata(&url).await.unwrap();
             assert_eq!(got.client_id, CLIENT_ID);
@@ -538,12 +531,47 @@ mod tests {
             assert_eq!(jwks.find("key-1"), Some(&client_jwk("key-1")));
         }
 
+        /// The URL comes from the attestation, so one the outbound policy does
+        /// not permit is refused without being contacted.
         #[tokio::test]
-        async fn rejects_http_urls_errors_and_oversized_bodies() {
-            let fetcher = HttpMetadataFetcher::new();
-            let err = fetcher.client_metadata("http://app.example.com/meta").await;
-            assert!(matches!(err, Err(HostError::Attestation(m)) if m.contains("https")));
+        async fn a_url_the_policy_refuses_is_never_contacted() {
+            let server = MockServer::start().await;
+            for url in [
+                server.uri(),
+                "http://app.example.com/meta".to_string(),
+                "https://10.0.0.8/meta".to_string(),
+                "https://[::1]/meta".to_string(),
+            ] {
+                let err = fetcher(NetworkPolicy::PUBLIC).client_metadata(&url).await;
+                assert!(matches!(err, Err(HostError::Attestation(_))), "{url}");
+            }
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
 
+        /// Client metadata is served where the `client_id` says it is: a
+        /// redirect is not an answer, and its target is not fetched.
+        #[tokio::test]
+        async fn a_redirect_is_not_followed() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/moved"))
+                .respond_with(
+                    ResponseTemplate::new(302)
+                        .insert_header("location", format!("{}/target", server.uri())),
+                )
+                .mount(&server)
+                .await;
+            let err = fetcher(NetworkPolicy::PERMISSIVE)
+                .client_metadata(&format!("{}/moved", server.uri()))
+                .await;
+            assert!(matches!(err, Err(HostError::Attestation(m)) if m.contains("302")));
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1, "only the first URL is fetched");
+        }
+
+        #[tokio::test]
+        async fn rejects_errors_and_oversized_bodies() {
+            let fetcher = fetcher(NetworkPolicy::PERMISSIVE);
             let server = MockServer::start().await;
             Mock::given(method("GET"))
                 .and(path("/missing"))
@@ -569,7 +597,7 @@ mod tests {
             assert!(matches!(err, Err(HostError::Attestation(m)) if m.contains("404")));
 
             let err = fetcher.jwks(&format!("{}/huge", server.uri())).await;
-            assert!(matches!(err, Err(HostError::Attestation(m)) if m.contains("too large")));
+            assert!(matches!(err, Err(HostError::Attestation(m)) if m.contains("exceeds")));
 
             let err = fetcher
                 .client_metadata(&format!("{}/notjson", server.uri()))

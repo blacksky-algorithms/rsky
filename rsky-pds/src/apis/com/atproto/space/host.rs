@@ -7,6 +7,7 @@ use crate::account_manager::AccountManager;
 use crate::actor_store::space::{SpaceDefRow, SpacePolicy, SpaceStore};
 use crate::actor_store::ActorStore;
 use crate::apis::ApiError;
+use crate::outbound;
 use crate::space_auth::now_secs;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -158,6 +159,7 @@ pub async fn def_policy(
                     authority.to_string(),
                     signer,
                     Arc::new(ResolverDocSource::new(resolver)),
+                    outbound::lookup_client().clone(),
                     Arc::new(now_secs),
                     Arc::new(rsky_common::get_random_str),
                 )),

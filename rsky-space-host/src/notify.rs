@@ -3,10 +3,10 @@
 //! best-effort and failures are logged, never retried inline.
 
 use async_trait::async_trait;
+use rsky_identity::safe_fetch::SafeClient;
 use rsky_lexicon::com::atproto::space::{NotifySpaceDeletedInput, NotifyWriteInput};
 use serde::Serialize;
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::error::{HostError, Result};
 use crate::service_jwt;
@@ -15,7 +15,6 @@ use crate::store::Subscriber;
 
 pub const NOTIFY_WRITE_LXM: &str = "com.atproto.space.notifyWrite";
 pub const NOTIFY_SPACE_DELETED_LXM: &str = "com.atproto.space.notifySpaceDeleted";
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Delivers a single notification to a single registered endpoint.
 #[async_trait]
@@ -33,11 +32,12 @@ pub trait Notifier: Send + Sync {
 /// subscriber's service identifier. A registration made before proposals#100
 /// names no identifier, and its deliveries fall back to addressing the
 /// endpoint URL -- which no receiver can verify itself against, which is why
-/// the amendment exists.
+/// the amendment exists. Subscribers choose their endpoints, so they are only
+/// reached through the [`SafeClient`].
 pub struct HttpNotifier {
     authority_did: String,
     signer: Signer,
-    http: reqwest::Client,
+    client: SafeClient,
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
     jti: Arc<dyn Fn() -> String + Send + Sync>,
 }
@@ -46,27 +46,14 @@ impl HttpNotifier {
     pub fn new(
         authority_did: String,
         signer: Signer,
+        client: SafeClient,
         now: Arc<dyn Fn() -> u64 + Send + Sync>,
         jti: Arc<dyn Fn() -> String + Send + Sync>,
     ) -> Self {
-        Self::with_timeout(authority_did, signer, now, jti, DEFAULT_TIMEOUT)
-    }
-
-    pub fn with_timeout(
-        authority_did: String,
-        signer: Signer,
-        now: Arc<dyn Fn() -> u64 + Send + Sync>,
-        jti: Arc<dyn Fn() -> String + Send + Sync>,
-        timeout: Duration,
-    ) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .expect("reqwest client");
         Self {
             authority_did,
             signer,
-            http,
+            client,
             now,
             jti,
         }
@@ -82,9 +69,13 @@ impl HttpNotifier {
             (self.jti)(),
         )?;
         let endpoint = to.endpoint.as_str();
-        let url = format!("{}/xrpc/{lxm}", endpoint.trim_end_matches('/'));
+        let url = self
+            .client
+            .checked(&format!("{}/xrpc/{lxm}", endpoint.trim_end_matches('/')))
+            .map_err(|e| HostError::Store(e.to_string()))?;
         let response = self
-            .http
+            .client
+            .transport()
             .post(url)
             .bearer_auth(token)
             .json(input)
@@ -157,6 +148,8 @@ pub async fn broadcast_space_deleted(
 mod tests {
     use super::*;
     use crate::signing::test_signer;
+    use rsky_identity::safe_fetch::NetworkPolicy;
+    use std::time::Duration;
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -169,13 +162,18 @@ mod tests {
 
     const SPACE: &str = "at://did:plc:auth/space/community.blacksky.feed/main";
 
-    fn notifier() -> HttpNotifier {
+    fn notifier_under(policy: NetworkPolicy) -> HttpNotifier {
         HttpNotifier::new(
             "did:plc:auth".to_string(),
             test_signer(),
+            SafeClient::new(policy, Duration::from_secs(10)).unwrap(),
             Arc::new(|| 1000),
             Arc::new(|| "jti-n".to_string()),
         )
+    }
+
+    fn notifier() -> HttpNotifier {
+        notifier_under(NetworkPolicy::PERMISSIVE)
     }
 
     fn write_input() -> NotifyWriteInput {
@@ -253,6 +251,18 @@ mod tests {
             .notify_write(&to("http://127.0.0.1:1"), &write_input())
             .await;
         assert!(res.is_err());
+    }
+
+    /// A subscriber names its own endpoint; one the outbound policy does not
+    /// permit is not contacted.
+    #[tokio::test]
+    async fn an_endpoint_the_policy_refuses_is_never_contacted() {
+        let server = MockServer::start().await;
+        let res = notifier_under(NetworkPolicy::PUBLIC)
+            .notify_write(&to(server.uri()), &write_input())
+            .await;
+        assert!(matches!(res, Err(HostError::Store(_))));
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

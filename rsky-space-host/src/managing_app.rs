@@ -29,11 +29,11 @@
 //! process, so an app on a later method pays the extra round trips once.
 
 use async_trait::async_trait;
+use rsky_identity::safe_fetch::SafeClient;
 use rsky_lexicon::com::atproto::managedspace::{Access, CheckUserAccessOutput};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 
 use crate::error::{HostError, Result};
 use crate::keys::{service_endpoint_from_doc, DocSource};
@@ -43,7 +43,8 @@ use crate::signing::Signer;
 pub const CHECK_USER_ACCESS_LXM: &str = "com.atproto.managedspace.checkUserAccess";
 pub const CHECK_ACCESS_LXM: &str = "com.atproto.managedspace.checkAccess";
 pub const LEGACY_CHECK_USER_ACCESS_LXM: &str = "com.atproto.simplespace.checkUserAccess";
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+/// More than any of the three methods' answers needs.
+const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
 /// A method a managing app may answer the access check on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,29 +156,16 @@ pub fn split_service_id(service_id: &str) -> Result<(&str, Option<&str>)> {
     Ok((did, fragment))
 }
 
-/// Reject plain-http endpoints, except loopback hosts (local testing).
-pub(crate) fn require_https(url: &str) -> Result<()> {
-    if url.starts_with("https://") {
-        return Ok(());
-    }
-    if let Some(rest) = url.strip_prefix("http://") {
-        let host = rest.split(['/', ':']).next().unwrap_or("");
-        if host == "localhost" || host == "127.0.0.1" {
-            return Ok(());
-        }
-    }
-    Err(HostError::ManagingApp(format!("endpoint not https: {url}")))
-}
-
 /// HTTP [`ManagingAppClient`]: resolves the managing app's service endpoint from
 /// its DID document and asks it with authority service auth, on the first
-/// method of [`CheckMethod::CHAIN`] it serves.
+/// method of [`CheckMethod::CHAIN`] it serves. Whoever configures the space
+/// chooses that endpoint, so it is only reached through the [`SafeClient`].
 pub struct HttpManagingApp {
     service_id: String,
     authority_did: String,
     signer: Signer,
     docs: Arc<dyn DocSource>,
-    http: reqwest::Client,
+    client: SafeClient,
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
     jti: Arc<dyn Fn() -> String + Send + Sync>,
 }
@@ -188,40 +176,16 @@ impl HttpManagingApp {
         authority_did: String,
         signer: Signer,
         docs: Arc<dyn DocSource>,
+        client: SafeClient,
         now: Arc<dyn Fn() -> u64 + Send + Sync>,
         jti: Arc<dyn Fn() -> String + Send + Sync>,
     ) -> Self {
-        Self::with_timeout(
-            service_id,
-            authority_did,
-            signer,
-            docs,
-            now,
-            jti,
-            DEFAULT_TIMEOUT,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_timeout(
-        service_id: String,
-        authority_did: String,
-        signer: Signer,
-        docs: Arc<dyn DocSource>,
-        now: Arc<dyn Fn() -> u64 + Send + Sync>,
-        jti: Arc<dyn Fn() -> String + Send + Sync>,
-        timeout: Duration,
-    ) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .expect("reqwest client");
         Self {
             service_id,
             authority_did,
             signer,
             docs,
-            http,
+            client,
             now,
             jti,
         }
@@ -232,17 +196,15 @@ impl HttpManagingApp {
         let doc = self.docs.did_document(did).await?;
         // With no fragment, the document's first service, as upstream
         // `atproto-pds` resolves one (`space::recipient`).
-        let endpoint = match fragment {
-            Some(fragment) => service_endpoint_from_doc(&doc, fragment)?,
+        match fragment {
+            Some(fragment) => service_endpoint_from_doc(&doc, fragment),
             None => doc
                 .service
                 .as_deref()
                 .and_then(|services| services.first())
                 .map(|s| s.service_endpoint.clone())
-                .ok_or_else(|| HostError::Resolution(format!("{}: no service", doc.id)))?,
-        };
-        require_https(&endpoint)?;
-        Ok(endpoint)
+                .ok_or_else(|| HostError::Resolution(format!("{}: no service", doc.id))),
+        }
     }
 
     /// Ask `endpoint` on one method. `Ok(None)` when the method is not
@@ -300,18 +262,20 @@ impl HttpManagingApp {
         if let Some(client_id) = client_id {
             query.push(("clientId", client_id));
         }
-        let url = format!("{}/xrpc/{nsid}", endpoint.trim_end_matches('/'));
+        let url = self
+            .client
+            .checked(&format!("{}/xrpc/{nsid}", endpoint.trim_end_matches('/')))
+            .map_err(|e| HostError::ManagingApp(e.to_string()))?;
         let response = self
-            .http
+            .client
+            .transport()
             .get(url)
             .query(&query)
             .bearer_auth(token)
             .send()
             .await
             .map_err(|e| HostError::ManagingApp(e.to_string()))?;
-        let status = response.status();
-        let body = response
-            .bytes()
+        let (status, body) = SafeClient::read_bounded(response, MAX_ANSWER_BYTES)
             .await
             .map_err(|e| HostError::ManagingApp(e.to_string()))?;
         if not_served(status, &body) {
@@ -421,7 +385,9 @@ mod tests {
     use crate::signing::test_signer;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
+    use rsky_identity::safe_fetch::NetworkPolicy;
     use rsky_identity::types::{DidDocument, Service};
+    use std::time::Duration;
     use wiremock::matchers::{method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -454,6 +420,12 @@ mod tests {
         }
     }
 
+    const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn outbound(policy: NetworkPolicy, timeout: Duration) -> SafeClient {
+        SafeClient::new(policy, timeout).unwrap()
+    }
+
     /// A client for the app at `endpoint`, with no method remembered for it:
     /// wiremock reuses its servers across tests, so an endpoint may come with
     /// the method an earlier test's app answered on.
@@ -462,14 +434,14 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(endpoint);
-        HttpManagingApp::with_timeout(
+        HttpManagingApp::new(
             format!("{APP_DID}#managing_app"),
             "did:plc:auth".to_string(),
             test_signer(),
             Arc::new(AppDoc(endpoint.to_string())),
+            outbound(NetworkPolicy::PERMISSIVE, timeout),
             Arc::new(|| 1000),
             Arc::new(|| "jti-fixed".to_string()),
-            timeout,
         )
     }
 
@@ -484,14 +456,14 @@ mod tests {
     async fn a_service_id_with_no_fragment_takes_the_first_service() {
         let server = MockServer::start().await;
         let with_doc = |doc: DidDocument| {
-            HttpManagingApp::with_timeout(
+            HttpManagingApp::new(
                 APP_DID.to_string(),
                 "did:plc:auth".to_string(),
                 test_signer(),
                 Arc::new(FixedDoc(doc)),
+                outbound(NetworkPolicy::PERMISSIVE, DEFAULT_TIMEOUT),
                 Arc::new(|| 1000),
                 Arc::new(|| "jti-fixed".to_string()),
-                Duration::from_secs(5),
             )
         };
         let endpoint = server.uri();
@@ -572,15 +544,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        // The plain constructor (default timeout) drives the happy path.
-        let app = HttpManagingApp::new(
-            format!("{APP_DID}#managing_app"),
-            "did:plc:auth".to_string(),
-            test_signer(),
-            Arc::new(AppDoc(server.uri())),
-            Arc::new(|| 1000),
-            Arc::new(|| "jti-fixed".to_string()),
-        );
+        let app = client(&server.uri(), DEFAULT_TIMEOUT);
         let allowed = app
             .check_user_access(
                 SPACE,
@@ -1002,19 +966,55 @@ mod tests {
             split_service_id("did:plc:app#managing_app").unwrap(),
             ("did:plc:app", Some("managing_app"))
         );
+    }
 
-        require_https("https://app.example.com").unwrap();
-        require_https("http://localhost:3000").unwrap();
-        require_https("http://127.0.0.1:3000/base").unwrap();
-        assert!(require_https("http://app.example.com").is_err());
-        assert!(require_https("ftp://app.example.com").is_err());
-        assert!(require_https("http://").is_err());
+    /// The endpoint is whatever the document of whichever app the space names
+    /// says it is, so one the outbound policy does not permit is an error and
+    /// is never contacted.
+    #[tokio::test]
+    async fn an_endpoint_the_policy_refuses_is_never_contacted() {
+        let server = MockServer::start().await;
+        for endpoint in [
+            server.uri(),
+            "http://app.example.com".to_string(),
+            "https://10.0.0.8".to_string(),
+            "http://localhost:1@app.example.com/".to_string(),
+            "ftp://app.example.com".to_string(),
+            "http://".to_string(),
+        ] {
+            let app = HttpManagingApp::new(
+                format!("{APP_DID}#managing_app"),
+                "did:plc:auth".to_string(),
+                test_signer(),
+                Arc::new(AppDoc(endpoint.clone())),
+                outbound(NetworkPolicy::PUBLIC, DEFAULT_TIMEOUT),
+                Arc::new(|| 1000),
+                Arc::new(|| "jti-fixed".to_string()),
+            );
+            let answer = app
+                .check_user_access(SPACE, "did:plc:member", Access::Read, None)
+                .await;
+            assert!(
+                matches!(answer, Err(HostError::ManagingApp(_))),
+                "{endpoint}: {answer:?}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
 
-        // A doc pointing at a non-https endpoint fails before any request.
-        let app = client("http://app.example.com", DEFAULT_TIMEOUT);
-        assert!(app
+    /// An answer is read up to a bound.
+    #[tokio::test]
+    async fn an_oversized_answer_is_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(vec![b' '; MAX_ANSWER_BYTES + 1]),
+            )
+            .mount(&server)
+            .await;
+        let answer = client(&server.uri(), DEFAULT_TIMEOUT)
             .check_user_access(SPACE, "did:plc:member", Access::Read, None)
-            .await
-            .is_err());
+            .await;
+        assert!(matches!(answer, Err(HostError::ManagingApp(m)) if m.contains("exceeds")));
     }
 }

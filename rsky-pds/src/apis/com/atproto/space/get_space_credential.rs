@@ -7,6 +7,7 @@ use crate::apis::com::atproto::space::host::{
 use crate::apis::com::atproto::space::{internal_error, parse_space_uri};
 use crate::apis::ApiError;
 use crate::config::ServerConfig;
+use crate::outbound;
 use crate::space_auth::{
     now_secs, resolve_signing_did_key, verify_issuance_proof, ATPROTO_KEY_IDS,
 };
@@ -202,7 +203,7 @@ pub(crate) async fn issue_credential(
             client_attestation.as_deref(),
             &policy,
             &FixedKeyResolver(user_key.unwrap_or_default()),
-            &HttpMetadataFetcher::new(),
+            &HttpMetadataFetcher::new(outbound::lookup_client().clone()),
             &ActorJtiStore(space_store.clone()),
             now_secs(),
             get_random_str(),

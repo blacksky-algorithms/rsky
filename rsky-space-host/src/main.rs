@@ -3,6 +3,7 @@
 
 use clap::Parser;
 use rsky_identity::did::did_resolver::DidResolver;
+use rsky_identity::safe_fetch::SafeClient;
 use rsky_identity::types::{DidResolverOpts, MemoryCache};
 use rsky_oauth::dpop::{DpopManager, InMemoryReplayStore};
 use rsky_space::space_id::SpaceId;
@@ -15,7 +16,9 @@ use rsky_space_host::notify::HttpNotifier;
 use rsky_space_host::signing::Signer;
 use rsky_space_host::store::SqliteStore;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const OUTBOUND_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -58,23 +61,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         plc_url: Some(cfg.plc_url.clone()),
         did_cache: std::sync::Arc::new(MemoryCache::new(None, None)),
     })));
-    let policy = cfg.policy(&signer, &docs, &now, &jti);
+    let outbound = SafeClient::new(cfg.network_policy(), OUTBOUND_TIMEOUT)?;
+    let policy = cfg.policy(&signer, &docs, &outbound, &now, &jti);
     let store = Arc::new(SqliteStore::open(&cfg.db_path)?);
     let state = AppState {
         authority: Arc::new(authority),
         policy: Arc::new(policy),
         keys: Arc::new(DocKeyResolver::new(docs.clone())),
         docs,
-        metadata: Arc::new(HttpMetadataFetcher::new()),
+        metadata: Arc::new(HttpMetadataFetcher::new(outbound.clone())),
         jti_store: store.clone(),
         writers: store.clone(),
         registrations: store,
         notifier: Arc::new(HttpNotifier::new(
             cfg.authority_did.clone(),
             signer,
+            outbound.clone(),
             now.clone(),
             jti.clone(),
         )),
+        outbound,
         dpop: Arc::new(DpopManager::new(
             None,
             Box::new(InMemoryReplayStore::default()),
