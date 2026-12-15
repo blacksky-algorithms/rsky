@@ -811,6 +811,7 @@ impl From<Error> for ApiError {
     fn from(value: Error) -> Self {
         use crate::account_manager::helpers::account::AccountHelperError;
         use crate::account_manager::helpers::email_token::EmailTokenError;
+        use crate::actor_store::blob::BlobMismatch;
         use crate::apis::com::atproto::repo::RepoUnavailable;
         use crate::lifecycle::AccountDeleting;
         if let Some(unavailable) = value.downcast_ref::<RepoUnavailable>() {
@@ -841,8 +842,12 @@ impl From<Error> for ApiError {
         if let Some(limit) = value.downcast_ref::<crate::actor_store::WriteLimitError>() {
             return ApiError::InvalidRequest(limit.to_string());
         }
-        if let Some(mismatch) = value.downcast_ref::<crate::actor_store::blob::BlobMismatch>() {
-            return ApiError::InvalidRequest(mismatch.to_string());
+        if let Some(mismatch) = value.downcast_ref::<BlobMismatch>() {
+            let name = match mismatch {
+                BlobMismatch::Missing(_) => "BlobNotFound",
+                BlobMismatch::MimeType { .. } => "InvalidMimeType",
+            };
+            return ApiError::BadRequest(name.to_string(), mismatch.to_string());
         }
         if let Some(invalid) = value.downcast_ref::<crate::repo::prepare::InvalidRecord>() {
             return ApiError::InvalidRequest(invalid.to_string());

@@ -729,6 +729,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
     let actor_store = ActorStore::new(&cfg.actor_store, background_queue, lifecycle.clone())
         .with_coexistence(cfg.service.coexistence)
         .with_admission(admission.clone())
+        .with_account_manager(account_manager.clone())
         .with_lock_dir(lock_dir)
         .with_read_only(read_only)
         .with_notice_outbox(notice_outbox.clone());

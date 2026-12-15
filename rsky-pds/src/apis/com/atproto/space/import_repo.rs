@@ -1,5 +1,5 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
-use crate::actor_store::space::{blob_cids_in_record, oplog_window, ImportedRecord};
+use crate::actor_store::space::{blob_cids_in_record, decode_record, oplog_window, ImportedRecord};
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::publish::{published_creates, MANAGED_COLLECTIONS};
 use crate::apis::com::atproto::space::repo_not_found;
@@ -20,11 +20,6 @@ use rsky_space::star::{decode_star, Drisl, STAR_MAGIC};
 const DAG_CBOR: u64 = 0x71;
 const MAX_ARCHIVE: usize = 64 * 1024 * 1024;
 
-/// `com.atproto.space.importRepo`: import the authenticated account's repo
-/// in a space from an archive during account migration, replacing whatever
-/// this host holds (spec §Repo serialization). Both the spec's STAR archive
-/// and the CAR stream `getRepo` serves are accepted.
-#[tracing::instrument(skip_all)]
 /// The name `importRepo`'s lexicon declares for a body that is not a repo
 /// archive this host can take: malformed, truncated, or not matching its own
 /// commit digest.
@@ -32,6 +27,11 @@ fn invalid_repo_file(message: impl Into<String>) -> ApiError {
     ApiError::BadRequest("InvalidRepoFile".to_string(), message.into())
 }
 
+/// `com.atproto.space.importRepo`: import the authenticated account's repo
+/// in a space from an archive during account migration, replacing whatever
+/// this host holds (spec §Repo serialization). Both the spec's STAR archive
+/// and the CAR stream `getRepo` serves are accepted.
+#[tracing::instrument(skip_all)]
 #[rocket::post("/xrpc/com.atproto.space.importRepo?<space>", data = "<body>")]
 pub async fn space_import_repo(
     space: Option<String>,
@@ -113,14 +113,14 @@ pub async fn space_import_repo(
                 .split_once('/')
                 .ok_or_else(|| invalid_repo_file(format!("bad record path: {path}")))?;
             // A record that doesn't decode is the caller's archive, as in the STAR path.
-            let value_json: serde_json::Value = rsky_common::cbor_to_struct(value.clone())
+            let decoded = decode_record(&value)
                 .map_err(|error| invalid_repo_file(format!("bad record bytes: {error}")))?;
             records.push(ImportedRecord {
                 collection: collection.to_string(),
                 rkey: rkey.to_string(),
                 cid: cid.to_string(),
                 bytes: value,
-                blob_cids: blob_cids_in_record(&value_json),
+                blob_cids: blob_cids_in_record(&decoded),
             });
         }
         // The CAR commit does not name its space or repo; the space
@@ -209,8 +209,7 @@ pub async fn space_import_repo(
         .map_err(repo_not_found)?;
     let published = if space_id.authority == did {
         // The space itself must exist (importSpaceMeta runs first, spec
-        // §Account migration) and not be deleted: deleteSpace keeps the
-        // records, and an import must not replace them (reference
+        // §Account migration) and not be deleted (reference
         // `getActiveSpacePolicy`).
         let def = transactor
             .space
@@ -234,8 +233,7 @@ pub async fn space_import_repo(
         Vec::new()
     };
     transactor
-        .space
-        .replace_repo(&space_id, records, published, oplog_window())
+        .import_space_repo(&space_id, records, published, oplog_window())
         .await
         .map_err(space_error)?;
     Ok(())

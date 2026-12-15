@@ -6,6 +6,8 @@ const DID: &str = "did:plc:author";
 const AUTHORITY: &str = "did:plc:auth";
 const SPACE_TYPE: &str = "com.example.forum";
 const SKEY: &str = "self";
+const BLOB: &str = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+const OTHER_BLOB: &str = "bafkreibjfgx2gprinfvicegelk5kosd6y2frmqpqzwqkg7usac74l3t2v4";
 
 async fn store() -> (tempfile::TempDir, SpaceStore) {
     let dir = tempfile::tempdir().unwrap();
@@ -58,7 +60,12 @@ async fn write_read_roundtrip() {
     let (_dir, store) = store().await;
     let space = space();
     let commit = store
-        .apply_writes(&space, vec![create("3ka", "hello")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(
+            &space,
+            vec![create("3ka", "hello")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
         .await
         .unwrap();
     assert_eq!(commit.results.len(), 1);
@@ -105,20 +112,31 @@ async fn lthash_matches_from_scratch_over_arbitrary_sequences() {
         .apply_writes(
             &space,
             vec![create("a", "one"), create("b", "two"), create("c", "three")],
+            vec![],
             DEFAULT_OPLOG_WINDOW,
         )
         .await
         .unwrap();
     store
-        .apply_writes(&space, vec![update("b", "two-v2")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(
+            &space,
+            vec![update("b", "two-v2")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
         .await
         .unwrap();
     store
-        .apply_writes(&space, vec![delete("a")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(&space, vec![delete("a")], vec![], DEFAULT_OPLOG_WINDOW)
         .await
         .unwrap();
     let commit = store
-        .apply_writes(&space, vec![create("a", "one-again")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(
+            &space,
+            vec![create("a", "one-again")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
         .await
         .unwrap();
 
@@ -129,6 +147,7 @@ async fn lthash_matches_from_scratch_over_arbitrary_sequences() {
         .apply_writes(
             &space,
             vec![delete("a"), delete("b"), delete("c")],
+            vec![],
             DEFAULT_OPLOG_WINDOW,
         )
         .await
@@ -143,15 +162,25 @@ async fn delete_returns_hash_to_prior_state() {
     let (_dir, store) = store().await;
     let space = space();
     let before = store
-        .apply_writes(&space, vec![create("a", "one")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(
+            &space,
+            vec![create("a", "one")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
         .await
         .unwrap();
     store
-        .apply_writes(&space, vec![create("b", "two")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(
+            &space,
+            vec![create("b", "two")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
         .await
         .unwrap();
     let after = store
-        .apply_writes(&space, vec![delete("b")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(&space, vec![delete("b")], vec![], DEFAULT_OPLOG_WINDOW)
         .await
         .unwrap();
     assert_eq!(before.hash, after.hash);
@@ -162,12 +191,22 @@ async fn strict_action_semantics() {
     let (_dir, store) = store().await;
     let space = space();
     store
-        .apply_writes(&space, vec![create("a", "one")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(
+            &space,
+            vec![create("a", "one")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
         .await
         .unwrap();
 
     let err = store
-        .apply_writes(&space, vec![create("a", "dup")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(
+            &space,
+            vec![create("a", "dup")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
         .await
         .unwrap_err();
     assert!(matches!(
@@ -176,7 +215,12 @@ async fn strict_action_semantics() {
     ));
 
     let err = store
-        .apply_writes(&space, vec![update("missing", "x")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(
+            &space,
+            vec![update("missing", "x")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
         .await
         .unwrap_err();
     assert!(matches!(
@@ -185,7 +229,12 @@ async fn strict_action_semantics() {
     ));
 
     let err = store
-        .apply_writes(&space, vec![delete("missing")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(
+            &space,
+            vec![delete("missing")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
         .await
         .unwrap_err();
     assert!(matches!(
@@ -198,6 +247,7 @@ async fn strict_action_semantics() {
         .apply_writes(
             &space,
             vec![create("b", "two"), create("a", "dup")],
+            vec![],
             DEFAULT_OPLOG_WINDOW,
         )
         .await
@@ -215,7 +265,12 @@ async fn swap_cid_semantics() {
     let (_dir, store) = store().await;
     let space = space();
     let commit = store
-        .apply_writes(&space, vec![create("a", "one")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(
+            &space,
+            vec![create("a", "one")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
         .await
         .unwrap();
     let cid = commit.results[0].cid.clone().unwrap();
@@ -230,6 +285,7 @@ async fn swap_cid_semantics() {
                 value: json!({"text": "two"}),
                 swap_cid: Some(cid.clone()),
             }],
+            vec![],
             DEFAULT_OPLOG_WINDOW,
         )
         .await
@@ -244,6 +300,7 @@ async fn swap_cid_semantics() {
                 rkey: "a".to_string(),
                 swap_cid: Some(cid),
             }],
+            vec![],
             DEFAULT_OPLOG_WINDOW,
         )
         .await
@@ -263,6 +320,7 @@ async fn oplog_records_batches_under_one_rev() {
         .apply_writes(
             &space,
             vec![create("a", "one"), create("b", "two")],
+            vec![],
             DEFAULT_OPLOG_WINDOW,
         )
         .await
@@ -271,6 +329,7 @@ async fn oplog_records_batches_under_one_rev() {
         .apply_writes(
             &space,
             vec![update("a", "one-v2"), delete("b")],
+            vec![],
             DEFAULT_OPLOG_WINDOW,
         )
         .await
@@ -322,7 +381,7 @@ async fn compaction_advances_floor_and_gates_history() {
     let mut revs = Vec::new();
     for i in 0..6 {
         let commit = store
-            .apply_writes(&space, vec![create(&format!("r{i}"), "x")], 3)
+            .apply_writes(&space, vec![create(&format!("r{i}"), "x")], vec![], 3)
             .await
             .unwrap();
         revs.push(commit.rev);
@@ -371,6 +430,7 @@ async fn list_records_pagination_and_filters() {
                     value: json!({"subject": "at://x"}),
                 },
             ],
+            vec![],
             DEFAULT_OPLOG_WINDOW,
         )
         .await
@@ -409,28 +469,68 @@ async fn list_records_pagination_and_filters() {
     assert_eq!(store.all_records(&uri).await.unwrap().len(), 3);
 }
 
+/// The shapes the reference's `enumBlobRefs` and `isLegacyBlobRef` tell apart.
+#[test]
+fn blob_refs_are_typed_and_name_a_cid() {
+    let blob =
+        |cid: &str, mime: &str| json!({"$type": "blob", "ref": {"$link": cid}, "mimeType": mime});
+    let record = json!({
+        "cover": blob(BLOB, "image/png"),
+        "gallery": [{"image": blob(OTHER_BLOB, "image/jpeg")}, {"image": blob(BLOB, "image/png")}],
+    });
+    let refs: Vec<(String, String)> = blob_refs_in_record(&record)
+        .into_iter()
+        .map(|blob| (blob.cid.to_string(), blob.mime_type))
+        .collect();
+    assert_eq!(
+        refs,
+        [
+            (OTHER_BLOB.to_string(), "image/jpeg".to_string()),
+            (BLOB.to_string(), "image/png".to_string())
+        ]
+    );
+    let untyped_mime = json!({"$type": "blob", "ref": {"$link": BLOB}});
+    assert_eq!(
+        blob_refs_in_record(&untyped_mime)[0].mime_type,
+        "application/octet-stream"
+    );
+    for not_a_ref in [
+        json!({"text": "none"}),
+        json!({"$type": "blob", "mimeType": "image/png"}),
+        blob("not-a-cid", "image/png"),
+        json!({"cid": BLOB, "mimeType": "image/png"}),
+    ] {
+        assert!(blob_cids_in_record(&not_a_ref).is_empty(), "{not_a_ref}");
+    }
+
+    let legacy = json!({"media": [{"cid": BLOB, "mimeType": "video/mp4"}]});
+    assert_eq!(legacy_blob_in_record(&legacy), Some(BLOB));
+    for not_legacy in [
+        record,
+        json!({"cid": "not-a-cid", "mimeType": "image/png"}),
+        json!({"cid": BLOB, "uri": "at://did:plc:a/app.bsky.feed.post/1"}),
+        json!({"cid": BLOB, "mimeType": "image/png", "alt": "a description"}),
+    ] {
+        assert_eq!(legacy_blob_in_record(&not_legacy), None, "{not_legacy}");
+    }
+}
+
 #[tokio::test]
 async fn blob_refs_follow_record_lifecycle() {
     let (_dir, store) = store().await;
     let space = space();
     let uri = space.uri();
-    let typed = json!({
-        "text": "with blob",
-        "embed": {
-            "$type": "blob",
-            "ref": {"$link": "bafkreiblob1"},
-            "mimeType": "image/png",
-            "size": 100
-        }
-    });
-    let untyped = json!({
-        "text": "legacy",
-        "media": [{"cid": "bafkreiblob2", "mimeType": "video/mp4"}]
-    });
-    assert_eq!(blob_cids_in_record(&typed), vec!["bafkreiblob1"]);
-    assert_eq!(blob_cids_in_record(&untyped), vec!["bafkreiblob2"]);
-    assert!(blob_cids_in_record(&json!({"text": "none"})).is_empty());
-    assert!(blob_cids_in_record(&json!({"$type": "blob", "mimeType": "x"})).is_empty());
+    let with_blob = |cid: &str| {
+        json!({
+            "text": "with blob",
+            "media": [{
+                "$type": "blob",
+                "ref": {"$link": cid},
+                "mimeType": "image/png",
+                "size": 100
+            }]
+        })
+    };
 
     store
         .apply_writes(
@@ -438,16 +538,14 @@ async fn blob_refs_follow_record_lifecycle() {
             vec![SpaceWrite::Create {
                 collection: "com.example.post".to_string(),
                 rkey: "a".to_string(),
-                value: typed,
+                value: with_blob(BLOB),
             }],
+            vec![],
             DEFAULT_OPLOG_WINDOW,
         )
         .await
         .unwrap();
-    assert!(store
-        .space_references_blob(&uri, "bafkreiblob1")
-        .await
-        .unwrap());
+    assert!(store.space_references_blob(&uri, BLOB).await.unwrap());
 
     // update swaps the referenced blob
     store
@@ -456,30 +554,22 @@ async fn blob_refs_follow_record_lifecycle() {
             vec![SpaceWrite::Update {
                 collection: "com.example.post".to_string(),
                 rkey: "a".to_string(),
-                value: untyped,
+                value: with_blob(OTHER_BLOB),
                 swap_cid: None,
             }],
+            vec![],
             DEFAULT_OPLOG_WINDOW,
         )
         .await
         .unwrap();
-    assert!(!store
-        .space_references_blob(&uri, "bafkreiblob1")
-        .await
-        .unwrap());
-    assert!(store
-        .space_references_blob(&uri, "bafkreiblob2")
-        .await
-        .unwrap());
+    assert!(!store.space_references_blob(&uri, BLOB).await.unwrap());
+    assert!(store.space_references_blob(&uri, OTHER_BLOB).await.unwrap());
 
     store
-        .apply_writes(&space, vec![delete("a")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(&space, vec![delete("a")], vec![], DEFAULT_OPLOG_WINDOW)
         .await
         .unwrap();
-    assert!(!store
-        .space_references_blob(&uri, "bafkreiblob2")
-        .await
-        .unwrap());
+    assert!(!store.space_references_blob(&uri, OTHER_BLOB).await.unwrap());
 }
 
 #[tokio::test]
@@ -505,17 +595,32 @@ async fn repo_lifecycle_flags_and_listing() {
     ));
 
     store
-        .apply_writes(&space, vec![create("a", "one")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(
+            &space,
+            vec![create("a", "one")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
         .await
         .unwrap();
     let other = SpaceId::new(AUTHORITY, SPACE_TYPE, "second");
     store
-        .apply_writes(&other, vec![create("a", "one")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(
+            &other,
+            vec![create("a", "one")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
         .await
         .unwrap();
     let remote = SpaceId::new("did:plc:remote", SPACE_TYPE, "third");
     store
-        .apply_writes(&remote, vec![create("a", "one")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(
+            &remote,
+            vec![create("a", "one")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
         .await
         .unwrap();
 
@@ -578,7 +683,12 @@ async fn repo_lifecycle_flags_and_listing() {
         Some(SpaceStoreError::SpaceDeleted(_))
     ));
     let err = store
-        .apply_writes(&space, vec![create("b", "no")], DEFAULT_OPLOG_WINDOW)
+        .apply_writes(
+            &space,
+            vec![create("b", "no")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
         .await
         .unwrap_err();
     assert!(matches!(
@@ -1146,18 +1256,18 @@ async fn an_imported_repo_keeps_its_records_blob_references() {
         rkey: "a".to_string(),
         cid: "bafyreiimportedrecord".to_string(),
         bytes: vec![0xa0],
-        blob_cids: vec!["bafkreiimportedblob".to_string()],
+        blob_cids: vec![BLOB.to_string()],
     }];
     store
-        .replace_repo(&space, records, vec![], 100)
+        .replace_repo(&space, records, vec![], vec![], 100)
         .await
         .unwrap();
     assert!(store
-        .space_references_blob(&space.uri(), "bafkreiimportedblob")
+        .space_references_blob(&space.uri(), BLOB)
         .await
         .unwrap());
     assert!(!store
-        .space_references_blob(&space.uri(), "bafkreisomethingelse")
+        .space_references_blob(&space.uri(), OTHER_BLOB)
         .await
         .unwrap());
 }

@@ -121,6 +121,53 @@ async fn get_json(client: &Client, path: &str, token: &str) -> (Status, Value) {
     (status, body)
 }
 
+/// Bytes the server takes for an image, different for each `n`.
+fn image(n: u8) -> Vec<u8> {
+    vec![0x89, 0x50, 0x4E, 0x47, n, n, n, n]
+}
+
+/// Uploads an image and answers the reference a record names it by.
+async fn upload_image(client: &Client, token: &str, image: Vec<u8>) -> Value {
+    let response = client
+        .post("/xrpc/com.atproto.repo.uploadBlob")
+        .header(ContentType::PNG)
+        .header(bearer(token))
+        .body(image)
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let body: Value = response.into_json().await.unwrap();
+    body["blob"].clone()
+}
+
+/// The status and the bytes `space.getBlob` answers for a blob of the
+/// author's.
+async fn get_space_blob(
+    client: &Client,
+    space: &str,
+    blob: &Value,
+    token: &str,
+) -> (Status, Vec<u8>) {
+    let cid = blob["ref"]["$link"].as_str().unwrap();
+    let path = format!("/xrpc/com.atproto.space.getBlob?space={space}&repo={AUTHOR_DID}&cid={cid}");
+    get_bytes(client, &path, token, None).await
+}
+
+/// Whether the author's blob is in permanent storage, once the work earlier
+/// requests left to the background is done.
+async fn image_is_stored(client: &Client, blob: &Value) -> bool {
+    let rocket = client.rocket();
+    let store = rocket.state::<rsky_pds::actor_store::ActorStore>().unwrap();
+    store.background_queue.process_all().await;
+    rocket
+        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
+        .unwrap()
+        .blobstore(AUTHOR_DID.to_owned())
+        .has_stored(blob["ref"]["$link"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap()
+}
+
 fn verify_lexicon_commit(commit: &Value, did_key: &str, space_uri: &str, author: &str) {
     use base64::engine::general_purpose::STANDARD_NO_PAD;
     use base64::Engine;
@@ -140,28 +187,6 @@ fn verify_lexicon_commit(commit: &Value, did_key: &str, space_uri: &str, author:
         &bytes("hash"),
     )
     .expect("served commit must verify");
-}
-
-/// A served commit in the unsigned shape (2026-10-22 spaces alpha): the five
-/// commit fields, `data` a 32-byte digest, and no signature material -- the
-/// MAC header is what vouches for it.
-fn check_space_commit(commit: &Value, space_uri: &str, author: &str) {
-    use base64::engine::general_purpose::STANDARD_NO_PAD;
-    use base64::Engine;
-    assert_eq!(commit["ver"], 1, "{commit}");
-    assert_eq!(commit["repo"], author, "{commit}");
-    assert_eq!(commit["space"], space_uri, "{commit}");
-    assert!(!commit["rev"].as_str().unwrap().is_empty(), "{commit}");
-    let data = STANDARD_NO_PAD
-        .decode(commit["data"]["$bytes"].as_str().unwrap())
-        .unwrap();
-    assert_eq!(data.len(), 32);
-    for signed_only in ["sig", "ikm", "mac", "hash"] {
-        assert!(
-            commit.get(signed_only).is_none(),
-            "{signed_only} in {commit}"
-        );
-    }
 }
 
 struct Setup {
@@ -1910,7 +1935,9 @@ async fn downgrade_store_before_json_policies(client: &Client, did: &str) {
              DROP INDEX space_writer_space_rev_idx;\
              ALTER TABLE space_writer DROP COLUMN space_rev;\
              ALTER TABLE space_writer DROP COLUMN removed;\
-             DELETE FROM migrations WHERE name IN ('006', '007', '008', '009');",
+             DROP INDEX space_blob_ref_record_idx;\
+             DROP INDEX space_blob_ref_blob_cid_idx;\
+             DELETE FROM migrations WHERE name IN ('006', '007', '008', '009', '010');",
         )
         .unwrap();
 }
@@ -3043,23 +3070,10 @@ async fn inbound_notify_space_deleted_leaves_local_repos_readable() {
 /// (`hasRecordsForBlob` or `hasSpaceRecordsForBlob`).
 #[tokio::test]
 async fn a_blob_uploaded_after_its_space_record_becomes_readable() {
-    const PNG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 9, 9, 9, 9];
     let s = setup().await;
 
     // Source host: a blob, then a space record that references it.
-    let response = s
-        .client
-        .post("/xrpc/com.atproto.repo.uploadBlob")
-        .header(ContentType::PNG)
-        .header(bearer(&s.author_token))
-        .body(PNG.to_vec())
-        .dispatch()
-        .await;
-    assert_eq!(response.status(), Status::Ok);
-    let body: Value = response.into_json().await.unwrap();
-    let blob = body["blob"].clone();
-    let blob_cid = blob["ref"]["$link"].as_str().unwrap().to_string();
-
+    let blob = upload_image(&s.client, &s.author_token, image(9)).await;
     let (status, body) = post_json(
         &s.client,
         "/xrpc/com.atproto.space.createRecord",
@@ -3073,17 +3087,6 @@ async fn a_blob_uploaded_after_its_space_record_becomes_readable() {
     .await;
     assert_eq!(status, Status::Ok, "{body}");
 
-    let (status, star) = get_bytes(
-        &s.client,
-        &format!(
-            "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
-            s.space
-        ),
-        &s.author_token,
-        None,
-    )
-    .await;
-    assert_eq!(status, Status::Ok);
     let (status, meta) = get_bytes(
         &s.client,
         &format!("/xrpc/com.atproto.space.exportSpaceMeta?space={}", s.space),
@@ -3093,48 +3096,133 @@ async fn a_blob_uploaded_after_its_space_record_becomes_readable() {
     .await;
     assert_eq!(status, Status::Ok);
 
-    // New host: the space, then the repo, then the blob — the spec's order.
-    let (_target_dir, target) = common::get_client().await;
-    let token = create_active_account(&target, AUTHOR_DID, "spcblobtarget").await;
-    let (status, body) = post_bytes(
-        &target,
-        "/xrpc/com.atproto.space.importSpaceMeta",
-        &token,
-        meta,
-    )
-    .await;
-    assert_eq!(status, Status::Ok, "{body}");
-    let (status, body) =
-        post_bytes(&target, "/xrpc/com.atproto.space.importRepo", &token, star).await;
-    assert_eq!(status, Status::Ok, "{body}");
+    for format in [None, Some("application/vnd.ipld.car")] {
+        let get_repo = format!(
+            "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
+            s.space
+        );
+        let (status, repo) = get_bytes(&s.client, &get_repo, &s.author_token, format).await;
+        assert_eq!(status, Status::Ok);
 
-    let response = target
-        .post("/xrpc/com.atproto.repo.uploadBlob")
-        .header(ContentType::PNG)
-        .header(bearer(&token))
-        .body(PNG.to_vec())
-        .dispatch()
-        .await;
-    assert_eq!(response.status(), Status::Ok);
-    let body: Value = response.into_json().await.unwrap();
-    assert_eq!(body["blob"]["ref"]["$link"], blob_cid, "the same blob");
+        // New host: the space, then the repo, then the blob — the spec's order.
+        let (_target_dir, target) = common::get_client().await;
+        let token = create_active_account(&target, AUTHOR_DID, "spcblobtarget").await;
+        let import_meta = "/xrpc/com.atproto.space.importSpaceMeta";
+        let (status, body) = post_bytes(&target, import_meta, &token, meta.clone()).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        let import_repo = format!("/xrpc/com.atproto.space.importRepo?space={}", s.space);
+        let (status, body) = post_bytes(&target, &import_repo, &token, repo).await;
+        assert_eq!(status, Status::Ok, "{format:?}: {body}");
+        let uploaded = upload_image(&target, &token, image(9)).await;
+        assert_eq!(uploaded["ref"], blob["ref"], "the same blob");
 
-    // The migrated record's image is readable on the new host.
-    let path = format!(
-        "/xrpc/com.atproto.space.getBlob?space={}&repo={AUTHOR_DID}&cid={blob_cid}",
-        s.space
-    );
-    let mut request = target.get(&path);
-    for header in auth_headers(&target, "GET", &path, &token) {
-        request = request.header(header);
+        // The migrated record's image is readable on the new host.
+        let (status, served) = get_space_blob(&target, &s.space, &blob, &token).await;
+        assert_eq!(status, Status::Ok, "{format:?}");
+        assert_eq!(served, image(9));
     }
-    let response = request.dispatch().await;
-    assert_eq!(
-        response.status(),
-        Status::Ok,
-        "the blob a migrated space record references must be readable"
-    );
-    assert_eq!(response.into_bytes().await.unwrap(), PNG.to_vec());
+}
+
+/// Public and private posts of one account share its blobs. Deleting the
+/// public post leaves the photo to the private one, and the photo goes with
+/// the last record that names it.
+#[tokio::test]
+async fn a_photo_shared_to_a_space_outlives_its_public_post() {
+    let s = setup().await;
+    let photo = upload_image(&s.client, &s.author_token, image(5)).await;
+    let post =
+        json!({"repo": AUTHOR_DID, "collection": "app.bsky.feed.post", "rkey": "3jt5vlkoraa2a"});
+    let mut public = post.clone();
+    public["record"] = json!({
+        "$type": "app.bsky.feed.post",
+        "text": "for everyone",
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "embed": {"$type": "app.bsky.embed.images", "images": [{"alt": "", "image": photo}]},
+    });
+    let create = "/xrpc/com.atproto.repo.createRecord";
+    let (status, body) = post_json(&s.client, create, &s.author_token, public).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let private =
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3kphoto"});
+    let mut record = private.clone();
+    record["record"] = json!({"text": "for my friends", "photo": photo});
+    let create = "/xrpc/com.atproto.space.createRecord";
+    let (status, body) = post_json(&s.client, create, &s.author_token, record).await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let delete = "/xrpc/com.atproto.repo.deleteRecord";
+    let (status, body) = post_json(&s.client, delete, &s.author_token, post).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert!(image_is_stored(&s.client, &photo).await);
+    let served = get_space_blob(&s.client, &s.space, &photo, &s.author_token).await;
+    assert_eq!(served, (Status::Ok, image(5)));
+
+    let delete = "/xrpc/com.atproto.space.deleteRecord";
+    let (status, body) = post_json(&s.client, delete, &s.author_token, private).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert!(!image_is_stored(&s.client, &photo).await);
+    let (status, _) = get_space_blob(&s.client, &s.space, &photo, &s.author_token).await;
+    assert_eq!(status, Status::BadRequest);
+}
+
+/// Every way a record leaves a space takes its photo with it.
+#[tokio::test]
+async fn a_photo_no_record_in_a_space_names_any_more_is_deleted() {
+    let s = setup().await;
+    let record =
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3kphoto"});
+    let with = |fields: Value| {
+        let mut record = record.clone();
+        let fields = fields.as_object().unwrap().clone();
+        record.as_object_mut().unwrap().extend(fields);
+        record
+    };
+    let deletion = json!({"action": "delete", "collection": COLLECTION, "rkey": "3kphoto"});
+    let removals = [
+        ("putRecord", with(json!({"record": {"text": "no photo"}}))),
+        ("deleteRecord", record.clone()),
+        (
+            "applyWrites",
+            json!({"space": s.space, "repo": AUTHOR_DID, "writes": [deletion]}),
+        ),
+        (
+            "clearRecords",
+            json!({"space": s.space, "repo": AUTHOR_DID}),
+        ),
+        ("deleteSpace", json!({"space": s.space})),
+    ];
+    for (n, (method, input)) in (1u8..).zip(removals) {
+        let photo = upload_image(&s.client, &s.author_token, image(n)).await;
+        let post = with(json!({"record": {"text": "a photo", "photo": photo}}));
+        let put = "/xrpc/com.atproto.space.putRecord";
+        let (status, body) = post_json(&s.client, put, &s.author_token, post).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert!(image_is_stored(&s.client, &photo).await);
+
+        let method = format!("/xrpc/com.atproto.space.{method}");
+        let (status, body) = post_json(&s.client, &method, &s.author_token, input).await;
+        assert_eq!(status, Status::Ok, "{method}: {body}");
+        assert!(!image_is_stored(&s.client, &photo).await, "{method}");
+    }
+}
+
+/// The same for the repo an import replaces.
+#[tokio::test]
+async fn a_photo_of_a_replaced_repo_is_deleted() {
+    let s = setup().await;
+    let photo = upload_image(&s.client, &s.author_token, image(6)).await;
+    let record = json!({
+        "space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION,
+        "record": {"text": "a photo", "photo": photo},
+    });
+    let create = "/xrpc/com.atproto.space.createRecord";
+    let (status, body) = post_json(&s.client, create, &s.author_token, record).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let replacement = digested_repo_archive(Some(&s.space), AUTHOR_DID, vec![]);
+    let import = "/xrpc/com.atproto.space.importRepo";
+    let (status, body) = post_bytes(&s.client, import, &s.author_token, replacement).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert!(!image_is_stored(&s.client, &photo).await);
 }
 
 #[tokio::test]
@@ -3143,39 +3231,54 @@ async fn blob_upload_and_space_get_blob() {
     let credential = mint_credential(&s).await;
 
     // upload a blob as the author, then reference it from a space record
-    let response = s
-        .client
-        .post("/xrpc/com.atproto.repo.uploadBlob")
-        .header(ContentType::PNG)
-        .header(bearer(&s.author_token))
-        .body(vec![0x89u8, 0x50, 0x4E, 0x47, 1, 2, 3, 4])
-        .dispatch()
-        .await;
-    assert_eq!(response.status(), Status::Ok);
-    let body: Value = response.into_json().await.unwrap();
-    let blob = body["blob"].clone();
+    let blob = upload_image(&s.client, &s.author_token, image(1)).await;
     let blob_cid = blob["ref"]["$link"].as_str().unwrap().to_string();
 
-    // a record referencing a blob that was never uploaded is rejected
-    let (status, body) = post_json(
-        &s.client,
-        "/xrpc/com.atproto.space.createRecord",
-        &s.author_token,
-        json!({
-            "space": s.space,
-            "repo": AUTHOR_DID,
-            "collection": COLLECTION,
-            "rkey": "3kmissingblob",
-            "record": {
-                "text": "bad blob",
-                "embed": {"$type": "blob",
-                          "ref": {"$link": "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"},
-                          "mimeType": "image/png", "size": 8}
-            }
-        }),
-    )
-    .await;
-    assert_eq!(status, Status::BadRequest, "{body}");
+    // a record referencing a blob that was never uploaded, or that is not
+    // what the record says it is, is rejected and nothing is written; so is
+    // the untyped form of a reference
+    let unknown = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+    let reference = |cid: &str, mime_type: &str| json!({"$type": "blob", "ref": {"$link": cid}, "mimeType": mime_type, "size": 8});
+    for (embed, error, message) in [
+        (
+            reference(unknown, "image/png"),
+            "BlobNotFound",
+            format!("Could not find blob: {unknown}"),
+        ),
+        (
+            reference(&blob_cid, "image/jpeg"),
+            "InvalidMimeType",
+            "Referenced Mimetype does not match stored blob. Expected: image/png, Got: image/jpeg"
+                .to_string(),
+        ),
+        (
+            json!({"cid": blob_cid, "mimeType": "image/png"}),
+            "InvalidRequest",
+            format!("Legacy blobs are not allowed ({blob_cid})"),
+        ),
+    ] {
+        let (status, body) = post_json(
+            &s.client,
+            "/xrpc/com.atproto.space.createRecord",
+            &s.author_token,
+            json!({
+                "space": s.space,
+                "repo": AUTHOR_DID,
+                "collection": COLLECTION,
+                "rkey": "3kbadblob",
+                "record": {"text": "bad blob", "embed": embed}
+            }),
+        )
+        .await;
+        assert_eq!(status, Status::BadRequest, "{body}");
+        assert_eq!(body, json!({"error": error, "message": message}));
+    }
+    let list = format!(
+        "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}",
+        s.space
+    );
+    let (_, body) = get_json(&s.client, &list, &s.author_token).await;
+    assert_eq!(body["error"], "RepoNotFound", "nothing was written: {body}");
 
     let (status, body) = post_json(
         &s.client,
@@ -3245,20 +3348,8 @@ async fn blob_upload_and_space_get_blob() {
     }
 
     // the member fetches the blob through the space credential
-    let path = format!(
-        "/xrpc/com.atproto.space.getBlob?space={}&repo={AUTHOR_DID}&cid={blob_cid}",
-        s.space
-    );
-    let mut request = s.client.get(&path);
-    for header in auth_headers(&s.client, "GET", &path, &credential) {
-        request = request.header(header);
-    }
-    let response = request.dispatch().await;
-    assert_eq!(response.status(), Status::Ok);
-    assert_eq!(
-        response.into_bytes().await.unwrap(),
-        vec![0x89u8, 0x50, 0x4E, 0x47, 1, 2, 3, 4]
-    );
+    let served = get_space_blob(&s.client, &s.space, &blob, &credential).await;
+    assert_eq!(served, (Status::Ok, image(1)));
 
     // an unreferenced blob is not served through the space
     let (status, _) = get_json(
@@ -7491,18 +7582,7 @@ async fn an_admin_can_read_a_record_from_a_taken_down_repo() {
 #[tokio::test]
 async fn a_blob_only_a_space_record_references_is_not_public() {
     let s = setup().await;
-
-    let response = s
-        .client
-        .post("/xrpc/com.atproto.repo.uploadBlob")
-        .header(ContentType::PNG)
-        .header(bearer(&s.author_token))
-        .body(vec![0x89u8, 0x50, 0x4E, 0x47, 9, 9, 9, 9])
-        .dispatch()
-        .await;
-    assert_eq!(response.status(), Status::Ok);
-    let body: Value = response.into_json().await.unwrap();
-    let blob = body["blob"].clone();
+    let blob = upload_image(&s.client, &s.author_token, image(9)).await;
     let blob_cid = blob["ref"]["$link"].as_str().unwrap().to_string();
 
     let (status, body) = post_json(

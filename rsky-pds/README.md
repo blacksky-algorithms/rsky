@@ -33,9 +33,10 @@ and a ledger naming a migration this binary does not know is refused rather
 than ignored.
 
 That last rule makes an upgrade one-way. **1.16.0 adds actor-store migrations
-`006` to `009`** — `$type`-tagged JSON space policies, per-member `read` and
-`write`, the revoked-credential table, the sequenced writer set, and removal
-markers — which 1.15.3 has never heard of. Once 1.16.0 has written to an
+`006` to `010`** — `$type`-tagged JSON space policies, per-member `read` and
+`write`, the revoked-credential table, the sequenced writer set, removal
+markers, and indexes over space blob references — which 1.15.3 has never heard
+of. Once 1.16.0 has written to an
 account's store, 1.15.3 refuses to open it:
 
 ```
@@ -94,8 +95,10 @@ DROP TABLE space_revoked;
 DROP INDEX space_writer_space_rev_idx;
 ALTER TABLE space_writer DROP COLUMN space_rev;
 ALTER TABLE space_writer DROP COLUMN removed;
+DROP INDEX space_blob_ref_record_idx;
+DROP INDEX space_blob_ref_blob_cid_idx;
 
-DELETE FROM migrations WHERE name IN ('006', '007', '008', '009');
+DELETE FROM migrations WHERE name IN ('006', '007', '008', '009', '010');
 ```
 
 Take the store back and then forward again and the allow-list, the policies

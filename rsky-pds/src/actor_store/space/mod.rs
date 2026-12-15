@@ -2,15 +2,22 @@
 //! (permissioned-data proposal: one repo per (user, space), summarized by an
 //! LtHash set digest, with a compactable operation log).
 
+use crate::actor_store::blob::{
+    query_strings, record_promotions_in, release_blobs_in, PromotedBlob,
+};
 use crate::actor_store::db::ActorDb;
 use anyhow::Result;
+use lexicon_cid::Cid;
 use rsky_common::env::env_int;
 use rsky_common::ipld::cid_for_cbor;
 use rsky_common::tid::TID;
+use rsky_repo::types::{BlobConstraint, PreparedBlobRef};
 use rsky_space::lthash::{element, LtHash};
 use rsky_space::space_id::SpaceId;
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::Value as JsonValue;
+use std::collections::BTreeSet;
+use std::str::FromStr;
 use thiserror::Error;
 
 pub mod commit;
@@ -275,57 +282,66 @@ pub fn decode_record(bytes: &[u8]) -> Result<JsonValue> {
     Ok(serde_json::to_value(rsky_repo::types::Lex::Map(record))?)
 }
 
-/// Collect the blob references in a record value as `(cid, mimeType)` pairs:
-/// typed refs (`{"$type":"blob","ref":{"$link":cid}}`) and legacy untyped
-/// refs (`{"cid":...,"mimeType":...}`).
-pub fn blob_refs_in_record(value: &JsonValue) -> Vec<(String, String)> {
-    fn walk(value: &JsonValue, out: &mut Vec<(String, String)>) {
+/// Every object in a record, at any depth, the record itself included.
+fn objects_in_record(record: &JsonValue) -> Vec<&serde_json::Map<String, JsonValue>> {
+    let mut objects = Vec::new();
+    let mut unvisited = vec![record];
+    while let Some(value) = unvisited.pop() {
         match value {
-            JsonValue::Object(map) => {
-                let typed = map.get("$type").and_then(JsonValue::as_str) == Some("blob");
-                let mime = map
-                    .get("mimeType")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("application/octet-stream");
-                if typed {
-                    if let Some(link) = map
-                        .get("ref")
-                        .and_then(|r| r.get("$link"))
-                        .and_then(JsonValue::as_str)
-                    {
-                        out.push((link.to_string(), mime.to_string()));
-                    }
-                } else if let (Some(cid), Some(mime)) = (
-                    map.get("cid").and_then(JsonValue::as_str),
-                    map.get("mimeType").and_then(JsonValue::as_str),
-                ) {
-                    out.push((cid.to_string(), mime.to_string()));
-                }
-                for child in map.values() {
-                    walk(child, out);
-                }
+            JsonValue::Object(object) => {
+                unvisited.extend(object.values());
+                objects.push(object);
             }
-            JsonValue::Array(items) => {
-                for child in items {
-                    walk(child, out);
-                }
-            }
+            JsonValue::Array(items) => unvisited.extend(items),
             _ => {}
         }
     }
-    let mut out = Vec::new();
-    walk(value, &mut out);
-    out.sort();
-    out.dedup();
-    out
+    objects
 }
 
-/// The blob CIDs referenced by a record value.
-pub fn blob_cids_in_record(value: &JsonValue) -> Vec<String> {
-    blob_refs_in_record(value)
+/// The blobs a record references:
+/// `{"$type":"blob","ref":{"$link":cid},"mimeType":...}`.
+pub fn blob_refs_in_record(record: &JsonValue) -> Vec<PreparedBlobRef> {
+    let refs: BTreeSet<(Cid, &str)> = objects_in_record(record)
         .into_iter()
-        .map(|(cid, _)| cid)
+        .filter(|object| object.get("$type").and_then(JsonValue::as_str) == Some("blob"))
+        .filter_map(|blob| {
+            let cid = blob.get("ref")?.get("$link")?.as_str()?;
+            let mime_type = blob.get("mimeType").and_then(JsonValue::as_str);
+            Some((
+                Cid::from_str(cid).ok()?,
+                mime_type.unwrap_or("application/octet-stream"),
+            ))
+        })
+        .collect();
+    refs.into_iter()
+        .map(|(cid, mime_type)| PreparedBlobRef {
+            cid,
+            mime_type: mime_type.to_string(),
+            constraints: BlobConstraint {
+                max_size: None,
+                accept: None,
+            },
+        })
         .collect()
+}
+
+/// The blob CIDs referenced by a record.
+pub fn blob_cids_in_record(record: &JsonValue) -> Vec<String> {
+    blob_refs_in_record(record)
+        .into_iter()
+        .map(|blob| blob.cid.to_string())
+        .collect()
+}
+
+/// The CID of a blob referenced in the form used before references were
+/// typed: an object of exactly `cid` and `mimeType`.
+pub fn legacy_blob_in_record(record: &JsonValue) -> Option<&str> {
+    objects_in_record(record).into_iter().find_map(|object| {
+        let cid = object.get("cid")?.as_str()?;
+        object.get("mimeType")?.as_str()?;
+        (object.len() == 2 && Cid::from_str(cid).is_ok()).then_some(cid)
+    })
 }
 
 /// Who was in a space when it was deleted: the DIDs on its member list and
@@ -345,6 +361,8 @@ pub struct SpaceStore {
     /// Where notices that must be delivered reliably are kept, when the
     /// server has one; without it they are retried in-process.
     outbox: Option<crate::notice_outbox::NoticeOutbox>,
+    /// As for [`crate::actor_store::blob::BlobReader`].
+    coexistence: bool,
 }
 
 struct PreparedSpaceWrite {
@@ -369,7 +387,13 @@ impl SpaceStore {
             did,
             db,
             outbox: None,
+            coexistence: false,
         }
+    }
+
+    pub fn with_coexistence(mut self, coexistence: bool) -> Self {
+        self.coexistence = coexistence;
+        self
     }
 
     pub fn with_outbox(mut self, outbox: Option<crate::notice_outbox::NoticeOutbox>) -> Self {
@@ -383,30 +407,22 @@ impl SpaceStore {
 
     /// Apply a batch of writes to one space's repo in a single transaction:
     /// evolve the LtHash state, upsert/delete record rows, append oplog rows
-    /// sharing one fresh rev, track blob refs, and compact the oplog beyond
-    /// `window` rows.
+    /// sharing one fresh rev, track blob refs, record the blobs `promoted` for
+    /// the writes, and compact the oplog beyond `window` rows.
     pub async fn apply_writes(
         &self,
         space: &SpaceId,
         writes: Vec<SpaceWrite>,
+        promoted: Vec<PromotedBlob>,
         window: usize,
     ) -> Result<SpaceCommitResult> {
         let prepared = prepare_writes(writes)?;
-        let space_uri = space.uri();
-        let authority = space.authority.clone();
-        let space_type = space.space_type.clone();
-        let skey = space.skey.clone();
+        let space = space.clone();
+        let coexistence = self.coexistence;
         self.db
             .tx(move |tx| {
-                apply_writes_tx(
-                    tx,
-                    &space_uri,
-                    &authority,
-                    &space_type,
-                    &skey,
-                    &prepared,
-                    window,
-                )
+                record_promotions_in(tx, &promoted, coexistence, &rsky_common::now())?;
+                apply_writes_tx(tx, &space, &prepared, window, coexistence)
             })
             .await
     }
@@ -723,8 +739,7 @@ impl SpaceStore {
     /// blob references and operation log -- in one transaction (0016 beta,
     /// §Space deletion). The repo's row stays, empty and flagged deleted, as
     /// the record of the deletion the beta has the authority keep, so reads
-    /// answer `SpaceDeleted`. The blobs' bytes are left to the blob
-    /// collector, as other unreferenced blobs are.
+    /// answer `SpaceDeleted`. Blobs that nothing else references are released.
     ///
     /// Together, because `deleteSpace` answers a retry from the tombstone
     /// alone. Were the two separate, a delete that stopped between them would
@@ -736,15 +751,15 @@ impl SpaceStore {
     pub async fn delete_space(&self, space_uri: &str) -> Result<DeletedSpace> {
         let space_uri = space_uri.to_string();
         let empty = LtHash::new().state_bytes().to_vec();
+        let coexistence = self.coexistence;
         self.db
             .tx(move |tx| {
-                let dids = |table: &str| -> Result<Vec<String>> {
-                    let mut stmt =
-                        tx.prepare(&format!("SELECT did FROM {table} WHERE space_uri = ?1"))?;
-                    let dids = stmt
-                        .query_map([&space_uri], |row| row.get(0))?
-                        .collect::<rusqlite::Result<Vec<String>>>()?;
-                    Ok(dids)
+                let dids = |table: &str| {
+                    query_strings(
+                        tx,
+                        &format!("SELECT did FROM {table} WHERE space_uri = ?1"),
+                        &[&space_uri],
+                    )
                 };
                 let deleted = DeletedSpace {
                     members: dids("space_member")?,
@@ -754,9 +769,10 @@ impl SpaceStore {
                     "UPDATE space_def SET deleted = 1 WHERE space_uri = ?1",
                     [&space_uri],
                 )?;
+                let dereferenced = dereference_space_blobs_in(tx, &space_uri)?;
+                release_blobs_in(tx, &dereferenced, coexistence, &rsky_common::now())?;
                 for table in [
                     "space_record",
-                    "space_blob_ref",
                     "space_oplog",
                     "space_member",
                     "space_writer",
@@ -1236,41 +1252,38 @@ impl SpaceStore {
     /// operation log (spec §Repo lifecycle).
     pub async fn clear_repo(&self, space: &SpaceId, keep: &[&str]) -> Result<SpaceCommitResult> {
         let rev = TID::next_str(None)?;
-        let keep: Vec<String> = keep.iter().map(|c| c.to_string()).collect();
+        let keep = serde_json::to_string(keep)?;
         let space_uri = space.uri();
         let (authority, space_type, skey) = (
             space.authority.clone(),
             space.space_type.clone(),
             space.skey.clone(),
         );
+        let coexistence = self.coexistence;
         self.db
             .tx(move |tx| {
-                let survivors: Vec<(String, String, String)> = {
-                    let mut stmt = tx.prepare(
-                        "SELECT collection, rkey, cid FROM space_record WHERE space_uri = ?1",
-                    )?;
-                    let rows = stmt
-                        .query_map(params![space_uri], |row| {
-                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                        })?
-                        .collect::<Result<Vec<_>, rusqlite::Error>>()?;
-                    drop(stmt);
-                    rows
-                };
+                let dereferenced = query_strings(
+                    tx,
+                    "DELETE FROM space_blob_ref WHERE space_uri = ?1 \
+                     AND collection NOT IN (SELECT value FROM json_each(?2)) \
+                     RETURNING blob_cid",
+                    &[&space_uri, &keep],
+                )?;
+                release_blobs_in(tx, &dereferenced, coexistence, &rsky_common::now())?;
+                tx.execute(
+                    "DELETE FROM space_record WHERE space_uri = ?1 \
+                     AND collection NOT IN (SELECT value FROM json_each(?2))",
+                    params![space_uri, keep],
+                )?;
                 let mut lthash = LtHash::new();
-                for (collection, rkey, cid) in &survivors {
-                    if keep.iter().any(|c| c == collection) {
-                        lthash.add(&element(collection, rkey, cid));
-                        continue;
-                    }
-                    tx.execute(
-                        "DELETE FROM space_record WHERE space_uri = ?1 AND collection = ?2 AND rkey = ?3",
-                        params![space_uri, collection, rkey],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM space_blob_ref WHERE space_uri = ?1 AND collection = ?2 AND rkey = ?3",
-                        params![space_uri, collection, rkey],
-                    )?;
+                let mut kept = tx.prepare(
+                    "SELECT collection, rkey, cid FROM space_record WHERE space_uri = ?1",
+                )?;
+                let mut kept = kept.query([&space_uri])?;
+                while let Some(record) = kept.next()? {
+                    let (collection, rkey, cid): (String, String, String) =
+                        (record.get(0)?, record.get(1)?, record.get(2)?);
+                    lthash.add(&element(&collection, &rkey, &cid));
                 }
                 tx.execute(
                     "DELETE FROM space_oplog WHERE space_uri = ?1",
@@ -1306,32 +1319,28 @@ impl SpaceStore {
     /// (the authority's policy and member records, republished from its
     /// configuration) is then applied as a commit of its own, in the same
     /// transaction, so a failure leaves the repo as it was (reference
-    /// `importRepo.ts`).
+    /// `importRepo.ts`). `promoted` holds the blobs promoted for `records`.
     pub async fn replace_repo(
         &self,
         space: &SpaceId,
         records: Vec<ImportedRecord>,
+        promoted: Vec<PromotedBlob>,
         published: Vec<SpaceWrite>,
         window: usize,
     ) -> Result<SpaceCommitResult> {
         let rev = TID::next_str(None)?;
         let published = prepare_writes(published)?;
-        let space_uri = space.uri();
-        let (authority, space_type, skey) = (
-            space.authority.clone(),
-            space.space_type.clone(),
-            space.skey.clone(),
-        );
+        let space = space.clone();
+        let coexistence = self.coexistence;
         self.db
             .tx(move |tx| {
+                let space_uri = space.uri();
+                let now = rsky_common::now();
                 tx.execute(
                     "DELETE FROM space_record WHERE space_uri = ?1",
                     params![space_uri],
                 )?;
-                tx.execute(
-                    "DELETE FROM space_blob_ref WHERE space_uri = ?1",
-                    params![space_uri],
-                )?;
+                let dereferenced = dereference_space_blobs_in(tx, &space_uri)?;
                 tx.execute(
                     "DELETE FROM space_oplog WHERE space_uri = ?1",
                     params![space_uri],
@@ -1359,6 +1368,8 @@ impl SpaceStore {
                     }
                     lthash.add(&element(&record.collection, &record.rkey, &record.cid));
                 }
+                record_promotions_in(tx, &promoted, coexistence, &now)?;
+                release_blobs_in(tx, &dereferenced, coexistence, &now)?;
                 let state = lthash.state_bytes().to_vec();
                 let n = tx.execute(
                     "UPDATE space_repo SET rev = ?2, lthash_state = ?3, oplog_floor_rev = NULL \
@@ -1370,19 +1381,19 @@ impl SpaceStore {
                         "INSERT INTO space_repo \
                          (space_uri, authority, space_type, skey, rev, lthash_state, oplog_floor_rev, deleted, created_at) \
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, ?7)",
-                        params![space_uri, authority, space_type, skey, rev, state, rsky_common::now()],
+                        params![
+                            space_uri,
+                            space.authority,
+                            space.space_type,
+                            space.skey,
+                            rev,
+                            state,
+                            now
+                        ],
                     )?;
                 }
                 if !published.is_empty() {
-                    return apply_writes_tx(
-                        tx,
-                        &space_uri,
-                        &authority,
-                        &space_type,
-                        &skey,
-                        &published,
-                        window,
-                    );
+                    return apply_writes_tx(tx, &space, &published, window, coexistence);
                 }
                 Ok(SpaceCommitResult {
                     rev: rev.clone(),
@@ -2125,15 +2136,24 @@ fn upsert_writer_row(
     }))
 }
 
+/// Removes a space's blob references and answers the blobs they named.
+fn dereference_space_blobs_in(tx: &Transaction, space_uri: &str) -> Result<Vec<String>> {
+    query_strings(
+        tx,
+        "DELETE FROM space_blob_ref WHERE space_uri = ?1 RETURNING blob_cid",
+        &[space_uri],
+    )
+}
+
 fn apply_writes_tx(
     tx: &Transaction,
-    space_uri: &str,
-    authority: &str,
-    space_type: &str,
-    skey: &str,
+    space: &SpaceId,
     writes: &[PreparedSpaceWrite],
     window: usize,
+    coexistence: bool,
 ) -> Result<SpaceCommitResult> {
+    let space_uri = space.uri();
+    let space_uri = space_uri.as_str();
     let existing: Option<(String, Vec<u8>, i64)> = tx
         .query_row(
             "SELECT rev, lthash_state, deleted FROM space_repo WHERE space_uri = ?1",
@@ -2153,6 +2173,8 @@ fn apply_writes_tx(
         None => (None, LtHash::new()),
     };
     let rev = TID::next_str(prev_rev.clone())?;
+    let now = rsky_common::now();
+    let mut dereferenced = Vec::new();
     let mut results = Vec::with_capacity(writes.len());
     for write in writes {
         let path = format!("{}/{}", write.collection, write.rkey);
@@ -2179,10 +2201,12 @@ fn apply_writes_tx(
         }
         if let Some(ref old_cid) = current {
             lthash.remove(&element(&write.collection, &write.rkey, old_cid));
-            tx.execute(
-                "DELETE FROM space_blob_ref WHERE space_uri = ?1 AND collection = ?2 AND rkey = ?3",
-                params![space_uri, write.collection, write.rkey],
-            )?;
+            dereferenced.extend(query_strings(
+                tx,
+                "DELETE FROM space_blob_ref \
+                 WHERE space_uri = ?1 AND collection = ?2 AND rkey = ?3 RETURNING blob_cid",
+                &[space_uri, &write.collection, &write.rkey],
+            )?);
         }
         match &write.new {
             Some((cid, bytes, blob_cids)) => {
@@ -2222,6 +2246,7 @@ fn apply_writes_tx(
             prev: current,
         });
     }
+    release_blobs_in(tx, &dereferenced, coexistence, &now)?;
     let state = lthash.state_bytes().to_vec();
     if prev_rev.is_some() {
         tx.execute(
@@ -2235,12 +2260,12 @@ fn apply_writes_tx(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, ?7)",
             params![
                 space_uri,
-                authority,
-                space_type,
-                skey,
+                space.authority,
+                space.space_type,
+                space.skey,
                 rev,
                 state,
-                rsky_common::now()
+                now
             ],
         )?;
     }

@@ -480,7 +480,7 @@ async fn a_notice_that_cannot_be_kept_is_still_sent() {
 
 /// An app that manages a space, at its own `did:web`.
 struct App {
-    server: MockServer,
+    _server: MockServer,
     did: String,
 }
 
@@ -501,7 +501,10 @@ impl App {
             .respond_with(answers)
             .mount(&server)
             .await;
-        App { server, did }
+        App {
+            _server: server,
+            did,
+        }
     }
 
     /// Creates a space the app manages, owned by `authority`, an account it

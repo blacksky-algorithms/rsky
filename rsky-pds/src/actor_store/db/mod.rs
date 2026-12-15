@@ -333,6 +333,15 @@ pub const ACTOR_DB_MIGRATIONS: &[Migration] = &[
         name: "009",
         sql: "ALTER TABLE space_writer ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;",
     },
+    // A space's blob references are looked up by record, to drop them, and by
+    // blob, to tell whether anything still uses it.
+    Migration {
+        name: "010",
+        sql: "\
+    CREATE INDEX space_blob_ref_record_idx \
+        ON space_blob_ref (space_uri, collection, rkey);\
+    CREATE INDEX space_blob_ref_blob_cid_idx ON space_blob_ref (blob_cid);",
+    },
 ];
 
 /// The first migration is the reference actor-store schema; the rest are
@@ -575,7 +584,7 @@ mod tests {
             .to_string()
     }
 
-    /// Migrations 006 to 009 are this version's; 1.15.3 knows only 001 to 005
+    /// Migrations 006 to 010 are this version's; 1.15.3 knows only 001 to 005
     /// and refuses a store whose ledger names one it does not (`reject_unknown`
     /// in the migrator). An operator who upgrades and then has to go back
     /// needs the way back written down, and needs it to be right — so the
@@ -587,7 +596,7 @@ mod tests {
             .await
             .unwrap();
 
-        // One space of each policy, and the rows only 006 to 009 can hold.
+        // One space of each policy, and the rows only 006 to 010 can hold.
         //
         // The three `stale-` spaces were made on 1.15.3 and changed on 1.16.0.
         // Migration 006 folds the legacy columns into the JSON policy and

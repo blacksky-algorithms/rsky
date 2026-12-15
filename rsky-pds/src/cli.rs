@@ -226,6 +226,10 @@ impl Maintenance {
             None => Admission::unrestricted(),
         });
         let lock_dir = LockDir::new(&cfg.service_db.lock_dir)?;
+        let account_manager = AccountManager::new(
+            crate::account_manager::db::get_migrated_db(&cfg.service_db.account_db_location)
+                .await?,
+        );
         let actor_store = ActorStore::new(
             &cfg.actor_store,
             BackgroundQueue::default(),
@@ -233,6 +237,7 @@ impl Maintenance {
         )
         .with_coexistence(cfg.service.coexistence)
         .with_admission(admission)
+        .with_account_manager(account_manager.clone())
         .with_lock_dir(lock_dir.clone());
         let sequencer = SharedSequencer {
             sequencer: RwLock::new(Sequencer::new(
@@ -252,10 +257,6 @@ impl Maintenance {
                 .await?,
             );
         let repairs = RepairStore::open(&cfg.service_db.repair_db_location).await?;
-        let account_manager = AccountManager::new(
-            crate::account_manager::db::get_migrated_db(&cfg.service_db.account_db_location)
-                .await?,
-        );
         Ok(Maintenance {
             actor_store,
             account_manager,

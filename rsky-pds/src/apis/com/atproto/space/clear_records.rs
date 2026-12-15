@@ -79,8 +79,7 @@ pub async fn space_clear_records(
         }
     }
     let commit = transactor
-        .space
-        .clear_repo(&space_id, keep)
+        .with_blob_work(transactor.space.clear_repo(&space_id, keep))
         .await
         .map_err(space_error)?;
     let own_space = transactor.space.clone();

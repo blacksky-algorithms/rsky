@@ -3,8 +3,7 @@ use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::space_update::{notify_registered_syncers, SpaceUpdate};
 use crate::apis::com::atproto::space::{
-    actor_keypair, parse_space_uri, queue_space_deleted_notifications, require_manage,
-    space_def_error,
+    parse_space_uri, queue_space_deleted_notifications, require_manage, space_def_error,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
@@ -35,10 +34,11 @@ pub async fn space_delete_space(
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
     require_manage(&credentials, &did, &space_id, ManageOp::Delete)?;
-    let reader = actor_store
-        .read(did.clone(), blobstore_factory.blobstore(did.clone()))
+    let transactor = actor_store
+        .transact(did.clone(), blobstore_factory.blobstore(did.clone()))
         .await
         .map_err(repo_not_found)?;
+    let own_space = transactor.space.clone();
     // A space that was never created is an error; one already deleted is not.
     // The tombstone exists so the authority can retry a delete whose reply it
     // lost, and `live_space_def` would refuse the retry with `SpaceDeleted` --
@@ -46,8 +46,7 @@ pub async fn space_delete_space(
     // deleted space, not for the delete that made it. Matching
     // `policy.test.ts`, "accepts a repeated delete" / "refuses a space that
     // was never created".
-    let existing = reader
-        .space
+    let existing = own_space
         .get_space_def(&space_id.uri())
         .await
         .map_err(space_def_error)?
@@ -59,7 +58,7 @@ pub async fn space_delete_space(
     if existing.deleted {
         // A delete that stopped before every syncer's notice was kept left
         // the registrations still owed one.
-        notify_registered_syncers(&reader.space, &space_id, SpaceUpdate::SpaceDeleted).await;
+        notify_registered_syncers(&own_space, &space_id, SpaceUpdate::SpaceDeleted).await;
         return Ok(());
     }
     // Everything that can fail is read before anything is deleted, and the
@@ -67,22 +66,22 @@ pub async fn space_delete_space(
     // alone, so nothing that could still fail may come after it: what follows
     // the transaction is best-effort or cannot fail.
     let now = rsky_common::now();
-    let mut endpoints = reader
-        .space
+    let mut endpoints = own_space
         .host_notify_endpoints(&space_id.uri(), &now)
         .await
         .map_err(space_def_error)?;
-    let keypair = actor_keypair(actor_store, &did).await?;
+    let keypair = transactor.keypair;
     // The tombstone, and the authority's own repo with its records
     // (§Space deletion); members keep theirs. It answers who was in the
     // space at that moment, for the clean-up below.
-    let deleted = reader
-        .space
-        .delete_space(&space_id.uri())
+    let deleted = transactor
+        .with_blob_work(own_space.delete_space(&space_id.uri()))
         .await
         .map_err(space_def_error)?;
+    // The transactor holds the account's write lock.
+    drop(transactor);
     // Every syncer registered through authorizeSpaceSync, lapsed or not.
-    notify_registered_syncers(&reader.space, &space_id, SpaceUpdate::SpaceDeleted).await;
+    notify_registered_syncers(&own_space, &space_id, SpaceUpdate::SpaceDeleted).await;
 
     // A local writer's repo stops telling the space's syncers of its writes;
     // its records stay the writer's.
@@ -125,11 +124,7 @@ pub async fn space_delete_space(
     // The registrations end with the space. `endpoints` above already holds
     // the syncers the deletion notice goes to, so clearing them here does not
     // keep it from them; best-effort, since the space is already deleted.
-    if let Err(error) = reader
-        .space
-        .clear_notify_registrations(&space_id.uri())
-        .await
-    {
+    if let Err(error) = own_space.clear_notify_registrations(&space_id.uri()).await {
         tracing::warn!(%error, space = %space_id.uri(), "failed to clear notify registrations");
     }
     endpoints.sort_by(|a, b| a.endpoint.cmp(&b.endpoint));

@@ -118,13 +118,10 @@ pub async fn drain_did(
         publish_pending(actor_store, sequencer, account_manager, did, None).await?;
         if actor_store.exists(did).await? {
             let db = actor_store.write_db(did).await?;
-            let blob = BlobReader::new(
-                blobstore,
-                db.clone(),
-                actor_store.background_queue.clone(),
-                actor_store.coexistence,
-            );
-            blob.run_blob_work().await?;
+            let blob = BlobReader::new(blobstore, db.clone(), actor_store.coexistence);
+            for id in blob.pending_blob_work().await? {
+                blob.run_blob_work(id).await?;
+            }
             settle_pending_work(&actor_store.lifecycle, &db, &blob, did, true).await?;
         }
     }

@@ -151,7 +151,6 @@ pub async fn publish_pending(
     let blob = BlobReader::new(
         crate::actor_store::blobstore::unavailable(),
         db.clone(),
-        actor_store.background_queue.clone(),
         actor_store.coexistence,
     );
     settle_pending_work(&actor_store.lifecycle, &db, &blob, did, root_current).await?;
@@ -227,12 +226,15 @@ pub async fn resume_pending_work(
 mod tests {
     use super::*;
     use crate::actor_store::blobstore::{BlobStore, MemoryBlobStore};
+    use crate::actor_store::space::SpaceWrite;
     use crate::actor_store::ActorStore;
     use crate::background::BackgroundQueue;
     use crate::config::ActorStoreConfig;
     use crate::crawlers::Crawlers;
     use crate::sequencer::{RequestSeqRangeOpts, Sequencer};
+    use rsky_lexicon::blob_refs::BlobRef;
     use rsky_repo::types::{PreparedCreateOrUpdate, PreparedWrite, WriteOpAction};
+    use rsky_space::space_id::SpaceId;
     use secp256k1::{Keypair, Secp256k1, SecretKey};
     use std::sync::Arc;
 
@@ -244,6 +246,22 @@ mod tests {
         sequencer: SharedSequencer,
         account_manager: AccountManager,
         blobstore: Arc<MemoryBlobStore>,
+    }
+
+    fn store_in(
+        dir: &tempfile::TempDir,
+        lifecycle: LifecycleStore,
+        account_manager: &AccountManager,
+    ) -> ActorStore {
+        ActorStore::new(
+            &ActorStoreConfig {
+                directory: dir.path().join("actors").to_str().unwrap().to_owned(),
+                cache_size: 10,
+            },
+            BackgroundQueue::default(),
+            lifecycle,
+        )
+        .with_account_manager(account_manager.clone())
     }
 
     async fn world() -> World {
@@ -262,24 +280,17 @@ mod tests {
                 None,
             )),
         };
-        let actor_store = ActorStore::new(
-            &ActorStoreConfig {
-                directory: dir.path().join("actors").to_str().unwrap().to_owned(),
-                cache_size: 10,
-            },
-            BackgroundQueue::default(),
-            lifecycle,
-        );
-        let keypair = Keypair::from_secret_key(
-            &Secp256k1::new(),
-            &SecretKey::from_slice(&[9u8; 32]).unwrap(),
-        );
-        actor_store.create(DID, &keypair).await.unwrap();
         let account_manager = AccountManager::new(
             crate::account_manager::db::get_migrated_db(dir.path().join("account.sqlite"))
                 .await
                 .unwrap(),
         );
+        let actor_store = store_in(&dir, lifecycle, &account_manager);
+        let keypair = Keypair::from_secret_key(
+            &Secp256k1::new(),
+            &SecretKey::from_slice(&[9u8; 32]).unwrap(),
+        );
+        actor_store.create(DID, &keypair).await.unwrap();
         World {
             _dir: dir,
             actor_store,
@@ -543,6 +554,80 @@ mod tests {
             .is_empty());
     }
 
+    /// A change in a space may leave a photo to delete. The actor is marked
+    /// until that is done, so a process that stops first leaves it to the next.
+    #[tokio::test]
+    async fn the_next_process_finishes_the_blob_work_of_a_space_write() {
+        let world = world().await;
+        init_repo(&world).await;
+        publish_pending(
+            &world.actor_store,
+            &world.sequencer,
+            &world.account_manager,
+            DID,
+            None,
+        )
+        .await
+        .unwrap();
+        let lifecycle = &world.actor_store.lifecycle;
+        let space = SpaceId::new(DID, "com.example.forum", "self");
+        let post_a_photo = |photo: &BlobRef| SpaceWrite::Create {
+            collection: "com.example.post".to_owned(),
+            rkey: "a".to_owned(),
+            value: serde_json::json!({
+                "$type": "blob",
+                "ref": {"$link": photo.get_cid().unwrap().to_string()},
+                "mimeType": photo.get_mime_type(),
+            }),
+        };
+        let deletion = SpaceWrite::Delete {
+            collection: "com.example.post".to_owned(),
+            rkey: "a".to_owned(),
+            swap_cid: None,
+        };
+        for stopped in [false, true] {
+            if stopped {
+                world.actor_store.background_queue.destroy().await;
+            }
+            let store = world
+                .actor_store
+                .transact(DID.to_owned(), world.blobstore.clone());
+            let actor = store.await.unwrap();
+            let uploaded = actor
+                .blob
+                .upload_blob_and_get_metadata("text/plain".to_owned(), b"a photo".to_vec())
+                .await
+                .unwrap();
+            let photo = actor.blob.track_untethered_blob(uploaded).await.unwrap();
+            let created = vec![post_a_photo(&photo)];
+            actor.write_to_space(&space, created, 100).await.unwrap();
+            assert!(lifecycle.pending_work().await.unwrap().is_empty());
+            let deleted = vec![deletion.clone()];
+            actor.write_to_space(&space, deleted, 100).await.unwrap();
+            assert_eq!(lifecycle.pending_work().await.unwrap(), [DID]);
+            drop(actor);
+            world.actor_store.background_queue.process_all().await;
+            let cid = photo.get_cid().unwrap();
+            assert_eq!(world.blobstore.has_stored(cid).await.unwrap(), stopped);
+            assert_eq!(
+                lifecycle.pending_work().await.unwrap().len(),
+                stopped as usize
+            );
+        }
+
+        let next = store_in(&world._dir, lifecycle.clone(), &world.account_manager);
+        let blobstore = world.blobstore.clone();
+        let resumed = resume_pending_work(&next, &world.sequencer, &world.account_manager, |_| {
+            blobstore.clone()
+        })
+        .await
+        .unwrap();
+        assert_eq!(resumed, [DID]);
+        next.background_queue.process_all().await;
+        assert!(world.blobstore.stored_cids().is_empty());
+        assert!(lifecycle.pending_work().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn an_absent_actor_is_left_to_its_writer() {
         let world = world().await;
@@ -550,21 +635,9 @@ mod tests {
         let allowlist = world._dir.path().join("write-allowlist.toml");
         std::fs::write(&allowlist, "version = 1\ndefault = \"absent\"\n").unwrap();
         let admission = Arc::new(crate::admission::Admission::from_file(&allowlist).unwrap());
-        let restricted = ActorStore::new(
-            &ActorStoreConfig {
-                directory: world
-                    ._dir
-                    .path()
-                    .join("actors")
-                    .to_str()
-                    .unwrap()
-                    .to_owned(),
-                cache_size: 10,
-            },
-            BackgroundQueue::default(),
-            world.actor_store.lifecycle.clone(),
-        )
-        .with_admission(admission);
+        let lifecycle = world.actor_store.lifecycle.clone();
+        let restricted =
+            store_in(&world._dir, lifecycle, &world.account_manager).with_admission(admission);
         let refused = publish_pending(
             &restricted,
             &world.sequencer,

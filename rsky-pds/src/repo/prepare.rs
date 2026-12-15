@@ -1,5 +1,4 @@
 use crate::lexicon::LEXICONS;
-use anyhow::bail;
 use lazy_static::lazy_static;
 use lexicon_cid::Cid;
 use rsky_common::ipld::cid_for_cbor;
@@ -69,7 +68,11 @@ pub fn blobs_for_write(record: RepoRecord, validate: bool) -> anyhow::Result<Vec
     if validate {
         for r#ref in refs.clone() {
             if matches!(r#ref.r#ref.original, JsonBlobRef::Untyped(_)) {
-                bail!("Legacy blob ref at `{}`", r#ref.path.join("/"))
+                return Err(InvalidRecord(format!(
+                    "Legacy blob ref at `{}`",
+                    r#ref.path.join("/")
+                ))
+                .into());
             }
         }
     }
