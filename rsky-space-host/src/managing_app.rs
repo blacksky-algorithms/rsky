@@ -120,6 +120,22 @@ pub trait ManagingAppClient: Send + Sync {
         access: Access,
         client_id: Option<&str>,
     ) -> Result<bool>;
+
+    /// Ask about a request that names no user: a read with no delegation
+    /// token. The authority passes the account "when it has" one (proposal
+    /// §Managed space), and `checkAccess` requires only `space`, so an app
+    /// may open a space to anyone.
+    ///
+    /// Only an app that can be asked without a user is asked. The default
+    /// answers no.
+    async fn check_anonymous_access(
+        &self,
+        _space: &str,
+        _access: Access,
+        _client_id: Option<&str>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Split a service identifier into its DID and, when it has one, its
@@ -237,7 +253,7 @@ impl HttpManagingApp {
         endpoint: &str,
         method: CheckMethod,
         space: &str,
-        user_did: &str,
+        user_did: Option<&str>,
         access: Access,
         client_id: Option<&str>,
     ) -> Result<Option<bool>> {
@@ -261,18 +277,26 @@ impl HttpManagingApp {
             Err(_) => space.to_string(),
         };
         let mut query: Vec<(&str, &str)> = match method {
-            // `user` is the alpha's name for the user. `did`, the name rsky
-            // sent before, rides beside it for managing apps built to that.
-            CheckMethod::CheckUserAccess => vec![
-                ("space", space),
-                ("user", user_did),
-                ("did", user_did),
-                ("access", access_str),
-            ],
+            CheckMethod::CheckUserAccess => vec![("space", space), ("access", access_str)],
             // One call answers both kinds of access.
-            CheckMethod::CheckAccess => vec![("space", &space_ref), ("repo", user_did)],
-            CheckMethod::LegacySimplespace => vec![("space", space), ("did", user_did)],
+            CheckMethod::CheckAccess => vec![("space", &space_ref)],
+            CheckMethod::LegacySimplespace => vec![("space", space)],
         };
+        // The account asked about. Only `checkAccess` is ever asked without
+        // one: `repo` is optional there and required by the older two.
+        if let Some(user_did) = user_did {
+            match method {
+                // `user` is the alpha's name for the user. `did`, the name
+                // rsky sent before, rides beside it for managing apps built
+                // to that.
+                CheckMethod::CheckUserAccess => {
+                    query.push(("user", user_did));
+                    query.push(("did", user_did));
+                }
+                CheckMethod::CheckAccess => query.push(("repo", user_did)),
+                CheckMethod::LegacySimplespace => query.push(("did", user_did)),
+            }
+        }
         if let Some(client_id) = client_id {
             query.push(("clientId", client_id));
         }
@@ -304,7 +328,7 @@ impl HttpManagingApp {
                 let output: CheckUserAccessOutput = serde_json::from_slice(&body)
                     .map_err(|e| HostError::ManagingApp(e.to_string()))?;
                 if output.decision() == Some(false) {
-                    tracing::debug!(space, user_did, reason = ?output.reason, "managing app denied access");
+                    tracing::debug!(space, ?user_did, reason = ?output.reason, "managing app denied access");
                 }
                 output.decision()
             }
@@ -348,7 +372,7 @@ impl ManagingAppClient for HttpManagingApp {
         );
         for method in order {
             match self
-                .ask(&endpoint, method, space, user_did, access, client_id)
+                .ask(&endpoint, method, space, Some(user_did), access, client_id)
                 .await
             {
                 Ok(None) => {
@@ -367,6 +391,28 @@ impl ManagingAppClient for HttpManagingApp {
             "{endpoint} serves no access-check method"
         )))
     }
+
+    async fn check_anonymous_access(
+        &self,
+        space: &str,
+        access: Access,
+        client_id: Option<&str>,
+    ) -> Result<bool> {
+        let endpoint = self.endpoint().await?;
+        // An app that does not serve `checkAccess` cannot be asked about
+        // nobody, and the methods it does serve are not tried in its place.
+        let decision = self
+            .ask(
+                &endpoint,
+                CheckMethod::CheckAccess,
+                space,
+                None,
+                access,
+                client_id,
+            )
+            .await?;
+        Ok(decision.unwrap_or(false))
+    }
 }
 
 #[cfg(test)]
@@ -376,7 +422,7 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
     use rsky_identity::types::{DidDocument, Service};
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const SPACE: &str = "at://did:plc:auth/space/community.blacksky.feed/main";
@@ -712,6 +758,88 @@ mod tests {
             .await
             .unwrap());
         assert_eq!(lxms(&server).await, [CHECK_ACCESS_LXM, CHECK_ACCESS_LXM]);
+    }
+
+    /// A request that names no user -- a read with no delegation token -- is
+    /// put to `checkAccess` with no `repo`, and the app's answer decides. The
+    /// reference asks the same way, and an app may open a space to anyone.
+    #[tokio::test]
+    async fn check_access_is_asked_about_nobody_with_no_repo() {
+        let server = MockServer::start().await;
+        Mock::given(path(format!("/xrpc/{CHECK_ACCESS_LXM}")))
+            .and(query_param(
+                "space",
+                "at:space/did:plc:auth/community.blacksky.feed/main",
+            ))
+            .and(query_param_is_missing("repo"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"read": true, "write": false})),
+            )
+            .mount(&server)
+            .await;
+        let app = client(&server.uri(), DEFAULT_TIMEOUT);
+        assert!(app
+            .check_anonymous_access(SPACE, Access::Read, None)
+            .await
+            .unwrap());
+        assert!(!app
+            .check_anonymous_access(SPACE, Access::Write, None)
+            .await
+            .unwrap());
+        assert_eq!(lxms(&server).await, [CHECK_ACCESS_LXM, CHECK_ACCESS_LXM]);
+    }
+
+    /// An app that does not serve `checkAccess` cannot be asked about nobody:
+    /// the two older methods require a user. The answer is no, and neither of
+    /// them is tried in its place.
+    #[tokio::test]
+    async fn an_app_without_check_access_is_not_asked_about_nobody() {
+        let server = MockServer::start().await;
+        Mock::given(path(format!("/xrpc/{CHECK_ACCESS_LXM}")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"authorized": true, "allowed": true})),
+            )
+            .mount(&server)
+            .await;
+        let app = client(&server.uri(), DEFAULT_TIMEOUT);
+        assert!(!app
+            .check_anonymous_access(SPACE, Access::Read, None)
+            .await
+            .unwrap());
+        assert_eq!(lxms(&server).await, [CHECK_ACCESS_LXM]);
+    }
+
+    /// The trait's default: a client that has no way to ask about nobody
+    /// answers no.
+    #[tokio::test]
+    async fn a_client_that_cannot_ask_about_nobody_answers_no() {
+        struct UsersOnly;
+        #[async_trait]
+        impl ManagingAppClient for UsersOnly {
+            async fn check_user_access(
+                &self,
+                _: &str,
+                _: &str,
+                _: Access,
+                _: Option<&str>,
+            ) -> Result<bool> {
+                Ok(true)
+            }
+        }
+        assert!(UsersOnly
+            .check_user_access(SPACE, "did:plc:member", Access::Read, None)
+            .await
+            .unwrap());
+        assert!(!UsersOnly
+            .check_anonymous_access(SPACE, Access::Read, None)
+            .await
+            .unwrap());
     }
 
     /// An app on the alpha's `checkUserAccess`: `checkAccess` is not

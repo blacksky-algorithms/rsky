@@ -83,14 +83,21 @@ impl Policy {
                     Access::Write => member.write,
                 })
             }
-            Policy::Managedspace { client, .. } => {
-                let Some(did) = user_did else {
-                    return Ok(false);
-                };
-                client
-                    .check_user_access(space_uri, did, access, attested_client_id)
-                    .await
-            }
+            // The app is asked whether or not the request names a user: it
+            // is passed the account "when it has" one (proposal §Managed
+            // space), and may open the space to anyone.
+            Policy::Managedspace { client, .. } => match user_did {
+                Some(did) => {
+                    client
+                        .check_user_access(space_uri, did, access, attested_client_id)
+                        .await
+                }
+                None => {
+                    client
+                        .check_anonymous_access(space_uri, access, attested_client_id)
+                        .await
+                }
+            },
         }
     }
 
@@ -185,6 +192,22 @@ mod tests {
             self.seen.lock().unwrap().push((
                 space.to_string(),
                 user_did.to_string(),
+                access,
+                client_id.map(str::to_string),
+            ));
+            Ok(self.allow)
+        }
+
+        /// Recorded with an empty user, which no real request carries.
+        async fn check_anonymous_access(
+            &self,
+            space: &str,
+            access: Access,
+            client_id: Option<&str>,
+        ) -> Result<bool> {
+            self.seen.lock().unwrap().push((
+                space.to_string(),
+                String::new(),
                 access,
                 client_id.map(str::to_string),
             ));
@@ -404,33 +427,42 @@ mod tests {
         assert!(unrestricted.permits_client(None));
     }
 
-    /// A managed space is not asked about a request carrying no token.
+    /// A managed space asks its app about a request carrying no token.
     ///
     /// `authorizes` takes `user_did: Option<&str>` because a read may arrive
-    /// with no delegation token at all. Every other policy can answer that
-    /// from its own state; a managed one would have to ask its app about a
-    /// user it cannot name, so it answers no without making the call. The
-    /// call not being made is the half worth asserting -- an app asked about
-    /// `None` could answer anything.
+    /// with no delegation token at all. The proposal has the authority pass
+    /// the account "when it has" one, `checkAccess` requires only `space`,
+    /// and the reference asks with `repo` absent -- so an app that opens a
+    /// space to anyone gets its readers a credential. The app decides either
+    /// way, and it is told that no user was named.
     #[tokio::test]
-    async fn a_managed_space_refuses_a_tokenless_request_without_asking() {
-        let app = Arc::new(RecordingApp {
-            allow: true,
-            seen: std::sync::Mutex::new(vec![]),
-        });
-        let policy = Policy::Managedspace {
-            service_id: "did:web:app.example#managing_app".to_string(),
-            publish_policy: false,
-            client: app.clone(),
-        };
-        assert!(!policy
-            .authorizes(SPACE, None, Access::Read, None)
-            .await
-            .expect("a tokenless request is answered, not an error"));
-        assert!(
-            app.seen.lock().unwrap().is_empty(),
-            "the managing app was asked about a user with no did"
-        );
+    async fn a_managed_space_asks_its_app_about_a_tokenless_request() {
+        for allow in [true, false] {
+            let app = Arc::new(RecordingApp {
+                allow,
+                seen: std::sync::Mutex::new(vec![]),
+            });
+            let policy = Policy::Managedspace {
+                service_id: "did:web:app.example#managing_app".to_string(),
+                publish_policy: false,
+                client: app.clone(),
+            };
+            let answer = policy
+                .authorizes(SPACE, None, Access::Read, Some("https://app.example"))
+                .await
+                .expect("a tokenless request is answered, not an error");
+            assert_eq!(answer, allow, "the app's answer decides");
+            assert_eq!(
+                *app.seen.lock().unwrap(),
+                vec![(
+                    SPACE.to_string(),
+                    String::new(),
+                    Access::Read,
+                    Some("https://app.example".to_string())
+                )],
+                "the app was asked once, about nobody"
+            );
+        }
     }
 
     #[tokio::test]
