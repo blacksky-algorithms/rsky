@@ -96,11 +96,8 @@ pub fn verify(
     if now >= claims.exp {
         return Err(HostError::Delegation("service jwt expired".into()));
     }
-    // lxm is optional in the wild; when present it must bind to this method.
-    if let Some(lxm) = &claims.lxm {
-        if lxm != expected_lxm {
-            return Err(HostError::Delegation("service jwt lxm mismatch".into()));
-        }
+    if claims.lxm.as_deref() != Some(expected_lxm) {
+        return Err(HostError::Delegation("service jwt lxm mismatch".into()));
     }
     let signing_input = format!("{}.{}", parts[0], parts[1]);
     let digest = sha2::Sha256::digest(signing_input.as_bytes());
@@ -217,9 +214,10 @@ mod tests {
         assert!(claims("e30.e30.e30").is_err());
     }
 
+    /// A token that names no method is bound to none. A delegation token is
+    /// one: the same signer and audience, and no `lxm`.
     #[test]
-    fn missing_lxm_is_accepted() {
-        // Some issuers omit lxm; the binding is only enforced when present.
+    fn missing_lxm_is_refused() {
         let signer = test_signer();
         let header = ServiceJwtHeader {
             typ: "JWT".to_string(),
@@ -238,7 +236,9 @@ mod tests {
         let input = format!("{h}.{c}");
         let sig = signer.sign(input.as_bytes()).unwrap();
         let jwt = format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig));
-        let got = verify(&jwt, &["did:plc:authority"], LXM, signer.did_key(), 1000).unwrap();
-        assert!(got.lxm.is_none());
+        assert!(matches!(
+            verify(&jwt, &["did:plc:authority"], LXM, signer.did_key(), 1000),
+            Err(HostError::Delegation(m)) if m.contains("lxm")
+        ));
     }
 }
