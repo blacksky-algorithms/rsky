@@ -44,6 +44,13 @@ pub const ATTESTATION_TYP: &str = "atproto-client-attestation+jwt";
 pub const DELEGATION_TTL_SECS: u64 = 60;
 pub const CREDENTIAL_TTL_SECS: u64 = 600;
 
+/// The longest a credential may live (proposal §Space credential), and the
+/// longest a delegation token or client attestation may: both are exchanged
+/// for one, and the proposal has them short-lived without naming a bound.
+pub const CREDENTIAL_MAX_AGE_SECS: u64 = 3600;
+/// The alpha's credentials, bound by `cnf.jkt`, lived two hours.
+const ALPHA_CREDENTIAL_MAX_AGE_SECS: u64 = 7200;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwtHeader {
     pub typ: String,
@@ -185,7 +192,7 @@ pub fn verify_signature(decoded: &DecodedJwt, did_key: &str) -> Result<()> {
 /// - `typ` is the delegation type
 /// - `sub` matches the requested space URI
 /// - `aud` matches `{authority}#atproto_pds`
-/// - not expired
+/// - not expired, and short-lived
 /// - signature verifies against the user's `did:key`
 ///
 /// Returns the user DID (`iss`) on success.
@@ -212,6 +219,9 @@ pub fn verify_delegation_token(
     }
     if now.saturating_sub(CLOCK_SKEW_SEC) >= decoded.claims.exp {
         return Err(SpaceError::Expired);
+    }
+    if decoded.claims.exp > now + CREDENTIAL_MAX_AGE_SECS {
+        return Err(SpaceError::InvalidClaim("not short-lived".into()));
     }
     verify_signature(&decoded, user_signing_key)?;
     Ok(decoded.claims.iss)
@@ -289,6 +299,16 @@ pub fn verify_space_credential_binding(
             ))
         }
     };
+    let max_age = match binding.kid {
+        Some(_) => CREDENTIAL_MAX_AGE_SECS,
+        None => ALPHA_CREDENTIAL_MAX_AGE_SECS,
+    };
+    let SpaceClaims { iat, exp, .. } = decoded.claims;
+    if exp <= iat || exp - iat > max_age {
+        return Err(SpaceError::InvalidClaim(
+            "invalid credential lifetime".into(),
+        ));
+    }
     verify_signature(&decoded, authority_space_key)?;
     Ok(binding)
 }
@@ -615,6 +635,49 @@ mod tests {
         assert!(Confirmation::kid(&did_key).is_err());
     }
 
+    /// A credential lives an hour at most, or two when it is the alpha's, and
+    /// one that expires before it was issued has no lifetime at all.
+    #[test]
+    fn a_credential_lifetime_is_bounded() {
+        let space = "at://did:plc:authority/space/community.blacksky.feed/main";
+        let kid = Confirmation {
+            jkt: String::new(),
+            kid: Some("did:key:unread".to_string()),
+        };
+        let verdict = |cnf: &Confirmation, iat: u64, exp: u64| {
+            let header = JwtHeader {
+                typ: CREDENTIAL_TYP.to_string(),
+                alg: "ES256K".to_string(),
+                kid: Some("#atproto".to_string()),
+            };
+            let claims = SpaceClaims {
+                iss: "did:plc:authority".to_string(),
+                sub: space.to_string(),
+                aud: None,
+                iat,
+                exp,
+                jti: "lifetime".to_string(),
+                cnf: Some(cnf.clone()),
+            };
+            let jwt = encode(&header, &claims, |_| Ok(vec![0u8; 64])).unwrap();
+            let refusal = verify_space_credential_binding(
+                &jwt,
+                space,
+                "did:plc:authority",
+                "did:key:x",
+                10_000,
+            )
+            .unwrap_err();
+            refusal.to_string().contains("lifetime")
+        };
+        let jkt = Confirmation::jkt("test-jkt");
+        for (cnf, max_age) in [(&kid, 3600), (&jkt, 7200)] {
+            assert!(!verdict(cnf, 10_000, 10_000 + max_age), "{cnf:?} at most");
+            assert!(verdict(cnf, 10_000, 10_001 + max_age), "{cnf:?} past it");
+            assert!(verdict(cnf, 10_003, 10_002), "{cnf:?} expires before iat");
+        }
+    }
+
     #[test]
     fn malformed_jwt_rejected() {
         assert!(matches!(decode("not.a"), Err(SpaceError::MalformedJwt(_))));
@@ -738,6 +801,16 @@ mod tests {
         assert!(matches!(
             verify_delegation_token(&jwt, space, "did:plc:authority", "did:key:whatever", 2000),
             Err(SpaceError::Expired)
+        ));
+        // One good for longer than any credential it could be exchanged for.
+        let long_lived = SpaceClaims {
+            exp: 1000 + CREDENTIAL_MAX_AGE_SECS + 1,
+            ..claims.clone()
+        };
+        let long_lived = encode(&header, &long_lived, |_| Ok(vec![0u8; 64])).unwrap();
+        assert!(matches!(
+            verify_delegation_token(&long_lived, space, "did:plc:authority", "did:key:x", 1000),
+            Err(SpaceError::InvalidClaim(m)) if m.contains("short-lived")
         ));
         // Wrong space is caught.
         assert!(matches!(
