@@ -21,6 +21,8 @@ pub enum ErrorDisposition {
     WriterEmpty,
     /// Inbound notification/confirm request failed validation; reject without parking the space.
     InvalidInboundRequest,
+    /// Store ownership moved to another holder; stop all work for the space without retrying.
+    Abort,
 }
 
 #[derive(Debug, Error)]
@@ -109,6 +111,9 @@ pub enum DaemonError {
 
     #[error("pagination limit exceeded: {0}")]
     PaginationLimit(String),
+
+    #[error("store lease lost: {0}")]
+    LeaseLost(String),
 }
 
 impl DaemonError {
@@ -117,6 +122,7 @@ impl DaemonError {
     pub fn disposition(&self) -> ErrorDisposition {
         match self {
             Self::SpaceDeleted => ErrorDisposition::SpaceDeleted,
+            Self::LeaseLost(_) => ErrorDisposition::Abort,
             Self::InvalidNotifyToken | Self::SpaceMismatch { .. } => {
                 ErrorDisposition::InvalidInboundRequest
             }
@@ -217,6 +223,10 @@ mod tests {
         assert_eq!(
             DaemonError::SpaceDeleted.disposition(),
             ErrorDisposition::SpaceDeleted
+        );
+        assert_eq!(
+            DaemonError::LeaseLost("fenced".into()).disposition(),
+            ErrorDisposition::Abort
         );
         for err in [
             DaemonError::InvalidNotifyToken,

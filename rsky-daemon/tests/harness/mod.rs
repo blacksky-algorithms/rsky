@@ -1,5 +1,10 @@
-#![allow(dead_code)]
+//! Programmable in-process 0016-beta space host / repo host mock for tests.
 
+use crate::{
+    Clock, DaemonError, Did, IdentityResolver, InMemoryStore, NoopAuthProvider, NoopMetrics,
+    NotifyConfig, NotifyToken, ResolvedIdentity, SpaceId, SpaceSyncer, SpaceSyncerConfig,
+    SyncerResources,
+};
 use async_trait::async_trait;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -8,11 +13,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
-use rsky_daemon::{
-    Clock, DaemonError, Did, IdentityResolver, InMemoryStore, NoopAuthProvider, NoopMetrics,
-    NotifyConfig, NotifyToken, ResolvedIdentity, SpaceId, SpaceSyncer, SpaceSyncerConfig,
-    SyncerResources,
-};
 use rsky_identity::safe_fetch::{NetworkPolicy, SafeClient};
 use rsky_lexicon::com::atproto::space::{
     AuthorizeSpaceSyncInput, AuthorizeSpaceSyncOutput, ConfirmRegistrationInput,
@@ -64,6 +64,7 @@ impl Clock for MockClock {
     }
 }
 
+#[derive(Default)]
 pub struct MockIdentityResolver {
     cached: RwLock<HashMap<String, ResolvedIdentity>>,
     live: RwLock<HashMap<String, ResolvedIdentity>>,
@@ -73,12 +74,7 @@ pub struct MockIdentityResolver {
 
 impl MockIdentityResolver {
     pub fn new() -> Self {
-        Self {
-            cached: RwLock::new(HashMap::new()),
-            live: RwLock::new(HashMap::new()),
-            outage: AtomicBool::new(false),
-            refresh_count: AtomicUsize::new(0),
-        }
+        Self::default()
     }
 
     pub fn register(
@@ -874,6 +870,7 @@ pub fn build_syncer(
         safe_http: SafeClient::new(policy, Duration::from_secs(5)).unwrap(),
         resolver,
         metrics: Arc::new(NoopMetrics),
+        max_blob_bytes: crate::DEFAULT_MAX_BLOB_BYTES,
     };
     let syncer = SpaceSyncer::new(cfg, store.clone(), Arc::new(NoopAuthProvider), resources);
     (syncer, store)
@@ -887,7 +884,7 @@ pub async fn start_confirm_server(space: SpaceId, token: NotifyToken) -> NotifyC
             post(
                 |State(st): State<Arc<(SpaceId, NotifyToken)>>,
                  Json(input): Json<ConfirmRegistrationInput>| async move {
-                    match rsky_daemon::confirm_registration(&st.0, &st.1, &input) {
+                    match crate::confirm_registration(&st.0, &st.1, &input) {
                         Ok(out) => (StatusCode::OK, Json(out)).into_response(),
                         Err(e) => {
                             xrpc_error(StatusCode::BAD_REQUEST, "InvalidRequest", &e.to_string())

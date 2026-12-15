@@ -115,7 +115,9 @@ impl<S: SpaceStore> SpaceSyncer<S> {
                             }
                         }
                         Err(err) => match err.disposition() {
-                            ErrorDisposition::SpaceDeleted => return Err(err),
+                            ErrorDisposition::SpaceDeleted | ErrorDisposition::Abort => {
+                                return Err(err)
+                            }
                             ErrorDisposition::WriterUnavailable => {
                                 let status = match err {
                                     DaemonError::RepoTakendown => WriterStatus::Takendown,
@@ -235,6 +237,7 @@ mod tests {
             .unwrap(),
             resolver: Arc::new(StaticResolver { url, kem }),
             metrics: Arc::new(NoopMetrics),
+            max_blob_bytes: crate::sync::DEFAULT_MAX_BLOB_BYTES,
         };
 
         // 1. authorizeSpaceSync fails with non-SpaceDeleted error -> propagates.

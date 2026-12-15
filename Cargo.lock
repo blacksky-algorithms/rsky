@@ -8250,6 +8250,7 @@ dependencies = [
  "reqwest 0.12.23",
  "rsky-common",
  "rsky-crypto",
+ "rsky-daemon",
  "rsky-identity",
  "rsky-lexicon",
  "rsky-space",

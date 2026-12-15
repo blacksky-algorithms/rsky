@@ -245,6 +245,7 @@ pub async fn run_live_conformance(
         safe_http: SafeClient::new(NetworkPolicy::PERMISSIVE, Duration::from_secs(10)).unwrap(),
         resolver: Arc::new(PlcIdentityResolver::new(plc_url.to_string())),
         metrics: Arc::new(NoopMetrics),
+        max_blob_bytes: rsky_daemon::DEFAULT_MAX_BLOB_BYTES,
     };
     let syncer = SpaceSyncer::new(
         SpaceSyncerConfig::new(space.clone()),

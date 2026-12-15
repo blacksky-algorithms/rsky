@@ -22,6 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 pub use notify::confirm_registration;
 
+/// Default cap on a single `getBlob` response body.
+pub const DEFAULT_MAX_BLOB_BYTES: usize = 20 * 1024 * 1024;
+
 /// Shared cross-space resource governance passed into every [`SpaceSyncer`] by
 /// a multi-space host.
 #[derive(Clone)]
@@ -31,6 +34,7 @@ pub struct SyncerResources {
     pub safe_http: SafeClient,
     pub resolver: Arc<dyn IdentityResolver>,
     pub metrics: Arc<dyn SyncMetrics>,
+    pub max_blob_bytes: usize,
 }
 
 /// Summary returned by a single [`SpaceSyncer::sweep`] pass.
@@ -254,7 +258,14 @@ impl<S: SpaceStore> SpaceSyncer<S> {
         let id = self.resources.resolver.resolve(repo, false).await?;
         let client = HttpRepoHost::new(&self.resources.safe_http);
         client
-            .get_blob(&id.pds_url, &self.config.space, repo, cid, &cred)
+            .get_blob(
+                &id.pds_url,
+                &self.config.space,
+                repo,
+                cid,
+                &cred,
+                self.resources.max_blob_bytes,
+            )
             .await
     }
 
@@ -320,6 +331,7 @@ mod tests {
             safe_http: SafeClient::new(NetworkPolicy::PERMISSIVE, Duration::from_secs(5)).unwrap(),
             resolver: Arc::new(DummyResolver),
             metrics: Arc::new(NoopMetrics),
+            max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
         };
         let syncer_no_notify = SpaceSyncer::new(
             cfg_no_notify,
@@ -442,6 +454,7 @@ mod tests {
             .unwrap(),
             resolver: Arc::new(UrlResolver(Url::parse(&server.uri()).unwrap())),
             metrics: Arc::new(NoopMetrics),
+            max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
         };
         let syncer = SpaceSyncer::new(
             SpaceSyncerConfig::new(space.clone()),

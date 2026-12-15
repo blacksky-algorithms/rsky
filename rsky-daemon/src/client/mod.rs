@@ -11,7 +11,6 @@ use url::Url;
 
 pub(crate) const MAX_JSON_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_STAR_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
-pub(crate) const MAX_BLOB_RESPONSE_BYTES: usize = 20 * 1024 * 1024;
 pub(crate) const MAX_PAGINATION_PAGES: usize = 10_000;
 
 #[derive(Debug, Deserialize)]

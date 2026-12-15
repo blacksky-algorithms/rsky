@@ -297,6 +297,7 @@ mod tests {
             .unwrap(),
             resolver: Arc::new(StaticResolver { url, kem }),
             metrics: Arc::new(NoopMetrics),
+            max_blob_bytes: crate::sync::DEFAULT_MAX_BLOB_BYTES,
         }
     }
 

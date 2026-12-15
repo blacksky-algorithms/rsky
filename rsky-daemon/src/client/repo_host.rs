@@ -1,6 +1,6 @@
 use crate::client::{
-    credential_headers, parse_xrpc_error, send_bounded, xrpc_url, MAX_BLOB_RESPONSE_BYTES,
-    MAX_JSON_RESPONSE_BYTES, MAX_PAGINATION_PAGES, MAX_STAR_RESPONSE_BYTES,
+    credential_headers, parse_xrpc_error, send_bounded, xrpc_url, MAX_JSON_RESPONSE_BYTES,
+    MAX_PAGINATION_PAGES, MAX_STAR_RESPONSE_BYTES,
 };
 use crate::error::DaemonError;
 use crate::types::{Did, SpaceCredential, Tid};
@@ -315,6 +315,7 @@ impl<'a> HttpRepoHost<'a> {
         repo: &Did,
         cid: &Cid,
         credential: &SpaceCredential,
+        max_bytes: usize,
     ) -> Result<Bytes, DaemonError> {
         let mut url = xrpc_url(pds_url, "com.atproto.space.getBlob")?;
         {
@@ -331,8 +332,7 @@ impl<'a> HttpRepoHost<'a> {
             .headers(headers)
             .build()
             .map_err(|e| DaemonError::Fetch(e.into()))?;
-        let (status, _resp_headers, bytes) =
-            send_bounded(self.http, req, MAX_BLOB_RESPONSE_BYTES).await?;
+        let (status, _resp_headers, bytes) = send_bounded(self.http, req, max_bytes).await?;
         if !(200..300).contains(&status) {
             let (code, msg) = parse_xrpc_error(&bytes);
             return Err(DaemonError::from_repo_host_xrpc(

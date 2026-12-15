@@ -11,6 +11,7 @@ license = "Apache-2.0"
 default = ["sqlite", "server"]
 sqlite = ["dep:rusqlite"]
 server = ["dep:axum", "dep:clap", "dep:tracing-subscriber"]
+test-support = ["dep:axum", "dep:secp256k1"]
 
 [[bin]]
 name = "rsky-daemon"
@@ -48,10 +49,10 @@ rusqlite = { workspace = true, optional = true }
 axum = { version = "0.7", optional = true }
 clap = { version = "4", features = ["derive", "env"], optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optional = true }
+secp256k1 = { workspace = true, optional = true }
 
 [dev-dependencies]
-secp256k1 = { workspace = true }
-axum = "0.7"
+rsky-daemon = { path = ".", default-features = false, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 wiremock = "=0.6.3"
 tower = { version = "0.4", features = ["util"] }

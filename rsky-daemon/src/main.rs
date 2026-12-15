@@ -115,6 +115,7 @@ async fn run_with_store<S: SpaceStore + 'static>(
         safe_http: SafeClient::new(policy, Duration::from_secs(30))?,
         resolver: Arc::new(RskyIdentityResolver::new(cli.plc_url.clone(), policy)),
         metrics: Arc::new(NoopMetrics),
+        max_blob_bytes: rsky_daemon::DEFAULT_MAX_BLOB_BYTES,
     };
     let syncer = Arc::new(SpaceSyncer::new(
         cfg,
@@ -158,7 +159,7 @@ async fn run_with_store<S: SpaceStore + 'static>(
 
     let reason = driver.run().await;
     tracing::info!(?reason, "rsky-daemon driver stopped");
-    if reason == DriverStopReason::SpaceDeleted {
+    if reason != DriverStopReason::Cancelled {
         cancel.cancel();
     }
     let _ = server_task.await;

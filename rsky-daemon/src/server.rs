@@ -173,6 +173,7 @@ mod tests {
             safe_http: SafeClient::new(NetworkPolicy::PERMISSIVE, Duration::from_secs(5)).unwrap(),
             resolver: Arc::new(StaticResolver(url)),
             metrics: Arc::new(NoopMetrics),
+            max_blob_bytes: crate::sync::DEFAULT_MAX_BLOB_BYTES,
         };
         let syncer = Arc::new(SpaceSyncer::new(
             cfg,

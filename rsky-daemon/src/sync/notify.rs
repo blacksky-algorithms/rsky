@@ -324,6 +324,7 @@ mod tests {
                 kem: kem_pub,
             }),
             metrics: Arc::new(NoopMetrics),
+            max_blob_bytes: crate::sync::DEFAULT_MAX_BLOB_BYTES,
         };
 
         // 1. No notify config -> InvalidNotifyToken.
@@ -536,6 +537,7 @@ mod tests {
                     kem: rsky_space::generate_credential_key().1,
                 }),
                 metrics: Arc::new(NoopMetrics),
+                max_blob_bytes: crate::sync::DEFAULT_MAX_BLOB_BYTES,
             };
             let sy = SpaceSyncer::new(c, s, Arc::new(NoopAuthProvider), res_err);
             let out = sy
@@ -581,6 +583,7 @@ mod tests {
                 kem: rsky_space::generate_credential_key().1,
             }),
             metrics: Arc::new(NoopMetrics),
+            max_blob_bytes: crate::sync::DEFAULT_MAX_BLOB_BYTES,
         };
         let mut probe_cfg = SpaceSyncerConfig::new(space.clone());
         probe_cfg.notify = Some(NotifyConfig {

@@ -1,24 +1,26 @@
 //! Tier 1 fast in-process protocol & fault harness covering all 12 mandatory
 //! scenarios (P1–P12) from Section 6 of the 0016-beta syncer plan.
 
-mod harness;
-
+use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
-use harness::{
+use lexicon_cid::Cid;
+use rsky_daemon::test_support::{
     build_syncer, start_confirm_server, MockClock, MockIdentityResolver, MockPds, RepoData,
 };
-use lexicon_cid::Cid;
 use rsky_daemon::{
-    DaemonError, Did, ErrorDisposition, NotifyToken, Nsid, RecordKey, SpaceId, SpaceStore,
-    UpdateAction, WriterStatus,
+    DaemonError, Did, DriverConfig, DriverStopReason, ErrorDisposition, InMemoryStore, NotifyToken,
+    Nsid, RecordKey, RepoHead, SpaceDriver, SpaceId, SpaceMeta, SpaceStore, SpaceSyncer,
+    SyncerResources, Tid, UpdateAction, VerifiedRepoDelta, VerifiedRepoSnapshot, WriterStatus,
+    DEFAULT_MAX_BLOB_BYTES,
 };
-use rsky_identity::safe_fetch::NetworkPolicy;
+use rsky_identity::safe_fetch::{FetchError, NetworkPolicy};
 use rsky_lexicon::com::atproto::space::{
     ConfirmRegistrationInput, NotifySpaceUpdateInput, SpaceUpdateEvent,
 };
 use serde_json::json;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 const AUTHORITY: &str = "did:plc:auth00000000000000000001";
@@ -854,4 +856,193 @@ async fn p12_blobs_cycle_corruption_404_and_label_record_persisted() {
     let missing_cid = rsky_common::ipld::sha256_to_cid(Sha256::digest(b"does-not-exist").to_vec());
     let nf_err = syncer.fetch_blob(&alice, &missing_cid).await.unwrap_err();
     assert!(matches!(nf_err, DaemonError::BlobNotFound(_)));
+}
+
+/// Store whose lease is held elsewhere: reads pass through, every repo write is refused.
+struct FencedStore {
+    inner: Arc<InMemoryStore>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl FencedStore {
+    fn log(&self, method: &str, repo: &Did) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("{method}:{}", repo.as_str()));
+    }
+}
+
+#[async_trait]
+impl SpaceStore for FencedStore {
+    async fn space_meta(&self) -> Result<SpaceMeta, DaemonError> {
+        self.inner.space_meta().await
+    }
+    async fn save_space_meta(&self, meta: &SpaceMeta) -> Result<(), DaemonError> {
+        self.inner.save_space_meta(meta).await
+    }
+    async fn repo_head(&self, repo: &Did) -> Result<Option<RepoHead>, DaemonError> {
+        self.log("repo_head", repo);
+        self.inner.repo_head(repo).await
+    }
+    async fn commit_repo_delta(
+        &self,
+        repo: &Did,
+        _delta: &VerifiedRepoDelta,
+        _new_head: &RepoHead,
+    ) -> Result<(), DaemonError> {
+        self.log("commit_repo_delta", repo);
+        Err(DaemonError::LeaseLost("fenced".into()))
+    }
+    async fn replace_repo_snapshot(
+        &self,
+        repo: &Did,
+        _snapshot: &VerifiedRepoSnapshot,
+        _new_head: &RepoHead,
+    ) -> Result<(), DaemonError> {
+        self.log("replace_repo_snapshot", repo);
+        Err(DaemonError::LeaseLost("fenced".into()))
+    }
+    async fn remove_repo(&self, repo: &Did, space_rev: Option<&Tid>) -> Result<(), DaemonError> {
+        self.log("remove_repo", repo);
+        self.inner.remove_repo(repo, space_rev).await
+    }
+    async fn set_writer_status(&self, repo: &Did, status: WriterStatus) -> Result<(), DaemonError> {
+        self.log("set_writer_status", repo);
+        self.inner.set_writer_status(repo, status).await
+    }
+    async fn list_repos(&self) -> Result<Vec<Did>, DaemonError> {
+        self.inner.list_repos().await
+    }
+    async fn purge_space(&self) -> Result<(), DaemonError> {
+        self.inner.purge_space().await
+    }
+}
+
+/// `LeaseLost` on the first writer's commit aborts the sweep and stops the driver; the
+/// second writer's repo host and store rows are never touched.
+#[tokio::test]
+async fn lease_lost_aborts_sweep_before_next_writer() {
+    let clock = Arc::new(MockClock::new(Utc::now()));
+    let space = test_space();
+    let pds = MockPds::start(AUTHORITY, AUTHORITY, space.clone(), clock.clone()).await;
+    let bob_host = wiremock::MockServer::start().await;
+
+    let mut alice_repo = RepoData::new("3jzfcijpj2z2a");
+    alice_repo.put_record(
+        "3jzfcijpj2z2a",
+        "com.example.post",
+        "3jzfcijpj2z2a",
+        &json!({"$type": "com.example.post", "text": "hi"}),
+    );
+    let alice_kem = alice_repo.kem_did_key();
+    pds.add_writer(ALICE, alice_repo, "3jzfcijpj2z2a");
+    let bob_repo = RepoData::new("3jzfcijpj2z2b");
+    let bob_kem = bob_repo.kem_did_key();
+    pds.add_writer(BOB, bob_repo, "3jzfcijpj2z2b");
+
+    let resolver = Arc::new(MockIdentityResolver::new());
+    resolver.register(
+        AUTHORITY,
+        pds.url.clone(),
+        None,
+        Some(pds.authority_signing_key()),
+    );
+    resolver.register(ALICE, pds.url.clone(), Some(alice_kem), None);
+    resolver.register(
+        BOB,
+        Url::parse(&bob_host.uri()).unwrap(),
+        Some(bob_kem),
+        None,
+    );
+
+    let (base, inner) = build_syncer(space, resolver, clock, None, NetworkPolicy::PERMISSIVE);
+    let store = Arc::new(FencedStore {
+        inner,
+        calls: Mutex::new(Vec::new()),
+    });
+    let syncer = Arc::new(SpaceSyncer::new(
+        base.config().clone(),
+        store.clone(),
+        base.auth().clone(),
+        base.resources().clone(),
+    ));
+
+    let err = syncer.sweep().await.unwrap_err();
+    assert!(matches!(err, DaemonError::LeaseLost(_)), "{err}");
+    assert_eq!(err.disposition(), ErrorDisposition::Abort);
+
+    let driver = SpaceDriver::new(syncer, DriverConfig::default(), CancellationToken::new());
+    assert_eq!(driver.run().await, DriverStopReason::Aborted);
+    assert!(!driver.ready_flag().load(Ordering::Acquire));
+
+    let calls = store.calls.lock().unwrap().clone();
+    assert!(
+        calls.contains(&format!("commit_repo_delta:{ALICE}")),
+        "{calls:?}"
+    );
+    assert!(calls.iter().all(|c| !c.ends_with(BOB)), "{calls:?}");
+    assert!(bob_host.received_requests().await.unwrap().is_empty());
+}
+
+/// `SyncerResources::max_blob_bytes` bounds `fetch_blob`; the default cap is unchanged.
+#[tokio::test]
+async fn fetch_blob_enforces_configured_max_blob_bytes() {
+    let clock = Arc::new(MockClock::new(Utc::now()));
+    let space = test_space();
+    let pds = MockPds::start(AUTHORITY, AUTHORITY, space.clone(), clock.clone()).await;
+
+    let mut alice_repo = RepoData::new("3jzfcijpj2z2a");
+    let small_cid = Cid::try_from(alice_repo.put_blob(vec![7u8; 32]).as_str()).unwrap();
+    let large_cid = Cid::try_from(alice_repo.put_blob(vec![9u8; 128]).as_str()).unwrap();
+    let kem = alice_repo.kem_did_key();
+    pds.add_writer(ALICE, alice_repo, "3jzfcijpj2z2a");
+
+    let resolver = Arc::new(MockIdentityResolver::new());
+    resolver.register(
+        AUTHORITY,
+        pds.url.clone(),
+        None,
+        Some(pds.authority_signing_key()),
+    );
+    resolver.register(ALICE, pds.url.clone(), Some(kem), None);
+
+    let (default_syncer, store) =
+        build_syncer(space, resolver, clock, None, NetworkPolicy::PERMISSIVE);
+    assert_eq!(
+        default_syncer.resources().max_blob_bytes,
+        DEFAULT_MAX_BLOB_BYTES
+    );
+    assert_eq!(DEFAULT_MAX_BLOB_BYTES, 20 * 1024 * 1024);
+    let capped = SpaceSyncer::new(
+        default_syncer.config().clone(),
+        store,
+        default_syncer.auth().clone(),
+        SyncerResources {
+            max_blob_bytes: 64,
+            ..default_syncer.resources().clone()
+        },
+    );
+    let alice = Did::parse(ALICE).unwrap();
+
+    assert_eq!(
+        capped.fetch_blob(&alice, &small_cid).await.unwrap().len(),
+        32
+    );
+    let err = capped.fetch_blob(&alice, &large_cid).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DaemonError::Fetch(FetchError::TooLarge { limit: 64, .. })
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        default_syncer
+            .fetch_blob(&alice, &large_cid)
+            .await
+            .unwrap()
+            .len(),
+        128
+    );
 }

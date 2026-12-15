@@ -39,7 +39,7 @@ pub enum FailureAction {
     Backoff { next_retry_at: DateTime<Utc> },
     /// Space parked after consecutive permanent failures; reprobe at `next_probe_at`.
     Parked { next_probe_at: DateTime<Utc> },
-    /// Confirmed `SpaceDeleted`; stop driving this space.
+    /// Confirmed `SpaceDeleted` or a fatal abort; stop driving this space.
     Halt,
 }
 
@@ -106,7 +106,7 @@ impl FailureState {
         now: DateTime<Utc>,
     ) -> FailureAction {
         match disposition {
-            ErrorDisposition::SpaceDeleted => {
+            ErrorDisposition::SpaceDeleted | ErrorDisposition::Abort => {
                 self.next_attempt_at = None;
                 FailureAction::Halt
             }
@@ -184,6 +184,7 @@ impl Default for DriverConfig {
 pub enum DriverStopReason {
     Cancelled,
     SpaceDeleted,
+    Aborted,
 }
 
 /// Timer, backoff, proactive credential renewal, and cancellation wrapper around
@@ -304,6 +305,9 @@ impl<S: SpaceStore> SpaceDriver<S> {
                         Ok(_) => self.config.sweep_interval,
                         Err(err) if err.disposition() == ErrorDisposition::SpaceDeleted => {
                             return DriverStopReason::SpaceDeleted;
+                        }
+                        Err(err) if err.disposition() == ErrorDisposition::Abort => {
+                            return DriverStopReason::Aborted;
                         }
                         Err(_) => {
                             let now = self.syncer.config().clock.now();
@@ -495,6 +499,10 @@ mod tests {
             state.record_error(ErrorDisposition::SpaceDeleted, t0),
             FailureAction::Halt
         );
+        assert_eq!(
+            state.record_error(ErrorDisposition::Abort, t0),
+            FailureAction::Halt
+        );
     }
 
     #[tokio::test]
@@ -514,6 +522,7 @@ mod tests {
             safe_http: SafeClient::new(NetworkPolicy::PERMISSIVE, Duration::from_secs(5)).unwrap(),
             resolver: Arc::new(StaticResolver(url)),
             metrics: Arc::new(NoopMetrics),
+            max_blob_bytes: crate::sync::DEFAULT_MAX_BLOB_BYTES,
         };
         let store = Arc::new(InMemoryStore::new(space.clone()));
         let syncer = Arc::new(SpaceSyncer::new(

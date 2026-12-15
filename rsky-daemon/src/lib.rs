@@ -10,6 +10,10 @@ pub mod metrics;
 pub mod server;
 pub mod store;
 pub mod sync;
+// Kept under tests/ so coverage tooling classifies the harness as test code.
+#[cfg(feature = "test-support")]
+#[path = "../tests/harness/mod.rs"]
+pub mod test_support;
 pub mod types;
 
 pub use auth::{NoopAuthProvider, SyncAssertions, SyncAuthProvider};
@@ -23,7 +27,10 @@ pub use rsky_space::SpaceId;
 #[cfg(feature = "sqlite")]
 pub use store::SqliteStore;
 pub use store::{InMemoryStore, NotifyingStore, SpaceStore};
-pub use sync::{confirm_registration, SpaceSyncer, SweepReport, SyncerResources, UpdateAction};
+pub use sync::{
+    confirm_registration, SpaceSyncer, SweepReport, SyncerResources, UpdateAction,
+    DEFAULT_MAX_BLOB_BYTES,
+};
 pub use types::{
     CanonicalRecord, Clock, Did, NotifyConfig, NotifyToken, Nsid, RecordKey, RecordOp, RepoHead,
     SecretString, SpaceCredential, SpaceMeta, SpaceSyncerConfig, SystemClock, Tid,
