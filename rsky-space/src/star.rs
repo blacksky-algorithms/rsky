@@ -65,6 +65,9 @@ fn write_varint(mut n: u64, out: &mut Vec<u8>) {
     }
 }
 
+/// The longest varint STAR allows.
+const MAX_VARINT_BYTES: usize = 9;
+
 fn read_varint(bytes: &[u8], pos: &mut usize) -> Result<u64, SpaceError> {
     let (mut value, mut shift) = (0u64, 0u32);
     let mut read = 0usize;
@@ -84,10 +87,13 @@ fn read_varint(bytes: &[u8], pos: &mut usize) -> Result<u64, SpaceError> {
             }
             return Ok(value);
         }
-        shift += 7;
-        if shift >= 64 {
+        // Nine bytes at most, as STAR reads them. A tenth would be shifted
+        // past the top of a u64 and lose its high bits, so a length could be
+        // written a second way.
+        if read == MAX_VARINT_BYTES {
             return Err(err("varint too long"));
         }
+        shift += 7;
     }
 }
 
@@ -1153,6 +1159,21 @@ mod tests {
             .expect_err("a varint without a terminator must be refused")
             .to_string();
         assert!(message.contains("too long"), "unexpected: {message}");
+
+        // Ten bytes that do terminate. The tenth byte's bits fall off the top
+        // of a u64, so this used to read as 6: a second spelling of `06`.
+        let mut pos = 0usize;
+        let ten = [0x86, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        let message = read_varint(&ten, &mut pos)
+            .expect_err("a ten-byte varint must be refused")
+            .to_string();
+        assert!(message.contains("too long"), "unexpected: {message}");
+
+        // Nine bytes is the longest STAR allows, and still reads.
+        let mut pos = 0usize;
+        let nine = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
+        assert_eq!(read_varint(&nine, &mut pos).unwrap(), 1u64 << 56);
+        assert_eq!(pos, 9);
 
         // Metadata whose declared length covers more than the value inside
         // it. The layout is magic(4), a varint length, then that many bytes.
