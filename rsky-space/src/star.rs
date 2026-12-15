@@ -452,9 +452,17 @@ impl Drisl {
                 };
                 let raw = take(n, pos)?;
                 match raw.split_first() {
-                    Some((0x00, cid)) => Drisl::Link(
-                        Cid::try_from(cid).map_err(|_| err("a cid link holds an invalid cid"))?,
-                    ),
+                    Some((0x00, mut rest)) => {
+                        // Read from the front, then require nothing after:
+                        // `Cid::try_from` stops at the end of the cid and
+                        // would drop whatever followed it.
+                        let cid = Cid::read_bytes(&mut rest)
+                            .map_err(|_| err("a cid link holds an invalid cid"))?;
+                        if !rest.is_empty() {
+                            return Err(err("a cid link holds bytes after its cid"));
+                        }
+                        Drisl::Link(cid)
+                    }
                     _ => return Err(err("a cid link must start with the identity prefix")),
                 }
             }
@@ -1292,6 +1300,16 @@ mod tests {
             matches!(Drisl::decode(&one_byte, &mut pos), Ok(Drisl::Link(_))),
             "a 1-byte cid-link length must be accepted"
         );
+
+        // A byte after the cid, inside the link's byte string.
+        let mut padded = vec![0xd8, 0x2a, 0x58, cid_bytes.len() as u8 + 1];
+        padded.extend(&cid_bytes);
+        padded.push(0xff);
+        let mut pos = 0;
+        let message = Drisl::decode(&padded, &mut pos)
+            .expect_err("a byte after the cid must be refused")
+            .to_string();
+        assert!(message.contains("after its cid"), "unexpected: {message}");
 
         // The 2-byte width is still read when the length needs it. No cid
         // is that long, so what follows is refused as a cid, not as a head.
