@@ -11,7 +11,8 @@
 //!
 //! Needs Node and `scripts/reference-client/node_modules` (`npm install`
 //! there). Without them the test says it skipped and passes, as
-//! `ts_roundtrip_tests` does.
+//! `ts_roundtrip_tests` does. CI's `space-interop` job installs both and sets
+//! `SPACE_REFERENCE_CLIENT_REQUIRED`, which turns the skip into a failure.
 //!
 //! Its own binary: `PDS_DID_PLC_URL` has to name this test's PLC before
 //! `init_env` runs, and that is a `call_once` for the whole process.
@@ -37,10 +38,22 @@ fn client_dir() -> PathBuf {
         .join("scripts/reference-client")
 }
 
+/// Set where the client is installed on purpose, which is CI's
+/// `space-interop` job: there a missing client is a failure, not a skip, so
+/// the test cannot pass without having run.
+const REQUIRED_ENV: &str = "SPACE_REFERENCE_CLIENT_REQUIRED";
+
 /// Node, and the reference client installed beside it. Without both there is
-/// nothing to drive, and the test reports that rather than failing.
+/// nothing to drive, and the test reports that rather than failing, unless
+/// [`REQUIRED_ENV`] says the client is meant to be here.
 fn node_available(dir: &PathBuf) -> bool {
+    let required = std::env::var_os(REQUIRED_ENV).is_some();
     if !dir.join("node_modules/@atproto/lex-space").is_dir() {
+        assert!(
+            !required,
+            "{REQUIRED_ENV} is set but @atproto/lex-space is not installed in {}",
+            dir.display()
+        );
         eprintln!(
             "skipping: {} is not installed (run `npm install` in {})",
             "@atproto/lex-space",
@@ -51,6 +64,7 @@ fn node_available(dir: &PathBuf) -> bool {
     match Command::new("node").arg("--version").output() {
         Ok(out) if out.status.success() => true,
         _ => {
+            assert!(!required, "{REQUIRED_ENV} is set but node is not on PATH");
             eprintln!("skipping: node is not on PATH");
             false
         }

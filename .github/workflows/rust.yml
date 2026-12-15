@@ -237,6 +237,21 @@ jobs:
       # makes it run.
       - name: Run the space interop test
         run: cargo test -p rsky-pds --test space_interop_tests
+      # The other direction: the reference's own client reading a space this
+      # branch serves. The test skips when the client is not installed, so
+      # the install and SPACE_REFERENCE_CLIENT_REQUIRED are what make it run.
+      # The lockfile pins every package, and none has an install script.
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the reference client
+        working-directory: scripts/reference-client
+        run: npm ci --ignore-scripts
+      - name: Run the reference client test
+        env:
+          SPACE_REFERENCE_CLIENT_REQUIRED: 1
+        run: cargo test -p rsky-pds --test space_reference_client_tests
 
   # Coverage gate for the sqlite PDS stack. Standalone so a coverage
   # failure never blocks CI for unrelated crates.

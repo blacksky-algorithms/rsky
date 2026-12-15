@@ -23,7 +23,9 @@ To install:
 
 Then `cargo test -p rsky-pds --test space_reference_client_tests`. Without Node
 or `node_modules` the test says it skipped and passes, as the Docker-gated
-tests do, so neither CI nor a fresh checkout needs this.
+tests do, so a fresh checkout does not need this. CI's `space-interop` job
+installs the client and sets `SPACE_REFERENCE_CLIENT_REQUIRED`, which makes a
+missing client a failure there.
 
 ## How the client finds the PDS
 
