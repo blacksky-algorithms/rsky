@@ -812,7 +812,14 @@ pub async fn verify_space_service_token(
     if parts.len() != 3 {
         bail!(AuthError::AuthRequired("poorly formatted jwt".to_string()));
     }
-    let claims: SpaceServiceClaims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1])?)?;
+    // Every refusal below is an `AuthError`, so each answers 401. Anything
+    // else that left this function would answer 500, to a caller that has
+    // shown no credentials yet.
+    let claims: SpaceServiceClaims = URL_SAFE_NO_PAD
+        .decode(parts[1])
+        .ok()
+        .and_then(|payload| serde_json::from_slice(&payload).ok())
+        .ok_or_else(|| AuthError::AuthRequired("poorly formatted jwt".to_string()))?;
     let now = now_secs();
     if claims.exp <= now {
         bail!(AuthError::AuthRequired("jwt expired".to_string()));
@@ -840,23 +847,31 @@ pub async fn verify_space_service_token(
         )));
     }
     let iss_did = claims.iss.split('#').next().unwrap_or(&claims.iss);
-    let did_key =
-        resolve_signing_did_key(actor_store, id_resolver, iss_did, ATPROTO_KEY_IDS).await?;
+    let Ok(did_key) =
+        resolve_signing_did_key(actor_store, id_resolver, iss_did, ATPROTO_KEY_IDS).await
+    else {
+        bail!(AuthError::AuthRequired(
+            "could not resolve the jwt's issuer".to_string()
+        ));
+    };
     let signing_input = format!("{}.{}", parts[0], parts[1]);
     let digest = Sha256::digest(signing_input.as_bytes());
-    let sig = URL_SAFE_NO_PAD.decode(parts[2])?;
-    let check = |key: &String| {
-        rsky_crypto::verify::verify_signature_digest(key, &digest, &sig, None)
-            .map_err(|e| anyhow::anyhow!(e.to_string()))
+    let Ok(sig) = URL_SAFE_NO_PAD.decode(parts[2]) else {
+        bail!(AuthError::AuthRequired("poorly formatted jwt".to_string()));
     };
-    let mut valid = check(&did_key)?;
+    // A signature the verifier cannot read is no better than one that does
+    // not verify.
+    let check = |key: &String| {
+        rsky_crypto::verify::verify_signature_digest(key, &digest, &sig, None).unwrap_or(false)
+    };
+    let mut valid = check(&did_key);
     if !valid {
         // The issuer may have rotated its key since this document was cached.
         if let Some(fresh) =
             refreshed_signing_did_key(actor_store, id_resolver, iss_did, ATPROTO_KEY_IDS, &did_key)
                 .await
         {
-            valid = check(&fresh)?;
+            valid = check(&fresh);
         }
     }
     if !valid {

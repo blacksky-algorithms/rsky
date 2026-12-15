@@ -240,8 +240,53 @@ async fn every_way_a_token_is_refused(h: &Harness) {
     let now = now_secs();
     let other_did = "did:plc:nobodythispdshosts2727";
 
+    // A well-formed token to take segments from.
+    let minted = mint_claims(
+        &h.key,
+        &h.authority_did,
+        &h.account_did,
+        REVOKED_LXM,
+        now,
+        now + 60,
+    );
+    let segments: Vec<&str> = minted.split('.').collect();
+    let (header, payload) = (segments[0], segments[1]);
+
     let cases: Vec<(&str, String)> = vec![
         ("not three segments", "one.two".to_string()),
+        (
+            "a payload that is not base64",
+            format!("{header}.!!!.{}", segments[2]),
+        ),
+        (
+            "a payload that is not the claims",
+            format!(
+                "{header}.{}.{}",
+                URL_SAFE_NO_PAD.encode(b"not json"),
+                segments[2]
+            ),
+        ),
+        (
+            // Signed, addressed and bound correctly, by an issuer whose DID
+            // nobody has published.
+            "an issuer that does not resolve",
+            mint_claims(
+                &h.key,
+                "did:plc:nobodypublishedthis272727",
+                &h.account_did,
+                REVOKED_LXM,
+                now,
+                now + 60,
+            ),
+        ),
+        (
+            "a signature that is not base64",
+            format!("{header}.{payload}.!!!"),
+        ),
+        (
+            "a signature of the wrong length",
+            format!("{header}.{payload}.{}", URL_SAFE_NO_PAD.encode([1u8, 2, 3])),
+        ),
         (
             "expired",
             mint_claims(
