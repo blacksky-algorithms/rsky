@@ -7458,6 +7458,28 @@ async fn a_delegation_token_is_spent_by_its_first_use() {
     assert_eq!(body["error"], "InvalidDelegationToken", "{body}");
 }
 
+/// A delegation token is the user's to spend. A copy that is not signed by
+/// the user is refused, and the token it was copied from still works.
+#[tokio::test]
+async fn a_forged_copy_does_not_spend_a_delegation_token() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let s = setup().await;
+    let delegation = fresh_delegation(&s).await;
+    let path = "/xrpc/com.atproto.space.getSpaceCredential";
+
+    let (signed, signature) = delegation.rsplit_once('.').unwrap();
+    let mut signature = URL_SAFE_NO_PAD.decode(signature).unwrap();
+    signature[0] ^= 0x01;
+    let forged = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature));
+    let (status, body) = post_json(&s.client, path, &forged, json!({ "space": s.space })).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidDelegationToken", "{body}");
+
+    let (status, body) = post_json(&s.client, path, &delegation, json!({ "space": s.space })).await;
+    assert_eq!(status, Status::Ok, "the forged copy spent it: {body}");
+}
+
 /// The authority is authorized by being the authority, not by membership.
 ///
 /// §Baseline policies anchors each on the creating user's own DID, so an

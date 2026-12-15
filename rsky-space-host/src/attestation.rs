@@ -8,9 +8,10 @@
 
 use async_trait::async_trait;
 use rsky_identity::safe_fetch::{Redirects, SafeClient};
-use rsky_space::credential::{self, ATTESTATION_TYP};
+use rsky_space::credential::{self, ATTESTATION_TYP, CREDENTIAL_MAX_AGE_SECS};
 use rsky_space::jwk::{verify_es256, JwkSet};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -36,16 +37,20 @@ pub trait MetadataFetcher: Send + Sync {
     async fn jwks(&self, url: &str) -> Result<JwkSet>;
 }
 
-/// Replay protection: `consume` returns true when `jti` was unseen (and records
-/// it until `exp`), false when it was already used.
+/// Replay protection: `consume` returns true when `key` was unseen (and records
+/// it until `exp`), false when it was already used. Entries past their `exp` at
+/// `now` are dropped.
 #[async_trait]
 pub trait JtiStore: Send + Sync {
-    async fn consume(&self, jti: &str, exp: u64) -> Result<bool>;
+    async fn consume(&self, key: &str, exp: u64, now: u64) -> Result<bool>;
 }
 
-/// Entries expiring this long before an incoming token's `exp` are certainly
-/// past their own expiry (attestations are short-lived) and safe to purge.
-pub(crate) const JTI_PURGE_GRACE_SECS: u64 = 3600;
+/// What a single-use token is remembered by: its kind and issuer as well as
+/// its `jti`, which only the issuer keeps unique, at a fixed length.
+pub(crate) fn replay_key(kind: &str, iss: &str, jti: &str) -> String {
+    let named = serde_json::json!([kind, iss, jti]).to_string();
+    hex::encode(Sha256::digest(named))
+}
 
 #[derive(Default)]
 pub struct InMemoryJtiStore {
@@ -54,10 +59,10 @@ pub struct InMemoryJtiStore {
 
 #[async_trait]
 impl JtiStore for InMemoryJtiStore {
-    async fn consume(&self, jti: &str, exp: u64) -> Result<bool> {
+    async fn consume(&self, key: &str, exp: u64, now: u64) -> Result<bool> {
         let mut seen = self.seen.lock().unwrap();
-        seen.retain(|_, e| e.saturating_add(JTI_PURGE_GRACE_SECS) > exp);
-        Ok(seen.insert(jti.to_string(), exp).is_none())
+        seen.retain(|_, exp| *exp >= now);
+        Ok(seen.insert(key.to_string(), exp).is_none())
     }
 }
 
@@ -106,6 +111,9 @@ pub async fn verify_client_attestation(
     if claims.iat > now + MAX_IAT_SKEW_SECS {
         return Err(HostError::Attestation("iat too far in the future".into()));
     }
+    if claims.exp > now + CREDENTIAL_MAX_AGE_SECS {
+        return Err(HostError::Attestation("not short-lived".into()));
+    }
 
     let metadata = fetcher.client_metadata(&claims.iss).await?;
     if metadata.client_id != claims.iss {
@@ -127,7 +135,8 @@ pub async fn verify_client_attestation(
         .map_err(|e| HostError::Attestation(e.to_string()))?;
 
     // Consume the nonce only after the signature proves the attestation genuine.
-    if !jti_store.consume(&claims.jti, claims.exp).await? {
+    let key = replay_key("attestation", &claims.iss, &claims.jti);
+    if !jti_store.consume(&key, claims.exp, now).await? {
         return Err(HostError::Attestation("jti replayed".into()));
     }
     Ok(claims.iss.clone())
@@ -191,7 +200,6 @@ mod tests {
     use p256::ecdsa::{Signature, SigningKey};
     use rsky_space::credential::{encode, JwtHeader, SpaceClaims};
     use rsky_space::jwk::EcJwk;
-    use sha2::{Digest, Sha256};
 
     const AUTHORITY: &str = "did:plc:auth";
     const CLIENT_ID: &str = "https://app.example.com/client-metadata.json";
@@ -422,6 +430,13 @@ mod tests {
                 },
                 "iat",
             ),
+            (
+                Attestation {
+                    exp: 1030 + CREDENTIAL_MAX_AGE_SECS + 1,
+                    ..Default::default()
+                },
+                "short-lived",
+            ),
         ];
         for (attestation, needle) in cases {
             let msg = verify(&attestation.jwt(), &MockFetcher::inline())
@@ -474,20 +489,31 @@ mod tests {
         assert!(matches!(err, Err(HostError::Attestation(_))));
     }
 
+    /// An entry is kept until its own expiry has passed, whatever the expiry
+    /// of the tokens that follow it.
     #[tokio::test]
-    async fn jti_store_purges_expired_entries() {
+    async fn jti_store_keeps_an_entry_until_it_expires() {
         let store = InMemoryJtiStore::default();
-        assert!(store.consume("a", 100).await.unwrap());
-        assert!(!store.consume("a", 100).await.unwrap());
-        // A much later token purges "a" (its exp is long past), freeing the slot.
-        assert!(store
-            .consume("b", 100 + JTI_PURGE_GRACE_SECS)
-            .await
-            .unwrap());
-        assert!(store
-            .consume("a", 100 + JTI_PURGE_GRACE_SECS)
-            .await
-            .unwrap());
+        assert!(store.consume("a", 100, 50).await.unwrap());
+        assert!(!store.consume("a", 100, 50).await.unwrap());
+        assert!(store.consume("b", 1_000_000, 50).await.unwrap());
+        assert!(!store.consume("a", 100, 100).await.unwrap());
+        assert!(store.consume("a", 200, 101).await.unwrap());
+    }
+
+    /// Two issuers may pick the same `jti`, and a token of one kind never
+    /// stands in for one of the other.
+    #[test]
+    fn a_replay_key_names_the_kind_and_the_issuer() {
+        let key = replay_key("attestation", CLIENT_ID, "1");
+        assert_eq!(key.len(), 64);
+        assert_eq!(key, replay_key("attestation", CLIENT_ID, "1"));
+        assert_ne!(key, replay_key("delegation", CLIENT_ID, "1"));
+        assert_ne!(
+            key,
+            replay_key("attestation", "https://other.example.com/", "1")
+        );
+        assert_ne!(key, replay_key("attestation", CLIENT_ID, "2"));
     }
 
     mod http_fetcher {

@@ -213,11 +213,11 @@ pub struct ActorJtiStore(pub SpaceStore);
 
 #[async_trait]
 impl JtiStore for ActorJtiStore {
-    async fn consume(&self, jti: &str, exp: u64) -> rsky_space_host::Result<bool> {
+    async fn consume(&self, key: &str, exp: u64, now: u64) -> rsky_space_host::Result<bool> {
         self.0
-            .consume_jti(jti, exp as i64, now_secs() as i64)
+            .consume_jti(key, exp as i64, now as i64)
             .await
-            .map_err(|e| HostError::Attestation(e.to_string()))
+            .map_err(|e| HostError::Store(e.to_string()))
     }
 }
 
@@ -412,9 +412,9 @@ mod tests {
     async fn jti_store_and_key_resolver_adapters() {
         let (_dir, store) = store().await;
         let jti_store = ActorJtiStore(store);
-        let exp = crate::space_auth::now_secs() + 60;
-        assert!(jti_store.consume("nonce-1", exp).await.unwrap());
-        assert!(!jti_store.consume("nonce-1", exp).await.unwrap());
+        assert!(jti_store.consume("nonce-1", 1060, 1000).await.unwrap());
+        assert!(!jti_store.consume("nonce-1", 1060, 1000).await.unwrap());
+        assert!(jti_store.consume("nonce-1", 2060, 2000).await.unwrap());
 
         let resolver = FixedKeyResolver("did:key:zExample".to_string());
         assert_eq!(

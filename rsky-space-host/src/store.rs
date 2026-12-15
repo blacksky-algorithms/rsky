@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use crate::attestation::{JtiStore, JTI_PURGE_GRACE_SECS};
+use crate::attestation::JtiStore;
 use crate::error::{HostError, Result};
 
 /// The repos known to hold data in a space, with each repo's latest `rev`/`hash`.
@@ -321,17 +321,14 @@ fn sql_int(value: u64) -> i64 {
 
 #[async_trait]
 impl JtiStore for SqliteStore {
-    async fn consume(&self, jti: &str, exp: u64) -> Result<bool> {
+    async fn consume(&self, key: &str, exp: u64, now: u64) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "DELETE FROM used_jti WHERE exp + ?1 <= ?2",
-            rusqlite::params![sql_int(JTI_PURGE_GRACE_SECS), sql_int(exp)],
-        )
-        .map_err(sql_err)?;
+        conn.execute("DELETE FROM used_jti WHERE exp < ?1", [sql_int(now)])
+            .map_err(sql_err)?;
         let inserted = conn
             .execute(
                 "INSERT OR IGNORE INTO used_jti (jti, exp) VALUES (?1, ?2)",
-                rusqlite::params![jti, sql_int(exp)],
+                rusqlite::params![key, sql_int(exp)],
             )
             .map_err(sql_err)?;
         Ok(inserted == 1)
@@ -444,17 +441,12 @@ mod tests {
         exercise_writer_set(&store).await;
         exercise_registrations(&store).await;
 
-        assert!(store.consume("jti-1", 100).await.unwrap());
-        assert!(!store.consume("jti-1", 100).await.unwrap());
-        // A much later token purges the long-expired entry.
-        assert!(store
-            .consume("jti-2", 100 + JTI_PURGE_GRACE_SECS)
-            .await
-            .unwrap());
-        assert!(store
-            .consume("jti-1", 100 + JTI_PURGE_GRACE_SECS)
-            .await
-            .unwrap());
+        assert!(store.consume("jti-1", 100, 50).await.unwrap());
+        assert!(!store.consume("jti-1", 100, 50).await.unwrap());
+        // Kept until it expires, whatever the expiry of those after it.
+        assert!(store.consume("jti-2", 1_000_000, 50).await.unwrap());
+        assert!(!store.consume("jti-1", 100, 100).await.unwrap());
+        assert!(store.consume("jti-1", 200, 101).await.unwrap());
     }
 
     #[tokio::test]

@@ -4,12 +4,13 @@ use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::host::{
     def_policy, local_space_def, ActorJtiStore, FixedKeyResolver,
 };
-use crate::apis::com::atproto::space::{internal_error, parse_space_uri};
+use crate::apis::com::atproto::space::parse_space_uri;
 use crate::apis::ApiError;
 use crate::config::ServerConfig;
 use crate::outbound;
 use crate::space_auth::{
-    now_secs, resolve_signing_did_key, verify_issuance_proof, ATPROTO_KEY_IDS,
+    now_secs, refreshed_signing_did_key, resolve_signing_did_key, signer_is_unknown,
+    verify_issuance_proof, ATPROTO_KEY_IDS,
 };
 use crate::SharedIdResolver;
 use rocket::request::{FromRequest, Outcome, Request};
@@ -17,7 +18,7 @@ use rocket::serde::json::Json;
 use rocket::State;
 use rsky_common::get_random_str;
 use rsky_lexicon::com::atproto::space::{GetSpaceCredentialInput, GetSpaceCredentialOutput};
-use rsky_space::credential::{decode, Confirmation};
+use rsky_space::credential::{decode, verify_signature, Confirmation};
 use rsky_space::space_id::SpaceId;
 use rsky_space_host::attestation::HttpMetadataFetcher;
 use rsky_space_host::authority::Authority;
@@ -133,9 +134,9 @@ pub async fn space_get_space_credential(
 }
 
 /// Mint a credential for `space_id`, bound to `binding`, once the delegation
-/// token (consumed here: it is single-use) and client attestation satisfy the
-/// space's policy. Shared by `getSpaceCredential` and the 0016 beta's
-/// `authorizeSpaceSync`. Answers the authority's space store beside it.
+/// token and client attestation satisfy the space's policy. Shared by
+/// `getSpaceCredential` and the 0016 beta's `authorizeSpaceSync`. Answers the
+/// authority's space store beside it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn issue_credential(
     space_id: &SpaceId,
@@ -151,37 +152,7 @@ pub(crate) async fn issue_credential(
         local_space_def(actor_store, blobstore_factory, space_id).await?;
 
     let user_key = match &delegation_token {
-        Some(token) => {
-            // The delegation token is single-use: consume its jti up front.
-            let decoded = decode(token).map_err(|error| {
-                ApiError::BadRequest(
-                    "InvalidDelegationToken".to_string(),
-                    format!("bad delegation token: {error}"),
-                )
-            })?;
-            let fresh = space_store
-                .consume_jti(
-                    &decoded.claims.jti,
-                    decoded.claims.exp as i64,
-                    now_secs() as i64,
-                )
-                .await
-                .map_err(internal_error("jti store failure"))?;
-            if !fresh {
-                return Err(ApiError::BadRequest(
-                    "InvalidDelegationToken".to_string(),
-                    "delegation token replayed".to_string(),
-                ));
-            }
-            let user_did = decoded.claims.iss.clone();
-            Some(
-                resolve_signing_did_key(actor_store, id_resolver, &user_did, ATPROTO_KEY_IDS)
-                    .await
-                    .map_err(|error| {
-                        ApiError::InvalidRequest(format!("could not resolve {user_did}: {error}"))
-                    })?,
-            )
-        }
+        Some(token) => Some(delegation_key(token, actor_store, id_resolver).await?),
         None => None,
     };
 
@@ -210,12 +181,42 @@ pub(crate) async fn issue_credential(
             binding,
         )
         .await
-        .map_err(mint_denial)?;
+        .map_err(host_error)?;
     Ok((credential, space_store))
 }
 
-/// A refused mint, named as the 2026-10-29 reference and upstream
-/// `atproto-pds` name it, so a client can act on the name:
+/// The key to check a delegation token against: its issuer's `#atproto` key,
+/// read again past the cache when the one held did not sign the token, as the
+/// user may have rotated it since.
+async fn delegation_key(
+    token: &str,
+    actor_store: &ActorStore,
+    id_resolver: &SharedIdResolver,
+) -> Result<String, ApiError> {
+    let decoded =
+        decode(token).map_err(|error| host_error(HostError::Delegation(error.to_string())))?;
+    let user = &decoded.claims.iss;
+    let key = resolve_signing_did_key(actor_store, id_resolver, user, ATPROTO_KEY_IDS)
+        .await
+        .map_err(|error| {
+            let reason = format!("could not resolve {user}: {error}");
+            host_error(if signer_is_unknown(&error) {
+                HostError::Delegation(reason)
+            } else {
+                HostError::Resolution(reason)
+            })
+        })?;
+    if verify_signature(&decoded, &key).is_ok() {
+        return Ok(key);
+    }
+    let fresh =
+        refreshed_signing_did_key(actor_store, id_resolver, user, ATPROTO_KEY_IDS, &key).await;
+    Ok(fresh.unwrap_or(key))
+}
+
+/// What a space host answers when its policy refuses a request, or could not
+/// be asked, named as the 2026-10-29 reference and upstream `atproto-pds` name
+/// it, so a client can act on the name:
 ///
 /// - a user the policy does not admit is `400 SpaceNotFound`, in the words an
 ///   absent space gets, so the refusal discloses nothing about the space;
@@ -229,8 +230,9 @@ pub(crate) async fn issue_credential(
 ///   resolved"): undecided rather than refused, so a syncer backs off and
 ///   retries instead of dropping the space. `403` said the opposite to any
 ///   client that had not read this comment -- it is the code for a settled
-///   authorization decision.
-fn mint_denial(error: HostError) -> ApiError {
+///   authorization decision;
+/// - a fault of this host's own is a 500, logged here.
+pub(crate) fn host_error(error: HostError) -> ApiError {
     match error {
         HostError::NotAuthorized => {
             ApiError::BadRequest("SpaceNotFound".to_string(), "Space not found".to_string())
@@ -251,7 +253,13 @@ fn mint_denial(error: HostError) -> ApiError {
         HostError::ManagingApp(reason) | HostError::Resolution(reason) => {
             ApiError::UpstreamResponse(502, "UpstreamFailure".to_string(), reason)
         }
-        other => ApiError::InvalidRequest(other.to_string()),
+        error @ (HostError::Key(_)
+        | HostError::Membership(_)
+        | HostError::Store(_)
+        | HostError::Space(_)) => {
+            tracing::error!(%error, "space host fault");
+            ApiError::RuntimeError
+        }
     }
 }
 
@@ -261,10 +269,10 @@ mod tests {
 
     #[test]
     fn a_refused_mint_is_named_for_the_client() {
-        let named = |error| match mint_denial(error) {
+        let named = |error| match host_error(error) {
             ApiError::BadRequest(name, _) => (400, name),
             ApiError::UpstreamResponse(status, name, _) => (status, name),
-            other => (0, format!("{other:?}")),
+            other => (500, format!("{other:?}")),
         };
         assert_eq!(
             named(HostError::NotAuthorized),
@@ -288,7 +296,12 @@ mod tests {
             named(HostError::ManagingApp("outage".to_string())),
             (502, "UpstreamFailure".to_string())
         );
-        // Anything else is the request's fault.
-        assert_eq!(named(HostError::Key("short".to_string())).0, 0);
+        // Anything else is this host's fault, and says nothing of it.
+        for fault in [
+            HostError::Key("short".to_string()),
+            HostError::Store("locked".to_string()),
+        ] {
+            assert_eq!(named(fault), (500, "RuntimeError".to_string()));
+        }
     }
 }

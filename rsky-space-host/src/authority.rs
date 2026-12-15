@@ -4,11 +4,11 @@ use async_trait::async_trait;
 use rsky_lexicon::com::atproto::managedspace::Access;
 use rsky_lexicon::com::atproto::space::Policy as LexSpacePolicy;
 use rsky_space::credential::{
-    self, Confirmation, JwtHeader, SpaceClaims, CREDENTIAL_TTL_SECS, CREDENTIAL_TYP,
+    self, Confirmation, JwtHeader, SpaceClaims, CLOCK_SKEW_SEC, CREDENTIAL_TTL_SECS, CREDENTIAL_TYP,
 };
 use rsky_space::space_id::SpaceId;
 
-use crate::attestation::{verify_client_attestation, JtiStore, MetadataFetcher};
+use crate::attestation::{replay_key, verify_client_attestation, JtiStore, MetadataFetcher};
 use crate::error::{HostError, Result};
 use crate::policy::Policy;
 use crate::signing::Signer;
@@ -115,22 +115,21 @@ impl Authority {
         };
         // Verify the delegation token when one was presented: resolve the
         // user's key, check typ/sub/aud/exp/sig.
-        let verified_user = match delegation_jwt {
+        let delegation = match delegation_jwt {
             Some(jwt) => {
-                let decoded =
-                    credential::decode(jwt).map_err(|e| HostError::Delegation(e.to_string()))?;
-                let user_did = decoded.claims.iss.clone();
-                let user_key = keys.signing_key(&user_did).await?;
-                Some(
-                    credential::verify_delegation_token(
-                        jwt,
-                        &self.space_uri(),
-                        self.authority_did(),
-                        &user_key,
-                        now,
-                    )
-                    .map_err(|e| HostError::Delegation(e.to_string()))?,
+                let claims = credential::decode(jwt)
+                    .map_err(|e| HostError::Delegation(e.to_string()))?
+                    .claims;
+                let user_key = keys.signing_key(&claims.iss).await?;
+                credential::verify_delegation_token(
+                    jwt,
+                    &self.space_uri(),
+                    self.authority_did(),
+                    &user_key,
+                    now,
                 )
+                .map_err(|e| HostError::Delegation(e.to_string()))?;
+                Some(claims)
             }
             None => None,
         };
@@ -139,7 +138,7 @@ impl Authority {
         if !policy
             .authorizes(
                 &self.space_uri(),
-                verified_user.as_deref(),
+                delegation.as_ref().map(|claims| claims.iss.as_str()),
                 Access::Read,
                 attested_client_id.as_deref(),
             )
@@ -157,6 +156,15 @@ impl Authority {
                     HostError::ClientNotAuthorized
                 },
             );
+        }
+        // A delegation token is single-use. It is used up by the request it
+        // gets a credential for, and by no other.
+        if let Some(claims) = delegation {
+            let key = replay_key("delegation", &claims.iss, &claims.jti);
+            let accepted_until = claims.exp + CLOCK_SKEW_SEC;
+            if !jti_store.consume(&key, accepted_until, now).await? {
+                return Err(HostError::Delegation("jti replayed".into()));
+            }
         }
         self.mint_credential(now, jti, binding)
     }
@@ -438,6 +446,57 @@ mod tests {
             1000,
         )
         .expect("minted credential verifies against the space key");
+    }
+
+    /// A delegation token buys one credential. A request that is refused --
+    /// the signature is not the user's, or the policy does not admit the
+    /// user -- leaves it unused, and one that arrives in the moments its
+    /// expiry is still forgiven is remembered for as long.
+    #[tokio::test]
+    async fn a_delegation_token_is_used_up_only_by_the_credential_it_buys() {
+        let auth = authority();
+        let user = "did:plc:member";
+        let (jwt, user_key) = user_delegation(&auth, user, 1000);
+        let store = InMemoryJtiStore::default();
+        let ask = |policy: Policy, key: String, now: u64| {
+            let (auth, jwt, store) = (&auth, &jwt, &store);
+            async move {
+                auth.get_space_credential(
+                    Some(jwt),
+                    None,
+                    &policy,
+                    &FixedKey(key),
+                    &InlineJwksFetcher,
+                    store,
+                    now,
+                    "jti".into(),
+                    &Confirmation::jkt("test-jkt"),
+                )
+                .await
+            }
+        };
+        let members = || member_policy(&[user]);
+        let other_key = auth.signer.did_key().to_string();
+        assert!(matches!(
+            ask(members(), other_key, 1000).await,
+            Err(HostError::Delegation(_))
+        ));
+        assert!(matches!(
+            ask(member_policy(&[]), user_key.clone(), 1000).await,
+            Err(HostError::NotAuthorized)
+        ));
+        ask(members(), user_key.clone(), 1000)
+            .await
+            .expect("neither refusal used the token up");
+        for now in [1000, 1060, 1064] {
+            assert!(
+                matches!(
+                    ask(members(), user_key.clone(), now).await,
+                    Err(HostError::Delegation(m)) if m.contains("replayed")
+                ),
+                "replayed at {now}"
+            );
+        }
     }
 
     #[tokio::test]
