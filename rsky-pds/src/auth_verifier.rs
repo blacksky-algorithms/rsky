@@ -410,6 +410,64 @@ impl<'r> FromRequest<'r> for AccessFull {
     }
 }
 
+/// Standard access plus the takendown scope. Unlike `AccessStandard` this is not
+/// cached per request, so a route must not stack it with another auth guard.
+pub struct AccessStandardAllowTakendown {
+    access: AccessOutput,
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for AccessStandardAllowTakendown {
+    type Error = AuthError;
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        access_check(
+            req,
+            vec![
+                AuthScope::Access,
+                AuthScope::AppPass,
+                AuthScope::AppPassPrivileged,
+                AuthScope::Takendown,
+            ],
+            None,
+        )
+        .await
+        .map(|access| AccessStandardAllowTakendown { access })
+    }
+}
+
+/// Standard access; also admits the takendown scope on `tools.ozone.inbox.*`,
+/// matching upstream `performInboxAuth`.
+pub struct AccessProxy {
+    access: AccessOutput,
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for AccessProxy {
+    type Error = AuthError;
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        if req
+            .uri()
+            .path()
+            .as_str()
+            .starts_with("/xrpc/tools.ozone.inbox.")
+        {
+            AccessStandardAllowTakendown::from_request(req)
+                .await
+                .map(|guard| AccessProxy {
+                    access: guard.access,
+                })
+        } else {
+            AccessStandard::from_request(req)
+                .await
+                .map(|guard| AccessProxy {
+                    access: guard.access,
+                })
+        }
+    }
+}
+
 /// Full access, also open to a taken-down account's recovery session.
 pub struct AccessFullAllowTakendown {
     pub access: AccessOutput,

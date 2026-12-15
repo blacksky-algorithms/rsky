@@ -1,5 +1,6 @@
 use crate::apis::{ApiError, ProxyResponder};
 use crate::auth_verifier::scope::{RpcProxy, Scoped};
+use crate::auth_verifier::AccessStandardAllowTakendown;
 use crate::pipethrough::{pipethrough_error, pipethrough_procedure, ProxyRequest};
 use rocket::http::Header;
 use rocket::serde::json::Json;
@@ -24,7 +25,7 @@ pub fn validate_report_input(input: &CreateReportInput) -> Result<(), ApiError> 
 )]
 pub async fn create_report(
     body: Json<CreateReportInput>,
-    auth: Scoped<RpcProxy>,
+    auth: Scoped<RpcProxy, AccessStandardAllowTakendown>,
     req: ProxyRequest<'_>,
 ) -> Result<ProxyResponder, ApiError> {
     let input = body.into_inner();
