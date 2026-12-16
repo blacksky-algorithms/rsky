@@ -1316,16 +1316,19 @@ async fn a_destination_that_cannot_be_reached_is_tried_again() {
 async fn a_database_that_fails_for_a_while_stops_nothing() {
     let world = World::new().await;
     let (host, url) = world.reachable_host(&["--sweep-interval-secs", "1"]).await;
+    let (arrived, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    world.services().gate = Some((arrived.clone(), go.clone()));
     let stop = CancellationToken::new();
     let running = {
         let (host, stop) = (host.clone(), stop.clone());
         tokio::spawn(async move { host.run(stop).await })
     };
-    until(|| !world.services().delegated.is_empty()).await;
+    arrived.notified().await;
     for table in ["spaces", "outbox"] {
         let rename = format!("ALTER TABLE {table} RENAME TO {table}_away");
         world.database().execute_batch(&rename).unwrap();
     }
+    go.notify_one();
     let metrics = reqwest::get(format!("{url}/metrics")).await.unwrap();
     assert_eq!(metrics.status(), 503);
     assert_eq!(
