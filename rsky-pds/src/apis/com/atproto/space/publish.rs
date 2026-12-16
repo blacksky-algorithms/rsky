@@ -247,15 +247,15 @@ pub async fn reconcile_published(
                 Some(MEMBER_COLLECTION.to_string()),
                 500,
                 cursor.clone(),
+                false,
             )
             .await
             .map_err(space_def_error)?;
-        let full_page = page.len() == 500;
-        published.extend(page.into_iter().map(|row| row.rkey));
+        published.extend(page.records.into_iter().map(|row| row.rkey));
         cursor = published
             .last()
             .map(|rkey| format!("{MEMBER_COLLECTION}/{rkey}"));
-        if !full_page {
+        if !page.has_more {
             break;
         }
     }

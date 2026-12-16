@@ -50,10 +50,21 @@ fn delete(rkey: &str) -> SpaceWrite {
 /// LtHash over the current record rows, recomputed from scratch.
 async fn from_scratch_hash(store: &SpaceStore, space_uri: &str) -> [u8; 32] {
     let mut lt = LtHash::new();
-    for row in store.export_repo(space_uri).await.unwrap().1 {
-        lt.add(&element(&row.collection, &row.rkey, &row.cid));
+    let mut cursor = None;
+    loop {
+        let page = store
+            .list_records(space_uri, None, 100, cursor, false)
+            .await
+            .unwrap();
+        for row in &page.records {
+            lt.add(&element(&row.collection, &row.rkey, &row.cid));
+        }
+        if !page.has_more {
+            return lt.hash();
+        }
+        let last = page.records.last().unwrap();
+        cursor = Some(format!("{}/{}", last.collection, last.rkey));
     }
-    lt.hash()
 }
 
 #[tokio::test]
@@ -337,7 +348,8 @@ async fn oplog_records_batches_under_one_rev() {
         .unwrap();
     assert!(second.rev > first.rev);
 
-    let page = store.list_repo_ops(&uri, None, None, 10).await.unwrap();
+    let page = store.list_repo_ops(&uri, None, None, 10, true);
+    let page = page.await.unwrap();
     assert!(!page.has_more);
     assert_eq!(
         (page.repo.rev.as_str(), page.repo.hash()),
@@ -362,21 +374,82 @@ async fn oplog_records_batches_under_one_rev() {
     // since filters by rev
     let since = Some(first.rev.clone());
     let ops = store
-        .list_repo_ops(&uri, since, None, 10)
+        .list_repo_ops(&uri, since, None, 10, false)
         .await
         .unwrap()
         .ops;
     assert_eq!(ops.len(), 2);
     assert!(ops.iter().all(|op| op.rev == second.rev));
+    assert!(ops.iter().all(|op| op.value.is_none()), "none asked for");
 
     // cursor pages within the result
-    let page = store.list_repo_ops(&uri, None, None, 1).await.unwrap();
+    let page = store.list_repo_ops(&uri, None, None, 1, true);
+    let page = page.await.unwrap();
     assert!(page.has_more);
     assert_eq!(page.ops.len(), 1);
     let cursor = Some(page.ops[0].id);
-    let rest = store.list_repo_ops(&uri, None, cursor, 10).await.unwrap();
+    let rest = store.list_repo_ops(&uri, None, cursor, 10, true);
+    let rest = rest.await.unwrap();
     assert!(!rest.has_more);
     assert_eq!(rest.ops.len(), 3);
+}
+
+/// A page of large records ends before it carries more than
+/// [`PAGE_VALUE_BYTES`] of them, and the pages after it carry the rest. A
+/// record larger than that has a page to itself.
+#[tokio::test]
+async fn a_page_ends_before_its_values_are_too_large() {
+    let (_dir, store) = store().await;
+    let space = space();
+    let uri = space.uri();
+    let sizes = [600_000, 400_000, 100_000, PAGE_VALUE_BYTES, 1];
+    let paths: Vec<String> = (0..sizes.len()).map(|n| format!("3k{n}")).collect();
+    let writes = paths.iter().zip(sizes);
+    let writes = writes.map(|(rkey, size)| create(rkey, &"x".repeat(size)));
+    store
+        .apply_writes(&space, writes.collect(), vec![], DEFAULT_OPLOG_WINDOW)
+        .await
+        .unwrap();
+
+    let (mut records, mut cursor) = (Vec::new(), None);
+    loop {
+        let page = store.list_records(&uri, None, 10, cursor, true);
+        let page = page.await.unwrap();
+        let rkeys: Vec<String> = page.records.iter().map(|r| r.rkey.clone()).collect();
+        cursor = Some(format!("{POST}/{}", rkeys.last().unwrap()));
+        records.push(rkeys);
+        if !page.has_more {
+            break;
+        }
+    }
+    assert_eq!(
+        records,
+        [&paths[0..2], &paths[2..3], &paths[3..4], &paths[4..5]]
+    );
+
+    let (mut ops, mut cursor) = (Vec::new(), None);
+    loop {
+        let page = store.list_repo_ops(&uri, None, cursor, 10, true);
+        let page = page.await.unwrap();
+        assert!(page.ops.iter().all(|op| op.value.is_some()));
+        cursor = page.ops.last().map(|op| op.id);
+        ops.push(page.ops.into_iter().map(|op| op.rkey).collect::<Vec<_>>());
+        if !page.has_more {
+            break;
+        }
+    }
+    assert_eq!(ops, records);
+
+    // Without their values all fit on one page.
+    let page = store.list_records(&uri, None, 10, None, false);
+    let page = page.await.unwrap();
+    assert!(!page.has_more);
+    assert_eq!(page.records.len(), paths.len());
+    assert!(page.records.iter().all(|record| record.value.is_empty()));
+    let page = store.list_repo_ops(&uri, None, None, 10, false);
+    let page = page.await.unwrap();
+    assert!(!page.has_more);
+    assert_eq!(page.ops.len(), paths.len());
 }
 
 #[tokio::test]
@@ -401,7 +474,7 @@ async fn compaction_advances_the_floor_of_the_history() {
         (Some(revs[0].clone()), false),
         (Some(revs[2].clone()), true),
     ] {
-        let page = store.list_repo_ops(&uri, since.clone(), None, 10);
+        let page = store.list_repo_ops(&uri, since.clone(), None, 10, true);
         let page = page.await.unwrap();
         let kept: Vec<&str> = page.ops.iter().map(|op| op.rev.as_str()).collect();
         assert_eq!(kept, revs[3..]);
@@ -432,8 +505,11 @@ async fn list_records_pagination_and_filters() {
         .await
         .unwrap();
 
-    let all = store.list_records(&uri, None, 10, None).await.unwrap();
+    let all = store.list_records(&uri, None, 10, None, true);
+    let all = all.await.unwrap();
+    assert!(!all.has_more);
     let paths: Vec<String> = all
+        .records
         .iter()
         .map(|r| format!("{}/{}", r.collection, r.rkey))
         .collect();
@@ -447,22 +523,25 @@ async fn list_records_pagination_and_filters() {
     );
 
     let filtered = store
-        .list_records(&uri, Some("com.example.post".to_string()), 10, None)
+        .list_records(&uri, Some(POST.to_string()), 2, None, true)
         .await
         .unwrap();
-    assert_eq!(filtered.len(), 2);
+    assert_eq!(filtered.records.len(), 2);
+    assert!(!filtered.has_more, "a full page can be the last one");
 
-    let page = store.list_records(&uri, None, 2, None).await.unwrap();
-    assert_eq!(page.len(), 2);
-    let cursor = format!("{}/{}", page[1].collection, page[1].rkey);
+    let page = store.list_records(&uri, None, 2, None, true);
+    let page = page.await.unwrap();
+    assert!(page.has_more);
+    assert_eq!(page.records.len(), 2);
+    let last = &page.records[1];
+    let cursor = format!("{}/{}", last.collection, last.rkey);
     let rest = store
-        .list_records(&uri, None, 2, Some(cursor))
+        .list_records(&uri, None, 2, Some(cursor), true)
         .await
         .unwrap();
-    assert_eq!(rest.len(), 1);
-    assert_eq!(rest[0].rkey, "b");
-
-    assert_eq!(store.export_repo(&uri).await.unwrap().1.len(), 3);
+    assert!(!rest.has_more);
+    assert_eq!(rest.records.len(), 1);
+    assert_eq!(rest.records[0].rkey, "b");
 }
 
 /// The shapes the reference's `enumBlobRefs` and `isLegacyBlobRef` tell apart.
@@ -584,7 +663,8 @@ async fn repo_lifecycle_flags_and_listing() {
         err.downcast_ref::<SpaceStoreError>(),
         Some(SpaceStoreError::RepoNotFound(_))
     ));
-    let err = store.list_repo_ops(&uri, None, None, 10).await.unwrap_err();
+    let err = store.list_repo_ops(&uri, None, None, 10, true);
+    let err = err.await.unwrap_err();
     assert!(matches!(
         err.downcast_ref::<SpaceStoreError>(),
         Some(SpaceStoreError::RepoNotFound(_))
@@ -1444,7 +1524,8 @@ async fn clearing_and_importing_advance_past_the_current_revision() {
             store.clear_repo(&space, &[]).await.unwrap().unwrap()
         };
         assert!(commit.rev > written, "{} after {written}", commit.rev);
-        let page = store.list_repo_ops(&uri, None, None, 10).await.unwrap();
+        let page = store.list_repo_ops(&uri, None, None, 10, true);
+        let page = page.await.unwrap();
         assert!(page.ops.is_empty(), "{:?}", page.ops);
         assert_eq!(page.repo.rev, commit.rev);
         assert!(page.repo.has_history_since(Some(&commit.rev)));

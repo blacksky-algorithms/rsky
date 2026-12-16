@@ -1,27 +1,33 @@
 use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
+use crate::actor_store::repo::sql_repo::EXPORT_DEADLINE;
 use crate::actor_store::space::commit::{sign_commit, COMMIT_VERSION};
+use crate::actor_store::space::export::SpaceExport;
+use crate::actor_store::space::SpaceRecordRow;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::kem::ActorKemKeys;
 use crate::apis::com::atproto::space::{
     internal_error, open_local_repo, parse_space_uri, space_error,
 };
 use crate::apis::ApiError;
+use crate::exports::{until_failure, ByteStream, Exports};
 use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceExportAuth};
 use crate::space_mac::{
     append_vary_header, beta_mac, compute_response_mac, format_mac_header, set_beta_mac_headers,
     AcceptSignatureHeader, MacType, WantMacHeader, MAC_HEADER_NAME,
 };
 use crate::space_scope::SpaceRequest;
+use futures::stream::{self, Stream, StreamExt};
 use lexicon_cid::Cid;
 use rocket::http::Header;
+use rocket::response::stream::ReaderStream;
 use rocket::response::{self, Responder, Response};
 use rocket::{Request, State};
-use rsky_space::car::repo_car_bytes;
+use rsky_space::car::{repo_car_head, write_car_block};
 use rsky_space::mac::{commit_mac_headers, CommitFields, MacProfile};
 use rsky_space::space_id::UriForm;
-use rsky_space::star::{encode_repo_star, StarFraming};
-use std::collections::{BTreeMap, HashMap};
+use rsky_space::star::{repo_star_metadata, star_end, star_head, write_star_pair, StarFraming};
+use std::io::Cursor;
 use std::str::FromStr;
 
 /// The STAR archive's media type, as the `getRepo` and `exportSpaceMeta`
@@ -33,7 +39,7 @@ pub const CAR_CONTENT_TYPE: &str = "application/vnd.ipld.car";
 
 /// A repo archive response, STAR or CAR, with optional MAC header support.
 pub struct CarResponder {
-    data: Vec<u8>,
+    body: ByteStream,
     content_type: &'static str,
     mac: Option<([u8; 32], MacType, u32)>,
     /// The 0016 beta's Accept-Signature MAC, when one was asked for.
@@ -41,13 +47,12 @@ pub struct CarResponder {
 }
 
 impl CarResponder {
-    pub fn new(data: Vec<u8>) -> Self {
-        Self::with_content_type(data, CAR_CONTENT_TYPE)
-    }
-
-    pub fn with_content_type(data: Vec<u8>, content_type: &'static str) -> Self {
+    pub fn new<S>(archive: S, content_type: &'static str) -> Self
+    where
+        S: Stream<Item = anyhow::Result<Vec<u8>>> + Send + 'static,
+    {
         Self {
-            data,
+            body: Box::pin(until_failure(archive)),
             content_type,
             mac: None,
             beta: None,
@@ -70,7 +75,7 @@ impl<'r> Responder<'r, 'static> for CarResponder {
     fn respond_to(self, _req: &'r Request<'_>) -> response::Result<'static> {
         let mut response = Response::build()
             .header(Header::new("content-type", self.content_type))
-            .sized_body(self.data.len(), std::io::Cursor::new(self.data))
+            .streamed_body(ReaderStream::from(self.body.map(Cursor::new)))
             .finalize();
 
         // Always add Vary header for caching: the archive format follows
@@ -90,6 +95,26 @@ impl<'r> Responder<'r, 'static> for CarResponder {
 
         Ok(response)
     }
+}
+
+/// An archive as it is sent: its head, each record as `write` puts it, and its
+/// end, which follows only when every record did.
+fn archive(
+    head: Vec<u8>,
+    export: SpaceExport,
+    end: &'static [u8],
+    write: impl Fn(&SpaceRecordRow, &mut Vec<u8>) -> anyhow::Result<()> + Send + 'static,
+) -> impl Stream<Item = anyhow::Result<Vec<u8>>> + Send + 'static {
+    let records = export.records().map(move |batch| {
+        let mut out = Vec::new();
+        for record in batch? {
+            write(&record, &mut out)?;
+        }
+        Ok(out)
+    });
+    stream::iter([Ok(head)])
+        .chain(records)
+        .chain(stream::iter([Ok(end.to_vec())]))
 }
 
 /// Serialize a whole permissioned repo (spec §Repo serialization).
@@ -112,6 +137,7 @@ pub async fn space_get_repo(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     account_manager: AccountManager,
+    exports: &State<Exports>,
 ) -> Result<CarResponder, ApiError> {
     let SpaceExportAuth(auth) = auth;
     let space_id = parse_space_uri(&space)?;
@@ -134,58 +160,53 @@ pub async fn space_get_repo(
     // answers `RepoNotFound`, the error the getRepo lexicon declares. Clients
     // read it as an empty repo; `SpaceNotFound` would read as being refused.
     // A deleted space's repo still answers `SpaceDeleted`.
-    let (state, rows) = reader
-        .space
-        .export_repo(&space_id.uri())
-        .await
-        .map_err(space_error)?;
-    let hash = state.hash();
-    let rev = state.rev;
     let wants_car = accept.is_some_and(|accept| {
         accept
             .media_types()
             .any(|media| media.top() == "application" && media.sub() == "vnd.ipld.car")
     });
+    let slot = exports.space_slot().await?;
+    let export = reader
+        .space
+        .export_repo(&space_id.uri(), wants_car, EXPORT_DEADLINE, slot)
+        .await
+        .map_err(space_error)?;
+    let hash = export.repo.hash();
+    let rev = export.repo.rev.clone();
     let mut responder = if wants_car {
-        let mut entries: BTreeMap<String, Cid> = BTreeMap::new();
-        let mut blocks: HashMap<Cid, Vec<u8>> = HashMap::new();
-        for row in rows {
-            let cid =
-                Cid::from_str(&row.cid).map_err(internal_error("stored cid failed to parse"))?;
-            entries.insert(format!("{}/{}", row.collection, row.rkey), cid);
-            blocks.insert(cid, row.value);
-        }
         let keypair = reader
             .keypair()
             .await
             .map_err(internal_error("missing actor keypair"))?;
         let commit = sign_commit(&keypair, &space_id.uri(), &repo, &rev, &hash)
             .map_err(internal_error("commit signing failed"))?;
-        let car = repo_car_bytes(&commit, &entries, move |cid| blocks.get(cid).cloned())
+        let head = repo_car_head(&commit, &export.index)
             .await
             .map_err(internal_error("car serialization failed"))?;
-        CarResponder::new(car)
+        let car = archive(head, export, &[], |record, out| {
+            write_car_block(&Cid::from_str(&record.cid)?, &record.value, out);
+            Ok(())
+        });
+        CarResponder::new(car, CAR_CONTENT_TYPE)
     } else {
-        let records = rows
-            .into_iter()
-            .map(|row| (format!("{}/{}", row.collection, row.rkey), row.value))
-            .collect();
         // A caller naming the space in the 0016 beta form gets the beta's
         // framed archive; an alpha caller gets the STAR-lite it reads.
         let framing = match space_id.form {
             UriForm::Beta => StarFraming::Framed,
             UriForm::Alpha => StarFraming::Unframed,
         };
-        let star = encode_repo_star(
-            framing,
-            &space_id.display_uri(),
-            &repo,
-            &rev,
-            &hash,
-            records,
-        )
-        .map_err(internal_error("star serialization failed"))?;
-        CarResponder::with_content_type(star, STAR_CONTENT_TYPE)
+        let metadata = repo_star_metadata(&space_id.display_uri(), &repo, &rev, &hash);
+        let star = archive(
+            star_head(&metadata),
+            export,
+            star_end(framing),
+            move |record, out| {
+                let path = format!("{}/{}", record.collection, record.rkey);
+                write_star_pair(framing, &path, &record.value, out);
+                Ok(())
+            },
+        );
+        CarResponder::new(star, STAR_CONTENT_TYPE)
     };
 
     // Compute MAC if requested (MAC authenticates the commit, not the archive)

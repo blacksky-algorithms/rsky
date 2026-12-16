@@ -22,14 +22,18 @@ const WAIT_FOR_SLOT: Duration = Duration::from_secs(30);
 pub struct Exports {
     repo: Arc<Semaphore>,
     blob: Arc<Semaphore>,
+    /// Apart from `repo`, which anybody can fill: a space's syncers do not
+    /// wait behind the exports of public repositories.
+    space: Arc<Semaphore>,
     wait: Duration,
 }
 
 impl Exports {
-    pub fn new(repo_slots: usize, blob_slots: usize) -> Self {
+    pub fn new(repo_slots: usize, blob_slots: usize, space_slots: usize) -> Self {
         Exports {
             repo: Arc::new(Semaphore::new(repo_slots.max(1))),
             blob: Arc::new(Semaphore::new(blob_slots.max(1))),
+            space: Arc::new(Semaphore::new(space_slots.max(1))),
             wait: WAIT_FOR_SLOT,
         }
     }
@@ -38,6 +42,7 @@ impl Exports {
         Exports::new(
             env_int("PDS_MAX_CONCURRENT_EXPORTS").unwrap_or(4),
             env_int("PDS_MAX_CONCURRENT_BLOB_READS").unwrap_or(32),
+            env_int("PDS_MAX_CONCURRENT_SPACE_EXPORTS").unwrap_or(16),
         )
     }
 
@@ -52,6 +57,14 @@ impl Exports {
 
     pub fn blob_slots_free(&self) -> usize {
         self.blob.available_permits()
+    }
+
+    pub fn space_slots_free(&self) -> usize {
+        self.space.available_permits()
+    }
+
+    pub async fn space_slot(&self) -> Result<ExportGuard, ApiError> {
+        Self::slot(&self.space, self.wait, "space exports").await
     }
 
     pub async fn repo_slot(&self) -> Result<ExportGuard, ApiError> {
@@ -114,11 +127,29 @@ impl<S: Stream, G: Unpin> Stream for Guarded<S, G> {
     }
 }
 
-/// A repository export sent as it is produced. A failure after the first
-/// bytes have gone out ends the body early, which the client sees as a
-/// CAR that does not verify.
+/// A body sent as it is produced.
+pub type ByteStream = Pin<Box<dyn Stream<Item = Vec<u8>> + Send>>;
+
+/// The bytes a stream yields before its first failure. A failure after the
+/// first bytes have gone out can only end the body early, which the client
+/// sees as an archive that does not verify.
+pub fn until_failure<S>(stream: S) -> impl Stream<Item = Vec<u8>> + Send + 'static
+where
+    S: Stream<Item = anyhow::Result<Vec<u8>>> + Send + 'static,
+{
+    stream
+        .map(|chunk| {
+            chunk
+                .inspect_err(|err| tracing::error!(?err, "repository export failed"))
+                .ok()
+        })
+        .take_while(|chunk| futures::future::ready(chunk.is_some()))
+        .filter_map(futures::future::ready)
+}
+
+/// A repository export sent as it is produced.
 pub struct CarStream {
-    stream: Pin<Box<dyn Stream<Item = Vec<u8>> + Send>>,
+    stream: ByteStream,
 }
 
 impl CarStream {
@@ -126,16 +157,8 @@ impl CarStream {
     where
         S: Stream<Item = anyhow::Result<Vec<u8>>> + Send + 'static,
     {
-        let bytes = stream
-            .map(|chunk| {
-                chunk
-                    .inspect_err(|err| tracing::error!(?err, "repository export failed"))
-                    .ok()
-            })
-            .take_while(|chunk| futures::future::ready(chunk.is_some()))
-            .filter_map(futures::future::ready);
         CarStream {
-            stream: Box::pin(Guarded::new(bytes, guard)),
+            stream: Box::pin(Guarded::new(until_failure(stream), guard)),
         }
     }
 }
@@ -220,8 +243,8 @@ impl<S: AsyncSeek, G: Unpin> AsyncSeek for Guarded<S, G> {
     }
 }
 
-impl<'r> Responder<'r, 'r> for BlobBody {
-    fn respond_to(self, _req: &'r Request<'_>) -> response::Result<'r> {
+impl<'r> Responder<'r, 'static> for BlobBody {
+    fn respond_to(self, _req: &'r Request<'_>) -> response::Result<'static> {
         Response::build()
             .header(Header::new("content-type", self.mime_type))
             .header(Header::new(
@@ -240,8 +263,15 @@ mod tests {
 
     #[tokio::test]
     async fn slots_are_bounded_and_released_with_the_body() {
-        let exports = Exports::new(1, 1).with_wait(Duration::from_millis(50));
+        let exports = Exports::new(1, 1, 1).with_wait(Duration::from_millis(50));
         assert_eq!(exports.repo_slots_free(), 1);
+        let space_guard = exports.space_slot().await.unwrap();
+        assert_eq!(exports.space_slots_free(), 0);
+        assert_eq!(exports.repo_slots_free(), 1);
+        let refused = exports.space_slot().await.map(drop).unwrap_err();
+        assert!(matches!(refused, ApiError::Overloaded(message) if message.contains("space")));
+        drop(space_guard);
+        assert_eq!(exports.space_slots_free(), 1);
         let guard = exports.repo_slot().await.unwrap();
         assert_eq!(exports.repo_slots_free(), 0);
         let refused = exports.repo_slot().await.map(drop).unwrap_err();

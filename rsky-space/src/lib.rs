@@ -37,7 +37,7 @@ pub mod space_id;
 pub mod star;
 pub mod types;
 
-pub use car::{repo_car_bytes, write_repo_car, RepoCarValidator};
+pub use car::{repo_car_bytes, repo_car_head, write_car_block, write_repo_car, RepoCarValidator};
 pub use error::{Result, SpaceError};
 pub use jwk::{verify_es256, EcJwk, JwkSet};
 pub use lthash::LtHash;

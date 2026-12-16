@@ -51,7 +51,7 @@ pub async fn space_list_repos(
             space_rev: writer.space_rev,
             // The pre-alpha `rev` and `hash`, for syncers built before the
             // writer set was sequenced; see `WriterRef::rev`.
-            rev: writer.rev.clone(),
+            rev: Some(writer.rev.clone()),
             hash: writer.hash,
             repo_rev: writer.rev,
         })

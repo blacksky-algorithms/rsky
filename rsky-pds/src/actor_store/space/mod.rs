@@ -22,8 +22,13 @@ use std::str::FromStr;
 use thiserror::Error;
 
 pub mod commit;
+pub mod export;
 
 pub const DEFAULT_OPLOG_WINDOW: usize = 10_000;
+
+/// The record values one page may carry. A page that would carry more ends
+/// early, with a cursor, but never before its first row.
+pub const PAGE_VALUE_BYTES: usize = 1024 * 1024;
 
 /// Oplog retention window (rows per space), from `PDS_SPACE_OPLOG_WINDOW`.
 pub fn oplog_window() -> usize {
@@ -162,6 +167,13 @@ pub struct SpaceOplogRow {
     pub prev: Option<String>,
     /// Current record bytes, inlined only when this op's cid is still current.
     pub value: Option<Vec<u8>>,
+}
+
+/// A page of a repo's records, in `(collection, rkey)` order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceRecordPage {
+    pub records: Vec<SpaceRecordRow>,
+    pub has_more: bool,
 }
 
 /// A page of a repo's operation log, with the repo as it was when the page was
@@ -483,8 +495,6 @@ impl SpaceStore {
             .await
     }
 
-    /// List records ordered by `(collection, rkey)`. The cursor is the last
-    /// returned `collection/rkey` path.
     /// The collections the repo in `space_uri` holds records in, in order.
     pub async fn list_collections(&self, space_uri: &str) -> Result<Vec<String>> {
         let space_uri = space_uri.to_string();
@@ -502,13 +512,17 @@ impl SpaceStore {
             .await
     }
 
+    /// List records ordered by `(collection, rkey)`. The cursor is the last
+    /// returned `collection/rkey` path. Without `values` each row's value is
+    /// left empty.
     pub async fn list_records(
         &self,
         space_uri: &str,
         collection: Option<String>,
         limit: usize,
         cursor: Option<String>,
-    ) -> Result<Vec<SpaceRecordRow>> {
+        values: bool,
+    ) -> Result<SpaceRecordPage> {
         let space_uri = space_uri.to_string();
         // A cursor is `collection/rkey`, which is what this read answers with.
         // Dropping one that does not parse would serve the first page to a
@@ -525,12 +539,13 @@ impl SpaceStore {
         self.db
             .run(move |conn| {
                 let mut sql = String::from(
-                    "SELECT collection, rkey, cid, rev, value FROM space_record WHERE space_uri = ?1",
+                    "SELECT collection, rkey, cid, rev, CASE WHEN ?2 THEN value ELSE x'' END \
+                     FROM space_record WHERE space_uri = ?1",
                 );
                 let mut args: Vec<Box<dyn rusqlite::ToSql>> =
-                    vec![Box::new(space_uri.clone())];
+                    vec![Box::new(space_uri.clone()), Box::new(values)];
                 if let Some(ref collection) = collection {
-                    sql.push_str(" AND collection = ?2");
+                    sql.push_str(" AND collection = ?3");
                     args.push(Box::new(collection.clone()));
                 }
                 if let Some((ref c, ref r)) = cursor {
@@ -543,52 +558,30 @@ impl SpaceStore {
                     args.push(Box::new(c.clone()));
                     args.push(Box::new(r.clone()));
                 }
-                sql.push_str(&format!(" ORDER BY collection, rkey LIMIT {limit}"));
+                sql.push_str(" ORDER BY collection, rkey");
                 let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt
-                    .query_map(
-                        rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())),
-                        row_to_record,
-                    )?
-                    .collect::<Result<Vec<SpaceRecordRow>, rusqlite::Error>>()?;
-                Ok(rows)
-            })
-            .await
-    }
-
-    /// A repo, erroring when it is missing or deleted, with every record in it
-    /// in `(collection, rkey)` order. They are read together, so the repo's
-    /// digest is that of the records.
-    pub async fn export_repo(
-        &self,
-        space_uri: &str,
-    ) -> Result<(SpaceRepoState, Vec<SpaceRecordRow>)> {
-        let space_uri = space_uri.to_string();
-        self.db
-            .snapshot(move |tx| {
-                let repo = live_repo_state_in(tx, &space_uri)?;
-                let mut stmt = tx.prepare(
-                    "SELECT collection, rkey, cid, rev, value FROM space_record \
-                     WHERE space_uri = ?1 ORDER BY collection, rkey",
-                )?;
-                let records = stmt
-                    .query_map([&space_uri], row_to_record)?
-                    .collect::<Result<Vec<SpaceRecordRow>, rusqlite::Error>>()?;
-                Ok((repo, records))
+                let rows =
+                    stmt.query(rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())))?;
+                let (records, has_more) =
+                    read_page(rows, limit, row_to_record, |record| record.value.len())?;
+                Ok(SpaceRecordPage { records, has_more })
             })
             .await
     }
 
     /// Oplog entries after `since` (all that are kept when `None`), paginated
-    /// by row id. Compaction may have dropped some of them: see
-    /// [`SpaceRepoState::has_history_since`]. The page and its repo are read
-    /// together, so the last page leads to exactly the repo's digest.
+    /// by row id, each with its record's value when `values` is asked for and
+    /// the record is still the one the entry wrote. Compaction may have
+    /// dropped some of them: see [`SpaceRepoState::has_history_since`]. The
+    /// page and its repo are read together, so the last page leads to exactly
+    /// the repo's digest.
     pub async fn list_repo_ops(
         &self,
         space_uri: &str,
         since: Option<String>,
         cursor: Option<i64>,
         limit: usize,
+        values: bool,
     ) -> Result<SpaceOplogPage> {
         let space_uri = space_uri.to_string();
         self.db
@@ -596,32 +589,30 @@ impl SpaceStore {
                 let repo = live_repo_state_in(tx, &space_uri)?;
                 let mut stmt = tx.prepare(
                     "SELECT o.id, o.rev, o.collection, o.rkey, o.cid, o.prev, \
+                            CASE WHEN ?4 THEN \
                             (SELECT r.value FROM space_record r \
                              WHERE r.space_uri = o.space_uri AND r.collection = o.collection \
-                               AND r.rkey = o.rkey AND r.cid = o.cid) \
+                               AND r.rkey = o.rkey AND r.cid = o.cid) END \
                      FROM space_oplog o \
                      WHERE o.space_uri = ?1 AND (?2 IS NULL OR o.rev > ?2) \
                        AND (?3 IS NULL OR o.id > ?3) \
-                     ORDER BY o.id LIMIT ?4",
+                     ORDER BY o.id",
                 )?;
-                let mut ops = stmt
-                    .query_map(
-                        params![space_uri, since, cursor, (limit + 1) as i64],
-                        |row| {
-                            Ok(SpaceOplogRow {
-                                id: row.get(0)?,
-                                rev: row.get(1)?,
-                                collection: row.get(2)?,
-                                rkey: row.get(3)?,
-                                cid: row.get(4)?,
-                                prev: row.get(5)?,
-                                value: row.get(6)?,
-                            })
-                        },
-                    )?
-                    .collect::<Result<Vec<SpaceOplogRow>, rusqlite::Error>>()?;
-                let has_more = ops.len() > limit;
-                ops.truncate(limit);
+                let rows = stmt.query(params![space_uri, since, cursor, values])?;
+                let read_op = |row: &rusqlite::Row| {
+                    Ok(SpaceOplogRow {
+                        id: row.get(0)?,
+                        rev: row.get(1)?,
+                        collection: row.get(2)?,
+                        rkey: row.get(3)?,
+                        cid: row.get(4)?,
+                        prev: row.get(5)?,
+                        value: row.get(6)?,
+                    })
+                };
+                let (ops, has_more) = read_page(rows, limit, read_op, |op| {
+                    op.value.as_ref().map_or(0, Vec::len)
+                })?;
                 Ok(SpaceOplogPage {
                     ops,
                     has_more,
@@ -1907,6 +1898,26 @@ impl SpaceStore {
             })
             .await
     }
+}
+
+/// Reads a page of at most `limit` rows, carrying at most [`PAGE_VALUE_BYTES`]
+/// of values unless its first row alone does, and whether rows are left.
+fn read_page<T>(
+    mut rows: rusqlite::Rows,
+    limit: usize,
+    read: impl Fn(&rusqlite::Row) -> Result<T, rusqlite::Error>,
+    value_bytes: impl Fn(&T) -> usize,
+) -> Result<(Vec<T>, bool)> {
+    let (mut page, mut bytes) = (Vec::new(), 0);
+    while let Some(row) = rows.next()? {
+        let item = read(row)?;
+        bytes += value_bytes(&item);
+        if page.len() == limit || (bytes > PAGE_VALUE_BYTES && !page.is_empty()) {
+            return Ok((page, true));
+        }
+        page.push(item);
+    }
+    Ok((page, false))
 }
 
 fn row_to_record(row: &rusqlite::Row) -> Result<SpaceRecordRow, rusqlite::Error> {

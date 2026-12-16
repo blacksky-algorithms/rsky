@@ -161,6 +161,7 @@ Mount a volume at `PDS_DATA_DIRECTORY` to persist data.
 | `PDS_UPLOAD_SPOOL_DIR` | Where uploads are spooled while hashed and stored (default under the system temp dir) |
 | `PDS_MAX_CONCURRENT_EXPORTS` | Repository exports served at once (default 4); further requests wait up to 30 s, then 503 |
 | `PDS_MAX_CONCURRENT_BLOB_READS` | Blob downloads served at once (default 32) |
+| `PDS_MAX_CONCURRENT_SPACE_EXPORTS` | Space repository exports served at once (default 16) |
 | `PDS_RATE_LIMITS_ENABLED` | Apply the reference PDS's request limits (default false) |
 | `PDS_RATE_LIMIT_BYPASS_KEY` | Value of an `x-ratelimit-bypass` header that skips every limit |
 | `PDS_RATE_LIMIT_BYPASS_IPS` | Comma-separated addresses that skip every limit |
@@ -410,9 +411,9 @@ shape (`level` 30/40/50, `time`, `pid`, `hostname`, `name`, `msg`, nested
 fields), with every request logged as `request completed`.
 
 Repository exports and blob downloads are streamed and bounded by
-`PDS_MAX_CONCURRENT_EXPORTS` and `PDS_MAX_CONCURRENT_BLOB_READS`. Uploads
-are spooled to disk and refused with `413 PayloadTooLarge` one byte past
-`PDS_BLOB_UPLOAD_LIMIT`.
+`PDS_MAX_CONCURRENT_EXPORTS`, `PDS_MAX_CONCURRENT_SPACE_EXPORTS` and
+`PDS_MAX_CONCURRENT_BLOB_READS`. Uploads are spooled to disk and refused with
+`413 PayloadTooLarge` one byte past `PDS_BLOB_UPLOAD_LIMIT`.
 
 With `PDS_RATE_LIMITS_ENABLED=true` the reference PDS's limits apply: 3000
 XRPC requests per address per five minutes (repository exports have their

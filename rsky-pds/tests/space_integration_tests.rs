@@ -1246,7 +1246,7 @@ async fn record_write_and_read_flow() {
     // the unsigned one, which `check_space_commit` covers elsewhere.
     verify_lexicon_commit(&body["commit"], &author_key, &s.space, AUTHOR_DID);
 
-    // pagination: every page carries the commit (0016 beta)
+    // pagination: the alpha form carries the commit on its last page only
     let (status, body) = get_json(
         &s.client,
         &format!(
@@ -1257,7 +1257,7 @@ async fn record_write_and_read_flow() {
     )
     .await;
     assert_eq!(status, Status::Ok);
-    verify_lexicon_commit(&body["commit"], &author_key, &s.space, AUTHOR_DID);
+    assert!(body.get("commit").is_none(), "{body}");
     let cursor = body["cursor"].as_str().unwrap().to_string();
     let (status, body) = get_json(
         &s.client,
@@ -6042,6 +6042,105 @@ async fn every_list_repo_ops_page_carries_the_commit() {
     assert_eq!(last["commit"], first["commit"]);
 }
 
+/// An alpha syncer takes the first page that carries a commit for the last
+/// one, so no page before that carries one.
+#[tokio::test]
+async fn only_the_last_alpha_list_repo_ops_page_carries_the_commit() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    let rkeys = ["3kone", "3ktwo", "3kthree"];
+    for rkey in rkeys {
+        create_post(&s, rkey, rkey).await;
+    }
+    let (mut cursor, mut read) = (String::new(), Vec::new());
+    loop {
+        let path = format!(
+            "/xrpc/com.atproto.space.listRepoOps?space={}&repo={AUTHOR_DID}&limit=1{cursor}",
+            s.space
+        );
+        let (status, page) = get_json(&s.client, &path, &credential).await;
+        assert_eq!(status, Status::Ok, "{page}");
+        assert_eq!(page["ops"].as_array().unwrap().len(), 1, "{page}");
+        assert_eq!(page["ops"][0]["value"]["text"], page["ops"][0]["rkey"]);
+        read.push(page["ops"][0]["rkey"].clone());
+        match page.get("cursor") {
+            Some(next) => {
+                assert!(page.get("commit").is_none(), "{page}");
+                cursor = format!("&cursor={}", next.as_str().unwrap());
+            }
+            None => {
+                assert!(page["commit"]["sig"].is_object(), "{page}");
+                break;
+            }
+        }
+    }
+    assert_eq!(read, rkeys);
+}
+
+/// A syncer built before the alpha refuses a page with a row that has no
+/// `rev`, so a writer whose revision is not known has an empty one.
+#[tokio::test]
+async fn list_repos_names_the_revision_of_every_writer() {
+    let s = setup().await;
+    let credential = mint_credential(&s).await;
+    let actor_store = s.client.rocket().state::<ActorStore>().unwrap();
+    let space_id = rsky_space::space_id::SpaceId::parse(&s.space).unwrap();
+    actor_store
+        .transact_space(AUTHOR_DID)
+        .await
+        .unwrap()
+        .space
+        .upsert_writer(&space_id.uri(), MEMBER_DID, "", None)
+        .await
+        .unwrap();
+    let path = format!("/xrpc/com.atproto.space.listRepos?space={}", s.space);
+    let (status, body) = get_json(&s.client, &path, &credential).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["repos"][0]["did"], MEMBER_DID, "{body}");
+    assert_eq!(body["repos"][0]["rev"], "", "{body}");
+}
+
+/// A blob goes out with what its upload recorded about it, and as a download:
+/// a browser neither renders it nor guesses at its type.
+#[tokio::test]
+async fn a_space_blob_is_served_as_a_download() {
+    let s = setup().await;
+    let bytes = image(91);
+    let blob = upload_image(&s.client, &s.author_token, bytes.clone()).await;
+    let cid = blob["ref"]["$link"].as_str().unwrap();
+    let record = json!({"text": "with a photo", "photo": blob});
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "record": record}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let path = format!(
+        "/xrpc/com.atproto.space.getBlob?space={}&repo={AUTHOR_DID}&cid={cid}",
+        s.space
+    );
+    let mut request = s.client.get(&path);
+    for header in auth_headers(&s.client, "GET", &path, &s.author_token) {
+        request = request.header(header);
+    }
+    let response = request.dispatch().await;
+    assert_eq!(response.status(), Status::Ok);
+    let disposition = format!("attachment; filename=\"{cid}\"");
+    for (name, value) in [
+        ("content-type", "image/png"),
+        ("content-security-policy", "default-src 'none'; sandbox"),
+        ("x-content-type-options", "nosniff"),
+        ("content-disposition", disposition.as_str()),
+    ] {
+        assert_eq!(response.headers().get_one(name), Some(value), "{name}");
+    }
+    assert_eq!(response.body().preset_size(), Some(bytes.len()));
+    assert_eq!(response.into_bytes().await.unwrap(), bytes);
+}
+
 /// A space record is encoded in the atproto data model, as a public record
 /// is: `{"$link": cid}` is a CID and `{"$bytes": base64}` is a byte string in
 /// its DAG-CBOR, so its CID is the one every other implementation computes.
@@ -6304,9 +6403,10 @@ async fn delete_space_deletes_the_authority_s_own_repo_and_keeps_members_records
     assert!(
         authority
             .space
-            .list_records(&s.space, None, 10, None)
+            .list_records(&s.space, None, 10, None, true)
             .await
             .unwrap()
+            .records
             .is_empty(),
         "the authority's records are deleted"
     );
@@ -6316,7 +6416,8 @@ async fn delete_space_deletes_the_authority_s_own_repo_and_keeps_members_records
     assert!(state.deleted, "the authority's repo is deleted");
     assert_eq!(state.hash(), rsky_space::lthash::LtHash::new().hash());
     let member = store(MEMBER_DID).await;
-    let (_, kept) = member.space.export_repo(&s.space).await.unwrap();
+    let kept = member.space.list_records(&s.space, None, 10, None, true);
+    let kept = kept.await.unwrap().records;
     assert_eq!(kept.len(), 1, "the member's records stay");
 }
 

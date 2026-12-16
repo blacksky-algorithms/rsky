@@ -53,7 +53,7 @@ fn err(msg: impl Into<String>) -> SpaceError {
     SpaceError::Decode(msg.into())
 }
 
-fn write_varint(mut n: u64, out: &mut Vec<u8>) {
+pub(crate) fn write_varint(mut n: u64, out: &mut Vec<u8>) {
     loop {
         let byte = (n & 0x7f) as u8;
         n >>= 7;
@@ -508,34 +508,67 @@ pub fn encode_star_as(
     metadata: &Drisl,
     pairs: &[(String, Vec<u8>)],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64);
-    out.extend(STAR_MAGIC);
-    let meta = metadata.encode_to_vec();
-    write_varint(meta.len() as u64, &mut out);
-    out.extend(meta);
+    let mut out = star_head(metadata);
     for (key, value) in pairs {
-        if framing == StarFraming::Framed {
-            out.push(PAIR_MARKER);
-        }
-        write_varint(key.len() as u64, &mut out);
-        out.extend(key.as_bytes());
-        write_varint(value.len() as u64, &mut out);
-        out.extend(value);
+        write_star_pair(framing, key, value, &mut out);
     }
-    if framing == StarFraming::Framed {
-        out.push(END_MARKER);
-    }
+    out.extend(star_end(framing));
     out
 }
 
-/// Serialize a space repo with the `atproto-space-repo` profile (spec §Repo
-/// serialization), as `getRepo` serves it.
-///
-/// The metadata is the unsigned commit -- `ver`, `repo`, `space`, `rev`, and
+/// The start of a STAR archive, up to its first pair. An archive too large to
+/// hold is written as this, each pair with [`write_star_pair`], and
+/// [`star_end`].
+pub fn star_head(metadata: &Drisl) -> Vec<u8> {
+    let mut out = STAR_MAGIC.to_vec();
+    let meta = metadata.encode_to_vec();
+    write_varint(meta.len() as u64, &mut out);
+    out.extend(meta);
+    out
+}
+
+/// Append one pair to an archive. Pairs go in strict lexicographic order of
+/// their key bytes.
+pub fn write_star_pair(framing: StarFraming, key: &str, value: &[u8], out: &mut Vec<u8>) {
+    if framing == StarFraming::Framed {
+        out.push(PAIR_MARKER);
+    }
+    write_varint(key.len() as u64, out);
+    out.extend(key.as_bytes());
+    write_varint(value.len() as u64, out);
+    out.extend(value);
+}
+
+/// What follows an archive's last pair.
+pub fn star_end(framing: StarFraming) -> &'static [u8] {
+    match framing {
+        StarFraming::Framed => &[END_MARKER],
+        StarFraming::Unframed => &[],
+    }
+}
+
+/// The metadata of the `atproto-space-repo` profile (spec §Repo
+/// serialization): the unsigned commit -- `ver`, `repo`, `space`, `rev`, and
 /// `data`, the 32-byte digest of the LtHash state -- plus `$type`. It carries
 /// no MAC or signature: the MAC is per request, in the `Atproto-Space-Mac`
-/// response header. Each record is keyed by `{collection}/{rkey}` with its
-/// DRISL bytes as the value.
+/// response header.
+pub fn repo_star_metadata(space: &str, repo: &str, rev: &str, data: &[u8; 32]) -> Drisl {
+    Drisl::Map(vec![
+        (
+            "$type".to_string(),
+            Drisl::Str(PROFILE_SPACE_REPO.to_string()),
+        ),
+        ("ver".to_string(), Drisl::Int(REPO_COMMIT_VERSION)),
+        ("repo".to_string(), Drisl::Str(repo.to_string())),
+        ("space".to_string(), Drisl::Str(space.to_string())),
+        ("rev".to_string(), Drisl::Str(rev.to_string())),
+        ("data".to_string(), Drisl::Bytes(data.to_vec())),
+    ])
+}
+
+/// Serialize a space repo with the `atproto-space-repo` profile, whose
+/// metadata is [`repo_star_metadata`]. Each record is keyed by
+/// `{collection}/{rkey}` with its DRISL bytes as the value.
 ///
 /// `records` are sorted here: the profile requires strict byte order of the
 /// keys, and a reader rejects the whole archive otherwise. A duplicate key is
@@ -555,17 +588,7 @@ pub fn encode_repo_star(
     if records.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return Err(err("duplicate record path in repo archive"));
     }
-    let metadata = Drisl::Map(vec![
-        (
-            "$type".to_string(),
-            Drisl::Str(PROFILE_SPACE_REPO.to_string()),
-        ),
-        ("ver".to_string(), Drisl::Int(REPO_COMMIT_VERSION)),
-        ("repo".to_string(), Drisl::Str(repo.to_string())),
-        ("space".to_string(), Drisl::Str(space.to_string())),
-        ("rev".to_string(), Drisl::Str(rev.to_string())),
-        ("data".to_string(), Drisl::Bytes(data.to_vec())),
-    ]);
+    let metadata = repo_star_metadata(space, repo, rev, data);
     Ok(encode_star_as(framing, &metadata, &records))
 }
 
@@ -1106,7 +1129,7 @@ mod tests {
     /// first rather than after.
     #[test]
     fn a_declared_length_over_the_archive_limit_is_refused() {
-        let mut varint = |n: u64, out: &mut Vec<u8>| {
+        let varint = |n: u64, out: &mut Vec<u8>| {
             let mut n = n;
             loop {
                 let byte = (n & 0x7f) as u8;

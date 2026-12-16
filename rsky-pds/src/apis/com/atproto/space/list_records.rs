@@ -53,18 +53,15 @@ pub async fn space_list_records(
         .live_repo_state(&space_id.uri())
         .await
         .map_err(space_error)?;
-    let rows = reader
+    let page = reader
         .space
-        .list_records(&space_id.uri(), collection, limit, cursor)
+        .list_records(&space_id.uri(), collection, limit, cursor, !exclude_values)
         .await
         .map_err(space_error)?;
-    let cursor = if rows.len() == limit {
-        rows.last()
-            .map(|row| format!("{}/{}", row.collection, row.rkey))
-    } else {
-        None
-    };
-    let records = rows
+    let last = page.records.last().filter(|_| page.has_more);
+    let cursor = last.map(|row| format!("{}/{}", row.collection, row.rkey));
+    let records = page
+        .records
         .into_iter()
         .map(|row| {
             let value = if exclude_values {

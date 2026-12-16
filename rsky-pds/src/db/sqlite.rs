@@ -1,7 +1,7 @@
 // based on https://github.com/bluesky-social/atproto/blob/main/packages/pds/src/db/db.ts
 // and https://github.com/bluesky-social/atproto/blob/main/packages/pds/src/db/util.ts
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -103,14 +103,25 @@ impl Db {
     /// Opens an existing database so that no statement can change it; the
     /// file's journal mode is left as it is.
     pub fn open_read_only(location: impl AsRef<Path>) -> Result<Self> {
+        Ok(Db {
+            conn: Arc::new(Mutex::new(Self::read_only_conn(location)?)),
+        })
+    }
+
+    fn read_only_conn(location: impl AsRef<Path>) -> Result<Connection> {
         let conn = Connection::open_with_flags(
             location,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(Duration::from_millis(RETRY_TIMEOUT_MS))?;
-        Ok(Db {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+        Ok(conn)
+    }
+
+    /// A read-only connection of its own to this database's file, for a read
+    /// so long that nothing else should wait for it.
+    pub fn reader(&self) -> Result<Connection> {
+        let path = self.path().filter(|path| !path.as_os_str().is_empty());
+        Self::read_only_conn(path.context("the database has no file")?)
     }
 
     fn setup_conn(conn: &Connection, synchronous: Synchronous) -> Result<()> {
@@ -290,6 +301,16 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("readonly"), "{err}");
         assert!(Db::open_read_only(dir.path().join("missing.sqlite")).is_err());
+
+        // and so does a second connection to a database open for writing
+        let reader = Db::open(&location).unwrap().reader().unwrap();
+        let val: String = reader
+            .query_row("SELECT val FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(val, "a");
+        assert!(reader.execute("INSERT INTO t VALUES ('b')", []).is_err());
+        let err = Db::open(":memory:").unwrap().reader().unwrap_err();
+        assert!(err.to_string().contains("no file"), "{err}");
     }
 
     #[tokio::test]

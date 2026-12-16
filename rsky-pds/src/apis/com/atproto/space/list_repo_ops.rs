@@ -16,14 +16,29 @@ use crate::space_mac::{
 use crate::space_scope::SpaceRequest;
 use rocket::serde::json::Json;
 use rocket::State;
-use rsky_lexicon::com::atproto::space::{RepoOp, SpaceRepoOpsOutput};
+use rsky_lexicon::com::atproto::space::{ListRepoOpsOutput, RepoOp, SpaceRepoOpsOutput};
 use rsky_space::mac::{commit_mac_headers, MacProfile};
 use rsky_space::space_id::UriForm;
+use serde::Serialize;
+
+/// A page in the form its caller addressed the space in: an alpha client
+/// cannot read the beta's unsigned commit.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum RepoOpsPage {
+    Beta(SpaceRepoOpsOutput),
+    Alpha(ListRepoOpsOutput),
+}
 
 /// A repo's operation log since a revision, inlining current record values by
-/// default. Every page carries the repo's current commit, unsigned and
-/// vouched for by the MAC (0016 beta, §Incremental sync); a syncer compares it
-/// with its own set hash after the last page, the one without a cursor.
+/// default. A page ends at `limit` operations, or sooner when their values are
+/// large.
+///
+/// In the 0016 beta every page carries the repo's current commit, unsigned and
+/// vouched for by the MAC (§Incremental sync); a syncer compares it with its
+/// own set hash after the last page, the one without a cursor. In the alpha
+/// only that last page carries the commit, signed, and a syncer takes the
+/// first page that has one for the last.
 #[tracing::instrument(skip_all)]
 #[rocket::get(
     "/xrpc/com.atproto.space.listRepoOps?<space>&<repo>&<since>&<cursor>&<limit>&<excludeValues>"
@@ -42,7 +57,7 @@ pub async fn space_list_repo_ops(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     account_manager: AccountManager,
-) -> Result<MacResponse<Json<serde_json::Value>>, ApiError> {
+) -> Result<MacResponse<Json<RepoOpsPage>>, ApiError> {
     let space_id = parse_space_uri(&space)?;
     authorize_space_read(
         &auth,
@@ -72,7 +87,13 @@ pub async fn space_list_repo_ops(
     .await?;
     let page = reader
         .space
-        .list_repo_ops(&space_id.uri(), since.clone(), cursor, limit)
+        .list_repo_ops(
+            &space_id.uri(),
+            since.clone(),
+            cursor,
+            limit,
+            !exclude_values,
+        )
         .await
         .map_err(space_error)?;
     // The beta declares no such error: a syncer learns from the commit that
@@ -89,13 +110,11 @@ pub async fn space_list_repo_ops(
         .ops
         .into_iter()
         .map(|row| {
-            let value = match (&row.value, exclude_values) {
-                (Some(bytes), false) => Some(
-                    decode_record(bytes)
-                        .map_err(internal_error("stored record failed to decode"))?,
-                ),
-                _ => None,
-            };
+            let value = row
+                .value
+                .map(|bytes| decode_record(&bytes))
+                .transpose()
+                .map_err(internal_error("stored record failed to decode"))?;
             Ok(RepoOp {
                 rev: row.rev,
                 collection: row.collection,
@@ -107,7 +126,6 @@ pub async fn space_list_repo_ops(
         })
         .collect::<Result<Vec<RepoOp>, ApiError>>()?;
 
-    // Every page carries the commit, unsigned and vouched for by the MAC.
     let hash = page.repo.hash();
     let rev = page.repo.rev;
     // The commit names the space as the caller did, as its MAC does.
@@ -156,27 +174,28 @@ pub async fn space_list_repo_ops(
     )
     .await?;
 
-    // Answer in the form the caller addressed the space in, as getLatestCommit
-    // and the archive methods do: an alpha client cannot parse the beta's
-    // unsigned commit, and rsky-daemon 0.10.x reads this page's commit.
     let body = match space_id.form {
-        UriForm::Beta => serde_json::to_value(SpaceRepoOpsOutput {
+        UriForm::Beta => RepoOpsPage::Beta(SpaceRepoOpsOutput {
             cursor: next_cursor,
             ops,
             commit: Some(commit),
-        })
-        .map_err(internal_error("repo ops encoding"))?,
+        }),
         UriForm::Alpha => {
-            let keypair = reader
-                .keypair()
-                .await
-                .map_err(internal_error("missing actor keypair"))?;
-            let signed = sign_commit(&keypair, &space_id.uri(), &reader.did, &rev, &hash)
-                .map_err(internal_error("commit signing failed"))?;
-            serde_json::json!({
-                "cursor": next_cursor,
-                "ops": ops,
-                "commit": to_lexicon(&signed),
+            let commit = if next_cursor.is_none() {
+                let keypair = reader
+                    .keypair()
+                    .await
+                    .map_err(internal_error("missing actor keypair"))?;
+                let signed = sign_commit(&keypair, &space_id.uri(), &reader.did, &rev, &hash)
+                    .map_err(internal_error("commit signing failed"))?;
+                Some(to_lexicon(&signed))
+            } else {
+                None
+            };
+            RepoOpsPage::Alpha(ListRepoOpsOutput {
+                cursor: next_cursor,
+                ops,
+                commit,
             })
         }
     };

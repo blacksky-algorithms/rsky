@@ -67,8 +67,7 @@ pub struct LatestSpaceCommitOutput {
     pub commit: SpaceCommit,
 }
 
-/// `listRepoOps`'s output with a [`SpaceCommit`], present on the page that
-/// reaches the head of the oplog.
+/// `listRepoOps`'s output with a [`SpaceCommit`], which every page carries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpaceRepoOpsOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,10 +96,11 @@ pub struct WriterRef {
     /// before the 2026-10-29 spaces alpha (see [`RepoRef`]).
     ///
     /// Backwards compatibility only. Syncers built before then require `rev`
-    /// and reject a row without it -- among them the rsky-daemon Acorn
-    /// deploys. Current syncers ignore it. Empty, and then omitted, unless set.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub rev: String,
+    /// and reject a page with a row that lacks it, so a host sets it on every
+    /// row, even one whose revision it does not know. Current syncers ignore
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
     /// The digest `data` carries, as the hex string `listRepos` answered as
     /// `hash` before the 2026-10-29 spaces alpha. Backwards compatibility
     /// only, like `rev`; absent when the digest is unknown.
@@ -1138,7 +1138,7 @@ mod tests {
             repo_rev: "3jzfcijpj2z2a".to_string(),
             data: vec![1, 2, 3],
             space_rev: "3jzfcijpj2z2b".to_string(),
-            rev: String::new(),
+            rev: None,
             hash: None,
         };
         roundtrip(
@@ -1152,7 +1152,7 @@ mod tests {
             &WriterSetOutput {
                 cursor: None,
                 repos: vec![WriterRef {
-                    rev: "3jzfcijpj2z2a".to_string(),
+                    rev: Some("3jzfcijpj2z2a".to_string()),
                     hash: Some("010203".to_string()),
                     ..writer
                 }],
