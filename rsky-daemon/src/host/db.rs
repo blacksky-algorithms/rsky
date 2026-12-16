@@ -1,9 +1,7 @@
 //! The one database a host keeps every space in.
 
 use crate::error::DaemonError;
-use crate::host::outbox::record_ref;
 use crate::store::sqlite::db_err;
-use rsky_space::space_id::RecordId;
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -87,7 +85,7 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self, DaemonError> {
-        let mut writer = connect(path)?;
+        let writer = connect(path)?;
         writer.execute_batch(SCHEMA).map_err(db_err)?;
         let version: i64 = writer
             .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -100,7 +98,6 @@ impl Db {
         writer
             .pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(db_err)?;
-        migrate_ledger_uris(&mut writer)?;
         Ok(Self {
             writer: Arc::new(Mutex::new(writer)),
             reader: Arc::new(Mutex::new(connect(path)?)),
@@ -135,44 +132,6 @@ impl Db {
         })
         .await
     }
-}
-
-fn migrate_ledger_uris(conn: &mut Connection) -> Result<(), DaemonError> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(db_err)?;
-    let rows: Vec<(i64, String, String)> = {
-        let mut stmt = tx
-            .prepare("SELECT space_id, uri, rev FROM ledger WHERE uri LIKE 'at://%'")
-            .map_err(db_err)?;
-        let iter = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .map_err(db_err)?;
-        iter.collect::<Result<_, _>>().map_err(db_err)?
-    };
-    for (space_id, old_uri, rev) in rows {
-        if let Ok(record) = RecordId::parse(&old_uri) {
-            let new_uri = record_ref(
-                &record.space,
-                &record.author,
-                &record.collection,
-                &record.rkey,
-            );
-            tx.execute(
-                "INSERT INTO ledger (space_id, uri, rev) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (space_id, uri) DO UPDATE SET rev = MAX(rev, excluded.rev)",
-                params![space_id, new_uri, rev],
-            )
-            .map_err(db_err)?;
-            tx.execute(
-                "DELETE FROM ledger WHERE space_id = ?1 AND uri = ?2",
-                params![space_id, old_uri],
-            )
-            .map_err(db_err)?;
-        }
-    }
-    tx.commit().map_err(db_err)?;
-    Ok(())
 }
 
 fn connect(path: &Path) -> Result<Connection, DaemonError> {
@@ -293,37 +252,5 @@ mod tests {
             assert_eq!(Wake::from_number(wake as i64), wake);
         }
         assert!(Wake::Deleted > Wake::Reauthorize && Wake::Reauthorize > Wake::Sweep);
-    }
-
-    #[test]
-    fn alpha_ledger_uris_migrate_to_beta_keeping_highest_rev() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("daemon.sqlite");
-        let _db = Db::open(&path).unwrap();
-        let alpha =
-            "at://did:plc:a/space/community.blacksky.feed/main/did:plc:b/app.bsky.feed.post/1";
-        let beta = "at:space/did:plc:a/community.blacksky.feed/main/did:plc:b/app.bsky.feed.post/1";
-        let conn = Connection::open(&path).unwrap();
-        conn.execute(
-            "INSERT INTO ledger (space_id, uri, rev) VALUES (1, ?1, '3kzzz')",
-            [alpha],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO ledger (space_id, uri, rev) VALUES (1, ?1, '3kaaa')",
-            [beta],
-        )
-        .unwrap();
-        drop(conn);
-        let _db = Db::open(&path).unwrap();
-        let conn = Connection::open(&path).unwrap();
-        let rows: Vec<(String, String)> = conn
-            .prepare("SELECT uri, rev FROM ledger WHERE space_id = 1")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(rows, vec![(beta.to_string(), "3kzzz".to_string())]);
     }
 }

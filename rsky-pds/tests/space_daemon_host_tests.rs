@@ -269,7 +269,7 @@ async fn what_members_write_reaches_the_services_that_index_the_space() {
         let created_at = "2026-12-16T00:00:00.000Z";
         Some(json!({ "$type": POST, "text": text, "createdAt": created_at }))
     };
-    let uri = |rkey: &str| format!("{}/{}/{POST}/{rkey}", space.space_ref(), member.did);
+    let uri = |rkey: &str| space.record_ref(&member.did, POST, rkey);
     let shown = |expected: &[(&str, &str)]| {
         let expected: BTreeMap<String, String> = expected
             .iter()

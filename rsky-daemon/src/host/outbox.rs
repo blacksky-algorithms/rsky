@@ -191,21 +191,12 @@ pub fn claim(
     Ok(batch.map(|(batch, _)| batch))
 }
 
-pub(crate) fn record_ref(space: &SpaceId, author: &str, collection: &str, rkey: &str) -> String {
-    format!("{}/{author}/{collection}/{rkey}", space.space_ref())
-}
-
 fn normalize_space_uri(raw: &str) -> Option<String> {
     if !raw.starts_with("at://") {
         return None;
     }
     if let Ok(record) = RecordId::parse(raw) {
-        return Some(record_ref(
-            &record.space,
-            &record.author,
-            &record.collection,
-            &record.rkey,
-        ));
+        return Some(record.record_ref());
     }
     SpaceId::parse(raw).ok().map(|space| space.space_ref())
 }
@@ -259,7 +250,7 @@ fn build(
 ) -> Result<Built, DaemonError> {
     let path = (op.repo.as_str(), op.collection.as_str(), op.rkey.as_str());
     let space_uri = space.space_ref();
-    let uri = record_ref(space, &op.repo, &op.collection, &op.rkey);
+    let uri = space.record_ref(&op.repo, &op.collection, &op.rkey);
     let stored = stored(tx, space_id, path)?;
     if op.collection != ACTION {
         let mut body = json!({
@@ -318,20 +309,10 @@ fn build(
         return Ok(Built::Wait(name(of)));
     }
     let operation = if lifts { "unflag" } else { "flag" };
-    let action_uri = record_ref(
-        &action.space,
-        &action.author,
-        &action.collection,
-        &action.rkey,
-    );
+    let action_uri = action.record_ref();
     Ok(Built::Send(match projector {
         Projector::Feeds => {
-            let post = record_ref(
-                &subject.space,
-                &subject.author,
-                &subject.collection,
-                &subject.rkey,
-            );
+            let post = subject.record_ref();
             let mut body = json!({
                 "space": space_uri,
                 "author": subject.author,

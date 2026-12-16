@@ -553,7 +553,7 @@ impl World {
 }
 
 fn uri_of(author: &str, collection: &str, rkey: &str) -> String {
-    format!("{}/{author}/{collection}/{rkey}", space().space_ref())
+    space().record_ref(author, collection, rkey)
 }
 
 fn removal(rkey: &str, cid: &str) -> Value {

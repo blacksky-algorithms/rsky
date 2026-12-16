@@ -20,7 +20,7 @@ path = "src/main.rs"
 required-features = ["host"]
 
 [dependencies]
-rsky-space = { path = "../rsky-space", version = "0.6.0" }
+rsky-space = { path = "../rsky-space", version = "0.6.1" }
 rsky-lexicon = { workspace = true }
 rsky-common = { workspace = true }
 rsky-crypto = { workspace = true }

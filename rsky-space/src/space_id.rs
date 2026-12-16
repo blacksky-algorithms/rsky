@@ -119,6 +119,11 @@ impl SpaceId {
         format!("{}/{}/{}/{}", self.uri(), author_did, collection, rkey)
     }
 
+    /// Build a permissioned-record URI within this space, in the beta form.
+    pub fn record_ref(&self, author_did: &str, collection: &str, rkey: &str) -> String {
+        format!("{}/{author_did}/{collection}/{rkey}", self.space_ref())
+    }
+
     /// Build a permissioned-record URI in the form this id was parsed from.
     pub fn display_record_uri(&self, author_did: &str, collection: &str, rkey: &str) -> String {
         format!(
@@ -199,6 +204,12 @@ impl RecordId {
             .record_uri(&self.author, &self.collection, &self.rkey)
     }
 
+    /// The record's URI in the beta form.
+    pub fn record_ref(&self) -> String {
+        self.space
+            .record_ref(&self.author, &self.collection, &self.rkey)
+    }
+
     /// The record's URI in the form it was parsed from.
     pub fn display_uri(&self) -> String {
         self.space
@@ -234,6 +245,14 @@ mod tests {
         assert_eq!(rid.collection, "community.blacksky.feed.post");
         assert_eq!(rid.rkey, "3kabc");
         assert_eq!(rid.uri(), uri);
+        let beta = format!(
+            "at:space/{AUTH}/community.blacksky.feed/main/{AUTHOR}/community.blacksky.feed.post/3kabc"
+        );
+        assert_eq!(
+            s.record_ref(AUTHOR, "community.blacksky.feed.post", "3kabc"),
+            beta
+        );
+        assert_eq!(rid.record_ref(), beta);
     }
 
     /// The 0016 beta addresses a space as `at:space/{spaceDid}/{spaceType}/{skey}`
