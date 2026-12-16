@@ -37,11 +37,15 @@ That last rule makes an upgrade one-way. **1.16.0 adds actor-store migrations
 `write`, the revoked-credential table, the sequenced writer set, removal
 markers, and indexes over space blob references — which 1.15.3 has never heard
 of. Once 1.16.0 has written to an
-account's store, 1.15.3 refuses to open it:
+account's store, 1.15.3 refuses to open it for writing:
 
 ```
 unknown migrations migration previously applied: 006
 ```
+
+It still opens it for reading, and then knows nothing of what 1.16.0 added: a
+member that may not read would read again. So take the stores back before
+1.15.3 is started, not after.
 
 Nothing else changes: `account.sqlite`, `sequencer.sqlite`, `did_cache.sqlite`
 and the rsky control journals are untouched by this upgrade, and only the
@@ -85,6 +89,10 @@ WHERE json_valid(policy);
 -- has no mark, so the row has to go; left behind, the writer would be live.
 DELETE FROM space_writer WHERE removed = 1;
 
+-- Without per-member flags every member can read, so one that could not has to
+-- go.
+DELETE FROM space_member WHERE read = 0;
+
 -- Optional. Without per-member flags, a member that could only read can write
 -- again. Uncomment to drop those members instead of promoting them.
 -- DELETE FROM space_member WHERE write = 0;
@@ -105,7 +113,10 @@ DELETE FROM migrations WHERE name IN ('006', '007', '008', '009', '010');
 Take the store back and then forward again and the allow-list, the policies
 and the live writers survive the round trip; these do not:
 
-- **Per-member `read`/`write`.** A member that could only read becomes able to
+- **Space records with a blob or a link.** 1.16.0 stores `$link` and `$bytes` as
+  the data model has them, which 1.15.3 cannot decode: it answers 500 for such
+  a record, and for a page that holds one, until the store is upgraded again.
+- **Per-member `read`/`write`.** A member that could not read is dropped. A member that could only read becomes able to
   write, unless the optional `DELETE` above is used. Check each space's
   members before downgrading a store that has any.
 - **Revoked space credentials.** A revoked `jti` is forgotten, so a credential

@@ -3917,7 +3917,7 @@ async fn space_meta_round_trips_in_the_beta_form() {
         .upsert_writer(
             &s.space,
             WRITER_BYTES_DID,
-            "3kwriterrev",
+            "3kwriterrev22",
             Some(hex_hash.clone()),
         )
         .await
@@ -3952,7 +3952,7 @@ async fn space_meta_round_trips_in_the_beta_form() {
     let writer = Drisl::decode(value, &mut 0).unwrap();
     assert_eq!(
         writer.get("repoRev"),
-        Some(&Drisl::Str("3kwriterrev".to_string()))
+        Some(&Drisl::Str("3kwriterrev22".to_string()))
     );
     assert_eq!(writer.get("spaceRev"), Some(&Drisl::Str(space_rev.clone())));
     assert_eq!(
@@ -3973,7 +3973,7 @@ async fn space_meta_round_trips_in_the_beta_form() {
     let writer = Drisl::decode(value, &mut 0).unwrap();
     assert_eq!(
         writer.get("rev"),
-        Some(&Drisl::Str("3kwriterrev".to_string()))
+        Some(&Drisl::Str("3kwriterrev22".to_string()))
     );
     assert_eq!(writer.get("repoRev"), None);
 
@@ -3996,7 +3996,7 @@ async fn space_meta_round_trips_in_the_beta_form() {
         .unwrap();
     assert_eq!(writers.len(), 1);
     assert_eq!(writers[0].did, WRITER_BYTES_DID);
-    assert_eq!(writers[0].rev, "3kwriterrev");
+    assert_eq!(writers[0].rev, "3kwriterrev22");
     assert_eq!(writers[0].space_rev, space_rev);
 }
 
@@ -4016,7 +4016,7 @@ async fn space_meta_export_import_round_trip() {
     ] {
         reader
             .space
-            .upsert_writer(&s.space, did, "3kwriterrev", hash)
+            .upsert_writer(&s.space, did, "3kwriterrev22", hash)
             .await
             .unwrap();
     }
@@ -4065,7 +4065,7 @@ async fn space_meta_export_import_round_trip() {
     let writer = value(&format!("writer/{WRITER_BYTES_DID}"));
     assert_eq!(
         writer.get("rev"),
-        Some(&Drisl::Str("3kwriterrev".to_string()))
+        Some(&Drisl::Str("3kwriterrev22".to_string()))
     );
     assert_eq!(
         writer.get("data"),
@@ -4073,11 +4073,11 @@ async fn space_meta_export_import_round_trip() {
     );
     assert_eq!(
         value(&format!("writer/{WRITER_STR_DID}")).get("data"),
-        Some(&Drisl::Str("not-a-hex-digest".to_string()))
+        Some(&Drisl::Bytes(vec![0; 32]))
     );
     assert_eq!(
         value(&format!("writer/{WRITER_NULL_DID}")).get("data"),
-        Some(&Drisl::Null)
+        Some(&Drisl::Bytes(vec![0; 32]))
     );
 
     // The archive restores the space on a fresh host: the definition is
@@ -4112,10 +4112,7 @@ async fn space_meta_export_import_round_trip() {
         vec![
             (WRITER_BYTES_DID.to_string(), Some(hex_hash.clone())),
             (WRITER_NULL_DID.to_string(), None),
-            (
-                WRITER_STR_DID.to_string(),
-                Some("not-a-hex-digest".to_string())
-            ),
+            (WRITER_STR_DID.to_string(), None),
         ]
     );
 

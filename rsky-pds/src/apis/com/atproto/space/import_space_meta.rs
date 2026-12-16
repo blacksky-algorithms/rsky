@@ -85,6 +85,8 @@ fn read_meta(bytes: &[u8]) -> Result<SpaceMeta, ApiError> {
                 }
             };
             let hash = match decoded.get("data") {
+                // How a digest that is not known is exported.
+                Some(Drisl::Bytes(hash)) if hash.iter().all(|byte| *byte == 0) => None,
                 Some(Drisl::Bytes(bytes)) => Some(hex::encode(bytes)),
                 Some(Drisl::Str(hash)) => Some(hash.clone()),
                 _ => None,

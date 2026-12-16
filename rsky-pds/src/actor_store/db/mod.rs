@@ -39,6 +39,7 @@ macro_rules! json_policy_expr {
         "CASE \
             WHEN json_valid(policy) THEN policy \
             WHEN policy = 'managing-app' AND managing_app IS NOT NULL \
+                AND (app_access <> 'allow-list' OR allowed_clients IS NULL) \
                 THEN json_set('{\"$type\":\"com.atproto.managedspace.policy\"}', \
                               '$.managingApp', managing_app) \
             WHEN app_access = 'allow-list' AND allowed_clients IS NOT NULL \
@@ -275,7 +276,9 @@ pub const ACTOR_DB_MIGRATIONS: &[Migration] = &[
     // pre-migration rows map 'public' onto a fully public memberspace (the
     // old code tracked every writer), 'member-list' onto a plain memberspace
     // (preserving allowed_clients as allowedApps), and 'managing-app' onto a
-    // managedspace. A row that already holds a JSON policy is kept: one can be
+    // managedspace. No policy has both a managing app and an allow-list: a
+    // space with both keeps the list, so that no app it left out gets in, and
+    // its own members. A row that already holds a JSON policy is kept: one can be
     // written before this migration runs, through a store opened for reading
     // (none of the legacy scalars is valid JSON).
     Migration {
@@ -335,14 +338,17 @@ pub const ACTOR_DB_MIGRATIONS: &[Migration] = &[
     },
     // A space's blob references are looked up by record, to drop them, and by
     // blob, to tell whether anything still uses it. Used tokens are dropped
-    // by their expiry.
+    // by their expiry. Before 1.16, deleting a space also marked its members'
+    // repos here deleted; those stay theirs to read.
     Migration {
         name: "010",
         sql: "\
     CREATE INDEX space_blob_ref_record_idx \
         ON space_blob_ref (space_uri, collection, rkey);\
     CREATE INDEX space_blob_ref_blob_cid_idx ON space_blob_ref (blob_cid);\
-    CREATE INDEX space_used_jti_exp_idx ON space_used_jti (exp);",
+    CREATE INDEX space_used_jti_exp_idx ON space_used_jti (exp);\
+    UPDATE space_repo SET deleted = 0 \
+        WHERE deleted = 1 AND space_uri NOT IN (SELECT space_uri FROM space_def);",
     },
 ];
 
@@ -508,6 +514,62 @@ mod tests {
         );
     }
 
+    /// A space with a managing app and an allow-list keeps the list, and a
+    /// member's repo marked deleted with another account's space is its own
+    /// again.
+    #[tokio::test]
+    async fn the_upgrade_keeps_allow_lists_and_members_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::sqlite::Db::open(dir.path().join("store.sqlite")).unwrap();
+        let before_006 = ACTOR_DB_MIGRATIONS
+            .iter()
+            .position(|m| m.name == "006")
+            .unwrap();
+        let through_005 = MigrationSet {
+            shared: ACTOR_DB_MIGRATION_SET.shared,
+            local: &ACTOR_DB_MIGRATIONS[1..before_006],
+            legacy: None,
+        };
+        migrate_to_latest(&db, through_005).await.unwrap();
+        db.run(|conn| {
+            conn.execute_batch(
+                "INSERT INTO space_def \
+                     (space_uri, space_type, skey, policy, app_access, allowed_clients, \
+                      managing_app, deleted, created_at) \
+                 VALUES ('own', 't', 'own', 'managing-app', 'allow-list', '[\"app\"]', \
+                         'did:web:app#app', 1, '2026-11-01T00:00:00Z');\
+                 INSERT INTO space_repo (space_uri, authority, space_type, skey, rev, \
+                                         lthash_state, deleted, created_at) \
+                 VALUES ('own', 'a', 't', 'own', '', x'', 1, ''), \
+                        ('joined', 'b', 't', 'joined', '', x'', 1, '');",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        migrate_to_latest(&db, ACTOR_DB_MIGRATION_SET)
+            .await
+            .unwrap();
+        let (policy, deleted) = db
+            .run(|conn| {
+                let policy = "SELECT policy FROM space_def";
+                let policy: String = conn.query_row(policy, [], |row| row.get(0))?;
+                let deleted = "SELECT space_uri FROM space_repo WHERE deleted = 1";
+                let deleted: String = conn.query_row(deleted, [], |row| row.get(0))?;
+                Ok((policy, deleted))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&policy).unwrap(),
+            serde_json::json!({
+                "$type": "com.atproto.memberspace.policy",
+                "allowedApps": ["app"],
+            })
+        );
+        assert_eq!(deleted, "own");
+    }
+
     #[tokio::test]
     async fn migrates_actor_db_schema() {
         let dir = tempfile::tempdir().unwrap();
@@ -640,7 +702,8 @@ mod tests {
                   'allow-list', '[\"did:web:dropped\"]', NULL, \
                   '2026-11-01T00:00:00Z');\
                  INSERT INTO space_member (space_uri, did, read, write) \
-                 VALUES ('at:space/list', 'did:plc:a', 1, 0);\
+                 VALUES ('at:space/list', 'did:plc:a', 1, 0), \
+                        ('at:space/list', 'did:plc:unread', 0, 1);\
                  INSERT INTO space_writer (space_uri, did, rev, hash, space_rev, removed) \
                  VALUES ('at:space/list', 'did:plc:a', '3kqcb45gzpk2c', '', '3kqcb45gzpk2c', 1);\
                  INSERT INTO space_revoked (space_uri, jti, revoked_at) \
@@ -687,6 +750,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(writers, 0, "a removed writer came back as a live one");
+        let members = db
+            .run(|conn| {
+                crate::actor_store::blob::query_strings::<&str>(
+                    conn,
+                    "SELECT did FROM space_member",
+                    &[],
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(members, ["did:plc:a"], "one that may not read can again");
 
         // Every policy is a scalar 1.15.3 understands again. A personal space
         // has no legacy form; it becomes a member list with no members, which

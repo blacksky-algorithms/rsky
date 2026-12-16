@@ -14,11 +14,21 @@ use rsky_space::space_id::UriForm;
 use rsky_space::star::{
     encode_star_as, space_meta_section, Drisl, StarFraming, PROFILE_SPACE_META,
 };
+use rsky_syntax::tid::ensure_valid_tid;
 use serde_json::json;
 
 #[derive(Responder)]
 #[response(status = 200)]
 pub struct OctetResponder(Vec<u8>, Header<'static>);
+
+const EARLIEST_TID: &str = "2222222222222";
+
+fn tid_or(rev: String, otherwise: &str) -> String {
+    match ensure_valid_tid(&rev) {
+        Ok(()) => rev,
+        Err(_) => otherwise.to_string(),
+    }
+}
 
 /// `com.atproto.space.exportSpaceMeta`: the space's host-side state as an
 /// `atproto-space-meta` STAR archive — the policy, the policy's state (the
@@ -84,28 +94,27 @@ pub async fn space_export_space_meta(
         .await
         .map_err(space_def_error)?;
     for writer in writers {
+        // What an importer takes: a digest of 32 bytes and revisions that are
+        // TIDs. Rows from before 1.16 may hold neither.
         let data = writer
             .hash
-            .as_ref()
-            .and_then(|h| hex::decode(h).ok())
-            .map(Drisl::Bytes)
-            .unwrap_or_else(|| {
-                writer
-                    .hash
-                    .as_deref()
-                    .map(|h| Drisl::Str(h.to_string()))
-                    .unwrap_or(Drisl::Null)
-            });
+            .as_deref()
+            .and_then(|hash| hex::decode(hash).ok())
+            .filter(|hash| hash.len() == 32)
+            .unwrap_or_else(|| vec![0; 32]);
+        let data = Drisl::Bytes(data);
+        let repo_rev = tid_or(writer.rev, EARLIEST_TID);
+        let space_rev = tid_or(writer.space_rev, &repo_rev);
         // The 0016 beta carries what listWriters needs after a migration:
         // `repoRev`, `data` and `spaceRev`. The alpha carried `rev` and `data`.
         let entry = match space_id.form {
             UriForm::Beta => vec![
-                ("repoRev".to_string(), Drisl::Str(writer.rev)),
+                ("repoRev".to_string(), Drisl::Str(repo_rev)),
                 ("data".to_string(), data),
-                ("spaceRev".to_string(), Drisl::Str(writer.space_rev)),
+                ("spaceRev".to_string(), Drisl::Str(space_rev)),
             ],
             UriForm::Alpha => vec![
-                ("rev".to_string(), Drisl::Str(writer.rev)),
+                ("rev".to_string(), Drisl::Str(repo_rev)),
                 ("data".to_string(), data),
             ],
         };
@@ -142,4 +151,19 @@ pub async fn space_export_space_meta(
         ),
         Header::new("content-type", STAR_CONTENT_TYPE),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rev_that_is_not_a_tid_is_replaced() {
+        let tid = "3kqcb45gzpk2c";
+        assert_eq!(tid_or(tid.to_string(), EARLIEST_TID), tid);
+        for bad in ["", "legacy"] {
+            assert_eq!(tid_or(bad.to_string(), tid), tid);
+        }
+        ensure_valid_tid(EARLIEST_TID).unwrap();
+    }
 }
