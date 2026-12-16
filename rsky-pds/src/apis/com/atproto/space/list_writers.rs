@@ -41,7 +41,7 @@ pub async fn space_list_writers(
         .list_writer_feed(&space_id.uri(), limit, cursor)
         .await
         .map_err(space_error)?;
-    let cursor = (rows.len() == limit)
+    let cursor = (rows.len() >= limit)
         .then(|| rows.last().map(|row| row.writer.space_rev.clone()))
         .flatten();
     let repos = rows

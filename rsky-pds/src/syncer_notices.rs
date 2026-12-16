@@ -391,7 +391,10 @@ impl SyncerNotices {
                 registration.token == kept.token && registration.expires_at == *lapsed_at
             }),
             // One that has registered since is syncing the space made anew.
-            Notice::Deleted => registrations.is_empty(),
+            Notice::Deleted => {
+                let space = store.get_space_def(&kept.space.uri()).await?;
+                registrations.is_empty() || space.is_some_and(|space| space.deleted)
+            }
         };
         Ok(if owed { Standing::Owed } else { Standing::Moot })
     }

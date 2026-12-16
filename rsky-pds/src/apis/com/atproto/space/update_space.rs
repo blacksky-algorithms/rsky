@@ -1,5 +1,5 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
-use crate::actor_store::space::oplog_window;
+use crate::actor_store::space::{oplog_window, SpacePolicy};
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::host::parse_policy;
 use crate::apis::com::atproto::space::publish::announce;
@@ -30,15 +30,36 @@ pub async fn space_update_space(
     write_notices: &State<WriteNotices>,
 ) -> Result<(), ApiError> {
     let UpdateSpaceInput { space, policy } = body.into_inner();
-    let space_id = parse_space_uri(&space)?;
+    replace_policy(
+        &space,
+        |_| parse_policy(policy),
+        auth,
+        actor_store,
+        blobstore_factory,
+        write_notices,
+    )
+    .await
+}
+
+/// Give `space` the policy `next` makes of its current one.
+pub async fn replace_policy(
+    space: &str,
+    next: impl FnOnce(SpacePolicy) -> Result<SpacePolicy, ApiError> + Send,
+    auth: AccessSpace,
+    actor_store: &State<ActorStore>,
+    blobstore_factory: &State<BlobstoreFactory>,
+    write_notices: &State<WriteNotices>,
+) -> Result<(), ApiError> {
+    let space_id = parse_space_uri(space)?;
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
     require_manage(&credentials, &did, &space_id, ManageOp::Update)?;
-    let policy = parse_policy(policy)?;
     let held = actor_store
         .transact_space(&did)
         .await
         .map_err(repo_not_found)?;
+    let current = held.space.live_space_def(&space_id.uri()).await;
+    let policy = next(current.map_err(space_def_error)?.policy)?;
     let change = held
         .space
         .update_space(&space_id, policy, oplog_window())

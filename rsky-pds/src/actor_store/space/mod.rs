@@ -1319,11 +1319,7 @@ impl SpaceStore {
         cursor: Option<String>,
     ) -> Result<Vec<SpaceWriterRow>> {
         let (space_rev, removed) = self.writer_columns().await?;
-        let sql = format!(
-            "SELECT did, rev, hash, {space_rev} FROM space_writer WHERE space_uri = ?1 \
-             AND {removed} = 0 \
-             AND (?2 IS NULL OR {space_rev} > ?2) ORDER BY {space_rev}, did LIMIT ?3"
-        );
+        let sql = writer_page_sql("did, rev, hash", space_rev, &format!("{removed} = 0"));
         let space_uri = space_uri.to_string();
         self.db
             .run(move |conn| {
@@ -1334,7 +1330,7 @@ impl SpaceStore {
                             did: row.get(0)?,
                             rev: row.get(1)?,
                             hash: row.get(2)?,
-                            space_rev: row.get(3)?,
+                            space_rev: row.get("space_rev")?,
                         })
                     })?
                     .collect::<Result<Vec<SpaceWriterRow>, rusqlite::Error>>()?;
@@ -1353,11 +1349,8 @@ impl SpaceStore {
         cursor: Option<String>,
     ) -> Result<Vec<WriterFeedRow>> {
         let (space_rev, removed) = self.writer_columns().await?;
-        let sql = format!(
-            "SELECT did, rev, hash, {space_rev}, {removed} FROM space_writer \
-             WHERE space_uri = ?1 AND (?2 IS NULL OR {space_rev} > ?2) \
-             ORDER BY {space_rev}, did LIMIT ?3"
-        );
+        let columns = format!("did, rev, hash, {removed}");
+        let sql = writer_page_sql(&columns, space_rev, "1");
         let space_uri = space_uri.to_string();
         self.db
             .run(move |conn| {
@@ -1369,9 +1362,9 @@ impl SpaceStore {
                                 did: row.get(0)?,
                                 rev: row.get(1)?,
                                 hash: row.get(2)?,
-                                space_rev: row.get(3)?,
+                                space_rev: row.get("space_rev")?,
                             },
-                            removed: row.get::<_, i64>(4)? != 0,
+                            removed: row.get::<_, i64>(3)? != 0,
                         })
                     })?
                     .collect::<Result<Vec<WriterFeedRow>, rusqlite::Error>>()?;
@@ -1850,6 +1843,21 @@ fn require_not_deleted(tx: &Transaction, space_uri: &str) -> Result<()> {
         return Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into());
     }
     Ok(())
+}
+
+/// A page of the writer set after space revision `?2`: the first `?3` rows,
+/// and any that share the last one's revision, as the next page starts after
+/// it. Writers from before the set was sequenced may share one.
+fn writer_page_sql(columns: &str, space_rev: &str, kept: &str) -> String {
+    let after = format!(
+        "space_uri = ?1 AND {kept} AND (?2 IS NULL OR {space_rev} > ?2) ORDER BY {space_rev}"
+    );
+    format!(
+        "SELECT {columns}, {space_rev} AS space_rev FROM space_writer \
+         WHERE {space_rev} <= (SELECT MAX(last) FROM \
+             (SELECT {space_rev} AS last FROM space_writer WHERE {after} LIMIT ?3)) \
+         AND {after}, did"
+    )
 }
 
 /// How long a removed repo stays in the writer set before it may be

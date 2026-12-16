@@ -56,6 +56,16 @@ pub fn set_pds_endpoint(did: &str, endpoint: &str) {
     endpoints.push((did.to_string(), endpoint.to_string()));
 }
 
+/// The `#atproto_space_host` endpoints the mock directory names beside the
+/// `#atproto_pds`, when a test sets one.
+static SPACE_HOSTS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+#[allow(dead_code)] // only the write-notice test binary drives this
+pub fn set_space_host(did: &str, endpoint: &str) {
+    let host = (did.to_string(), endpoint.to_string());
+    SPACE_HOSTS.lock().unwrap().push(host);
+}
+
 /// Serves DID documents for any did requested, claiming the handle of the
 /// account created by `create_account`. Keeps DID resolution hermetic.
 fn start_mock_plc_directory() -> u16 {
@@ -177,10 +187,22 @@ fn start_mock_plc_directory() -> u16 {
                          \"serviceEndpoint\":\"{endpoint}\"}}"
                     )
                 };
+                let space_host = SPACE_HOSTS
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(d, _)| *d == did)
+                    .map(|(_, endpoint)| {
+                        format!(
+                            ",{{\"id\":\"#atproto_space_host\",\"type\":\"AtprotoSpaceHost\",\
+                             \"serviceEndpoint\":\"{endpoint}\"}}"
+                        )
+                    })
+                    .unwrap_or_default();
                 format!(
                     "{{\"id\":\"{did}\",\"alsoKnownAs\":[\"at://foo{domain}\"],\
                      \"verificationMethod\":[{verification_methods}],\
-                     \"service\":[{service}]}}"
+                     \"service\":[{service}{space_host}]}}"
                 )
             };
             let response = format!(

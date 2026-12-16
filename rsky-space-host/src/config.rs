@@ -166,6 +166,7 @@ impl Config {
             },
             PolicyMode::Managedspace => Policy::Managedspace {
                 service_id: self.managing_app.clone(),
+                allowed_apps: None,
                 publish_policy: false,
                 client: Arc::new(HttpManagingApp::new(
                     self.managing_app.clone(),

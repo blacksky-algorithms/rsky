@@ -387,22 +387,25 @@ impl WriteNotices {
     ) -> Result<(), Undelivered> {
         let authority = &notice.space.authority;
         let keypair = self.stores.keypair(&notice.repo).await?;
-        let mut refused: Option<(String, u16)> = None;
+        let mut refused: Vec<(String, u16)> = Vec::new();
         for fresh in [again, true] {
-            let Some(host) = self.host_of(authority, fresh).await? else {
+            let hosts = self.hosts_of(authority, fresh).await?;
+            if hosts.is_empty() {
                 return Err(Undelivered::Failed(format!("{authority} names no host")));
-            };
-            if matches!(&refused, Some((tried, _)) if *tried == host) {
-                break;
             }
-            let request =
-                async { answer(post_write_notice(&keypair, notice, authority, &host).await?) };
-            match self.resting.ask(&host, now, request).await? {
-                200..=299 => return Ok(()),
-                status if is_transient(status) => {
-                    return Err(Undelivered::Failed(format!("{host} answered {status}")))
+            for host in hosts {
+                if refused.iter().any(|(tried, _)| *tried == host) {
+                    continue;
                 }
-                status => refused = Some((host, status)),
+                let request =
+                    async { answer(post_write_notice(&keypair, notice, authority, &host).await?) };
+                match self.resting.ask(&host, now, request).await? {
+                    200..=299 => return Ok(()),
+                    status if is_transient(status) => {
+                        return Err(Undelivered::Failed(format!("{host} answered {status}")))
+                    }
+                    status => refused.push((host, status)),
+                }
             }
         }
         Err(Undelivered::Dropped(format!("refused: {refused:?}")))
@@ -437,23 +440,25 @@ impl WriteNotices {
         if self.active_here(authority).await {
             return Ok(true);
         }
-        let host = self.host_of(authority, true).await?;
-        Ok(host.is_none_or(|endpoint| {
+        let hosts = self.hosts_of(authority, true).await?;
+        Ok(hosts.first().is_none_or(|endpoint| {
             endpoint.trim_end_matches('/') == self.public_url.trim_end_matches('/')
         }))
     }
 
-    /// The endpoint of the space host `authority`'s DID document names: its
-    /// `#atproto_pds`, or else its `#atproto_space_host` (spec §Space
-    /// authority). `fresh` reads the document past the cache.
-    async fn host_of(&self, authority: &str, fresh: bool) -> Result<Option<String>> {
+    /// Where `authority`'s DID document says its spaces may be hosted: its
+    /// `#atproto_pds` (spec §Space authority), then the `#atproto_space_host`
+    /// an authority of the 0016 alpha may name beside it. `fresh` reads the
+    /// document past the cache.
+    async fn hosts_of(&self, authority: &str, fresh: bool) -> Result<Vec<String>> {
         let doc = self
             .resolver
             .ensure_resolve(&authority.to_string(), Some(fresh))
             .await?;
         Ok(["atproto_pds", "atproto_space_host"]
             .iter()
-            .find_map(|fragment| service_endpoint_from_doc(&doc, fragment).ok()))
+            .filter_map(|fragment| service_endpoint_from_doc(&doc, fragment).ok())
+            .collect())
     }
 }
 
@@ -724,6 +729,7 @@ mod tests {
         let managed_by = |app: &str| {
             SpacePolicy::Managedspace(managedspace::Policy {
                 managing_app: app.to_string(),
+                allowed_apps: None,
                 publish_policy: None,
             })
         };
