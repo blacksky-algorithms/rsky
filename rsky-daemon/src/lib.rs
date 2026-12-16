@@ -1,9 +1,11 @@
-//! Strictly ATProto 0016-beta single-space permissioned-data syncer library.
+//! Keeps copies of AT Protocol permissioned spaces in step with their authorities.
 
 pub mod auth;
 pub mod client;
 pub mod driver;
 pub mod error;
+#[cfg(feature = "host")]
+pub mod host;
 pub mod identity;
 pub mod metrics;
 #[cfg(feature = "server")]

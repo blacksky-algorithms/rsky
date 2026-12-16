@@ -14,11 +14,11 @@ use std::path::Path;
 use std::sync::Mutex;
 use url::Url;
 
-fn db_err(e: rusqlite::Error) -> DaemonError {
+pub(crate) fn db_err(e: rusqlite::Error) -> DaemonError {
     DaemonError::Store(e.to_string())
 }
 
-fn status_to_str(status: WriterStatus) -> &'static str {
+pub(crate) fn status_to_str(status: WriterStatus) -> &'static str {
     match status {
         WriterStatus::Active => "active",
         WriterStatus::Takendown => "takendown",
@@ -27,7 +27,7 @@ fn status_to_str(status: WriterStatus) -> &'static str {
     }
 }
 
-fn status_from_str(s: &str) -> Result<WriterStatus, DaemonError> {
+pub(crate) fn status_from_str(s: &str) -> Result<WriterStatus, DaemonError> {
     match s {
         "active" => Ok(WriterStatus::Active),
         "takendown" => Ok(WriterStatus::Takendown),

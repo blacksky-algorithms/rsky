@@ -8225,7 +8225,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-daemon"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "axum 0.7.9",
@@ -8237,6 +8237,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "p256 0.13.2",
+ "prometheus",
  "rand 0.8.5",
  "reqwest 0.12.23",
  "rsky-common",
@@ -8470,11 +8471,13 @@ dependencies = [
  "atrium-xrpc-client",
  "aws-config",
  "aws-sdk-s3",
+ "axum 0.7.9",
  "base64 0.22.1",
  "base64-url",
  "base64ct",
  "chrono",
  "cid",
+ "clap",
  "data-encoding",
  "dotenvy",
  "email_address",

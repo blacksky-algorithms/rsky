@@ -255,6 +255,8 @@ jobs:
         run: cargo test -p rsky-pds --test space_reference_client_tests
       - name: Run the space daemon interop test
         run: cargo test -p rsky-pds --test space_daemon_interop_tests
+      - name: Run the space daemon against this branch's PDS
+        run: cargo test -p rsky-pds --test space_daemon_tests --test space_daemon_host_tests
       - name: Verify rsky-daemon --no-default-features library hygiene
         run: cargo check -p rsky-daemon --no-default-features --lib
 

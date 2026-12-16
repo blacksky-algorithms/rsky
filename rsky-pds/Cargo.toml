@@ -94,7 +94,9 @@ subtle = "2.6.1"
 
 
 [dev-dependencies]
-rsky-daemon = { path = "../rsky-daemon", default-features = false }
+rsky-daemon = { path = "../rsky-daemon" }
+axum = "0.7"
+clap = { version = "4", features = ["derive"] }
 tempfile = "3.10"
 # A syncer endpoint for the space registration tests.
 wiremock = "0.6"

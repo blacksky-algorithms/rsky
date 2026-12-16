@@ -247,6 +247,27 @@ impl RepoData {
         cid
     }
 
+    pub fn delete_record(&mut self, rev: &str, collection: &str, rkey: &str) {
+        let key = (collection.to_string(), rkey.to_string());
+        let old = self.records.remove(&key).expect("a record to delete");
+        let prev = cid_for_block(0x71, &old).to_string();
+        for earlier in &mut self.ops {
+            if earlier.collection == collection && earlier.rkey == rkey {
+                earlier.value = None;
+            }
+        }
+        self.lthash.remove(&lthash_element(collection, rkey, &prev));
+        self.rev = rev.to_string();
+        self.ops.push(RepoOp {
+            rev: rev.to_string(),
+            collection: collection.to_string(),
+            rkey: rkey.to_string(),
+            cid: None,
+            prev: Some(prev),
+            value: None,
+        });
+    }
+
     pub fn put_blob(&mut self, bytes: Vec<u8>) -> String {
         let cid = rsky_common::ipld::sha256_to_cid(Sha256::digest(&bytes).to_vec()).to_string();
         self.blobs.insert(cid.clone(), bytes);

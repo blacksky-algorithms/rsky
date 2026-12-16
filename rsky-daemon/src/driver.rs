@@ -65,6 +65,18 @@ impl FailureState {
         }
     }
 
+    /// A state kept elsewhere as its counts of consecutive transient and
+    /// permanent failures.
+    #[must_use]
+    pub fn restore(policy: FailurePolicy, (transient, permanent): (u32, u32)) -> Self {
+        Self {
+            consecutive_transient: transient,
+            consecutive_permanent: permanent,
+            parked: permanent >= policy.permanent_park_threshold.max(1),
+            ..Self::new(policy)
+        }
+    }
+
     #[must_use]
     pub fn is_parked(&self) -> bool {
         self.parked

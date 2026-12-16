@@ -68,6 +68,16 @@ impl RskyIdentityResolver {
         }
     }
 
+    /// The `#atproto` key of `did`, which may be a service without a PDS.
+    pub async fn signing_key(&self, did: &Did, force_refresh: bool) -> Result<String, DaemonError> {
+        self.inner
+            .resolve(did.as_str().to_string(), Some(force_refresh))
+            .await
+            .map_err(|error| DaemonError::Identity(error.to_string()))?
+            .and_then(|document| Self::extract_key(&document, "#atproto", false))
+            .ok_or_else(|| DaemonError::Identity(format!("{} has no #atproto key", did.as_str())))
+    }
+
     pub(crate) fn extract_identity(doc: &DidDocument) -> Result<ResolvedIdentity, DaemonError> {
         let pds_full_id = format!("{}#atproto_pds", doc.id);
         let pds_str = doc
@@ -82,31 +92,26 @@ impl RskyIdentityResolver {
             })?;
         let pds_url = Url::parse(&pds_str)
             .map_err(|e| DaemonError::Identity(format!("invalid #atproto_pds url: {e}")))?;
-        let extract_key = |fragment: &str, require_multikey: bool| -> Option<String> {
-            let full_id = format!("{}{fragment}", doc.id);
-            doc.verification_method
-                .as_deref()?
-                .iter()
-                .find(|m| {
-                    (m.id == fragment || m.id == full_id)
-                        && m.controller == doc.id
-                        && (!require_multikey || m.r#type == "Multikey")
-                })
-                .and_then(|m| {
-                    let multibase = m.public_key_multibase.as_deref()?;
-                    get_did_key_from_multibase(VerificationMaterial {
-                        r#type: m.r#type.clone(),
-                        public_key_multibase: multibase.to_string(),
-                    })
-                    .ok()
-                    .flatten()
-                })
-        };
         Ok(ResolvedIdentity {
             pds_url,
-            kem_key: extract_key("#atproto_kem", true),
-            signing_key: extract_key("#atproto", false),
+            kem_key: Self::extract_key(doc, "#atproto_kem", true),
+            signing_key: Self::extract_key(doc, "#atproto", false),
         })
+    }
+
+    fn extract_key(doc: &DidDocument, fragment: &str, require_multikey: bool) -> Option<String> {
+        let full_id = format!("{}{fragment}", doc.id);
+        let method = doc.verification_method.as_deref()?.iter().find(|m| {
+            (m.id == fragment || m.id == full_id)
+                && m.controller == doc.id
+                && (!require_multikey || m.r#type == "Multikey")
+        })?;
+        get_did_key_from_multibase(VerificationMaterial {
+            r#type: method.r#type.clone(),
+            public_key_multibase: method.public_key_multibase.clone()?,
+        })
+        .ok()
+        .flatten()
     }
 }
 
