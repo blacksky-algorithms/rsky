@@ -33,6 +33,10 @@ const REFRESHER: &str = "did:web:refresher.test";
 const KEY: &str = "0707070707070707070707070707070707070707070707070707070707070707";
 const POST: &str = "app.bsky.feed.post";
 const LIKE: &str = "app.bsky.feed.like";
+const REPOST: &str = "app.bsky.feed.repost";
+const THREADGATE: &str = "app.bsky.feed.threadgate";
+const POSTGATE: &str = "app.bsky.feed.postgate";
+const LABEL: &str = "com.atproto.label.record";
 const ACTION: &str = "community.blacksky.moderation.action";
 const NOTIFY_SECRET: &str = "a secret for the tests";
 
@@ -56,6 +60,10 @@ struct Received {
     posts: BTreeMap<String, String>,
     flags: BTreeMap<String, String>,
     likes: BTreeMap<String, String>,
+    reposts: BTreeMap<String, String>,
+    threadgates: BTreeMap<String, String>,
+    postgates: BTreeMap<String, String>,
+    labels: BTreeMap<String, String>,
 }
 
 impl Received {
@@ -75,6 +83,30 @@ impl Received {
             ("delete", POST) => drop(self.posts.remove(&text("uri"))),
             ("create", LIKE) => drop(self.likes.insert(text("uri"), text("cid"))),
             ("delete", LIKE) => drop(self.likes.remove(&text("uri"))),
+            ("create", REPOST) => drop(self.reposts.insert(text("uri"), text("cid"))),
+            ("delete", REPOST) => drop(self.reposts.remove(&text("uri"))),
+            ("create", THREADGATE) => {
+                let rkey = text("uri").rsplit('/').next().unwrap().to_string();
+                let post_uri = uri_of(&text("author"), POST, &rkey);
+                assert!(
+                    self.posts.contains_key(&post_uri),
+                    "threadgate before post was there"
+                );
+                self.threadgates.insert(text("uri"), text("cid"));
+            }
+            ("delete", THREADGATE) => drop(self.threadgates.remove(&text("uri"))),
+            ("create", POSTGATE) => {
+                let rkey = text("uri").rsplit('/').next().unwrap().to_string();
+                let post_uri = uri_of(&text("author"), POST, &rkey);
+                assert!(
+                    self.posts.contains_key(&post_uri),
+                    "postgate before post was there"
+                );
+                self.postgates.insert(text("uri"), text("cid"));
+            }
+            ("delete", POSTGATE) => drop(self.postgates.remove(&text("uri"))),
+            ("create", LABEL) => drop(self.labels.insert(text("uri"), text("cid"))),
+            ("delete", LABEL) => drop(self.labels.remove(&text("uri"))),
             ("flag", _) => {
                 let on = op["record"]["subject"]["uri"].as_str();
                 let on = on.map_or_else(|| text("uri"), str::to_string);
@@ -100,6 +132,11 @@ struct Services {
     acknowledged: Vec<(String, i64)>,
     delegated: Vec<i64>,
     delegation_status: Option<u16>,
+    delegation_attestation: Option<String>,
+    bff_attestations: Vec<(Option<String>, String)>,
+    bff_delegations: Vec<(&'static str, String, String)>,
+    bff_managed_status: Option<u16>,
+    bff_empty_attestation: bool,
     /// Keeps a sync waiting for its delegation until notified.
     gate: Option<(Arc<Notify>, Arc<Notify>)>,
     acknowledgement_fails: bool,
@@ -151,7 +188,7 @@ async fn delegation(
 ) -> Response {
     assert_eq!(authority, AUTHORITY);
     assert_eq!(headers["x-acorn-auth-key"], "auth key");
-    assert_eq!(input["spaceUri"], space().uri());
+    assert_eq!(input["spaceUri"], space().space_ref());
     let gate = services.0.lock().unwrap().gate.take();
     if let Some((arrived, go)) = gate {
         arrived.notify_one();
@@ -163,8 +200,69 @@ async fn delegation(
         .push(input["generation"].as_i64().unwrap());
     match services.delegation_status {
         Some(status) => StatusCode::from_u16(status).unwrap().into_response(),
-        None => Json(json!({ "delegationToken": "token", "expiresAt": 0 })).into_response(),
+        None => {
+            let mut body = json!({ "delegationToken": "token", "expiresAt": 0 });
+            if let Some(attestation) = &services.delegation_attestation {
+                body["clientAttestation"] = json!(attestation);
+            }
+            Json(body).into_response()
+        }
     }
+}
+
+async fn bff_attestation(
+    State(services): State<(Shared, Arc<MockClock>)>,
+    headers: HeaderMap,
+    Json(input): Json<Value>,
+) -> Response {
+    assert_eq!(headers["authorization"], "Bearer bff token");
+    let profile = input
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let aud = input["aud"].as_str().unwrap().to_string();
+    let mut services = services.0.lock().unwrap();
+    services.bff_attestations.push((profile, aud));
+    let attestation = if services.bff_empty_attestation {
+        ""
+    } else {
+        "bff-attestation-jwt"
+    };
+    Json(json!({ "attestation": attestation, "client_id": "https://bff.test/client", "expires_at": 0 }))
+        .into_response()
+}
+
+async fn bff_managed_delegation(
+    State(services): State<(Shared, Arc<MockClock>)>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    assert_eq!(headers["authorization"], "Bearer bff token");
+    let did = headers["x-bff-did"].to_str().unwrap().to_string();
+    let space_ref = query["space"].clone();
+    let mut services = services.0.lock().unwrap();
+    if let Some(status) = services.bff_managed_status {
+        return StatusCode::from_u16(status).unwrap().into_response();
+    }
+    services.bff_delegations.push(("managed", did, space_ref));
+    Json(json!({ "token": "bff-managed-delegation-jwt" })).into_response()
+}
+
+async fn bff_user_delegation(
+    State(services): State<(Shared, Arc<MockClock>)>,
+    headers: HeaderMap,
+    Json(input): Json<Value>,
+) -> Response {
+    assert_eq!(headers["authorization"], "Bearer bff token");
+    let did = input["did"].as_str().unwrap().to_string();
+    let space_ref = input["space"].as_str().unwrap().to_string();
+    services
+        .0
+        .lock()
+        .unwrap()
+        .bff_delegations
+        .push(("user", did, space_ref));
+    Json(json!({ "token": "bff-user-delegation-jwt" })).into_response()
 }
 
 async fn acknowledgement(
@@ -184,7 +282,7 @@ async fn acknowledgement(
     if method == PROJECT_RECORDS {
         return project(&mut services, "feeds", &input);
     }
-    assert_eq!(input["space"], space().uri());
+    assert_eq!(input["space"], space().space_ref());
     if services.acknowledgement_fails {
         return StatusCode::BAD_GATEWAY.into_response();
     }
@@ -225,11 +323,11 @@ fn project(services: &mut Services, destination: &str, input: &Value) -> Respons
             .into_response();
     }
     for op in ops {
-        assert_eq!(op["space"], space().uri());
+        assert_eq!(op["space"], space().space_ref());
         let uri = op["uri"].as_str().unwrap();
         assert!(uri.starts_with(&format!(
             "{}/{}/",
-            space().uri(),
+            space().space_ref(),
             op["author"].as_str().unwrap()
         )));
         match destination {
@@ -306,6 +404,15 @@ impl World {
             .route(
                 "/auth/internal/native-spaces/:did/delegation",
                 post(delegation),
+            )
+            .route("/bff/internal/client-attestation", post(bff_attestation))
+            .route(
+                "/bff/internal/xrpc/com.atproto.space.getDelegationToken",
+                get(bff_managed_delegation),
+            )
+            .route(
+                "/bff/internal/space/delegation-token",
+                post(bff_user_delegation),
             )
             .with_state((services.clone(), clock.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -446,7 +553,7 @@ impl World {
 }
 
 fn uri_of(author: &str, collection: &str, rkey: &str) -> String {
-    space().record_uri(author, collection, rkey)
+    format!("{}/{author}/{collection}/{rkey}", space().space_ref())
 }
 
 fn removal(rkey: &str, cid: &str) -> Value {
@@ -1389,4 +1496,336 @@ async fn the_program_serves_until_it_is_told_to_stop() {
         .status();
     assert!(told.unwrap().success());
     assert!(program.wait().unwrap().success());
+}
+
+#[tokio::test]
+async fn appview_only_collections_project_and_delete_without_reaching_feeds() {
+    let world = World::new().await;
+    let host = world.host().await;
+    let post_cid = world.post(1, "p1", "hello");
+    let post_uri = uri_of(ALICE, POST, "p1");
+    let alpha_post_uri = space().record_uri(ALICE, POST, "p1");
+    let repost_cid = world.write(ALICE, 2, |repo, rev| {
+        repo.put_record(
+            rev,
+            REPOST,
+            "r1",
+            &json!({
+                "$type": REPOST,
+                "subject": { "uri": alpha_post_uri, "cid": post_cid },
+                "createdAt": "2026-12-16T00:00:01.000Z"
+            }),
+        )
+    });
+    let tg_cid = world.write(ALICE, 3, |repo, rev| {
+        repo.put_record(
+            rev,
+            THREADGATE,
+            "p1",
+            &json!({
+                "$type": THREADGATE,
+                "post": alpha_post_uri,
+                "allow": [],
+                "createdAt": "2026-12-16T00:00:02.000Z"
+            }),
+        )
+    });
+    let pg_cid = world.write(ALICE, 4, |repo, rev| {
+        repo.put_record(
+            rev,
+            POSTGATE,
+            "p1",
+            &json!({
+                "$type": POSTGATE,
+                "post": alpha_post_uri,
+                "embeddingRules": [{ "$type": "app.bsky.feed.postgate#disableRule" }],
+                "createdAt": "2026-12-16T00:00:03.000Z"
+            }),
+        )
+    });
+    let label_cid = world.write(AUTHORITY, 5, |repo, rev| {
+        repo.put_record(
+            rev,
+            LABEL,
+            "l1",
+            &json!({
+                "$type": LABEL,
+                "uri": alpha_post_uri,
+                "val": "spoiler",
+                "cts": "2026-12-16T00:00:04.000Z"
+            }),
+        )
+    });
+    catch_up(&host).await;
+    {
+        let services = world.services();
+        assert_eq!(services.feeds.posts.len(), 1);
+        assert!(services.feeds.reposts.is_empty());
+        assert!(services.feeds.threadgates.is_empty());
+        assert!(services.feeds.postgates.is_empty());
+        assert!(services.feeds.labels.is_empty());
+        assert_eq!(
+            services.appview.reposts.get(&uri_of(ALICE, REPOST, "r1")),
+            Some(&repost_cid)
+        );
+        assert_eq!(
+            services
+                .appview
+                .threadgates
+                .get(&uri_of(ALICE, THREADGATE, "p1")),
+            Some(&tg_cid)
+        );
+        assert_eq!(
+            services
+                .appview
+                .postgates
+                .get(&uri_of(ALICE, POSTGATE, "p1")),
+            Some(&pg_cid)
+        );
+        assert_eq!(
+            services.appview.labels.get(&uri_of(AUTHORITY, LABEL, "l1")),
+            Some(&label_cid)
+        );
+        let repost_op = services
+            .appview
+            .ops
+            .iter()
+            .find(|op| op["collection"] == REPOST && op["operation"] == "create")
+            .unwrap();
+        assert_eq!(repost_op["record"]["subject"]["uri"], post_uri);
+        let label_op = services
+            .appview
+            .ops
+            .iter()
+            .find(|op| op["collection"] == LABEL && op["operation"] == "create")
+            .unwrap();
+        assert_eq!(label_op["record"]["uri"], post_uri);
+    }
+    world.write(ALICE, 6, |repo, rev| {
+        repo.delete_record(rev, REPOST, "r1");
+        repo.delete_record(rev, THREADGATE, "p1");
+        repo.delete_record(rev, POSTGATE, "p1");
+    });
+    world.write(AUTHORITY, 7, |repo, rev| {
+        repo.delete_record(rev, LABEL, "l1");
+    });
+    world.advance(300);
+    catch_up(&host).await;
+    let services = world.services();
+    assert!(services.appview.reposts.is_empty());
+    assert!(services.appview.threadgates.is_empty());
+    assert!(services.appview.postgates.is_empty());
+    assert!(services.appview.labels.is_empty());
+}
+
+#[tokio::test]
+async fn gates_wait_for_their_post_and_gate_deletes_never_stall() {
+    let world = World::new().await;
+    let host = world.host().await;
+    let post_uri = uri_of(ALICE, POST, "p1");
+    world.write(ALICE, 1, |repo, rev| {
+        repo.put_record(
+            rev,
+            THREADGATE,
+            "p1",
+            &json!({ "$type": THREADGATE, "post": post_uri, "allow": [] }),
+        );
+        repo.put_record(
+            rev,
+            POSTGATE,
+            "p1",
+            &json!({ "$type": POSTGATE, "post": post_uri, "embeddingRules": [] }),
+        );
+    });
+    catch_up(&host).await;
+    assert!(world.services().appview.threadgates.is_empty());
+    assert!(world.services().appview.postgates.is_empty());
+    assert_eq!(
+        world.count("SELECT COUNT(*) FROM outbox WHERE reason = 'waiting'"),
+        2
+    );
+
+    world.post(2, "p1", "arrived later");
+    world.advance(300);
+    catch_up(&host).await;
+    assert_eq!(world.services().appview.threadgates.len(), 1);
+    assert_eq!(world.services().appview.postgates.len(), 1);
+
+    // Deleting a gate whose post is already gone delivers immediately without waiting.
+    world.write(ALICE, 3, |repo, rev| {
+        repo.delete_record(rev, POST, "p1");
+        repo.delete_record(rev, THREADGATE, "p1");
+        repo.delete_record(rev, POSTGATE, "p1");
+    });
+    world.advance(300);
+    catch_up(&host).await;
+    assert!(world.services().appview.posts.is_empty());
+    assert!(world.services().appview.threadgates.is_empty());
+    assert!(world.services().appview.postgates.is_empty());
+    assert_eq!(world.count("SELECT COUNT(*) FROM outbox"), 0);
+}
+
+#[tokio::test]
+async fn bff_delegated_syncs_static_space_with_attestation_and_user_fallback() {
+    let world = World::new().await;
+    world.post(1, "s1", "managed static post");
+    let mut config = world.config(&[
+        "--space",
+        &space().space_ref(),
+        "--bff-url",
+        &format!("{}/bff", world.url),
+        "--bff-token",
+        "bff token",
+        "--bff-profile",
+        "managed",
+        "--bff-subject-did",
+        ALICE,
+    ]);
+    config.spaces_url = None;
+    config.feeds_url = None;
+    config.auth_url = None;
+    let host = Host::open(config, world.clock.clone()).await.unwrap();
+    catch_up(&host).await;
+    assert_eq!(world.services().appview.posts.len(), 1);
+    assert_eq!(
+        world.services().bff_attestations,
+        vec![(
+            Some("managed".to_string()),
+            format!("{AUTHORITY}#atproto_pds")
+        )]
+    );
+    assert_eq!(
+        world.services().bff_delegations,
+        vec![("managed", ALICE.to_string(), space().space_ref())]
+    );
+    assert_eq!(
+        world.pds.state.read().unwrap().authorize_assertions,
+        vec![(
+            Some("bff-managed-delegation-jwt".to_string()),
+            Some("bff-attestation-jwt".to_string())
+        )]
+    );
+
+    // User-surface fallback when managed endpoint returns 404.
+    let world2 = World::new().await;
+    world2.services().bff_managed_status = Some(404);
+    world2.post(1, "s2", "user static post");
+    let mut config2 = world2.config(&[
+        "--space",
+        &space().space_ref(),
+        "--bff-url",
+        &format!("{}/bff", world2.url),
+        "--bff-token",
+        "bff token",
+    ]);
+    config2.spaces_url = None;
+    config2.feeds_url = None;
+    config2.auth_url = None;
+    let host2 = Host::open(config2, world2.clock.clone()).await.unwrap();
+    catch_up(&host2).await;
+    assert_eq!(
+        world2.services().bff_delegations,
+        vec![("user", AUTHORITY.to_string(), space().space_ref())]
+    );
+    assert_eq!(
+        world2.pds.state.read().unwrap().authorize_assertions,
+        vec![(
+            Some("bff-user-delegation-jwt".to_string()),
+            Some("bff-attestation-jwt".to_string())
+        )]
+    );
+}
+
+#[tokio::test]
+async fn delegated_supports_inline_or_bff_client_attestation() {
+    let world = World::new().await;
+    world.services().delegation_attestation = Some("inline-attestation-jwt".to_string());
+    world.post(1, "a1", "inline attestation");
+    let host = world.host().await;
+    catch_up(&host).await;
+    assert_eq!(
+        world.pds.state.read().unwrap().authorize_assertions,
+        vec![(
+            Some("token".to_string()),
+            Some("inline-attestation-jwt".to_string())
+        )]
+    );
+
+    let world2 = World::new().await;
+    world2.post(1, "a2", "bff attestation alongside acorn auth");
+    let config = world2.config(&[
+        "--bff-url",
+        &format!("{}/bff", world2.url),
+        "--bff-token",
+        "bff token",
+    ]);
+    let host2 = Host::open(config, world2.clock.clone()).await.unwrap();
+    catch_up(&host2).await;
+    assert_eq!(
+        world2.pds.state.read().unwrap().authorize_assertions,
+        vec![(
+            Some("token".to_string()),
+            Some("bff-attestation-jwt".to_string())
+        )]
+    );
+    assert!(world2.services().bff_delegations.is_empty());
+}
+
+#[tokio::test]
+async fn bff_errors_do_not_fall_back_on_non_404_or_accept_empty_tokens() {
+    for status in [401, 500] {
+        let world = World::new().await;
+        world.services().bff_managed_status = Some(status);
+        world.post(1, "e1", "should not sync");
+        let mut config = world.config(&[
+            "--space",
+            &space().space_ref(),
+            "--bff-url",
+            &format!("{}/bff", world.url),
+            "--bff-token",
+            "bff token",
+        ]);
+        config.spaces_url = None;
+        config.feeds_url = None;
+        config.auth_url = None;
+        let host = Host::open(config, world.clock.clone()).await.unwrap();
+        catch_up(&host).await;
+        assert!(world.services().bff_delegations.is_empty());
+        assert!(world.services().bff_attestations.is_empty());
+        assert!(world.services().appview.posts.is_empty());
+        assert!(world
+            .pds
+            .state
+            .read()
+            .unwrap()
+            .authorize_assertions
+            .iter()
+            .all(|(delegation, attestation)| delegation.is_none() && attestation.is_none()));
+    }
+
+    let world = World::new().await;
+    world.services().bff_empty_attestation = true;
+    world.post(1, "e2", "empty attestation rejected");
+    let mut config = world.config(&[
+        "--space",
+        &space().space_ref(),
+        "--bff-url",
+        &format!("{}/bff", world.url),
+        "--bff-token",
+        "bff token",
+    ]);
+    config.spaces_url = None;
+    config.feeds_url = None;
+    config.auth_url = None;
+    let host = Host::open(config, world.clock.clone()).await.unwrap();
+    catch_up(&host).await;
+    assert!(world.services().appview.posts.is_empty());
+    assert!(world
+        .pds
+        .state
+        .read()
+        .unwrap()
+        .authorize_assertions
+        .iter()
+        .all(|(delegation, attestation)| delegation.is_none() && attestation.is_none()));
 }

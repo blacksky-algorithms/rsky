@@ -326,6 +326,7 @@ pub struct MockPdsState {
     pub writers: Vec<WriterEntry>,
     pub repos: HashMap<String, RepoData>,
     pub issued_kids: Vec<String>,
+    pub authorize_assertions: Vec<(Option<String>, Option<String>)>,
     pub list_writers_cursors: Vec<Option<String>>,
     pub faults: FaultConfig,
     pub in_flight_recoveries: AtomicUsize,
@@ -355,6 +356,7 @@ impl MockPds {
             writers: Vec::new(),
             repos: HashMap::new(),
             issued_kids: Vec::new(),
+            authorize_assertions: Vec::new(),
             list_writers_cursors: Vec::new(),
             faults: FaultConfig::default(),
             in_flight_recoveries: AtomicUsize::new(0),
@@ -507,6 +509,13 @@ async fn handle_authorize(
     State(state): State<Arc<RwLock<MockPdsState>>>,
     Json(input): Json<AuthorizeSpaceSyncInput>,
 ) -> Response {
+    {
+        let mut guard = state.write().unwrap();
+        guard.authorize_assertions.push((
+            input.delegation_token.clone(),
+            input.client_attestation.clone(),
+        ));
+    }
     let (space_deleted, auth_500, app_denied, notify, ttl, now, auth_did, auth_secret, space_rev) = {
         let guard = state.read().unwrap();
         (

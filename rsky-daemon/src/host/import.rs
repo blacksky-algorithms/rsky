@@ -126,7 +126,7 @@ fn name_record(
     )
     .map_err(db_err)?;
     if collection == outbox::POST {
-        let uri = space.record_uri(repo, collection, rkey);
+        let uri = outbox::record_ref(&space, repo, collection, rkey);
         outbox::record_revision(tx, id, &uri, rev)?;
     }
     Ok(())

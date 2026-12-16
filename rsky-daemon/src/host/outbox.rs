@@ -16,6 +16,10 @@ use serde_json::{json, Value};
 
 pub const POST: &str = "app.bsky.feed.post";
 pub const LIKE: &str = "app.bsky.feed.like";
+pub const REPOST: &str = "app.bsky.feed.repost";
+pub const THREADGATE: &str = "app.bsky.feed.threadgate";
+pub const POSTGATE: &str = "app.bsky.feed.postgate";
+pub const LABEL: &str = "com.atproto.label.record";
 pub const ACTION: &str = "community.blacksky.moderation.action";
 
 const FIRST_WAIT_SECS: i64 = 30;
@@ -47,7 +51,7 @@ impl Projector {
     pub fn takes(self, collection: &str, by_authority: bool) -> bool {
         match collection {
             POST => true,
-            LIKE => self == Projector::AppView,
+            LIKE | REPOST | THREADGATE | POSTGATE | LABEL => self == Projector::AppView,
             ACTION => by_authority,
             _ => false,
         }
@@ -187,6 +191,64 @@ pub fn claim(
     Ok(batch.map(|(batch, _)| batch))
 }
 
+pub(crate) fn record_ref(space: &SpaceId, author: &str, collection: &str, rkey: &str) -> String {
+    format!("{}/{author}/{collection}/{rkey}", space.space_ref())
+}
+
+fn normalize_space_uri(raw: &str) -> Option<String> {
+    if !raw.starts_with("at://") {
+        return None;
+    }
+    if let Ok(record) = RecordId::parse(raw) {
+        return Some(record_ref(
+            &record.space,
+            &record.author,
+            &record.collection,
+            &record.rkey,
+        ));
+    }
+    SpaceId::parse(raw).ok().map(|space| space.space_ref())
+}
+
+fn normalize_field(mut value: &mut Value, path: &[&str]) {
+    for &segment in path {
+        let Some(next) = value.get_mut(segment) else {
+            return;
+        };
+        value = next;
+    }
+    if let Some(rewritten) = value.as_str().and_then(normalize_space_uri) {
+        *value = Value::String(rewritten);
+    }
+}
+
+fn normalize_record_uris(record: &mut Value) {
+    const FIELDS: &[&[&str]] = &[
+        &["reply", "root", "uri"],
+        &["reply", "parent", "uri"],
+        &["embed", "record", "uri"],
+        &["embed", "record", "record", "uri"],
+        &["subject", "uri"],
+        &["via", "uri"],
+        &["action", "uri"],
+        &["post"],
+        &["uri"],
+    ];
+    for path in FIELDS {
+        normalize_field(record, path);
+    }
+    for key in ["hiddenReplies", "detachedEmbeddingUris"] {
+        let Some(items) = record.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for item in items {
+            if let Some(rewritten) = item.as_str().and_then(normalize_space_uri) {
+                *item = Value::String(rewritten);
+            }
+        }
+    }
+}
+
 fn build(
     tx: &Transaction<'_>,
     projector: Projector,
@@ -196,18 +258,28 @@ fn build(
     rev: &str,
 ) -> Result<Built, DaemonError> {
     let path = (op.repo.as_str(), op.collection.as_str(), op.rkey.as_str());
-    let uri = space.record_uri(&op.repo, &op.collection, &op.rkey);
+    let space_uri = space.space_ref();
+    let uri = record_ref(space, &op.repo, &op.collection, &op.rkey);
     let stored = stored(tx, space_id, path)?;
     if op.collection != ACTION {
         let mut body = json!({
-            "space": space.uri(),
+            "space": space_uri,
             "author": op.repo,
             "revision": revision(tx, projector, space_id, &uri, rev)?,
             "uri": uri,
             "collection": op.collection,
             "operation": "delete",
         });
-        if let Some((cid, record)) = stored {
+        if let Some((cid, mut record)) = stored {
+            if matches!(op.collection.as_str(), THREADGATE | POSTGATE) {
+                let on = (op.repo.as_str(), POST, op.rkey.as_str());
+                if self::stored(tx, space_id, on)?.is_none()
+                    || is_pending(tx, projector, space_id, on)?
+                {
+                    return Ok(Built::Wait(name(on)));
+                }
+            }
+            normalize_record_uris(&mut record);
             body["operation"] = "create".into();
             body["cid"] = cid.into();
             body["record"] = record;
@@ -215,9 +287,10 @@ fn build(
         return Ok(Built::Send(body));
     }
 
-    let Some((cid, record)) = stored else {
+    let Some((cid, mut record)) = stored else {
         return Ok(Built::Drop);
     };
+    normalize_record_uris(&mut record);
     let here = |uri: &Value| {
         let record = RecordId::parse(uri.as_str()?).ok()?;
         (record.space == *space).then_some(record)
@@ -245,17 +318,28 @@ fn build(
         return Ok(Built::Wait(name(of)));
     }
     let operation = if lifts { "unflag" } else { "flag" };
+    let action_uri = record_ref(
+        &action.space,
+        &action.author,
+        &action.collection,
+        &action.rkey,
+    );
     Ok(Built::Send(match projector {
         Projector::Feeds => {
-            let post = subject.uri();
+            let post = record_ref(
+                &subject.space,
+                &subject.author,
+                &subject.collection,
+                &subject.rkey,
+            );
             let mut body = json!({
-                "space": space.uri(),
+                "space": space_uri,
                 "author": subject.author,
                 "revision": revision(tx, projector, space_id, &post, rev)?,
                 "uri": post,
                 "collection": POST,
                 "operation": operation,
-                "actionUri": action.uri(),
+                "actionUri": action_uri,
                 "neg": lifts,
             });
             if !lifts {
@@ -264,7 +348,7 @@ fn build(
             body
         }
         Projector::AppView => json!({
-            "space": space.uri(),
+            "space": space_uri,
             "author": op.repo,
             "revision": revision(tx, projector, space_id, &uri, rev)?,
             "uri": uri,
@@ -272,7 +356,7 @@ fn build(
             "collection": ACTION,
             "operation": operation,
             "record": record,
-            "actionUri": action.uri(),
+            "actionUri": action_uri,
         }),
     }))
 }
@@ -533,5 +617,79 @@ mod tests {
         }
         let expected = [(1, "a c"), (2, "b"), (2, "d"), (2, "e")];
         assert_eq!(sent, expected.map(|(id, rkeys)| (id, rkeys.to_string())));
+    }
+
+    #[test]
+    fn structured_alpha_uris_normalize_without_touching_text_or_public_uris() {
+        let mut record = json!({
+            "$type": POST,
+            "text": "at://did:plc:auth/space/community.blacksky.feed/main/did:plc:a/app.bsky.feed.post/1",
+            "reply": {
+                "root": { "uri": "at://did:plc:auth/space/community.blacksky.feed/main/did:plc:a/app.bsky.feed.post/1" },
+                "parent": { "uri": "at://did:plc:public/app.bsky.feed.post/2" }
+            },
+            "embed": {
+                "record": {
+                    "record": { "uri": "at://did:plc:auth/space/community.blacksky.feed/main/did:plc:b/app.bsky.feed.post/3" }
+                }
+            },
+            "subject": { "uri": "at://did:plc:auth/space/community.blacksky.feed/main/did:plc:a/app.bsky.feed.post/1" },
+            "via": { "uri": "at://did:plc:auth/space/community.blacksky.feed/main/did:plc:a/app.bsky.feed.repost/4" },
+            "post": "at://did:plc:auth/space/community.blacksky.feed/main/did:plc:a/app.bsky.feed.post/1",
+            "uri": "at://did:plc:auth/space/community.blacksky.feed/main",
+            "hiddenReplies": [
+                "at://did:plc:auth/space/community.blacksky.feed/main/did:plc:c/app.bsky.feed.post/5",
+                "at://did:plc:public/app.bsky.feed.post/6"
+            ],
+            "detachedEmbeddingUris": [
+                "at://did:plc:auth/space/community.blacksky.feed/main/did:plc:d/app.bsky.feed.post/7"
+            ]
+        });
+        normalize_record_uris(&mut record);
+        assert_eq!(
+            record["text"],
+            "at://did:plc:auth/space/community.blacksky.feed/main/did:plc:a/app.bsky.feed.post/1"
+        );
+        assert_eq!(
+            record["reply"]["root"]["uri"],
+            "at:space/did:plc:auth/community.blacksky.feed/main/did:plc:a/app.bsky.feed.post/1"
+        );
+        assert_eq!(
+            record["reply"]["parent"]["uri"],
+            "at://did:plc:public/app.bsky.feed.post/2"
+        );
+        assert_eq!(
+            record["embed"]["record"]["record"]["uri"],
+            "at:space/did:plc:auth/community.blacksky.feed/main/did:plc:b/app.bsky.feed.post/3"
+        );
+        assert_eq!(
+            record["subject"]["uri"],
+            "at:space/did:plc:auth/community.blacksky.feed/main/did:plc:a/app.bsky.feed.post/1"
+        );
+        assert_eq!(
+            record["via"]["uri"],
+            "at:space/did:plc:auth/community.blacksky.feed/main/did:plc:a/app.bsky.feed.repost/4"
+        );
+        assert_eq!(
+            record["post"],
+            "at:space/did:plc:auth/community.blacksky.feed/main/did:plc:a/app.bsky.feed.post/1"
+        );
+        assert_eq!(
+            record["uri"],
+            "at:space/did:plc:auth/community.blacksky.feed/main"
+        );
+        assert_eq!(
+            record["hiddenReplies"],
+            json!([
+                "at:space/did:plc:auth/community.blacksky.feed/main/did:plc:c/app.bsky.feed.post/5",
+                "at://did:plc:public/app.bsky.feed.post/6"
+            ])
+        );
+        assert_eq!(
+            record["detachedEmbeddingUris"],
+            json!([
+                "at:space/did:plc:auth/community.blacksky.feed/main/did:plc:d/app.bsky.feed.post/7"
+            ])
+        );
     }
 }

@@ -39,7 +39,7 @@ pub struct HostConfig {
     #[arg(long, env = "DAEMON_SERVICE_SIGNING_KEY_HEX", hide_env_values = true)]
     pub signing_key: String,
 
-    /// A publicly readable space to sync besides those discovered.
+    /// A space to sync besides those discovered.
     #[arg(long, env = "DAEMON_SPACE_URI")]
     pub space: Option<String>,
 
@@ -78,6 +78,27 @@ pub struct HostConfig {
         default_value = ""
     )]
     pub auth_key: String,
+
+    /// Internal BFF service that issues client attestations and space
+    /// delegation tokens.
+    #[arg(long, env = "DAEMON_BFF_URL")]
+    pub bff_url: Option<String>,
+
+    #[arg(
+        long,
+        env = "DAEMON_BFF_TOKEN",
+        hide_env_values = true,
+        default_value = ""
+    )]
+    pub bff_token: String,
+
+    /// Client attestation profile name for the BFF service.
+    #[arg(long, env = "DAEMON_BFF_PROFILE")]
+    pub bff_profile: Option<String>,
+
+    /// Subject DID for BFF delegation on a static space.
+    #[arg(long, env = "DAEMON_BFF_SUBJECT_DID")]
+    pub bff_subject_did: Option<String>,
 
     #[arg(long, env = "DAEMON_FEEDS_URL")]
     pub feeds_url: Option<String>,
