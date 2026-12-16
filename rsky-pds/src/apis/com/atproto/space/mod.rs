@@ -7,7 +7,7 @@ use crate::actor_store::space::commit::{sign_commit, to_lexicon};
 use crate::actor_store::space::{
     legacy_blob_in_record, oplog_window, SpaceCommitResult, SpaceStoreError, SpaceWrite,
 };
-use crate::actor_store::{ActorStore, ActorStoreReader, ReadOnlyMode};
+use crate::actor_store::{ActorStore, ActorStoreReader, ActorStoreTransactor, ReadOnlyMode};
 use crate::admission::NotAdmitted;
 use crate::apis::com::atproto::repo::assert_repo_availability;
 use crate::apis::ApiError;
@@ -263,7 +263,7 @@ pub fn commit_meta(commit: &SpaceCommitResult) -> CommitMeta {
 
 /// `SpaceDeleted` renamed `SpaceNotFound`, for the methods whose lexicons
 /// declare only the latter.
-fn deleted_as_not_found(error: ApiError) -> ApiError {
+pub(crate) fn deleted_as_not_found(error: ApiError) -> ApiError {
     match error {
         ApiError::BadRequest(name, message) if name == "SpaceDeleted" => {
             ApiError::BadRequest("SpaceNotFound".to_string(), message)
@@ -282,6 +282,18 @@ pub async fn apply_space_writes(
     space: &SpaceId,
     writes: Vec<SpaceWrite>,
 ) -> Result<SpaceCommitResult, ApiError> {
+    let repo = open_to_write(actor_store, blobstore_factory, did, space).await?;
+    commit_space_writes(repo, write_notices, space, writes).await
+}
+
+/// The caller's store, to write to its repo in `space`. Nothing else writes
+/// to it until it is dropped, so what is read from it holds for the write.
+pub async fn open_to_write(
+    actor_store: &State<ActorStore>,
+    blobstore_factory: &State<BlobstoreFactory>,
+    did: &str,
+    space: &SpaceId,
+) -> Result<ActorStoreTransactor, ApiError> {
     // The authority may not write into a space it never created. The
     // reference refuses this in `ensureRepo`
     // (`packages/pds/src/actor-store/space/transactor.ts:452`), and the guard
@@ -303,20 +315,29 @@ pub async fn apply_space_writes(
             .await
             .map_err(deleted_as_not_found)?;
     }
-    let transactor = actor_store
+    actor_store
         .transact(
             did.to_string(),
             blobstore_factory.blobstore(did.to_string()),
         )
         .await
-        .map_err(repo_not_found)?;
-    let commit = transactor
+        .map_err(repo_not_found)
+}
+
+/// [`apply_space_writes`] to the store [`open_to_write`] opened.
+pub async fn commit_space_writes(
+    repo: ActorStoreTransactor,
+    write_notices: &State<WriteNotices>,
+    space: &SpaceId,
+    writes: Vec<SpaceWrite>,
+) -> Result<SpaceCommitResult, ApiError> {
+    let commit = repo
         .write_to_space(space, writes, oplog_window())
         .await
         .map_err(space_error)?;
-    let own_space = transactor.space.clone();
-    // The transactor holds the account's write lock.
-    drop(transactor);
+    let own_space = repo.space.clone();
+    // It holds the account's write lock.
+    drop(repo);
     write_notices.tell(&own_space, space, &commit).await;
     Ok(commit)
 }
@@ -366,10 +387,30 @@ pub fn valid_key_part(part: &str, max_len: usize) -> bool {
 /// request envelope goes with it.
 pub const MAX_RECORD_BYTES: usize = 1_000_000;
 
-/// Readies a space record as `prepare_create` / `prepare_update` ready a
-/// public one: a record without `$type` is given its collection's and,
-/// unless `validate` is false, one whose `$type` is not its collection is
-/// refused. The reference PDS runs space records through the same checks.
+/// The largest integer every implementation reads back as it was written.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// Whether the atproto data model, which has no floats, holds `number`.
+fn is_data_model_number(number: &serde_json::Number) -> bool {
+    number
+        .as_i64()
+        .is_some_and(|number| number.unsigned_abs() <= MAX_SAFE_INTEGER)
+}
+
+/// The first number in `value`, at any depth, the data model does not hold.
+fn bad_number(value: &serde_json::Value) -> Option<&serde_json::Number> {
+    match value {
+        serde_json::Value::Number(number) => Some(number).filter(|n| !is_data_model_number(n)),
+        serde_json::Value::Array(items) => items.iter().find_map(bad_number),
+        serde_json::Value::Object(fields) => fields.values().find_map(bad_number),
+        _ => None,
+    }
+}
+
+/// Readies a space record as the reference PDS does: a record without `$type`
+/// is given its collection's, and one whose `$type` is another is refused.
+/// Records are checked against no Lexicon, so a caller that asks for that with
+/// `validate` is refused rather than told it was done.
 pub fn prepare_space_record(
     collection: &str,
     mut record: serde_json::Value,
@@ -393,16 +434,24 @@ pub fn prepare_space_record(
     fields
         .entry("$type")
         .or_insert_with(|| serde_json::Value::String(collection.to_string()));
-    if validate.unwrap_or(true) {
-        match fields.get("$type").and_then(|value| value.as_str()) {
-            None => return Err(ApiError::InvalidRequest("No $type provided".to_string())),
-            Some(record_type) if record_type != collection => {
-                return Err(ApiError::InvalidRequest(format!(
-                    "Invalid $type: expected {collection}, got {record_type}"
-                )))
-            }
-            Some(_) => {}
+    match fields["$type"].as_str() {
+        None => return Err(ApiError::InvalidRequest("No $type provided".to_string())),
+        Some(record_type) if record_type != collection => {
+            return Err(ApiError::InvalidRequest(format!(
+                "Invalid $type: expected {collection}, got {record_type}"
+            )))
         }
+        Some(_) => {}
+    }
+    if validate == Some(true) {
+        return Err(ApiError::InvalidRequest(format!(
+            "Unknown lexicon type: {collection}"
+        )));
+    }
+    if let Some(number) = bad_number(&record) {
+        return Err(ApiError::InvalidRequest(format!(
+            "{number} is not an integer a record can hold"
+        )));
     }
     if let Some(cid) = legacy_blob_in_record(&record) {
         return Err(ApiError::InvalidRequest(format!(

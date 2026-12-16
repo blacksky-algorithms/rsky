@@ -250,6 +250,7 @@ pub async fn space_get_repo(
         actor_store,
         &repo,
         &accept_signature,
+        auth.must_ask_for_mac(),
         MacProfile::Commit,
         |request, secret| commit_mac_headers(&fields, request, secret),
     )

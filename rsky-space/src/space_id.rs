@@ -101,24 +101,17 @@ impl SpaceId {
     }
 
     /// Parse a space URI in either form. Rejects public at-uris (no `space`
-    /// marker) and, in the beta form, a handle in place of the authority DID.
+    /// marker) and, in both forms, a handle in place of the authority DID, a
+    /// type that is not an NSID and an skey that is not a record key.
     pub fn parse(uri: &str) -> Result<Self> {
-        if uri.starts_with(SPACE_URI_PREFIX) {
-            let space =
-                SpaceRef::parse(uri).map_err(|_| SpaceError::InvalidSpaceUri(uri.to_string()))?;
-            return Ok(Self {
-                form: UriForm::Beta,
-                ..Self::new(space.space_did, space.space_type, space.skey)
-            });
-        }
-        let rest = uri
-            .strip_prefix("at://")
-            .ok_or_else(|| SpaceError::InvalidSpaceUri(uri.to_string()))?;
-        let parts: Vec<&str> = rest.split('/').collect();
-        if parts.len() != 4 || parts[1] != SPACE_MARKER {
-            return Err(SpaceError::InvalidSpaceUri(uri.to_string()));
-        }
-        Ok(Self::new(parts[0], parts[2], parts[3]))
+        let (form, space_ref) =
+            in_beta_form(uri).ok_or_else(|| SpaceError::InvalidSpaceUri(uri.to_string()))?;
+        let space = SpaceRef::parse(&space_ref)
+            .map_err(|_| SpaceError::InvalidSpaceUri(uri.to_string()))?;
+        Ok(Self {
+            form,
+            ..Self::new(space.space_did, space.space_type, space.skey)
+        })
     }
 
     /// Build a permissioned-record URI within this space, in the alpha form.
@@ -136,6 +129,22 @@ impl SpaceId {
             rkey
         )
     }
+}
+
+/// The form `uri` is in, and `uri` in the beta's. `None` unless it has the
+/// prefix and marker of a permissioned-space URI.
+fn in_beta_form(uri: &str) -> Option<(UriForm, String)> {
+    if uri.starts_with(SPACE_URI_PREFIX) {
+        return Some((UriForm::Beta, uri.to_string()));
+    }
+    let mut parts = uri.strip_prefix("at://")?.splitn(3, '/');
+    let (authority, marker, path) = (parts.next()?, parts.next()?, parts.next()?);
+    (marker == SPACE_MARKER).then(|| {
+        (
+            UriForm::Alpha,
+            format!("{SPACE_URI_PREFIX}{authority}/{path}"),
+        )
+    })
 }
 
 /// True if `uri` is a permissioned-space URI, in either form.
@@ -161,34 +170,26 @@ pub struct RecordId {
 impl RecordId {
     pub fn parse(uri: &str) -> Result<Self> {
         let invalid = || SpaceError::InvalidRecordUri(uri.to_string());
-        if let Some(rest) = uri.strip_prefix(SPACE_URI_PREFIX) {
-            let p: Vec<&str> = rest.split('/').collect();
-            if p.len() != 6 {
-                return Err(invalid());
-            }
-            let space = SpaceRef::parse(&format!("{SPACE_URI_PREFIX}{}/{}/{}", p[0], p[1], p[2]))
-                .map_err(|_| invalid())?;
-            space.record_uri(p[3], p[4], p[5]).map_err(|_| invalid())?;
-            return Ok(Self {
-                space: SpaceId {
-                    form: UriForm::Beta,
-                    ..SpaceId::new(space.space_did, space.space_type, space.skey)
-                },
-                author: p[3].to_string(),
-                collection: p[4].to_string(),
-                rkey: p[5].to_string(),
-            });
-        }
-        let rest = uri.strip_prefix("at://").ok_or_else(invalid)?;
-        let p: Vec<&str> = rest.split('/').collect();
-        if p.len() != 7 || p[1] != SPACE_MARKER {
+        let (form, record_uri) = in_beta_form(uri).ok_or_else(invalid)?;
+        let parts: Vec<&str> = record_uri[SPACE_URI_PREFIX.len()..].split('/').collect();
+        let [authority, space_type, skey, author, collection, rkey] = parts[..] else {
             return Err(invalid());
-        }
+        };
+        let space = SpaceRef::parse(&format!(
+            "{SPACE_URI_PREFIX}{authority}/{space_type}/{skey}"
+        ))
+        .map_err(|_| invalid())?;
+        space
+            .record_uri(author, collection, rkey)
+            .map_err(|_| invalid())?;
         Ok(Self {
-            space: SpaceId::new(p[0], p[2], p[3]),
-            author: p[4].to_string(),
-            collection: p[5].to_string(),
-            rkey: p[6].to_string(),
+            space: SpaceId {
+                form,
+                ..SpaceId::new(space.space_did, space.space_type, space.skey)
+            },
+            author: author.to_string(),
+            collection: collection.to_string(),
+            rkey: rkey.to_string(),
         })
     }
 
@@ -285,6 +286,26 @@ mod tests {
         // A well-formed one is accepted, so the refusals above are about the
         // shape, not the prefix.
         assert!(SpaceId::parse(&format!("at:space/{AUTH}/community.blacksky.feed/main")).is_ok());
+    }
+
+    #[test]
+    fn an_alpha_uri_is_held_to_the_same_syntax() {
+        for bad in [
+            "at://alice.test/space/community.blacksky.feed/main".to_string(),
+            format!("at://{AUTH}/space/feed/main"),
+            format!("at://{AUTH}/space/community.blacksky.feed/a b"),
+            format!("at://{AUTH}/space/community.blacksky.feed"),
+        ] {
+            assert!(SpaceId::parse(&bad).is_err(), "{bad}");
+        }
+        let space = format!("at://{AUTH}/space/community.blacksky.feed/main");
+        for bad in [
+            "alice.test/community.blacksky.feed.post/3kabc".to_string(),
+            format!("{AUTHOR}/post/3kabc"),
+            format!("{AUTHOR}/community.blacksky.feed.post"),
+        ] {
+            assert!(RecordId::parse(&format!("{space}/{bad}")).is_err(), "{bad}");
+        }
     }
 
     #[test]

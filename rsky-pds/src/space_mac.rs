@@ -476,14 +476,15 @@ fn invalid_mac_request(message: impl std::fmt::Display) -> crate::apis::ApiError
 
 /// The 0016 beta MAC `accept` asks for, built by `build` under the secret
 /// the syncer shares with `author_did`'s `#atproto_kem` key (proposal
-/// §Requesting a MAC). `None` when there is no `Accept-Signature`, so alpha
-/// syncers are answered as before. A request that names no `profile` MAC, or
+/// §Requesting a MAC). `None` when there is no `Accept-Signature`, unless the
+/// caller `must_ask` for one. A request that names no `profile` MAC, or
 /// one the host cannot fulfill, is refused, and so is a MAC for an author
 /// without a KEM key.
 pub async fn beta_mac<F>(
     actor_store: &crate::actor_store::ActorStore,
     author_did: &str,
     accept: &AcceptSignatureHeader,
+    must_ask: bool,
     profile: rsky_space::mac::MacProfile,
     build: F,
 ) -> Result<Option<rsky_space::mac::MacHeaders>, crate::apis::ApiError>
@@ -494,6 +495,12 @@ where
     ) -> rsky_space::Result<rsky_space::mac::MacHeaders>,
 {
     let value = match accept {
+        AcceptSignatureHeader::Absent if must_ask => {
+            return Err(invalid_mac_request(format!(
+                "a MAC must be requested with tag \"{}\"",
+                profile.tag()
+            )))
+        }
         AcceptSignatureHeader::Absent => return Ok(None),
         AcceptSignatureHeader::Several => {
             return Err(invalid_mac_request(
@@ -526,7 +533,7 @@ where
         .map_err(invalid_mac_request)
 }
 
-/// Set the 0016 beta MAC headers on `response`.
+/// Set the 0016 beta MAC headers on `response`, for a browser app to read too.
 pub fn set_beta_mac_headers(
     response: &mut rocket::Response<'_>,
     mac: &rsky_space::mac::MacHeaders,
@@ -542,6 +549,10 @@ pub fn set_beta_mac_headers(
     response.set_header(rocket::http::Header::new(
         "Signature",
         mac.signature.clone(),
+    ));
+    response.adjoin_header(rocket::http::Header::new(
+        "Access-Control-Expose-Headers",
+        format!("{}, Signature-Input, Signature", mac.covered_name),
     ));
 }
 

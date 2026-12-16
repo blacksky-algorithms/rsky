@@ -105,7 +105,7 @@ pub async fn space_apply_writes(
                 "invalid collection: {collection}"
             )));
         }
-        reject_managed_collections(&space_id, &did, &collection)?;
+        reject_managed_collections(&collection)?;
         if !valid_key_part(&rkey, 512) {
             return Err(ApiError::InvalidRequest(format!("invalid rkey: {rkey}")));
         }

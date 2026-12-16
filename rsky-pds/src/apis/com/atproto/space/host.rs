@@ -120,17 +120,17 @@ pub fn def_to_policy(def: &SpaceDefRow) -> SpacePolicy {
 /// Parse and validate a policy object from a `createSpace`/`updateSpace`
 /// request body. An unrecognized `$type` or a malformed object is an
 /// `UnsupportedPolicy` error per spec; a `managedspace` additionally requires
-/// its `managingApp` to be a DID with an optional service fragment, as
-/// upstream `atproto-pds` validates it (`did:web:example.com` or
-/// `did:web:example.com#forum`).
+/// its `managingApp` to name a service of a DID (`did:web:example.com#forum`),
+/// as the reference does.
 pub fn parse_policy(value: serde_json::Value) -> Result<SpacePolicy, ApiError> {
     let policy: SpacePolicy = serde_json::from_value(value).map_err(|error| {
         ApiError::BadRequest("UnsupportedPolicy".to_string(), error.to_string())
     })?;
     if let SpacePolicy::Managedspace(ref managed) = policy {
-        if rsky_space_host::managing_app::split_service_id(&managed.managing_app).is_err() {
+        let service = rsky_space_host::managing_app::split_service_id(&managed.managing_app);
+        if !matches!(service, Ok((_, Some(_)))) {
             return Err(ApiError::InvalidRequest(format!(
-                "managingApp must be a DID with an optional service fragment: {}",
+                "managingApp must be a did#serviceId reference, got: {}",
                 managed.managing_app
             )));
         }
@@ -287,11 +287,14 @@ mod tests {
             assert!(matches!(&err, ApiError::BadRequest(name, _) if name == "UnsupportedPolicy"));
         }
         // A managedspace service identifier must be did#fragment.
-        assert!(parse_policy(serde_json::json!({
-            "$type": "com.atproto.managedspace.policy",
-            "managingApp": "not-a-service-id"
-        }))
-        .is_err());
+        for bad in ["not-a-service-id", "did:web:app", "did:web:app#"] {
+            let policy = serde_json::json!({
+                "$type": "com.atproto.managedspace.policy",
+                "managingApp": bad,
+            });
+            let refused = parse_policy(policy).unwrap_err();
+            assert!(matches!(refused, ApiError::InvalidRequest(_)), "{bad}");
+        }
     }
 
     #[test]

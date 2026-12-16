@@ -164,6 +164,7 @@ pub async fn space_list_repo_ops(
         actor_store,
         &repo,
         &accept_signature,
+        auth.must_ask_for_mac(),
         MacProfile::Commit,
         |request, secret| commit_mac_headers(&fields, request, secret),
     )

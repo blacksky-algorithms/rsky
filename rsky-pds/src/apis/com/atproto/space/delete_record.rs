@@ -3,7 +3,8 @@ use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::publish::reject_managed_collections;
 use crate::apis::com::atproto::space::{
-    apply_space_writes, commit_meta, parse_space_uri, require_repo_matches_subject,
+    commit_meta, commit_space_writes, open_to_write, parse_space_uri, require_repo_matches_subject,
+    space_error,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
@@ -44,7 +45,7 @@ pub async fn space_delete_record(
         .consume_all(&SPACE_WRITES, &did, DELETE_POINTS, caller.bypass)
         .await?;
     require_repo_matches_subject(&repo, &did)?;
-    reject_managed_collections(&space_id, &did, &collection)?;
+    reject_managed_collections(&collection)?;
     require_scope(
         &credentials,
         &did,
@@ -54,19 +55,22 @@ pub async fn space_delete_record(
             collection: collection.clone(),
         },
     )?;
-    let commit = apply_space_writes(
-        actor_store,
-        blobstore_factory,
-        write_notices,
-        &did,
-        &space_id,
-        vec![SpaceWrite::Delete {
-            collection,
-            rkey,
-            swap_cid: swap_record,
-        }],
-    )
-    .await?;
+    let store = open_to_write(actor_store, blobstore_factory, &did, &space_id).await?;
+    let record = store
+        .space
+        .get_record(&space_id.uri(), &collection, &rkey)
+        .await
+        .map_err(space_error)?;
+    // Idempotent, as `com.atproto.repo.deleteRecord` is.
+    if record.is_none() && swap_record.is_none() {
+        return Ok(Json(DeleteRecordOutput { commit: None }));
+    }
+    let write = SpaceWrite::Delete {
+        collection,
+        rkey,
+        swap_cid: swap_record,
+    };
+    let commit = commit_space_writes(store, write_notices, &space_id, vec![write]).await?;
     Ok(Json(DeleteRecordOutput {
         commit: Some(commit_meta(&commit)),
     }))

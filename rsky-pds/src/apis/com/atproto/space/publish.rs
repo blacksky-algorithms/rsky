@@ -24,16 +24,10 @@ use rocket::State;
 use rsky_space::space_id::SpaceId;
 use serde_json::Value;
 
-/// Direct CRUD writes of the managed collections into the authority's own
-/// repo are rejected: only the PDS's publishing path writes them (spec
-/// §Publishing to readers). Members may still write the types into their own
-/// repos, where readers ignore them.
-pub fn reject_managed_collections(
-    space: &SpaceId,
-    repo_did: &str,
-    collection: &str,
-) -> Result<(), ApiError> {
-    if repo_did == space.authority && MANAGED_COLLECTIONS.contains(&collection) {
+/// Refuses a direct write of a managed collection, in any repo: only the PDS
+/// writes them, to the authority's (spec §Publishing to readers).
+pub fn reject_managed_collections(collection: &str) -> Result<(), ApiError> {
+    if MANAGED_COLLECTIONS.contains(&collection) {
         Err(ApiError::InvalidRequest(format!(
             "{collection} records are managed by the space's policy"
         )))

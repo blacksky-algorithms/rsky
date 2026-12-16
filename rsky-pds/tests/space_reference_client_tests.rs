@@ -21,7 +21,7 @@ mod common;
 
 use common::{get_admin_token, serve_in, start_container_reachable_plc};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const SPACE_TYPE: &str = "com.example.forum";
@@ -46,7 +46,7 @@ const REQUIRED_ENV: &str = "SPACE_REFERENCE_CLIENT_REQUIRED";
 /// Node, and the reference client installed beside it. Without both there is
 /// nothing to drive, and the test reports that rather than failing, unless
 /// [`REQUIRED_ENV`] says the client is meant to be here.
-fn node_available(dir: &PathBuf) -> bool {
+fn node_available(dir: &Path) -> bool {
     let required = std::env::var_os(REQUIRED_ENV).is_some();
     if !dir.join("node_modules/@atproto/lex-space").is_dir() {
         assert!(
@@ -55,8 +55,7 @@ fn node_available(dir: &PathBuf) -> bool {
             dir.display()
         );
         eprintln!(
-            "skipping: {} is not installed (run `npm install` in {})",
-            "@atproto/lex-space",
+            "skipping: @atproto/lex-space is not installed (run `npm install` in {})",
             dir.display()
         );
         return false;

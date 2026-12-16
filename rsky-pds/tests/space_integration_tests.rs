@@ -660,7 +660,11 @@ async fn authorize_space_sync_issues_a_credential_and_the_space_rev() {
         &format!(
             "/xrpc/com.atproto.space.getRecord?space={beta}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kauthorize"
         ),
-        signed_headers(credential, AUTHOR_DID, &signing_key),
+        asking_for_record_mac(
+            &s.client,
+            signed_headers(credential, AUTHOR_DID, &signing_key),
+        )
+        .await,
     )
     .await;
     assert_eq!(status, Status::Ok, "{body}");
@@ -795,6 +799,20 @@ async fn get_with_headers(
     (status, body)
 }
 
+/// `headers`, asking also for the MAC of a record in `AUTHOR_DID`'s repo.
+async fn asking_for_record_mac(
+    client: &Client,
+    mut headers: Vec<(&'static str, String)>,
+) -> Vec<(&'static str, String)> {
+    let stores = client.rocket().state::<ActorStore>().unwrap();
+    let kem = stores.ensure_kem_key(AUTHOR_DID).await.unwrap();
+    let kem_key = rsky_pds::kem::kem_did_key(&kem).unwrap();
+    let share = rsky_space::kem::encapsulate(&kem_key).unwrap().key_share;
+    let mac = rsky_space::mac::format_mac_request(rsky_space::mac::MacProfile::Record, &share);
+    headers.push(("accept-signature", mac));
+    headers
+}
+
 fn signed_headers(
     credential: &str,
     audience: &str,
@@ -919,13 +937,22 @@ async fn signed_credential_presentation() {
     let list_repos = format!("/xrpc/com.atproto.space.listRepos?space={}", s.space);
 
     // A repo read, signed for the repo's owner, and a space-host read, signed
-    // for the authority (the same DID here: the author owns the space).
-    let (status, body) = get_with_headers(
-        &s.client,
-        &get_record,
-        signed_headers(&credential, AUTHOR_DID, &key),
-    )
-    .await;
+    // for the authority (the same DID here: the author owns the space). The
+    // first has to ask for a MAC.
+    let signed = signed_headers(&credential, AUTHOR_DID, &key);
+    let repo = format!("space=at:space/{AUTHOR_DID}/{SPACE_TYPE}/main&repo={AUTHOR_DID}");
+    for path in [
+        get_record.clone(),
+        format!("/xrpc/com.atproto.space.getLatestCommit?{repo}"),
+        format!("/xrpc/com.atproto.space.listRepoOps?{repo}"),
+        format!("/xrpc/com.atproto.space.getRepo?{repo}"),
+    ] {
+        let (status, body) = get_with_headers(&s.client, &path, signed.clone()).await;
+        assert_eq!(status, Status::BadRequest, "{path}: {body}");
+        assert_eq!(body["error"], "InvalidSpaceMac", "{path}: {body}");
+    }
+    let asking = asking_for_record_mac(&s.client, signed).await;
+    let (status, body) = get_with_headers(&s.client, &get_record, asking).await;
     assert_eq!(status, Status::Ok, "{body}");
     assert_eq!(body["value"]["text"], "hello signed");
     let (status, body) = get_with_headers(
@@ -1234,16 +1261,6 @@ async fn record_write_and_read_flow() {
     .await;
     assert_eq!(status, Status::Ok);
     assert_eq!(body["commit"]["hash"].as_str().unwrap(), first_commit_hash);
-    // deleting a missing record errors
-    let (status, _) = post_json(
-        &s.client,
-        "/xrpc/com.atproto.space.deleteRecord",
-        &s.author_token,
-        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3ksecond"}),
-    )
-    .await;
-    assert_ne!(status, Status::Ok);
-
     // the terminal listRepoOps page carries a verifiable commit
     let (status, body) = get_json(
         &s.client,
@@ -1714,6 +1731,10 @@ async fn responses_carry_a_beta_mac_when_asked_with_accept_signature() {
             .is_some_and(|v| v.contains("Accept-Signature")),
         "{headers:?}"
     );
+    let exposed = headers.get("access-control-expose-headers").unwrap();
+    for name in ["atproto-space-record", "Signature-Input", "Signature"] {
+        assert!(exposed.contains(name), "{name}: {exposed}");
+    }
     let body: Value = serde_json::from_slice(&body).unwrap();
     let (covered, input, signature) = headers_of(&headers, "atproto-space-record");
     verify_record_mac(
@@ -3453,13 +3474,13 @@ async fn credential_edge_cases() {
     assert_eq!(body["error"], "RecordAlreadyExists");
 
     // getSpaceCredential for a nonexistent space under a local authority
+    let nonexistent = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/nonexistent");
     let (_, body) = get_json(
         &s.client,
         &format!("/xrpc/com.atproto.space.getDelegationToken?space={nonexistent}"),
         &s.member_token,
     )
     .await;
-    let nonexistent = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/nonexistent");
     let (status, body) = post_json(
         &s.client,
         "/xrpc/com.atproto.space.getSpaceCredential",
@@ -4775,8 +4796,9 @@ async fn notify_credential_revoked_rejects_revoked_credentials() {
     )
     .await;
     assert_eq!(status, Status::Ok, "{body}");
-    let (status, _) = get_json(&s.client, &get_record, &credential).await;
-    assert_ne!(status, Status::Ok);
+    let (status, body) = get_json(&s.client, &get_record, &credential).await;
+    assert_eq!(status, Status::Unauthorized, "{body}");
+    assert_eq!(body["error"], "CredentialRevoked", "{body}");
     assert!(credential_revoked(&s.client, &s.space, &jti).await);
 
     // Addressed to a member's repo on the same host, the revocation is
@@ -6547,10 +6569,119 @@ async fn a_deleted_space_leaves_a_member_s_records_readable_to_the_member_only()
     );
 }
 
+/// What the data model cannot hold is refused, as is a request to check a
+/// record against its Lexicon, and a write to a collection the PDS manages,
+/// whoever's repo it is to.
+#[tokio::test]
+async fn space_records_the_pds_cannot_take_are_refused() {
+    let s = setup().await;
+    let refused = |collection: &'static str, record: Value, validate: Option<bool>| {
+        let body = json!({"space": s.space, "repo": MEMBER_DID, "collection": collection,
+                          "rkey": "3krefused", "validate": validate, "record": record});
+        let (client, token) = (&s.client, &s.member_token);
+        async move {
+            let path = "/xrpc/com.atproto.space.createRecord";
+            let (status, answer) = post_json(client, path, token, body.clone()).await;
+            assert_eq!(status, Status::BadRequest, "{body}: {answer}");
+            assert_eq!(answer["error"], "InvalidRequest", "{body}: {answer}");
+            answer["message"].as_str().unwrap().to_string()
+        }
+    };
+    for number in [
+        json!(4.5),
+        json!(1.0),
+        json!(1_u64 << 53),
+        json!(-(1_i64 << 53)),
+    ] {
+        let record = json!({"nested": [{"score": number}]});
+        let message = refused(COLLECTION, record, None).await;
+        assert!(message.contains("not an integer"), "{message}");
+    }
+    assert_eq!(
+        refused(COLLECTION, json!({"text": "a"}), Some(true)).await,
+        format!("Unknown lexicon type: {COLLECTION}")
+    );
+    for collection in ["com.atproto.memberspace.member", "com.atproto.space.policy"] {
+        let message = refused(collection, json!({"read": true}), None).await;
+        assert!(message.contains("managed by"), "{message}");
+    }
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.member_token,
+        json!({"space": s.space, "repo": MEMBER_DID, "collection": COLLECTION,
+               "rkey": "3ktaken", "record": {"largest": (1_i64 << 53) - 1}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+}
+
+/// Deleting a record that is not there changes nothing and is no error,
+/// unless the caller names the version it means to delete.
+#[tokio::test]
+async fn deleting_a_space_record_twice_is_no_error() {
+    let s = setup().await;
+    create_post(&s, "3ktwice", "a").await;
+    let delete = |swap: Option<&'static str>| {
+        let body = json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION,
+                          "rkey": "3ktwice", "swapRecord": swap});
+        let (client, token) = (&s.client, &s.author_token);
+        async move { post_json(client, "/xrpc/com.atproto.space.deleteRecord", token, body).await }
+    };
+    let (status, first) = delete(None).await;
+    assert_eq!(status, Status::Ok, "{first}");
+    assert!(first["commit"]["rev"].is_string(), "{first}");
+    let (status, second) = delete(None).await;
+    assert_eq!(status, Status::Ok, "{second}");
+    assert!(second.get("commit").is_none_or(Value::is_null), "{second}");
+    let swap = "bafyreidfayvfuwqa7qlnopdjiqrxzs6blmoeu4rujcjtnci5beludirz2a";
+    let (status, body) = delete(Some(swap)).await;
+    assert_ne!(status, Status::Ok, "{body}");
+}
+
+/// The admin methods act on public records: one of a space is not taken
+/// down on its own, and is reported as standing.
+#[tokio::test]
+async fn a_space_record_is_not_taken_down() {
+    let s = setup().await;
+    create_post(&s, "3kstands", "a").await;
+    let uri = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main/{AUTHOR_DID}/{COLLECTION}/3kstands");
+    let status_of = |uri: String| {
+        let path = format!("/xrpc/com.atproto.admin.getSubjectStatus?uri={uri}");
+        let admin = vec![("authorization", common::get_admin_token())];
+        let client = &s.client;
+        async move { get_with_headers(client, &path, admin).await }
+    };
+    let (status, body) = status_of(uri.clone()).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["takedown"], json!({"applied": false}), "{body}");
+    assert_eq!(body["subject"]["uri"], uri, "{body}");
+    let cid = body["subject"]["cid"].as_str().unwrap().to_string();
+    let (status, _) = status_of(format!("{uri}absent")).await;
+    assert_ne!(status, Status::Ok);
+
+    let response = s
+        .client
+        .post("/xrpc/com.atproto.admin.updateSubjectStatus")
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", common::get_admin_token()))
+        .body(
+            json!({
+                "subject": {"$type": "com.atproto.repo.strongRef", "uri": uri, "cid": cid},
+                "takedown": {"applied": true},
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::BadRequest);
+    let body: Value = response.into_json().await.unwrap();
+    assert_eq!(body["message"], "Space records cannot be taken down");
+}
+
 /// A space record gets the checks a public record gets (`prepare_create`):
 /// one without `$type` is given its collection's, and one whose `$type` names
-/// another collection is refused unless `validate` is false, in createRecord,
-/// putRecord and applyWrites. The reference PDS runs space records through
+/// another collection is refused, in createRecord, putRecord and applyWrites. The reference PDS runs space records through
 /// the same `prepareCreate` / `prepareUpdate` as public ones, with the
 /// request's `validate`.
 #[tokio::test]
@@ -6594,7 +6725,7 @@ async fn space_records_are_checked_as_public_records_are() {
         json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3kmistyped", "validate": false, "record": mistyped}),
     )
     .await;
-    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(status, Status::BadRequest, "{body}");
 
     let (status, body) = post_json(
         &s.client,
@@ -7927,7 +8058,11 @@ async fn an_expired_credential_is_refused_despite_a_good_signature() {
     let (status, body) = get_with_headers(
         &s.client,
         &path,
-        signed_headers(&crafted(600), AUTHOR_DID, &signing_key),
+        asking_for_record_mac(
+            &s.client,
+            signed_headers(&crafted(600), AUTHOR_DID, &signing_key),
+        )
+        .await,
     )
     .await;
     assert_eq!(

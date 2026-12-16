@@ -132,6 +132,7 @@ pub async fn space_get_latest_commit(
     // space method on this branch does: an alpha client — rsky-daemon 0.10.x
     // among them — cannot parse the beta's unsigned commit, and the beta's
     // syncer has no use for the alpha's signature.
+    let must_ask_for_mac = auth.must_ask_for_mac();
     let (body, rev, hash, beta_fields) = match parse_space_uri(&space)?.form {
         UriForm::Beta => {
             let (commit, rev, hash) = serve_latest_space_commit(
@@ -204,6 +205,7 @@ pub async fn space_get_latest_commit(
                 actor_store,
                 &repo,
                 &accept_signature,
+                must_ask_for_mac,
                 MacProfile::Commit,
                 |request, secret| commit_mac_headers(fields, request, secret),
             )

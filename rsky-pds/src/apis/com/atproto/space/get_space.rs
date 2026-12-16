@@ -2,7 +2,7 @@ use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::simplespace::adapters::policy_to_config;
 use crate::apis::com::atproto::space::host::{def_to_policy, local_space_def};
-use crate::apis::com::atproto::space::{parse_space_uri, require_read_self};
+use crate::apis::com::atproto::space::{deleted_as_not_found, parse_space_uri, require_read_self};
 use crate::apis::ApiError;
 use crate::space_auth::SpaceReadAuth;
 use rocket::serde::json::Json;
@@ -43,7 +43,9 @@ pub async fn space_get_space(
             require_read_self(credentials, did, &space_id)?;
         }
     }
-    let (def, _, _) = local_space_def(actor_store, blobstore_factory, &space_id).await?;
+    let (def, _, _) = local_space_def(actor_store, blobstore_factory, &space_id)
+        .await
+        .map_err(deleted_as_not_found)?;
     let policy = def_to_policy(&def);
     // `new` also sets `uri`, for clients of the spaces specification before
     // the field was renamed `space`; see `GetSpaceOutput::uri`. The legacy

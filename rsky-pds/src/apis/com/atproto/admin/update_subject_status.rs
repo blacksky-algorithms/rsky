@@ -4,12 +4,14 @@ use crate::actor_store::ActorStore;
 use crate::apis::ApiError;
 use crate::auth_verifier::Moderator;
 use crate::metrics::record_oauth_sessions_revoked;
+use crate::repo::prepare::InvalidRecord;
 use crate::SharedSequencer;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_common::ipld::parse_cid;
 use rsky_lexicon::com::atproto::admin::{Subject, SubjectStatus, UpdateSubjectStatusOutput};
+use rsky_space::space_id::is_space_uri;
 use rsky_syntax::aturi::AtUri;
 
 async fn inner_update_subject_status(
@@ -32,6 +34,10 @@ async fn inner_update_subject_status(
                     .takedown_account(&subject.did, takedown.clone())
                     .await?;
                 record_oauth_sessions_revoked(oauth_revoked);
+            }
+            Subject::StrongRef(subject) if is_space_uri(&subject.uri) => {
+                let reason = "Space records cannot be taken down";
+                bail!(InvalidRecord(reason.to_string()));
             }
             Subject::StrongRef(subject) => {
                 let subject_at_uri: AtUri = subject.uri.clone().try_into()?;
@@ -109,9 +115,6 @@ pub async fn update_subject_status(
     .await
     {
         Ok(res) => Ok(Json(res)),
-        Err(error) => {
-            tracing::error!("@LOG: ERROR: {error}");
-            Err(ApiError::RuntimeError)
-        }
+        Err(error) => Err(error.into()),
     }
 }

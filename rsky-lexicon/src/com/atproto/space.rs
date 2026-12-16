@@ -224,7 +224,9 @@ pub struct CreateSpaceInput {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateSpaceOutput {
-    /// The space in the alpha form, `at://{did}/space/{type}/{skey}`.
+    /// The space in the alpha form, `at://{did}/space/{type}/{skey}`. A beta
+    /// host leaves it out.
+    #[serde(default)]
     pub uri: String,
     /// The space in the 0016 beta form, `at:space/{did}/{type}/{skey}`
     /// (the reference lexicon's only output field).
@@ -669,13 +671,15 @@ pub struct SpaceInfo {
     /// The space's current revision; only for its authority.
     #[serde(rename = "spaceRev", default, skip_serializing_if = "Option::is_none")]
     pub space_rev: Option<String>,
-    /// The alpha's name for the space, `at://`.
+    /// The alpha's name for the space, `at://`. A beta host leaves out this
+    /// and the rest.
+    #[serde(default)]
     pub uri: String,
-    #[serde(rename = "isOwner")]
+    #[serde(rename = "isOwner", default)]
     pub is_owner: bool,
-    #[serde(rename = "isMember")]
+    #[serde(rename = "isMember", default)]
     pub is_member: bool,
-    #[serde(rename = "createdAt")]
+    #[serde(rename = "createdAt", default)]
     pub created_at: String,
 }
 
@@ -1696,5 +1700,15 @@ mod tests {
             },
             r#"{"space":"at:space/did:plc:auth/com.example.forum/self","token":"tok-1","update":{"$type":"com.atproto.space.notifySpaceUpdate#spaceDeleted"}}"#,
         );
+    }
+
+    #[test]
+    fn a_beta_hosts_answers_parse_without_the_alphas_fields() {
+        let space = "at:space/did:plc:auth/com.example.forum/main";
+        let body = serde_json::json!({ "space": space });
+        let info: SpaceInfo = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(info.space, space);
+        let created: CreateSpaceOutput = serde_json::from_value(body).unwrap();
+        assert_eq!(created.space, space);
     }
 }

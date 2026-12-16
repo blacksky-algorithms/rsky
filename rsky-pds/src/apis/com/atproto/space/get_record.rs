@@ -111,6 +111,7 @@ pub async fn space_get_record(
         actor_store,
         &repo,
         &accept_signature,
+        auth.must_ask_for_mac(),
         MacProfile::Record,
         |request, secret| record_mac_headers(&uri, &record.cid, request, secret),
     )

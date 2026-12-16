@@ -58,7 +58,7 @@ fn the_reference_space_meta_archive_is_read() {
     let got: Vec<&str> = archive.pairs.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(
         got,
-        vec![
+        [
             "policy".to_string(),
             format!("com.atproto.memberspace.member/{ALICE}"),
             format!("com.atproto.memberspace.member/{BOB}"),

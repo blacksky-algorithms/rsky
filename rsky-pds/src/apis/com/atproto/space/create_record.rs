@@ -48,7 +48,7 @@ pub async fn space_create_record(
         .consume_all(&SPACE_WRITES, &did, CREATE_POINTS, caller.bypass)
         .await?;
     require_repo_matches_subject(&repo, &did)?;
-    reject_managed_collections(&space_id, &did, &collection)?;
+    reject_managed_collections(&collection)?;
     if ensure_valid_nsid(&collection).is_err() {
         return Err(ApiError::InvalidRequest(format!(
             "invalid collection: {collection}"

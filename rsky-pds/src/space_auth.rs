@@ -288,6 +288,8 @@ pub struct SpaceCredentialAuth {
     pub authority: String,
     pub jti: String,
     pub exp: u64,
+    /// Whether it is the beta's, presented with a signature.
+    pub signed: bool,
 }
 
 /// The credential in a request's `Authorization`, when it is presented under
@@ -424,7 +426,7 @@ async fn verify_space_credential_token(
         .is_space_credential_revoked(&space_uri, &jti)
         .await?
     {
-        bail!("space credential has been revoked");
+        bail!(CredentialRevoked);
     }
     // A space its authority deleted here reads nothing, whatever credential
     // was issued before (0016 beta, §Space deletion): members' records become
@@ -457,14 +459,27 @@ async fn verify_space_credential_token(
         authority,
         jti,
         exp: decoded.claims.exp,
+        signed,
     })
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("space credential has been revoked")]
+struct CredentialRevoked;
+
 /// How a refused space credential is answered. A deleted space says so
 /// explicitly, since a syncer keeps its copy after any other refusal (0016
-/// beta, §Space deletion); anything else is an invalid token.
+/// beta, §Space deletion), and so does a revoked credential; anything else is
+/// an invalid token.
 fn credential_refusal(error: anyhow::Error) -> (Status, ApiError) {
     tracing::debug!(%error, "space credential rejected");
+    if error.is::<CredentialRevoked>() {
+        let name = "CredentialRevoked".to_string();
+        return (
+            Status::Unauthorized,
+            ApiError::UpstreamResponse(401, name, error.to_string()),
+        );
+    }
     match error.downcast_ref() {
         Some(crate::actor_store::space::SpaceStoreError::SpaceDeleted(_)) => (
             Status::BadRequest,
@@ -537,6 +552,14 @@ pub enum SpaceReadAuth {
     /// `auth.test.ts` asserts "lets an admin read a taken-down repo" -- so
     /// moderation can look at what it has taken down.
     Admin,
+}
+
+impl SpaceReadAuth {
+    /// Whether the caller has to ask for a MAC of what it reads: a syncer does
+    /// under the beta (0016 beta, §Requesting a MAC). The alpha's has its own.
+    pub fn must_ask_for_mac(&self) -> bool {
+        matches!(self, SpaceReadAuth::Credential(credential) if credential.signed)
+    }
 }
 
 #[rocket::async_trait]
