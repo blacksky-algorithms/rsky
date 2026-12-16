@@ -3309,8 +3309,12 @@ async fn blob_upload_and_space_get_blob() {
         "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}",
         s.space
     );
-    let (_, body) = get_json(&s.client, &list, &s.author_token).await;
-    assert_eq!(body["error"], "RepoNotFound", "nothing was written: {body}");
+    // An empty list, not a refusal: the space repo holds no commit, and that
+    // now answers rather than erroring, so this really does check that none of
+    // the three refused writes above committed.
+    let (status, body) = get_json(&s.client, &list, &s.author_token).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["records"], json!([]), "nothing was written: {body}");
 
     let (status, body) = post_json(
         &s.client,
@@ -8891,4 +8895,66 @@ async fn comail_mailbox_space_round_trips_authority_records() {
         .dispatch()
         .await;
     assert_ne!(response.status(), Status::Ok);
+}
+
+/// A space whose repo holds no commit yet lists empty rather than refusing.
+///
+/// The reference reads `space_record` with no repo-state gate
+/// (`packages/pds/src/api/com/atproto/space/listRecords.ts`), so a client that
+/// reads a space before writing to it gets an empty page. We refused with
+/// `RepoNotFound`, which is the error `listRepoOps` owns.
+///
+/// Found by running Comail's `comail-pds-lab` against the droplet: their
+/// `oauth-credential-proof` provisions a mailbox space and reads it before
+/// writing, which is what a mail client does with every new mailbox.
+#[tokio::test]
+async fn list_records_answers_a_space_whose_repo_is_empty() {
+    let s = setup().await;
+    // setup() creates the space; nothing has been written into it.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&limit=1&excludeValues=true",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "an empty space repo was refused: {body}");
+    assert_eq!(body["records"], json!([]), "{body}");
+    assert!(body.get("cursor").is_none(), "{body}");
+}
+
+/// A deleted space repo is still refused, so the empty-repo change above did
+/// not turn a tombstone into an empty page.
+#[tokio::test]
+async fn list_records_still_refuses_a_deleted_space() {
+    let s = setup().await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION,
+               "rkey": "3kbeforedelete", "record": {"text": "before delete"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": s.space}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}&collection={COLLECTION}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_ne!(status, Status::Ok, "a deleted space listed records: {body}");
 }

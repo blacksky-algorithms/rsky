@@ -472,6 +472,25 @@ impl SpaceStore {
             .await
     }
 
+    /// Repo state for a read that may legitimately precede the repo's first
+    /// commit: a repo that is not there yet answers `None` rather than
+    /// erroring, while a deleted one still errors.
+    ///
+    /// The reference gates its reads this way. `listRecords` reads
+    /// `space_record` with no repo-state check at all
+    /// (`packages/pds/src/api/com/atproto/space/listRecords.ts`, and its
+    /// reader at `actor-store/space/reader.ts:146`), so a space whose repo
+    /// holds no commit lists empty. `RepoNotFound` belongs to `listRepoOps`,
+    /// which is the one read that cannot answer without a repo.
+    pub async fn readable_repo_state(&self, space_uri: &str) -> Result<Option<SpaceRepoState>> {
+        match self.repo_state(space_uri).await? {
+            Some(repo) if repo.deleted => {
+                Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into())
+            }
+            other => Ok(other),
+        }
+    }
+
     pub async fn get_record(
         &self,
         space_uri: &str,
