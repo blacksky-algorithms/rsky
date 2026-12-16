@@ -238,11 +238,8 @@ impl<S: SpaceStore> SpaceSyncer<S> {
         let mut notify = self.config.notify.as_ref();
         let mut answer = self.request_credential(&authority_id.pds_url, notify).await;
         if let Err(DaemonError::RegistrationNotConfirmed(reason)) = &answer {
-            tracing::warn!(
-                space = %self.config.space.space_ref(),
-                reason,
-                "notice registration not confirmed, authorizing without it"
-            );
+            let space = self.config.space.space_ref();
+            tracing::warn!(space, reason, "authorizing without unconfirmed notices");
             notify = None;
             answer = self.request_credential(&authority_id.pds_url, None).await;
         }

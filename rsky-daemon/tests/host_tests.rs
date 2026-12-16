@@ -603,13 +603,15 @@ async fn an_action_follows_its_post_and_a_lift_its_action() {
     world.advance(300);
     host.sync_due().await.unwrap();
     deliver(&host).await;
-    let services = world.services();
-    let expected = BTreeMap::from([(uri_of(AUTHORITY, ACTION, "two"), uri_of(ALICE, POST, "a"))]);
-    assert_eq!(services.feeds.flags, expected);
-    assert_eq!(services.appview.flags, expected);
-    assert_eq!(services.feeds.ignored, 0);
-    assert_eq!(services.feeds.ops.len(), 4);
-    drop(services);
+    {
+        let services = world.services();
+        let expected =
+            BTreeMap::from([(uri_of(AUTHORITY, ACTION, "two"), uri_of(ALICE, POST, "a"))]);
+        assert_eq!(services.feeds.flags, expected);
+        assert_eq!(services.appview.flags, expected);
+        assert_eq!(services.feeds.ignored, 0);
+        assert_eq!(services.feeds.ops.len(), 4);
+    }
     assert_eq!(world.count("SELECT COUNT(*) FROM outbox"), 0);
 
     // An edit after the removal is above it.
