@@ -5,7 +5,7 @@ use crate::oauth_scope::{
     parse_account_scope, parse_blob_scope, parse_identity_scope, parse_repo_scope, parse_rpc_scope,
     AccountAction, OAuthScope, RepoAction,
 };
-use crate::space_scope::{SpaceAction, SpaceScope};
+use crate::space_scope::{ManageOp, SpaceAction, SpaceScope};
 
 /// One raw scope with its plain-language reading.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -152,45 +152,88 @@ pub fn describe_scope(scope: &str) -> (String, Option<String>) {
                 "A permission set published by the app; its contents are listed above.".to_string(),
             ),
         ),
-        OAuthScope::Space(suffix) => describe_space_scope(&suffix),
+        OAuthScope::Space(_) => describe_space_scope(scope),
         OAuthScope::Unknown(_) => ("Additional access requested by the app".to_string(), None),
     }
 }
 
-fn describe_space_scope(suffix: &str) -> (String, Option<String>) {
-    let full = format!("{}{suffix}", crate::space_scope::SPACE_SCOPE_PREFIX);
-    match SpaceScope::parse(&full) {
-        Ok(parsed) => {
-            let owner = match parsed.authority.as_str() {
-                "self" => "your own spaces".to_string(),
-                "*" => "spaces shared with this app".to_string(),
-                did => format!("spaces owned by {did}"),
-            };
-            let verbs = space_action_phrase(parsed.actions.as_deref());
-            let title = format!("{verbs} in {owner}");
-
-            let mut detail_parts = Vec::new();
-            detail_parts.push(if parsed.space_type == "*" {
-                "Space type: any".to_string()
-            } else {
-                format!("Space type: {}", parsed.space_type)
-            });
-            if let Some(collections) = &parsed.collections {
-                detail_parts.push(format!("Limited to: {}", collections.join(", ")));
-            }
-            if !parsed.manage.is_empty() {
-                detail_parts.push("Can also manage the space itself".to_string());
-            }
-            (title, Some(detail_parts.join(" \u{b7} ")))
+fn describe_space_scope(scope: &str) -> (String, Option<String>) {
+    match SpaceScope::parse(scope) {
+        Ok(grant) => {
+            let space_type = (grant.space_type != "*").then_some(grant.space_type.as_str());
+            let title = describe_space(&grant, space_type, &grant.authority);
+            let written = grant.collections.as_ref().map_or_else(
+                || "those its space type declares".to_string(),
+                |collections| collections.join(", "),
+            );
+            let detail = (!grant.writes().is_empty()).then(|| format!("Records: {written}"));
+            (title, detail)
         }
         Err(_) => (
             "Access to a shared space".to_string(),
             Some(
-                "This app is requesting a space permission this server could not fully parse."
+                "This app is requesting a space permission this server could not parse, \
+                 so it doesn't actually permit any access."
                     .to_string(),
             ),
         ),
     }
+}
+
+/// The spaces a `space:` grant is for and what it allows there, the space type
+/// and the authority going by the names given.
+pub(super) fn describe_space(
+    grant: &SpaceScope,
+    space_type: Option<&str>,
+    authority: &str,
+) -> String {
+    let kind = space_type
+        .map(|name| format!("{name} "))
+        .unwrap_or_default();
+    let named = if grant.skey == "*" {
+        String::new()
+    } else {
+        format!(" named {}", grant.skey)
+    };
+    let spaces = match grant.authority.as_str() {
+        "self" => format!("Your own {kind}spaces{named}"),
+        "*" => format!("Every {kind}space{named} you belong to"),
+        _ => format!("Every {kind}space{named} of {authority}"),
+    };
+    let mut allowed = Vec::new();
+    if grant.permits_read() {
+        allowed.push("read everything".to_string());
+    } else if grant.permits_read_self() {
+        allowed.push("read your own records".to_string());
+    }
+    let writes: Vec<String> = grant
+        .writes()
+        .iter()
+        .map(|action| {
+            if *action == SpaceAction::Update {
+                "edit"
+            } else {
+                action.as_str()
+            }
+        })
+        .map(str::to_string)
+        .collect();
+    if !writes.is_empty() {
+        allowed.push(format!("{} your own records", human_list(&writes)));
+    }
+    for (op, phrase) in [
+        (ManageOp::Create, "create new ones"),
+        (ManageOp::Update, "change their settings and members"),
+        (ManageOp::Delete, "delete them"),
+    ] {
+        if grant.permits_manage(op) {
+            allowed.push(phrase.to_string());
+        }
+    }
+    if allowed.is_empty() {
+        allowed.push("no access".to_string());
+    }
+    format!("{spaces}: {}", allowed.join("; "))
 }
 
 /// Plain-language verb phrase for a `repo:` grant's allowed actions.
@@ -210,30 +253,6 @@ fn repo_action_phrase(actions: &[RepoAction]) -> &'static str {
         // so an empty set here would mean the grammar changed underneath us;
         // fail toward showing *something* plausible rather than nothing.
         (false, false, false) => "Manage",
-    }
-}
-
-/// Plain-language verb phrase for a `space:` grant's allowed actions.
-fn space_action_phrase(actions: Option<&[SpaceAction]>) -> &'static str {
-    let Some(actions) = actions else {
-        // Omitted action list grants the full default: read, create, update,
-        // delete (see `crate::space_scope`).
-        return "Read and write";
-    };
-    let can_read = actions
-        .iter()
-        .any(|a| matches!(a, SpaceAction::Read | SpaceAction::ReadSelf));
-    let can_write = actions.iter().any(|a| {
-        matches!(
-            a,
-            SpaceAction::Create | SpaceAction::Update | SpaceAction::Delete
-        )
-    });
-    match (can_read, can_write) {
-        (true, true) => "Read and write",
-        (true, false) => "Read",
-        (false, true) => "Write",
-        (false, false) => "Access",
     }
 }
 
@@ -419,30 +438,46 @@ mod tests {
         );
     }
 
+    /// The line says which spaces, then everything the grant allows there.
     #[test]
     fn space_scopes() {
-        let (title, detail) = describe_scope(
-            "space:app.bulleted.space?authority=*&action=read&action=create&collection=app.bulleted.note",
-        );
-        assert_eq!(title, "Read and write in spaces shared with this app");
-        assert_eq!(
-            detail.unwrap(),
-            "Space type: app.bulleted.space \u{b7} Limited to: app.bulleted.note"
-        );
-        let (title, detail) = describe_scope("space:*?authority=self&manage=update");
-        assert_eq!(title, "Read and write in your own spaces");
-        assert_eq!(
-            detail.unwrap(),
-            "Space type: any \u{b7} Can also manage the space itself"
-        );
-        let (title, _) = describe_scope("space:a.b.c?authority=did:plc:x&action=read_self");
-        assert_eq!(title, "Read in spaces owned by did:plc:x");
-        let (title, _) = describe_scope("space:a.b.c?authority=self&action=delete");
-        assert_eq!(title, "Write in your own spaces");
-        assert_eq!(space_action_phrase(Some(&[])), "Access");
-        let (title, detail) = describe_scope("space:not a scope");
-        assert_eq!(title, "Access to a shared space");
-        assert!(detail.unwrap().contains("could not fully parse"));
+        for (scope, title, records) in [
+            (
+                "space:app.x.space?authority=*&action=read&action=create&collection=app.x.note",
+                "Every app.x.space space you belong to: read everything; create your own records",
+                "Records: app.x.note",
+            ),
+            (
+                "space:app.x.space",
+                "Your own app.x.space spaces: read everything; create, edit, and delete your own records",
+                "Records: those its space type declares",
+            ),
+            (
+                "space:*?authority=self&manage=update&manage=create&manage=delete",
+                "Your own spaces: read everything; create new ones; change their settings and members; delete them",
+                "",
+            ),
+            (
+                "space:a.b.c?authority=did:plc:x&skey=main&action=read_self",
+                "Every a.b.c space named main of did:plc:x: read your own records",
+                "",
+            ),
+            (
+                "space:a.b.c?action=update&action=delete&collection=*",
+                "Your own a.b.c spaces: edit and delete your own records",
+                "Records: *",
+            ),
+            (
+                "space:*?authority=*&action=create",
+                "Every space you belong to: no access",
+                "",
+            ),
+        ] {
+            assert_eq!(titles(&[scope]), [title]);
+            assert_eq!(detail(scope), records);
+        }
+        assert_eq!(titles(&["space:not a scope"]), ["Access to a shared space"]);
+        assert!(detail("space:not a scope").contains("doesn't actually permit any access"));
     }
 
     #[test]

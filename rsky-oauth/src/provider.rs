@@ -165,6 +165,8 @@ pub struct VerifiedAccess {
     pub did: String,
     pub scopes: Vec<String>,
     pub token_id: String,
+    /// The client the token was issued to.
+    pub client_id: String,
 }
 
 pub struct OAuthProviderConfig {
@@ -1265,6 +1267,7 @@ impl OAuthProvider {
             did,
             scopes,
             token_id,
+            client_id: stored.data.client_id,
         })
     }
 
@@ -3475,6 +3478,7 @@ mod tests {
             did: "did:plc:alice".to_string(),
             scopes: vec!["atproto".to_string()],
             token_id: "tok-x".to_string(),
+            client_id: CLIENT_ID.to_string(),
         };
         assert_eq!(access.clone(), access);
         assert!(!format!("{page:?}{access:?}{credentials:?}{request:?}").is_empty());

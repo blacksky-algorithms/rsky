@@ -9,7 +9,7 @@ use crate::apis::com::atproto::space::{
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
 use crate::rate_limits::{Caller, RateLimits, DELETE_POINTS, SPACE_WRITES};
-use crate::space_auth::session_permits;
+use crate::space_auth::require_scope;
 use crate::space_scope::{SpaceAction, SpaceRequest};
 use crate::write_notices::WriteNotices;
 use rocket::serde::json::Json;
@@ -70,7 +70,7 @@ pub async fn space_clear_records(
         if keep.contains(&collection.as_str()) {
             continue;
         }
-        if !session_permits(
+        require_scope(
             &credentials,
             &did,
             &space_id,
@@ -78,11 +78,7 @@ pub async fn space_clear_records(
                 action: SpaceAction::Delete,
                 collection,
             },
-        ) {
-            return Err(ApiError::AuthRequiredError(
-                "session does not cover clearing this repo".to_string(),
-            ));
-        }
+        )?;
     }
     let cleared = transactor
         .with_blob_work(transactor.space.clear_repo(&space_id, keep))

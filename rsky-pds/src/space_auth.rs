@@ -1,19 +1,11 @@
-//! Auth for permissioned-data routes: space-credential verification, the
-//! session-scope seam, delegation-token minting, and the actor-key service
-//! tokens used for write notifications.
+//! Auth for permissioned-data routes: space-credential verification, what a
+//! session's scopes let it do, delegation-token minting, and the actor-key
+//! service tokens used for write notifications.
 //!
-//! ## A7 seam
-//!
-//! The OAuth provider track (A7) will carry `space:` scope strings on
-//! sessions. Until it lands, sessions minted by the legacy token path carry no
-//! space scopes, so [`session_space_scopes`] returns `None` and
-//! [`session_permits`] falls back to treating a full-access session as the
-//! broadest grant. Route-level ownership checks still constrain reads to the
-//! caller's own repo and writes to the caller's own authorship, which matches
-//! the spec's session-side surface (whole-space reads always require a space
-//! credential). When A7 merges, only [`session_space_scopes`] needs to parse
-//! the session's scope carrier; every route already evaluates through
-//! [`session_permits`].
+//! Every route a session may call evaluates it through [`session_permits`].
+//! Route-level ownership checks come on top: a session reads the caller's own
+//! repo and writes under the caller's own authorship, and reading the rest of
+//! a space always takes a space credential.
 
 use crate::account_manager::AccountManager;
 use crate::actor_store::ActorStore;
@@ -654,27 +646,16 @@ impl SpaceReadAuth {
     }
 }
 
-/// The `space:` grants a session carries, parsed.
+/// The `space:` grants a session carries, parsed. An `include:` has been
+/// expanded into the ones it confers by the time a session is judged.
 ///
-/// `None` means the session has no scope grammar to evaluate at all: an app
-/// password or a legacy access token, which predate the model and are governed
-/// by route-level ownership checks alone. `Some(vec![])` is different -- a
-/// scoped session that was granted no space access, which is a denial.
-///
-/// A grant that arrives inside an `include:` permission set is not seen here:
-/// resolving a permission set means fetching its `com.atproto.lexicon.schema`
-/// record, which this function does not do. An unresolved set therefore
-/// confers nothing rather than everything, which is the safe direction to be
-/// wrong in.
+/// `None` is a session signed in with the account password, which has no
+/// scopes to evaluate and is governed by route-level ownership checks alone
+/// (0016 §Legacy sessions). An OAuth session has the spaces it was granted and
+/// no others: a `transition:` scope confers none.
 pub fn session_space_scopes(credentials: &Credentials) -> Option<Vec<SpaceScope>> {
     let granted = credentials.granted_scopes.as_ref()?;
     let scopes = crate::oauth_scope::GrantedScopes::parse(granted);
-    // A `transition:*` session is asking for the app-password model, so it is
-    // governed the way an app password is rather than by a scope grammar it
-    // never spoke.
-    if scopes.has_transition("generic") || scopes.has_transition("chat.bsky") {
-        return None;
-    }
     Some(
         scopes
             .space_grants()
@@ -690,11 +671,11 @@ pub fn session_space_scopes(credentials: &Credentials) -> Option<Vec<SpaceScope>
     )
 }
 
-/// Evaluate a session against a space request. When the session speaks the
-/// scope grammar its `space:` grants are authoritative -- including when it
-/// has none, which denies. Sessions that predate the grammar fall back to
-/// full-access semantics, where route-level ownership checks still apply.
-pub fn session_permits(
+/// Evaluate a session against a space request. The `space:` grants of an OAuth
+/// session are authoritative -- including when it has none, which denies. A
+/// password session has full access, where route-level ownership checks still
+/// apply.
+fn session_permits(
     credentials: &Credentials,
     session_did: &str,
     space: &SpaceId,
@@ -713,18 +694,42 @@ pub fn session_permits(
     }
 }
 
-/// Whether the session may run a `listSpaces` filtered by `space_type` and
-/// `authority` (either `None` when not filtered). A session without space
-/// scopes (full access) may.
-pub fn session_permits_listing(
+/// Refuses what the session's scopes do not allow, naming one that would.
+pub fn require_scope(
+    credentials: &Credentials,
+    session_did: &str,
+    space: &SpaceId,
+    request: &SpaceRequest,
+) -> Result<(), ApiError> {
+    if session_permits(credentials, session_did, space, request) {
+        return Ok(());
+    }
+    let needed = request.scope_needed(&space.space_type, &space.authority, &space.skey);
+    Err(scope_missing(session_did, &needed))
+}
+
+fn scope_missing(session_did: &str, needed: &SpaceScope) -> ApiError {
+    tracing::info!(did = %session_did, %needed, "a session lacks the scope for a space request");
+    ApiError::ScopeMissing(needed.to_string())
+}
+
+/// [`require_scope`] for a `listSpaces` filtered by `space_type` and
+/// `authority` (either `None` when not filtered).
+pub fn require_listing_scope(
     credentials: &Credentials,
     session_did: &str,
     space_type: Option<&str>,
     authority: Option<&str>,
-) -> bool {
+) -> Result<(), ApiError> {
     match session_space_scopes(credentials) {
-        Some(scopes) => space_scope::authorize_listing(&scopes, session_did, space_type, authority),
-        None => true,
+        Some(scopes)
+            if !space_scope::authorize_listing(&scopes, session_did, space_type, authority) =>
+        {
+            let (space_type, authority) = (space_type.unwrap_or("*"), authority.unwrap_or("*"));
+            let needed = SpaceRequest::ReadSelf.scope_needed(space_type, authority, "*");
+            Err(scope_missing(session_did, &needed))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -751,17 +756,14 @@ pub fn authorize_space_read(
         }
         SpaceReadAuth::Session { did, credentials } => {
             if did != repo_did {
-                return Err(ApiError::AuthRequiredError(
-                    "a space credential is required to read another account's repo".to_string(),
+                // As for a repo that is not here: a session does not learn
+                // who else has one (reference `assertSpaceRead`).
+                return Err(ApiError::BadRequest(
+                    "RepoNotFound".to_string(),
+                    format!("Could not find repo for DID: {repo_did}"),
                 ));
             }
-            if session_permits(credentials, did, space, request) {
-                Ok(())
-            } else {
-                Err(ApiError::AuthRequiredError(
-                    "session does not cover this space".to_string(),
-                ))
-            }
+            require_scope(credentials, did, space, request)
         }
     }
 }
@@ -1029,19 +1031,24 @@ mod tests {
         }
     }
 
+    /// Only a session without scopes is left to the routes' ownership checks:
+    /// an OAuth session may use the spaces it was granted.
     #[test]
-    fn a_session_that_never_spoke_the_grammar_is_not_narrowed_by_it() {
-        // App passwords and legacy access tokens: route-level ownership checks
-        // are what constrain them, as before.
+    fn a_transition_scope_grants_no_access_to_spaces() {
+        fn read(granted: Option<&[&str]>) -> bool {
+            let session = session(granted);
+            session_permits(&session, "did:plc:member", &space(), &SpaceRequest::Read)
+        }
         assert!(session_space_scopes(&session(None)).is_none());
-        // So is an OAuth session that asked for the app-password model.
-        assert!(session_space_scopes(&session(Some(&["atproto", "transition:generic"]))).is_none());
-        assert!(session_permits(
-            &session(None),
-            "did:plc:member",
-            &space(),
-            &SpaceRequest::Read
-        ));
+        assert!(read(None));
+        for transition in ["transition:generic", "transition:chat.bsky"] {
+            assert!(!read(Some(&["atproto", transition])));
+            assert!(read(Some(&[
+                "atproto",
+                transition,
+                "space:com.example.forum?authority=*"
+            ])));
+        }
     }
 
     #[test]
@@ -1055,7 +1062,7 @@ mod tests {
             &creds,
             "did:plc:member",
             &space(),
-            &SpaceRequest::ReadSelf { collection: None }
+            &SpaceRequest::ReadSelf
         ));
         // Reading the whole space is a different grant, and was not given.
         assert!(!session_permits(
@@ -1086,7 +1093,7 @@ mod tests {
         let creds = session(Some(&granted));
         let shared = SpaceId::new("did:plc:someoneelse", "app.bulleted.space", "main");
         for request in [
-            SpaceRequest::ReadSelf { collection: None },
+            SpaceRequest::ReadSelf,
             SpaceRequest::Read,
             SpaceRequest::Write {
                 action: space_scope::SpaceAction::Create,
@@ -1135,7 +1142,7 @@ mod tests {
             &creds,
             "did:plc:member",
             &shared,
-            &SpaceRequest::ReadSelf { collection: None }
+            &SpaceRequest::ReadSelf
         ));
         assert!(session_permits(
             &creds,
@@ -1174,7 +1181,7 @@ mod tests {
             &creds,
             "did:plc:member",
             &space(),
-            &SpaceRequest::ReadSelf { collection: None }
+            &SpaceRequest::ReadSelf
         ));
     }
 

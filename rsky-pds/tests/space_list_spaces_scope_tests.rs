@@ -85,10 +85,16 @@ async fn list_spaces_needs_read_self_covering_its_filter() {
             let listed: Value = serde_json::from_str(&body).unwrap();
             assert_eq!(listed["spaces"].as_array().unwrap().len(), 1, "{body}");
         } else {
-            assert!(
-                status == Status::Unauthorized || status == Status::Forbidden,
-                "{scope} {path}: {status} {body}"
-            );
+            assert_eq!(status, Status::Forbidden, "{scope} {path}: {body}");
+            let refusal: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(refusal["error"], "ScopeMissingError", "{body}");
+            let needed = if path == unfiltered {
+                "space:*?authority=*&action=read_self".to_string()
+            } else {
+                format!("space:{FORUM}?authority={DID}&action=read_self")
+            };
+            let message = format!("Missing required scope \"{needed}\"");
+            assert_eq!(refusal["message"], message, "{scope} {path}");
         }
     }
 }

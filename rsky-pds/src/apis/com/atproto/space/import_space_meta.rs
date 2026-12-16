@@ -41,12 +41,6 @@ pub async fn space_import_space_meta(
         return Err(invalid_space_meta("space meta archive without a space"));
     };
     let space_id = parse_space_uri(space)?;
-    if space_id.authority != did {
-        return Err(ApiError::BadRequest(
-            "NotSpaceOwner".to_string(),
-            "only the space authority may import a space".to_string(),
-        ));
-    }
     require_manage(&credentials, &did, &space_id, ManageOp::Create)?;
     require_manage(&credentials, &did, &space_id, ManageOp::Update)?;
 

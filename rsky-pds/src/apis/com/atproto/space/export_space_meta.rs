@@ -34,12 +34,6 @@ pub async fn space_export_space_meta(
     let space_id = parse_space_uri(&space)?;
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
-    if space_id.authority != did {
-        return Err(ApiError::BadRequest(
-            "NotSpaceOwner".to_string(),
-            "only the space authority may export a space".to_string(),
-        ));
-    }
     require_read_self(&credentials, &did, &space_id)?;
     let reader = actor_store
         .read(did.clone(), blobstore_factory.blobstore(did.clone()))

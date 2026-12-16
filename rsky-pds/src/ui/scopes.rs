@@ -4,19 +4,24 @@
 //! set, then the fine-grained repository and RPC tables) so the user reads
 //! what an app can do rather than the wire tokens.
 
+use super::technical::describe_space;
 use crate::oauth_scope::{
     parse_account_scope, parse_blob_scope, parse_identity_scope, parse_repo_scope, parse_rpc_scope,
     AccountAction, OAuthScope, RepoAction,
 };
+use crate::permission_set::IncludedSet;
 use crate::space_scope::SpaceScope;
 use std::collections::BTreeMap;
 
-/// A resolved `include:` set as the page needs it.
+/// What the scopes name, looked up for the page to say in words.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct IncludeSetView {
-    pub title: Option<String>,
-    pub detail: Option<String>,
-    pub scopes: Vec<String>,
+pub struct ScopeNames {
+    /// Each permission set, by what follows `include:`
+    pub sets: BTreeMap<String, IncludedSet>,
+    /// The title of each space type that declares one
+    pub space_types: BTreeMap<String, String>,
+    /// The verified handle of each space authority, by DID
+    pub handles: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -59,6 +64,8 @@ pub struct PermissionGroup {
     pub intro: Option<String>,
     pub repo_table: Option<RepoTable>,
     pub rpc_table: Option<RpcTable>,
+    /// What is granted in which spaces, a line for each; rendered unescaped
+    pub spaces: Vec<String>,
     /// The email card offers a checkbox to decline that grant
     pub email_checkbox: bool,
 }
@@ -67,6 +74,8 @@ pub struct PermissionGroup {
 pub struct Grouping {
     pub groups: Vec<PermissionGroup>,
     pub identity_warning: bool,
+    /// A grant covers every space of every authority
+    pub all_spaces_warning: bool,
     /// `account:email` is present and can be declined inline
     pub can_drop_email: bool,
     pub only_atproto: bool,
@@ -93,7 +102,7 @@ struct Permissions {
     blob: bool,
     account: Vec<(String, Vec<AccountAction>)>,
     identity: Vec<String>,
-    space: Vec<String>,
+    space: Vec<SpaceScope>,
     unknown: Vec<String>,
     only_atproto: bool,
 }
@@ -147,9 +156,10 @@ impl Permissions {
                     }
                 }
                 OAuthScope::Include(_) => saw_other = true,
-                OAuthScope::Space(suffix) => {
+                OAuthScope::Space(_) => {
                     saw_other = true;
-                    p.space.push(suffix);
+                    // One that does not parse grants nothing.
+                    p.space.extend(SpaceScope::parse(scope));
                 }
                 OAuthScope::Unknown(raw) => {
                     saw_other = true;
@@ -319,6 +329,26 @@ impl Permissions {
             .collect();
         Some(RpcTable { rows })
     }
+
+    /// 0016 §Consent: a space type goes by its title and a named authority by
+    /// its handle, where the page has them.
+    fn space_lines(&self, names: &ScopeNames) -> Vec<String> {
+        let name = |names: &BTreeMap<String, String>, id: &str| {
+            format!(
+                "<b>{}</b>",
+                escape(names.get(id).map_or(id, String::as_str))
+            )
+        };
+        self.space
+            .iter()
+            .map(|grant| {
+                let space_type =
+                    (grant.space_type != "*").then(|| name(&names.space_types, &grant.space_type));
+                let authority = name(&names.handles, &grant.authority);
+                describe_space(grant, space_type.as_deref(), &authority)
+            })
+            .collect()
+    }
 }
 
 const PRIVATE_APP_METHODS: &[&str] = &[
@@ -371,16 +401,17 @@ fn escape(s: &str) -> String {
 const INTRO_ON_BEHALF: &str =
     "The application requests the permissions necessary to perform the following actions on your behalf:";
 const INTRO_REPO: &str = "Your repository contains all the data publicly available on the AT Protocol network, such as posts, likes, and follows. It also contains data created through other apps you've signed into using this account. The application requests the permissions necessary to publish the following changes to your repository:";
+const INTRO_SPACES: &str = "Spaces hold data that only their members can see, such as group chats and posts for a limited audience. The application requests the following access to them:";
 const INTRO_RPC: &str = "The AT Protocol network uses an authentication mechanism that allows to uniquely identify users when communicating with external services. This is typically used to retrieve or update data linked to your account, such as chat messages, feeds or moderation content. The application requests the permissions necessary to perform the following authenticated actions on your behalf:";
 
-/// Build the grouped view. `include_sets` maps each `include:<nsid>` token in
-/// `scopes` to its resolved set; a token missing from the map is shown by its
-/// NSID (the caller has already decided resolution failures abort the flow).
-/// `first_party` suppresses the identity-takeover warning, as the reference
-/// does for clients that are both trusted and the deployment's own.
+/// Build the grouped view. What `names` lacks is shown by its identifier (the
+/// caller has already decided that a set which does not resolve aborts the
+/// flow). `first_party` suppresses the warnings, as the reference does the
+/// identity-takeover one for clients that are both trusted and the
+/// deployment's own.
 pub fn permission_groups(
     scopes: &[String],
-    include_sets: &BTreeMap<String, IncludeSetView>,
+    names: &ScopeNames,
     first_party: bool,
     app_name: Option<&str>,
 ) -> Grouping {
@@ -484,7 +515,7 @@ pub fn permission_groups(
     // Included permission sets
     for scope in scopes {
         if let OAuthScope::Include(nsid) = OAuthScope::parse(scope) {
-            let set = include_sets.get(scope).or_else(|| include_sets.get(&nsid));
+            let set = names.sets.get(&nsid);
             let icon = if nsid.starts_with("app.bsky.") {
                 "layout-grid"
             } else if nsid.starts_with("chat.bsky.") {
@@ -518,6 +549,7 @@ pub fn permission_groups(
                 intro: Some(INTRO_ON_BEHALF.to_string()),
                 rpc_table: inner.rpc_table(),
                 repo_table: inner.repo_table(),
+                spaces: inner.space_lines(names),
                 ..PermissionGroup::default()
             });
         }
@@ -567,29 +599,16 @@ pub fn permission_groups(
         }
     }
 
-    // rsky's spaces
-    for suffix in &p.space {
-        let full = format!("{}{suffix}", crate::space_scope::SPACE_SCOPE_PREFIX);
-        let description = match SpaceScope::parse(&full) {
-            Ok(parsed) => {
-                let owner = match parsed.authority.as_str() {
-                    "self" => "your own spaces".to_string(),
-                    "*" => "spaces shared with this app".to_string(),
-                    did => format!("spaces owned by <b>{}</b>", escape(did)),
-                };
-                let kind = if parsed.space_type == "*" {
-                    "of any type".to_string()
-                } else {
-                    format!("of type <b>{}</b>", escape(&parsed.space_type))
-                };
-                format!("Read and write in {owner} {kind}")
-            }
-            Err(_) => "Access to a shared space this server could not fully parse".to_string(),
-        };
+    // Spaces
+    if !p.space.is_empty() {
+        let every = |grant: &SpaceScope| grant.space_type == "*" && grant.authority == "*";
+        grouping.all_spaces_warning = !first_party && p.space.iter().any(every);
         grouping.groups.push(PermissionGroup {
-            icon: "atom",
+            icon: "users",
             title: "Spaces".into(),
-            description,
+            description: "Access data that is not public".into(),
+            intro: Some(INTRO_SPACES.to_string()),
+            spaces: p.space_lines(names),
             ..PermissionGroup::default()
         });
     }
@@ -605,7 +624,7 @@ mod tests {
     fn an_unknown_transition_scope_is_not_a_group_of_its_own() {
         let g = permission_groups(
             &["atproto".to_string(), "transition:other".to_string()],
-            &BTreeMap::new(),
+            &ScopeNames::default(),
             false,
             None,
         );
@@ -618,7 +637,12 @@ mod tests {
     }
 
     fn group(list: &[&str]) -> Grouping {
-        permission_groups(&scopes(list), &BTreeMap::new(), false, Some("Blacksky"))
+        permission_groups(
+            &scopes(list),
+            &ScopeNames::default(),
+            false,
+            Some("Blacksky"),
+        )
     }
 
     fn titles(g: &Grouping) -> Vec<String> {
@@ -675,7 +699,7 @@ mod tests {
 
         let trusted_first_party = permission_groups(
             &scopes(&["atproto", "identity:*"]),
-            &BTreeMap::new(),
+            &ScopeNames::default(),
             true,
             None,
         );
@@ -796,15 +820,32 @@ mod tests {
 
     #[test]
     fn included_sets_render_from_their_definition() {
-        let mut sets = BTreeMap::new();
-        sets.insert(
-            "include:app.bulleted.spaceAccess".to_string(),
-            IncludeSetView {
-                title: Some("Bulleted <spaces>".into()),
-                detail: Some("Read the outlines.".into()),
-                scopes: scopes(&["repo:app.bulleted.note?action=create"]),
-            },
-        );
+        let set = |title: &str, detail: Option<&str>, granted: &[&str]| IncludedSet {
+            title: Some(title.into()),
+            detail: detail.map(str::to_string),
+            scopes: scopes(granted),
+        };
+        let names = ScopeNames {
+            sets: BTreeMap::from([
+                (
+                    "app.bulleted.spaceAccess".to_string(),
+                    set(
+                        "Bulleted <spaces>",
+                        Some("Read the outlines."),
+                        &[
+                            "repo:app.bulleted.note?action=create",
+                            "space:app.bulleted.space?authority=*&action=read",
+                        ],
+                    ),
+                ),
+                ("app.bsky.authFull".to_string(), set("Full", None, &[])),
+            ]),
+            space_types: BTreeMap::from([(
+                "app.bulleted.space".to_string(),
+                "Bulleted outline".to_string(),
+            )]),
+            ..ScopeNames::default()
+        };
         let g = permission_groups(
             &scopes(&[
                 "atproto",
@@ -812,7 +853,7 @@ mod tests {
                 "include:chat.bsky.auth",
                 "include:com.atproto.moderation.tools",
             ]),
-            &sets,
+            &names,
             false,
             None,
         );
@@ -831,21 +872,16 @@ mod tests {
             g.groups[0].repo_table.as_ref().unwrap().rows[0].collection,
             "app.bulleted.note"
         );
+        assert_eq!(
+            g.groups[0].spaces,
+            ["Every <b>Bulleted outline</b> space you belong to: read everything"]
+        );
         assert_eq!(g.groups[1].icon, "message-circle-more");
         assert_eq!(g.groups[1].description, "");
         assert_eq!(g.groups[2].icon, "hand");
-        let by_nsid: BTreeMap<String, IncludeSetView> = [(
-            "app.bsky.authFull".to_string(),
-            IncludeSetView {
-                title: Some("Full".into()),
-                detail: None,
-                scopes: vec![],
-            },
-        )]
-        .into();
         let g = permission_groups(
             &scopes(&["atproto", "include:app.bsky.authFull"]),
-            &by_nsid,
+            &names,
             false,
             None,
         );
@@ -855,28 +891,56 @@ mod tests {
     }
 
     #[test]
-    fn spaces_and_unknown_scopes() {
-        let g = group(&[
+    fn space_grants_share_a_card_with_a_line_for_each() {
+        let names = ScopeNames {
+            space_types: BTreeMap::from([(
+                "app.bulleted.space".to_string(),
+                "Bulleted <outline>".to_string(),
+            )]),
+            handles: BTreeMap::from([(
+                "did:plc:owner".to_string(),
+                "owner.example.com".to_string(),
+            )]),
+            ..ScopeNames::default()
+        };
+        let granted = scopes(&[
             "atproto",
-            "space:app.bulleted.space?authority=*",
+            "space:app.bulleted.space",
+            "space:app.example.forum?authority=did:plc:owner&action=read",
+            "space:app.example.forum?authority=did:plc:other&action=read",
             "space:not a scope",
             "something:weird",
         ]);
-        assert_eq!(titles(&g), vec!["Spaces", "Spaces"]);
-        assert!(g.groups[0]
-            .description
-            .contains("spaces shared with this app"));
-        assert!(g.groups[0]
-            .description
-            .contains("<b>app.bulleted.space</b>"));
-        assert!(g.groups[1].description.contains("could not fully parse"));
-        let g = group(&["atproto", "space:*?authority=did:plc:owner"]);
-        assert!(g.groups[0]
-            .description
-            .contains("spaces owned by <b>did:plc:owner</b>"));
-        assert!(g.groups[0].description.contains("of any type"));
-        let g = group(&["atproto", "space:app.x.space?authority=self"]);
-        assert!(g.groups[0].description.contains("your own spaces"));
+        let g = permission_groups(&granted, &names, false, None);
+        assert_eq!(titles(&g), vec!["Spaces"]);
+        assert_eq!(
+            g.groups[0].spaces,
+            [
+                "Your own <b>Bulleted &lt;outline&gt;</b> spaces: read everything; \
+                 create, edit, and delete your own records",
+                "Every <b>app.example.forum</b> space of <b>owner.example.com</b>: read everything",
+                "Every <b>app.example.forum</b> space of <b>did:plc:other</b>: read everything",
+            ]
+        );
+        assert!(!g.all_spaces_warning);
+    }
+
+    /// 0016 §Consent: a grant for every space comes with a warning.
+    #[test]
+    fn a_grant_for_every_space_is_warned_of() {
+        for (grant, every) in [
+            ("space:*?authority=*", true),
+            ("space:*?authority=*&action=read_self", true),
+            ("space:*", false),
+            ("space:*?authority=did:plc:owner", false),
+            ("space:app.example.forum?authority=*", false),
+        ] {
+            let granted = scopes(&["atproto", grant]);
+            let groups =
+                |trusted| permission_groups(&granted, &ScopeNames::default(), trusted, None);
+            assert_eq!(groups(false).all_spaces_warning, every, "{grant}");
+            assert!(!groups(true).all_spaces_warning);
+        }
     }
 
     #[test]
@@ -893,7 +957,7 @@ mod tests {
         assert_eq!(aud_label("<x>"), ("&lt;x&gt;".into(), false));
         let g = permission_groups(
             &scopes(&["atproto", "transition:generic"]),
-            &BTreeMap::new(),
+            &ScopeNames::default(),
             false,
             None,
         );
@@ -901,7 +965,7 @@ mod tests {
         assert!(!g.groups[0].description.contains("Bluesky"));
         let g = permission_groups(
             &scopes(&["atproto", "repo:app.bsky.feed.post"]),
-            &BTreeMap::new(),
+            &ScopeNames::default(),
             false,
             None,
         );

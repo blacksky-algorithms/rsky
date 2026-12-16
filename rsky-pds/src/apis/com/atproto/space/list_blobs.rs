@@ -29,12 +29,7 @@ pub async fn space_list_blobs(
 ) -> Result<Json<ListBlobsOutput>, ApiError> {
     let SpaceExportAuth(auth) = auth;
     let space_id = parse_space_uri(&space)?;
-    authorize_space_read(
-        &auth,
-        &space_id,
-        &repo,
-        &SpaceRequest::ReadSelf { collection: None },
-    )?;
+    authorize_space_read(&auth, &space_id, &repo, &SpaceRequest::ReadSelf)?;
     let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let reader = open_local_repo(
         actor_store,

@@ -36,12 +36,7 @@ pub async fn serve_latest_commit_with_hash(
     ApiError,
 > {
     let space_id = parse_space_uri(&space)?;
-    authorize_space_read(
-        &auth,
-        &space_id,
-        &repo,
-        &SpaceRequest::ReadSelf { collection: None },
-    )?;
+    authorize_space_read(&auth, &space_id, &repo, &SpaceRequest::ReadSelf)?;
     let reader = open_local_repo(
         actor_store,
         blobstore_factory,
@@ -77,12 +72,7 @@ pub async fn serve_latest_space_commit(
     account_manager: AccountManager,
 ) -> Result<(SpaceCommit, String, [u8; 32]), ApiError> {
     let space_id = parse_space_uri(&space)?;
-    authorize_space_read(
-        &auth,
-        &space_id,
-        &repo,
-        &SpaceRequest::ReadSelf { collection: None },
-    )?;
+    authorize_space_read(&auth, &space_id, &repo, &SpaceRequest::ReadSelf)?;
     let reader = open_local_repo(
         actor_store,
         blobstore_factory,

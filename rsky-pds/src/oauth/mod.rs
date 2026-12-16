@@ -1,4 +1,7 @@
 use crate::account_manager::oauth_store::PdsOAuthStore;
+use crate::oauth_scope::GrantedScopes;
+use crate::permission_set::{PermissionSetResolver, MAX_SCOPE_LENGTH};
+use crate::space_scope::ALL_SPACES;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use rocket::fairing::{Fairing, Info, Kind};
@@ -20,6 +23,7 @@ pub mod body;
 pub mod fetcher;
 pub mod replay;
 pub mod routes;
+pub mod scope_names;
 
 pub const DEVICE_COOKIE: &str = "device-id";
 /// Set before the first page on browsers that may refuse cookies, and
@@ -31,32 +35,38 @@ const LEGACY_DEVICE_COOKIE_PATH: &str = "/oauth";
 const DEVICE_COOKIE_MAX_AGE: Duration = Duration::days(365);
 const COOKIE_TEST_PASSED_MAX_AGE: Duration = Duration::days(31);
 
-/// Expands `include:` permission sets into a granted scope's effective grants,
-/// so the issued access token's `scope` claim carries the resolved `space:`
-/// grants a client reads to know the session's access (proposal 0011). The
-/// same resolver enforcement uses, cached, so issuance and enforcement agree.
-#[derive(Default)]
+/// Compiles a granted scope into the access it gives, so the issued access
+/// token's `scope` claim carries the resolved grants a client reads to know the
+/// session's access (proposals 0011 and 0016). Enforcement uses the same
+/// resolver, and so agrees.
 pub struct IncludeExpander {
-    resolver: crate::permission_set::PermissionSetResolver,
+    resolver: PermissionSetResolver,
 }
 
 #[rocket::async_trait]
 impl ScopeExpander for IncludeExpander {
     /// Every `include:` is replaced by the grants its set confers; a set that
-    /// cannot be resolved fails the whole expansion.
+    /// cannot be resolved fails the whole expansion. A `space:` grant that
+    /// names no collections then takes those its space type declares, where
+    /// that can be told.
     async fn expand(&self, granted_scope: &str) -> Result<String, ScopeExpandError> {
-        let mut compiled = Vec::new();
+        let mut compiled: Vec<String> = Vec::new();
+        let mut length = 0;
         for scope in granted_scope.split_whitespace() {
-            match scope.strip_prefix(crate::oauth_scope::INCLUDE_PREFIX) {
-                Some(nsid) => compiled.extend(
-                    self.resolver
-                        .try_resolved_scopes(nsid)
-                        .await
-                        .map_err(|error| ScopeExpandError(error.to_string()))?,
-                ),
-                None => compiled.push(scope.to_owned()),
+            let granted = match scope.strip_prefix(crate::oauth_scope::INCLUDE_PREFIX) {
+                Some(include) => match self.resolver.included_set(include).await {
+                    Ok(set) => set.scopes,
+                    Err(error) => return Err(ScopeExpandError(error.to_string())),
+                },
+                None => vec![scope.to_owned()],
+            };
+            length += granted.iter().map(String::len).sum::<usize>();
+            if length > MAX_SCOPE_LENGTH {
+                return Err(ScopeExpandError("the scope grants too much".to_owned()));
             }
+            compiled.extend(granted);
         }
+        self.resolver.declare_collections(&mut compiled).await;
         Ok(compiled.join(" "))
     }
 }
@@ -66,6 +76,8 @@ pub struct SharedOAuthProvider {
     pub provider: Arc<OAuthProvider>,
     /// Cookies carry `Secure` when the service is served over https
     pub secure_cookies: bool,
+    /// Clients from before `space:` scopes, see [`Self::allow_spaces`]
+    space_clients: Vec<String>,
 }
 
 /// The access-token signing key: the shared session secret when the server
@@ -117,12 +129,13 @@ async fn replay_store_for(
 
 impl SharedOAuthProvider {
     /// `sessions_since` is the instant (unix seconds) before which device
-    /// authentications no longer count.
+    /// authentications no longer count. `resolver` is the one enforcement uses.
     pub async fn new(
         store: PdsOAuthStore,
         issuer: String,
         audience: String,
         sessions_since: Option<u64>,
+        resolver: PermissionSetResolver,
     ) -> Self {
         let signing_key = signing_key_from_env();
         let replay_store = replay_store_from_env().await;
@@ -145,12 +158,31 @@ impl SharedOAuthProvider {
             store: Arc::new(store),
             dpop: DpopManager::new(Some(nonce), replay_store),
             trusted_clients: env_list("PDS_OAUTH_TRUSTED_CLIENTS"),
-            scope_expander: Some(Arc::new(IncludeExpander::default())),
+            scope_expander: Some(Arc::new(IncludeExpander { resolver })),
             sessions_since,
         });
         Self {
             secure_cookies: provider.issuer().starts_with("https://"),
             provider: Arc::new(provider),
+            space_clients: env_list("PDS_OAUTH_SPACE_CLIENTS")
+                .iter()
+                .map(|client_id| client_id.trim().to_owned())
+                .collect(),
+        }
+    }
+
+    /// Adds every space to the `scopes` of a session of `client_id`, when the
+    /// operator named that client and the session holds `transition:generic`
+    /// and no `space:` grant. This keeps a client working until it asks for
+    /// `space:` scopes; from any other, `transition:generic` gives no access to
+    /// spaces (0016 §OAuth scopes).
+    pub fn allow_spaces(&self, client_id: &str, scopes: &mut Vec<String>) {
+        let granted = GrantedScopes::parse(scopes);
+        if granted.has_transition("generic")
+            && granted.space_grants().is_empty()
+            && self.space_clients.iter().any(|id| id == client_id)
+        {
+            scopes.push(ALL_SPACES.to_owned());
         }
     }
 }
@@ -324,44 +356,55 @@ impl Fairing for OAuthHeaders {
 #[cfg(test)]
 mod configuration_tests {
     use super::*;
+    use serde_json::json;
 
     const K256_HEX: &str = "9d5907143471e8f0e8df0f8b9512a8c5377878ee767f18fcf961055ecfc071cd";
 
     #[tokio::test]
     async fn include_expander_replaces_sets_and_fails_closed() {
-        let expander = IncludeExpander::default();
-        assert_eq!(
-            expander.expand("atproto blob:image/*").await.unwrap(),
-            "atproto blob:image/*"
+        let resolver = PermissionSetResolver::new();
+        let repo = json!({"resource": "repo", "collection": ["app.example.record"]});
+        let space = json!({"resource": "space", "spaceType": "app.example.forum"});
+        resolver.prime(
+            "app.example.set",
+            json!({"type": "permission-set", "permissions": [repo, space]}),
         );
-        expander
-            .resolver
-            .prime(
-                "app.example.set",
-                vec![crate::permission_set::repo_permission("app.example.record")],
-            )
-            .await;
-        assert_eq!(
-            expander
-                .expand("atproto include:app.example.set transition:generic")
-                .await
-                .unwrap(),
-            "atproto repo:app.example.record transition:generic"
+        resolver.prime(
+            "app.example.forum",
+            json!({"type": "space", "collections": ["app.example.post"]}),
         );
-        // an audience on the include is not part of the set's name
-        assert_eq!(
-            expander
-                .expand("include:app.example.set?aud=did:web:x%23y")
-                .await
-                .unwrap(),
-            "repo:app.example.record"
-        );
-        // `.invalid` never resolves, so the set cannot be established
+        let expander = IncludeExpander { resolver };
+        let declared = "space:app.example.forum?collection=app.example.post";
+        for (granted, compiled) in [
+            ("atproto blob:image/*", "atproto blob:image/*".to_string()),
+            (
+                "atproto include:app.example.set transition:generic",
+                format!("atproto repo:app.example.record {declared} transition:generic"),
+            ),
+            // an audience on the include is not part of the set's name
+            (
+                "include:app.example.set?aud=did:web:x.example%23y",
+                format!("repo:app.example.record {declared}"),
+            ),
+            ("space:app.example.forum", declared.to_string()),
+            // `.invalid` never resolves, so the grant gives no writes
+            (
+                "space:invalid.example.nothing",
+                "space:invalid.example.nothing".to_string(),
+            ),
+        ] {
+            assert_eq!(expander.expand(granted).await.unwrap(), compiled);
+        }
+        // while a set that cannot be established gives nothing at all
         let err = expander
             .expand("atproto include:invalid.example.nothing")
             .await
             .unwrap_err();
         assert!(err.0.contains("invalid.example.nothing"));
+        // nor does a scope with more than a token can carry
+        let granted = "include:app.example.set ".repeat(MAX_SCOPE_LENGTH / 40);
+        let err = expander.expand(&granted).await.unwrap_err();
+        assert_eq!(err.0, "the scope grants too much");
     }
 
     #[test]

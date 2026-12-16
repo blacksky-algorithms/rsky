@@ -753,6 +753,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
             apis::com::atproto::space::delivery::PASS_INTERVAL,
         );
     }
+    let permission_sets = permission_set::SharedPermissionSets::default();
     let shared_oauth_provider = oauth::SharedOAuthProvider::new(
         account_manager::oauth_store::PdsOAuthStore::new(
             account_manager.db.clone(),
@@ -762,6 +763,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         cfg.service.public_url.clone(),
         cfg.service.did.clone(),
         cfg.service.account_ui_sessions_since,
+        permission_sets.resolver.clone(),
     )
     .await;
     if !read_only {
@@ -1015,7 +1017,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .manage(shared_oauth_provider)
         .manage(ui_state)
         .manage(crate::space_auth::SharedSpaceDpop::default())
-        .manage(crate::permission_set::SharedPermissionSets::default())
+        .manage(permission_sets)
         .manage(actor_store)
         .manage(publisher)
         .manage(exports::Exports::from_env())

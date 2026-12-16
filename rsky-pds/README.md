@@ -247,7 +247,16 @@ Mount a volume at `PDS_DATA_DIRECTORY` to persist data.
 | `PDS_OAUTH_SIGNUP_URL` | External sign-up page linked from the authorization and account pages; when unset, the server's own sign-up is offered instead |
 | `PDS_OAUTH_TRUSTED_CLIENTS` | Comma-separated client IDs shown by name and logo on the consent page and allowed to keep their `prompt` |
 | `PDS_OAUTH_FIRST_PARTY_CLIENTS` | Comma-separated client IDs operated by this deployment; the identity-takeover warning on consent is not shown for one that is also trusted |
+| `PDS_OAUTH_SPACE_CLIENTS` | Comma-separated client IDs that may use every space an account can with `transition:generic` alone (see below) |
+| `PDS_LEXICON_AUTHORITY_DID` | The account to fetch every permission set and space type from, instead of the one each NSID's DNS record names |
 | `PDS_DPOP_SECRET` | 32 hex bytes keying DPoP nonces; random per process when unset |
+
+An OAuth session uses spaces through its `space:` scopes, or those of a
+permission set it includes. `transition:generic` gives no access to them, so
+**from 1.16.0 on, a client that asks for nothing else is refused there**. List
+it in `PDS_OAUTH_SPACE_CLIENTS` until it asks for `space:` scopes. Its users
+then see on the consent page that it has access to all their spaces. Sessions
+made with an account password are not affected.
 
 ### Browser pages
 

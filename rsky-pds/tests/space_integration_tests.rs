@@ -4156,7 +4156,7 @@ async fn export_space_meta_rejects_bad_requests() {
     // only the authority may export, even a member with read access
     let (status, body) = get_json(&s.client, &export(&s.space), &s.member_token).await;
     assert_eq!(status, Status::BadRequest, "{body}");
-    assert_eq!(body["error"], "NotSpaceOwner", "{body}");
+    assert_eq!(body["error"], "NotAuthorized", "{body}");
 
     // a space the authority never created
     let missing = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/missing");
@@ -4214,8 +4214,8 @@ async fn import_space_meta_rejects_malformed_archives() {
                 Some(&format!("at://{MEMBER_DID}/space/{SPACE_TYPE}/main")),
                 vec![("policy", memberspace_policy())],
             ),
-            "NotSpaceOwner",
-            "only the space authority",
+            "NotAuthorized",
+            "Not the space authority",
         ),
         (
             "a value that is not DRISL",
@@ -5734,7 +5734,7 @@ async fn member_list_and_write_notice_refusals() {
     use rsky_common::tid::TID;
     const LXM: &str = "com.atproto.space.notifyRepoUpdate";
     let s = setup().await;
-    let (status, _) = get_json(
+    let (status, body) = get_json(
         &s.client,
         &format!(
             "/xrpc/com.atproto.memberspace.listMembers?space={}",
@@ -5743,7 +5743,8 @@ async fn member_list_and_write_notice_refusals() {
         &s.member_token,
     )
     .await;
-    assert_eq!(status, Status::Unauthorized);
+    assert_eq!(status, Status::BadRequest);
+    assert_eq!(body["error"], "NotAuthorized", "{body}");
 
     let (status, body) = post_json(
         &s.client,

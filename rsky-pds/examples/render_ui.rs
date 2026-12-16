@@ -4,6 +4,7 @@
 //! Run with: `cargo run -p rsky-pds --example render_ui -- <out_dir>`
 
 use askama::Template;
+use rsky_pds::permission_set::IncludedSet;
 use rsky_pds::ui::branding::{Branding, RgbColor};
 use rsky_pds::ui::client::{display_for, ClientView};
 use rsky_pds::ui::pages::account::{
@@ -15,7 +16,7 @@ use rsky_pds::ui::pages::oauth::{
     SignInView, WelcomePage,
 };
 use rsky_pds::ui::pages::AccountCardView;
-use rsky_pds::ui::scopes::{permission_groups, IncludeSetView};
+use rsky_pds::ui::scopes::{permission_groups, ScopeNames};
 use rsky_pds::ui::shell::PageShell;
 use rsky_pds::ui::technical::technical_items;
 use std::collections::BTreeMap;
@@ -97,16 +98,16 @@ fn sign_in(view: SignInView) -> SignInPage {
 
 fn consent(trusted: bool, scopes: &[&str]) -> ConsentPage {
     let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
-    let mut sets = BTreeMap::new();
-    sets.insert(
-        "app.bsky.authFull".to_string(),
-        IncludeSetView {
-            title: Some("Full access to the social app".to_string()),
-            detail: Some("Everything the app needs".to_string()),
-            scopes: vec!["repo:app.bsky.feed.post".to_string()],
-        },
-    );
-    let grouping = permission_groups(&scopes, &sets, trusted, Some("Blacksky"));
+    let set = IncludedSet {
+        title: Some("Full access to the social app".to_string()),
+        detail: Some("Everything the app needs".to_string()),
+        scopes: vec!["repo:app.bsky.feed.post".to_string()],
+    };
+    let names = ScopeNames {
+        sets: BTreeMap::from([("app.bsky.authFull".to_string(), set)]),
+        ..ScopeNames::default()
+    };
+    let grouping = permission_groups(&scopes, &names, trusted, Some("Blacksky"));
     ConsentPage {
         shell: shell(),
         client: client(trusted),
@@ -118,6 +119,7 @@ fn consent(trusted: bool, scopes: &[&str]) -> ConsentPage {
         only_atproto: grouping.only_atproto,
         email_optional: grouping.can_drop_email,
         identity_warning: grouping.identity_warning,
+        all_spaces_warning: grouping.all_spaces_warning,
         groups: grouping.groups,
         technical: technical_items(&scopes),
         session_token: None,
@@ -318,7 +320,7 @@ fn main() {
     );
     let grouping = permission_groups(
         &["atproto".to_string(), "transition:generic".to_string()],
-        &BTreeMap::new(),
+        &ScopeNames::default(),
         true,
         Some("Blacksky"),
     );

@@ -8,7 +8,7 @@ use crate::apis::com::atproto::space::{
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
 use crate::rate_limits::{Caller, RateLimits, DELETE_POINTS, SPACE_WRITES};
-use crate::space_auth::session_permits;
+use crate::space_auth::require_scope;
 use crate::space_scope::{SpaceAction, SpaceRequest};
 use crate::write_notices::WriteNotices;
 use rocket::serde::json::Json;
@@ -45,7 +45,7 @@ pub async fn space_delete_record(
         .await?;
     require_repo_matches_subject(&repo, &did)?;
     reject_managed_collections(&space_id, &did, &collection)?;
-    if !session_permits(
+    require_scope(
         &credentials,
         &did,
         &space_id,
@@ -53,11 +53,7 @@ pub async fn space_delete_record(
             action: SpaceAction::Delete,
             collection: collection.clone(),
         },
-    ) {
-        return Err(ApiError::AuthRequiredError(
-            "session does not cover this space".to_string(),
-        ));
-    }
+    )?;
     let commit = apply_space_writes(
         actor_store,
         blobstore_factory,

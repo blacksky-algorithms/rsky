@@ -10,7 +10,7 @@ use crate::actor_store::space::{
 use crate::actor_store::{ActorStore, ActorStoreReader};
 use crate::apis::com::atproto::repo::assert_repo_availability;
 use crate::apis::ApiError;
-use crate::space_auth::session_permits;
+use crate::space_auth::require_scope;
 use crate::space_scope::{ManageOp, SpaceRequest};
 use crate::write_notices::WriteNotices;
 use anyhow::Result;
@@ -147,26 +147,31 @@ pub fn space_def_error(error: anyhow::Error) -> ApiError {
     }
 }
 
-/// Space-management procedures run on the space authority's own account:
-/// the caller must be the authority, and their session must carry the
-/// relevant `manage` scope.
+/// A method on a space as a whole is for its authority, whose session must
+/// hold the scope for it (reference `assertSpaceAuthority`).
+fn require_authority(
+    credentials: &crate::auth_verifier::Credentials,
+    did: &str,
+    space: &SpaceId,
+    request: &SpaceRequest,
+) -> Result<(), ApiError> {
+    require_scope(credentials, did, space, request)?;
+    if space.authority != did {
+        return Err(ApiError::BadRequest(
+            "NotAuthorized".to_string(),
+            "Not the space authority".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn require_manage(
     credentials: &crate::auth_verifier::Credentials,
     did: &str,
     space: &SpaceId,
     op: ManageOp,
 ) -> Result<(), ApiError> {
-    if space.authority != did {
-        return Err(ApiError::AuthRequiredError(
-            "only the space authority may manage a space".to_string(),
-        ));
-    }
-    if !session_permits(credentials, did, space, &SpaceRequest::Manage(op)) {
-        return Err(ApiError::AuthRequiredError(
-            "session does not cover managing this space".to_string(),
-        ));
-    }
-    Ok(())
+    require_authority(credentials, did, space, &SpaceRequest::Manage(op))
 }
 
 /// `listMembers`-style queries accept a `read_self` grant from the space
@@ -176,22 +181,7 @@ pub fn require_read_self(
     did: &str,
     space: &SpaceId,
 ) -> Result<(), ApiError> {
-    if space.authority != did {
-        return Err(ApiError::AuthRequiredError(
-            "only the space authority may read this space's management state".to_string(),
-        ));
-    }
-    if !session_permits(
-        credentials,
-        did,
-        space,
-        &SpaceRequest::ReadSelf { collection: None },
-    ) {
-        return Err(ApiError::AuthRequiredError(
-            "session does not cover reading this space".to_string(),
-        ));
-    }
-    Ok(())
+    require_authority(credentials, did, space, &SpaceRequest::ReadSelf)
 }
 
 /// Resolve the caller's keypair for signed notifications.

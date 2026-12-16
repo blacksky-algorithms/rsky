@@ -8,7 +8,7 @@ use crate::apis::com::atproto::space::{
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpaceImport;
-use crate::space_auth::session_permits;
+use crate::space_auth::require_scope;
 use crate::space_scope::{SpaceAction, SpaceRequest};
 use rocket::data::Data;
 use rocket::State;
@@ -169,13 +169,8 @@ pub async fn space_import_repo(
             collection: "*".to_string(),
         },
     ];
-    if !whole_repo
-        .iter()
-        .all(|request| session_permits(&credentials, &did, &space_id, request))
-    {
-        return Err(ApiError::AuthRequiredError(
-            "session does not cover importing this repo".to_string(),
-        ));
+    for request in &whole_repo {
+        require_scope(&credentials, &did, &space_id, request)?;
     }
     // The archive's commit digest is recomputed from its records: a missing
     // digest leaves the archive unverifiable, a mismatch means it is corrupt

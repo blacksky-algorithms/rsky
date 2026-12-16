@@ -11,7 +11,7 @@ use crate::auth_verifier::AccessSpace;
 use crate::rate_limits::{
     Caller, RateLimits, CREATE_POINTS, DELETE_POINTS, SPACE_WRITES, UPDATE_POINTS,
 };
-use crate::space_auth::session_permits;
+use crate::space_auth::require_scope;
 use crate::space_scope::{SpaceAction, SpaceRequest};
 use crate::write_notices::WriteNotices;
 use rocket::serde::json::Json;
@@ -112,7 +112,7 @@ pub async fn space_apply_writes(
         let value = value
             .map(|value| prepare_space_record(&collection, value, validate))
             .transpose()?;
-        if !session_permits(
+        require_scope(
             &credentials,
             &did,
             &space_id,
@@ -120,11 +120,7 @@ pub async fn space_apply_writes(
                 action,
                 collection: collection.clone(),
             },
-        ) {
-            return Err(ApiError::AuthRequiredError(
-                "session does not cover this space".to_string(),
-            ));
-        }
+        )?;
         prepared.push(match (action, value) {
             (SpaceAction::Create, Some(value)) => SpaceWrite::Create {
                 collection,

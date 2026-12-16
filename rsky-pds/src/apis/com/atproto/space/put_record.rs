@@ -10,7 +10,7 @@ use crate::apis::com::atproto::space::{
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
 use crate::rate_limits::{Caller, RateLimits, SPACE_WRITES, UPDATE_POINTS};
-use crate::space_auth::session_permits;
+use crate::space_auth::require_scope;
 use crate::space_scope::{SpaceAction, SpaceRequest};
 use crate::write_notices::WriteNotices;
 use rocket::serde::json::Json;
@@ -82,7 +82,7 @@ pub async fn space_put_record(
     } else {
         SpaceAction::Create
     };
-    if !session_permits(
+    require_scope(
         &credentials,
         &did,
         &space_id,
@@ -90,11 +90,7 @@ pub async fn space_put_record(
             action,
             collection: collection.clone(),
         },
-    ) {
-        return Err(ApiError::AuthRequiredError(
-            "session does not cover this space".to_string(),
-        ));
-    }
+    )?;
     let write = if exists {
         SpaceWrite::Update {
             collection: collection.clone(),

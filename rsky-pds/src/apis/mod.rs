@@ -372,6 +372,8 @@ pub enum ApiError {
     Forbidden(String),
     /// A scope-limited token that does not cover the requested write.
     InsufficientScope(String),
+    /// A session without the scope named, which what it asks of a space needs.
+    ScopeMissing(String),
     RecordNotFound,
     /// RecordNotFound carrying the requested at-uri in the message.
     RecordNotFoundUri(String),
@@ -534,6 +536,12 @@ impl<'r, 'o: 'r> ::rocket::response::Responder<'r, 'o> for ApiError {
                 503,
                 "ReadOnly",
                 "this server is serving reads only".to_string(),
+                __req,
+            ),
+            ApiError::ScopeMissing(scope) => json_error(
+                403,
+                "ScopeMissingError",
+                format!("Missing required scope \"{scope}\""),
                 __req,
             ),
             ApiError::InsufficientScope(message) => {

@@ -2,7 +2,7 @@ use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::{internal_error, parse_space_uri};
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
-use crate::space_auth::{mint_delegation_token, session_permits};
+use crate::space_auth::{mint_delegation_token, require_scope};
 use crate::space_scope::SpaceRequest;
 use rocket::serde::json::Json;
 use rocket::State;
@@ -20,11 +20,7 @@ pub async fn space_get_delegation_token(
     let space_id = parse_space_uri(&space)?;
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
-    if !session_permits(&credentials, &did, &space_id, &SpaceRequest::Read) {
-        return Err(ApiError::AuthRequiredError(
-            "session does not cover this space".to_string(),
-        ));
-    }
+    require_scope(&credentials, &did, &space_id, &SpaceRequest::Read)?;
     let keypair = actor_store
         .keypair(&did)
         .await

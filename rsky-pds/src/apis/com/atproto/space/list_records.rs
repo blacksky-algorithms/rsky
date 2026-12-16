@@ -30,14 +30,7 @@ pub async fn space_list_records(
     account_manager: AccountManager,
 ) -> Result<Json<ListRecordsOutput>, ApiError> {
     let space_id = parse_space_uri(&space)?;
-    authorize_space_read(
-        &auth,
-        &space_id,
-        &repo,
-        &SpaceRequest::ReadSelf {
-            collection: collection.clone(),
-        },
-    )?;
+    authorize_space_read(&auth, &space_id, &repo, &SpaceRequest::ReadSelf)?;
     let limit = limit.unwrap_or(50).clamp(1, 100) as usize;
     let exclude_values = excludeValues.unwrap_or(false);
     let reader = open_local_repo(

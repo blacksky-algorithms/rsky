@@ -252,7 +252,7 @@ async fn scoped_create_record(
 }
 
 fn is_refusal(status: Status) -> bool {
-    status == Status::Unauthorized || status == Status::Forbidden
+    status == Status::Forbidden
 }
 
 /// A scoped OAuth session holding `scope`, which carries no grant for the

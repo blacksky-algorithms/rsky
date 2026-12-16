@@ -59,12 +59,7 @@ pub async fn space_list_repo_ops(
     account_manager: AccountManager,
 ) -> Result<MacResponse<Json<RepoOpsPage>>, ApiError> {
     let space_id = parse_space_uri(&space)?;
-    authorize_space_read(
-        &auth,
-        &space_id,
-        &repo,
-        &SpaceRequest::ReadSelf { collection: None },
-    )?;
+    authorize_space_read(&auth, &space_id, &repo, &SpaceRequest::ReadSelf)?;
     let limit = limit.unwrap_or(100).clamp(1, 1000) as usize;
     let exclude_values = excludeValues.unwrap_or(false);
     let cursor = match cursor {

@@ -2,10 +2,9 @@ use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::simplespace::adapters::policy_to_config;
 use crate::apis::com::atproto::space::host::{def_to_policy, local_space_def};
-use crate::apis::com::atproto::space::parse_space_uri;
+use crate::apis::com::atproto::space::{parse_space_uri, require_read_self};
 use crate::apis::ApiError;
-use crate::space_auth::{session_permits, SpaceReadAuth};
-use crate::space_scope::SpaceRequest;
+use crate::space_auth::SpaceReadAuth;
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::GetSpaceOutput;
@@ -41,21 +40,7 @@ pub async fn space_get_space(
         SpaceReadAuth::Session { did, credentials } => {
             // The policy is the authority's own state, not for other accounts
             // on this host (reference `getSpace.ts`: `assertSpaceAuthority`).
-            if *did != space_id.authority {
-                return Err(ApiError::AuthRequiredError(
-                    "only the space authority may read its policy".to_string(),
-                ));
-            }
-            if !session_permits(
-                credentials,
-                did,
-                &space_id,
-                &SpaceRequest::ReadSelf { collection: None },
-            ) {
-                return Err(ApiError::AuthRequiredError(
-                    "session does not cover reading this space".to_string(),
-                ));
-            }
+            require_read_self(credentials, did, &space_id)?;
         }
     }
     let (def, _, _) = local_space_def(actor_store, blobstore_factory, &space_id).await?;

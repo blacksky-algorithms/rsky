@@ -37,14 +37,7 @@ pub async fn space_get_record(
     account_manager: AccountManager,
 ) -> Result<MacResponse<Json<GetRecordOutput>>, ApiError> {
     let space_id = parse_space_uri(&space)?;
-    authorize_space_read(
-        &auth,
-        &space_id,
-        &repo,
-        &SpaceRequest::ReadSelf {
-            collection: Some(collection.clone()),
-        },
-    )?;
+    authorize_space_read(&auth, &space_id, &repo, &SpaceRequest::ReadSelf)?;
     let reader = open_local_repo(
         actor_store,
         blobstore_factory,

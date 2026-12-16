@@ -33,7 +33,7 @@ const EMAIL: &str = "foo@example.com";
 const PASSWORD: &str = "password";
 const HANDLE: &str = "foo.rsky.com";
 
-const SCOPE: &str = "atproto transition:generic";
+const SCOPE: &str = "atproto space:com.example.forum?collection=com.example.post";
 const SPACE_TYPE: &str = "com.example.forum";
 const SKEY: &str = "general";
 const COLLECTION: &str = "com.example.post";

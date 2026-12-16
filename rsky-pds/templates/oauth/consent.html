@@ -32,6 +32,9 @@
   {% if identity_warning %}
   {% call ui::notice("status", "warning", "", "The application is asking for full control over your network identity, meaning that it could <b>permanently break</b>, or even <b>steal</b>, your account. Only grant this permission to applications you really trust.") %}
   {% endif %}
+  {% if all_spaces_warning %}
+  {% call ui::notice("status", "warning", "", "The application is asking for access to <b>every space</b> you belong to, now or later, including what other people share with you there. Only grant this permission to applications you really trust.") %}
+  {% endif %}
   <p class="text-sm muted">By clicking <b>Authorize</b>, you will grant this application access to your account in accordance with its {% if let Some(tos) = client.tos_uri %}<a href="{{ tos }}" rel="noopener" target="_blank" class="underline">terms of service</a>{% else %}terms of service{% endif %} and {% if let Some(policy) = client.policy_uri %}<a href="{{ policy }}" rel="noopener" target="_blank" class="underline">privacy policy</a>{% else %}privacy policy{% endif %}.</p>
   <div class="action-row">
     <button type="submit" class="btn btn-default">Authorize</button>

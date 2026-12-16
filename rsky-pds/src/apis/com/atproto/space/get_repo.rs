@@ -141,12 +141,7 @@ pub async fn space_get_repo(
 ) -> Result<CarResponder, ApiError> {
     let SpaceExportAuth(auth) = auth;
     let space_id = parse_space_uri(&space)?;
-    authorize_space_read(
-        &auth,
-        &space_id,
-        &repo,
-        &SpaceRequest::ReadSelf { collection: None },
-    )?;
+    authorize_space_read(&auth, &space_id, &repo, &SpaceRequest::ReadSelf)?;
     let reader = open_local_repo(
         actor_store,
         blobstore_factory,

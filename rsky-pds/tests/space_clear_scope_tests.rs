@@ -142,7 +142,7 @@ async fn scoped_clear(client: &Client, scope: &str) -> (Status, Value) {
 }
 
 fn is_refusal(status: Status) -> bool {
-    status == Status::Unauthorized || status == Status::Forbidden
+    status == Status::Forbidden
 }
 
 /// A `delete` grant on each collection the repo holds covers clearing it.
@@ -232,10 +232,8 @@ async fn a_session_scoped_to_writes_neither_manages_nor_reads_the_member_list() 
     )
     .await;
     assert!(is_refusal(status.0), "updateSpace {status:?}");
-    assert!(
-        status.1.contains("session does not cover managing"),
-        "{status:?}"
-    );
+    assert!(status.1.contains("ScopeMissingError"), "{status:?}");
+    assert!(status.1.contains("&manage=update"), "{status:?}");
     let status = scoped_request(
         &client,
         &scope,
@@ -248,8 +246,6 @@ async fn a_session_scoped_to_writes_neither_manages_nor_reads_the_member_list() 
     )
     .await;
     assert!(is_refusal(status.0), "listMembers {status:?}");
-    assert!(
-        status.1.contains("session does not cover reading"),
-        "{status:?}"
-    );
+    assert!(status.1.contains("ScopeMissingError"), "{status:?}");
+    assert!(status.1.contains("&action=read_self"), "{status:?}");
 }

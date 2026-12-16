@@ -9,7 +9,7 @@ use crate::apis::com::atproto::space::{
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
 use crate::rate_limits::{Caller, RateLimits, CREATE_POINTS, SPACE_WRITES};
-use crate::space_auth::session_permits;
+use crate::space_auth::require_scope;
 use crate::space_scope::{SpaceAction, SpaceRequest};
 use crate::write_notices::WriteNotices;
 use rocket::serde::json::Json;
@@ -60,7 +60,7 @@ pub async fn space_create_record(
         None => TID::next_str(None).map_err(|_| ApiError::RuntimeError)?,
     };
     let record = prepare_space_record(&collection, record, validate)?;
-    if !session_permits(
+    require_scope(
         &credentials,
         &did,
         &space_id,
@@ -68,11 +68,7 @@ pub async fn space_create_record(
             action: SpaceAction::Create,
             collection: collection.clone(),
         },
-    ) {
-        return Err(ApiError::AuthRequiredError(
-            "session does not cover this space".to_string(),
-        ));
-    }
+    )?;
     let commit = apply_space_writes(
         actor_store,
         blobstore_factory,

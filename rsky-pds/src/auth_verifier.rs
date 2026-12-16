@@ -421,12 +421,19 @@ async fn space_access(
         check_deactivated,
     };
     match access_check(req, scopes, Some(opts)).await {
-        Outcome::Success(access) => {
+        Outcome::Success(mut access) => {
             if access
                 .credentials
                 .as_ref()
                 .is_some_and(|credentials| may_use_spaces(credentials, additional))
             {
+                let granted = access.credentials.as_mut();
+                if let (Some(scopes), Some(sets)) = (
+                    granted.and_then(|credentials| credentials.granted_scopes.as_mut()),
+                    req.rocket().state::<SharedPermissionSets>(),
+                ) {
+                    sets.resolver.declare_collections(scopes).await;
+                }
                 Outcome::Success(access)
             } else {
                 let error = AuthError::BadJwt("space methods require an OAuth session".to_string());
@@ -1283,12 +1290,13 @@ async fn validate_dpop_access_token(
     // session carrying one and nothing else has no grants to evaluate until it
     // is fetched. Expanding here means the resolved permissions are parsed by
     // the same code as an inline `space:` scope.
-    let granted_scopes = match request.rocket().state::<SharedPermissionSets>() {
-        Some(shared) => {
-            crate::permission_set::expand_includes(&shared.resolver, &verified.scopes).await
+    let mut granted_scopes = match request.rocket().state::<SharedPermissionSets>() {
+        Some(sets) => {
+            crate::permission_set::expand_includes(&sets.resolver, &verified.scopes).await
         }
         None => verified.scopes.clone(),
     };
+    shared.allow_spaces(&verified.client_id, &mut granted_scopes);
     if !scopes.is_empty() && !scopes.contains(&scope) {
         bail!("Bad token scope")
     }
