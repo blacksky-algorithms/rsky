@@ -6,6 +6,7 @@ use crate::actor_store::blob::{
     query_strings, record_promotions_in, release_blobs_in, PromotedBlob,
 };
 use crate::actor_store::db::ActorDb;
+use crate::actor_store::local_table_exists;
 use anyhow::Result;
 use lexicon_cid::Cid;
 use rsky_common::env::env_int;
@@ -208,25 +209,14 @@ pub struct ImportedRecord {
     pub blob_cids: Vec<String>,
 }
 
-/// A registered write-notification subscriber.
-///
-/// `service` is the DID (with optional service fragment) a delivery is
-/// addressed to; a bare URL cannot be an `aud`, so a registration that names
-/// only an endpoint leaves its deliveries unverifiable by whoever receives
-/// them and is kept only for subscribers registered before proposals#100.
+/// A syncer registered for a space's notices with the alpha's
+/// `registerNotify`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subscriber {
     pub endpoint: String,
-    pub service: Option<String>,
-}
-
-impl Subscriber {
-    pub fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            endpoint: row.get(0)?,
-            service: row.get(1)?,
-        })
-    }
+    /// The DID, with an optional service fragment, its notices are addressed
+    /// to.
+    pub service: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,8 +240,34 @@ pub struct SyncRegistration {
     pub expiry_notified: bool,
 }
 
+/// What to register a syncer for a space's notifications with: its
+/// `endpoint` and `token`, and the credential it was issued with them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSyncRegistration {
+    pub endpoint: String,
+    pub token: String,
+    /// When the credential expires.
+    pub expires_at: String,
+    /// The credential's.
+    pub jti: String,
+    /// Whose delegation the credential was issued on, if anyone's.
+    pub account: Option<String>,
+}
+
 /// Where a space's 0016 beta notification registrations are kept.
 const SYNC_REGISTRATION_TABLE: &str = "space_sync_registration";
+
+/// The most syncers registered for a space at once (0016 beta, §Write
+/// notifications: the authority "may exclude or rate-limit them"), each of
+/// which every update of the space is sent to.
+pub const MAX_SYNC_REGISTRATIONS: i64 = 256;
+/// Of those, the most on one account's delegation, so that no reader of the
+/// space can keep the others' syncers out.
+pub const MAX_ACCOUNT_REGISTRATIONS: i64 = 16;
+/// And the most on nobody's, which a space anyone may read allows.
+pub const MAX_ANONYMOUS_REGISTRATIONS: i64 = 128;
+/// The most of the alpha's registrations a space has at once.
+pub const MAX_SUBSCRIBERS: i64 = 100;
 
 /// A repo's latest update in the writer set: a write, or its removal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,14 +379,6 @@ pub fn legacy_blob_in_record(record: &JsonValue) -> Option<&str> {
         object.get("mimeType")?.as_str()?;
         (object.len() == 2 && Cid::from_str(cid).is_ok()).then_some(cid)
     })
-}
-
-/// Who was in a space when it was deleted: the DIDs on its member list and
-/// in its writer set.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeletedSpace {
-    pub members: Vec<String>,
-    pub writers: Vec<String>,
 }
 
 /// Reader/writer for one actor's permissioned repos and (when the actor is a
@@ -747,26 +755,20 @@ impl SpaceStore {
     /// alone. Were the two separate, a delete that stopped between them would
     /// be reported as done ever after, with the records still stored.
     ///
-    /// The member list and the writer set go with it, and are answered as
-    /// they stood: a member added a moment before is in the list, and none
-    /// can be added after. A second delete finds neither.
-    pub async fn delete_space(&self, space_uri: &str) -> Result<DeletedSpace> {
+    /// The member list and the writer set go with it. Answers the members as
+    /// they stood: one added a moment before is among them, and none can be
+    /// added after. A second delete finds none.
+    pub async fn delete_space(&self, space_uri: &str) -> Result<Vec<String>> {
         let space_uri = space_uri.to_string();
         let empty = LtHash::new().state_bytes().to_vec();
         let coexistence = self.coexistence;
         self.db
             .tx(move |tx| {
-                let dids = |table: &str| {
-                    query_strings(
-                        tx,
-                        &format!("SELECT did FROM {table} WHERE space_uri = ?1"),
-                        &[&space_uri],
-                    )
-                };
-                let deleted = DeletedSpace {
-                    members: dids("space_member")?,
-                    writers: dids("space_writer")?,
-                };
+                let members = query_strings(
+                    tx,
+                    "SELECT did FROM space_member WHERE space_uri = ?1",
+                    &[&space_uri],
+                )?;
                 tx.execute(
                     "UPDATE space_def SET deleted = 1 WHERE space_uri = ?1",
                     [&space_uri],
@@ -788,13 +790,13 @@ impl SpaceStore {
                     "UPDATE space_repo SET deleted = 1, lthash_state = ?2 WHERE space_uri = ?1",
                     params![space_uri, empty],
                 )?;
-                Ok(deleted)
+                Ok(members)
             })
             .await
     }
 
-    /// Flag a member's repo as belonging to a deleted space. Never erases
-    /// records: the data is the member's own (spec §Space deletion).
+    /// Flag a member's repo as belonging to a deleted space, as 1.15 did.
+    #[cfg(test)]
     pub async fn flag_repo_deleted(&self, space_uri: &str) -> Result<bool> {
         let space_uri = space_uri.to_string();
         self.db
@@ -804,93 +806,6 @@ impl SpaceStore {
                     [&space_uri],
                 )?;
                 Ok(n > 0)
-            })
-            .await
-    }
-
-    // ---- repo-level write notifications ----
-
-    pub async fn register_repo_notify(
-        &self,
-        space_uri: &str,
-        subscriber: &Subscriber,
-        expires_at: &str,
-    ) -> Result<()> {
-        let (space_uri, endpoint, service, expires_at) = (
-            space_uri.to_string(),
-            subscriber.endpoint.clone(),
-            subscriber.service.clone(),
-            expires_at.to_string(),
-        );
-        self.db
-            .run(move |conn| {
-                conn.execute(
-                    "INSERT INTO space_repo_notify (space_uri, endpoint, expires_at, service) \
-                     VALUES (?1, ?2, ?3, ?4) \
-                     ON CONFLICT (space_uri, endpoint) DO UPDATE SET \
-                     expires_at = excluded.expires_at, service = excluded.service",
-                    params![space_uri, endpoint, expires_at, service],
-                )?;
-                Ok(())
-            })
-            .await
-    }
-
-    pub async fn unregister_repo_notify(&self, space_uri: &str, endpoint: &str) -> Result<()> {
-        let (space_uri, endpoint) = (space_uri.to_string(), endpoint.to_string());
-        self.db
-            .run(move |conn| {
-                conn.execute(
-                    "DELETE FROM space_repo_notify WHERE space_uri = ?1 AND endpoint = ?2",
-                    params![space_uri, endpoint],
-                )?;
-                Ok(())
-            })
-            .await
-    }
-
-    /// Drop every write-notification registration this store holds for a
-    /// space: syncers registered with it as the space's host, and subscribers
-    /// registered on its repo there. Returns how many were removed.
-    ///
-    /// For a deleted space, whose notifications have all been sent: nothing
-    /// will be written there again, and `registerNotify` refuses a deleted
-    /// space, so a registration left behind would only sit until it expired.
-    /// The deletion notice reads its recipients before this runs.
-    pub async fn clear_notify_registrations(&self, space_uri: &str) -> Result<usize> {
-        let space_uri = space_uri.to_string();
-        self.db
-            .run(move |conn| {
-                let host = conn.execute(
-                    "DELETE FROM space_host_reg WHERE space_uri = ?1",
-                    params![space_uri],
-                )?;
-                let repo = conn.execute(
-                    "DELETE FROM space_repo_notify WHERE space_uri = ?1",
-                    params![space_uri],
-                )?;
-                Ok(host + repo)
-            })
-            .await
-    }
-
-    /// Unexpired repo-notify subscribers for a space.
-    pub async fn repo_notify_endpoints(
-        &self,
-        space_uri: &str,
-        now: &str,
-    ) -> Result<Vec<Subscriber>> {
-        let (space_uri, now) = (space_uri.to_string(), now.to_string());
-        self.db
-            .run(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT endpoint, service FROM space_repo_notify \
-                     WHERE space_uri = ?1 AND expires_at > ?2 ORDER BY endpoint",
-                )?;
-                let rows = stmt
-                    .query_map(params![space_uri, now], Subscriber::from_row)?
-                    .collect::<Result<Vec<Subscriber>, rusqlite::Error>>()?;
-                Ok(rows)
             })
             .await
     }
@@ -1631,7 +1546,7 @@ impl SpaceStore {
 
     /// Whether `endpoint` and `token` already hold a registration for the
     /// space (0016 beta, proposal §Registering for notifications), lapsed or
-    /// not. A store that never registered one has no table for them.
+    /// not.
     pub async fn sync_registration_exists(
         &self,
         space_uri: &str,
@@ -1645,15 +1560,7 @@ impl SpaceStore {
         );
         self.db
             .run(move |conn| {
-                let has_table = conn
-                    .query_row(
-                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                        [SYNC_REGISTRATION_TABLE],
-                        |_| Ok(()),
-                    )
-                    .optional()?
-                    .is_some();
-                if !has_table {
+                if !local_table_exists(conn, SYNC_REGISTRATION_TABLE)? {
                     return Ok(false);
                 }
                 Ok(conn
@@ -1669,28 +1576,22 @@ impl SpaceStore {
             .await
     }
 
-    /// Register, or renew, `endpoint` and `token` for the space until
-    /// `expires_at`, the expiry of the credential its authorization issued.
-    /// The table is made by the first registration.
+    /// Register a syncer for the space, or renew its registration, until the
+    /// credential it was issued expires. Answers false, and registers
+    /// nothing, when as many as the space takes are active. A renewal always
+    /// fits, and a new one takes the place of the one that lapsed first. The
+    /// table is made by the first registration.
     pub async fn put_sync_registration(
         &self,
         space_uri: &str,
-        endpoint: &str,
-        token: &str,
-        expires_at: &str,
-        jti: &str,
-    ) -> Result<()> {
-        let (space_uri, endpoint, token, expires_at, jti) = (
-            space_uri.to_string(),
-            endpoint.to_string(),
-            token.to_string(),
-            expires_at.to_string(),
-            jti.to_string(),
-        );
-        let created_at = rsky_common::now();
+        new: NewSyncRegistration,
+    ) -> Result<bool> {
+        let space_uri = space_uri.to_string();
+        let now = rsky_common::now();
         self.db
-            .run(move |conn| {
-                conn.execute(
+            .tx(move |tx| {
+                require_not_deleted(tx, &space_uri)?;
+                tx.execute(
                     "CREATE TABLE IF NOT EXISTS space_sync_registration (\
                      space_uri TEXT NOT NULL, \
                      endpoint TEXT NOT NULL, \
@@ -1699,20 +1600,68 @@ impl SpaceStore {
                      created_at TEXT NOT NULL, \
                      expiry_notified INTEGER NOT NULL DEFAULT 0, \
                      jti TEXT NOT NULL DEFAULT '', \
+                     account TEXT, \
                      PRIMARY KEY (space_uri, endpoint, token))",
                     [],
                 )?;
+                let NewSyncRegistration {
+                    endpoint,
+                    token,
+                    expires_at,
+                    jti,
+                    account,
+                } = &new;
                 // A renewal is a fresh registration: its next lapse is told
                 // again.
-                conn.execute(
-                    "INSERT INTO space_sync_registration \
-                     (space_uri, endpoint, token, expires_at, created_at, jti) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-                     ON CONFLICT (space_uri, endpoint, token) DO UPDATE SET \
-                     expires_at = excluded.expires_at, expiry_notified = 0, jti = excluded.jti",
-                    params![space_uri, endpoint, token, expires_at, created_at, jti],
+                let renewed = tx.execute(
+                    "UPDATE space_sync_registration \
+                     SET expires_at = ?4, expiry_notified = 0, jti = ?5, account = ?6 \
+                     WHERE space_uri = ?1 AND endpoint = ?2 AND token = ?3",
+                    params![space_uri, endpoint, token, expires_at, jti, account],
                 )?;
-                Ok(())
+                if renewed > 0 {
+                    return Ok(true);
+                }
+                let of_account = match account {
+                    Some(_) => MAX_ACCOUNT_REGISTRATIONS,
+                    None => MAX_ANONYMOUS_REGISTRATIONS,
+                };
+                let limits = [
+                    ("account IS ?2", of_account),
+                    ("TRUE", MAX_SYNC_REGISTRATIONS),
+                ];
+                for (which, most) in limits {
+                    let active: i64 = tx.query_row(
+                        &format!(
+                            "SELECT COUNT(*) FROM space_sync_registration \
+                             WHERE space_uri = ?1 AND {which} AND expires_at > ?3"
+                        ),
+                        params![space_uri, account, now],
+                        |row| row.get(0),
+                    )?;
+                    if active >= most {
+                        return Ok(false);
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO space_sync_registration \
+                     (space_uri, endpoint, token, expires_at, created_at, jti, account) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![space_uri, endpoint, token, expires_at, now, jti, account],
+                )?;
+                for (which, most) in limits {
+                    tx.execute(
+                        &format!(
+                            "DELETE FROM space_sync_registration \
+                             WHERE expires_at <= ?3 AND rowid IN (\
+                                 SELECT rowid FROM space_sync_registration \
+                                 WHERE space_uri = ?1 AND {which} \
+                                 ORDER BY expires_at DESC LIMIT -1 OFFSET {most})"
+                        ),
+                        params![space_uri, account, now],
+                    )?;
+                }
+                Ok(true)
             })
             .await
     }
@@ -1733,7 +1682,7 @@ impl SpaceStore {
         );
         self.db
             .run(move |conn| {
-                if has_sync_registration_table(conn)? {
+                if local_table_exists(conn, SYNC_REGISTRATION_TABLE)? {
                     conn.execute(
                         "DELETE FROM space_sync_registration \
                          WHERE space_uri = ?1 AND endpoint = ?2 AND token = ?3",
@@ -1755,7 +1704,7 @@ impl SpaceStore {
         let space_uri = space_uri.to_string();
         self.db
             .run(move |conn| {
-                if has_sync_registration_table(conn)? {
+                if local_table_exists(conn, SYNC_REGISTRATION_TABLE)? {
                     for jti in &jtis {
                         conn.execute(
                             "DELETE FROM space_sync_registration \
@@ -1775,15 +1724,7 @@ impl SpaceStore {
         let space_uri = space_uri.to_string();
         self.db
             .run(move |conn| {
-                let has_table = conn
-                    .query_row(
-                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                        [SYNC_REGISTRATION_TABLE],
-                        |_| Ok(()),
-                    )
-                    .optional()?
-                    .is_some();
-                if !has_table {
+                if !local_table_exists(conn, SYNC_REGISTRATION_TABLE)? {
                     return Ok(Vec::new());
                 }
                 let mut stmt = conn.prepare(
@@ -1824,7 +1765,7 @@ impl SpaceStore {
         );
         self.db
             .run(move |conn| {
-                if has_sync_registration_table(conn)? {
+                if local_table_exists(conn, SYNC_REGISTRATION_TABLE)? {
                     conn.execute(
                         "DELETE FROM space_sync_registration \
                          WHERE space_uri = ?1 AND endpoint = ?2 AND token = ?3 \
@@ -1865,61 +1806,88 @@ impl SpaceStore {
             .await
     }
 
-    pub async fn register_host_notify(
+    /// Register `subscriber` for the space's notices until `expires_at`, or
+    /// renew its registration. Answers false, and registers nothing, when the
+    /// space has as many as it takes, or when its endpoint is registered to
+    /// another service.
+    pub async fn put_subscriber(
         &self,
         space_uri: &str,
-        subscriber: &Subscriber,
+        subscriber: Subscriber,
         expires_at: &str,
-    ) -> Result<()> {
-        let (space_uri, endpoint, service, expires_at) = (
-            space_uri.to_string(),
-            subscriber.endpoint.clone(),
-            subscriber.service.clone(),
-            expires_at.to_string(),
-        );
+    ) -> Result<bool> {
+        let (space_uri, expires_at) = (space_uri.to_string(), expires_at.to_string());
+        let now = rsky_common::now();
         self.db
-            .run(move |conn| {
-                conn.execute(
+            .tx(move |tx| {
+                require_not_deleted(tx, &space_uri)?;
+                tx.execute(
+                    "DELETE FROM space_host_reg WHERE space_uri = ?1 AND expires_at <= ?2",
+                    [&space_uri, &now],
+                )?;
+                let (known, count): (bool, i64) = tx.query_row(
+                    "SELECT TOTAL(endpoint = ?2) > 0, COUNT(*) FROM space_host_reg \
+                     WHERE space_uri = ?1",
+                    [&space_uri, &subscriber.endpoint],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                if !known && count >= MAX_SUBSCRIBERS {
+                    return Ok(false);
+                }
+                let put = tx.execute(
                     "INSERT INTO space_host_reg (space_uri, endpoint, expires_at, service) \
                      VALUES (?1, ?2, ?3, ?4) \
                      ON CONFLICT (space_uri, endpoint) DO UPDATE SET \
-                     expires_at = excluded.expires_at, service = excluded.service",
-                    params![space_uri, endpoint, expires_at, service],
+                     expires_at = excluded.expires_at, service = excluded.service \
+                     WHERE service IS NULL OR service = excluded.service",
+                    [
+                        &space_uri,
+                        &subscriber.endpoint,
+                        &expires_at,
+                        &subscriber.service,
+                    ],
                 )?;
-                Ok(())
+                Ok(put > 0)
             })
             .await
     }
 
-    pub async fn unregister_host_notify(&self, space_uri: &str, endpoint: &str) -> Result<()> {
-        let (space_uri, endpoint) = (space_uri.to_string(), endpoint.to_string());
-        self.db
-            .run(move |conn| {
-                conn.execute(
-                    "DELETE FROM space_host_reg WHERE space_uri = ?1 AND endpoint = ?2",
-                    params![space_uri, endpoint],
-                )?;
-                Ok(())
-            })
-            .await
-    }
-
-    pub async fn host_notify_endpoints(
-        &self,
-        space_uri: &str,
-        now: &str,
-    ) -> Result<Vec<Subscriber>> {
-        let (space_uri, now) = (space_uri.to_string(), now.to_string());
+    /// The syncers registered for the space's notices with the alpha's
+    /// `registerNotify`. One that named no service, as 1.15 let it, is not
+    /// among them: no notice could be addressed to it.
+    pub async fn subscribers(&self, space_uri: &str) -> Result<Vec<Subscriber>> {
+        let space_uri = space_uri.to_string();
+        let now = rsky_common::now();
         self.db
             .run(move |conn| {
                 let mut stmt = conn.prepare(
                     "SELECT endpoint, service FROM space_host_reg \
-                     WHERE space_uri = ?1 AND expires_at > ?2 ORDER BY endpoint",
+                     WHERE space_uri = ?1 AND expires_at > ?2 AND service IS NOT NULL \
+                     ORDER BY endpoint",
                 )?;
                 let rows = stmt
-                    .query_map(params![space_uri, now], Subscriber::from_row)?
-                    .collect::<Result<Vec<Subscriber>, rusqlite::Error>>()?;
+                    .query_map([&space_uri, &now], |row| {
+                        Ok(Subscriber {
+                            endpoint: row.get(0)?,
+                            service: row.get(1)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(rows)
+            })
+            .await
+    }
+
+    /// Drop the alpha's registrations for a space that was deleted.
+    pub async fn clear_subscribers(&self, space_uri: &str) -> Result<()> {
+        let space_uri = space_uri.to_string();
+        self.db
+            .run(move |conn| {
+                conn.execute(
+                    "DELETE FROM space_host_reg WHERE space_uri = ?1",
+                    [&space_uri],
+                )?;
+                Ok(())
             })
             .await
     }
@@ -2026,19 +1994,6 @@ fn require_not_deleted(tx: &Transaction, space_uri: &str) -> Result<()> {
         return Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into());
     }
     Ok(())
-}
-
-/// Whether the store has made its registration table (made by the first
-/// registration).
-fn has_sync_registration_table(conn: &rusqlite::Connection) -> Result<bool> {
-    Ok(conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            [SYNC_REGISTRATION_TABLE],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
 }
 
 /// How long a removed repo stays in the writer set before it may be

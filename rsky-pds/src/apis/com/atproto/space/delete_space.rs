@@ -1,9 +1,7 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::repo_not_found;
-use crate::apis::com::atproto::space::{
-    parse_space_uri, queue_space_deleted_notifications, require_manage, space_def_error,
-};
+use crate::apis::com::atproto::space::{parse_space_uri, require_manage, space_def_error};
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
 use crate::space_scope::ManageOp;
@@ -56,66 +54,29 @@ pub async fn space_delete_space(
                 crate::actor_store::space::SpaceStoreError::SpaceNotFound(space_id.uri()).into(),
             )
         })?;
-    if existing.deleted {
-        // A delete that stopped before every syncer's notice was kept left
-        // the registrations still owed one.
-        write_notices
-            .syncers
-            .tell_deleted(&own_space, &space_id)
-            .await;
-        return Ok(());
-    }
-    // Everything that can fail is read before anything is deleted, and the
-    // deletion itself is one transaction. A retry answers from the tombstone
-    // alone, so nothing that could still fail may come after it: what follows
-    // the transaction is best-effort or cannot fail.
-    let now = rsky_common::now();
-    let mut endpoints = own_space
-        .host_notify_endpoints(&space_id.uri(), &now)
-        .await
-        .map_err(space_def_error)?;
     let keypair = transactor.keypair;
-    // The tombstone, and the authority's own repo with its records
-    // (§Space deletion); members keep theirs. It answers who was in the
-    // space at that moment, for the clean-up below.
-    let deleted = transactor
-        .with_blob_work(own_space.delete_space(&space_id.uri()))
-        .await
-        .map_err(space_def_error)?;
+    // The deletion is one transaction, and a retry answers from the tombstone
+    // alone: what follows is best-effort, or is done again by the retry.
+    let members = if existing.deleted {
+        Vec::new()
+    } else {
+        // The tombstone, and the authority's own repo with its records
+        // (§Space deletion); members keep theirs.
+        transactor
+            .with_blob_work(own_space.delete_space(&space_id.uri()))
+            .await
+            .map_err(space_def_error)?
+    };
     // The transactor holds the account's write lock.
     drop(transactor);
-    // Every syncer registered through authorizeSpaceSync, lapsed or not.
     write_notices
         .syncers
-        .tell_deleted(&own_space, &space_id)
+        .tell_deleted(&own_space, keypair, &space_id)
         .await;
-
-    // A local writer's repo stops telling the space's syncers of its writes;
-    // its records stay the writer's.
-    for writer in deleted.writers {
-        if writer == did {
-            continue;
-        }
-        if actor_store.exists(&writer).await.unwrap_or(false) {
-            if let Ok(writer_reader) = actor_store
-                .read(writer.clone(), blobstore_factory.blobstore(writer.clone()))
-                .await
-            {
-                if let Err(error) = writer_reader
-                    .space
-                    .clear_notify_registrations(&space_id.uri())
-                    .await
-                {
-                    tracing::warn!(%error, did = %writer, "failed to clear writer's notify registrations");
-                }
-            }
-        }
-    }
     // `putMember` indexes a local member's enrollment on the member's own
     // store so `listSpaces` shows the space before their first write. That
-    // index has to go with the space, or every local member keeps listing it,
-    // and a member who never wrote has no repo row for the loop above to reach.
-    for member in deleted.members {
+    // index has to go with the space, or every local member keeps listing it.
+    for member in members {
         if member == did || !actor_store.exists(&member).await.unwrap_or(false) {
             continue;
         }
@@ -128,20 +89,5 @@ pub async fn space_delete_space(
             }
         }
     }
-    // The registrations end with the space. `endpoints` above already holds
-    // the syncers the deletion notice goes to, so clearing them here does not
-    // keep it from them; best-effort, since the space is already deleted.
-    if let Err(error) = own_space.clear_notify_registrations(&space_id.uri()).await {
-        tracing::warn!(%error, space = %space_id.uri(), "failed to clear notify registrations");
-    }
-    endpoints.sort_by(|a, b| a.endpoint.cmp(&b.endpoint));
-    endpoints.dedup_by(|a, b| a.endpoint == b.endpoint);
-    queue_space_deleted_notifications(
-        actor_store,
-        keypair,
-        space_id.authority.clone(),
-        space_id.uri(),
-        endpoints,
-    );
     Ok(())
 }

@@ -855,13 +855,13 @@ async fn a_space_host_route_will_not_take_its_audience_from_the_query() {
         .header(Header::new("atproto-space-audience", captured[1].1.clone()))
         .header(Header::new("signature-input", captured[2].1.clone()))
         .header(Header::new("signature", captured[3].1.clone()))
-        .body(json!({"space": s.space, "endpoint": "https://syncer.example.invalid"}).to_string())
+        .body(json!({"space": s.space, "service": syncer(&s.client).await}).to_string())
         .dispatch()
         .await;
-    assert_ne!(
-        response.status(),
-        Status::Ok,
-        "registerNotify accepted a signature audienced to {MEMBER_DID}"
+    let body: Value = response.into_json().await.unwrap();
+    assert_eq!(
+        body["error"], "InvalidToken",
+        "registerNotify accepted a signature audienced to {MEMBER_DID}: {body}"
     );
 
     // The same routes still work when signed for the authority.
@@ -2754,64 +2754,17 @@ async fn host_methods_and_notifications() {
     assert!(caught_up["repos"].as_array().unwrap().is_empty());
     assert!(caught_up.get("cursor").is_none());
 
-    // registerNotify: repo-level and space-level
+    // registerNotify
+    let service = syncer(&s.client).await;
     let (status, body) = post_json(
         &s.client,
         "/xrpc/com.atproto.space.registerNotify",
         &credential,
-        json!({"space": s.space, "endpoint": "https://sync.example.invalid", "repo": AUTHOR_DID}),
+        json!({"space": s.space, "service": service}),
     )
     .await;
     assert_eq!(status, Status::Ok, "{body}");
     assert!(body["expiresAt"].as_str().is_some());
-    let (status, _) = post_json(
-        &s.client,
-        "/xrpc/com.atproto.space.registerNotify",
-        &credential,
-        json!({"space": s.space, "endpoint": "https://sync.example.invalid"}),
-    )
-    .await;
-    assert_eq!(status, Status::Ok);
-    // invalid endpoint
-    let (status, _) = post_json(
-        &s.client,
-        "/xrpc/com.atproto.space.registerNotify",
-        &credential,
-        json!({"space": s.space, "endpoint": "ftp://nope"}),
-    )
-    .await;
-    assert_eq!(status, Status::BadRequest);
-    // naming neither leaves nothing to deliver to
-    let (status, _) = post_json(
-        &s.client,
-        "/xrpc/com.atproto.space.registerNotify",
-        &credential,
-        json!({ "space": s.space }),
-    )
-    .await;
-    assert_eq!(status, Status::BadRequest);
-    // a service that cannot be resolved is refused rather than registered
-    // against an endpoint nobody can name
-    let (status, _) = post_json(
-        &s.client,
-        "/xrpc/com.atproto.space.registerNotify",
-        &credential,
-        json!({"space": s.space, "service": "did:web:unresolvable.invalid#atproto_space_syncer"}),
-    )
-    .await;
-    assert_eq!(status, Status::BadRequest);
-
-    // unregisterNotify withdraws a registration, and is idempotent
-    for _ in 0..2 {
-        let (status, _) = post_json(
-            &s.client,
-            "/xrpc/com.atproto.space.unregisterNotify",
-            &credential,
-            json!({"space": s.space, "endpoint": "https://sync.example.invalid"}),
-        )
-        .await;
-        assert_eq!(status, Status::Ok);
-    }
 
     // inbound notifyWrite from a member's repo host
     let first_rev = rsky_common::tid::TID::next_str(None).unwrap();
@@ -2905,15 +2858,6 @@ async fn host_methods_and_notifications() {
         .dispatch()
         .await;
     assert_ne!(response.status(), Status::Ok);
-
-    // drain the notification queue so best-effort deliveries are attempted
-    s.client
-        .rocket()
-        .state::<ActorStore>()
-        .unwrap()
-        .background_queue
-        .process_all()
-        .await;
 }
 
 #[tokio::test]
@@ -2922,11 +2866,12 @@ async fn delete_space_flow() {
     let credential = mint_credential(&s).await;
     create_post(&s, "3kfirst", "hello space").await;
     // register a syncer so deletion has someone to notify
+    let service = syncer(&s.client).await;
     let (status, _) = post_json(
         &s.client,
         "/xrpc/com.atproto.space.registerNotify",
         &credential,
-        json!({"space": s.space, "endpoint": "https://sync.example.invalid"}),
+        json!({"space": s.space, "service": service}),
     )
     .await;
     assert_eq!(status, Status::Ok);
@@ -3074,14 +3019,6 @@ async fn delete_space_flow() {
         Status::Ok,
         "the repeated delete was refused: {body}"
     );
-    // drain the queue: the syncer notification attempt runs (and is logged)
-    s.client
-        .rocket()
-        .state::<ActorStore>()
-        .unwrap()
-        .background_queue
-        .process_all()
-        .await;
 }
 
 /// Account migration (spec §Account migration) imports the repo first and
@@ -3624,16 +3561,6 @@ async fn notify_edges_and_allowlist_view() {
     let credential = mint_credential(&s).await;
     create_post(&s, "3kfirst", "hello").await;
 
-    // registerNotify for a repo this host does not have
-    let (status, _) = post_json(
-        &s.client,
-        "/xrpc/com.atproto.space.registerNotify",
-        &credential,
-        json!({"space": s.space, "endpoint": "https://sync.example.invalid", "repo": "did:plc:nothosted"}),
-    )
-    .await;
-    assert_ne!(status, Status::Ok);
-
     // notifyWrite with a garbage bearer token
     let (status, _) = post_json(
         &s.client,
@@ -3711,70 +3638,6 @@ async fn notify_edges_and_allowlist_view() {
     assert!(body["policy"]["allowedApps"].is_null(), "{body}");
 }
 
-/// Deleting a space tells its registered syncers and no one else: not a
-/// remote writer's host, nor one whose host cannot be found (0016 beta,
-/// §Space deletion; `space_registration_tests` shows no notice reaches a
-/// writer's host).
-#[tokio::test]
-async fn delete_space_notifies_registered_syncers() {
-    let s = setup().await;
-    create_post(&s, "3kfirst", "hello").await;
-
-    // a remote writer is known to the authority (e.g. via inbound notifyWrite)
-    let actor_store = s.client.rocket().state::<ActorStore>().unwrap();
-    let reader = actor_store
-        .read(
-            AUTHOR_DID.to_string(),
-            s.client
-                .rocket()
-                .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
-                .unwrap()
-                .blobstore(AUTHOR_DID.to_string()),
-        )
-        .await
-        .unwrap();
-    reader
-        .space
-        .upsert_writer(&s.space, "did:plc:remotewriterxyz", "3krev", None)
-        .await
-        .unwrap();
-    // and one whose host cannot be found, which is skipped
-    reader
-        .space
-        .upsert_writer(&s.space, "did:web:nowhere.invalid", "3krev", None)
-        .await
-        .unwrap();
-    // two syncers registered at the host level each get the notice once
-    for endpoint in [
-        "https://b.sync.example.invalid",
-        "https://a.sync.example.invalid",
-    ] {
-        reader
-            .space
-            .register_host_notify(
-                &s.space,
-                &rsky_pds::actor_store::space::Subscriber {
-                    endpoint: endpoint.to_string(),
-                    service: None,
-                },
-                "2999-01-01T00:00:00.000Z",
-            )
-            .await
-            .unwrap();
-    }
-
-    let (status, _) = post_json(
-        &s.client,
-        "/xrpc/com.atproto.space.deleteSpace",
-        &s.author_token,
-        json!({"space": s.space}),
-    )
-    .await;
-    assert_eq!(status, Status::Ok);
-    // the background fan-out delivers to the syncers, best-effort
-    actor_store.background_queue.process_all().await;
-}
-
 #[tokio::test]
 async fn read_guard_scope_boundaries() {
     let s = setup().await;
@@ -3837,25 +3700,6 @@ async fn read_guard_scope_boundaries() {
     .await;
     assert_eq!(status, Status::Ok);
     assert_eq!(body["records"][0]["rkey"].as_str().unwrap(), "3kb");
-
-    // a write after notify registrations fans out deliveries (one endpoint
-    // resolvable through the mock, one unresolvable)
-    let (status, _) = post_json(
-        &s.client,
-        "/xrpc/com.atproto.space.registerNotify",
-        &credential,
-        json!({"space": s.space, "endpoint": "https://sync.example.invalid", "repo": AUTHOR_DID}),
-    )
-    .await;
-    assert_eq!(status, Status::Ok);
-    create_post(&s, "3kc", "three").await;
-    s.client
-        .rocket()
-        .state::<ActorStore>()
-        .unwrap()
-        .background_queue
-        .process_all()
-        .await;
 }
 
 #[tokio::test]
@@ -5035,6 +4879,36 @@ async fn notify_credentials_revoked_is_the_beta_name_for_revocation() {
     assert!(credential_revoked(&s.client, &s.space, "jti-alpha").await);
 }
 
+/// A syncer's service, in a DID document in this host's resolver cache.
+async fn syncer(client: &Client) -> String {
+    use rsky_identity::types::{DidDocument, Service};
+    let did = "did:web:sync.example.com";
+    let service = format!("{did}#atproto_space_syncer");
+    let doc = DidDocument {
+        context: None,
+        id: did.to_string(),
+        also_known_as: None,
+        verification_method: None,
+        service: Some(vec![Service {
+            id: service.clone(),
+            r#type: "AtprotoSpaceSyncer".to_string(),
+            service_endpoint: "https://sync.example.invalid".to_string(),
+        }]),
+    };
+    cache_did_doc(client, doc).await;
+    service
+}
+
+async fn cache_did_doc(client: &Client, doc: rsky_identity::types::DidDocument) {
+    let resolver = client
+        .rocket()
+        .state::<rsky_pds::SharedIdResolver>()
+        .unwrap();
+    let resolver = resolver.id_resolver.read().await;
+    let cache = resolver.did.cache.as_ref().expect("a DID cache");
+    cache.cache_did(doc.id.clone(), doc).await.unwrap();
+}
+
 const REMOTE_AUTHORITY: &str = "did:plc:remoteauthorityzzzzzzzz";
 
 /// A keypair for an account on another host, and its DID document in this
@@ -5062,26 +4936,14 @@ async fn remote_account(client: &Client, did: &str) -> secp256k1::Keypair {
         verification_method: Some(vec![method("atproto"), method("atproto_space")]),
         service: None,
     };
-    let resolver = client
-        .rocket()
-        .state::<rsky_pds::SharedIdResolver>()
-        .unwrap();
-    let lock = resolver.id_resolver.read().await;
-    lock.did
-        .cache
-        .as_ref()
-        .expect("a DID cache")
-        .cache_did(did.to_string(), doc)
-        .await
-        .unwrap();
+    cache_did_doc(client, doc).await;
     keypair
 }
 
 /// The case `notifyCredentialRevoked` exists for: the space's authority is
 /// on another host and a member's repo is here. Once the authority says a
 /// credential is revoked, every method that accepts the credential refuses
-/// it: the reads of the repo already did, a registration for its write
-/// notifications did not.
+/// it.
 #[tokio::test]
 async fn a_revoked_credential_from_a_remote_authority_is_refused() {
     use rsky_pds::apis::com::atproto::space::notify_credential_revoked::NOTIFY_CREDENTIAL_REVOKED_LXM;
@@ -5108,39 +4970,15 @@ async fn a_revoked_credential_from_a_remote_authority_is_refused() {
 
     let credential =
         craft_credential_jwt_with_jti(REMOTE_AUTHORITY, &space, "remote-jti", Some(&authority));
-    // Each method that takes the credential for the local repo: the reads,
-    // and a syncer's registration for the repo's write notifications.
-    let notify =
-        json!({"space": space, "repo": AUTHOR_DID, "endpoint": "https://syncer.example.com"});
-    let calls = [
-        (
-            "GET",
-            format!(
-                "/xrpc/com.atproto.space.getRecord?space={space}&repo={AUTHOR_DID}\
-                 &collection={COLLECTION}&rkey=3kremote"
-            ),
+    let paths = [
+        format!(
+            "/xrpc/com.atproto.space.getRecord?space={space}&repo={AUTHOR_DID}\
+             &collection={COLLECTION}&rkey=3kremote"
         ),
-        (
-            "GET",
-            format!("/xrpc/com.atproto.space.getRepoState?space={space}&repo={AUTHOR_DID}"),
-        ),
-        ("POST", "/xrpc/com.atproto.space.registerNotify".to_string()),
-        (
-            "POST",
-            "/xrpc/com.atproto.space.unregisterNotify".to_string(),
-        ),
+        format!("/xrpc/com.atproto.space.getRepoState?space={space}&repo={AUTHOR_DID}"),
     ];
-    let call = |method: &'static str, path: String| {
-        let (client, credential, notify) = (&client, &credential, &notify);
-        async move {
-            match method {
-                "GET" => get_json(client, &path, credential).await,
-                _ => post_json(client, &path, credential, notify.clone()).await,
-            }
-        }
-    };
-    for (method, path) in &calls {
-        let (status, body) = call(method, path.clone()).await;
+    for path in &paths {
+        let (status, body) = get_json(&client, path, &credential).await;
         assert_eq!(status, Status::Ok, "{path} before revocation: {body}");
     }
 
@@ -5160,8 +4998,8 @@ async fn a_revoked_credential_from_a_remote_authority_is_refused() {
     .await;
     assert_eq!(status, Status::Ok, "{body}");
 
-    for (method, path) in &calls {
-        let (status, body) = call(method, path.clone()).await;
+    for path in &paths {
+        let (status, body) = get_json(&client, path, &credential).await;
         assert_ne!(status, Status::Ok, "{path} after revocation: {body}");
     }
 
@@ -8321,7 +8159,7 @@ async fn the_authority_cannot_write_into_a_space_it_never_created() {
 /// `live_repo_state` (`actor_store/space/mod.rs:430`) raises
 /// `SpaceStoreError::SpaceNotFound` when the repo row is missing, and eight
 /// routes read through it -- getRecord, listRecords, listRepoOps, getBlob,
-/// listBlobs, getLatestCommit and registerNotify among them.
+/// listBlobs and getLatestCommit among them.
 ///
 /// Found through Colibri: its community has a `moderation` space and a voice
 /// channel that nothing has written to yet, and `listRepoOps` on those told

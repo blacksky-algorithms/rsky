@@ -117,7 +117,7 @@ pub async fn space_get_space_credential(
     let space_id = parse_space_uri(&space)?;
     // The body field wins over the bearer credential (spec §Requesting a
     // space credential); a `publicRead` space requires neither.
-    let (credential, _) = issue_credential(
+    let Issued { credential, .. } = issue_credential(
         &space_id,
         &binding,
         body_token.or(bearer_token),
@@ -130,10 +130,18 @@ pub async fn space_get_space_credential(
     Ok(Json(GetSpaceCredentialOutput { credential }))
 }
 
+/// A credential [`issue_credential`] minted.
+pub(crate) struct Issued {
+    pub credential: String,
+    /// Whose delegation it was issued on, if anyone's.
+    pub account: Option<String>,
+    /// The authority's.
+    pub space_store: SpaceStore,
+}
+
 /// Mint a credential for `space_id`, bound to `binding`, once the delegation
 /// token and client attestation satisfy the space's policy. Shared by
-/// `getSpaceCredential` and the 0016 beta's `authorizeSpaceSync`. Answers the
-/// authority's space store beside it.
+/// `getSpaceCredential` and the 0016 beta's `authorizeSpaceSync`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn issue_credential(
     space_id: &SpaceId,
@@ -143,14 +151,15 @@ pub(crate) async fn issue_credential(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     id_resolver: &State<SharedIdResolver>,
-) -> Result<(String, SpaceStore), ApiError> {
+) -> Result<Issued, ApiError> {
     let (def, space_store, keypair) =
         local_space_def(actor_store, blobstore_factory, space_id).await?;
 
-    let user_key = match &delegation_token {
-        Some(token) => Some(delegation_key(token, actor_store, id_resolver).await?),
+    let (account, user_key) = match &delegation_token {
+        Some(token) => Some(delegation_issuer(token, actor_store, id_resolver).await?),
         None => None,
-    };
+    }
+    .unzip();
 
     let signer = Signer::from_secret(
         SecretKey::from_slice(&keypair.secret_bytes()).expect("actor key is a valid secret"),
@@ -178,17 +187,21 @@ pub(crate) async fn issue_credential(
         )
         .await
         .map_err(host_error)?;
-    Ok((credential, space_store))
+    Ok(Issued {
+        credential,
+        account,
+        space_store,
+    })
 }
 
-/// The key to check a delegation token against: its issuer's `#atproto` key,
-/// read again past the cache when the one held did not sign the token, as the
-/// user may have rotated it since.
-async fn delegation_key(
+/// The issuer of a delegation token, and the key to check it against: the
+/// issuer's `#atproto` key, read again past the cache when the one held did
+/// not sign the token, as the user may have rotated it since.
+async fn delegation_issuer(
     token: &str,
     actor_store: &ActorStore,
     id_resolver: &SharedIdResolver,
-) -> Result<String, ApiError> {
+) -> Result<(String, String), ApiError> {
     let decoded =
         decode(token).map_err(|error| host_error(HostError::Delegation(error.to_string())))?;
     let user = &decoded.claims.iss;
@@ -203,11 +216,11 @@ async fn delegation_key(
             })
         })?;
     if verify_signature(&decoded, &key).is_ok() {
-        return Ok(key);
+        return Ok((user.clone(), key));
     }
     let fresh =
         refreshed_signing_did_key(actor_store, id_resolver, user, ATPROTO_KEY_IDS, &key).await;
-    Ok(fresh.unwrap_or(key))
+    Ok((user.clone(), fresh.unwrap_or(key)))
 }
 
 /// What a space host answers when its policy refuses a request, or could not

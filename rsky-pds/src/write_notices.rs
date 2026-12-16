@@ -17,24 +17,22 @@
 
 use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
-use crate::actor_store::space::{SpaceCommitResult, SpacePolicy, SpaceStore, WriterAdvance};
+use crate::actor_store::space::{SpaceCommitResult, SpacePolicy, SpaceStore};
 use crate::actor_store::{local_table_exists, ActorStore};
 use crate::apis::com::atproto::repo::{assert_repo_availability, RepoUnavailable};
 use crate::apis::com::atproto::space::delivery::{
-    self, answer, attempt_all, is_transient, post_write_notice, spawn_write_notice, waiting,
-    Resting, Undelivered, CONCURRENCY, FIRST_ATTEMPT, FIRST_RETRY, MAX_REST, MAX_RETRY, RETENTION,
+    self, answer, attempt_all, is_transient, post_write_notice, waiting, Resting, Undelivered,
+    CONCURRENCY, FIRST_ATTEMPT, FIRST_RETRY, MAX_REST, MAX_RETRY, RETENTION,
 };
 use crate::apis::com::atproto::space::get_space_credential::host_error;
-use crate::apis::com::atproto::space::host::{
-    def_policy, local_space_def, require_authority_active, HostedSpace,
-};
-use crate::apis::com::atproto::space::{deliver_notifications, space_error, syncer_notice_body};
+use crate::apis::com::atproto::space::host::{def_policy, local_space_def, HostedSpace};
+use crate::apis::com::atproto::space::{space_error, syncer_notice_body};
 use crate::apis::ApiError;
 use crate::background::BackgroundQueue;
 use crate::db::sqlite::Db;
 use crate::metrics;
 use crate::space_auth::{now_secs, SpaceServiceClaims, NOTIFY_WRITE_LXM};
-use crate::syncer_notices::{warn_store_fault, SyncerNotices};
+use crate::syncer_notices::SyncerNotices;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use rocket::State;
@@ -46,7 +44,6 @@ use rsky_space_host::keys::service_endpoint_from_doc;
 use rsky_space_host::managing_app::split_service_id;
 use rsky_space_host::signing::Signer;
 use rusqlite::{params, Transaction};
-use secp256k1::Keypair;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -111,8 +108,8 @@ impl WriteNotices {
         }
     }
 
-    /// Tell the space's host, and the repo's own subscribers, that `writer`'s
-    /// repo in `space` advanced to `commit`. Waits for no other server.
+    /// Tell the space's host that `writer`'s repo in `space` advanced to
+    /// `commit`. Waits for no other server.
     pub async fn tell(&self, writer: &SpaceStore, space: &SpaceId, commit: &SpaceCommitResult) {
         let notice = WriteNotice {
             space: space.clone(),
@@ -120,10 +117,6 @@ impl WriteNotices {
             repo_rev: commit.rev.clone(),
             data: Some(commit.hash.to_vec()),
         };
-        let _ = self
-            .tell_subscribers(writer, &notice)
-            .await
-            .inspect_err(warn_store_fault);
         if self.settled_here(&notice).await {
             return;
         }
@@ -249,28 +242,6 @@ impl WriteNotices {
             tracing::debug!(space = %space.uri(), %repo, %repo_rev, "write notice does not advance the writer");
             return Ok(());
         };
-        if require_authority_active(&self.accounts, space)
-            .await
-            .is_ok()
-        {
-            self.tell_syncers(&store, keypair, notice, advance).await;
-        }
-        Ok(())
-    }
-
-    async fn tell_syncers(
-        &self,
-        store: &SpaceStore,
-        keypair: Keypair,
-        notice: &WriteNotice,
-        advance: WriterAdvance,
-    ) {
-        let WriteNotice {
-            space,
-            repo,
-            repo_rev,
-            data,
-        } = notice;
         // A notice without its data, which the alpha allows, cannot make the
         // beta's repoWrite.
         if let Some(data) = data {
@@ -282,18 +253,9 @@ impl WriteNotices {
                 prev_space_rev: advance.prev_space_rev.clone(),
             };
             self.syncers
-                .tell(store, space, &advance.space_rev, update)
+                .tell(&store, space, &advance.space_rev, update)
                 .await;
         }
-        let subscribers = store
-            .host_notify_endpoints(&space.uri(), &rsky_common::now())
-            .await
-            .inspect_err(warn_store_fault)
-            .unwrap_or_default();
-        if subscribers.is_empty() {
-            return;
-        }
-        let authority = space.authority.clone();
         let body = syncer_notice_body(&NotifyWriteInput {
             space: space.uri(),
             repo: repo.clone(),
@@ -302,42 +264,9 @@ impl WriteNotices {
             space_rev: Some(advance.space_rev),
             prev_space_rev: advance.prev_space_rev,
         });
-        self.stores.background_queue.add(async move {
-            deliver_notifications(
-                &keypair,
-                &authority,
-                &authority,
-                NOTIFY_WRITE_LXM,
-                &subscribers,
-                &body,
-            )
+        self.syncers
+            .tell_subscribers(&store, keypair, space, NOTIFY_WRITE_LXM, body)
             .await;
-            Ok(())
-        });
-    }
-
-    /// The alpha's subscribers to the repo itself (`registerNotify`), best
-    /// effort. The space's host is not one of them, as it is told reliably,
-    /// and neither is a subscriber the space's host tells.
-    async fn tell_subscribers(&self, writer: &SpaceStore, notice: &WriteNotice) -> Result<()> {
-        let authority = &notice.space.authority;
-        let (space, now) = (notice.space.uri(), rsky_common::now());
-        let mut subscribers = writer.repo_notify_endpoints(&space, &now).await?;
-        subscribers.retain(|subscriber| subscriber.service.as_ref() != Some(authority));
-        if subscribers.is_empty() {
-            return Ok(());
-        }
-        if self.active_here(authority).await {
-            if let Ok((_, store, _)) = self.hosted_space(&notice.space).await {
-                let told = store.host_notify_endpoints(&space, &now).await?;
-                subscribers.retain(|s| told.iter().all(|t| t.endpoint != s.endpoint));
-            }
-        }
-        let keypair = self.stores.keypair(&notice.repo).await?;
-        for subscriber in subscribers {
-            let aud = subscriber.service.unwrap_or_else(|| authority.clone());
-            spawn_write_notice(keypair, notice.clone(), aud, subscriber.endpoint);
-        }
         Ok(())
     }
 

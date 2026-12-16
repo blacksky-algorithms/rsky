@@ -9,25 +9,30 @@
 //! `account.sqlite`, so a restart does not lose them, and retried until they
 //! are taken, refused, or 72 hours old. One that no longer holds is dropped
 //! unsent, and those of a suspended authority wait until it is back.
+//!
+//! The syncers registered with the alpha's `registerNotify` are told once of
+//! a write or of the deletion, with the alpha's methods.
 
 use crate::account_manager::AccountManager;
 use crate::actor_store::space::{SpaceStore, SyncRegistration};
 use crate::actor_store::{local_table_exists, ActorStore};
 use crate::apis::com::atproto::repo::{assert_repo_availability, RepoUnavailable};
 use crate::apis::com::atproto::space::delivery::{
-    answer, attempt_all, is_transient, waiting, Resting, Undelivered, CONCURRENCY, FIRST_ATTEMPT,
-    FIRST_RETRY, MAX_REST, MAX_RETRY, RETENTION,
+    answer, attempt_all, is_transient, post, waiting, BestEffort, Resting, Undelivered,
+    CONCURRENCY, FIRST_ATTEMPT, FIRST_RETRY, MAX_REST, MAX_RETRY, RETENTION,
 };
 use crate::apis::com::atproto::space::host::require_authority_active;
 use crate::background::BackgroundQueue;
 use crate::db::sqlite::Db;
 use crate::metrics;
+use crate::space_auth::{mint_space_service_token, NOTIFY_SPACE_DELETED_LXM};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use futures::stream::{self, StreamExt};
 use rsky_lexicon::com::atproto::space::{NotifySpaceUpdateInput, SpaceUpdateEvent};
 use rsky_space::space_id::SpaceId;
 use rusqlite::params;
+use secp256k1::Keypair;
+use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -103,6 +108,8 @@ pub struct SyncerNotices {
     /// The first attempts. Not waited for at shutdown, as a kept notice is
     /// sent after the restart.
     first_attempts: BackgroundQueue,
+    /// Sends the notices that are not retried.
+    best_effort: BestEffort,
     resting: Arc<Resting>,
     /// Passes run one at a time.
     pass: Arc<tokio::sync::Mutex<()>>,
@@ -110,11 +117,13 @@ pub struct SyncerNotices {
 
 impl SyncerNotices {
     pub fn new(accounts: AccountManager, stores: ActorStore) -> Self {
+        let resting = Arc::<Resting>::default();
         SyncerNotices {
             accounts,
             stores,
             first_attempts: BackgroundQueue::new(CONCURRENCY),
-            resting: Arc::default(),
+            best_effort: BestEffort::new(resting.clone()),
+            resting,
             pass: Arc::default(),
         }
     }
@@ -122,9 +131,7 @@ impl SyncerNotices {
     /// Tell the syncers registered for `space`, whose authority's store is
     /// `store`, of `update`, which took it to `space_rev`. One whose
     /// registration has lapsed is told of that instead, and then of nothing
-    /// more until it registers again. Waits for none of them. Those of a
-    /// suspended authority hear nothing (§Deactivation & deletion), and find
-    /// the update in the writer set once it is back.
+    /// more until it registers again. Waits for none of them.
     pub async fn tell(
         &self,
         store: &SpaceStore,
@@ -132,8 +139,7 @@ impl SyncerNotices {
         space_rev: &str,
         update: SpaceUpdateEvent,
     ) {
-        if let Err(reason) = require_authority_active(&self.accounts, space).await {
-            tracing::debug!(%reason, space = %space.uri(), "syncers not told of an update");
+        if !self.may_tell(space).await {
             return;
         }
         let now = Utc::now();
@@ -148,23 +154,81 @@ impl SyncerNotices {
             };
             self.owe(store, space, registration, notice).await;
         }
-        let requests: Vec<_> = active
-            .into_iter()
-            .map(|r| (r.endpoint, request(space, r.token, update.clone())))
-            .collect();
-        tokio::spawn(
-            stream::iter(requests).for_each_concurrent(CONCURRENCY, |(endpoint, request)| {
-                send_once(endpoint, request)
-            }),
-        );
+        let requests = active.into_iter().map(|registration| {
+            let endpoint = registration.endpoint.clone();
+            let request = request(space, registration.token, update.clone());
+            (registration.endpoint, async move {
+                post(&endpoint, NOTIFY_SPACE_UPDATE, None, &request).await
+            })
+        });
+        self.best_effort.send(&space.authority, requests.collect());
+    }
+
+    /// Tell the syncers registered for `space` with the alpha's
+    /// `registerNotify`, with the alpha's method `lxm` saying `body`: issued
+    /// by the authority, whose key `keypair` is, and addressed to the service
+    /// each registered as. Waits for none of them.
+    pub async fn tell_subscribers(
+        &self,
+        store: &SpaceStore,
+        keypair: Keypair,
+        space: &SpaceId,
+        lxm: &'static str,
+        body: Value,
+    ) {
+        let subscribers = store
+            .subscribers(&space.uri())
+            .await
+            .inspect_err(warn_store_fault)
+            .unwrap_or_default();
+        if subscribers.is_empty() || !self.may_tell(space).await {
+            return;
+        }
+        let requests = subscribers.into_iter().map(|subscriber| {
+            let (authority, body) = (space.authority.clone(), body.clone());
+            let endpoint = subscriber.endpoint.clone();
+            (subscriber.endpoint, async move {
+                let token =
+                    mint_space_service_token(&keypair, &authority, &subscriber.service, lxm)
+                        .map_err(|error| error.to_string())?;
+                post(&endpoint, lxm, Some(token), &body).await
+            })
+        });
+        self.best_effort.send(&space.authority, requests.collect());
     }
 
     /// Tell the syncers registered for `space` that it was deleted, whether
-    /// or not their registrations have lapsed. Waits for none of them.
-    pub async fn tell_deleted(&self, store: &SpaceStore, space: &SpaceId) {
+    /// or not their registrations have lapsed, which end with it. Waits for
+    /// none of them.
+    pub async fn tell_deleted(&self, store: &SpaceStore, keypair: Keypair, space: &SpaceId) {
         for registration in registered(store, space).await {
             self.owe(store, space, registration, Notice::Deleted).await;
         }
+        let body = json!({ "space": space.uri() });
+        self.tell_subscribers(store, keypair, space, NOTIFY_SPACE_DELETED_LXM, body)
+            .await;
+        let _ = store
+            .clear_subscribers(&space.uri())
+            .await
+            .inspect_err(warn_store_fault);
+    }
+
+    /// Whether the syncers of `space` may be told of it. Those of a suspended
+    /// authority hear nothing (§Deactivation & deletion), and find what they
+    /// were not told of in the writer set once it is back.
+    async fn may_tell(&self, space: &SpaceId) -> bool {
+        require_authority_active(&self.accounts, space)
+            .await
+            .inspect_err(
+                |reason| tracing::debug!(%reason, space = %space.uri(), "syncers not told"),
+            )
+            .is_ok()
+    }
+
+    /// A syncer at `endpoint` has just registered, so it is there to be told
+    /// again if it was not before.
+    pub fn heard_from(&self, endpoint: &str) {
+        self.resting.wake(endpoint);
     }
 
     /// Remove `did` from the space's writer set, sequenced (§The sync
@@ -246,9 +310,10 @@ impl SyncerNotices {
         waiting(self.db(), TABLE).await
     }
 
-    /// Wait for the first attempts under way.
+    /// Wait for the first attempts under way, and for the notices sent once.
     pub async fn first_attempts_made(&self) {
         self.first_attempts.process_all().await;
+        self.best_effort.sent().await;
     }
 
     fn db(&self) -> &Db {
@@ -323,8 +388,12 @@ impl SyncerNotices {
     }
 
     async fn send(&self, kept: &KeptNotice, now: DateTime<Utc>) -> Result<(), Undelivered> {
+        if crate::outbound::client().checked(&kept.endpoint).is_err() {
+            return Err(Undelivered::Dropped("not an endpoint to call".to_string()));
+        }
         let request = kept.request();
-        let sent = async { answer(post(&kept.endpoint, &request).await?) };
+        let sent =
+            async { answer(post(&kept.endpoint, NOTIFY_SPACE_UPDATE, None, &request).await?) };
         match self.resting.ask(&kept.endpoint, now, sent).await? {
             200..=299 => Ok(()),
             status if is_transient(status) => {
@@ -372,39 +441,6 @@ fn request(space: &SpaceId, token: String, update: SpaceUpdateEvent) -> NotifySp
         token,
         update,
     }
-}
-
-async fn send_once(endpoint: String, request: NotifySpaceUpdateInput) {
-    let outcome = match post(&endpoint, &request).await {
-        Ok(200..=299) => "told",
-        answer => {
-            tracing::warn!(%endpoint, ?answer, "syncer not told of an update");
-            "missed"
-        }
-    };
-    metrics::record_space_syncer_notice(outcome);
-}
-
-/// The status `endpoint` answered, or why it did not. An endpoint the
-/// outbound transport refuses to call answers as a refusal would.
-async fn post(endpoint: &str, request: &NotifySpaceUpdateInput) -> Result<u16, String> {
-    let client = crate::outbound::client();
-    let url = format!(
-        "{}/xrpc/{NOTIFY_SPACE_UPDATE}",
-        endpoint.trim_end_matches('/')
-    );
-    let Ok(url) = client.checked(&url) else {
-        return Ok(403);
-    };
-    client
-        .transport()
-        .post(url)
-        .timeout(Duration::from_secs(10))
-        .json(request)
-        .send()
-        .await
-        .map(|response| response.status().as_u16())
-        .map_err(|error| error.to_string())
 }
 
 /// Created by the first notice rather than at startup, as

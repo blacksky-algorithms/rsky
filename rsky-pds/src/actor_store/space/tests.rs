@@ -813,8 +813,8 @@ async fn space_def_crud_and_members() {
     store.clear_members(&uri).await.unwrap();
     assert!(store.list_members(&uri, 10, None).await.unwrap().is_empty());
 
-    // deletion flags and blocks re-creation and updates, and answers who
-    // was in the space, keeping no list of them
+    // deletion flags and blocks re-creation and updates, and answers the
+    // members there were, keeping no list of them or of the writers
     store
         .put_member(&uri, "did:plc:m3", true, true)
         .await
@@ -824,11 +824,9 @@ async fn space_def_crud_and_members() {
         .await
         .unwrap();
     let deleted = store.delete_space(&uri).await.unwrap();
-    assert_eq!(deleted.members, vec!["did:plc:m3"]);
-    assert_eq!(deleted.writers, vec!["did:plc:w1"]);
+    assert_eq!(deleted, vec!["did:plc:m3"]);
     assert!(store.list_writers(&uri, 10, None).await.unwrap().is_empty());
-    let again = store.delete_space(&uri).await.unwrap();
-    assert!(again.members.is_empty() && again.writers.is_empty());
+    assert!(store.delete_space(&uri).await.unwrap().is_empty());
     for late in [
         store.put_member(&uri, "did:plc:m4", true, true).await,
         store
@@ -1025,7 +1023,7 @@ async fn writing_a_policy_migrates_an_older_store_first() {
 }
 
 #[tokio::test]
-async fn writers_notify_registrations_and_jti() {
+async fn writers_and_jti() {
     let (_dir, store) = store().await;
     let uri = space().uri();
 
@@ -1114,106 +1112,247 @@ async fn writers_notify_registrations_and_jti() {
     assert_eq!(after[1].hash.as_deref(), Some("ee"));
     assert_eq!(after[1].space_rev, filled.space_rev);
 
-    // repo + host notify registrations honor expiry and upsert
-    let subscriber = |endpoint: &str, service: Option<&str>| Subscriber {
-        endpoint: endpoint.to_string(),
-        service: service.map(str::to_string),
-    };
-    store
-        .register_repo_notify(
-            &uri,
-            &subscriber("https://a.example", None),
-            "2020-01-01T00:00:00.000Z",
-        )
-        .await
-        .unwrap();
-    store
-        .register_repo_notify(
-            &uri,
-            &subscriber("https://b.example", Some("did:web:b#atproto_space_syncer")),
-            "2999-01-01T00:00:00.000Z",
-        )
-        .await
-        .unwrap();
-    // Re-registering extends the expiry and updates the identity.
-    store
-        .register_repo_notify(
-            &uri,
-            &subscriber("https://a.example", Some("did:web:a#atproto_space_syncer")),
-            "2999-01-01T00:00:00.000Z",
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        store
-            .repo_notify_endpoints(&uri, &rsky_common::now())
-            .await
-            .unwrap(),
-        vec![
-            subscriber("https://a.example", Some("did:web:a#atproto_space_syncer")),
-            subscriber("https://b.example", Some("did:web:b#atproto_space_syncer")),
-        ]
-    );
-
-    store
-        .register_host_notify(
-            &uri,
-            &subscriber("https://sync.example", None),
-            "2999-01-01T00:00:00.000Z",
-        )
-        .await
-        .unwrap();
-    store
-        .register_host_notify(
-            &uri,
-            &subscriber("https://old.example", None),
-            "2020-01-01T00:00:00.000Z",
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        store
-            .host_notify_endpoints(&uri, &rsky_common::now())
-            .await
-            .unwrap(),
-        vec![subscriber("https://sync.example", None)]
-    );
-
-    // Clearing a space's registrations removes both kinds, expired ones
-    // included, and leaves another space's alone.
-    let other = SpaceId::new(AUTHORITY, SPACE_TYPE, "other").uri();
-    store
-        .register_host_notify(
-            &other,
-            &subscriber("https://sync.example", None),
-            "2999-01-01T00:00:00.000Z",
-        )
-        .await
-        .unwrap();
-    assert_eq!(store.clear_notify_registrations(&uri).await.unwrap(), 4);
-    let now = rsky_common::now();
-    assert!(store
-        .repo_notify_endpoints(&uri, &now)
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(store
-        .host_notify_endpoints(&uri, &now)
-        .await
-        .unwrap()
-        .is_empty());
-    assert_eq!(
-        store.host_notify_endpoints(&other, &now).await.unwrap(),
-        vec![subscriber("https://sync.example", None)]
-    );
-    assert_eq!(store.clear_notify_registrations(&uri).await.unwrap(), 0);
-
     // jti: single-use, expired entries purged
     assert!(store.consume_jti("n1", 2000, 1000).await.unwrap());
     assert!(!store.consume_jti("n1", 2000, 1000).await.unwrap());
     assert!(store.consume_jti("n2", 9000, 3000).await.unwrap());
     // n1 expired at 2000 and was purged by the now=3000 call
     assert!(store.consume_jti("n1", 9000, 3000).await.unwrap());
+}
+
+const FOREVER: &str = "2999-01-01T00:00:00.000Z";
+const LONG_AGO: &str = "2000-01-01T00:00:00.000Z";
+
+fn subscriber(n: i64) -> Subscriber {
+    Subscriber {
+        endpoint: format!("https://{n:03}.example"),
+        service: format!("did:web:{n:03}.example"),
+    }
+}
+
+/// The alpha's registrations last until they expire, are renewed by their
+/// endpoint, and go with the space.
+#[tokio::test]
+async fn subscribers_are_kept_until_they_expire_or_the_space_is_deleted() {
+    let (_dir, store) = store().await;
+    let (uri, other) = (space().uri(), "at://did:plc:auth/space/a.b.c/other");
+    let put =
+        |uri: &'static str, n, expires_at| store.put_subscriber(uri, subscriber(n), expires_at);
+    let uri: &'static str = uri.leak();
+    assert!(put(uri, 1, LONG_AGO).await.unwrap());
+    assert!(store.subscribers(uri).await.unwrap().is_empty());
+    assert!(put(uri, 2, FOREVER).await.unwrap());
+    assert!(put(uri, 1, FOREVER).await.unwrap());
+    assert!(put(other, 2, FOREVER).await.unwrap());
+    assert_eq!(
+        store.subscribers(uri).await.unwrap(),
+        [subscriber(1), subscriber(2)]
+    );
+
+    store.clear_subscribers(uri).await.unwrap();
+    assert!(store.subscribers(uri).await.unwrap().is_empty());
+    assert_eq!(store.subscribers(other).await.unwrap(), [subscriber(2)]);
+}
+
+/// A service cannot take over the endpoint another is registered at. A row
+/// from 1.15 may name no service: it is told nothing, and is taken over by
+/// the first service that registers at its endpoint.
+#[tokio::test]
+async fn a_subscriber_keeps_its_endpoint() {
+    let (_dir, store) = store().await;
+    let uri = space().uri();
+    let unnamed = uri.clone();
+    store
+        .db
+        .run(move |conn| {
+            conn.execute(
+                "INSERT INTO space_host_reg (space_uri, endpoint, expires_at) VALUES (?1, ?2, ?3)",
+                [&unnamed, &subscriber(1).endpoint, FOREVER],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(store.subscribers(&uri).await.unwrap().is_empty());
+    assert!(store
+        .put_subscriber(&uri, subscriber(1), FOREVER)
+        .await
+        .unwrap());
+
+    let intruder = Subscriber {
+        service: "did:web:other.example".to_string(),
+        ..subscriber(1)
+    };
+    assert!(!store.put_subscriber(&uri, intruder, FOREVER).await.unwrap());
+    assert_eq!(store.subscribers(&uri).await.unwrap(), [subscriber(1)]);
+}
+
+/// A space takes so many of the alpha's registrations. A renewal always fits,
+/// and one that expired makes room for another.
+#[tokio::test]
+async fn a_space_takes_so_many_subscribers() {
+    let (_dir, store) = store().await;
+    let uri = space().uri();
+    for n in 1..=MAX_SUBSCRIBERS {
+        assert!(store
+            .put_subscriber(&uri, subscriber(n), FOREVER)
+            .await
+            .unwrap());
+    }
+    let one_more = subscriber(MAX_SUBSCRIBERS + 1);
+    let put = |subscriber, expires_at| store.put_subscriber(&uri, subscriber, expires_at);
+    assert!(!put(one_more.clone(), FOREVER).await.unwrap());
+    assert!(put(subscriber(1), LONG_AGO).await.unwrap());
+    assert!(put(one_more.clone(), FOREVER).await.unwrap());
+    let subscribers = store.subscribers(&uri).await.unwrap();
+    assert_eq!(subscribers.len() as i64, MAX_SUBSCRIBERS);
+    assert!(!subscribers.contains(&subscriber(1)));
+    assert!(subscribers.contains(&one_more));
+}
+
+fn registration(token: &str, expires_at: &str, account: Option<&str>) -> NewSyncRegistration {
+    NewSyncRegistration {
+        endpoint: "https://syncer.example".to_string(),
+        token: token.to_string(),
+        expires_at: expires_at.to_string(),
+        jti: format!("jti-{token}"),
+        account: account.map(str::to_string),
+    }
+}
+
+/// Registers as many syncers as are asked for, until `expires_at`. Answers
+/// how many the space took.
+async fn register_many(
+    store: &SpaceStore,
+    prefix: &str,
+    count: i64,
+    expires_at: &str,
+    account: Option<&str>,
+) -> i64 {
+    let mut taken = 0;
+    for n in 0..count {
+        let new = registration(&format!("{prefix}{n:03}"), expires_at, account);
+        let registered = store.put_sync_registration(&space().uri(), new).await;
+        taken += i64::from(registered.unwrap());
+    }
+    taken
+}
+
+/// So many of the syncers registered for a space may be on one account's
+/// delegation, so many on none, and so many in all. A renewal always fits.
+#[tokio::test]
+async fn a_space_takes_so_many_syncers_of_each_account_and_in_all() {
+    let (_dir, store) = store().await;
+    let uri = space().uri();
+    let most = MAX_ACCOUNT_REGISTRATIONS;
+    let count = most + 1;
+    assert_eq!(
+        register_many(&store, "a", count, FOREVER, Some("did:plc:a")).await,
+        most
+    );
+    let renewal = registration("a000", FOREVER, Some("did:plc:a"));
+    assert!(store.put_sync_registration(&uri, renewal).await.unwrap());
+    assert_eq!(
+        register_many(&store, "b", count, FOREVER, Some("did:plc:b")).await,
+        most
+    );
+    let anonymous = MAX_ANONYMOUS_REGISTRATIONS;
+    assert_eq!(
+        register_many(&store, "n", anonymous + 1, FOREVER, None).await,
+        anonymous
+    );
+    let mut left = MAX_SYNC_REGISTRATIONS - anonymous - 2 * most;
+    for n in 0.. {
+        let account = format!("did:plc:{n}");
+        let taken = register_many(&store, &account, most, FOREVER, Some(&account)).await;
+        assert_eq!(taken, left.min(most));
+        left -= taken;
+        if taken < most {
+            break;
+        }
+    }
+    let registrations = store.sync_registrations(&uri).await.unwrap();
+    assert_eq!(registrations.len() as i64, MAX_SYNC_REGISTRATIONS);
+}
+
+/// A registration that lapsed is kept, to be told of its lapse or of the
+/// deletion, until another takes its place: the one that lapsed first goes
+/// first.
+#[tokio::test]
+async fn a_new_syncer_takes_the_place_of_the_one_that_lapsed_first() {
+    let (_dir, store) = store().await;
+    let uri = space().uri();
+    let account = Some("did:plc:a");
+    for n in 0..MAX_ACCOUNT_REGISTRATIONS {
+        let expires_at = format!("2000-01-{:02}T00:00:00.000Z", n + 1);
+        let new = registration(&format!("{n:02}"), &expires_at, account);
+        assert!(store.put_sync_registration(&uri, new).await.unwrap());
+    }
+    let tokens = || async {
+        let registrations = store.sync_registrations(&uri).await.unwrap();
+        let mut tokens: Vec<_> = registrations.into_iter().map(|r| r.token).collect();
+        tokens.sort();
+        tokens
+    };
+    let all = tokens().await;
+    assert_eq!(all.len() as i64, MAX_ACCOUNT_REGISTRATIONS);
+
+    let other = registration("other", FOREVER, Some("did:plc:b"));
+    assert!(store.put_sync_registration(&uri, other).await.unwrap());
+    assert_eq!(tokens().await, [all.clone(), vec!["other".into()]].concat());
+    let new = registration("new", FOREVER, account);
+    assert!(store.put_sync_registration(&uri, new).await.unwrap());
+    let left = [all[1..].to_vec(), vec!["new".into(), "other".into()]];
+    assert_eq!(tokens().await, left.concat());
+
+    // In all, the same.
+    register_many(&store, "n", MAX_SYNC_REGISTRATIONS, LONG_AGO, None).await;
+    let registrations = store.sync_registrations(&uri).await.unwrap();
+    let anonymous = registrations
+        .iter()
+        .filter(|registration| registration.token.starts_with('n') && registration.token != "new");
+    assert_eq!(anonymous.count() as i64, MAX_ANONYMOUS_REGISTRATIONS);
+}
+
+/// A lapse is claimed once, by whoever marks it first, and a renewal that
+/// lapses in its turn is claimed again.
+#[tokio::test]
+async fn a_lapse_is_claimed_once() {
+    let (_dir, store) = store().await;
+    let uri = space().uri();
+    let claim =
+        |lapsed_at| store.mark_expiry_notified(&uri, "https://syncer.example", "token", lapsed_at);
+    let put =
+        |expires_at| store.put_sync_registration(&uri, registration("token", expires_at, None));
+    assert!(put(LONG_AGO).await.unwrap());
+    assert!(claim(LONG_AGO).await.unwrap());
+    assert!(!claim(LONG_AGO).await.unwrap());
+    let later = "2001-01-01T00:00:00.000Z";
+    assert!(put(later).await.unwrap());
+    assert!(!claim(LONG_AGO).await.unwrap());
+    assert!(claim(later).await.unwrap());
+}
+
+/// No syncer can register for a space that was deleted: it would never be
+/// told.
+#[tokio::test]
+async fn a_deleted_space_takes_no_registrations() {
+    let (_dir, store) = store().await;
+    let uri = space().uri();
+    store.create_space_def(managed_def(&uri)).await.unwrap();
+    store.delete_space(&uri).await.unwrap();
+    let refused = [
+        store.put_subscriber(&uri, subscriber(1), FOREVER).await,
+        store
+            .put_sync_registration(&uri, registration("token", FOREVER, None))
+            .await,
+    ];
+    for refused in refused {
+        assert!(matches!(
+            refused.unwrap_err().downcast_ref::<SpaceStoreError>(),
+            Some(SpaceStoreError::SpaceDeleted(_))
+        ));
+    }
 }
 
 #[tokio::test]

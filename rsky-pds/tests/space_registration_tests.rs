@@ -13,7 +13,16 @@
 
 use rocket::http::{ContentType, Header, Status};
 use rocket::local::asynchronous::Client;
+use rsky_pds::actor_store::blobstore::BlobstoreFactory;
+use rsky_pds::actor_store::space::{
+    NewSyncRegistration, Subscriber, MAX_ACCOUNT_REGISTRATIONS, MAX_ANONYMOUS_REGISTRATIONS,
+    MAX_SUBSCRIBERS,
+};
+use rsky_pds::actor_store::{ActorStore, ActorStoreReader};
+use rsky_pds::write_notices::WriteNotices;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::Arc;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -28,6 +37,64 @@ const CONFIRM: &str = "/xrpc/com.atproto.space.confirmRegistration";
 
 fn space() -> String {
     format!("at:space/{DID}/{SPACE_TYPE}/main")
+}
+
+/// The space as the alpha names it, and as it is stored.
+fn alpha_space() -> String {
+    format!("at://{DID}/space/{SPACE_TYPE}/main")
+}
+
+const FOREVER: &str = "2999-01-01T00:00:00.000Z";
+const LONG_AGO: &str = "2000-01-01T00:00:00.000Z";
+
+/// The space authority's store.
+async fn authority(client: &Client) -> ActorStoreReader {
+    let blobstore = client.rocket().state::<BlobstoreFactory>().unwrap();
+    let stores = client.rocket().state::<ActorStore>().unwrap();
+    stores
+        .read(DID.to_string(), blobstore.blobstore(DID.to_string()))
+        .await
+        .unwrap()
+}
+
+/// Register `endpoint` and `token` for the space in the authority's store,
+/// active until `expires_at`, on the delegation of `account`.
+async fn put_registration(
+    client: &Client,
+    endpoint: &str,
+    token: &str,
+    expires_at: &str,
+    account: Option<&str>,
+) {
+    let new = NewSyncRegistration {
+        endpoint: endpoint.to_string(),
+        token: token.to_string(),
+        expires_at: expires_at.to_string(),
+        jti: "jti".to_string(),
+        account: account.map(str::to_string),
+    };
+    let store = authority(client).await.space;
+    let registered = store.put_sync_registration(&alpha_space(), new).await;
+    assert!(registered.unwrap());
+}
+
+/// Register a syncer for the space as the alpha's registerNotify does.
+async fn put_subscriber(client: &Client, endpoint: &str, service: &str) {
+    let subscriber = Subscriber {
+        endpoint: endpoint.to_string(),
+        service: service.to_string(),
+    };
+    let store = authority(client).await.space;
+    let put = store
+        .put_subscriber(&alpha_space(), subscriber, FOREVER)
+        .await;
+    assert!(put.unwrap());
+}
+
+/// Wait for the notices under way.
+async fn notices_sent(client: &Client) {
+    let notices = client.rocket().state::<WriteNotices>().unwrap();
+    notices.syncers.first_attempts_made().await;
 }
 
 fn credential_key() -> String {
@@ -80,13 +147,25 @@ async fn setup() -> (tempfile::TempDir, Client) {
 }
 
 async fn authorize(client: &Client, notify: Value) -> (Status, Value) {
+    authorize_on(client, notify, None).await
+}
+
+/// Authorize syncing the space on a delegation token.
+async fn authorize_on(
+    client: &Client,
+    notify: Value,
+    delegation_token: Option<String>,
+) -> (Status, Value) {
+    let body = json!({
+        "space": space(),
+        "credentialKey": credential_key(),
+        "delegationToken": delegation_token,
+        "notify": notify
+    });
     let response = client
         .post(AUTHORIZE)
         .header(ContentType::JSON)
-        .body(
-            json!({"space": space(), "credentialKey": credential_key(), "notify": notify})
-                .to_string(),
-        )
+        .body(body.to_string())
         .dispatch()
         .await;
     let status = response.status();
@@ -292,32 +371,7 @@ async fn registered_syncers_are_told_of_updates_and_of_their_lapse() {
 
     // The registration lapses: the next update is a registrationExpired,
     // once; the one after, nothing.
-    let store = client
-        .rocket()
-        .state::<rsky_pds::actor_store::ActorStore>()
-        .unwrap()
-        .read(
-            DID.to_string(),
-            client
-                .rocket()
-                .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
-                .unwrap()
-                .blobstore(DID.to_string()),
-        )
-        .await
-        .unwrap();
-    let alpha = format!("at://{DID}/space/{SPACE_TYPE}/main");
-    store
-        .space
-        .put_sync_registration(
-            &alpha,
-            &server.uri(),
-            "token-one",
-            "2000-01-01T00:00:00.000Z",
-            "jti-lapsed",
-        )
-        .await
-        .unwrap();
+    put_registration(&client, &server.uri(), "token-one", LONG_AGO, None).await;
     create_post(&client, &token, "3kthird").await;
     let updates = space_updates(&server, 3).await;
     assert_eq!(updates.len(), 3, "{updates:?}");
@@ -327,8 +381,8 @@ async fn registered_syncers_are_told_of_updates_and_of_their_lapse() {
     );
     assert!(updates[2]["update"]["spaceRev"].is_string(), "{updates:?}");
     create_post(&client, &token, "3kfourth").await;
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert_eq!(space_updates(&server, 4).await.len(), 3);
+    notices_sent(&client).await;
+    assert_eq!(space_updates(&server, 3).await.len(), 3);
 
     // The space's deletion reaches it, lapsed as it is.
     let response = client
@@ -466,15 +520,13 @@ async fn write_notices(server: &MockServer, count: usize) -> Vec<Value> {
     received().await
 }
 
-/// A host-level subscriber (the alpha's space-level registerNotify) is
-/// forwarded each advance of the writer set with notifyWrite, carrying the
-/// space's sequence: for a write on this host, and for a write notice
-/// (notifyRepoUpdate) another host sent.
+/// A syncer registered with the alpha's registerNotify is forwarded each
+/// advance of the writer set with notifyWrite, carrying the space's sequence:
+/// for a write on this host, and for a write notice (notifyRepoUpdate) another
+/// host sent.
 #[tokio::test]
-async fn host_subscribers_are_forwarded_write_notices_with_the_space_sequence() {
+async fn subscribers_are_forwarded_write_notices_with_the_space_sequence() {
     use rsky_common::tid::TID;
-    use rsky_pds::actor_store::space::Subscriber;
-    use rsky_pds::actor_store::ActorStore;
     let (_dir, client, token) = setup_with_token().await;
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -482,28 +534,7 @@ async fn host_subscribers_are_forwarded_write_notices_with_the_space_sequence() 
         .respond_with(ResponseTemplate::new(200))
         .mount(&server)
         .await;
-    let actor_store = client.rocket().state::<ActorStore>().unwrap();
-    let blobstore = client
-        .rocket()
-        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
-        .unwrap();
-    let authority = actor_store
-        .read(DID.to_string(), blobstore.blobstore(DID.to_string()))
-        .await
-        .unwrap();
-    let alpha = format!("at://{DID}/space/{SPACE_TYPE}/main");
-    authority
-        .space
-        .register_host_notify(
-            &alpha,
-            &Subscriber {
-                endpoint: server.uri(),
-                service: None,
-            },
-            "2999-01-01T00:00:00.000Z",
-        )
-        .await
-        .unwrap();
+    put_subscriber(&client, &server.uri(), SYNCER).await;
 
     create_post(&client, &token, "3kforwarded").await;
     let notices = write_notices(&server, 1).await;
@@ -512,7 +543,8 @@ async fn host_subscribers_are_forwarded_write_notices_with_the_space_sequence() 
     assert!(notices[0]["spaceRev"].is_string(), "{notices:?}");
 
     // A notice of a later rev, as the account's own host would send it.
-    let keypair = actor_store.keypair(DID).await.unwrap();
+    let stores = client.rocket().state::<ActorStore>().unwrap();
+    let keypair = stores.keypair(DID).await.unwrap();
     let rev = TID::from_time(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -554,114 +586,13 @@ async fn host_subscribers_are_forwarded_write_notices_with_the_space_sequence() 
     assert_eq!(notices[1]["prevSpaceRev"], notices[0]["spaceRev"]);
 }
 
-/// The requests `server` received at `path`, once `count` have arrived or
-/// five seconds have passed.
-async fn requests_at(server: &MockServer, at: &str, count: usize) -> Vec<Value> {
-    let received = || async {
-        server
-            .received_requests()
-            .await
-            .unwrap_or_default()
-            .iter()
-            .filter(|request| request.url.path() == at)
-            .map(|request| serde_json::from_slice(&request.body).unwrap_or(Value::Null))
-            .collect::<Vec<Value>>()
-    };
-    for _ in 0..50 {
-        let requests = received().await;
-        if requests.len() >= count {
-            return requests;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    received().await
-}
-
-/// A write's notice to a space host goes as the 0016 beta's
-/// notifyRepoUpdate, naming the space `at:space/`; a host that does not
-/// serve it (404) is sent the alpha's notifyWrite, naming the space `at://`.
-/// A host that refuses the notice outright (400) is not retried.
-#[tokio::test]
-async fn write_notices_fall_back_to_the_alpha_and_stop_on_a_refusal() {
-    use rsky_pds::actor_store::space::Subscriber;
-    use rsky_pds::actor_store::ActorStore;
-    const REPO_UPDATE: &str = "/xrpc/com.atproto.space.notifyRepoUpdate";
-    let (_dir, client, token) = setup_with_token().await;
-    let alpha_host = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path(REPO_UPDATE))
-        .respond_with(ResponseTemplate::new(404))
-        .mount(&alpha_host)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(NOTIFY_WRITE))
-        .respond_with(ResponseTemplate::new(200))
-        .mount(&alpha_host)
-        .await;
-    let refusing_host = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(400))
-        .mount(&refusing_host)
-        .await;
-    let actor_store = client.rocket().state::<ActorStore>().unwrap();
-    let blobstore = client
-        .rocket()
-        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
-        .unwrap();
-    let writer = actor_store
-        .read(DID.to_string(), blobstore.blobstore(DID.to_string()))
-        .await
-        .unwrap();
-    let alpha = format!("at://{DID}/space/{SPACE_TYPE}/main");
-    for host in [&alpha_host, &refusing_host] {
-        writer
-            .space
-            .register_repo_notify(
-                &alpha,
-                &Subscriber {
-                    endpoint: host.uri(),
-                    service: None,
-                },
-                "2999-01-01T00:00:00.000Z",
-            )
-            .await
-            .unwrap();
-    }
-
-    create_post(&client, &token, "3knotice").await;
-    let beta = requests_at(&alpha_host, REPO_UPDATE, 1).await;
-    assert_eq!(beta.len(), 1);
-    assert_eq!(beta[0]["space"], space());
-    let fallback = requests_at(&alpha_host, NOTIFY_WRITE, 1).await;
-    assert_eq!(fallback.len(), 1);
-    assert_eq!(fallback[0]["space"], alpha.as_str());
-    assert_eq!(fallback[0]["repo"], DID);
-
-    let refused = requests_at(&refusing_host, REPO_UPDATE, 1).await;
-    assert_eq!(refused.len(), 1);
-    // Give the notice task the moment it takes to settle, then check it
-    // neither retried nor fell back.
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let received = refusing_host.received_requests().await.unwrap_or_default();
-    assert_eq!(received.len(), 1, "{received:?}");
-}
-
 /// The registrations the authority's store holds for the space, as
 /// `(endpoint, token)`.
 async fn registrations(client: &Client) -> Vec<(String, String)> {
-    use rsky_pds::actor_store::ActorStore;
-    let actor_store = client.rocket().state::<ActorStore>().unwrap();
-    let blobstore = client
-        .rocket()
-        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
-        .unwrap();
-    let authority = actor_store
-        .read(DID.to_string(), blobstore.blobstore(DID.to_string()))
+    authority(client)
         .await
-        .unwrap();
-    authority
         .space
-        .sync_registrations(&format!("at://{DID}/space/{SPACE_TYPE}/main"))
+        .sync_registrations(&alpha_space())
         .await
         .unwrap()
         .into_iter()
@@ -676,7 +607,6 @@ async fn registrations(client: &Client) -> Vec<(String, String)> {
 /// leaves it.
 #[tokio::test]
 async fn a_revoked_or_denied_registration_is_dropped() {
-    use rsky_pds::actor_store::ActorStore;
     let (_dir, client, token) = setup_with_token().await;
     let server = syncer(true).await;
     let kept = json!({"endpoint": server.uri(), "token": "kept"});
@@ -748,36 +678,6 @@ async fn a_revoked_or_denied_registration_is_dropped() {
     assert_eq!(registrations(&client).await, vec![]);
 }
 
-/// Register `endpoint` for the space directly in the authority's store,
-/// active until `expires_at`.
-async fn put_registration(client: &Client, endpoint: &str, token: &str, expires_at: &str) {
-    let store = client
-        .rocket()
-        .state::<rsky_pds::actor_store::ActorStore>()
-        .unwrap()
-        .read(
-            DID.to_string(),
-            client
-                .rocket()
-                .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
-                .unwrap()
-                .blobstore(DID.to_string()),
-        )
-        .await
-        .unwrap();
-    store
-        .space
-        .put_sync_registration(
-            &format!("at://{DID}/space/{SPACE_TYPE}/main"),
-            endpoint,
-            token,
-            expires_at,
-            "jti",
-        )
-        .await
-        .unwrap();
-}
-
 async fn delete_space(client: &Client, token: &str) -> Status {
     client
         .post("/xrpc/com.atproto.space.deleteSpace")
@@ -793,25 +693,11 @@ async fn delete_space(client: &Client, token: &str) -> Status {
 /// notices were kept is finished by repeating it.
 #[tokio::test]
 async fn repeating_an_interrupted_delete_tells_the_syncers_it_did_not() {
-    use rsky_pds::actor_store::ActorStore;
     let (_dir, client, token) = setup_with_token().await;
     let server = syncer(true).await;
-    put_registration(&client, &server.uri(), "owed", "2999-01-01T00:00:00.000Z").await;
-    let blobstore = client
-        .rocket()
-        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
-        .unwrap();
-    client
-        .rocket()
-        .state::<ActorStore>()
-        .unwrap()
-        .read(DID.to_string(), blobstore.blobstore(DID.to_string()))
-        .await
-        .unwrap()
-        .space
-        .delete_space(&format!("at://{DID}/space/{SPACE_TYPE}/main"))
-        .await
-        .unwrap();
+    put_registration(&client, &server.uri(), "owed", FOREVER, None).await;
+    let store = authority(&client).await.space;
+    store.delete_space(&alpha_space()).await.unwrap();
     assert!(space_updates(&server, 0).await.is_empty());
 
     assert_eq!(delete_space(&client, &token).await, Status::Ok);
@@ -832,7 +718,6 @@ const REMOTE_WRITER: &str = "did:plc:remotewriteraaaaaaaaaaaa";
 /// document names a server that would see any notice.
 #[tokio::test]
 async fn deleting_a_space_does_not_notify_its_writers_hosts() {
-    use rsky_pds::actor_store::ActorStore;
     let (_dir, client, token) = setup_with_token().await;
     let writer_host = MockServer::start().await;
     Mock::given(method("POST"))
@@ -840,44 +725,253 @@ async fn deleting_a_space_does_not_notify_its_writers_hosts() {
         .mount(&writer_host)
         .await;
     common::set_pds_endpoint(REMOTE_WRITER, &writer_host.uri());
-    let actor_store = client.rocket().state::<ActorStore>().unwrap();
-    let blobstore = client
-        .rocket()
-        .state::<rsky_pds::actor_store::blobstore::BlobstoreFactory>()
-        .unwrap();
-    let authority = actor_store
-        .read(DID.to_string(), blobstore.blobstore(DID.to_string()))
+    authority(&client)
         .await
-        .unwrap();
-    authority
         .space
-        .upsert_writer(
-            &format!("at://{DID}/space/{SPACE_TYPE}/main"),
-            REMOTE_WRITER,
-            "3kremoterev",
-            None,
-        )
+        .upsert_writer(&alpha_space(), REMOTE_WRITER, "3kremoterev", None)
         .await
         .unwrap();
 
-    let response = client
-        .post("/xrpc/com.atproto.space.deleteSpace")
-        .header(ContentType::JSON)
-        .header(Header::new("Authorization", format!("Bearer {token}")))
-        .body(json!({"space": space()}).to_string())
-        .dispatch()
-        .await;
-    assert_eq!(response.status(), Status::Ok);
-    actor_store.background_queue.process_all().await;
-
-    let notices = requests_at(
-        &writer_host,
-        "/xrpc/com.atproto.space.notifySpaceDeleted",
-        1,
-    )
-    .await;
+    assert_eq!(delete_space(&client, &token).await, Status::Ok);
+    notices_sent(&client).await;
+    let notices = writer_host.received_requests().await.unwrap();
     assert!(
         notices.is_empty(),
         "the writer's host was notified: {notices:?}"
     );
+}
+
+/// A space takes so many syncers on each account's delegation, and so many on
+/// none. One more is refused the registration it asks for, and not the
+/// credential it would get without one; a renewal always fits.
+#[tokio::test]
+async fn a_space_takes_so_many_registrations() {
+    let (_dir, client, token) = setup_with_token().await;
+    let server = syncer(true).await;
+    let notify = |token: &str| json!({"endpoint": server.uri(), "token": token});
+    let delegation_token = || async {
+        let path = "/xrpc/com.atproto.space.getDelegationToken";
+        let space = urlencoding::encode(&space()).to_string();
+        let request = client.get(format!("{path}?space={space}"));
+        let session = Header::new("Authorization", format!("Bearer {token}"));
+        let response = request.header(session).dispatch().await;
+        let body: Value = response.into_json().await.unwrap();
+        body["token"].as_str().unwrap().to_string()
+    };
+    for (most, account) in [
+        (MAX_ANONYMOUS_REGISTRATIONS, None),
+        (MAX_ACCOUNT_REGISTRATIONS, Some(DID)),
+    ] {
+        let named = |n| format!("{}-{n}", account.unwrap_or("anonymous"));
+        for n in 0..most {
+            put_registration(&client, &server.uri(), &named(n), FOREVER, account).await;
+        }
+        for (token, taken) in [(named(0), true), (named(most), false)] {
+            let delegation = match account {
+                Some(_) => Some(delegation_token().await),
+                None => None,
+            };
+            let (status, body) = authorize_on(&client, notify(&token), delegation).await;
+            if taken {
+                assert_eq!(status, Status::Ok, "{token}: {body}");
+            } else {
+                assert_eq!(status, Status::BadRequest, "{token}: {body}");
+                assert_eq!(body["error"], "RegistrationNotConfirmed", "{body}");
+            }
+        }
+    }
+    let (status, body) = authorize(&client, Value::Null).await;
+    assert_eq!(status, Status::Ok, "{body}");
+}
+
+const SYNCER: &str = "did:web:syncer.example";
+
+/// Have `did`'s document name `endpoint` as its service `fragment`.
+async fn publish_service(client: &Client, did: &str, fragment: &str, endpoint: &str) {
+    use rsky_identity::types::{DidDocument, Service};
+    let service = Service {
+        id: format!("{did}#{fragment}"),
+        r#type: "AtprotoSpaceSyncer".to_string(),
+        service_endpoint: endpoint.to_string(),
+    };
+    let doc = DidDocument {
+        context: None,
+        id: did.to_string(),
+        also_known_as: None,
+        verification_method: None,
+        service: Some(vec![service]),
+    };
+    let resolver = client
+        .rocket()
+        .state::<rsky_pds::SharedIdResolver>()
+        .unwrap();
+    let resolver = resolver.id_resolver.read().await;
+    let cache = resolver.did.cache.as_ref().expect("a DID cache");
+    cache.cache_did(did.to_string(), doc).await.unwrap();
+}
+
+async fn credential(client: &Client) -> String {
+    let (status, body) = authorize(client, Value::Null).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    body["credential"].as_str().unwrap().to_string()
+}
+
+/// Register for the space with the alpha's method, with `credential`.
+async fn register_notify(client: &Client, credential: &str, body: Value) -> (Status, Value) {
+    let key = p256::ecdsa::SigningKey::from_slice(&[0x51; 32]).unwrap();
+    let signed = rsky_space::http_signature::sign_credential_use(credential, DID, &key);
+    let response = client
+        .post("/xrpc/com.atproto.space.registerNotify")
+        .header(ContentType::JSON)
+        .header(Header::new("authorization", signed.authorization))
+        .header(Header::new("atproto-space-audience", signed.audience))
+        .header(Header::new("signature-input", signed.signature_input))
+        .header(Header::new("signature", signed.signature))
+        .body(body.to_string())
+        .dispatch()
+        .await;
+    let status = response.status();
+    (status, response.into_json().await.unwrap_or(Value::Null))
+}
+
+async fn subscribers(client: &Client) -> Vec<Subscriber> {
+    let store = authority(client).await.space;
+    store.subscribers(&alpha_space()).await.unwrap()
+}
+
+/// A registration made with the alpha's method ends with the credential it was
+/// made with. The syncer is called where its service says, whatever endpoint
+/// it names beside it.
+#[tokio::test]
+async fn the_alphas_registration_lasts_as_long_as_its_credential() {
+    let (_dir, client, token) = setup_with_token().await;
+    let server = syncer(true).await;
+    publish_service(&client, SYNCER, "atproto_space_syncer", &server.uri()).await;
+    let credential = credential(&client).await;
+    let expires = rsky_space::credential::decode(&credential)
+        .unwrap()
+        .claims
+        .exp;
+    let body = json!({
+        "space": space(),
+        "service": SYNCER,
+        "endpoint": "https://elsewhere.example",
+    });
+    let (status, body) = register_notify(&client, &credential, body).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let expires_at = body["expiresAt"].as_str().unwrap();
+    let expires_at = chrono::DateTime::parse_from_rfc3339(expires_at).unwrap();
+    assert_eq!(expires_at.timestamp() as u64, expires);
+    let registered = Subscriber {
+        endpoint: server.uri(),
+        service: SYNCER.to_string(),
+    };
+    assert_eq!(subscribers(&client).await, [registered]);
+
+    create_post(&client, &token, "3ktold").await;
+    assert_eq!(write_notices(&server, 1).await.len(), 1);
+}
+
+/// A syncer may name any service of its document, and is told why it is
+/// refused when it names none that can be called.
+#[tokio::test]
+async fn a_syncer_the_alpha_cannot_call_is_refused() {
+    let (_dir, client) = setup().await;
+    let server = syncer(true).await;
+    publish_service(&client, SYNCER, "other", &server.uri()).await;
+    let unreachable = "did:web:unreachable.example";
+    publish_service(&client, unreachable, "ftp", "ftp://syncer.example").await;
+    let credential = credential(&client).await;
+    let service = format!("{SYNCER}#other");
+    for refused in [
+        json!({"endpoint": server.uri()}),
+        json!({"service": service, "repo": DID}),
+        json!({"service": server.uri()}),
+        json!({"service": format!("{SYNCER}#")}),
+        json!({"service": SYNCER}),
+        json!({"service": "did:web:localhost%3A1"}),
+        json!({"service": format!("{unreachable}#ftp")}),
+    ] {
+        let mut body = refused.clone();
+        body["space"] = json!(space());
+        let (status, body) = register_notify(&client, &credential, body).await;
+        assert_eq!(status, Status::BadRequest, "{refused}: {body}");
+        assert_eq!(body["error"], "InvalidRequest", "{refused}: {body}");
+    }
+    assert_eq!(subscribers(&client).await, []);
+
+    let body = json!({"space": space(), "service": service});
+    let (status, body) = register_notify(&client, &credential, body).await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    // Nor is one more than the space takes registered.
+    for n in 1..MAX_SUBSCRIBERS {
+        put_subscriber(&client, &format!("https://{n}.example"), SYNCER).await;
+    }
+    let late = "did:web:late.example";
+    publish_service(
+        &client,
+        late,
+        "atproto_space_syncer",
+        "https://late.example",
+    )
+    .await;
+    let body = json!({"space": space(), "service": late});
+    let (status, body) = register_notify(&client, &credential, body).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+}
+
+/// Answers as the test last had it answer.
+struct Answers(Arc<AtomicU16>);
+
+impl Respond for Answers {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        ResponseTemplate::new(self.0.load(Ordering::SeqCst))
+    }
+}
+
+/// A syncer that did not answer is left alone for a while, and told of the next
+/// update when it has registered since, by either method.
+#[tokio::test]
+async fn a_syncer_that_registers_again_is_told_of_the_next_update() {
+    let (_dir, client, token) = setup_with_token().await;
+    let status = Arc::new(AtomicU16::new(503));
+    let servers = [MockServer::start().await, MockServer::start().await];
+    for server in &servers {
+        Mock::given(path(CONFIRM))
+            .respond_with(Syncer { echo: true })
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(Answers(status.clone()))
+            .mount(server)
+            .await;
+    }
+    let [beta, alpha] = &servers;
+    publish_service(&client, SYNCER, "atproto_space_syncer", &alpha.uri()).await;
+    let register = || async {
+        let notify = json!({"endpoint": beta.uri(), "token": "token"});
+        let (status, body) = authorize(&client, notify).await;
+        assert_eq!(status, Status::Ok, "{body}");
+        let credential = body["credential"].as_str().unwrap();
+        let body = json!({"space": space(), "service": SYNCER});
+        let (status, body) = register_notify(&client, credential, body).await;
+        assert_eq!(status, Status::Ok, "{body}");
+    };
+    register().await;
+    create_post(&client, &token, "3kmissed").await;
+    notices_sent(&client).await;
+
+    status.store(200, Ordering::SeqCst);
+    register().await;
+    let told = create_post(&client, &token, "3ktold").await;
+    let rev = &told["commit"]["rev"];
+    notices_sent(&client).await;
+    assert_eq!(&last_request(beta).await["update"]["repoRev"], rev);
+    assert_eq!(&last_request(alpha).await["repoRev"], rev);
+}
+
+async fn last_request(server: &MockServer) -> Value {
+    let requests = server.received_requests().await.unwrap();
+    serde_json::from_slice(&requests.last().unwrap().body).unwrap()
 }

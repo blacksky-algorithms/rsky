@@ -308,6 +308,7 @@ pub struct SpaceCredentialAuth {
     pub space_uri: String,
     pub authority: String,
     pub jti: String,
+    pub exp: u64,
 }
 
 /// The credential in a request's `Authorization`, when it is presented under
@@ -476,6 +477,7 @@ async fn verify_space_credential_token(
         space_uri,
         authority,
         jti,
+        exp: decoded.claims.exp,
     })
 }
 

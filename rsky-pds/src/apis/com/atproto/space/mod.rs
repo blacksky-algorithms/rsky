@@ -5,19 +5,19 @@ use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::commit::{sign_commit, to_lexicon};
 use crate::actor_store::space::{
-    legacy_blob_in_record, oplog_window, SpaceCommitResult, SpaceStoreError, SpaceWrite, Subscriber,
+    legacy_blob_in_record, oplog_window, SpaceCommitResult, SpaceStoreError, SpaceWrite,
 };
 use crate::actor_store::{ActorStore, ActorStoreReader};
 use crate::apis::com::atproto::repo::assert_repo_availability;
 use crate::apis::ApiError;
-use crate::space_auth::{mint_space_service_token, session_permits, NOTIFY_SPACE_DELETED_LXM};
+use crate::space_auth::session_permits;
 use crate::space_scope::{ManageOp, SpaceRequest};
 use crate::write_notices::WriteNotices;
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use rocket::State;
 use rsky_lexicon::com::atproto::space::CommitMeta;
 use rsky_space::space_id::SpaceId;
-use secp256k1::Keypair;
 
 pub mod apply_writes;
 pub mod authorize_space_sync;
@@ -52,17 +52,15 @@ pub mod publish;
 pub mod put_record;
 pub mod register_notify;
 pub mod remove_writer;
-pub mod unregister_notify;
 pub mod update_space;
 
-/// How long a notify registration (explicit or auto) stays live.
-pub const NOTIFY_REGISTRATION_TTL_SECS: i64 = 7 * 24 * 3600;
-
-pub fn notify_expiry() -> chrono::DateTime<chrono::Utc> {
-    chrono::Utc::now() + chrono::Duration::seconds(NOTIFY_REGISTRATION_TTL_SECS)
+/// When a registration made with a credential that expires at `exp` ends:
+/// with it.
+pub fn credential_expiry(exp: u64) -> Result<DateTime<Utc>, ApiError> {
+    DateTime::from_timestamp(exp as i64, 0).ok_or(ApiError::RuntimeError)
 }
 
-pub fn format_expiry(expiry: &chrono::DateTime<chrono::Utc>) -> String {
+pub fn format_expiry(expiry: &DateTime<Utc>) -> String {
     expiry.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
@@ -341,85 +339,6 @@ pub fn syncer_notice_body(
     let mut body = serde_json::to_value(notice).expect("NotifyWriteInput serializes");
     body["rev"] = serde_json::Value::String(notice.rev.clone());
     body
-}
-
-/// POST a signed, method-bound notification to each subscriber, best-effort.
-///
-/// Each delivery is addressed to the subscriber that registered
-/// (proposals#100), which is what lets the receiver verify the call was meant
-/// for it. `fallback_aud` covers subscribers registered before the amendment,
-/// which named an endpoint and no identity.
-pub async fn deliver_notifications(
-    keypair: &Keypair,
-    iss: &str,
-    fallback_aud: &str,
-    lxm: &str,
-    subscribers: &[Subscriber],
-    body: &serde_json::Value,
-) {
-    let client = crate::outbound::client()
-        .builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .expect("reqwest client");
-    for subscriber in subscribers {
-        let aud = subscriber.service.as_deref().unwrap_or(fallback_aud);
-        let token = match mint_space_service_token(keypair, iss, aud, lxm) {
-            Ok(token) => token,
-            Err(error) => {
-                tracing::warn!(%error, "failed to mint notification token");
-                return;
-            }
-        };
-        let url = format!("{}/xrpc/{lxm}", subscriber.endpoint.trim_end_matches('/'));
-        let url = match crate::outbound::client().checked(&url) {
-            Ok(url) => url,
-            Err(refused) => {
-                tracing::warn!(%refused, "notification endpoint refused");
-                continue;
-            }
-        };
-        match client
-            .post(url.clone())
-            .bearer_auth(token)
-            .json(body)
-            .send()
-            .await
-        {
-            Ok(response) if response.status().is_success() => {
-                tracing::debug!(%url, "notification delivered");
-            }
-            Ok(response) => {
-                tracing::debug!(%url, status = %response.status(), "notification rejected");
-            }
-            Err(error) => {
-                tracing::debug!(%url, %error, "notification delivery failed");
-            }
-        }
-    }
-}
-
-/// Queue best-effort notifySpaceDeleted deliveries (spec §Space deletion).
-pub fn queue_space_deleted_notifications(
-    actor_store: &State<ActorStore>,
-    keypair: Keypair,
-    authority: String,
-    space_uri: String,
-    endpoints: Vec<Subscriber>,
-) {
-    actor_store.background_queue.add(async move {
-        let body = serde_json::json!({ "space": space_uri });
-        deliver_notifications(
-            &keypair,
-            &authority,
-            &authority,
-            NOTIFY_SPACE_DELETED_LXM,
-            &endpoints,
-            &body,
-        )
-        .await;
-        Ok(())
-    });
 }
 
 /// Basic rkey/skey syntax check (charset shared with public record keys).

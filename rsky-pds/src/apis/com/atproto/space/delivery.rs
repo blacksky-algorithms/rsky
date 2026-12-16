@@ -7,18 +7,22 @@
 //! the network error, so it is tested without a network.
 
 use crate::actor_store::local_table_exists;
+use crate::background::BackgroundQueue;
 use crate::db::sqlite::Db;
+use crate::metrics;
 use crate::space_auth::mint_space_service_token;
 use crate::write_notices::WriteNotice;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use futures::stream::{self, TryStreamExt};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use rsky_lexicon::com::atproto::space::NotifyWriteInput;
 use secp256k1::Keypair;
+use serde::Serialize;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 /// How long a notice that is owed reliably is retried for.
 pub const RETENTION: Duration = Duration::from_secs(72 * 3600);
@@ -34,6 +38,13 @@ pub const FIRST_ATTEMPT: Duration = Duration::from_secs(60);
 pub const PASS_INTERVAL: Duration = Duration::from_secs(5);
 /// How many notices are attempted at once.
 pub const CONCURRENCY: usize = 16;
+/// How long a server has to answer.
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// How many of the notices sent once are on their way at a time.
+const MAX_SENDS: usize = 256;
+/// How many of one account's may be, or wait to be, before its next are not
+/// sent.
+const MAX_UNDER_WAY: usize = 1024;
 
 /// Why an attempt did not deliver a notice.
 #[derive(Debug, PartialEq, Eq)]
@@ -88,12 +99,13 @@ impl Resting {
         request: impl Future<Output = Result<T, String>>,
     ) -> Result<T, Undelivered> {
         let server = server.to_string();
-        if self.at(now).contains(&server) {
+        let resting = |rest: &Rest| rest.until > now;
+        if self.rests().get(&server).is_some_and(resting) {
             return Err(Undelivered::Resting { server });
         }
         match request.await {
             Ok(answer) => {
-                self.rests().remove(&server);
+                self.wake(&server);
                 Ok(answer)
             }
             Err(reason) => {
@@ -109,6 +121,11 @@ impl Resting {
                 Err(Undelivered::Unanswered { server, reason })
             }
         }
+    }
+
+    /// Leave `server` alone no longer: it has just been heard from.
+    pub fn wake(&self, server: &str) {
+        self.rests().remove(server);
     }
 
     /// The servers to leave alone at `now`.
@@ -128,6 +145,91 @@ impl Resting {
 
     fn rests(&self) -> MutexGuard<'_, HashMap<String, Rest>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Sends notices once each, in the background. Servers that are slow to
+/// answer take up no more than one account's share.
+#[derive(Clone)]
+pub struct BestEffort {
+    batches: BackgroundQueue,
+    slots: Arc<Semaphore>,
+    /// How many notices are on their way, or wait for a slot, by the account
+    /// they are of.
+    under_way: Arc<Mutex<HashMap<String, usize>>>,
+    resting: Arc<Resting>,
+}
+
+impl BestEffort {
+    pub fn new(resting: Arc<Resting>) -> Self {
+        BestEffort {
+            batches: BackgroundQueue::new(Semaphore::MAX_PERMITS),
+            slots: Arc::new(Semaphore::new(MAX_SENDS)),
+            under_way: Arc::default(),
+            resting,
+        }
+    }
+
+    /// Make `requests`, each of the server named with it, for `account`. One
+    /// of a server that did not answer a short while ago is not made, and
+    /// none is when too many of the account's are still under way.
+    pub fn send<F>(&self, account: &str, requests: Vec<(String, F)>)
+    where
+        F: Future<Output = Result<u16, String>> + Send + 'static,
+    {
+        let (account, count) = (account.to_string(), requests.len());
+        if count == 0 {
+            return;
+        }
+        {
+            let mut under_way = self.under_way();
+            let of_account = under_way.entry(account.clone()).or_default();
+            if *of_account >= MAX_UNDER_WAY {
+                tracing::warn!(%account, count, "space notices not sent: too many under way");
+                (0..count).for_each(|_| metrics::record_space_syncer_notice("missed"));
+                return;
+            }
+            *of_account += count;
+        }
+        let sender = self.clone();
+        self.batches.add(async move {
+            stream::iter(requests)
+                .for_each_concurrent(CONCURRENCY, |(server, request)| {
+                    sender.make(server, request)
+                })
+                .await;
+            let mut under_way = sender.under_way();
+            let left = under_way.remove(&account).unwrap_or_default() - count;
+            if left > 0 {
+                under_way.insert(account, left);
+            }
+            Ok(())
+        });
+    }
+
+    /// Wait for the notices under way.
+    pub async fn sent(&self) {
+        self.batches.process_all().await;
+    }
+
+    async fn make(&self, server: String, request: impl Future<Output = Result<u16, String>>) {
+        let _slot = self.slots.acquire().await.expect("never closed");
+        let answered = async { answer(request.await?) };
+        let outcome = match self.resting.ask(&server, Utc::now(), answered).await {
+            Ok(200..=299) => "told",
+            Err(Undelivered::Resting { .. }) => "missed",
+            answer => {
+                tracing::warn!(%server, ?answer, "space notice not delivered");
+                "missed"
+            }
+        };
+        metrics::record_space_syncer_notice(outcome);
+    }
+
+    fn under_way(&self) -> MutexGuard<'_, HashMap<String, usize>> {
+        self.under_way
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -186,52 +288,10 @@ where
     });
 }
 
-/// How a delivery ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Delivery {
-    /// A 2xx answer.
-    Delivered,
-    /// An answer not worth retrying: the status.
-    Refused(u16),
-    /// Transient failures until the attempts ran out.
-    GaveUp,
-}
-
-/// Exponential backoff: `first`, then doubling, for at most `attempts` tries.
-#[derive(Debug, Clone, Copy)]
-pub struct Backoff {
-    pub first: Duration,
-    pub max_delay: Duration,
-    pub attempts: u32,
-}
-
 /// Whether a status is worth retrying: a timeout, too early, too many
 /// requests, or a server error.
 pub fn is_transient(status: u16) -> bool {
     matches!(status, 408 | 425 | 429) || (500..=599).contains(&status)
-}
-
-/// Make attempts until one is delivered or refused, or the attempts run out.
-/// `attempt` is given the attempt's number from 0 and answers the status, or
-/// a network error.
-pub async fn with_retries<F, Fut>(backoff: &Backoff, mut attempt: F) -> Delivery
-where
-    F: FnMut(u32) -> Fut,
-    Fut: Future<Output = Result<u16, String>>,
-{
-    let mut delay = backoff.first;
-    for n in 0..backoff.attempts {
-        match attempt(n).await {
-            Ok(status) if (200..300).contains(&status) => return Delivery::Delivered,
-            Ok(status) if !is_transient(status) => return Delivery::Refused(status),
-            Ok(_) | Err(_) => {}
-        }
-        if n + 1 < backoff.attempts {
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(backoff.max_delay);
-        }
-    }
-    Delivery::GaveUp
 }
 
 /// One attempt at a write notice: the 0016 beta's `notifyRepoUpdate`, then the
@@ -254,24 +314,14 @@ pub const NOTIFY_REPO_UPDATE: &str = "com.atproto.space.notifyRepoUpdate";
 /// The alpha's, for a space host that does not serve the beta's.
 pub const NOTIFY_WRITE: &str = "com.atproto.space.notifyWrite";
 
-/// The production backoff: from a second, doubling to five minutes between
-/// tries, twelve tries in all (about half an hour).
-pub const WRITE_NOTICE_BACKOFF: Backoff = Backoff {
-    first: Duration::from_secs(1),
-    max_delay: Duration::from_secs(300),
-    attempts: 12,
-};
-
-/// Send `notice` to the space host, or the subscriber, at `endpoint`: issued
-/// by the writer, and addressed to `aud`. Answers the status, or why there was
-/// no answer.
+/// Send `notice` to the space host at `endpoint`: issued by the writer, and
+/// addressed to `aud`. Answers the status, or why there was no answer.
 pub async fn post_write_notice(
     keypair: &Keypair,
     notice: &WriteNotice,
     aud: &str,
     endpoint: &str,
 ) -> Result<u16, String> {
-    let client = crate::outbound::client();
     send_write_notice(|nsid| {
         // The beta's notice names the space at:space/; the alpha's the way
         // alpha hosts read it.
@@ -289,45 +339,41 @@ pub async fn post_write_notice(
         })
         .expect("NotifyWriteInput serializes");
         let token = mint_space_service_token(keypair, &notice.repo, aud, nsid);
-        let url = format!("{}/xrpc/{nsid}", endpoint.trim_end_matches('/'));
         async move {
             let token = token.map_err(|error| error.to_string())?;
-            let url = client.checked(&url).map_err(|error| error.to_string())?;
-            client
-                .transport()
-                .post(url)
-                .timeout(Duration::from_secs(10))
-                .bearer_auth(token)
-                .json(&body)
-                .send()
-                .await
-                .map(|response| response.status().as_u16())
-                .map_err(|error| error.to_string())
+            post(endpoint, nsid, Some(token), &body).await
         }
     })
     .await
 }
 
-/// [`post_write_notice`], retried as [`with_retries`] does, in a task of its
-/// own: retries can take half an hour, and must not hold a slot in the
-/// background queue. Not kept across a restart.
-pub fn spawn_write_notice(keypair: Keypair, notice: WriteNotice, aud: String, endpoint: String) {
-    tokio::spawn(async move {
-        let outcome = with_retries(&WRITE_NOTICE_BACKOFF, |_| {
-            post_write_notice(&keypair, &notice, &aud, &endpoint)
-        })
-        .await;
-        match outcome {
-            Delivery::Delivered => tracing::debug!(%endpoint, "write notice delivered"),
-            other => tracing::warn!(%endpoint, ?other, "write notice not delivered"),
-        }
-    });
+/// Call the method `nsid` of the server at `endpoint` with `body`. Answers the
+/// status, or why there was no answer.
+pub async fn post(
+    endpoint: &str,
+    nsid: &str,
+    token: Option<String>,
+    body: &impl Serialize,
+) -> Result<u16, String> {
+    let client = crate::outbound::client();
+    let url = format!("{}/xrpc/{nsid}", endpoint.trim_end_matches('/'));
+    let url = client.checked(&url).map_err(|error| error.to_string())?;
+    let mut request = client.transport().post(url).timeout(TIMEOUT).json(body);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    request
+        .send()
+        .await
+        .map(|response| response.status().as_u16())
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::task::yield_now;
 
     const HOST: &str = "https://host.test";
 
@@ -364,6 +410,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_server_heard_from_is_asked_again_at_once() {
+        let resting = Resting::default();
+        assert_eq!(ask(&resting, 0, false).await, Err("unanswered"));
+        assert_eq!(ask(&resting, 1, true).await, Err("resting"));
+        resting.wake(HOST);
+        assert_eq!(ask(&resting, 1, true).await, Ok(()));
+    }
+
+    #[tokio::test]
     async fn requests_that_fail_at_the_same_time_count_once() {
         let resting = Resting::default();
         let request = || async {
@@ -397,26 +452,99 @@ mod tests {
         assert!(![429, 502, 503, 504].into_iter().any(answered));
     }
 
-    const FAST: Backoff = Backoff {
-        first: Duration::from_millis(1),
-        max_delay: Duration::from_millis(4),
-        attempts: 5,
-    };
+    /// A [`BestEffort`], and requests that count themselves as they start and
+    /// answer once the gate opens.
+    struct Gated {
+        sender: BestEffort,
+        started: Arc<AtomicUsize>,
+        gate: Arc<Semaphore>,
+    }
 
-    /// Attempts that answer `answers` in turn, recording how many were made.
-    fn scripted(
-        answers: Vec<Result<u16, String>>,
-    ) -> (
-        Arc<Mutex<u32>>,
-        impl FnMut(u32) -> std::future::Ready<Result<u16, String>>,
-    ) {
-        let made = Arc::new(Mutex::new(0));
-        let counter = made.clone();
-        let attempt = move |n: u32| {
-            *counter.lock().unwrap() += 1;
-            std::future::ready(answers.get(n as usize).cloned().unwrap_or(Ok(503)))
-        };
-        (made, attempt)
+    impl Gated {
+        fn new() -> Self {
+            Gated {
+                sender: BestEffort::new(Arc::default()),
+                started: Arc::default(),
+                gate: Arc::new(Semaphore::new(0)),
+            }
+        }
+
+        fn send(&self, account: &str, count: usize) {
+            let requests = (0..count)
+                .map(|n| {
+                    let (started, gate) = (self.started.clone(), self.gate.clone());
+                    (format!("https://{n}.test"), async move {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        gate.acquire().await.unwrap().forget();
+                        Ok(200)
+                    })
+                })
+                .collect();
+            self.sender.send(account, requests);
+        }
+
+        /// Let `count` requests answer.
+        fn answer(&self, count: usize) {
+            self.gate.add_permits(count);
+        }
+
+        /// How many requests have started, once every task has gone as far as
+        /// it can.
+        async fn started(&self) -> usize {
+            let mut started = self.started.load(Ordering::SeqCst);
+            loop {
+                for _ in 0..100 {
+                    yield_now().await;
+                }
+                let now = self.started.load(Ordering::SeqCst);
+                if now == started {
+                    return now;
+                }
+                started = now;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_with_too_many_notices_under_way_sends_no_more() {
+        let gated = Gated::new();
+        gated.send("did:plc:busy", MAX_UNDER_WAY);
+        assert_eq!(gated.started().await, CONCURRENCY);
+        gated.send("did:plc:busy", 1);
+        assert_eq!(gated.started().await, CONCURRENCY);
+        // Another account's are sent.
+        gated.send("did:plc:other", 1);
+        assert_eq!(gated.started().await, CONCURRENCY + 1);
+
+        gated.answer(MAX_UNDER_WAY + 1);
+        assert_eq!(gated.started().await, MAX_UNDER_WAY + 1);
+        assert!(gated.sender.under_way().is_empty());
+        gated.send("did:plc:busy", 1);
+        assert_eq!(gated.started().await, MAX_UNDER_WAY + 2);
+    }
+
+    #[tokio::test]
+    async fn the_notices_of_every_account_share_the_slots() {
+        let gated = Gated::new();
+        for n in 0..=MAX_SENDS {
+            gated.send(&format!("did:plc:{n}"), 1);
+        }
+        assert_eq!(gated.started().await, MAX_SENDS);
+        gated.answer(1);
+        assert_eq!(gated.started().await, MAX_SENDS + 1);
+    }
+
+    #[tokio::test]
+    async fn one_account_keeps_count_of_what_is_still_under_way() {
+        let gated = Gated::new();
+        gated.send("did:plc:busy", 2);
+        assert_eq!(gated.started().await, 2);
+        gated.send("did:plc:busy", 3);
+        assert_eq!(gated.started().await, 5);
+        // The first two answer, being the first to wait.
+        gated.answer(2);
+        gated.started().await;
+        assert_eq!(gated.sender.under_way().get("did:plc:busy"), Some(&3));
     }
 
     #[test]
@@ -427,27 +555,6 @@ mod tests {
         for status in [200, 400, 401, 403, 404, 409, 413] {
             assert!(!is_transient(status), "{status}");
         }
-    }
-
-    #[tokio::test]
-    async fn network_errors_and_transient_statuses_are_retried() {
-        let (made, attempt) = scripted(vec![Err("refused".into()), Ok(503), Ok(429), Ok(200)]);
-        assert_eq!(with_retries(&FAST, attempt).await, Delivery::Delivered);
-        assert_eq!(*made.lock().unwrap(), 4);
-    }
-
-    #[tokio::test]
-    async fn a_permanent_status_stops_at_once() {
-        let (made, attempt) = scripted(vec![Ok(400), Ok(200)]);
-        assert_eq!(with_retries(&FAST, attempt).await, Delivery::Refused(400));
-        assert_eq!(*made.lock().unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn transient_failures_give_up_after_the_attempts() {
-        let (made, attempt) = scripted(vec![]);
-        assert_eq!(with_retries(&FAST, attempt).await, Delivery::GaveUp);
-        assert_eq!(*made.lock().unwrap(), FAST.attempts);
     }
 
     #[tokio::test]

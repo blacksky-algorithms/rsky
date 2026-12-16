@@ -1,11 +1,14 @@
 use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
-use crate::actor_store::space::SpaceStore;
+use crate::actor_store::space::NewSyncRegistration;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::space::get_space_credential::issue_credential;
+use crate::apis::com::atproto::space::get_space_credential::{issue_credential, Issued};
 use crate::apis::com::atproto::space::host::{require_authority_active, space_is_deleted};
-use crate::apis::com::atproto::space::{internal_error, parse_space_uri};
+use crate::apis::com::atproto::space::{
+    credential_expiry, format_expiry, internal_error, parse_space_uri, space_error,
+};
 use crate::apis::ApiError;
+use crate::write_notices::WriteNotices;
 use crate::SharedIdResolver;
 use rocket::serde::json::Json;
 use rocket::State;
@@ -41,6 +44,7 @@ pub async fn space_authorize_space_sync(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     id_resolver: &State<SharedIdResolver>,
+    write_notices: &State<WriteNotices>,
     account_manager: AccountManager,
 ) -> Result<Json<AuthorizeSpaceSyncOutput>, ApiError> {
     let AuthorizeSpaceSyncInput {
@@ -75,7 +79,7 @@ pub async fn space_authorize_space_sync(
         id_resolver,
     )
     .await;
-    let (credential, space_store) = match issued {
+    let issued = match issued {
         Ok(issued) => issued,
         Err(error) => {
             // A syncer denied as it reauthorizes loses the registration it
@@ -87,14 +91,16 @@ pub async fn space_authorize_space_sync(
         }
     };
     if let Some(notify) = notify {
-        register(&space_store, &space_id, &notify, &credential).await?;
+        register(&space_id, &notify, &issued).await?;
+        write_notices.syncers.heard_from(&notify.endpoint);
     }
-    let space_rev = space_store
+    let space_rev = issued
+        .space_store
         .latest_space_rev(&space_id.uri())
         .await
         .map_err(internal_error("could not read the space revision"))?;
     Ok(Json(AuthorizeSpaceSyncOutput {
-        credential,
+        credential: issued.credential,
         space_rev,
     }))
 }
@@ -155,41 +161,44 @@ fn confirm_url(endpoint: &str) -> String {
     )
 }
 
-/// Register `notify` for the space until `credential` expires (proposal
-/// §Registering for notifications). The same endpoint and token renew a
-/// registration; a new pair is first confirmed by the syncer echoing a random
-/// challenge, and the request is refused if it does not.
+/// Register `notify` for the space until the credential `issued` expires
+/// (proposal §Registering for notifications). The same endpoint and token
+/// renew a registration; a new pair is first confirmed by the syncer echoing
+/// a random challenge, and the request is refused if it does not, or if the
+/// space has as many registrations as it takes.
 async fn register(
-    space_store: &SpaceStore,
     space_id: &SpaceId,
     notify: &SpaceSyncNotify,
-    credential: &str,
+    issued: &Issued,
 ) -> Result<(), ApiError> {
-    let claims = decode(credential)
+    let claims = decode(&issued.credential)
         .map_err(|error| ApiError::InvalidRequest(error.to_string()))?
         .claims;
-    let exp = claims.exp;
-    let expires_at = chrono::DateTime::from_timestamp(exp as i64, 0)
-        .ok_or(ApiError::RuntimeError)?
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let space_uri = space_id.uri();
-    let known = space_store
+    let known = issued
+        .space_store
         .sync_registration_exists(&space_uri, &notify.endpoint, &notify.token)
         .await
         .map_err(internal_error("could not read registrations"))?;
     if !known {
         confirm(space_id, notify).await?;
     }
-    space_store
-        .put_sync_registration(
-            &space_uri,
-            &notify.endpoint,
-            &notify.token,
-            &expires_at,
-            &claims.jti,
-        )
+    let registration = NewSyncRegistration {
+        endpoint: notify.endpoint.clone(),
+        token: notify.token.clone(),
+        expires_at: format_expiry(&credential_expiry(claims.exp)?),
+        jti: claims.jti,
+        account: issued.account.clone(),
+    };
+    let registered = issued
+        .space_store
+        .put_sync_registration(&space_uri, registration)
         .await
-        .map_err(internal_error("could not store the registration"))
+        .map_err(space_error)?;
+    if !registered {
+        return Err(not_confirmed("the space has as many syncers as it takes"));
+    }
+    Ok(())
 }
 
 /// Ask the syncer to confirm a new registration: `confirmRegistration` with

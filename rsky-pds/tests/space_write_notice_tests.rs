@@ -7,7 +7,8 @@
 //! the write does not wait for it.
 //!
 //! So is the word a space hosted here owes its registered syncers: that their
-//! registration lapsed, or that the space was deleted.
+//! registration lapsed, or that the space was deleted. Of a write they are told
+//! once.
 //!
 //! The other servers here are local ones, which the outbound transport only
 //! reaches in development mode: `pds` sets `PDS_DEV_MODE` before the server
@@ -20,6 +21,7 @@ use rocket::local::asynchronous::Client;
 use rsky_lexicon::com::atproto::admin::StatusAttr;
 use rsky_pds::account_manager::AccountManager;
 use rsky_pds::actor_store::blobstore::BlobstoreFactory;
+use rsky_pds::actor_store::space::{NewSyncRegistration, Subscriber};
 use rsky_pds::actor_store::{ActorStore, ActorStoreReader};
 use rsky_pds::config::ServerConfig;
 use rsky_pds::syncer_notices::SyncerNotices;
@@ -263,6 +265,29 @@ async fn a_notice_is_dropped_after_72_hours() {
     assert_eq!(waiting(&client).await, 1);
     notices(&client).deliver_due(later(73)).await.unwrap();
     assert_eq!(waiting(&client).await, 0);
+}
+
+/// A host that does not serve the 0016 beta's method is told with the alpha's,
+/// which names the space the alpha's way.
+#[tokio::test]
+async fn a_host_of_the_alpha_is_told_with_its_own_method() {
+    let (_dir, client, token) = pds().await;
+    let host = Host::answering(200).await;
+    Mock::given(path("/xrpc/com.atproto.space.notifyRepoUpdate"))
+        .respond_with(ResponseTemplate::new(404))
+        .with_priority(1)
+        .mount(&host.server)
+        .await;
+    let authority = authority("alpha");
+    let space = space(&authority, "main");
+    set_pds_endpoint(&authority, &host.server.uri());
+    let written = write(&client, &token, &space, "3kalpha").await;
+    attempts_made(&client).await;
+    assert_eq!(waiting(&client).await, 0);
+    assert_eq!(host.told(200), vec![written]);
+    let notice = &host.sent(200)[0];
+    assert_eq!(notice["space"], space);
+    assert_eq!(notice["repo"], WRITER);
 }
 
 /// A host that refuses a notice may be one the authority has since moved away
@@ -706,18 +731,12 @@ async fn a_suspended_authoritys_syncers_hear_nothing_until_it_is_back() {
     set_pds_endpoint(&authority, &config.service.public_url);
     let (_, space) = open_space(&client, &authority).await;
     let syncer = Host::answering(200).await;
-    store(&client, &authority)
+    let registered = store(&client, &authority)
         .await
         .space
-        .put_sync_registration(
-            &space,
-            &syncer.server.uri(),
-            "token",
-            "2999-01-01T00:00:00.000Z",
-            "jti",
-        )
-        .await
-        .unwrap();
+        .put_sync_registration(&space, registration(&syncer.server.uri(), "token", ACTIVE))
+        .await;
+    assert!(registered.unwrap());
     let takedown = |applied: bool| StatusAttr {
         applied,
         r#ref: applied.then(|| "test".to_string()),
@@ -762,6 +781,16 @@ async fn a_suspended_authoritys_syncers_hear_nothing_until_it_is_back() {
 const ACTIVE: &str = "2999-01-01T00:00:00.000Z";
 const LAPSED: &str = "2000-01-01T00:00:00.000Z";
 
+fn registration(endpoint: &str, token: &str, expires_at: &str) -> NewSyncRegistration {
+    NewSyncRegistration {
+        endpoint: endpoint.to_string(),
+        token: token.to_string(),
+        expires_at: expires_at.to_string(),
+        jti: "jti".to_string(),
+        account: None,
+    }
+}
+
 /// A space hosted here, whose syncers are told of what happens in it.
 struct Hosted<'a> {
     client: &'a Client,
@@ -791,12 +820,21 @@ impl<'a> Hosted<'a> {
     }
 
     async fn register(&self, endpoint: &str, token: &str, expires_at: &str) {
-        store(self.client, &self.authority)
-            .await
-            .space
-            .put_sync_registration(&self.space, endpoint, token, expires_at, "jti")
-            .await
-            .unwrap();
+        let new = registration(endpoint, token, expires_at);
+        let store = store(self.client, &self.authority).await;
+        let registered = store.space.put_sync_registration(&self.space, new).await;
+        assert!(registered.unwrap());
+    }
+
+    /// Register a syncer as the alpha's `registerNotify` does.
+    async fn subscribe(&self, endpoint: &str) {
+        let subscriber = Subscriber {
+            endpoint: endpoint.to_string(),
+            service: SYNCER.to_string(),
+        };
+        let store = store(self.client, &self.authority).await;
+        let put = store.space.put_subscriber(&self.space, subscriber, ACTIVE);
+        assert!(put.await.unwrap());
     }
 
     /// The tokens still registered.
@@ -853,6 +891,60 @@ fn updates(syncer: &Host, status: u16) -> Vec<(String, String)> {
 
 fn told(token: &str, kind: &str) -> (String, String) {
     (token.to_string(), kind.to_string())
+}
+
+const SYNCER: &str = "did:web:syncer.example#atproto_space_syncer";
+
+/// The methods `syncer` was called with, and what the token of each says of
+/// its issuer, audience and method.
+async fn calls(syncer: &Host) -> Vec<(String, Value)> {
+    use base64::prelude::{Engine, BASE64_URL_SAFE_NO_PAD};
+    let requests = syncer.server.received_requests().await.unwrap();
+    let call = |request: &Request| {
+        let token = request.headers["authorization"].to_str().unwrap();
+        let claims = token.split('.').nth(1).unwrap();
+        let claims = BASE64_URL_SAFE_NO_PAD.decode(claims).unwrap();
+        let claims: Value = serde_json::from_slice(&claims).unwrap();
+        let method = request.url.path().trim_start_matches("/xrpc/").to_string();
+        let named = json!([claims["iss"], claims["aud"], claims["lxm"]]);
+        (method, named)
+    };
+    requests.iter().map(call).collect()
+}
+
+/// A syncer registered with the alpha's `registerNotify` is told of each write
+/// and of the deletion with the alpha's methods: by the authority, and
+/// addressed to the service it registered as.
+#[tokio::test]
+async fn the_alphas_syncers_are_told_of_writes_and_of_the_deletion() {
+    let (_dir, client, token) = pds().await;
+    let hosted = Hosted::open(&client, token, "subscribed").await;
+    let syncer = Host::answering(200).await;
+    hosted.subscribe(&syncer.server.uri()).await;
+    let first = hosted.write("3kfirst").await;
+    let second = hosted.write("3ksecond").await;
+    let told = syncer.sent(200);
+    assert_eq!(told.len(), 2, "{told:?}");
+    for (notice, rev) in told.iter().zip([first, second]) {
+        assert_eq!(notice["space"], hosted.space);
+        assert_eq!(notice["repo"], WRITER);
+        assert_eq!(notice["repoRev"], rev);
+        assert_eq!(notice["rev"], rev);
+    }
+    assert_eq!(told[1]["prevSpaceRev"], told[0]["spaceRev"]);
+
+    hosted.delete().await;
+    assert_eq!(syncer.sent(200)[2], json!({"space": hosted.space}));
+    let expected = ["notifyWrite", "notifyWrite", "notifySpaceDeleted"].map(|name| {
+        let method = format!("com.atproto.space.{name}");
+        let named = json!([hosted.authority, SYNCER, method]);
+        (method, named)
+    });
+    assert_eq!(calls(&syncer).await, expected);
+
+    // It is registered no longer: a repeated delete tells it nothing.
+    hosted.delete().await;
+    assert_eq!(calls(&syncer).await.len(), 3);
 }
 
 #[tokio::test]
