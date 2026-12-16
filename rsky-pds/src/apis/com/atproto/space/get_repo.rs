@@ -164,9 +164,10 @@ pub async fn space_get_repo(
                 .any(|media| format!("{}/{}", media.top(), media.sub()) == format)
         })
     };
-    // The alpha's DPoP-bound credentials are from before the STAR archive.
+    // Clients that name the space in the alpha's form, other than with a
+    // signed credential, are from before the STAR archive.
     let predates_star = space_id.form == UriForm::Alpha
-        && matches!(&auth, SpaceReadAuth::Credential(credential) if !credential.signed);
+        && !matches!(&auth, SpaceReadAuth::Credential(credential) if credential.signed);
     let wants_car = accepts(CAR_CONTENT_TYPE) || (predates_star && !accepts(STAR_CONTENT_TYPE));
     let slot = exports.space_slot().await?;
     let export = reader
