@@ -475,9 +475,9 @@ async fn published_records_sit_at_the_paths_the_spec_names() {
     );
 }
 
-/// Only a memberspace has a member list to change.
+/// Only a memberspace has a member list to read or change.
 #[tokio::test]
-async fn a_space_of_another_policy_has_no_members_to_put() {
+async fn a_space_of_another_policy_has_no_member_list() {
     let (_dir, client, token) = setup(json!({
         "$type": "com.atproto.managedspace.policy",
         "managingApp": "did:web:app.example.com#manager"
@@ -491,5 +491,17 @@ async fn a_space_of_another_policy_has_no_members_to_put() {
     )
     .await;
     assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "PolicyMismatch", "{body}");
+
+    let response = client
+        .get(format!(
+            "/xrpc/com.atproto.memberspace.listMembers?space={}",
+            space_uri()
+        ))
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::BadRequest);
+    let body: Value = response.into_json().await.unwrap();
     assert_eq!(body["error"], "PolicyMismatch", "{body}");
 }

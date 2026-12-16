@@ -404,7 +404,7 @@ async fn import_repo_refuses_a_star_archive_without_a_digest() {
 /// whatever the archive held.
 #[tokio::test]
 async fn import_repo_republishes_managed_records_from_the_stored_policy() {
-    let (_dir, client, token) = setup(json!({
+    let (dir, client, token) = setup(json!({
         "$type": "com.atproto.memberspace.policy",
         "publishPolicy": true,
         "publishMembers": true,
@@ -419,6 +419,15 @@ async fn import_repo_republishes_managed_records_from_the_stored_policy() {
     )
     .await;
     assert_eq!(status, Status::Ok, "{body}");
+    // Older versions stored the authority as a member of its own space.
+    rusqlite::Connection::open(actor_store_path(dir.path()))
+        .unwrap()
+        .execute(
+            "INSERT INTO space_member (space_uri, did, read, write, added_at) \
+             VALUES (?1, ?2, 1, 1, '2026-01-01T00:00:00.000Z')",
+            [space_uri().as_str(), DID],
+        )
+        .unwrap();
     create_record(&client, &token, POSTS, "3kpost").await;
     let published = repo_records(&client, &token).await;
     let member_path = format!("{MEMBER_COLLECTION}/{member}");
@@ -460,6 +469,10 @@ async fn import_repo_republishes_managed_records_from_the_stored_policy() {
     assert!(
         !paths.contains(&forged_member.as_str()),
         "the archive's member record was imported: {paths:?}"
+    );
+    assert!(
+        !paths.contains(&format!("{MEMBER_COLLECTION}/{DID}").as_str()),
+        "the authority was published as its own member: {paths:?}"
     );
     let policy = after
         .iter()
