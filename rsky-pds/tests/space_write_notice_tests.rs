@@ -35,7 +35,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 mod common;
-use common::{create_active_account, set_pds_endpoint};
+use common::{create_active_account, set_pds_endpoint, set_space_host};
 
 const WRITER: &str = "did:plc:noticewriteraaaaaaaaaaaa";
 const SPACE_TYPE: &str = "com.example.forum";
@@ -309,6 +309,21 @@ async fn a_notice_follows_the_authority_to_its_new_host() {
     let after = write(&client, &token, &space, "3kafter").await;
     attempts_made(&client).await;
     assert_eq!(new.told(200), vec![after]);
+    assert_eq!(waiting(&client).await, 0);
+}
+
+/// An authority of the alpha may host its spaces apart from its PDS.
+#[tokio::test]
+async fn a_notice_the_authoritys_pds_refuses_goes_to_its_space_host() {
+    let (_dir, client, token) = pds().await;
+    let (its_pds, host) = (Host::answering(400).await, Host::answering(200).await);
+    let authority = authority("apart");
+    set_pds_endpoint(&authority, &its_pds.server.uri());
+    set_space_host(&authority, &host.server.uri());
+    let written = write(&client, &token, &space(&authority, "main"), "3kapart").await;
+    attempts_made(&client).await;
+    assert_eq!(host.told(200), vec![written.clone()]);
+    assert_eq!(its_pds.told(400), vec![written.clone(), written]);
     assert_eq!(waiting(&client).await, 0);
 }
 
@@ -1082,6 +1097,32 @@ async fn a_deletion_is_told_to_every_syncer_however_long_it_takes() {
             told("lapsed", "spaceDeleted")
         ]
     );
+}
+
+/// A syncer registered twice is owed a notice for each registration, and one
+/// does not wait for the other to be taken back.
+#[tokio::test]
+async fn a_deletion_is_told_while_the_syncer_has_another_registration() {
+    let (_dir, client, token) = pds().await;
+    let hosted = Hosted::open(&client, token, "twice").await;
+    let syncer = Host::answering(500).await;
+    let endpoint = syncer.server.uri();
+    hosted.register(&endpoint, "first", ACTIVE).await;
+    hosted.delete().await;
+
+    let stores = client.rocket().state::<ActorStore>().unwrap();
+    let location = stores.get_location(&hosted.authority).unwrap();
+    rusqlite::Connection::open(&location.db_location)
+        .unwrap()
+        .execute(
+            "INSERT INTO space_sync_registration \
+             (space_uri, endpoint, token, expires_at, created_at) VALUES (?1, ?2, 'second', ?3, '')",
+            [&hosted.space, &endpoint, ACTIVE],
+        )
+        .unwrap();
+    syncer.answers.set(200);
+    hosted.after(1).await;
+    assert_eq!(updates(&syncer, 200), vec![told("first", "spaceDeleted")]);
 }
 
 #[tokio::test]

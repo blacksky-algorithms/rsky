@@ -810,6 +810,7 @@ async fn space_def_crud_and_members() {
     let updated = SpaceDefRow {
         policy: SpacePolicy::Managedspace(rsky_lexicon::com::atproto::managedspace::Policy {
             managing_app: "did:web:app.example.com#managing_app".to_string(),
+            allowed_apps: None,
             publish_policy: None,
         }),
         ..def.clone()
@@ -1008,6 +1009,7 @@ fn managed_def(uri: &str) -> SpaceDefRow {
         skey: SKEY.to_string(),
         policy: SpacePolicy::Managedspace(rsky_lexicon::com::atproto::managedspace::Policy {
             managing_app: "did:web:app.example.com#managing_app".to_string(),
+            allowed_apps: None,
             publish_policy: None,
         }),
         deleted: false,
@@ -1120,6 +1122,37 @@ async fn writers_and_jti() {
         .unwrap();
     assert_eq!(rest.len(), 1);
     assert_eq!(rest[0].did, "did:plc:w0");
+
+    // Writers that share a revision, as those from before the set was
+    // sequenced may, come on one page: the next starts after the revision.
+    store
+        .db
+        .run(|conn| {
+            for did in ["did:plc:t0", "did:plc:t1", "did:plc:t2"] {
+                conn.execute(
+                    "INSERT INTO space_writer (space_uri, did, rev, hash, space_rev) \
+                     VALUES (?1, ?2, '', NULL, '')",
+                    params![space().uri(), did],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let dids = |writers: &[SpaceWriterRow]| -> Vec<String> {
+        writers.iter().map(|writer| writer.did.clone()).collect()
+    };
+    let tied = store.list_writers(&uri, 2, None).await.unwrap();
+    assert_eq!(dids(&tied), ["did:plc:t0", "did:plc:t1", "did:plc:t2"]);
+    let next = store.list_writers(&uri, 1, Some(String::new())).await;
+    assert_eq!(dids(&next.unwrap()), ["did:plc:w1"]);
+    let feed = store.list_writer_feed(&uri, 2, None).await.unwrap();
+    assert_eq!(feed.len(), 3);
+    store
+        .db
+        .run(|conn| Ok(conn.execute("DELETE FROM space_writer WHERE space_rev = ''", [])?))
+        .await
+        .unwrap();
 
     // A repeated update changes nothing, its space revision included; a new
     // one moves the writer to the end of the feed.

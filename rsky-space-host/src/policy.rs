@@ -36,6 +36,8 @@ pub enum Policy {
     /// decision directly.
     Managedspace {
         service_id: String,
+        /// As a memberspace's, beside the managing app's decision.
+        allowed_apps: Option<Vec<String>>,
         publish_policy: bool,
         client: Arc<dyn ManagingAppClient>,
     },
@@ -100,31 +102,28 @@ impl Policy {
         }
     }
 
+    /// The only apps that may read, if the policy names any.
+    fn allowed_apps(&self) -> Option<&[String]> {
+        match self {
+            Policy::Personalspace => None,
+            Policy::Memberspace { allowed_apps, .. }
+            | Policy::Managedspace { allowed_apps, .. } => allowed_apps.as_deref(),
+        }
+    }
+
     /// Whether a client attestation is required at credential mint: only a
-    /// memberspace with `allowedApps` gates on app identity.
+    /// policy with `allowedApps` gates on app identity.
     pub fn requires_attestation(&self) -> bool {
-        matches!(
-            self,
-            Policy::Memberspace {
-                allowed_apps: Some(_),
-                ..
-            }
-        )
+        self.allowed_apps().is_some()
     }
 
     /// Whether the attested `client_id` (if any) is permitted to read. Does
     /// not apply to writes: write notifications authenticate the writer's
     /// repo host, not the client application.
     pub fn permits_client(&self, attested_client_id: Option<&str>) -> bool {
-        match self {
-            Policy::Memberspace {
-                allowed_apps: Some(allowed),
-                ..
-            } => attested_client_id
-                .map(|c| allowed.iter().any(|a| a == c))
-                .unwrap_or(false),
-            _ => true,
-        }
+        self.allowed_apps().is_none_or(|allowed| {
+            attested_client_id.is_some_and(|client| allowed.iter().any(|app| app == client))
+        })
     }
 
     /// The policy object surfaced by `getSpace`.
@@ -147,10 +146,12 @@ impl Policy {
             }),
             Policy::Managedspace {
                 service_id,
+                allowed_apps,
                 publish_policy,
                 ..
             } => lex_space::Policy::Managedspace(lex_managedspace::Policy {
                 managing_app: service_id.clone(),
+                allowed_apps: allowed_apps.clone(),
                 publish_policy: Some(*publish_policy),
             }),
         }
@@ -248,6 +249,7 @@ mod tests {
             memberspace(false, false),
             Policy::Managedspace {
                 service_id: "did:web:app#svc".to_string(),
+                allowed_apps: None,
                 publish_policy: false,
                 client: Arc::new(FailingApp),
             },
@@ -414,6 +416,22 @@ mod tests {
         assert!(!policy.permits_client(Some("https://other.example/client")));
         assert!(policy.permits_client(Some("https://app.example/client")));
 
+        let managed = |allowed_apps| Policy::Managedspace {
+            service_id: "did:web:app.example#managing_app".to_string(),
+            allowed_apps,
+            publish_policy: false,
+            client: Arc::new(RecordingApp {
+                allow: true,
+                seen: std::sync::Mutex::new(vec![]),
+            }),
+        };
+        let gated = managed(Some(vec!["https://app.example/client".to_string()]));
+        assert!(gated.requires_attestation());
+        assert!(!gated.permits_client(Some("https://other.example/client")));
+        assert!(gated.permits_client(Some("https://app.example/client")));
+        assert!(!managed(None).requires_attestation());
+        assert!(managed(None).permits_client(None));
+
         let open = memberspace(false, false);
         assert!(!open.requires_attestation());
         assert!(open.permits_client(None));
@@ -486,6 +504,7 @@ mod tests {
             });
             let policy = Policy::Managedspace {
                 service_id: "did:web:app.example#managing_app".to_string(),
+                allowed_apps: None,
                 publish_policy: false,
                 client: app.clone(),
             };
@@ -515,6 +534,7 @@ mod tests {
         });
         let policy = Policy::Managedspace {
             service_id: "did:web:app.example#managing_app".to_string(),
+            allowed_apps: None,
             publish_policy: false,
             client: app.clone(),
         };
@@ -547,6 +567,7 @@ mod tests {
     async fn managedspace_denial_and_failure_propagate() {
         let deny = Policy::Managedspace {
             service_id: "did:web:app#svc".to_string(),
+            allowed_apps: None,
             publish_policy: false,
             client: Arc::new(RecordingApp {
                 allow: false,
@@ -559,6 +580,7 @@ mod tests {
             .unwrap());
         let failing = Policy::Managedspace {
             service_id: "did:web:app#svc".to_string(),
+            allowed_apps: None,
             publish_policy: false,
             client: Arc::new(FailingApp),
         };

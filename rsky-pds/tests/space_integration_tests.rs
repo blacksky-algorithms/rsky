@@ -955,6 +955,12 @@ async fn signed_credential_presentation() {
     let (status, body) = get_with_headers(&s.client, &get_record, asking).await;
     assert_eq!(status, Status::Ok, "{body}");
     assert_eq!(body["value"]["text"], "hello signed");
+    // The policy is the authority's to read; a credential of the alpha's
+    // DPoP-bound kind still may.
+    let get_space = format!("/xrpc/com.atproto.space.getSpace?space={}", s.space);
+    let signed = signed_headers(&credential, AUTHOR_DID, &key);
+    let (status, body) = get_with_headers(&s.client, &get_space, signed).await;
+    assert_eq!(status, Status::Unauthorized, "{body}");
     let (status, body) = get_with_headers(
         &s.client,
         &list_repos,
@@ -1420,7 +1426,7 @@ async fn star_archives_are_served_as_the_lexicon_s_media_type() {
         s.space
     );
     let mut request = s.client.get(&path);
-    for header in auth_headers(&s.client, "GET", &path, &credential) {
+    for header in auth_headers(&s.client, "GET", &path, &s.author_token) {
         request = request.header(header);
     }
     let response = request.dispatch().await;
@@ -1430,6 +1436,25 @@ async fn star_archives_are_served_as_the_lexicon_s_media_type() {
         Some(STAR),
         "getRepo must answer the encoding its lexicon declares"
     );
+    // A syncer with a DPoP-bound credential is from before that encoding, and
+    // gets it when it asks.
+    let default = get_bytes(&s.client, &path, &credential, None).await;
+    let car = get_bytes(
+        &s.client,
+        &path,
+        &credential,
+        Some("application/vnd.ipld.car"),
+    )
+    .await;
+    assert_eq!(default.0, Status::Ok);
+    assert!(rsky_space::car::RepoCarValidator::new(default.1.as_slice())
+        .await
+        .is_ok());
+    assert!(rsky_space::car::RepoCarValidator::new(car.1.as_slice())
+        .await
+        .is_ok());
+    let (_, star) = get_bytes(&s.client, &path, &credential, Some(STAR)).await;
+    assert!(rsky_space::star::decode_star(&star).is_ok());
 
     let path = format!("/xrpc/com.atproto.space.exportSpaceMeta?space={}", s.space);
     let mut request = s.client.get(&path);
@@ -1516,7 +1541,10 @@ async fn star_export_carries_the_commit_and_records() {
         "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
         s.space
     );
-    let mut request = s.client.get(&path);
+    let mut request = s
+        .client
+        .get(&path)
+        .header(Header::new("accept", "application/vnd.dasl.star"));
     for header in auth_headers(&s.client, "GET", &path, &credential) {
         request = request.header(header);
     }
@@ -1596,7 +1624,10 @@ async fn get_repo_answers_the_beta_star_to_a_beta_request() {
 
     for (space, framed) in [(beta, true), (s.space.clone(), false)] {
         let path = format!("/xrpc/com.atproto.space.getRepo?space={space}&repo={AUTHOR_DID}");
-        let mut request = s.client.get(&path);
+        let mut request = s
+            .client
+            .get(&path)
+            .header(Header::new("accept", "application/vnd.dasl.star"));
         for header in auth_headers(&s.client, "GET", &path, &credential) {
             request = request.header(header);
         }
@@ -5505,6 +5536,34 @@ async fn legacy_simplespace_methods_forward_to_their_successors() {
     .await;
     assert_eq!(status, Status::Ok, "{body}");
     assert_eq!(policy().await["publicRead"], true);
+
+    // What an update leaves out stays as it was.
+    let apps = json!(["https://app.example.com/client-metadata.json"]);
+    let allow =
+        json!({"$type": "com.atproto.simplespace.defs#appAccessAllowList", "allowed": apps});
+    for config in [
+        json!({"appAccess": allow}),
+        json!({"policy": "member-list"}),
+    ] {
+        let (status, body) = post_json(
+            &s.client,
+            "/xrpc/com.atproto.simplespace.updateSpace",
+            &s.author_token,
+            json!({"space": legacy, "config": config}),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(policy().await["allowedApps"], apps);
+    }
+    assert_eq!(policy().await["publicRead"], false);
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.simplespace.updateSpace",
+        &s.author_token,
+        json!({"space": legacy, "config": {"policy": "managing-app", "managingApp": "did:web:app"}}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
 
     let members = || {
         let (s, legacy) = (&s, &legacy);

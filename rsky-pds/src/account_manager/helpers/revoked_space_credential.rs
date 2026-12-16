@@ -3,13 +3,13 @@
 use crate::db::sqlite::Db;
 use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
+use rsky_space::credential::{ALPHA_CREDENTIAL_MAX_AGE_SECS, CLOCK_SKEW_SEC};
 use rusqlite::{params, OptionalExtension};
+use std::time::Duration;
 
-/// The longest a space credential may live, and the clock skew allowed at
-/// either end of it (reference `@atproto/space` `SPACE_CREDENTIAL_MAX_AGE_SEC`
-/// and `CLOCK_SKEW_SEC`). A revocation is kept that long.
-pub const SPACE_CREDENTIAL_MAX_AGE_SECS: i64 = 3600;
-pub const CLOCK_SKEW_SECS: i64 = 5;
+/// How long a revocation is kept: the longest a credential accepted here may
+/// live, the 0016 alpha's, and the clock skew allowed at either end of it.
+const KEPT_SECS: u64 = ALPHA_CREDENTIAL_MAX_AGE_SECS + 2 * CLOCK_SKEW_SEC;
 
 /// rsky's host-wide table of revoked space credentials (reference
 /// `revoked_space_credential`, account migration `010-spaces`, under an rsky
@@ -35,8 +35,7 @@ fn iso(at: DateTime<Utc>) -> String {
 /// can still be valid. Expired revocations are dropped on the way.
 pub async fn add_revoked_space_credentials(space: &str, jtis: &[String], db: &Db) -> Result<()> {
     let now = Utc::now();
-    let expires_at =
-        iso(now + chrono::Duration::seconds(SPACE_CREDENTIAL_MAX_AGE_SECS + 2 * CLOCK_SKEW_SECS));
+    let expires_at = iso(now + Duration::from_secs(KEPT_SECS));
     let now = iso(now);
     let (space, jtis) = (space.to_string(), jtis.to_vec());
     db.tx(move |tx| {
@@ -86,4 +85,27 @@ pub async fn is_space_credential_revoked(space: &str, jti: &str, db: &Db) -> Res
             .is_some())
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_revocation_outlasts_every_credential_accepted_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("account.sqlite")).unwrap();
+        let outlived = iso(Utc::now() + Duration::from_secs(ALPHA_CREDENTIAL_MAX_AGE_SECS));
+        add_revoked_space_credentials("space", &["jti".to_string()], &db)
+            .await
+            .unwrap();
+        let kept_until: String = db
+            .run(|conn| {
+                let sql = format!("SELECT \"expiresAt\" FROM {TABLE}");
+                Ok(conn.query_row(&sql, [], |row| row.get(0))?)
+            })
+            .await
+            .unwrap();
+        assert!(kept_until > outlived, "{kept_until}");
+    }
 }

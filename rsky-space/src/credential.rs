@@ -49,7 +49,7 @@ pub const CREDENTIAL_TTL_SECS: u64 = 600;
 /// for one, and the proposal has them short-lived without naming a bound.
 pub const CREDENTIAL_MAX_AGE_SECS: u64 = 3600;
 /// The alpha's credentials, bound by `cnf.jkt`, lived two hours.
-const ALPHA_CREDENTIAL_MAX_AGE_SECS: u64 = 7200;
+pub const ALPHA_CREDENTIAL_MAX_AGE_SECS: u64 = 7200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwtHeader {
@@ -186,12 +186,19 @@ pub fn verify_signature(decoded: &DecodedJwt, did_key: &str) -> Result<()> {
     }
 }
 
+/// Whether `aud` names the space host of `authority_did`: its `#atproto_pds`,
+/// or the `#atproto_space_host` of the 0016 alpha.
+pub fn names_space_host(aud: Option<&str>, authority_did: &str) -> bool {
+    aud.and_then(|aud| aud.strip_prefix(authority_did))
+        .is_some_and(|service| matches!(service, "#atproto_pds" | "#atproto_space_host"))
+}
+
 /// Verify a delegation token end-to-end (envelope only; the caller resolves the
 /// user's signing key and provides `now`):
 ///
 /// - `typ` is the delegation type
 /// - `sub` matches the requested space URI
-/// - `aud` matches `{authority}#atproto_pds`
+/// - `aud` names the authority's space host ([`names_space_host`])
 /// - not expired, and short-lived
 /// - signature verifies against the user's `did:key`
 ///
@@ -213,8 +220,7 @@ pub fn verify_delegation_token(
     if !names_space(&decoded.claims.sub, space_uri) {
         return Err(SpaceError::InvalidClaim("sub != space".into()));
     }
-    let want_aud = format!("{authority_did}#atproto_pds");
-    if decoded.claims.aud.as_deref() != Some(want_aud.as_str()) {
+    if !names_space_host(decoded.claims.aud.as_deref(), authority_did) {
         return Err(SpaceError::InvalidClaim("aud != space host".into()));
     }
     if now.saturating_sub(CLOCK_SKEW_SEC) >= decoded.claims.exp {
@@ -746,6 +752,21 @@ mod tests {
             ),
             Err(SpaceError::InvalidClaim(_))
         ));
+    }
+
+    #[test]
+    fn a_space_host_is_named_as_the_beta_or_the_alpha_does() {
+        let authority = "did:plc:authority";
+        for (aud, named) in [
+            (Some("did:plc:authority#atproto_pds"), true),
+            (Some("did:plc:authority#atproto_space_host"), true),
+            (Some("did:plc:authority#atproto_labeler"), false),
+            (Some("did:plc:authority"), false),
+            (Some("did:plc:other#atproto_pds"), false),
+            (None, false),
+        ] {
+            assert_eq!(names_space_host(aud, authority), named, "{aud:?}");
+        }
     }
 
     #[test]

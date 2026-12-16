@@ -126,6 +126,11 @@ pub fn parse_policy(value: serde_json::Value) -> Result<SpacePolicy, ApiError> {
     let policy: SpacePolicy = serde_json::from_value(value).map_err(|error| {
         ApiError::BadRequest("UnsupportedPolicy".to_string(), error.to_string())
     })?;
+    validate_policy(policy)
+}
+
+/// A managing app must be a service of a DID.
+pub fn validate_policy(policy: SpacePolicy) -> Result<SpacePolicy, ApiError> {
     if let SpacePolicy::Managedspace(ref managed) = policy {
         let service = rsky_space_host::managing_app::split_service_id(&managed.managing_app);
         if !matches!(service, Ok((_, Some(_)))) {
@@ -152,6 +157,7 @@ pub fn def_policy(
         SpacePolicy::Personalspace(_) => Policy::Personalspace,
         SpacePolicy::Managedspace(managed) => Policy::Managedspace {
             service_id: managed.managing_app.clone(),
+            allowed_apps: managed.allowed_apps.clone(),
             publish_policy: managed.publish_policy.unwrap_or(false),
             client: Arc::new(HttpManagingApp::new(
                 managed.managing_app.clone(),
@@ -380,6 +386,7 @@ mod tests {
         let (_dir, store) = store().await;
         let with_app = def(SpacePolicy::Managedspace(managedspace::Policy {
             managing_app: "did:web:app.example#managing_app".to_string(),
+            allowed_apps: None,
             publish_policy: None,
         }));
         let policy = def_policy(&with_app, &store, signer(), "did:plc:auth", &resolver());

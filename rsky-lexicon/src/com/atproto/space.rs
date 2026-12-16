@@ -1063,6 +1063,7 @@ mod tests {
         use crate::com::atproto::simplespace::{AppAccess, AppAccessOpen, Config};
         let policy = Policy::Managedspace(crate::com::atproto::managedspace::Policy {
             managing_app: "did:web:feeds.example#bsky_fg".to_string(),
+            allowed_apps: None,
             publish_policy: None,
         });
         // The simplespace `config` rides beside `policy`, tagged with its

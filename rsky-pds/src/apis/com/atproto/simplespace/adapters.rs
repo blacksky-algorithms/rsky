@@ -6,49 +6,90 @@ use crate::apis::ApiError;
 use rsky_lexicon::com::atproto::simplespace;
 use rsky_lexicon::com::atproto::{managedspace, memberspace};
 
-/// Translate old simplespace config to new policy union.
+/// The policy of a space made with `config`: a private member-list space open
+/// to any app, with `config` over it.
+pub fn config_to_policy(config: &simplespace::Config) -> Result<SpacePolicy, ApiError> {
+    merge_config(
+        SpacePolicy::Memberspace(memberspace::Policy {
+            public_read: Some(false),
+            public_write: Some(false),
+            allowed_apps: None,
+            publish_policy: Some(false), // Old API didn't publish
+            publish_members: Some(false),
+        }),
+        config,
+    )
+}
+
+/// `current` with the fields `config` gives. The rest stay as they are, the
+/// settings the old API has no field for among them.
 ///
 /// Mapping:
 /// - policy="public" -> memberspace with publicRead=true, publicWrite=true
 /// - policy="member-list" -> memberspace with publicRead=false, publicWrite=false
 /// - policy="managing-app" -> managedspace with managingApp
-pub fn config_to_policy(config: &simplespace::Config) -> Result<SpacePolicy, ApiError> {
-    let policy_type = config.policy.as_deref().unwrap_or("member-list");
-
-    match policy_type {
-        "public" => {
-            let allowed_apps = extract_allowed_apps(&config.app_access);
-            Ok(SpacePolicy::Memberspace(memberspace::Policy {
-                public_read: Some(true),
-                public_write: Some(true),
-                allowed_apps,
-                publish_policy: Some(false), // Old API didn't publish
-                publish_members: Some(false),
-            }))
+pub fn merge_config(
+    current: SpacePolicy,
+    config: &simplespace::Config,
+) -> Result<SpacePolicy, ApiError> {
+    let (access, mut allowed_apps, managing_app, publish_policy, publish_members) = match current {
+        // Like a member list without members.
+        SpacePolicy::Personalspace(_) if *config == simplespace::Config::default() => {
+            return Ok(current)
         }
-        "member-list" => {
-            let allowed_apps = extract_allowed_apps(&config.app_access);
-            Ok(SpacePolicy::Memberspace(memberspace::Policy {
-                public_read: Some(false),
-                public_write: Some(false),
-                allowed_apps,
-                publish_policy: Some(false),
-                publish_members: Some(false),
-            }))
-        }
-        "managing-app" => {
-            let managing_app = config.managing_app.clone().ok_or_else(|| {
-                tracing::warn!(policy = %policy_type, "managing-app policy without managingApp");
-                ApiError::InvalidRequest(
-                    "managingApp field is required when policy is 'managing-app'".to_string(),
-                )
-            })?;
+        SpacePolicy::Personalspace(_) => ((Some(false), Some(false)), None, None, None, None),
+        SpacePolicy::Memberspace(policy) => (
+            (policy.public_read, policy.public_write),
+            policy.allowed_apps,
+            None,
+            policy.publish_policy,
+            policy.publish_members,
+        ),
+        SpacePolicy::Managedspace(policy) => (
+            (Some(false), Some(false)),
+            policy.allowed_apps,
+            Some(policy.managing_app),
+            policy.publish_policy,
+            None,
+        ),
+    };
+    match &config.app_access {
+        Some(simplespace::AppAccess::AllowList(list)) => allowed_apps = Some(list.allowed.clone()),
+        Some(simplespace::AppAccess::Open(_)) => allowed_apps = None,
+        None => {}
+    }
+    let publish_policy = publish_policy.or(Some(false));
+    let memberspace = |(public_read, public_write), allowed_apps| {
+        SpacePolicy::Memberspace(memberspace::Policy {
+            public_read,
+            public_write,
+            allowed_apps,
+            publish_policy,
+            publish_members: publish_members.or(Some(false)),
+        })
+    };
+    match config.policy.as_deref() {
+        Some("public") => Ok(memberspace((Some(true), Some(true)), allowed_apps)),
+        Some("member-list") => Ok(memberspace((Some(false), Some(false)), allowed_apps)),
+        None if managing_app.is_none() => Ok(memberspace(access, allowed_apps)),
+        None | Some("managing-app") => {
+            let managing_app = config
+                .managing_app
+                .clone()
+                .or(managing_app)
+                .ok_or_else(|| {
+                    tracing::warn!("managing-app policy without managingApp");
+                    ApiError::InvalidRequest(
+                        "managingApp field is required when policy is 'managing-app'".to_string(),
+                    )
+                })?;
             Ok(SpacePolicy::Managedspace(managedspace::Policy {
                 managing_app,
-                publish_policy: Some(false),
+                allowed_apps,
+                publish_policy,
             }))
         }
-        other => {
+        Some(other) => {
             tracing::warn!(policy = %other, "Translation failed: unknown policy type");
             Err(ApiError::InvalidRequest(format!(
                 "Unknown policy type '{}'. Valid values: public, member-list, managing-app",
@@ -75,40 +116,32 @@ pub fn policy_to_config(policy: &SpacePolicy) -> simplespace::Config {
         SpacePolicy::Memberspace(policy) => {
             let is_public =
                 policy.public_read.unwrap_or(false) && policy.public_write.unwrap_or(false);
-            // Any list is an allow-list, the empty one included: it admits no
-            // app (reference `isAppAuthorized`), and `open` would admit all.
-            let app_access = match &policy.allowed_apps {
-                Some(allowed) => Some(simplespace::AppAccess::AllowList(
-                    simplespace::AppAccessAllowList {
-                        allowed: allowed.clone(),
-                    },
-                )),
-                None => Some(simplespace::AppAccess::Open(simplespace::AppAccessOpen {})),
-            };
-
             simplespace::Config {
                 policy: Some(if is_public {
                     "public".to_string()
                 } else {
                     "member-list".to_string()
                 }),
-                app_access,
+                app_access: Some(app_access(&policy.allowed_apps)),
                 managing_app: None,
             }
         }
         SpacePolicy::Managedspace(policy) => simplespace::Config {
             policy: Some("managing-app".to_string()),
-            app_access: Some(simplespace::AppAccess::Open(simplespace::AppAccessOpen {})),
+            app_access: Some(app_access(&policy.allowed_apps)),
             managing_app: Some(policy.managing_app.clone()),
         },
     }
 }
 
-/// Extract allowed apps from old appAccess union.
-fn extract_allowed_apps(app_access: &Option<simplespace::AppAccess>) -> Option<Vec<String>> {
-    match app_access {
-        Some(simplespace::AppAccess::AllowList(list)) => Some(list.allowed.clone()),
-        _ => None,
+/// Any list is an allow-list, the empty one included: it admits no app
+/// (reference `isAppAuthorized`), and `open` would admit all.
+fn app_access(allowed_apps: &Option<Vec<String>>) -> simplespace::AppAccess {
+    match allowed_apps {
+        Some(allowed) => simplespace::AppAccess::AllowList(simplespace::AppAccessAllowList {
+            allowed: allowed.clone(),
+        }),
+        None => simplespace::AppAccess::Open(simplespace::AppAccessOpen {}),
     }
 }
 
@@ -284,6 +317,106 @@ mod tests {
         }
     }
 
+    /// A legacy update says only what changes.
+    #[test]
+    fn merging_a_config_keeps_what_it_leaves_out() {
+        let allow = |apps: &[&str]| {
+            let allowed = apps.iter().map(|app| app.to_string()).collect();
+            simplespace::AppAccess::AllowList(simplespace::AppAccessAllowList { allowed })
+        };
+        let config = |policy: Option<&str>, app_access, managing_app: Option<&str>| {
+            let (policy, managing_app) =
+                (policy.map(str::to_string), managing_app.map(str::to_string));
+            simplespace::Config {
+                policy,
+                app_access,
+                managing_app,
+            }
+        };
+        let memberspace = |public: (bool, bool), apps: Option<&[&str]>, publishes| {
+            SpacePolicy::Memberspace(memberspace::Policy {
+                public_read: Some(public.0),
+                public_write: Some(public.1),
+                allowed_apps: apps.map(|apps| apps.iter().map(|app| app.to_string()).collect()),
+                publish_policy: Some(publishes),
+                publish_members: Some(publishes),
+            })
+        };
+        let managed = |app: &str, apps: Option<&[&str]>| {
+            SpacePolicy::Managedspace(managedspace::Policy {
+                managing_app: app.to_string(),
+                allowed_apps: apps.map(|apps| apps.iter().map(|app| app.to_string()).collect()),
+                publish_policy: Some(true),
+            })
+        };
+        let personal =
+            || SpacePolicy::Personalspace(rsky_lexicon::com::atproto::personalspace::Policy {});
+        let open = || simplespace::AppAccess::Open(simplespace::AppAccessOpen {});
+
+        for (current, config, merged) in [
+            (
+                memberspace((false, false), Some(&["a"]), true),
+                config(Some("member-list"), None, None),
+                memberspace((false, false), Some(&["a"]), true),
+            ),
+            (
+                memberspace((true, false), None, true),
+                config(None, Some(allow(&["a"])), None),
+                memberspace((true, false), Some(&["a"]), true),
+            ),
+            (
+                memberspace((false, false), Some(&["a"]), true),
+                config(Some("public"), Some(open()), None),
+                memberspace((true, true), None, true),
+            ),
+            (
+                memberspace((false, false), Some(&["a"]), true),
+                config(Some("managing-app"), None, Some("did:web:app#app")),
+                managed("did:web:app#app", Some(&["a"])),
+            ),
+            (
+                managed("did:web:app#app", Some(&["a"])),
+                config(None, None, Some("did:web:new#app")),
+                managed("did:web:new#app", Some(&["a"])),
+            ),
+            (
+                managed("did:web:app#app", None),
+                config(Some("managing-app"), Some(allow(&["a"])), None),
+                managed("did:web:app#app", Some(&["a"])),
+            ),
+            (personal(), config(None, None, None), personal()),
+            (
+                personal(),
+                config(None, Some(allow(&["a"])), None),
+                memberspace((false, false), Some(&["a"]), false),
+            ),
+        ] {
+            assert_eq!(
+                merge_config(current, &config).unwrap(),
+                merged,
+                "{config:?}"
+            );
+        }
+        let unmanaged = memberspace((false, false), None, false);
+        assert!(merge_config(unmanaged, &config(Some("managing-app"), None, None)).is_err());
+    }
+
+    /// A managing app and an allow-list hold together, both ways.
+    #[test]
+    fn a_managing_app_and_an_allow_list_are_both_kept() {
+        let config = simplespace::Config {
+            policy: Some("managing-app".to_string()),
+            app_access: Some(simplespace::AppAccess::AllowList(
+                simplespace::AppAccessAllowList {
+                    allowed: vec!["https://app.example.com".to_string()],
+                },
+            )),
+            managing_app: Some("did:web:app.example.com#svc".to_string()),
+        };
+        let policy = config_to_policy(&config).unwrap();
+        assert_eq!(policy_to_config(&policy), config);
+    }
+
     #[test]
     fn test_policy_to_config_public() {
         let policy = SpacePolicy::Memberspace(memberspace::Policy {
@@ -364,6 +497,7 @@ mod tests {
     fn test_policy_to_config_managing_app() {
         let policy = SpacePolicy::Managedspace(managedspace::Policy {
             managing_app: "did:web:app.example.com#svc".to_string(),
+            allowed_apps: None,
             publish_policy: Some(false),
         });
 

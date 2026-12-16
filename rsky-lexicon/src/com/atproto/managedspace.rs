@@ -6,6 +6,10 @@
 #[serde(rename_all = "camelCase")]
 pub struct Policy {
     pub managing_app: String,
+    /// rsky extension: the only apps that may read, whatever the managing app
+    /// answers. The simplespace config this policy replaces could hold both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_apps: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publish_policy: Option<bool>,
 }
@@ -77,6 +81,7 @@ mod tests {
         roundtrip(
             &Policy {
                 managing_app: "did:web:app.example.com#managing_app".to_string(),
+                allowed_apps: None,
                 publish_policy: None,
             },
             r#"{"managingApp":"did:web:app.example.com#managing_app"}"#,
@@ -84,6 +89,7 @@ mod tests {
         roundtrip(
             &Policy {
                 managing_app: "did:web:app.example.com#managing_app".to_string(),
+                allowed_apps: None,
                 publish_policy: Some(true),
             },
             r#"{"managingApp":"did:web:app.example.com#managing_app","publishPolicy":true}"#,

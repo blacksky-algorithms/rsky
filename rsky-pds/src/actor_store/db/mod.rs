@@ -38,21 +38,22 @@ macro_rules! json_policy_expr {
     () => {
         "CASE \
             WHEN json_valid(policy) THEN policy \
-            WHEN policy = 'managing-app' AND managing_app IS NOT NULL \
-                AND (app_access <> 'allow-list' OR allowed_clients IS NULL) \
-                THEN json_set('{\"$type\":\"com.atproto.managedspace.policy\"}', \
-                              '$.managingApp', managing_app) \
-            WHEN app_access = 'allow-list' AND allowed_clients IS NOT NULL \
-                THEN json_set( \
-                    CASE WHEN policy = 'public' \
+            ELSE json_patch( \
+                CASE \
+                    WHEN policy = 'managing-app' AND managing_app IS NOT NULL \
+                        THEN json_object('$type', 'com.atproto.managedspace.policy', \
+                                         'managingApp', managing_app) \
+                    WHEN policy = 'public' \
                         THEN '{\"$type\":\"com.atproto.memberspace.policy\",\
                                \"publicRead\":true,\"publicWrite\":true}' \
-                        ELSE '{\"$type\":\"com.atproto.memberspace.policy\"}' END, \
-                    '$.allowedApps', json(allowed_clients)) \
-            WHEN policy = 'public' \
-                THEN '{\"$type\":\"com.atproto.memberspace.policy\",\
-                       \"publicRead\":true,\"publicWrite\":true}' \
-            ELSE '{\"$type\":\"com.atproto.memberspace.policy\"}' \
+                    ELSE '{\"$type\":\"com.atproto.memberspace.policy\"}' \
+                END, \
+                CASE \
+                    WHEN app_access = 'allow-list' \
+                        THEN json_object('allowedApps', \
+                                         json(COALESCE(allowed_clients, '[]'))) \
+                    ELSE '{}' \
+                END) \
         END"
     };
 }
@@ -514,8 +515,8 @@ mod tests {
         );
     }
 
-    /// A space with a managing app and an allow-list keeps the list, and a
-    /// member's repo marked deleted with another account's space is its own
+    /// A space with a managing app and an allow-list keeps both, an allow-list
+    /// without entries admits no app, and a member's repo marked deleted with another account's space is its own
     /// again.
     #[tokio::test]
     async fn the_upgrade_keeps_allow_lists_and_members_repos() {
@@ -537,7 +538,9 @@ mod tests {
                      (space_uri, space_type, skey, policy, app_access, allowed_clients, \
                       managing_app, deleted, created_at) \
                  VALUES ('own', 't', 'own', 'managing-app', 'allow-list', '[\"app\"]', \
-                         'did:web:app#app', 1, '2026-11-01T00:00:00Z');\
+                         'did:web:app#app', 1, '2026-11-01T00:00:00Z'), \
+                        ('closed', 't', 'closed', 'public', 'allow-list', NULL, \
+                         NULL, 0, '2026-11-01T00:00:00Z');\
                  INSERT INTO space_repo (space_uri, authority, space_type, skey, rev, \
                                          lthash_state, deleted, created_at) \
                  VALUES ('own', 'a', 't', 'own', '', x'', 1, ''), \
@@ -550,22 +553,32 @@ mod tests {
         migrate_to_latest(&db, ACTOR_DB_MIGRATION_SET)
             .await
             .unwrap();
-        let (policy, deleted) = db
+        let (policies, deleted) = db
             .run(|conn| {
-                let policy = "SELECT policy FROM space_def";
-                let policy: String = conn.query_row(policy, [], |row| row.get(0))?;
+                let policies = "SELECT json_group_array(json(policy)) \
+                                FROM (SELECT policy FROM space_def ORDER BY space_uri)";
+                let policies: String = conn.query_row(policies, [], |row| row.get(0))?;
                 let deleted = "SELECT space_uri FROM space_repo WHERE deleted = 1";
                 let deleted: String = conn.query_row(deleted, [], |row| row.get(0))?;
-                Ok((policy, deleted))
+                Ok((policies, deleted))
             })
             .await
             .unwrap();
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&policy).unwrap(),
-            serde_json::json!({
-                "$type": "com.atproto.memberspace.policy",
-                "allowedApps": ["app"],
-            })
+            serde_json::from_str::<serde_json::Value>(&policies).unwrap(),
+            serde_json::json!([
+                {
+                    "$type": "com.atproto.memberspace.policy",
+                    "publicRead": true,
+                    "publicWrite": true,
+                    "allowedApps": [],
+                },
+                {
+                    "$type": "com.atproto.managedspace.policy",
+                    "managingApp": "did:web:app#app",
+                    "allowedApps": ["app"],
+                },
+            ])
         );
         assert_eq!(deleted, "own");
     }

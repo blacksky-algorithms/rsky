@@ -11,7 +11,9 @@ use crate::apis::com::atproto::space::{
 };
 use crate::apis::ApiError;
 use crate::exports::{until_failure, ByteStream, Exports};
-use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceExportAuth};
+use crate::space_auth::{
+    authorize_space_read, is_space_user_or_admin, SpaceExportAuth, SpaceReadAuth,
+};
 use crate::space_mac::{
     append_vary_header, beta_mac, compute_response_mac, format_mac_header, set_beta_mac_headers,
     AcceptSignatureHeader, MacType, WantMacHeader, MAC_HEADER_NAME,
@@ -155,11 +157,17 @@ pub async fn space_get_repo(
     // answers `RepoNotFound`, the error the getRepo lexicon declares. Clients
     // read it as an empty repo; `SpaceNotFound` would read as being refused.
     // A deleted space's repo still answers `SpaceDeleted`.
-    let wants_car = accept.is_some_and(|accept| {
-        accept
-            .media_types()
-            .any(|media| media.top() == "application" && media.sub() == "vnd.ipld.car")
-    });
+    let accepts = |format: &str| {
+        accept.is_some_and(|accept| {
+            accept
+                .media_types()
+                .any(|media| format!("{}/{}", media.top(), media.sub()) == format)
+        })
+    };
+    // The alpha's DPoP-bound credentials are from before the STAR archive.
+    let predates_star = space_id.form == UriForm::Alpha
+        && matches!(&auth, SpaceReadAuth::Credential(credential) if !credential.signed);
+    let wants_car = accepts(CAR_CONTENT_TYPE) || (predates_star && !accepts(STAR_CONTENT_TYPE));
     let slot = exports.space_slot().await?;
     let export = reader
         .space

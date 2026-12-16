@@ -600,6 +600,7 @@ mod tests {
         }
         let policy = Policy::Managedspace {
             service_id: "did:web:app.example#managing_app".to_string(),
+            allowed_apps: None,
             publish_policy: false,
             client: Arc::new(NeverApp),
         };

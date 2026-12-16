@@ -161,8 +161,7 @@ pub async fn verify_client_attestation(
             "client_id is not an https url".into(),
         ));
     }
-    let want_aud = format!("{authority_did}#atproto_pds");
-    if claims.aud.as_deref() != Some(want_aud.as_str()) {
+    if !credential::names_space_host(claims.aud.as_deref(), authority_did) {
         return Err(HostError::Attestation("aud != space host".into()));
     }
     if now >= claims.exp {

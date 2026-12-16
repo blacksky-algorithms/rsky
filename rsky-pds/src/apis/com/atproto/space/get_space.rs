@@ -9,6 +9,10 @@ use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::GetSpaceOutput;
 
+fn authority_only() -> ApiError {
+    ApiError::AuthRequiredError("only the space authority may read its policy".to_string())
+}
+
 /// Describe a space anchored on a local account (space-host role). Accepts
 /// the authority's own session with a `read_self` grant, or a space
 /// credential (spec §XRPC API).
@@ -28,13 +32,16 @@ pub async fn space_get_space(
         // admin out of the union entirely. Our guard is shared across the
         // space reads, so the same refusal is made here.
         SpaceReadAuth::Admin => {
-            return Err(ApiError::AuthRequiredError(
-                "only the space authority may read its policy".to_string(),
-            ));
+            return Err(authority_only());
         }
         SpaceReadAuth::Credential(credential) => {
             if credential.space_uri != space_id.uri() {
                 return Err(ApiError::InvalidToken("Token is invalid".to_string()));
+            }
+            // The alpha let a credential read the configuration. The beta
+            // publishes what readers may know of it in the space.
+            if credential.signed {
+                return Err(authority_only());
             }
         }
         SpaceReadAuth::Session { did, credentials } => {

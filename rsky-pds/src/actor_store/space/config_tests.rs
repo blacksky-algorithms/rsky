@@ -33,6 +33,7 @@ fn members_policy(publish_members: bool) -> SpacePolicy {
 fn managed_policy(publish_policy: bool) -> SpacePolicy {
     SpacePolicy::Managedspace(managedspace::Policy {
         managing_app: "did:web:app.example.com#managing_app".to_string(),
+        allowed_apps: None,
         publish_policy: Some(publish_policy),
     })
 }
