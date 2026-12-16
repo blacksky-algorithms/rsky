@@ -487,6 +487,13 @@ mod tests {
         assert!(unrestricted.permits_client(None));
     }
 
+    #[test]
+    fn a_personalspace_names_no_apps() {
+        assert!(!Policy::Personalspace.requires_attestation());
+        assert!(Policy::Personalspace.permits_client(None));
+        assert!(Policy::Personalspace.permits_client(Some("https://client.example")));
+    }
+
     /// A managed space asks its app about a request carrying no token.
     ///
     /// `authorizes` takes `user_did: Option<&str>` because a read may arrive
