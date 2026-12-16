@@ -1422,8 +1422,7 @@ async fn star_archives_are_served_as_the_lexicon_s_media_type() {
     create_post(&s, "3kfirst", "hello space").await;
 
     let path = format!(
-        "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
-        s.space
+        "/xrpc/com.atproto.space.getRepo?space=at:space/{AUTHOR_DID}/{SPACE_TYPE}/main&repo={AUTHOR_DID}"
     );
     let mut request = s.client.get(&path);
     for header in auth_headers(&s.client, "GET", &path, &s.author_token) {
@@ -1436,25 +1435,22 @@ async fn star_archives_are_served_as_the_lexicon_s_media_type() {
         Some(STAR),
         "getRepo must answer the encoding its lexicon declares"
     );
-    // A syncer with a DPoP-bound credential is from before that encoding, and
-    // gets it when it asks.
-    let default = get_bytes(&s.client, &path, &credential, None).await;
-    let car = get_bytes(
-        &s.client,
-        &path,
-        &credential,
-        Some("application/vnd.ipld.car"),
-    )
-    .await;
-    assert_eq!(default.0, Status::Ok);
-    assert!(rsky_space::car::RepoCarValidator::new(default.1.as_slice())
-        .await
-        .is_ok());
-    assert!(rsky_space::car::RepoCarValidator::new(car.1.as_slice())
-        .await
-        .is_ok());
-    let (_, star) = get_bytes(&s.client, &path, &credential, Some(STAR)).await;
-    assert!(rsky_space::star::decode_star(&star).is_ok());
+    // A client of the alpha, which names the space its own way, is from before
+    // that encoding, and gets it when it asks.
+    let path = format!(
+        "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
+        s.space
+    );
+    for token in [&credential, &s.author_token] {
+        for accept in [None, Some("*/*"), Some("application/vnd.ipld.car")] {
+            let (status, car) = get_bytes(&s.client, &path, token, accept).await;
+            assert_eq!(status, Status::Ok);
+            let car = rsky_space::car::RepoCarValidator::new(car.as_slice()).await;
+            assert!(car.is_ok(), "{accept:?}");
+        }
+        let (_, star) = get_bytes(&s.client, &path, token, Some(STAR)).await;
+        assert!(rsky_space::star::decode_star(&star).is_ok());
+    }
 
     let path = format!("/xrpc/com.atproto.space.exportSpaceMeta?space={}", s.space);
     let mut request = s.client.get(&path);
@@ -3853,7 +3849,8 @@ async fn missing_key_material_is_an_internal_error() {
         request.dispatch().await.status(),
         Status::InternalServerError
     );
-    let (status, _) = get_json(&s.client, &get_repo, &s.author_token).await;
+    let star = Some("application/vnd.dasl.star");
+    let (status, _) = get_bytes(&s.client, &get_repo, &s.author_token, star).await;
     assert_eq!(status, Status::Ok);
     // the host role cannot answer without its keypair either
     let (status, _) = post_json(
@@ -4516,7 +4513,13 @@ async fn import_repo_restores_star_and_car_archives() {
         "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
         s.space
     );
-    let (status, star) = get_bytes(&s.client, &get_repo, &s.author_token, None).await;
+    let (status, star) = get_bytes(
+        &s.client,
+        &get_repo,
+        &s.author_token,
+        Some("application/vnd.dasl.star"),
+    )
+    .await;
     assert_eq!(status, Status::Ok);
     let (status, car) = get_bytes(
         &s.client,
@@ -5414,7 +5417,13 @@ async fn space_methods_report_a_missing_actor_store() {
         "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
         s.space
     );
-    let (_, star) = get_bytes(&s.client, &get_repo, &s.author_token, None).await;
+    let (_, star) = get_bytes(
+        &s.client,
+        &get_repo,
+        &s.author_token,
+        Some("application/vnd.dasl.star"),
+    )
+    .await;
     let export = format!("/xrpc/com.atproto.space.exportSpaceMeta?space={}", s.space);
     let (_, meta) = get_bytes(&s.client, &export, &s.author_token, None).await;
     let actor_store = s.client.rocket().state::<ActorStore>().unwrap();
