@@ -215,7 +215,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     if: |
       contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-pds') ||
-      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-space')
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-space') ||
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-daemon')
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -252,6 +253,10 @@ jobs:
         env:
           SPACE_REFERENCE_CLIENT_REQUIRED: 1
         run: cargo test -p rsky-pds --test space_reference_client_tests
+      - name: Run the space daemon interop test
+        run: cargo test -p rsky-pds --test space_daemon_interop_tests
+      - name: Verify rsky-daemon --no-default-features library hygiene
+        run: cargo check -p rsky-daemon --no-default-features --lib
 
   # Coverage gate for the sqlite PDS stack. Standalone so a coverage
   # failure never blocks CI for unrelated crates.

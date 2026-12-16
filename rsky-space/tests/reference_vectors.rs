@@ -156,6 +156,35 @@ fn a_reference_record_with_a_blob_ref_is_read() {
     assert_eq!(json["image"]["mimeType"], "image/jpeg");
 }
 
+#[test]
+fn validate_repo_star_accepts_the_reference_repo_archive() {
+    let validated = rsky_space::validate_repo_star(LIVE_REPO)
+        .expect("live-repo.star served by reference PDS 0.6.5 must pass strict framed validation and LtHash check");
+    assert_eq!(validated.ver, 1);
+    assert!(!validated.records.is_empty());
+
+    // Synthetic repo.star carries a placeholder digest so validate_repo_star
+    // rejects it with IndexHashMismatch, while extract_blob_cids extracts its
+    // blob CID from the decoded DRISL record.
+    assert!(matches!(
+        rsky_space::validate_repo_star(REPO),
+        Err(rsky_space::SpaceError::IndexHashMismatch)
+    ));
+    let archive = decode_star(REPO).unwrap();
+    let (_, value) = archive
+        .pairs
+        .iter()
+        .find(|(k, _)| k == "com.example.post/3kc")
+        .expect("record with blob");
+    let mut pos = 0usize;
+    let decoded = Drisl::decode(value, &mut pos).unwrap();
+    let blobs = rsky_space::extract_blob_cids(&decoded);
+    assert_eq!(
+        blobs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        vec!["bafkreibme22gw2h7y2h7tg2fhqotaqjucnbc24deqo72b6mkl2egezxhvy"]
+    );
+}
+
 /// Re-encoding what the reference wrote reproduces its bytes: the framing, the
 /// varints, the section order and our DRISL metadata encoding all match.
 #[test]
@@ -283,34 +312,22 @@ fn the_reference_s_data_model_vectors_round_trip_byte_for_byte() {
             "vector {i}: our cid over the reference's own bytes differs"
         );
 
-        // The JSON path, for the vectors whose data it covers.
+        // The JSON path: Drisl::from_json covers the full ATProto data model
+        // including both `$link` and `$bytes`.
         let json = &case["json"];
-        if !mentions_bytes(json) {
-            through_json += 1;
-            let built = Drisl::from_json(json)
-                .unwrap_or_else(|e| panic!("vector {i}: from_json refused the vector: {e}"));
-            assert_eq!(
-                hex::encode(built.encode_to_vec()),
-                hex::encode(&expected),
-                "vector {i}: built from json, our bytes differ from the reference's"
-            );
-        }
+        through_json += 1;
+        let built = Drisl::from_json(json)
+            .unwrap_or_else(|e| panic!("vector {i}: from_json refused the vector: {e}"));
+        assert_eq!(
+            hex::encode(built.encode_to_vec()),
+            hex::encode(&expected),
+            "vector {i}: built from json, our bytes differ from the reference's"
+        );
     }
-    assert!(
-        through_json > 0,
-        "no vector exercised from_json, so its key ordering went unchecked"
+    assert_eq!(
+        through_json, 3,
+        "every data-model vector should exercise from_json"
     );
-}
-
-/// Whether a JSON value carries the data model's `$bytes` form anywhere.
-fn mentions_bytes(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Object(map) => {
-            map.contains_key("$bytes") || map.values().any(mentions_bytes)
-        }
-        serde_json::Value::Array(items) => items.iter().any(mentions_bytes),
-        _ => false,
-    }
 }
 
 /// Every archive the reference refuses, refused here too.

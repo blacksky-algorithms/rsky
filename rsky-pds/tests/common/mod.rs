@@ -949,7 +949,12 @@ pub fn start_container_reachable_plc() -> u16 {
                             let endpoint = op["services"]["atproto_pds"]["endpoint"]
                                 .as_str()
                                 .unwrap_or("")
-                                .to_string();
+                                .replacen(
+                                    "https://host.docker.internal:",
+                                    "http://host.docker.internal:",
+                                    1,
+                                )
+                                .replacen("https://127.0.0.1:", "http://127.0.0.1:", 1);
                             ("200 OK", json!({
                                 "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/multikey/v1"],
                                 "id": did,

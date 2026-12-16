@@ -61,17 +61,19 @@ pub fn generate_pkce() -> (String, String) {
     (verifier, challenge)
 }
 
-/// An RFC 7523 client assertion for `client_id`, addressed to the
-/// authorization server `audience`, signed with `key`. The header `kid` is
-/// the key's own, or its thumbprint when it has none.
-pub fn mint_client_assertion(
+/// JWT `typ` header value for ATProto client attestations (0016 §Client attestation).
+pub const CLIENT_ATTESTATION_TYP: &str = "atproto-client-attestation+jwt";
+
+fn mint_client_jwt(
     key: &Jwk,
     client_id: &str,
     audience: &str,
     now: u64,
+    typ: Option<&str>,
 ) -> Result<String, OAuthError> {
     let curve = private_key(key)?;
     let mut header = JwtHeader::new(curve.alg());
+    header.typ = typ.map(ToOwned::to_owned);
     header.kid = Some(
         key.kid
             .as_deref()
@@ -85,10 +87,40 @@ pub fn mint_client_assertion(
         aud: Some(Value::String(audience.to_string())),
         jti: Some(random_jti()),
         iat: Some(now),
-        exp: Some(now + CLIENT_ASSERTION_MAX_AGE),
+        exp: Some(now.saturating_add(CLIENT_ASSERTION_MAX_AGE)),
         ..Default::default()
     };
     jwt::sign(&header, &claims, key)
+}
+
+/// An RFC 7523 client assertion for `client_id`, addressed to the
+/// authorization server `audience`, signed with `key`. The header `kid` is
+/// the key's own, or its thumbprint when it has none.
+pub fn mint_client_assertion(
+    key: &Jwk,
+    client_id: &str,
+    audience: &str,
+    now: u64,
+) -> Result<String, OAuthError> {
+    mint_client_jwt(key, client_id, audience, now, None)
+}
+
+/// An ATProto client attestation (`typ: "atproto-client-attestation+jwt"`) for
+/// `client_id`, addressed to `audience` (typically `{authority_did}#atproto_pds`),
+/// signed with a P-256 `key`. `key.kid` should match the `kid` published in the
+/// client's JWKS; if unset, the RFC 7638 thumbprint is used.
+pub fn mint_client_attestation(
+    key: &Jwk,
+    client_id: &str,
+    audience: &str,
+    now: u64,
+) -> Result<String, OAuthError> {
+    if private_key(key)? != EcCurve::P256 {
+        return Err(OAuthError::InvalidRequest(
+            "client attestation requires a P-256 key".to_string(),
+        ));
+    }
+    mint_client_jwt(key, client_id, audience, now, Some(CLIENT_ATTESTATION_TYP))
 }
 
 /// An RFC 9449 DPoP proof for one request. `access_token` adds the `ath`
@@ -312,5 +344,38 @@ mod tests {
     fn pkce_pair_verifies() {
         let (verifier, challenge) = generate_pkce();
         crate::token::verify_code_challenge(&verifier, &challenge).unwrap();
+    }
+
+    #[test]
+    fn client_attestation_sets_typ_and_verifies() {
+        let mut key = generate_key(EcCurve::P256).unwrap();
+        key.kid = Some("att-1".to_string());
+        let aud = "did:plc:authority#atproto_pds";
+        let jwt = mint_client_attestation(&key, CLIENT_ID, aud, NOW).unwrap();
+        let decoded = jwt::verify(&jwt, &key.to_public()).unwrap();
+        assert_eq!(decoded.header.typ.as_deref(), Some(CLIENT_ATTESTATION_TYP));
+        assert_eq!(decoded.header.alg, "ES256");
+        assert_eq!(decoded.header.kid.as_deref(), Some("att-1"));
+        assert_eq!(decoded.claims.iss.as_deref(), Some(CLIENT_ID));
+        assert_eq!(decoded.claims.sub.as_deref(), Some(CLIENT_ID));
+        assert_eq!(decoded.claims.iat, Some(NOW));
+        assert_eq!(decoded.claims.exp, Some(NOW + CLIENT_ASSERTION_MAX_AGE));
+        decoded.claims.validate_aud(aud).unwrap();
+
+        let other = mint_client_attestation(&key, CLIENT_ID, aud, NOW).unwrap();
+        assert_ne!(jwt::decode(&other).unwrap().claims.jti, decoded.claims.jti);
+
+        // Falls back to thumbprint when kid is unset.
+        key.kid = None;
+        let no_kid = mint_client_attestation(&key, CLIENT_ID, aud, NOW).unwrap();
+        assert_eq!(
+            jwt::decode(&no_kid).unwrap().header.kid.as_deref(),
+            Some(jwk_thumbprint(&key).as_str())
+        );
+
+        // Rejects public-only key and non-P256 keys.
+        assert!(mint_client_attestation(&key.to_public(), CLIENT_ID, aud, NOW).is_err());
+        let k256 = generate_key(EcCurve::K256).unwrap();
+        assert!(mint_client_attestation(&k256, CLIENT_ID, aud, NOW).is_err());
     }
 }
