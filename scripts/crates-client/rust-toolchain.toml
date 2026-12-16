@@ -1,0 +1,8 @@
+# atproto-crates requires rustc 1.97; rsky's own `rust-toolchain` at the
+# repository root pins 1.86. rustup takes the nearest file, so a build run from
+# this directory gets 1.97 and rsky's build is unaffected.
+#
+# This is also why the client cannot simply be a dev-dependency of rsky-pds:
+# one workspace has one compiler, and these two cannot share theirs.
+[toolchain]
+channel = "1.97"

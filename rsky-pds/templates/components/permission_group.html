@@ -1,5 +1,5 @@
 <div class="description-card permission-group" role="listitem">
-  <span class="avatar avatar-sm">{% if group.icon == "mail" %}{% include "icons/mail.svg.html" %}{% else if group.icon == "id-card" %}{% include "icons/id-card.svg.html" %}{% else if group.icon == "user" %}{% include "icons/user.svg.html" %}{% else if group.icon == "layout-grid" %}{% include "icons/layout-grid.svg.html" %}{% else if group.icon == "message-circle-more" %}{% include "icons/message-circle-more.svg.html" %}{% else if group.icon == "badge-check" %}{% include "icons/badge-check.svg.html" %}{% else if group.icon == "book-open" %}{% include "icons/book-open.svg.html" %}{% else %}{% include "icons/atom.svg.html" %}{% endif %}</span>
+  <span class="avatar avatar-sm">{% if group.icon == "mail" %}{% include "icons/mail.svg.html" %}{% else if group.icon == "id-card" %}{% include "icons/id-card.svg.html" %}{% else if group.icon == "user" %}{% include "icons/user.svg.html" %}{% else if group.icon == "layout-grid" %}{% include "icons/layout-grid.svg.html" %}{% else if group.icon == "message-circle-more" %}{% include "icons/message-circle-more.svg.html" %}{% else if group.icon == "badge-check" %}{% include "icons/badge-check.svg.html" %}{% else if group.icon == "book-open" %}{% include "icons/book-open.svg.html" %}{% else if group.icon == "users" %}{% include "icons/users.svg.html" %}{% else %}{% include "icons/atom.svg.html" %}{% endif %}</span>
   <div class="description-body">
     <div class="row between top">
       <div>
@@ -9,6 +9,9 @@
       {% if group.email_checkbox %}<label class="checkbox-row" aria-label="Allow email access"><input type="checkbox" name="allow_email" value="on" checked></label>{% endif %}
     </div>
     {% if let Some(intro) = group.intro %}<p class="permission-intro">{{ intro|safe }}</p>{% endif %}
+    {% if !group.spaces.is_empty() %}
+    <ul class="permission-list">{% for line in group.spaces %}<li>{{ line|safe }}</li>{% endfor %}</ul>
+    {% endif %}
     {% if let Some(table) = group.rpc_table %}
     <div class="table-wrap"><table class="table">
       <thead><tr><th>Call</th><th>Towards</th></tr></thead>

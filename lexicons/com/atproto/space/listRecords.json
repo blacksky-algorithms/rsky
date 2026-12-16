@@ -4,42 +4,36 @@
   "defs": {
     "main": {
       "type": "query",
-      "description": "List the records in a permissioned repo, inlining record values by default. Set excludeValues for a metadata-only listing of paths and CIDs. Requires a covering OAuth scope or a space credential; implemented by a repo host.",
+      "description": "List records in a space repo, optionally filtered by collection. Requires auth as the repo's account or with a space credential; implemented by PDS.",
       "parameters": {
         "type": "params",
-        "required": [
-          "space",
-          "repo"
-        ],
+        "required": ["space", "repo"],
         "properties": {
           "space": {
             "type": "string",
-            "description": "Permissioned space URI, in the form at://{authority}/space/{spaceType}/{skey}. Not a standard at-uri."
+            "format": "space-ref"
           },
           "repo": {
             "type": "string",
-            "format": "did",
-            "description": "The DID of the repo's author."
+            "format": "did"
           },
           "collection": {
             "type": "string",
             "format": "nsid",
-            "description": "Restrict the listing to a single record collection. When omitted, records from every collection in the repo are returned."
+            "description": "If omitted, lists records across all collections."
           },
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 100,
-            "default": 50,
-            "description": "The number of records to return."
+            "maximum": 1000,
+            "default": 50
           },
           "cursor": {
             "type": "string"
           },
           "excludeValues": {
             "type": "boolean",
-            "default": false,
-            "description": "When true, omit record values and return only paths and CIDs."
+            "default": false
           }
         }
       },
@@ -47,9 +41,7 @@
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": [
-            "records"
-          ],
+          "required": ["records"],
           "properties": {
             "cursor": {
               "type": "string"
@@ -66,28 +58,43 @@
       },
       "errors": [
         {
+          "name": "SpaceNotFound"
+        },
+        {
           "name": "RepoNotFound"
+        },
+        {
+          "name": "RepoTakendown"
+        },
+        {
+          "name": "RepoSuspended"
+        },
+        {
+          "name": "RepoDeactivated"
+        },
+        {
+          "name": "InvalidCursor"
         }
       ]
     },
     "record": {
       "type": "object",
-      "required": [
-        "uri",
-        "cid"
-      ],
+      "required": ["collection", "rkey", "cid"],
       "properties": {
-        "uri": {
+        "collection": {
           "type": "string",
-          "description": "Permissioned record URI, in the form at://{authority}/space/{spaceType}/{skey}/{authorDid}/{collection}/{rkey}. Not a standard at-uri."
+          "format": "nsid"
+        },
+        "rkey": {
+          "type": "string",
+          "format": "record-key"
         },
         "cid": {
           "type": "string",
           "format": "cid"
         },
         "value": {
-          "type": "unknown",
-          "description": "The record value. Omitted when excludeValues is set."
+          "type": "unknown"
         }
       }
     }

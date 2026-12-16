@@ -115,7 +115,9 @@ jobs:
     needs: [determine-workspace-members, check]
     runs-on: ubuntu-latest
     # A test that hangs otherwise burns the 6-hour runner cap before failing.
-    timeout-minutes: 45
+    # rsky-pds alone takes about 45 minutes (a 16-minute release build, then
+    # 29 minutes of tests), so the limit leaves it room to grow.
+    timeout-minutes: 75
     if: ${{ needs.determine-workspace-members.outputs.workspace_members != '[]' }}
     strategy:
       fail-fast: false
@@ -191,6 +193,66 @@ jobs:
         if: matrix.package == 'rsky-video'
         run: cargo test --release -p rsky-video -- --ignored transcode
 
+  # The space interop test, which reads a space from a reference PDS running
+  # in a container (rsky-pds/tests/space_interop_tests.rs).
+  #
+  # Standalone rather than a step in build-and-test (rsky-pds): that job runs
+  # about 45 minutes against a 75-minute cap, and its headroom is there to be
+  # grown into. Here the test runs beside it instead, so it costs no wall
+  # clock, reports in a fraction of the time when interop breaks, and needs no
+  # release build.
+  space-interop:
+    needs: determine-workspace-members
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # The commit behind @atproto/pds 0.6.5, whose image upstream publishes
+      # for every push to main. Pinned by digest rather than a moving tag:
+      # this is what the space wire format is checked against, so changing it
+      # should be a deliberate act with a visible diff. See
+      # scripts/reference-vectors/README.md.
+      TS_PDS_IMAGE: ghcr.io/bluesky-social/atproto:pds-2232b343aa38202f314eb107074fd23ba954c095
+      CARGO_PROFILE_TEST_DEBUG: 0
+    if: |
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-pds') ||
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-space')
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Its own key: build-and-test (rsky-pds) builds in release and runs
+          # beside this, and two jobs writing one key contend.
+          shared-key: space-interop
+      # A step of its own so that ghcr.io being unreachable reads as what it
+      # is, rather than as the space tests failing. The image is linux/amd64
+      # only, which the runners are; on an arm64 machine it needs
+      # `--platform linux/amd64` and emulation.
+      - name: Pull the reference PDS image
+        run: docker pull "$TS_PDS_IMAGE"
+      # Debug, not --release as build-and-test uses: nothing here is
+      # performance-sensitive, and the release build is the slow half of that
+      # job. Without TS_PDS_IMAGE the test skips, so the pull above is what
+      # makes it run.
+      - name: Run the space interop test
+        run: cargo test -p rsky-pds --test space_interop_tests
+      # The other direction: the reference's own client reading a space this
+      # branch serves. The test skips when the client is not installed, so
+      # the install and SPACE_REFERENCE_CLIENT_REQUIRED are what make it run.
+      # The lockfile pins every package, and none has an install script.
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the reference client
+        working-directory: scripts/reference-client
+        run: npm ci --ignore-scripts
+      - name: Run the reference client test
+        env:
+          SPACE_REFERENCE_CLIENT_REQUIRED: 1
+        run: cargo test -p rsky-pds --test space_reference_client_tests
+
   # Coverage gate for the sqlite PDS stack. Standalone so a coverage
   # failure never blocks CI for unrelated crates.
   # One instrumented test run serves the crate-wide floor and the changed-line
@@ -210,7 +272,8 @@ jobs:
       contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-oauth-client') ||
       contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-space') ||
       contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-space-host') ||
-      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-daemon')
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-daemon') ||
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-lexicon')
     steps:
       - name: Clean up large directories
         run: |
@@ -229,15 +292,19 @@ jobs:
           shared-key: coverage-pds
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
+      # rsky-lexicon runs here for the changed-line gate below. It is not in
+      # the floor step: the floor is over the PDS crates, and the lexicon
+      # crate's generated-style types would move it without meaning anything.
       - name: Run the PDS crates' tests under coverage
         run: >-
           cargo llvm-cov --no-report --no-fail-fast
           -p rsky-pds -p rsky-oauth -p rsky-oauth-client -p rsky-space -p rsky-space-host -p rsky-daemon
+          -p rsky-lexicon
       - name: Enforce the crate-wide line floor
         run: >-
           cargo llvm-cov report --fail-under-lines 90
           -p rsky-pds -p rsky-oauth -p rsky-oauth-client -p rsky-space -p rsky-space-host -p rsky-daemon
-      # Every rsky-pds / rsky-oauth line the push added or rewrote must be covered.
+      # Every line the push added or rewrote in the gated crates must be covered.
       - name: Gate changed lines at 100% coverage
         env:
           COVERAGE_GATE_REUSE_PROFILE: 1
@@ -369,7 +436,7 @@ jobs:
   # Optional: Add a final job that depends on all tests to signal success
   ci-success:
     runs-on: ubuntu-latest
-    needs: [check, build-and-test, coverage-pds, formatting, determine-dockerfiles]
+    needs: [check, build-and-test, space-interop, coverage-pds, formatting, determine-dockerfiles]
     if: always()
     steps:
       - name: Check if docker-build should run
@@ -392,7 +459,9 @@ jobs:
           !contains(needs.formatting.result, 'failure') &&
           !contains(needs.formatting.result, 'cancelled') &&
           (!contains(needs.coverage-pds.result, 'failure') || needs.coverage-pds.result == 'skipped') &&
-          (!contains(needs.coverage-pds.result, 'cancelled') || needs.coverage-pds.result == 'skipped')
+          (!contains(needs.coverage-pds.result, 'cancelled') || needs.coverage-pds.result == 'skipped') &&
+          (!contains(needs.space-interop.result, 'failure') || needs.space-interop.result == 'skipped') &&
+          (!contains(needs.space-interop.result, 'cancelled') || needs.space-interop.result == 'skipped')
         run: echo "All CI jobs passed! (Docker build not needed)"
 
       - name: CI Success (with docker build)
@@ -406,6 +475,8 @@ jobs:
           !contains(needs.formatting.result, 'cancelled') &&
           (!contains(needs.coverage-pds.result, 'failure') || needs.coverage-pds.result == 'skipped') &&
           (!contains(needs.coverage-pds.result, 'cancelled') || needs.coverage-pds.result == 'skipped') &&
+          (!contains(needs.space-interop.result, 'failure') || needs.space-interop.result == 'skipped') &&
+          (!contains(needs.space-interop.result, 'cancelled') || needs.space-interop.result == 'skipped') &&
           (!contains(needs.docker-build.result, 'failure') || needs.docker-build.result == 'skipped') &&
           (!contains(needs.docker-build.result, 'cancelled') || needs.docker-build.result == 'skipped')
         run: echo "All CI jobs passed! (Including Docker build)"
@@ -420,6 +491,8 @@ jobs:
           contains(needs.formatting.result, 'cancelled') ||
           (contains(needs.coverage-pds.result, 'failure') && needs.coverage-pds.result != 'skipped') ||
           (contains(needs.coverage-pds.result, 'cancelled') && needs.coverage-pds.result != 'skipped') ||
+          (contains(needs.space-interop.result, 'failure') && needs.space-interop.result != 'skipped') ||
+          (contains(needs.space-interop.result, 'cancelled') && needs.space-interop.result != 'skipped') ||
           (steps.should-docker-build.outputs.docker_build_needed == 'true' && 
            ((contains(needs.docker-build.result, 'failure') && needs.docker-build.result != 'skipped') || 
             (contains(needs.docker-build.result, 'cancelled') && needs.docker-build.result != 'skipped')))

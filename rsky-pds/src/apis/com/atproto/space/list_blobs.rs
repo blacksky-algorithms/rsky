@@ -3,7 +3,7 @@ use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::{open_local_repo, parse_space_uri, space_error};
 use crate::apis::ApiError;
-use crate::space_auth::{authorize_space_read, SpaceReadAuth};
+use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceExportAuth};
 use crate::space_scope::SpaceRequest;
 use rocket::serde::json::Json;
 use rocket::State;
@@ -22,25 +22,21 @@ pub async fn space_list_blobs(
     repo: String,
     limit: Option<i64>,
     cursor: Option<String>,
-    auth: SpaceReadAuth,
+    auth: SpaceExportAuth,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     account_manager: AccountManager,
 ) -> Result<Json<ListBlobsOutput>, ApiError> {
+    let SpaceExportAuth(auth) = auth;
     let space_id = parse_space_uri(&space)?;
-    authorize_space_read(
-        &auth,
-        &space_id,
-        &repo,
-        &SpaceRequest::ReadSelf { collection: None },
-    )?;
+    authorize_space_read(&auth, &space_id, &repo, &SpaceRequest::ReadSelf)?;
     let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let reader = open_local_repo(
         actor_store,
         blobstore_factory,
         &account_manager,
         &repo,
-        false,
+        is_space_user_or_admin(&auth, &repo),
     )
     .await?;
     // Proves the repo exists in this space before any listing is returned.

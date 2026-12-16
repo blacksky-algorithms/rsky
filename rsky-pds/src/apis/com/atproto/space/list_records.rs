@@ -6,7 +6,7 @@ use crate::apis::com::atproto::space::{
     internal_error, open_local_repo, parse_space_uri, space_error,
 };
 use crate::apis::ApiError;
-use crate::space_auth::{authorize_space_read, SpaceReadAuth};
+use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceReadAuth};
 use crate::space_scope::SpaceRequest;
 use rocket::serde::json::Json;
 use rocket::State;
@@ -30,14 +30,7 @@ pub async fn space_list_records(
     account_manager: AccountManager,
 ) -> Result<Json<ListRecordsOutput>, ApiError> {
     let space_id = parse_space_uri(&space)?;
-    authorize_space_read(
-        &auth,
-        &space_id,
-        &repo,
-        &SpaceRequest::ReadSelf {
-            collection: collection.clone(),
-        },
-    )?;
+    authorize_space_read(&auth, &space_id, &repo, &SpaceRequest::ReadSelf)?;
     let limit = limit.unwrap_or(50).clamp(1, 100) as usize;
     let exclude_values = excludeValues.unwrap_or(false);
     let reader = open_local_repo(
@@ -45,7 +38,7 @@ pub async fn space_list_records(
         blobstore_factory,
         &account_manager,
         &repo,
-        false,
+        is_space_user_or_admin(&auth, &repo),
     )
     .await?;
     reader
@@ -53,18 +46,15 @@ pub async fn space_list_records(
         .live_repo_state(&space_id.uri())
         .await
         .map_err(space_error)?;
-    let rows = reader
+    let page = reader
         .space
-        .list_records(&space_id.uri(), collection, limit, cursor)
+        .list_records(&space_id.uri(), collection, limit, cursor, !exclude_values)
         .await
         .map_err(space_error)?;
-    let cursor = if rows.len() == limit {
-        rows.last()
-            .map(|row| format!("{}/{}", row.collection, row.rkey))
-    } else {
-        None
-    };
-    let records = rows
+    let last = page.records.last().filter(|_| page.has_more);
+    let cursor = last.map(|row| format!("{}/{}", row.collection, row.rkey));
+    let records = page
+        .records
         .into_iter()
         .map(|row| {
             let value = if exclude_values {

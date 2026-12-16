@@ -66,6 +66,10 @@ pub struct Collector {
     pub coexistence: bool,
 }
 
+/// How long one delete may keep the actor's writers waiting; after that its
+/// outcome is unknown.
+const DELETE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn count(outcome: &str) {
     crate::metrics::METRICS
         .blob_collector_outcomes
@@ -114,8 +118,22 @@ impl Collector {
         blobstore: &dyn BlobStore,
         key: &str,
     ) -> Result<AttemptOutcome> {
+        self.delete_within(did, blobstore, key, DELETE_TIMEOUT)
+            .await
+    }
+
+    async fn delete_within(
+        &self,
+        did: &str,
+        blobstore: &dyn BlobStore,
+        key: &str,
+        timeout: std::time::Duration,
+    ) -> Result<AttemptOutcome> {
         let id = self.attempts.begin(did, key, "delete").await?;
-        let outcome = match blobstore.delete_object(key.to_owned()).await {
+        let deleted = tokio::time::timeout(timeout, blobstore.delete_object(key.to_owned()))
+            .await
+            .unwrap_or_else(|elapsed| Err(DeleteError::Ambiguous(elapsed.to_string())));
+        let outcome = match deleted {
             Ok(()) => AttemptOutcome::Succeeded,
             Err(DeleteError::Definitive(reason)) => AttemptOutcome::Failed(reason),
             Err(DeleteError::Ambiguous(reason)) => AttemptOutcome::Ambiguous(reason),
@@ -153,6 +171,9 @@ impl Collector {
             for row in rows {
                 match row.state {
                     BlobWorkState::GcDeferred | BlobWorkState::Checking | BlobWorkState::Failed => {
+                        // A write that would use the object again waits until
+                        // it is known whether the object stays.
+                        let _writers_excluded = actor_store.exclude_writers(did).await?;
                         report.checked += 1;
                         reader
                             .blob
@@ -433,7 +454,10 @@ mod tests {
     use crate::background::BackgroundQueue;
     use crate::config::ActorStoreConfig;
     use crate::lifecycle::PurgeObligation;
+    use crate::locks::LockDir;
+    use rsky_common::ipld::sha256_to_cid;
     use secp256k1::{Keypair, Secp256k1, SecretKey};
+    use sha2::{Digest, Sha256};
 
     const DID: &str = "did:plc:collectme";
     const CID: &str = "bafkreigqmv2x5m2p6dtg6ny6q2p2ynqpqbqjn3q3nzqcqhmjsbmgfyjjxq";
@@ -483,6 +507,56 @@ mod tests {
             actor_store,
             store: Arc::new(MemoryBlobStore::default()),
         }
+    }
+
+    /// A writer in flight may be about to use the object a journaled deletion
+    /// names, so the collector decides nothing until it is done.
+    #[tokio::test]
+    async fn a_deletion_waits_for_the_writer_in_flight() {
+        let w = world().await;
+        let lock_dir = LockDir::new(w._dir.path().join("locks")).unwrap();
+        let actor_store = w.actor_store.clone().with_lock_dir(lock_dir);
+        let collector = w.collector(false);
+        let photo = b"in use again".to_vec();
+        let cid = sha256_to_cid(Sha256::digest(&photo).to_vec());
+        w.store.put_permanent(cid, photo.clone()).await.unwrap();
+        let key = cid.to_string();
+        let deferred = BlobWorkState::GcDeferred;
+        w.journal(BlobWorkKind::Permanent, &key, Some(&key), deferred)
+            .await;
+
+        let writer = actor_store.transact(DID.to_owned(), w.blobstore());
+        let writer = writer.await.unwrap();
+        let collected = collector.collect_actor(&actor_store, w.blobstore(), DID);
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(50), collected).await;
+        assert!(waited.is_err());
+        assert_eq!(w.rows().await[0].state, deferred);
+        let uploaded = writer
+            .blob
+            .upload_blob_and_get_metadata("text/plain".to_owned(), photo)
+            .await
+            .unwrap();
+        writer.blob.track_untethered_blob(uploaded).await.unwrap();
+        drop(writer);
+
+        let collected = collector.collect_actor(&actor_store, w.blobstore(), DID);
+        assert_eq!(collected.await.unwrap().superseded, 1);
+        assert!(w.store.has_stored(cid).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_delete_the_store_never_answers_has_an_unknown_outcome() {
+        let w = world().await;
+        w.store.hang_deletes();
+        let (store, key) = (w.store.as_ref(), format!("permanent/{CID}"));
+        let outcome = w
+            .collector(false)
+            .delete_within(DID, store, &key, std::time::Duration::from_millis(1))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, AttemptOutcome::Ambiguous(_)));
+        let attempt = w.attempts.latest(DID, &key).await.unwrap().unwrap();
+        assert!(attempt.outcome.unwrap().starts_with("ambiguous"));
     }
 
     impl World {

@@ -24,6 +24,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::error::{Result, SpaceError};
 use crate::lthash::LtHash;
+use crate::star::write_varint;
 use crate::types::SignedCommit;
 
 const SHA2_256: u64 = 0x12;
@@ -37,7 +38,7 @@ fn codec_err<E: std::fmt::Display>(e: E) -> SpaceError {
     SpaceError::Decode(e.to_string())
 }
 
-fn cid_for_block(codec: u64, bytes: &[u8]) -> Cid {
+pub fn cid_for_block(codec: u64, bytes: &[u8]) -> Cid {
     let digest = Sha256::digest(bytes);
     let multihash = Multihash::wrap(SHA2_256, &digest).expect("sha256 digest fits in multihash");
     Cid::new_v1(codec, multihash)
@@ -74,6 +75,30 @@ where
         car.write(*cid, bytes).await.map_err(car_err)?;
     }
     car.finish().await.map_err(car_err)
+}
+
+/// The start of a repo CAR, up to its first record block. A repo too large to
+/// hold is written as this and then each record, in index order, with
+/// [`write_car_block`].
+pub async fn repo_car_head(
+    commit: &SignedCommit,
+    entries: &BTreeMap<String, Cid>,
+) -> Result<Vec<u8>> {
+    let (commit_cid, commit_bytes) = dag_cbor_block(commit)?;
+    let (index_cid, index_bytes) = dag_cbor_block(entries)?;
+    let header = CarHeader::new_v1(vec![commit_cid, index_cid]);
+    let mut car = CarWriter::new(header, Vec::new());
+    car.write(commit_cid, commit_bytes).await.map_err(car_err)?;
+    car.write(index_cid, index_bytes).await.map_err(car_err)?;
+    car.finish().await.map_err(car_err)
+}
+
+/// Append one block to a CAR.
+pub fn write_car_block(cid: &Cid, bytes: &[u8], out: &mut Vec<u8>) {
+    let cid = cid.to_bytes();
+    write_varint((cid.len() + bytes.len()) as u64, out);
+    out.extend(cid);
+    out.extend(bytes);
 }
 
 /// [`write_repo_car`] into an in-memory buffer.
@@ -291,14 +316,22 @@ mod tests {
 
     /// Full write -> validate roundtrip with real commit verification, plus a
     /// golden vector pinning the CAR serialization byte-for-byte.
+    /// Updated for spec-compliant domain separator "atproto-space-repo-v1".
     #[tokio::test]
     async fn roundtrip_and_golden_vector() {
         let f = fixture();
         let car = car_of(&f).await;
         assert_eq!(
             hex::encode(Sha256::digest(&car)),
-            "b1e702230790c5bcad45e910f74891a76def02764ddb6d434e18e517e5d68a60"
+            "13450847a4fcdbb384e0e6f15f749cb5c63126f46f9ea6fe1a60b0314ec71bda"
         );
+
+        // Written piece by piece it is the same archive.
+        let mut pieces = repo_car_head(&f.commit, &f.entries).await.unwrap();
+        for cid in f.entries.values() {
+            write_car_block(cid, &f.store[cid], &mut pieces);
+        }
+        assert_eq!(pieces, car);
 
         let v = RepoCarValidator::new(car.as_slice()).await.unwrap();
         assert!(format!("{v:?}").contains("RepoCarValidator"));

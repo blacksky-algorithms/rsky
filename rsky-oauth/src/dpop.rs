@@ -5,7 +5,6 @@ use base64::Engine;
 use hmac::{Hmac, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use url::Url;
@@ -17,6 +16,8 @@ pub const DEFAULT_ROTATION_INTERVAL: u64 = DPOP_NONCE_MAX_AGE / 3;
 /// Maximum age of a DPoP proof's `iat` before clock tolerance.
 pub const DPOP_IAT_MAX_AGE: u64 = 10;
 pub const DPOP_CLOCK_TOLERANCE: u64 = DPOP_NONCE_MAX_AGE;
+/// The longest `jti` a proof may carry, as each is kept until it expires.
+const MAX_JTI_LENGTH: usize = 256;
 
 /// The replay namespace of a DPoP proof: proofs presented to the token
 /// endpoint are tracked per client, proofs on resource requests together,
@@ -42,9 +43,18 @@ pub trait ReplayStore: Send + Sync {
     ) -> Result<bool, OAuthError>;
 }
 
+/// How often expired entries are looked for, as that visits every entry.
+const SWEEP_INTERVAL_MS: u64 = 60_000;
+
+#[derive(Debug, Default)]
+struct Seen {
+    expiries: HashMap<[u8; 32], u64>,
+    next_sweep: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct InMemoryReplayStore {
-    seen: Mutex<HashMap<String, u64>>,
+    seen: Mutex<Seen>,
 }
 
 fn now_millis() -> u64 {
@@ -63,15 +73,17 @@ impl ReplayStore for InMemoryReplayStore {
         time_frame_ms: u64,
     ) -> Result<bool, OAuthError> {
         let now = now_millis();
+        let key = Sha256::digest(format!("{namespace}:{nonce}")).into();
         let mut seen = self.seen.lock().expect("replay store lock poisoned");
-        seen.retain(|_, expiry| *expiry > now);
-        Ok(match seen.entry(format!("{namespace}:{nonce}")) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(entry) => {
-                entry.insert(now + time_frame_ms);
-                true
-            }
-        })
+        if seen.next_sweep <= now {
+            seen.expiries.retain(|_, expiry| *expiry > now);
+            seen.next_sweep = now + SWEEP_INTERVAL_MS;
+        }
+        if seen.expiries.get(&key).is_some_and(|expiry| *expiry > now) {
+            return Ok(false);
+        }
+        seen.expiries.insert(key, now + time_frame_ms);
+        Ok(true)
     }
 }
 
@@ -246,6 +258,11 @@ impl DpopManager {
                 ))
             }
         };
+        if jti.len() > MAX_JTI_LENGTH {
+            return Err(OAuthError::InvalidDpopProof(
+                "DPoP \"jti\" too long".to_string(),
+            ));
+        }
         match claims.extra.get("htm") {
             Some(Value::String(htm)) if htm == request.method => {}
             _ => {
@@ -616,6 +633,13 @@ mod tests {
             OAuthError::InvalidDpopProof("DPoP \"jti\" missing".to_string())
         );
 
+        let mut claims = base_claims();
+        claims.jti = Some("j".repeat(MAX_JTI_LENGTH + 1));
+        assert_eq!(
+            check_err(&claims).await,
+            OAuthError::InvalidDpopProof("DPoP \"jti\" too long".to_string())
+        );
+
         let dpop_manager = manager();
         let token = standard_proof(&base_claims());
         let headers = [token.as_str()];
@@ -888,5 +912,18 @@ mod tests {
         assert!(store.unique("DPoP", "b", 0).await.unwrap());
         assert!(store.unique("DPoP", "b", 10_000).await.unwrap());
         assert!(!format!("{store:?}").is_empty());
+    }
+
+    #[tokio::test]
+    async fn replay_store_looks_for_expired_entries_once_in_a_while() {
+        let store = InMemoryReplayStore::default();
+        let held = || store.seen.lock().unwrap().expiries.len();
+        assert!(store.unique("DPoP", "expired", 0).await.unwrap());
+        assert!(store.unique("DPoP", "a", 100_000).await.unwrap());
+        assert_eq!(held(), 2);
+        store.seen.lock().unwrap().next_sweep = 0;
+        assert!(store.unique("DPoP", "b", 100_000).await.unwrap());
+        assert_eq!(held(), 2);
+        assert!(!store.unique("DPoP", "a", 100_000).await.unwrap());
     }
 }

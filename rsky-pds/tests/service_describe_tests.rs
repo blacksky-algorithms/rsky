@@ -6,7 +6,7 @@ mod common;
 
 /// Every `com.atproto.space.*` method a conformant client checks for before it
 /// will talk to a PDS at all.
-const REQUIRED_SPACE_METHODS: [&str; 19] = [
+const REQUIRED_SPACE_METHODS: [&str; 18] = [
     "com.atproto.space.applyWrites",
     "com.atproto.space.createRecord",
     "com.atproto.space.deleteRecord",
@@ -22,7 +22,6 @@ const REQUIRED_SPACE_METHODS: [&str; 19] = [
     "com.atproto.space.listRepoOps",
     "com.atproto.space.listRepos",
     "com.atproto.space.listSpaces",
-    "com.atproto.space.notifySpaceDeleted",
     "com.atproto.space.notifyWrite",
     "com.atproto.space.putRecord",
     "com.atproto.space.registerNotify",

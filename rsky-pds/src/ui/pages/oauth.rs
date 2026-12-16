@@ -86,6 +86,7 @@ pub struct ConsentPage {
     pub email_optional: bool,
     pub groups: Vec<PermissionGroup>,
     pub identity_warning: bool,
+    pub all_spaces_warning: bool,
     pub technical: Vec<TechnicalItem>,
     pub session_token: Option<String>,
     pub accept_action: String,
@@ -228,7 +229,7 @@ mod tests {
     use super::*;
     use crate::ui::branding::Branding;
     use crate::ui::client::display_for;
-    use std::collections::BTreeMap;
+    use crate::ui::scopes::ScopeNames;
 
     fn shell() -> PageShell {
         let branding = Branding {
@@ -389,8 +390,9 @@ mod tests {
                 "atproto".to_string(),
                 "transition:generic".to_string(),
                 "identity:*".to_string(),
+                "space:*?authority=*".to_string(),
             ],
-            &BTreeMap::new(),
+            &ScopeNames::default(),
             false,
             Some("Blacksky"),
         );
@@ -405,6 +407,7 @@ mod tests {
             only_atproto: false,
             email_optional: grouping.can_drop_email,
             identity_warning: grouping.identity_warning,
+            all_spaces_warning: grouping.all_spaces_warning,
             groups: grouping.groups,
             technical: vec![TechnicalItem {
                 scope: "atproto".into(),
@@ -432,6 +435,8 @@ mod tests {
         assert!(html.contains("<b>Blacksky</b>") || html.contains("Blacksky</div>"));
         assert!(html.contains("Manage your profile, posts, likes and follows"));
         assert!(html.contains("permanently break"));
+        assert!(html.contains("access to <b>every space</b> you belong to"));
+        assert!(html.contains("<li>Every space you belong to: read everything</li>"));
         assert!(html.contains("By clicking <b>Authorize</b>"));
         assert!(html.contains("href=\"https://app.example/tos\""));
         assert!(html.contains(">Authorize</button>"));
@@ -447,6 +452,7 @@ mod tests {
         page.only_atproto = true;
         page.groups.clear();
         page.identity_warning = false;
+        page.all_spaces_warning = false;
         page.session_token = None;
         page.back_href = String::new();
         let html = page.render().unwrap();
@@ -457,6 +463,7 @@ mod tests {
         assert!(!html.contains("app.example/logo.png"));
         assert!(html.contains("app.example</div>"));
         assert!(!html.contains("permanently break"));
+        assert!(!html.contains("every space"));
         assert!(!html.contains("session_token"));
         assert!(!html.contains(">Back</a>"));
     }

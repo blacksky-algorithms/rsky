@@ -23,6 +23,118 @@ location can also be overridden individually (see below).
 Blobs are stored either on local disk (`PDS_BLOBSTORE_DISK_LOCATION`) or in S3
 (`PDS_BLOBSTORE_S3_BUCKET`); setting both is an error.
 
+### Migrations
+
+Each database carries two schema ledgers: `kysely_migration` for the
+migrations shared with the reference TypeScript PDS, and `migrations` for
+rsky's own additions. Both are applied when a database is first opened for
+writing. A store opened for reading is never migrated (see Read-only mode),
+and a ledger naming a migration this binary does not know is refused rather
+than ignored.
+
+That last rule makes an upgrade one-way. **1.16.0 adds actor-store migrations
+`006` to `010`** — `$type`-tagged JSON space policies, per-member `read` and
+`write`, the revoked-credential table, the sequenced writer set, removal
+markers, and indexes over space blob references — which 1.15.3 has never heard
+of. Once 1.16.0 has written to an
+account's store, 1.15.3 refuses to open it for writing:
+
+```
+unknown migrations migration previously applied: 006
+```
+
+It still opens it for reading, and then knows nothing of what 1.16.0 added: a
+member that may not read would read again. So take the stores back before
+1.15.3 is started, not after.
+
+Nothing else changes: `account.sqlite`, `sequencer.sqlite`, `did_cache.sqlite`
+and the rsky control journals are untouched by this upgrade, and only the
+actor stores of accounts that have been written to carry the new ledger rows.
+
+Back up `{data}/actors/` before upgrading if going back has to stay possible.
+Restoring that backup is the only way back that loses nothing.
+
+#### Going back to 1.15.3 without a backup
+
+An actor store can be taken back by hand. Stop the server first — the store
+must have no writer — and run this against each
+`{data}/actors/<shard>/<did>/store.sqlite` that 1.16.0 has written to:
+
+```sql
+-- Space policies become the scalars 1.15.3 reads, in the columns it reads
+-- them from. A personal space has no scalar form; it becomes a member list,
+-- which (with no members) means the same thing: only the authority writes.
+--
+-- Every value comes from the JSON policy and none from the column's old
+-- contents. A space made before the upgrade still has those columns as 1.15.3
+-- left them, and 1.16.0 does not keep them up to date, so they may name an
+-- app that has since been removed.
+UPDATE space_def SET
+    managing_app    = json_extract(policy, '$.managingApp'),
+    allowed_clients = json_extract(policy, '$.allowedApps'),
+    app_access      = CASE
+        WHEN json_extract(policy, '$.allowedApps') IS NOT NULL
+        THEN 'allow-list' ELSE 'open' END
+WHERE json_valid(policy);
+
+UPDATE space_def SET policy = CASE
+    WHEN json_extract(policy, '$."$type"') = 'com.atproto.managedspace.policy'
+        THEN 'managing-app'
+    WHEN json_extract(policy, '$.publicRead') = 1 AND json_extract(policy, '$.publicWrite') = 1
+        THEN 'public'
+    ELSE 'member-list' END
+WHERE json_valid(policy);
+
+-- A writer removed since the upgrade is marked, not deleted. The old schema
+-- has no mark, so the row has to go; left behind, the writer would be live.
+DELETE FROM space_writer WHERE removed = 1;
+
+-- Without per-member flags every member can read, so one that could not has to
+-- go.
+DELETE FROM space_member WHERE read = 0;
+
+-- Optional. Without per-member flags, a member that could only read can write
+-- again. Uncomment to drop those members instead of promoting them.
+-- DELETE FROM space_member WHERE write = 0;
+
+ALTER TABLE space_member DROP COLUMN read;
+ALTER TABLE space_member DROP COLUMN write;
+DROP TABLE space_revoked;
+DROP INDEX space_writer_space_rev_idx;
+ALTER TABLE space_writer DROP COLUMN space_rev;
+ALTER TABLE space_writer DROP COLUMN removed;
+DROP INDEX space_blob_ref_record_idx;
+DROP INDEX space_blob_ref_blob_cid_idx;
+DROP INDEX space_used_jti_exp_idx;
+
+DELETE FROM migrations WHERE name IN ('006', '007', '008', '009', '010');
+```
+
+Take the store back and then forward again and the allow-list, the policies
+and the live writers survive the round trip; these do not:
+
+- **Space records with a blob or a link.** 1.16.0 stores `$link` and `$bytes` as
+  the data model has them, which 1.15.3 cannot decode: it answers 500 for such
+  a record, and for a page that holds one, until the store is upgraded again.
+- **Per-member `read`/`write`.** A member that could not read is dropped. A member that could only read becomes able to
+  write, unless the optional `DELETE` above is used. Check each space's
+  members before downgrading a store that has any.
+- **Revoked space credentials.** A revoked `jti` is forgotten, so a credential
+  revoked in the last hour is honoured again until it expires. Credentials
+  live 60 minutes at most, so waiting an hour after the last revocation
+  removes this.
+- **Writer revisions and removals.** Every writer's `space_rev` is lost, so a
+  syncer that pages the writer set sees it reordered, and a writer removed
+  since the upgrade is dropped rather than reported as removed — a syncer that
+  missed the removal will not learn of it. Removed writers are also gone from
+  `listWriters` if the store is upgraded again.
+
+The test
+`actor_store::db::tests::the_documented_downgrade_takes_a_store_back_to_1_15_3`
+runs the SQL above, read out of this file, so these steps cannot drift from
+what the code does.
+
+
 ## Running
 
 ```bash
@@ -51,8 +163,8 @@ Mount a volume at `PDS_DATA_DIRECTORY` to persist data.
 | `PDS_ADMIN_PASS` | Admin password for admin endpoints |
 | `PDS_CONTACT_EMAIL_ADDRESS` | Contact email in server metadata |
 | `PDS_PRIVACY_POLICY_URL`, `PDS_TERMS_OF_SERVICE_URL` | Policy links |
-| `PDS_ACCEPTING_REPO_IMPORTS` | Allow `importRepo` (default true) |
-| `PDS_MAX_REPO_IMPORT_SIZE` | Largest `importRepo` body in bytes (default 100 MiB) |
+| `PDS_ACCEPTING_REPO_IMPORTS` | Allow `importRepo`, for public repos and spaces (default true) |
+| `PDS_MAX_REPO_IMPORT_SIZE` | Largest `importRepo` body in bytes (default 100 MiB, and never more than 64 MiB for a space) |
 | `PDS_READ_ONLY` | Serve reads only (see below) |
 | `PDS_SHUTDOWN_GRACE_SECS` | How long in-flight requests may finish after SIGTERM or SIGINT (default 100) |
 | `PDS_LOG_FORMAT` | `json` (default; one object per line in the reference PDS's shape), `text`, or `traced` (JSON lines carrying the OpenTelemetry trace and span ids) |
@@ -60,6 +172,7 @@ Mount a volume at `PDS_DATA_DIRECTORY` to persist data.
 | `PDS_UPLOAD_SPOOL_DIR` | Where uploads are spooled while hashed and stored (default under the system temp dir) |
 | `PDS_MAX_CONCURRENT_EXPORTS` | Repository exports served at once (default 4); further requests wait up to 30 s, then 503 |
 | `PDS_MAX_CONCURRENT_BLOB_READS` | Blob downloads served at once (default 32) |
+| `PDS_MAX_CONCURRENT_SPACE_EXPORTS` | Space repository exports served at once (default 16) |
 | `PDS_RATE_LIMITS_ENABLED` | Apply the reference PDS's request limits (default false) |
 | `PDS_RATE_LIMIT_BYPASS_KEY` | Value of an `x-ratelimit-bypass` header that skips every limit |
 | `PDS_RATE_LIMIT_BYPASS_IPS` | Comma-separated addresses that skip every limit |
@@ -145,7 +258,16 @@ Mount a volume at `PDS_DATA_DIRECTORY` to persist data.
 | `PDS_OAUTH_SIGNUP_URL` | External sign-up page linked from the authorization and account pages; when unset, the server's own sign-up is offered instead |
 | `PDS_OAUTH_TRUSTED_CLIENTS` | Comma-separated client IDs shown by name and logo on the consent page and allowed to keep their `prompt` |
 | `PDS_OAUTH_FIRST_PARTY_CLIENTS` | Comma-separated client IDs operated by this deployment; the identity-takeover warning on consent is not shown for one that is also trusted |
+| `PDS_OAUTH_SPACE_CLIENTS` | Comma-separated client IDs that may use every space an account can with `transition:generic` alone (see below) |
+| `PDS_LEXICON_AUTHORITY_DID` | The account to fetch every permission set and space type from, instead of the one each NSID's DNS record names |
 | `PDS_DPOP_SECRET` | 32 hex bytes keying DPoP nonces; random per process when unset |
+
+An OAuth session uses spaces through its `space:` scopes, or those of a
+permission set it includes. `transition:generic` gives no access to them, so
+**from 1.16.0 on, a client that asks for nothing else is refused there**. List
+it in `PDS_OAUTH_SPACE_CLIENTS` until it asks for `space:` scopes. Its users
+then see on the consent page that it has access to all their spaces. Sessions
+made with an account password are not affected.
 
 ### Browser pages
 
@@ -309,22 +431,27 @@ shape (`level` 30/40/50, `time`, `pid`, `hostname`, `name`, `msg`, nested
 fields), with every request logged as `request completed`.
 
 Repository exports and blob downloads are streamed and bounded by
-`PDS_MAX_CONCURRENT_EXPORTS` and `PDS_MAX_CONCURRENT_BLOB_READS`. Uploads
-are spooled to disk and refused with `413 PayloadTooLarge` one byte past
-`PDS_BLOB_UPLOAD_LIMIT`.
+`PDS_MAX_CONCURRENT_EXPORTS`, `PDS_MAX_CONCURRENT_SPACE_EXPORTS` and
+`PDS_MAX_CONCURRENT_BLOB_READS`. Uploads are spooled to disk and refused with
+`413 PayloadTooLarge` one byte past `PDS_BLOB_UPLOAD_LIMIT`.
 
 With `PDS_RATE_LIMITS_ENABLED=true` the reference PDS's limits apply: 3000
 XRPC requests per address per five minutes (repository exports have their
 own 6000), and the per-route limits on session creation, account creation,
 uploads, handle updates, password and email flows, and repository writes
 (creates 3, updates 2, deletes 1 point against 5000 per hour and 35000 per
-day). An exhausted limit answers `429 RateLimitExceeded` with `RateLimit-*`
-and `Retry-After` headers. The address is the first `X-Forwarded-For`
-entry when present. With `PDS_REDIS_SCRATCH_ADDRESS` the windows live in
-that redis under the reference's keys and script (`rl-global-ip:<ip>`,
-`rl-repo-write-hour:<did>`, `com.atproto.server.createSession-0:<key>`,
-and so on), so a reference PDS sharing the redis charges the same budgets;
-a redis that stops answering lets requests through and counts them in
+day). Writes to spaces are counted the same way against a budget of their
+own, and so are changes to a space's members (2 points for each put, 1 for
+each removed). What other servers report (`notifyRepoUpdate`,
+`notifyCredentialsRevoked`) is limited to 1500 an hour and 10000 a day for
+each account they report for. An exhausted limit answers
+`429 RateLimitExceeded` with `RateLimit-*` and `Retry-After` headers. The
+address is the first `X-Forwarded-For` entry when present. With
+`PDS_REDIS_SCRATCH_ADDRESS` the windows live in that redis under the
+reference's keys and script (`rl-global-ip:<ip>`,
+`rl-repo-write-hour:<did>`, `com.atproto.server.createSession-0:<key>`, and
+so on), so a reference PDS sharing the redis charges the same budgets; a
+redis that stops answering lets requests through and counts them in
 `pds_rate_limit_store_errors_total`. Without it the windows live in this
 process's memory.
 

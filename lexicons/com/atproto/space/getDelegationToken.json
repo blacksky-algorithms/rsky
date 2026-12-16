@@ -4,14 +4,14 @@
   "defs": {
     "main": {
       "type": "query",
-      "description": "Mint a delegation token for a space, proving the application is acting on the user's behalf when it asks the space authority for a space credential. The token is single-use, short-lived, and addressed to the space authority. Requires a covering OAuth scope with a read grant; served by the requesting user's PDS.",
+      "description": "Get a delegation token for a space, to exchange with the space host for a space credential. Requires auth, implemented by PDS.",
       "parameters": {
         "type": "params",
         "required": ["space"],
         "properties": {
           "space": {
             "type": "string",
-            "description": "Permissioned space URI, in the form at://{authority}/space/{spaceType}/{skey}. Not a standard at-uri."
+            "format": "space-ref"
           }
         }
       },
@@ -22,8 +22,7 @@
           "required": ["token"],
           "properties": {
             "token": {
-              "type": "string",
-              "description": "Delegation token (JWT) signed by the account's signing key."
+              "type": "string"
             }
           }
         }

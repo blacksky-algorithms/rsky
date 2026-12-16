@@ -355,6 +355,7 @@ a.item:hover, button.item:hover { background: var(--muted); }
 .permission-groups { display: flex; flex-direction: column; gap: 0.5rem; }
 .permission-group { display: flex; flex-direction: column; align-items: stretch; gap: 0.5rem; }
 .permission-intro { color: var(--muted-foreground); font-size: 0.8125rem; }
+.permission-list { display: flex; flex-direction: column; gap: 0.25rem; padding-left: 1rem; list-style: disc; font-size: 0.8125rem; word-break: break-word; }
 .table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius-lg); }
 .table { width: 100%; border-collapse: collapse; font-size: 0.8125rem; }
 .table th, .table td { padding: 0.5rem 0.625rem; text-align: left; vertical-align: top; border-bottom: 1px solid var(--border); }

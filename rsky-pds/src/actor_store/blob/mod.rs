@@ -1,7 +1,6 @@
 use crate::actor_store::blobstore::BlobStore;
 use crate::actor_store::db::{ActorDb, Blob as BlobRow};
 use crate::actor_store::repo::sql_repo::placeholders;
-use crate::background::BackgroundQueue;
 use crate::image;
 use anyhow::{bail, Result};
 use aws_sdk_s3::primitives::ByteStream;
@@ -17,6 +16,7 @@ use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub struct BlobMetadata {
     pub temp_key: String,
@@ -30,7 +30,6 @@ pub struct BlobMetadata {
 pub struct BlobReader {
     pub blobstore: Arc<dyn BlobStore>,
     pub db: ActorDb,
-    pub background_queue: BackgroundQueue,
     /// Another implementation may still serve this store's objects, so
     /// nothing is deleted from object storage; dereferenced objects are
     /// journaled for a collector that runs once that is no longer true.
@@ -168,6 +167,10 @@ pub struct BlobWork {
     pub created_at: String,
 }
 
+/// How long one journaled deletion or restoration may keep the store's writes
+/// waiting.
+const BLOB_WORK_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Where a restoration stopped; tests stop after a step to stand in for a
 /// crash there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,7 +271,7 @@ fn clear_takedown_at_version_in(
     Ok(changed == 1)
 }
 
-fn query_strings<P: rusqlite::ToSql>(
+pub(crate) fn query_strings<P: rusqlite::ToSql>(
     conn: &rusqlite::Connection,
     sql: &str,
     params: &[P],
@@ -294,14 +297,11 @@ fn written_blobs(writes: &[PreparedWrite]) -> Vec<(&PreparedBlobRef, &str)> {
         .collect()
 }
 
-/// Removes the blob registrations a set of writes dereferences, on a
-/// connection inside a transaction, and journals the objects for deletion
-/// or deferred collection.
-pub fn dereference_blobs_in(
+/// Removes the associations of the records a set of writes deletes or
+/// replaces, and answers the blobs they named.
+fn dereference_blobs_in(
     conn: &rusqlite::Connection,
     writes: &[PreparedWrite],
-    coexistence: bool,
-    now: &str,
 ) -> Result<Vec<String>> {
     let uris: Vec<&str> = writes
         .iter()
@@ -311,50 +311,43 @@ pub fn dereference_blobs_in(
             PreparedWrite::Create(_) => None,
         })
         .collect();
-    if uris.is_empty() {
-        return Ok(vec![]);
-    }
-    let deleted_repo_blob_cids = query_strings(
+    query_strings(
         conn,
         &format!(
             "DELETE FROM record_blob WHERE \"recordUri\" IN ({}) RETURNING \"blobCid\"",
             placeholders(uris.len())
         ),
         &uris,
-    )?;
-    if deleted_repo_blob_cids.is_empty() {
+    )
+}
+
+/// Drops the registration of each blob in `cids` that no record names any
+/// more, public or in a space, and journals its object for deletion or
+/// deferred collection. Runs in the transaction that removed the references,
+/// after any new ones were added. Answers the blobs it released.
+pub(crate) fn release_blobs_in(
+    conn: &rusqlite::Connection,
+    cids: &[String],
+    coexistence: bool,
+    now: &str,
+) -> Result<Vec<String>> {
+    if cids.is_empty() {
         return Ok(vec![]);
     }
-    let still_referenced = query_strings(
+    let released = query_strings(
         conn,
-        &format!(
-            "SELECT \"blobCid\" FROM record_blob WHERE \"blobCid\" IN ({})",
-            placeholders(deleted_repo_blob_cids.len())
-        ),
-        &deleted_repo_blob_cids,
+        "DELETE FROM blob WHERE cid IN (SELECT value FROM json_each(?1)) \
+         AND NOT EXISTS (SELECT 1 FROM record_blob WHERE \"blobCid\" = blob.cid) \
+         AND NOT EXISTS (SELECT 1 FROM space_blob_ref WHERE blob_cid = blob.cid) \
+         RETURNING cid",
+        &[serde_json::to_string(cids)?],
     )?;
-    let newly_written: Vec<String> = written_blobs(writes)
-        .into_iter()
-        .map(|(blob, _)| blob.cid.to_string())
-        .collect();
-    let cids_to_delete: Vec<String> = deleted_repo_blob_cids
-        .into_iter()
-        .filter(|cid| !still_referenced.contains(cid) && !newly_written.contains(cid))
-        .collect();
-    if cids_to_delete.is_empty() {
-        return Ok(vec![]);
-    }
-    let sql = format!(
-        "DELETE FROM blob WHERE cid IN ({})",
-        placeholders(cids_to_delete.len())
-    );
-    conn.execute(&sql, rusqlite::params_from_iter(cids_to_delete.iter()))?;
     let state = if coexistence {
         BlobWorkState::GcDeferred
     } else {
         BlobWorkState::DeletePending
     };
-    for cid in &cids_to_delete {
+    for cid in &released {
         insert_blob_work_in(
             conn,
             BlobWorkKind::Permanent,
@@ -365,50 +358,51 @@ pub fn dereference_blobs_in(
             now,
         )?;
     }
-    Ok(cids_to_delete)
+    Ok(released)
 }
 
-/// Records a promotion: the temporary key is cleared, and under coexistence
+/// Records promotions: each temporary key is cleared, and under coexistence
 /// the temporary object, which was copied rather than moved, is left for
 /// the collector.
-fn record_promotion_in(
+pub(crate) fn record_promotions_in(
     conn: &rusqlite::Connection,
-    blob: &PromotedBlob,
+    promoted: &[PromotedBlob],
     coexistence: bool,
     now: &str,
 ) -> Result<()> {
-    conn.execute(
-        "UPDATE blob SET \"tempKey\" = NULL WHERE cid = ?1 AND \"tempKey\" = ?2",
-        rusqlite::params![blob.cid.to_string(), blob.temp_key],
-    )?;
-    if coexistence {
-        insert_blob_work_in(
-            conn,
-            BlobWorkKind::Temp,
-            &blob.temp_key,
-            Some(&blob.cid.to_string()),
-            BlobWorkState::GcDeferred,
-            None,
-            now,
+    for blob in promoted {
+        let recorded = conn.execute(
+            "UPDATE blob SET \"tempKey\" = NULL WHERE cid = ?1 AND \"tempKey\" = ?2",
+            rusqlite::params![blob.cid.to_string(), blob.temp_key],
         )?;
+        if coexistence && recorded > 0 {
+            insert_blob_work_in(
+                conn,
+                BlobWorkKind::Temp,
+                &blob.temp_key,
+                Some(&blob.cid.to_string()),
+                BlobWorkState::GcDeferred,
+                None,
+                now,
+            )?;
+        }
     }
     Ok(())
 }
 
 /// Records a write's blob effects on a connection inside a transaction:
-/// dereferenced registrations go, promoted blobs lose their temporary key,
-/// and the written records are associated with their blobs.
+/// promoted blobs lose their temporary key, the written records are
+/// associated with their blobs, and blobs nothing names any more are
+/// released. Answers the blobs it released.
 pub fn apply_write_blobs_in(
     conn: &rusqlite::Connection,
     writes: &[PreparedWrite],
     promoted: &[PromotedBlob],
     coexistence: bool,
     now: &str,
-) -> Result<()> {
-    dereference_blobs_in(conn, writes, coexistence, now)?;
-    for blob in promoted {
-        record_promotion_in(conn, blob, coexistence, now)?;
-    }
+) -> Result<Vec<String>> {
+    let dereferenced = dereference_blobs_in(conn, writes)?;
+    record_promotions_in(conn, promoted, coexistence, now)?;
     let mut associate = conn.prepare_cached(
         "INSERT INTO record_blob (\"blobCid\", \"recordUri\") VALUES (?1, ?2) \
          ON CONFLICT DO NOTHING",
@@ -416,7 +410,7 @@ pub fn apply_write_blobs_in(
     for (blob, uri) in written_blobs(writes) {
         associate.execute(rusqlite::params![blob.cid.to_string(), uri])?;
     }
-    Ok(())
+    release_blobs_in(conn, &dereferenced, coexistence, now)
 }
 
 pub struct ListMissingBlobsOpts {
@@ -456,16 +450,10 @@ fn blob_from_row(row: &rusqlite::Row) -> Result<BlobRow, rusqlite::Error> {
 
 // Handles blob metadata rows in the per-actor db plus blobstore lifecycle
 impl BlobReader {
-    pub fn new(
-        blobstore: Arc<dyn BlobStore>,
-        db: ActorDb,
-        background_queue: BackgroundQueue,
-        coexistence: bool,
-    ) -> Self {
+    pub fn new(blobstore: Arc<dyn BlobStore>, db: ActorDb, coexistence: bool) -> Self {
         BlobReader {
             blobstore,
             db,
-            background_queue,
             coexistence,
         }
     }
@@ -512,6 +500,25 @@ impl BlobReader {
                     .query_map([cid.to_string()], |row| row.get::<_, String>(0))?
                     .collect::<Result<Vec<String>, rusqlite::Error>>()?;
                 Ok(rows)
+            })
+            .await
+    }
+
+    /// Whether any record in the **public** repo references this blob.
+    ///
+    /// `record_blob` holds links from public records only -- a space record's
+    /// blobs are tracked by the space store, not here -- so this is the test
+    /// for "may the public sync surface serve it". The reference gates
+    /// `sync.getBlob` on the same predicate (`hasRecordsForBlob`).
+    pub async fn has_records_for_blob(&self, cid: Cid) -> Result<bool> {
+        self.db
+            .run(move |conn| {
+                let referenced: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM record_blob WHERE \"blobCid\" = ?1)",
+                    [cid.to_string()],
+                    |row| row.get(0),
+                )?;
+                Ok(referenced)
             })
             .await
     }
@@ -706,31 +713,64 @@ impl BlobReader {
     ) -> Result<Vec<PromotedBlob>> {
         let mut promoted = Vec::new();
         for (blob, _) in written_blobs(writes) {
-            let cid = blob.cid;
-            let found: Option<BlobRow> = self
-                .db
-                .run(move |conn| {
-                    Ok(conn
-                        .query_row(
-                            "SELECT * FROM blob WHERE cid = ?1 AND \"takedownRef\" IS NULL",
-                            [cid.to_string()],
-                            blob_from_row,
-                        )
-                        .optional()?)
-                })
-                .await?;
-            let Some(found) = found else {
-                if tolerate_missing {
-                    tracing::debug!(cid = %cid, "written record references a blob not yet uploaded");
-                    continue;
+            match self.promote_blob(blob).await {
+                Err(error) if tolerate_missing && is_missing(&error) => {
+                    tracing::debug!(cid = %blob.cid, "written record references a blob not yet uploaded");
                 }
-                bail!("Could not find blob: {:?}", cid.to_string())
-            };
-            verify_blob(blob, &found).await?;
-            if let Some(temp_key) = found.temp_key {
-                self.promote(&temp_key, cid).await?;
-                promoted.push(PromotedBlob { cid, temp_key });
+                promotion => promoted.extend(promotion?),
             }
+        }
+        Ok(promoted)
+    }
+
+    /// Moves a referenced blob out of temporary storage if it is still
+    /// there. The caller records the promotion this answers.
+    pub async fn promote_blob(&self, blob: &PreparedBlobRef) -> Result<Option<PromotedBlob>> {
+        let cid = blob.cid;
+        let found: Option<BlobRow> = self
+            .db
+            .run(move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT * FROM blob WHERE cid = ?1 AND \"takedownRef\" IS NULL",
+                        [cid.to_string()],
+                        blob_from_row,
+                    )
+                    .optional()?)
+            })
+            .await?;
+        let found = found.ok_or(BlobMismatch::Missing(cid))?;
+        let Some(temp_key) = found.temp_key.clone() else {
+            return Ok(None);
+        };
+        verify_blob(blob, &found).await?;
+        self.promote(&temp_key, cid).await?;
+        Ok(Some(PromotedBlob { cid, temp_key }))
+    }
+
+    /// Promotes each blob in `cids` that is uploaded and still temporary. One
+    /// that is uploaded later is promoted by its upload.
+    pub async fn promote_uploaded(&self, cids: &[String]) -> Result<Vec<PromotedBlob>> {
+        let cids = serde_json::to_string(cids)?;
+        let temporary: Vec<(String, String)> = self
+            .db
+            .run(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT cid, \"tempKey\" FROM blob WHERE \"tempKey\" IS NOT NULL \
+                     AND \"takedownRef\" IS NULL \
+                     AND cid IN (SELECT value FROM json_each(?1))",
+                )?;
+                let rows = stmt
+                    .query_map([&cids], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<Vec<(String, String)>, rusqlite::Error>>()?;
+                Ok(rows)
+            })
+            .await?;
+        let mut promoted = Vec::with_capacity(temporary.len());
+        for (cid, temp_key) in temporary {
+            let cid = Cid::from_str(&cid)?;
+            self.promote(&temp_key, cid).await?;
+            promoted.push(PromotedBlob { cid, temp_key });
         }
         Ok(promoted)
     }
@@ -752,79 +792,68 @@ impl BlobReader {
         }
     }
 
-    /// The write path as one unit, for callers outside a store transaction:
-    /// promote, record the effects, then run any deletion the write left.
-    pub async fn process_write_blobs(&self, writes: Vec<PreparedWrite>) -> Result<()> {
-        let promoted = self.promote_write_blobs(&writes, false).await?;
-        let coexistence = self.coexistence;
-        let now = now();
+    /// The journaled deletions and restorations still to run, oldest first.
+    pub async fn pending_blob_work(&self) -> Result<Vec<i64>> {
         self.db
-            .tx(move |tx| apply_write_blobs_in(tx, &writes, &promoted, coexistence, &now))
+            .run(|conn| {
+                let mut stmt =
+                    conn.prepare("SELECT id FROM blob_work WHERE state IN (?1, ?2) ORDER BY id")?;
+                let ids = stmt
+                    .query_map(
+                        [
+                            BlobWorkState::DeletePending.as_str(),
+                            BlobWorkState::RestorePending.as_str(),
+                        ],
+                        |row| row.get(0),
+                    )?
+                    .collect::<Result<Vec<i64>, rusqlite::Error>>()?;
+                Ok(ids)
+            })
+            .await
+    }
+
+    /// Runs one journaled deletion or restoration, unless it has been dealt
+    /// with since it was listed. A failure is logged and the row stays
+    /// pending for the next run. The caller keeps the store's writes out, or
+    /// one could come to reference the object while it is being deleted.
+    pub async fn run_blob_work(&self, id: i64) -> Result<()> {
+        self.run_blob_work_within(id, BLOB_WORK_TIMEOUT).await
+    }
+
+    async fn run_blob_work_within(&self, id: i64, timeout: Duration) -> Result<()> {
+        let work = self
+            .db
+            .run(move |conn| {
+                let mut stmt = conn.prepare(&format!("{SELECT_BLOB_WORK} WHERE id = ?1"))?;
+                let work = stmt.query_and_then([id], blob_work_from_row)?.next();
+                work.transpose()
+            })
             .await?;
-        self.queue_blob_work();
+        let Some(work) = work else { return Ok(()) };
+        let run = async {
+            match work.state {
+                BlobWorkState::DeletePending => self.run_delete(&work).await,
+                BlobWorkState::RestorePending => self.run_restore(&work, None).await,
+                _ => Ok(()),
+            }
+        };
+        let ran = tokio::time::timeout(timeout, run).await;
+        if let Err(error) = ran.unwrap_or_else(|elapsed| Err(elapsed.into())) {
+            tracing::error!(%error, id, key = work.key, "blob work failed and stays pending");
+        }
         Ok(())
     }
 
-    /// Runs the journaled object deletions in the background.
-    pub fn queue_blob_work(&self) {
-        let worker = BlobReader {
-            blobstore: self.blobstore.clone(),
-            db: self.db.clone(),
-            background_queue: self.background_queue.clone(),
-            coexistence: self.coexistence,
+    /// Deletes one released object, unless a record or an upload has named
+    /// its content again since.
+    async fn run_delete(&self, work: &BlobWork) -> Result<()> {
+        let state = if self.is_referenced(&work.key).await? {
+            BlobWorkState::Superseded
+        } else {
+            self.blobstore.delete(Cid::from_str(&work.key)?).await?;
+            BlobWorkState::Done
         };
-        self.background_queue
-            .add(async move { worker.run_blob_work().await });
-    }
-
-    /// Deletes every object journaled `delete-pending` and marks the row
-    /// done; a row whose deletion fails stays pending for the next run.
-    pub async fn run_blob_work(&self) -> Result<()> {
-        let all = self.blob_work().await?;
-        for restore in all
-            .iter()
-            .filter(|work| work.state == BlobWorkState::RestorePending)
-        {
-            self.run_restore(restore, None).await?;
-        }
-        let pending: Vec<BlobWork> = all
-            .into_iter()
-            .filter(|work| work.state == BlobWorkState::DeletePending)
-            .collect();
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let cids = pending
-            .iter()
-            .filter(|work| work.kind == BlobWorkKind::Permanent)
-            .map(|work| Cid::from_str(&work.key).map_err(anyhow::Error::new))
-            .collect::<Result<Vec<Cid>>>()?;
-        if !cids.is_empty() {
-            self.blobstore.delete_many(cids).await?;
-        }
-        let ids: Vec<i64> = pending.iter().map(|work| work.id).collect();
-        let done_at = now();
-        self.db
-            .run(move |conn| {
-                let sql = format!(
-                    "UPDATE blob_work SET state = ?1, \"updatedAt\" = ?2 WHERE id IN ({})",
-                    placeholders(ids.len())
-                );
-                let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![
-                    Box::new(BlobWorkState::Done.as_str()),
-                    Box::new(done_at.clone()),
-                ];
-                params.extend(
-                    ids.iter()
-                        .map(|id| Box::new(*id) as Box<dyn rusqlite::types::ToSql>),
-                );
-                conn.execute(
-                    &sql,
-                    rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
-                )?;
-                Ok(())
-            })
-            .await
+        self.set_blob_work_state(work.id, state).await
     }
 
     pub async fn blob_work(&self) -> Result<Vec<BlobWork>> {
@@ -852,13 +881,15 @@ impl BlobReader {
             .await
     }
 
-    /// Whether any record or registration still names the content.
+    /// Whether any record, public or in a space, or any registration still
+    /// names the content.
     pub async fn is_referenced(&self, cid: &str) -> Result<bool> {
         let cid = cid.to_owned();
         self.db
             .run(move |conn| {
                 let referenced: bool = conn.query_row(
                     "SELECT EXISTS (SELECT 1 FROM record_blob WHERE \"blobCid\" = ?1) \
+                     OR EXISTS (SELECT 1 FROM space_blob_ref WHERE blob_cid = ?1) \
                      OR EXISTS (SELECT 1 FROM blob WHERE cid = ?1)",
                     [cid.as_str()],
                     |row| row.get(0),
@@ -871,43 +902,37 @@ impl BlobReader {
     /// Rows still owed to a worker; the drain and convergence predicates
     /// wait on this count.
     pub async fn nonterminal_blob_work(&self) -> Result<usize> {
-        Ok(self
-            .blob_work()
-            .await?
+        let states = BlobWorkState::ALL
             .into_iter()
-            .filter(|work| !work.state.is_terminal())
-            .count())
+            .filter(|state| !state.is_terminal())
+            .map(BlobWorkState::as_str)
+            .collect::<Vec<_>>();
+        self.db
+            .run(move |conn| {
+                let count: i64 = conn.query_row(
+                    &format!(
+                        "SELECT count(*) FROM blob_work WHERE state IN ({})",
+                        placeholders(states.len())
+                    ),
+                    rusqlite::params_from_iter(states.iter()),
+                    |row| row.get(0),
+                )?;
+                Ok(count as usize)
+            })
+            .await
     }
 
     pub async fn verify_blob_and_make_permanent(&self, blob: PreparedBlobRef) -> Result<()> {
-        let cid = blob.cid;
-        let found: Option<BlobRow> = self
-            .db
-            .run(move |conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT * FROM blob WHERE cid = ?1 AND \"takedownRef\" IS NULL",
-                        [cid.to_string()],
-                        blob_from_row,
-                    )
-                    .optional()?)
+        let Some(promoted) = self.promote_blob(&blob).await? else {
+            return Ok(());
+        };
+        let coexistence = self.coexistence;
+        let now = now();
+        self.db
+            .tx(move |tx| {
+                record_promotions_in(tx, std::slice::from_ref(&promoted), coexistence, &now)
             })
-            .await?;
-        if let Some(found) = found {
-            verify_blob(&blob, &found).await?;
-            if let Some(temp_key) = found.temp_key {
-                self.promote(&temp_key, cid).await?;
-                let promoted = PromotedBlob { cid, temp_key };
-                let coexistence = self.coexistence;
-                let now = now();
-                self.db
-                    .tx(move |tx| record_promotion_in(tx, &promoted, coexistence, &now))
-                    .await?;
-            }
-            Ok(())
-        } else {
-            bail!("Could not find blob: {:?}", blob.cid.to_string())
-        }
+            .await
     }
 
     pub async fn associate_blob(&self, blob: PreparedBlobRef, record_uri: String) -> Result<()> {
@@ -1205,11 +1230,19 @@ pub async fn accepted_mime(mime: String, accepted: Vec<String>) -> bool {
     accepted.contains(&mime)
 }
 
-/// A record's blob reference that disagrees with the stored blob.
+/// A record's blob reference that disagrees with the stored blobs.
 #[derive(Debug, thiserror::Error)]
 pub enum BlobMismatch {
+    #[error("Could not find blob: {0}")]
+    Missing(Cid),
     #[error("Referenced Mimetype does not match stored blob. Expected: {expected}, Got: {got}")]
     MimeType { expected: String, got: String },
+}
+
+fn is_missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref()
+        .is_some_and(|mismatch| matches!(mismatch, BlobMismatch::Missing(_)))
 }
 
 /// The stored blob must be what the record says it is. Like the
@@ -1251,11 +1284,34 @@ mod tests {
             .await
             .unwrap();
         let store = Arc::new(MemoryBlobStore::default());
-        let reader = BlobReader::new(store.clone(), db, BackgroundQueue::default(), false);
+        let reader = BlobReader::new(store.clone(), db, false);
         TestBlobReader {
             reader,
             store,
             _dir: dir,
+        }
+    }
+
+    impl TestBlobReader {
+        /// The blob half of a public write.
+        async fn write(&self, writes: Vec<PreparedWrite>) -> Vec<String> {
+            let promoted = self
+                .reader
+                .promote_write_blobs(&writes, false)
+                .await
+                .unwrap();
+            let coexistence = self.reader.coexistence;
+            self.reader
+                .db
+                .tx(move |tx| apply_write_blobs_in(tx, &writes, &promoted, coexistence, &now()))
+                .await
+                .unwrap()
+        }
+
+        async fn run_pending(&self) {
+            for id in self.reader.pending_blob_work().await.unwrap() {
+                self.reader.run_blob_work(id).await.unwrap();
+            }
         }
     }
 
@@ -1658,6 +1714,14 @@ mod tests {
         })
     }
 
+    fn deletion_of(uri: &str) -> PreparedWrite {
+        PreparedWrite::Delete(PreparedDelete {
+            action: WriteOpAction::Delete,
+            uri: uri.to_owned(),
+            swap_cid: None,
+        })
+    }
+
     fn takedown(applied: bool) -> StatusAttr {
         StatusAttr {
             applied,
@@ -1675,11 +1739,8 @@ mod tests {
         let blob = upload(&t, b"shared object").await;
         let cid = blob.get_cid().unwrap();
         let uri = "at://did:example:alice/app.bsky.feed.post/3jt5vlkoraa2a";
-        t.reader
-            .process_write_blobs(vec![post_with(uri, &blob)])
-            .await
-            .unwrap();
-        t.reader.background_queue.process_all().await;
+        t.write(vec![post_with(uri, &blob)]).await;
+        t.run_pending().await;
         assert!(t.store.has_stored(cid).await.unwrap());
         let work = t.reader.blob_work().await.unwrap();
         assert_eq!(work.len(), 1);
@@ -1693,7 +1754,7 @@ mod tests {
         // will reference; it is journaled for the collector
         let again = upload(&t, b"shared object").await;
         assert_eq!(again.get_cid().unwrap(), cid);
-        t.reader.background_queue.process_all().await;
+        t.run_pending().await;
         assert!(t.reader.get_blob_metadata(cid).await.is_ok());
         let work = t.reader.blob_work().await.unwrap();
         assert_eq!(work.len(), 2);
@@ -1714,21 +1775,18 @@ mod tests {
             .update_blob_takedown_status(cid, takedown(false))
             .await
             .unwrap();
-        t.reader.queue_blob_work();
-        t.reader.background_queue.process_all().await;
+        t.run_pending().await;
         assert!(t.reader.get_blob_metadata(cid).await.is_ok());
         assert_eq!(t.reader.moderation_version(cid).await.unwrap(), 2);
 
         // dereferencing journals the permanent object instead of deleting it
-        t.reader
-            .process_write_blobs(vec![PreparedWrite::Delete(PreparedDelete {
-                action: WriteOpAction::Delete,
-                uri: uri.to_owned(),
-                swap_cid: None,
-            })])
-            .await
-            .unwrap();
-        t.reader.background_queue.process_all().await;
+        t.write(vec![PreparedWrite::Delete(PreparedDelete {
+            action: WriteOpAction::Delete,
+            uri: uri.to_owned(),
+            swap_cid: None,
+        })])
+        .await;
+        t.run_pending().await;
         assert!(t.store.has_stored(cid).await.unwrap());
         assert_eq!(t.reader.nonterminal_blob_work().await.unwrap(), 0);
         assert_eq!(t.store.destructive_calls(), 0);
@@ -1785,8 +1843,7 @@ mod tests {
             .unwrap();
         assert!(t.reader.get_blob_metadata(cid).await.is_err());
         // the worker finishes what was left
-        t.reader.queue_blob_work();
-        t.reader.background_queue.process_all().await;
+        t.run_pending().await;
         assert!(t.reader.get_blob_metadata(cid).await.is_ok());
         assert!(t.store.has_stored(cid).await.unwrap());
         assert!(t.store.has_quarantined(&cid), "the source is retained");
@@ -1933,14 +1990,14 @@ mod tests {
             .unwrap(),
             blobs: vec![prepared_ref(&blob)],
         });
-        t.reader.process_write_blobs(vec![create]).await.unwrap();
+        t.write(vec![create]).await;
         let delete = PreparedWrite::Delete(PreparedDelete {
             action: WriteOpAction::Delete,
             uri: record_uri,
             swap_cid: None,
         });
-        t.reader.process_write_blobs(vec![delete]).await.unwrap();
-        t.reader.background_queue.process_all().await;
+        t.write(vec![delete]).await;
+        t.run_pending().await;
         assert_eq!(t.reader.blob_count().await.unwrap(), 0);
         assert!(t.store.has_stored(cid).await.unwrap());
         let work = t.reader.blob_work().await.unwrap();
@@ -1973,8 +2030,8 @@ mod tests {
             .unwrap(),
             blobs: vec![prepared_ref(&blob)],
         });
-        t.reader.process_write_blobs(vec![create]).await.unwrap();
-        t.reader.background_queue.process_all().await;
+        t.write(vec![create]).await;
+        t.run_pending().await;
         let delete = PreparedWrite::Delete(PreparedDelete {
             action: WriteOpAction::Delete,
             uri: record_uri,
@@ -1997,7 +2054,7 @@ mod tests {
         assert_eq!(t.reader.nonterminal_blob_work().await.unwrap(), 1);
         assert!(t.store.has_stored(cid).await.unwrap());
 
-        t.reader.run_blob_work().await.unwrap();
+        t.run_pending().await;
         assert!(!t.store.has_stored(cid).await.unwrap());
         assert_eq!(
             t.reader.blob_work().await.unwrap()[0].state,
@@ -2005,7 +2062,56 @@ mod tests {
         );
         assert_eq!(t.reader.nonterminal_blob_work().await.unwrap(), 0);
         // nothing pending is a no-op
-        t.reader.run_blob_work().await.unwrap();
+        t.run_pending().await;
+    }
+
+    /// The object store may never answer; the store's writes wait for it only
+    /// so long, and the deletion is tried again later.
+    #[tokio::test]
+    async fn a_deletion_the_store_never_answers_stays_pending() {
+        let t = test_reader().await;
+        let uri = "at://did:example:alice/app.bsky.feed.post/3jt5vlkoraa2a";
+        let blob = upload(&t, b"never answered").await;
+        t.write(vec![post_with(uri, &blob)]).await;
+        t.write(vec![deletion_of(uri)]).await;
+        t.store.hang_deletes();
+        let [id] = t.reader.pending_blob_work().await.unwrap()[..] else {
+            panic!("one deletion is journaled")
+        };
+        t.reader
+            .run_blob_work_within(id, Duration::from_millis(1))
+            .await
+            .unwrap();
+        assert_eq!(t.reader.pending_blob_work().await.unwrap(), [id]);
+        // a row that is gone, or was dealt with meanwhile, is left alone
+        t.reader.run_blob_work(id + 1).await.unwrap();
+        t.reader
+            .set_blob_work_state(id, BlobWorkState::Done)
+            .await
+            .unwrap();
+        t.reader.run_blob_work(id).await.unwrap();
+    }
+
+    /// The declared type is checked when a blob is first used. A blob already
+    /// in permanent storage passed that check, and the reference does not
+    /// repeat it.
+    #[tokio::test]
+    async fn a_mime_type_is_checked_only_until_the_blob_is_permanent() {
+        let t = test_reader().await;
+        let blob = upload(&t, b"declared otherwise").await;
+        let mut declared_otherwise = prepared_ref(&blob);
+        declared_otherwise.mime_type = "image/png".to_owned();
+        let refused = t.reader.promote_blob(&declared_otherwise).await;
+        assert!(matches!(
+            refused.unwrap_err().downcast_ref::<BlobMismatch>(),
+            Some(BlobMismatch::MimeType { .. })
+        ));
+        t.reader
+            .verify_blob_and_make_permanent(prepared_ref(&blob))
+            .await
+            .unwrap();
+        let promoted = t.reader.promote_blob(&declared_otherwise).await.unwrap();
+        assert!(promoted.is_none());
     }
 
     #[tokio::test]
@@ -2066,7 +2172,7 @@ mod tests {
             .unwrap(),
             blobs: vec![prepared_ref(&blob)],
         });
-        t.reader.process_write_blobs(vec![create]).await.unwrap();
+        t.write(vec![create]).await;
         assert!(t.store.has_stored(cid).await.unwrap());
         assert_eq!(
             t.reader.get_records_for_blob(cid).await.unwrap(),
@@ -2079,8 +2185,8 @@ mod tests {
             uri: record_uri.clone(),
             swap_cid: None,
         });
-        t.reader.process_write_blobs(vec![delete]).await.unwrap();
-        t.reader.background_queue.process_all().await;
+        t.write(vec![delete]).await;
+        t.run_pending().await;
         assert_eq!(t.reader.blob_count().await.unwrap(), 0);
         assert!(!t.store.has_stored(cid).await.unwrap());
         assert!(t.reader.get_records_for_blob(cid).await.unwrap().is_empty());
@@ -2091,10 +2197,7 @@ mod tests {
             uri: record_uri,
             swap_cid: None,
         });
-        t.reader
-            .process_write_blobs(vec![delete_again])
-            .await
-            .unwrap();
+        t.write(vec![delete_again]).await;
     }
 
     #[tokio::test]
@@ -2127,8 +2230,8 @@ mod tests {
             .unwrap(),
             blobs: vec![prepared_ref(&new_blob)],
         });
-        t.reader.process_write_blobs(vec![update]).await.unwrap();
-        t.reader.background_queue.process_all().await;
+        t.write(vec![update]).await;
+        t.run_pending().await;
 
         // old blob dereferenced and deleted, new blob permanent and associated
         assert!(!t.store.has_stored(old_cid).await.unwrap());
@@ -2212,11 +2315,8 @@ mod tests {
             .unwrap(),
             blobs: vec![prepared_ref(&new_blob)],
         });
-        t.reader
-            .process_write_blobs(vec![delete, create])
-            .await
-            .unwrap();
-        t.reader.background_queue.process_all().await;
+        t.write(vec![delete, create]).await;
+        t.run_pending().await;
         // blob is kept because the create in the same commit references it
         let cid = new_blob.get_cid().unwrap();
         assert_eq!(t.reader.blob_count().await.unwrap(), 1);
@@ -2249,8 +2349,8 @@ mod tests {
             uri: uri_one,
             swap_cid: None,
         });
-        t.reader.process_write_blobs(vec![delete]).await.unwrap();
-        t.reader.background_queue.process_all().await;
+        t.write(vec![delete]).await;
+        t.run_pending().await;
         // still referenced by uri_two, so blob row and bytes remain
         assert_eq!(t.reader.blob_count().await.unwrap(), 1);
         assert!(t.store.has_stored(cid).await.unwrap());

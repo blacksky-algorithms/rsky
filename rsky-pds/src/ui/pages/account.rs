@@ -344,8 +344,7 @@ pub struct DeletePage {
 mod tests {
     use super::*;
     use crate::ui::branding::Branding;
-    use crate::ui::scopes::permission_groups;
-    use std::collections::BTreeMap;
+    use crate::ui::scopes::{permission_groups, ScopeNames};
 
     fn shell() -> PageShell {
         let branding = Branding {
@@ -495,7 +494,7 @@ mod tests {
 
         let grouping = permission_groups(
             &["atproto".to_string(), "transition:generic".to_string()],
-            &BTreeMap::new(),
+            &ScopeNames::default(),
             false,
             Some("Blacksky"),
         );

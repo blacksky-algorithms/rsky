@@ -1,14 +1,17 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
+use crate::apis::com::atproto::space::publish::reject_managed_collections;
 use crate::apis::com::atproto::space::{
-    apply_space_writes, commit_meta, parse_space_uri, require_repo_matches_subject,
+    commit_meta, commit_space_writes, open_to_write, parse_space_uri, require_repo_matches_subject,
+    space_error,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
-use crate::config::ServerConfig;
-use crate::space_auth::session_permits;
+use crate::rate_limits::{Caller, RateLimits, DELETE_POINTS, SPACE_WRITES};
+use crate::space_auth::require_scope;
 use crate::space_scope::{SpaceAction, SpaceRequest};
+use crate::write_notices::WriteNotices;
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::{DeleteRecordInput, DeleteRecordOutput};
@@ -24,7 +27,9 @@ pub async fn space_delete_record(
     auth: AccessSpace,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
-    server_config: &State<ServerConfig>,
+    write_notices: &State<WriteNotices>,
+    limits: &State<RateLimits>,
+    caller: Caller,
 ) -> Result<Json<DeleteRecordOutput>, ApiError> {
     let DeleteRecordInput {
         space,
@@ -36,8 +41,12 @@ pub async fn space_delete_record(
     let space_id = parse_space_uri(&space)?;
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
+    limits
+        .consume_all(&SPACE_WRITES, &did, DELETE_POINTS, caller.bypass)
+        .await?;
     require_repo_matches_subject(&repo, &did)?;
-    if !session_permits(
+    reject_managed_collections(&collection)?;
+    require_scope(
         &credentials,
         &did,
         &space_id,
@@ -45,24 +54,23 @@ pub async fn space_delete_record(
             action: SpaceAction::Delete,
             collection: collection.clone(),
         },
-    ) {
-        return Err(ApiError::AuthRequiredError(
-            "session does not cover this space".to_string(),
-        ));
+    )?;
+    let store = open_to_write(actor_store, blobstore_factory, &did, &space_id).await?;
+    let record = store
+        .space
+        .get_record(&space_id.uri(), &collection, &rkey)
+        .await
+        .map_err(space_error)?;
+    // Idempotent, as `com.atproto.repo.deleteRecord` is.
+    if record.is_none() && swap_record.is_none() {
+        return Ok(Json(DeleteRecordOutput { commit: None }));
     }
-    let commit = apply_space_writes(
-        actor_store,
-        blobstore_factory,
-        server_config,
-        &did,
-        &space_id,
-        vec![SpaceWrite::Delete {
-            collection,
-            rkey,
-            swap_cid: swap_record,
-        }],
-    )
-    .await?;
+    let write = SpaceWrite::Delete {
+        collection,
+        rkey,
+        swap_cid: swap_record,
+    };
+    let commit = commit_space_writes(store, write_notices, &space_id, vec![write]).await?;
     Ok(Json(DeleteRecordOutput {
         commit: Some(commit_meta(&commit)),
     }))

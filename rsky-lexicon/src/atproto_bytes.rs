@@ -69,6 +69,30 @@ impl<'de> Visitor<'de> for BytesVisitor {
     }
 }
 
+/// An optional bytes field in the same encoding. Use with
+/// `#[serde(default, skip_serializing_if = "Option::is_none")]`, so an absent
+/// field reads as `None` and `None` is left out.
+pub mod option {
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &Option<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match bytes {
+            Some(bytes) => super::serialize(bytes, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        super::deserialize(deserializer).map(Some)
+    }
+}
+
 const BASE64_PADDING_OPTIONAL: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
@@ -80,6 +104,28 @@ mod tests {
     struct Wrapper {
         #[serde(with = "crate::atproto_bytes")]
         data: Vec<u8>,
+    }
+
+    /// `option` is meant to sit beside `skip_serializing_if`, which leaves a
+    /// `None` out. Without it the field is still written, as a null.
+    #[test]
+    fn an_optional_field_serializes_none_as_null_and_some_as_bytes() {
+        #[derive(Serialize)]
+        struct Optional {
+            #[serde(with = "crate::atproto_bytes::option")]
+            data: Option<Vec<u8>>,
+        }
+        assert_eq!(
+            serde_json::to_string(&Optional { data: None }).unwrap(),
+            r#"{"data":null}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Optional {
+                data: Some(vec![1, 2, 3])
+            })
+            .unwrap(),
+            r#"{"data":{"$bytes":"AQID"}}"#
+        );
     }
 
     #[test]

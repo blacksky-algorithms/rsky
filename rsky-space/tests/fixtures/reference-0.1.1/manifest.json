@@ -1,0 +1,44 @@
+{
+  "written_by": {
+    "@atproto/space": "0.1.1",
+    "@atproto/star": "0.1.1"
+  },
+  "space_meta_version": 1,
+  "commit_version": 1,
+  "space": "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.forum/general",
+  "credential_typ": "atproto-space-credential+jwt",
+  "credential_header": {
+    "alg": "ES256K",
+    "typ": "atproto-space-credential+jwt",
+    "kid": "#atproto"
+  },
+  "vectors": {
+    "space-meta.star": {
+      "holds": "policy, two memberspace members and two writers, each section in key order; supplied to the writer out of order",
+      "keys": [
+        "policy",
+        "com.atproto.memberspace.member/did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+        "com.atproto.memberspace.member/did:plc:cccccccccccccccccccccccc",
+        "writer/did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+        "writer/did:plc:cccccccccccccccccccccccc"
+      ],
+      "bytes": 675
+    },
+    "space-meta-policy-only.star": {
+      "holds": "a policy with no policy state and no writers",
+      "keys": [
+        "policy"
+      ],
+      "bytes": 185
+    },
+    "repo.star": {
+      "holds": "three records in one collection, in key order (the repo writer requires it); 3kc carries a blob ref, so its value holds a CID link (DAG-CBOR tag 42)",
+      "keys": [
+        "com.example.post/3ka",
+        "com.example.post/3kb",
+        "com.example.post/3kc"
+      ],
+      "bytes": 484
+    }
+  }
+}

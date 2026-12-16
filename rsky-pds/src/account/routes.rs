@@ -13,7 +13,7 @@ use crate::ui::pages::account::{
 use crate::ui::pages::oauth::{ErrorPage, SignInPage, SignInView, WelcomePage};
 use crate::ui::pages::AccountCardView;
 use crate::ui::respond::{render_page, UiHtml};
-use crate::ui::scopes::permission_groups;
+use crate::ui::scopes::{permission_groups, ScopeNames};
 use crate::ui::UiState;
 use rocket::form::Form;
 use rocket::http::{CookieJar, Status};
@@ -22,7 +22,6 @@ use rocket::{FromForm, Route, State};
 use rsky_oauth::generate_session_id;
 use rsky_oauth::store::{AccountInfo, DeviceAccount};
 use rsky_oauth::OAuthError;
-use std::collections::BTreeMap;
 
 const ACCOUNT_PATH: &str = "/account";
 pub(super) const SIGN_IN_PATH: &str = "/account/sign-in";
@@ -781,12 +780,13 @@ pub async fn account_app_details(
         ));
     };
     let scope = found.scope.clone().unwrap_or_default();
-    let scopes: Vec<String> = scope.split_ascii_whitespace().map(String::from).collect();
+    let mut scopes: Vec<String> = scope.split_ascii_whitespace().map(String::from).collect();
+    shared.allow_spaces(&found.client_id, &mut scopes);
     let first_party = shared.provider.is_trusted_client(&found.client_id)
         && ui.is_first_party_client(&found.client_id);
     let grouping = permission_groups(
         &scopes,
-        &BTreeMap::new(),
+        &ScopeNames::default(),
         first_party,
         shell.app_name.as_deref(),
     );

@@ -13,7 +13,7 @@ const SPACE_TYPE: &str = "com.example.forum";
 const COLLECTION: &str = "com.example.post";
 
 #[tokio::test]
-async fn compacted_history_is_unavailable_over_the_wire() {
+async fn compacted_history_over_the_wire() {
     std::env::set_var("PDS_SPACE_OPLOG_WINDOW", "2");
     let (_dir, client) = common::get_client().await;
 
@@ -79,6 +79,24 @@ async fn compacted_history_is_unavailable_over_the_wire() {
     let auth = Header::new("Authorization", format!("Bearer {token}"));
 
     let space = format!("at://{DID}/space/{SPACE_TYPE}/self");
+    // Created before it is written to: the authority may not write into a
+    // space that does not exist. This test used to rely on the first write
+    // bringing the space into being, which left a repo with no definition.
+    let created = client
+        .post("/xrpc/com.atproto.space.createSpace")
+        .header(ContentType::JSON)
+        .header(auth.clone())
+        .body(
+            json!({
+                "spaceType": SPACE_TYPE,
+                "skey": "self",
+                "policy": {"$type": "com.atproto.personalspace.policy"},
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    assert_eq!(created.status(), Status::Ok);
     let mut revs: Vec<String> = Vec::new();
     for i in 0..5 {
         let response = client
@@ -124,6 +142,25 @@ async fn compacted_history_is_unavailable_over_the_wire() {
         .dispatch()
         .await;
     assert_eq!(response.status(), Status::BadRequest);
+
+    // The beta has no such error: a syncer is given what is kept, with the
+    // current commit, whose digest its copy will not reach.
+    for since in ["".to_string(), format!("&since={}", revs[0])] {
+        let response = client
+            .get(format!(
+                "/xrpc/com.atproto.space.listRepoOps\
+                 ?space=at:space/{DID}/{SPACE_TYPE}/self&repo={DID}{since}"
+            ))
+            .header(auth.clone())
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::Ok);
+        let body: Value = response.into_json().await.unwrap();
+        let ops = body["ops"].as_array().unwrap();
+        let kept: Vec<&str> = ops.iter().map(|op| op["rev"].as_str().unwrap()).collect();
+        assert_eq!(kept, revs[3..]);
+        assert_eq!(body["commit"]["rev"], revs[4]);
+    }
 
     // requests at or after the floor are served with the current commit
     let response = client

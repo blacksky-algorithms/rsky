@@ -5,12 +5,12 @@ use crate::apis::ApiError;
 use crate::auth_verifier::Moderator;
 use anyhow::{bail, Result};
 use futures::try_join;
-use lexicon_cid::Cid;
 use rocket::serde::json::Json;
 use rocket::State;
-use rsky_lexicon::com::atproto::admin::{RepoBlobRef, RepoRef, Subject, SubjectStatus};
+use rsky_common::ipld::parse_cid;
+use rsky_lexicon::com::atproto::admin::{RepoBlobRef, RepoRef, StatusAttr, Subject, SubjectStatus};
 use rsky_lexicon::com::atproto::repo::StrongRef;
-use std::str::FromStr;
+use rsky_space::space_id::{is_space_uri, RecordId};
 
 async fn inner_get_subject_status(
     did: Option<String>,
@@ -31,7 +31,7 @@ async fn inner_get_subject_status(
 
                 let takedown = actor_store
                     .blob
-                    .get_blob_takedown_status(Cid::from_str(&blob)?)
+                    .get_blob_takedown_status(parse_cid(&blob)?)
                     .await?;
                 if let Some(takedown) = takedown {
                     body = Some(SubjectStatus {
@@ -46,6 +46,30 @@ async fn inner_get_subject_status(
                 }
             }
         }
+    } else if let Some(uri) = uri.as_ref().filter(|uri| is_space_uri(uri)) {
+        let record = RecordId::parse(uri)?;
+        let store = actor_store
+            .read(
+                record.author.clone(),
+                blobstore_factory.blobstore(record.author.clone()),
+            )
+            .await?;
+        let found = store
+            .space
+            .get_record(&record.space.uri(), &record.collection, &record.rkey)
+            .await?;
+        // A space record is never taken down on its own.
+        body = found.map(|found| SubjectStatus {
+            subject: Subject::StrongRef(StrongRef {
+                uri: uri.clone(),
+                cid: found.cid,
+            }),
+            takedown: Some(StatusAttr {
+                applied: false,
+                r#ref: None,
+            }),
+            deactivated: None,
+        });
     } else if let Some(uri) = uri {
         let uri_without_prefix = uri.replace("at://", "");
         let parts = uri_without_prefix.split("/").collect::<Vec<&str>>();

@@ -123,11 +123,7 @@ pub async fn custom_resolve_handle(
             "Unable to resolve handle".to_string(),
         ));
     }
-    let resolved = {
-        let mut lock = id_resolver.id_resolver.write().await;
-        lock.handle.resolve(&normalized).await.ok().flatten()
-    };
-    resolution_outcome(resolved)
+    resolution_outcome(id_resolver.resolve_handle(&normalized).await)
 }
 
 fn resolution_outcome(resolved: Option<String>) -> Result<Json<ResolvedHandle>, ApiError> {

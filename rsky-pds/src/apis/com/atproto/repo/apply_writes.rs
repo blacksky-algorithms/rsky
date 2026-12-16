@@ -15,15 +15,14 @@ use crate::repo::prepare::{
 use crate::SharedSequencer;
 use anyhow::{bail, Result};
 use futures::stream::{self, StreamExt};
-use lexicon_cid::Cid;
 use rocket::serde::json::Json;
 use rocket::State;
+use rsky_common::ipld::parse_cid;
 use rsky_lexicon::com::atproto::repo::{
     ApplyWritesInput, ApplyWritesInputRefWrite, ApplyWritesOutput, ApplyWritesOutputResult,
     ApplyWritesResultCreate, ApplyWritesResultDelete, ApplyWritesResultUpdate, CommitMeta,
 };
 use rsky_repo::types::PreparedWrite;
-use std::str::FromStr;
 
 async fn inner_apply_writes(
     body: Json<ApplyWritesInput>,
@@ -101,7 +100,7 @@ async fn inner_apply_writes(
             .collect::<Result<Vec<PreparedWrite>, _>>()?;
 
         let swap_commit_cid = match swap_commit {
-            Some(swap_commit) => Some(Cid::from_str(&swap_commit)?),
+            Some(swap_commit) => Some(parse_cid(&swap_commit)?),
             None => None,
         };
 

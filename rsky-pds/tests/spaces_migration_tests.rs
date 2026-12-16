@@ -101,11 +101,21 @@ async fn an_enabled_publisher_publishes_for_hosted_accounts() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(std::fs::read_to_string(&record).unwrap(), kem_key);
-    let metrics = rsky_pds::metrics::METRICS.render().unwrap();
-    assert!(
-        metrics.contains("pds_spaces_migration_kem_keys_total{outcome=\"published\"} 1"),
-        "{metrics}"
-    );
+    // Wait for the count as well as the record. The publisher writes the
+    // record inside the publish step (`set_kem_published`) and counts the
+    // publication once that step returns (`record_kem_key("published")`), so
+    // the file can exist a moment before the metric moves. Reading the metric
+    // the instant the file appeared made this test fail on a loaded machine.
+    let want = "pds_spaces_migration_kem_keys_total{outcome=\"published\"} 1";
+    let mut metrics = String::new();
+    for _ in 0..400 {
+        metrics = rsky_pds::metrics::METRICS.render().unwrap();
+        if metrics.contains(want) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(metrics.contains(want), "{metrics}");
 
     // Shutting the server down stops the publisher.
     let stopped = client.terminate().await;

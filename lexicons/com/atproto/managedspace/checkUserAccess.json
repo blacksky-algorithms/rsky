@@ -1,0 +1,49 @@
+{
+  "lexicon": 1,
+  "id": "com.atproto.managedspace.checkUserAccess",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Check whether a user should be authorized to read or write a space. Served by the space's managingApp rather than the PDS; called by the space authority with service auth at credential mint time (read) and at write-notification time (write).",
+      "parameters": {
+        "type": "params",
+        "required": ["space", "did", "access"],
+        "properties": {
+          "space": {
+            "type": "string",
+            "description": "Permissioned space URI, in the form at://{authority}/space/{spaceType}/{skey}. Not a standard at-uri."
+          },
+          "did": {
+            "type": "string",
+            "format": "did",
+            "description": "The DID of the user requesting access."
+          },
+          "access": {
+            "type": "string",
+            "knownValues": ["read", "write"],
+            "description": "The access kind being checked. Write checks carry no clientId, since write notifications do not identify the originating app."
+          },
+          "clientId": {
+            "type": "string",
+            "description": "The attested client_id of the requesting application, if a client attestation was presented. Reads only."
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["allowed"],
+          "properties": {
+            "allowed": { "type": "boolean" },
+            "reason": {
+              "type": "string",
+              "description": "Optional application-defined explanation for the decision."
+            }
+          }
+        }
+      },
+      "errors": [{ "name": "SpaceNotFound" }]
+    }
+  }
+}

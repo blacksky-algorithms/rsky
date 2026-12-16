@@ -35,17 +35,12 @@ pub async fn resolve_handle_to_did(
     if let Ok(Some(user)) = account_manager.get_account(handle, None).await {
         return Ok(user.did);
     }
-    let resolved = {
-        let mut lock = id_resolver.id_resolver.write().await;
-        lock.handle.resolve(handle).await
-    };
-    match resolved {
-        Ok(Some(did)) => Ok(did),
-        _ => Err(ApiError::BadRequest(
+    id_resolver.resolve_handle(handle).await.ok_or_else(|| {
+        ApiError::BadRequest(
             "HandleNotFound".to_string(),
             format!("unable to resolve handle: {handle}"),
-        )),
-    }
+        )
+    })
 }
 
 pub async fn resolve_did_doc(

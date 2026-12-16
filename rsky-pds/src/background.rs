@@ -69,6 +69,11 @@ impl BackgroundQueue {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending(&self) -> usize {
+        self.state.pending.load(Ordering::SeqCst)
+    }
+
     /// Waits for every queued task to finish.
     pub async fn process_all(&self) {
         loop {

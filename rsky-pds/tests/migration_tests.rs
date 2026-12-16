@@ -875,7 +875,6 @@ async fn migration_endpoints_answer_an_unauthenticated_call_with_auth_missing() 
 /// That name is what a client branches on to stop writing to the old host and
 /// follow the account; buried in a message it reads as a generic bad request.
 #[tokio::test]
-#[ignore = "divergence: apis/mod.rs catch-all renames AccountDeactivated to InvalidRequest"]
 async fn a_write_to_a_deactivated_account_names_account_deactivated() {
     let _plc = published_key_lock().await;
     let (_dir, client) = common::get_client().await;
@@ -899,7 +898,7 @@ async fn a_write_to_a_deactivated_account_names_account_deactivated() {
         )
         .dispatch()
         .await;
-    assert_ne!(response.status(), Status::Ok);
+    assert_eq!(response.status(), Status::Unauthorized);
     assert_eq!(json_body(response).await["error"], "AccountDeactivated");
 }
 

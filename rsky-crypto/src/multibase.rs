@@ -1,7 +1,11 @@
-use anyhow::Result;
+use crate::constants::MAX_MULTIBASE_LENGTH;
+use anyhow::{bail, Result};
 
-/// Decode a multibase-prefixed string to its raw bytes.
+/// Decode a multibase-prefixed key to its raw bytes.
 pub fn multibase_to_bytes(mb: String) -> Result<Vec<u8>> {
+    if mb.len() > MAX_MULTIBASE_LENGTH {
+        bail!("Multibase key is too long: {} characters", mb.len())
+    }
     let (_base, bytes) = multibase::decode(&mb)?;
     Ok(bytes)
 }
@@ -33,5 +37,12 @@ mod tests {
     fn rejects_empty_and_unknown_prefix() {
         assert!(multibase_to_bytes(String::new()).is_err());
         assert!(multibase_to_bytes("!notmultibase".to_string()).is_err());
+    }
+
+    #[test]
+    fn rejects_a_string_longer_than_any_key() {
+        let of_length = |length: usize| format!("z{}", "1".repeat(length - 1));
+        assert!(multibase_to_bytes(of_length(MAX_MULTIBASE_LENGTH)).is_ok());
+        assert!(multibase_to_bytes(of_length(MAX_MULTIBASE_LENGTH + 1)).is_err());
     }
 }

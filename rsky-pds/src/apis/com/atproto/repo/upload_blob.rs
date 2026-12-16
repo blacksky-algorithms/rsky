@@ -74,13 +74,20 @@ async fn inner_upload_blob(
         .await?;
     let blobref = actor_store.blob.track_untethered_blob(metadata).await?;
 
-    // make the blob permanent if an associated record is already indexed
+    // Make the blob permanent if a record already references it, in the
+    // public repo or in any space. A migration imports the repo and copies
+    // the blobs afterwards, so on the new host the record is already indexed
+    // and a space record is the only thing wanting this blob.
     let records_for_blob = actor_store
         .blob
         .get_records_for_blob(blobref.get_cid()?)
         .await?;
+    let space_wants_blob = actor_store
+        .space
+        .any_space_references_blob(&blobref.get_cid()?.to_string())
+        .await?;
 
-    if !records_for_blob.is_empty() {
+    if !records_for_blob.is_empty() || space_wants_blob {
         actor_store
             .blob
             .verify_blob_and_make_permanent(PreparedBlobRef {

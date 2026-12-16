@@ -3,35 +3,31 @@
 //! `space_def` row. A PDS answers as space host only for spaces anchored on
 //! its own accounts.
 
-use crate::actor_store::space::{SpaceDefRow, SpaceStore};
+use crate::account_manager::AccountManager;
+use crate::actor_store::space::{SpaceDefRow, SpacePolicy, SpaceStore};
 use crate::actor_store::ActorStore;
 use crate::apis::ApiError;
+use crate::outbound;
 use crate::space_auth::now_secs;
 use anyhow::Result;
 use async_trait::async_trait;
 use rocket::State;
-use rsky_lexicon::com::atproto::simplespace::{
-    AppAccess as LexAppAccess, AppAccessAllowList, AppAccessOpen, Config as SimplespaceConfig,
-    Policy as LexPolicy,
-};
+use rsky_identity::did::did_resolver::DidResolver;
 use rsky_space::space_id::SpaceId;
-use rsky_space_host::appaccess::AppAccess;
 use rsky_space_host::attestation::JtiStore;
 use rsky_space_host::error::HostError;
 use rsky_space_host::keys::ResolverDocSource;
 use rsky_space_host::managing_app::HttpManagingApp;
-use rsky_space_host::membership::InMemoryMembership;
+use rsky_space_host::membership::{MemberAccess, MembershipStore};
 use rsky_space_host::policy::Policy;
 use rsky_space_host::signing::Signer;
 use rsky_space_host::KeyResolver;
 use secp256k1::Keypair;
 use std::sync::Arc;
 
-pub const POLICY_PUBLIC: &str = "public";
-pub const POLICY_MEMBER_LIST: &str = "member-list";
-pub const POLICY_MANAGING_APP: &str = "managing-app";
-pub const APP_ACCESS_OPEN: &str = "open";
-pub const APP_ACCESS_ALLOW_LIST: &str = "allow-list";
+/// A space hosted here: its definition, its authority's store, and the key
+/// that signs for the authority.
+pub type HostedSpace = (SpaceDefRow, SpaceStore, Keypair);
 
 /// Ensure the space's authority is an account hosted here and return its
 /// space definition. Only then can this PDS answer host methods for it.
@@ -39,7 +35,7 @@ pub async fn local_space_def(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<crate::actor_store::blobstore::BlobstoreFactory>,
     space: &SpaceId,
-) -> Result<(SpaceDefRow, SpaceStore, Keypair), ApiError> {
+) -> Result<HostedSpace, ApiError> {
     if !actor_store.exists(&space.authority).await.unwrap_or(false) {
         return Err(ApiError::BadRequest(
             "SpaceNotFound".to_string(),
@@ -52,7 +48,9 @@ pub async fn local_space_def(
             blobstore_factory.blobstore(space.authority.clone()),
         )
         .await
-        .map_err(|error| ApiError::BadRequest("SpaceNotFound".to_string(), error.to_string()))?;
+        .map_err(super::internal_error(
+            "could not open the authority's store",
+        ))?;
     let def = reader
         .space
         .live_space_def(&space.uri())
@@ -65,113 +63,154 @@ pub async fn local_space_def(
     Ok((def, reader.space.clone(), keypair))
 }
 
-/// The `getSpace` config surface for a definition row.
-pub fn def_to_config(def: &SpaceDefRow) -> SimplespaceConfig {
-    let policy = match def.policy.as_str() {
-        POLICY_PUBLIC => LexPolicy::Public,
-        POLICY_MANAGING_APP => LexPolicy::ManagingApp,
-        _ => LexPolicy::MemberList,
-    };
-    let app_access = if def.app_access == APP_ACCESS_ALLOW_LIST {
-        LexAppAccess::AllowList(AppAccessAllowList {
-            allowed: def.allowed_clients.clone().unwrap_or_default(),
-        })
-    } else {
-        LexAppAccess::Open(AppAccessOpen {})
-    };
-    SimplespaceConfig {
-        policy: Some(policy),
-        app_access: Some(app_access),
-        managing_app: def.managing_app.clone(),
+/// A taken-down or deactivated authority's spaces are suspended (0016 beta,
+/// §Deactivation & deletion): the space host answers as the authority's repo
+/// would, `RepoTakendown` or `RepoDeactivated`. An authority not hosted here
+/// is not this host's to suspend.
+pub async fn require_authority_active(
+    account_manager: &AccountManager,
+    space: &SpaceId,
+) -> Result<(), ApiError> {
+    use crate::apis::com::atproto::repo::{assert_repo_availability, RepoUnavailable};
+    match assert_repo_availability(&space.authority, false, account_manager).await {
+        Err(error)
+            if !matches!(
+                error.downcast_ref::<RepoUnavailable>(),
+                Some(RepoUnavailable::NotFound(_))
+            ) =>
+        {
+            Err(error.into())
+        }
+        _ => Ok(()),
     }
 }
 
-pub fn def_app_access(def: &SpaceDefRow) -> AppAccess {
-    if def.app_access == APP_ACCESS_ALLOW_LIST {
-        AppAccess::AllowList(def.allowed_clients.clone().unwrap_or_default())
-    } else {
-        AppAccess::Open
+/// Whether the space is one this host's authority deleted. An authority not
+/// hosted here, or a space it never created, is not deleted.
+pub async fn space_is_deleted(
+    actor_store: &State<ActorStore>,
+    blobstore_factory: &State<crate::actor_store::blobstore::BlobstoreFactory>,
+    space: &SpaceId,
+) -> Result<bool, ApiError> {
+    if !actor_store.exists(&space.authority).await.unwrap_or(false) {
+        return Ok(false);
     }
+    let reader = actor_store
+        .read(
+            space.authority.clone(),
+            blobstore_factory.blobstore(space.authority.clone()),
+        )
+        .await
+        .map_err(super::internal_error(
+            "could not open the authority's store",
+        ))?;
+    let def = reader
+        .space
+        .get_space_def(&space.uri())
+        .await
+        .map_err(super::internal_error("could not read the space"))?;
+    Ok(def.is_some_and(|def| def.deleted))
 }
 
-/// Build the per-user policy for a definition. `member-list` loads the member
-/// rows; `managing-app` defers to the configured app over HTTP with authority
-/// service auth.
-pub async fn def_policy(
+/// The policy object a definition row surfaces through `getSpace`.
+pub fn def_to_policy(def: &SpaceDefRow) -> SpacePolicy {
+    def.policy.clone()
+}
+
+/// Parse and validate a policy object from a `createSpace`/`updateSpace`
+/// request body. An unrecognized `$type` or a malformed object is an
+/// `UnsupportedPolicy` error per spec; a `managedspace` additionally requires
+/// its `managingApp` to name a service of a DID (`did:web:example.com#forum`),
+/// as the reference does.
+pub fn parse_policy(value: serde_json::Value) -> Result<SpacePolicy, ApiError> {
+    let policy: SpacePolicy = serde_json::from_value(value).map_err(|error| {
+        ApiError::BadRequest("UnsupportedPolicy".to_string(), error.to_string())
+    })?;
+    validate_policy(policy)
+}
+
+/// A managing app must be a service of a DID.
+pub fn validate_policy(policy: SpacePolicy) -> Result<SpacePolicy, ApiError> {
+    if let SpacePolicy::Managedspace(ref managed) = policy {
+        let service = rsky_space_host::managing_app::split_service_id(&managed.managing_app);
+        if !matches!(service, Ok((_, Some(_)))) {
+            return Err(ApiError::InvalidRequest(format!(
+                "managingApp must be a did#serviceId reference, got: {}",
+                managed.managing_app
+            )));
+        }
+    }
+    Ok(policy)
+}
+
+/// Build the runtime policy for a definition row. `memberspace` looks each
+/// account up in the member list when it is asked about; `managedspace` defers
+/// to the configured app over HTTP with authority service auth.
+pub fn def_policy(
     def: &SpaceDefRow,
     space_store: &SpaceStore,
     signer: Signer,
     authority: &str,
-    plc_url: &str,
-) -> Result<Policy, ApiError> {
-    match def.policy.as_str() {
-        POLICY_PUBLIC => Ok(Policy::Public),
-        POLICY_MANAGING_APP => {
-            let service_id = def.managing_app.clone().ok_or_else(|| {
-                ApiError::BadRequest(
-                    "InvalidSpaceConfig".to_string(),
-                    "managing-app policy without a managingApp".to_string(),
-                )
-            })?;
-            let resolver = rsky_identity::did::did_resolver::DidResolver::new(
-                rsky_identity::types::DidResolverOpts {
-                    timeout: None,
-                    plc_url: Some(plc_url.to_string()),
-                    did_cache: Arc::new(rsky_identity::types::MemoryCache::new(None, None)),
-                },
-            );
-            Ok(Policy::ManagingApp {
-                service_id: service_id.clone(),
-                client: Arc::new(HttpManagingApp::new(
-                    service_id,
-                    authority.to_string(),
-                    signer,
-                    Arc::new(ResolverDocSource::new(resolver)),
-                    Arc::new(now_secs),
-                    Arc::new(rsky_common::get_random_str),
-                )),
-            })
-        }
-        _ => {
-            let mut members: Vec<String> = Vec::new();
-            let mut cursor: Option<String> = None;
-            loop {
-                let page = space_store
-                    .list_members(&def.space_uri, MEMBER_PAGE_SIZE, cursor.clone())
-                    .await
-                    .map_err(super::space_error)?;
-                let Some(last) = page.last().map(|(did, _, _)| did.clone()) else {
-                    break;
-                };
-                let full_page = page.len() == MEMBER_PAGE_SIZE;
-                members.extend(page.into_iter().map(|(did, _, _)| did));
-                if !full_page {
-                    break;
-                }
-                cursor = Some(last);
-            }
-            Ok(Policy::MemberList(Arc::new(InMemoryMembership::new(
-                members,
-            ))))
-        }
+    resolver: &DidResolver,
+) -> Policy {
+    match &def.policy {
+        SpacePolicy::Personalspace(_) => Policy::Personalspace,
+        SpacePolicy::Managedspace(managed) => Policy::Managedspace {
+            service_id: managed.managing_app.clone(),
+            allowed_apps: managed.allowed_apps.clone(),
+            publish_policy: managed.publish_policy.unwrap_or(false),
+            client: Arc::new(HttpManagingApp::new(
+                managed.managing_app.clone(),
+                authority.to_string(),
+                signer,
+                Arc::new(ResolverDocSource::new(resolver.clone())),
+                outbound::lookup_client().clone(),
+                Arc::new(now_secs),
+                Arc::new(rsky_common::get_random_str),
+            )),
+        },
+        SpacePolicy::Memberspace(memberspace) => Policy::Memberspace {
+            public_read: memberspace.public_read.unwrap_or(false),
+            public_write: memberspace.public_write.unwrap_or(false),
+            allowed_apps: memberspace.allowed_apps.clone(),
+            publish_policy: memberspace.publish_policy.unwrap_or(false),
+            publish_members: memberspace.publish_members.unwrap_or(false),
+            members: Arc::new(StoredMembership {
+                store: space_store.clone(),
+                space_uri: def.space_uri.clone(),
+            }),
+        },
     }
 }
 
-#[cfg(not(test))]
-const MEMBER_PAGE_SIZE: usize = 1000;
-#[cfg(test)]
-const MEMBER_PAGE_SIZE: usize = 2;
+/// A space's member list, in its authority's store.
+struct StoredMembership {
+    store: SpaceStore,
+    space_uri: String,
+}
+
+#[async_trait]
+impl MembershipStore for StoredMembership {
+    async fn member_access(&self, did: &str) -> rsky_space_host::Result<Option<MemberAccess>> {
+        let access = self
+            .store
+            .member_access(&self.space_uri, did)
+            .await
+            .map_err(|error| HostError::Membership(error.to_string()))?;
+        Ok(access.map(|(read, write)| MemberAccess { read, write }))
+    }
+}
 
 /// Single-use nonce store over the authority's `space_used_jti` table.
 pub struct ActorJtiStore(pub SpaceStore);
 
 #[async_trait]
 impl JtiStore for ActorJtiStore {
-    async fn consume(&self, jti: &str, exp: u64) -> rsky_space_host::Result<bool> {
+    async fn consume(&self, key: &str, exp: u64, now: u64) -> rsky_space_host::Result<bool> {
         self.0
-            .consume_jti(jti, exp as i64, now_secs() as i64)
+            .consume_jti(key, exp as i64, now as i64)
             .await
-            .map_err(|e| HostError::Attestation(e.to_string()))
+            .map_err(|e| HostError::Store(e.to_string()))
     }
 }
 
@@ -189,20 +228,24 @@ impl KeyResolver for FixedKeyResolver {
 mod tests {
     use super::*;
     use crate::actor_store::db::get_migrated_db;
+    use rsky_identity::types::{DidResolverOpts, MemoryCache};
+    use rsky_lexicon::com::atproto::managedspace::Access;
+    use rsky_lexicon::com::atproto::{managedspace, memberspace, personalspace};
 
     const SPACE_URI: &str = "at://did:plc:auth/space/com.example.forum/main";
 
-    fn def(policy: &str, app_access: &str) -> SpaceDefRow {
+    fn def(policy: SpacePolicy) -> SpaceDefRow {
         SpaceDefRow {
             space_uri: SPACE_URI.to_string(),
             space_type: "com.example.forum".to_string(),
             skey: "main".to_string(),
-            policy: policy.to_string(),
-            app_access: app_access.to_string(),
-            allowed_clients: None,
-            managing_app: None,
+            policy,
             deleted: false,
         }
+    }
+
+    fn memberspace_def() -> SpaceDefRow {
+        def(SpacePolicy::Memberspace(memberspace::Policy::default()))
     }
 
     async fn store() -> (tempfile::TempDir, SpaceStore) {
@@ -217,144 +260,143 @@ mod tests {
         Signer::from_secret(secp256k1::SecretKey::from_slice(&[0x66u8; 32]).unwrap())
     }
 
-    #[test]
-    fn def_to_config_covers_every_variant() {
-        use rsky_lexicon::com::atproto::simplespace::Policy as LexPolicy;
-        let cfg = def_to_config(&def(POLICY_PUBLIC, APP_ACCESS_OPEN));
-        assert_eq!(cfg.policy, Some(LexPolicy::Public));
-        assert!(matches!(cfg.app_access, Some(LexAppAccess::Open(_))));
-
-        let mut allow = def(POLICY_MANAGING_APP, APP_ACCESS_ALLOW_LIST);
-        allow.allowed_clients = Some(vec!["https://app.example/client".to_string()]);
-        allow.managing_app = Some("did:web:app.example#managing_app".to_string());
-        let cfg = def_to_config(&allow);
-        assert_eq!(cfg.policy, Some(LexPolicy::ManagingApp));
-        assert!(
-            matches!(cfg.app_access, Some(LexAppAccess::AllowList(list)) if list.allowed.len() == 1)
-        );
-        assert_eq!(
-            cfg.managing_app.as_deref(),
-            Some("did:web:app.example#managing_app")
-        );
-
-        let cfg = def_to_config(&def(POLICY_MEMBER_LIST, APP_ACCESS_OPEN));
-        assert_eq!(cfg.policy, Some(LexPolicy::MemberList));
+    /// Resolves nothing: its directory does not answer.
+    fn resolver() -> DidResolver {
+        DidResolver::new(DidResolverOpts {
+            timeout: None,
+            plc_url: Some("http://127.0.0.1:1".to_string()),
+            did_cache: Arc::new(MemoryCache::new(None, None)),
+        })
     }
 
     #[test]
-    fn def_app_access_maps_both_variants() {
+    fn parse_policy_maps_baseline_types() {
         assert!(matches!(
-            def_app_access(&def(POLICY_PUBLIC, APP_ACCESS_OPEN)),
-            AppAccess::Open
+            parse_policy(serde_json::json!({"$type": "com.atproto.personalspace.policy"})).unwrap(),
+            SpacePolicy::Personalspace(_)
         ));
-        let mut allow = def(POLICY_PUBLIC, APP_ACCESS_ALLOW_LIST);
-        allow.allowed_clients = Some(vec!["https://a".to_string()]);
         assert!(matches!(
-            def_app_access(&allow),
-            AppAccess::AllowList(list) if list == vec!["https://a".to_string()]
+            parse_policy(serde_json::json!({"$type": "com.atproto.memberspace.policy", "publicRead": true})).unwrap(),
+            SpacePolicy::Memberspace(ref p) if p.public_read == Some(true)
         ));
-        // allow-list with no clients defaults to an empty (deny-all) list
         assert!(matches!(
-            def_app_access(&def(POLICY_PUBLIC, APP_ACCESS_ALLOW_LIST)),
-            AppAccess::AllowList(list) if list.is_empty()
+            parse_policy(serde_json::json!({"$type": "com.atproto.managedspace.policy", "managingApp": "did:web:app#svc"})).unwrap(),
+            SpacePolicy::Managedspace(ref p) if p.managing_app == "did:web:app#svc"
         ));
+        // Unknown $type and malformed objects are UnsupportedPolicy.
+        for bad in [
+            serde_json::json!({"$type": "com.example.custom.policy"}),
+            serde_json::json!({"$type": "com.atproto.managedspace.policy"}),
+            serde_json::json!({"publicRead": true}),
+        ] {
+            let err = parse_policy(bad).unwrap_err();
+            assert!(matches!(&err, ApiError::BadRequest(name, _) if name == "UnsupportedPolicy"));
+        }
+        // A managedspace service identifier must be did#fragment.
+        for bad in ["not-a-service-id", "did:web:app", "did:web:app#"] {
+            let policy = serde_json::json!({
+                "$type": "com.atproto.managedspace.policy",
+                "managingApp": bad,
+            });
+            let refused = parse_policy(policy).unwrap_err();
+            assert!(matches!(refused, ApiError::InvalidRequest(_)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn def_to_policy_is_the_stored_object() {
+        let policy = SpacePolicy::Personalspace(personalspace::Policy {});
+        assert_eq!(def_to_policy(&def(policy.clone())), policy);
     }
 
     #[tokio::test]
-    async fn def_policy_public_and_member_list() {
+    async fn def_policy_personalspace_and_memberspace() {
         let (_dir, store) = store().await;
         let policy = def_policy(
-            &def(POLICY_PUBLIC, APP_ACCESS_OPEN),
+            &def(SpacePolicy::Personalspace(personalspace::Policy {})),
             &store,
             signer(),
             "did:plc:auth",
-            "http://127.0.0.1:1",
-        )
-        .await
-        .unwrap();
-        assert!(policy
-            .authorizes(SPACE_URI, "did:plc:anyone", None)
-            .await
-            .unwrap());
-
-        // an empty member list denies everyone
-        let policy = def_policy(
-            &def(POLICY_MEMBER_LIST, APP_ACCESS_OPEN),
-            &store,
-            signer(),
-            "did:plc:auth",
-            "http://127.0.0.1:1",
-        )
-        .await
-        .unwrap();
+            &resolver(),
+        );
         assert!(!policy
-            .authorizes(SPACE_URI, "did:plc:anyone", None)
+            .authorizes(SPACE_URI, Some("did:plc:anyone"), Access::Read, None)
             .await
             .unwrap());
 
-        // member-list paginates through the full member set
+        // An empty member list denies non-members per kind; public flags open
+        // the corresponding axis.
+        let policy = def_policy(
+            &memberspace_def(),
+            &store,
+            signer(),
+            "did:plc:auth",
+            &resolver(),
+        );
+        assert!(!policy
+            .authorizes(SPACE_URI, Some("did:plc:anyone"), Access::Read, None)
+            .await
+            .unwrap());
+
+        // memberspace loads each member's read/write booleans
+        store
+            .put_member(SPACE_URI, "did:plc:reader", true, false)
+            .await
+            .unwrap();
         for i in 0..5 {
             store
-                .add_member(SPACE_URI, &format!("did:plc:m{i}"))
+                .put_member(SPACE_URI, &format!("did:plc:m{i}"), true, true)
                 .await
                 .unwrap();
         }
         let policy = def_policy(
-            &def(POLICY_MEMBER_LIST, APP_ACCESS_OPEN),
+            &memberspace_def(),
             &store,
             signer(),
             "did:plc:auth",
-            "http://127.0.0.1:1",
-        )
-        .await
-        .unwrap();
+            &resolver(),
+        );
+        assert!(policy
+            .authorizes(SPACE_URI, Some("did:plc:reader"), Access::Read, None)
+            .await
+            .unwrap());
+        assert!(!policy
+            .authorizes(SPACE_URI, Some("did:plc:reader"), Access::Write, None)
+            .await
+            .unwrap());
         for i in 0..5 {
             assert!(policy
-                .authorizes(SPACE_URI, &format!("did:plc:m{i}"), None)
+                .authorizes(
+                    SPACE_URI,
+                    Some(&format!("did:plc:m{i}")),
+                    Access::Write,
+                    None
+                )
                 .await
                 .unwrap());
         }
         assert!(!policy
-            .authorizes(SPACE_URI, "did:plc:stranger", None)
+            .authorizes(SPACE_URI, Some("did:plc:stranger"), Access::Read, None)
             .await
             .unwrap());
     }
 
     #[tokio::test]
-    async fn def_policy_managing_app() {
+    async fn def_policy_managedspace() {
         let (_dir, store) = store().await;
-        // Missing managingApp is a config error.
-        let result = def_policy(
-            &def(POLICY_MANAGING_APP, APP_ACCESS_OPEN),
-            &store,
-            signer(),
-            "did:plc:auth",
-            "http://127.0.0.1:1",
-        )
-        .await;
-        let Err(err) = result else {
-            panic!("managing-app without a managingApp must be a config error");
-        };
-        assert!(matches!(err, ApiError::BadRequest(name, _) if name == "InvalidSpaceConfig"));
-
-        let mut with_app = def(POLICY_MANAGING_APP, APP_ACCESS_OPEN);
-        with_app.managing_app = Some("did:web:app.example#managing_app".to_string());
-        let policy = def_policy(
-            &with_app,
-            &store,
-            signer(),
-            "did:plc:auth",
-            "http://127.0.0.1:1",
-        )
-        .await
-        .unwrap();
+        let with_app = def(SpacePolicy::Managedspace(managedspace::Policy {
+            managing_app: "did:web:app.example#managing_app".to_string(),
+            allowed_apps: None,
+            publish_policy: None,
+        }));
+        let policy = def_policy(&with_app, &store, signer(), "did:plc:auth", &resolver());
         assert_eq!(
             policy.managing_app(),
             Some("did:web:app.example#managing_app")
         );
         // The app is unreachable in tests: the decision errors rather than allows.
         assert!(policy
-            .authorizes(SPACE_URI, "did:plc:member", None)
+            .authorizes(SPACE_URI, Some("did:plc:member"), Access::Read, None)
             .await
             .is_err());
     }
@@ -363,9 +405,9 @@ mod tests {
     async fn jti_store_and_key_resolver_adapters() {
         let (_dir, store) = store().await;
         let jti_store = ActorJtiStore(store);
-        let exp = crate::space_auth::now_secs() + 60;
-        assert!(jti_store.consume("nonce-1", exp).await.unwrap());
-        assert!(!jti_store.consume("nonce-1", exp).await.unwrap());
+        assert!(jti_store.consume("nonce-1", 1060, 1000).await.unwrap());
+        assert!(!jti_store.consume("nonce-1", 1060, 1000).await.unwrap());
+        assert!(jti_store.consume("nonce-1", 2060, 2000).await.unwrap());
 
         let resolver = FixedKeyResolver("did:key:zExample".to_string());
         assert_eq!(

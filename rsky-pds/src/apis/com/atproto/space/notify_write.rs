@@ -1,37 +1,38 @@
-use crate::actor_store::blobstore::BlobstoreFactory;
-use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::space::host::local_space_def;
-use crate::apis::com::atproto::space::{deliver_notifications, parse_space_uri, space_error};
+use crate::apis::com::atproto::space::parse_space_uri;
 use crate::apis::ApiError;
-use crate::auth_verifier::bearer_token_from_req;
-use crate::space_auth::{verify_space_service_token, NOTIFY_WRITE_LXM};
-use crate::SharedIdResolver;
-use rocket::request::{FromRequest, Outcome, Request};
+use crate::rate_limits::NOTIFY_REPO_UPDATE;
+use crate::space_auth::{Recipient, ServiceToken, NOTIFY_REPO_UPDATE_LXM, NOTIFY_WRITE_LXM};
+use crate::write_notices::{WriteNotice, WriteNotices};
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::NotifyWriteInput;
 
-pub struct BearerToken(pub String);
-
-#[rocket::async_trait]
-impl<'r> FromRequest<'r> for BearerToken {
-    type Error = ApiError;
-
-    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        match bearer_token_from_req(req) {
-            Ok(Some(token)) => Outcome::Success(BearerToken(token)),
-            _ => {
-                let error = ApiError::AuthRequiredError("service auth required".to_string());
-                req.local_cache(|| Some(error.clone()));
-                Outcome::Error((rocket::http::Status::Unauthorized, error))
-            }
-        }
-    }
+/// The 0016 beta's write notice (proposal §Write notifications): a repo host
+/// reports that a repo advanced, in a notice signed by the repo's account and
+/// addressed to the space's authority. The space's host updates its writer
+/// set and tells the registered syncers.
+#[tracing::instrument(skip_all)]
+#[rocket::post(
+    "/xrpc/com.atproto.space.notifyRepoUpdate",
+    format = "json",
+    data = "<body>"
+)]
+pub async fn space_notify_repo_update(
+    body: Json<NotifyWriteInput>,
+    token: ServiceToken<'_>,
+    write_notices: &State<WriteNotices>,
+) -> Result<(), ApiError> {
+    accept_write_notice(
+        body.into_inner(),
+        token,
+        NOTIFY_REPO_UPDATE_LXM,
+        write_notices,
+    )
+    .await
 }
 
-/// Inbound write notification (space-host role): a member's repo host reports
-/// that a repo advanced. The authority updates its writer set and forwards the
-/// notification to registered syncers (spec §Write notifications).
+/// The alpha's name for the same notice. A space host of the alpha also tells
+/// its syncers of a write with it, and this host is nobody's syncer.
 #[tracing::instrument(skip_all)]
 #[rocket::post(
     "/xrpc/com.atproto.space.notifyWrite",
@@ -40,73 +41,68 @@ impl<'r> FromRequest<'r> for BearerToken {
 )]
 pub async fn space_notify_write(
     body: Json<NotifyWriteInput>,
-    token: BearerToken,
-    actor_store: &State<ActorStore>,
-    blobstore_factory: &State<BlobstoreFactory>,
-    id_resolver: &State<SharedIdResolver>,
+    token: ServiceToken<'_>,
+    write_notices: &State<WriteNotices>,
 ) -> Result<(), ApiError> {
-    let NotifyWriteInput { space, repo, rev } = body.into_inner();
-    let space_id = parse_space_uri(&space)?;
-    let claims = verify_space_service_token(
-        actor_store,
-        id_resolver,
-        &token.0,
-        NOTIFY_WRITE_LXM,
-        &space_id.authority,
-    )
-    .await
-    .map_err(|error| {
-        tracing::debug!(%error, "notifyWrite auth rejected");
-        ApiError::InvalidToken("Token is invalid".to_string())
-    })?;
-    // Two legs carry this method. Leg 1 is a repo host telling the space host
-    // that one of its members advanced, signed by that member. Leg 2 is the
-    // space host forwarding that to a registered subscriber, signed by the
-    // authority -- accepted here so an rsky PDS can be a subscriber, and not
-    // forwarded again, which is what would make a loop.
-    if claims.iss == space_id.authority && claims.iss != repo {
-        tracing::debug!(space = %space, %repo, %rev, "forwarded write notice");
-        return Ok(());
-    }
-    if claims.iss != repo {
-        return Err(ApiError::InvalidToken("Token is invalid".to_string()));
-    }
-    let (_, space_store, keypair) =
-        local_space_def(actor_store, blobstore_factory, &space_id).await?;
-    let fresh = space_store
-        .consume_jti(
-            &claims.jti,
-            claims.exp as i64,
-            crate::space_auth::now_secs() as i64,
-        )
-        .await
-        .map_err(space_error)?;
-    if !fresh {
-        return Err(ApiError::InvalidToken("Token is invalid".to_string()));
-    }
-    space_store
-        .upsert_writer(&space_id.uri(), &repo, &rev, None)
-        .await
-        .map_err(space_error)?;
-    let endpoints = space_store
-        .host_notify_endpoints(&space_id.uri(), &rsky_common::now())
-        .await
-        .map_err(space_error)?;
-    if !endpoints.is_empty() {
-        let authority = space_id.authority.clone();
-        let body = serde_json::json!({ "space": space_id.uri(), "repo": repo, "rev": rev });
-        actor_store.background_queue.add(async move {
-            deliver_notifications(
-                &keypair,
-                &authority,
-                &authority,
-                NOTIFY_WRITE_LXM,
-                &endpoints,
-                &body,
-            )
-            .await;
-            Ok(())
-        });
+    accept_write_notice(body.into_inner(), token, NOTIFY_WRITE_LXM, write_notices).await
+}
+
+/// How far ahead of this host's clock a `repoRev` may be.
+const FUTURE_REV_SKEW_MICROS: u128 = 5 * 60 * 1_000_000;
+
+/// Refuse a `repoRev` that is not a TID, or is more than the clock skew
+/// ahead of now.
+fn check_repo_rev(rev: &str) -> Result<(), ApiError> {
+    // `TID::new` only checks the length, and `timestamp()` below unwraps a
+    // lookup into the base32-sortable alphabet, so the characters have to be
+    // checked here or a 13-character non-TID panics the handler.
+    rsky_syntax::tid::ensure_valid_tid(rev)
+        .map_err(|_| ApiError::InvalidRequest(format!("repoRev is not a TID: {rev}")))?;
+    let tid = rsky_common::tid::TID::new(rev.to_string())
+        .map_err(|_| ApiError::InvalidRequest(format!("repoRev is not a TID: {rev}")))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|now| now.as_micros())
+        .unwrap_or_default();
+    if tid.timestamp() as u128 > now + FUTURE_REV_SKEW_MICROS {
+        return Err(ApiError::BadRequest(
+            "FutureRev".to_string(),
+            "the repo revision is too far in the future".to_string(),
+        ));
     }
     Ok(())
+}
+
+async fn accept_write_notice(
+    input: NotifyWriteInput,
+    token: ServiceToken<'_>,
+    lxm: &str,
+    write_notices: &WriteNotices,
+) -> Result<(), ApiError> {
+    // A space host ignores any sequence fields a repo host sends, and assigns
+    // its own.
+    let NotifyWriteInput {
+        space,
+        repo,
+        rev,
+        data,
+        ..
+    } = input;
+    let space = parse_space_uri(&space)?;
+    let recipient = Recipient::SpaceHost(&space.authority);
+    let claims = token.verify(lxm, recipient, &NOTIFY_REPO_UPDATE).await?;
+    // Only the writer's own account may report its writes.
+    if claims.iss != repo {
+        return Err(ApiError::Forbidden(
+            "the notice is not signed by the repo it names".to_string(),
+        ));
+    }
+    check_repo_rev(&rev)?;
+    let notice = WriteNotice {
+        space,
+        repo,
+        repo_rev: rev,
+        data,
+    };
+    write_notices.accept(&notice, &claims).await
 }

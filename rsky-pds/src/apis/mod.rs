@@ -358,6 +358,7 @@ pub enum ApiError {
     RuntimeError,
     InvalidLogin,
     AccountTakendown,
+    AccountDeactivated,
     InvalidRequest(String),
     ExpiredToken,
     /// A refresh token that was revoked or already rotated past its grace period.
@@ -371,6 +372,8 @@ pub enum ApiError {
     Forbidden(String),
     /// A scope-limited token that does not cover the requested write.
     InsufficientScope(String),
+    /// A session without the scope named, which what it asks of a space needs.
+    ScopeMissing(String),
     RecordNotFound,
     /// RecordNotFound carrying the requested at-uri in the message.
     RecordNotFoundUri(String),
@@ -454,6 +457,12 @@ impl<'r, 'o: 'r> ::rocket::response::Responder<'r, 'o> for ApiError {
                 "Account has been taken down".to_string(),
                 __req,
             ),
+            ApiError::AccountDeactivated => json_error(
+                401,
+                "AccountDeactivated",
+                "Account is deactivated".to_string(),
+                __req,
+            ),
             ApiError::RepoNotFound(message) => json_error(400, "RepoNotFound", message, __req),
             ApiError::RepoTakendown(message) => json_error(400, "RepoTakendown", message, __req),
             ApiError::RepoDeactivated(message) => {
@@ -527,6 +536,12 @@ impl<'r, 'o: 'r> ::rocket::response::Responder<'r, 'o> for ApiError {
                 503,
                 "ReadOnly",
                 "this server is serving reads only".to_string(),
+                __req,
+            ),
+            ApiError::ScopeMissing(scope) => json_error(
+                403,
+                "ScopeMissingError",
+                format!("Missing required scope \"{scope}\""),
                 __req,
             ),
             ApiError::InsufficientScope(message) => {
@@ -811,6 +826,7 @@ impl From<Error> for ApiError {
     fn from(value: Error) -> Self {
         use crate::account_manager::helpers::account::AccountHelperError;
         use crate::account_manager::helpers::email_token::EmailTokenError;
+        use crate::actor_store::blob::BlobMismatch;
         use crate::apis::com::atproto::repo::RepoUnavailable;
         use crate::lifecycle::AccountDeleting;
         if let Some(unavailable) = value.downcast_ref::<RepoUnavailable>() {
@@ -841,8 +857,12 @@ impl From<Error> for ApiError {
         if let Some(limit) = value.downcast_ref::<crate::actor_store::WriteLimitError>() {
             return ApiError::InvalidRequest(limit.to_string());
         }
-        if let Some(mismatch) = value.downcast_ref::<crate::actor_store::blob::BlobMismatch>() {
-            return ApiError::InvalidRequest(mismatch.to_string());
+        if let Some(mismatch) = value.downcast_ref::<BlobMismatch>() {
+            let name = match mismatch {
+                BlobMismatch::Missing(_) => "BlobNotFound",
+                BlobMismatch::MimeType { .. } => "InvalidMimeType",
+            };
+            return ApiError::BadRequest(name.to_string(), mismatch.to_string());
         }
         if let Some(invalid) = value.downcast_ref::<crate::repo::prepare::InvalidRecord>() {
             return ApiError::InvalidRequest(invalid.to_string());
@@ -851,6 +871,13 @@ impl From<Error> for ApiError {
             return ApiError::InvalidRequest(
                 "This email address is already in use, please use a different email.".to_string(),
             );
+        }
+        // An auth guard that reports through anyhow -- verify_space_service_token
+        // is the one that does -- still renders as the authentication failure
+        // it is, through the single `From<&AuthError>` above, rather than
+        // falling through to a 500.
+        if let Some(auth) = value.downcast_ref::<crate::auth_verifier::AuthError>() {
+            return ApiError::from(auth);
         }
         tracing::error!(error = ?value, "request failed with an internal error");
         ApiError::RuntimeError
@@ -934,6 +961,8 @@ impl From<&AuthError> for ApiError {
             }
             AuthError::Forbidden(message) => ApiError::Forbidden(message.clone()),
             AuthError::BadJwt(message) => ApiError::InvalidToken(message.clone()),
+            AuthError::AccountTakedown(_) => ApiError::AccountTakendown,
+            AuthError::AccountDeactivated(_) => ApiError::AccountDeactivated,
             // A revoked credential, or one from an untrusted issuer or for
             // the wrong audience, is an authentication failure and surfaces
             // as 401.

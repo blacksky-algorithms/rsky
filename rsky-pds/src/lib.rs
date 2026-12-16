@@ -53,12 +53,15 @@ pub mod repo;
 pub mod rotate_keys;
 pub mod sequencer;
 pub mod space_auth;
+pub mod space_mac;
 pub mod space_scope;
 pub mod spaces_migration;
 pub mod spool;
+pub mod syncer_notices;
 pub mod telemetry;
 pub mod ui;
 pub mod well_known;
+pub mod write_notices;
 pub mod xrpc_server;
 use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
@@ -85,6 +88,15 @@ pub struct SharedSequencer {
 
 pub struct SharedIdResolver {
     pub id_resolver: RwLock<IdResolver>,
+}
+
+impl SharedIdResolver {
+    /// The DID a handle resolves to over the network. The look-up runs on a
+    /// copy of the resolver: a slow one must not hold up other resolutions.
+    pub async fn resolve_handle(&self, handle: &String) -> Option<String> {
+        let mut resolver = self.id_resolver.read().await.handle.clone();
+        resolver.resolve(handle).await.ok().flatten()
+    }
 }
 
 pub struct SharedLocalViewer {
@@ -725,8 +737,23 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
     let actor_store = ActorStore::new(&cfg.actor_store, background_queue, lifecycle.clone())
         .with_coexistence(cfg.service.coexistence)
         .with_admission(admission.clone())
+        .with_account_manager(account_manager.clone())
         .with_lock_dir(lock_dir)
         .with_read_only(read_only);
+    let write_notices = write_notices::WriteNotices::new(
+        account_manager.clone(),
+        actor_store.clone(),
+        blobstore_factory.clone(),
+        id_resolver.id_resolver.read().await.did.clone(),
+        cfg.service.public_url.clone(),
+    );
+    if !read_only {
+        write_notices::spawn_passes(
+            write_notices.clone(),
+            apis::com::atproto::space::delivery::PASS_INTERVAL,
+        );
+    }
+    let permission_sets = permission_set::SharedPermissionSets::default();
     let shared_oauth_provider = oauth::SharedOAuthProvider::new(
         account_manager::oauth_store::PdsOAuthStore::new(
             account_manager.db.clone(),
@@ -736,6 +763,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         cfg.service.public_url.clone(),
         cfg.service.did.clone(),
         cfg.service.account_ui_sessions_since,
+        permission_sets.resolver.clone(),
     )
     .await;
     if !read_only {
@@ -878,14 +906,33 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
                 com::atproto::server::reset_password::reset_password,
                 com::atproto::server::revoke_app_password::revoke_app_password,
                 com::atproto::server::update_email::update_email,
+                com::atproto::server::reserve_kem_key::reserve_kem_key,
                 com::atproto::server::reserve_signing_key::reserve_signing_key,
-                com::atproto::simplespace::add_member::simplespace_add_member,
-                com::atproto::simplespace::create_space::simplespace_create_space,
-                com::atproto::simplespace::delete_space::simplespace_delete_space,
-                com::atproto::simplespace::list_members::simplespace_list_members,
-                com::atproto::simplespace::remove_member::simplespace_remove_member,
-                com::atproto::simplespace::update_space::simplespace_update_space,
+                com::atproto::memberspace::list_members::memberspace_list_members,
+                com::atproto::memberspace::put_member::memberspace_put_member,
+                com::atproto::memberspace::put_members::memberspace_put_members,
+                com::atproto::memberspace::remove_member::memberspace_remove_member,
+                com::atproto::memberspace::remove_members::memberspace_remove_members,
+                // Legacy simplespace endpoints (backward compatibility - 6 endpoints)
+                // NOTE: getSpace NOT included - didn't exist in old API
+                // NOTE: checkUserAccess NOT included - served by managing apps
+                com::atproto::simplespace::simplespace_create_space,
+                com::atproto::simplespace::simplespace_update_space,
+                com::atproto::simplespace::simplespace_delete_space,
+                com::atproto::simplespace::simplespace_add_member,
+                com::atproto::simplespace::simplespace_list_members,
+                com::atproto::simplespace::simplespace_remove_member,
                 com::atproto::space::apply_writes::space_apply_writes,
+                com::atproto::space::clear_records::space_clear_records,
+                com::atproto::space::export_space_meta::space_export_space_meta,
+                com::atproto::space::import_repo::space_import_repo,
+                com::atproto::space::import_space_meta::space_import_space_meta,
+                com::atproto::space::notify_credential_revoked::space_notify_credential_revoked,
+                com::atproto::space::notify_credential_revoked::space_notify_credentials_revoked,
+                com::atproto::space::create_space::space_create_space,
+                com::atproto::space::delete_space::space_delete_space,
+                com::atproto::space::remove_writer::space_remove_writer,
+                com::atproto::space::update_space::space_update_space,
                 com::atproto::space::create_record::space_create_record,
                 com::atproto::space::delete_record::space_delete_record,
                 com::atproto::space::get_blob::space_get_blob,
@@ -895,17 +942,18 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
                 com::atproto::space::get_repo::space_get_repo,
                 com::atproto::space::get_repo_state::space_get_repo_state,
                 com::atproto::space::get_space::space_get_space,
+                com::atproto::space::authorize_space_sync::space_authorize_space_sync,
                 com::atproto::space::get_space_credential::space_get_space_credential,
                 com::atproto::space::list_blobs::space_list_blobs,
                 com::atproto::space::list_records::space_list_records,
                 com::atproto::space::list_repo_ops::space_list_repo_ops,
                 com::atproto::space::list_repos::space_list_repos,
                 com::atproto::space::list_spaces::space_list_spaces,
-                com::atproto::space::notify_space_deleted::space_notify_space_deleted,
                 com::atproto::space::notify_write::space_notify_write,
+                com::atproto::space::notify_write::space_notify_repo_update,
+                com::atproto::space::list_writers::space_list_writers,
                 com::atproto::space::put_record::space_put_record,
                 com::atproto::space::register_notify::space_register_notify,
-                com::atproto::space::unregister_notify::space_unregister_notify,
                 com::atproto::sync::get_blob::get_blob,
                 com::atproto::sync::get_blocks::get_blocks,
                 com::atproto::sync::get_checkout::get_checkout,
@@ -965,10 +1013,11 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .manage(local_viewer)
         .manage(app_view_agent)
         .manage(account_manager)
+        .manage(write_notices)
         .manage(shared_oauth_provider)
         .manage(ui_state)
         .manage(crate::space_auth::SharedSpaceDpop::default())
-        .manage(crate::permission_set::SharedPermissionSets::default())
+        .manage(permission_sets)
         .manage(actor_store)
         .manage(publisher)
         .manage(exports::Exports::from_env())

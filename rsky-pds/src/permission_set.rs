@@ -1,211 +1,238 @@
-//! Permission-set resolution for `include:<nsid>` OAuth scopes (proposal 0011).
+//! The published lexicons OAuth scopes refer to: permission sets, named by
+//! `include:<nsid>` (proposal 0011), and space type declarations, named by
+//! `space:<nsid>` (proposal 0016).
 //!
-//! An `include:` names a permission set published as a `com.atproto.lexicon.schema`
-//! record. Until it is fetched, the scope says nothing about what it confers, so
-//! a session carrying only an `include:` has no grants this server can evaluate.
-//! Resolving it is not a nicety: the ecosystem puts the real grants here. The
-//! `app.bulleted.spaceAccess` set is what lets a Bulleted user read and write in
-//! a space anchored on someone else, while the inline `space:` scope beside it
-//! defaults `authority` to `self` and covers only the user's own spaces.
-//!
-//! Resolution follows the NSID's authority: `_lexicon.<authority>` TXT gives a
-//! DID, whose document names the PDS holding the record.
+//! Until its set is fetched, an `include:` says nothing about what it confers;
+//! likewise a `space:` grant that names no collections takes those its type
+//! declares. Resolution follows the NSID's authority: `_lexicon.<authority>`
+//! TXT gives a DID, whose document names the PDS holding the
+//! `com.atproto.lexicon.schema` record.
 //!
 //! # Failure is a denial, not an opening
 //!
-//! A set that cannot be fetched contributes nothing. The alternative -- treating
-//! an unreachable set as permissive -- would make a DNS outage into an
-//! authorization bypass, which is the wrong direction to fail in. The cost is
-//! that a network fault denies a user access to their own spaces, which is why
-//! successes are cached for long enough to ride out a blip.
+//! A lexicon that cannot be fetched contributes nothing. The alternative --
+//! treating an unreachable set as permissive -- would make a DNS outage into an
+//! authorization bypass. A lexicon that was resolved once outlives a later
+//! failure to refresh it, so an outage does not take access away either.
 
+use crate::oauth_scope::percent_decoded;
+use crate::space_scope::SpaceScope;
 use hickory_resolver::config::{ResolverConfig, ResolverOpts};
 use hickory_resolver::TokioAsyncResolver;
-use rsky_syntax::nsid::Nsid;
+use lru::LruCache;
+use rsky_common::env::env_str;
+use rsky_identity::did::did_resolver::DidResolver;
+use rsky_identity::safe_fetch::{Redirects, SafeClient};
+use rsky_identity::types::{DidResolverOpts, MemoryCache};
+use rsky_syntax::did::ensure_valid_did;
+use rsky_syntax::nsid::{ensure_valid_nsid, Nsid};
 use serde::Deserialize;
-use std::collections::HashMap;
+use serde_json::{Map, Value};
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
 
 const LEXICON_SUBDOMAIN: &str = "_lexicon";
 const SCHEMA_COLLECTION: &str = "com.atproto.lexicon.schema";
+
+/// How long one resolution may take, from the DNS query to the record.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a resolved set is trusted. Permission sets change about as often as
-/// an application's own lexicons, so this is long enough to make a transient
-/// DNS or PDS fault invisible.
+/// How long a resolved lexicon is used before it is fetched again.
 const OK_TTL: Duration = Duration::from_secs(3600);
 
-/// How long a failure is remembered. Short, so a set that comes back is picked
-/// up quickly, but non-zero so an unresolvable `include:` cannot make every
+/// How long after that it is still answered while it is fetched. Once it is a
+/// day old, a new attempt comes first.
+const STALE_TTL: Duration = Duration::from_secs(23 * 3600);
+
+/// How long a failure is remembered. Short, so a lexicon that comes back is
+/// picked up quickly, but non-zero so an unresolvable one cannot make every
 /// request from that session a fresh DNS lookup.
 const ERR_TTL: Duration = Duration::from_secs(60);
 
-/// One entry of a published permission set.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct Permission {
-    /// `space`, `repo`, `blob`, `rpc`, `identity`, or `account`.
-    #[serde(default)]
-    pub resource: String,
-    #[serde(rename = "spaceType", default)]
-    pub space_type: Option<String>,
-    #[serde(default)]
-    pub authority: Option<String>,
-    #[serde(default)]
-    pub skey: Option<String>,
-    /// `repo` collections (0011 `RepoPermission.collection`).
-    #[serde(default)]
-    pub collection: Vec<String>,
-    /// Actions for whichever resource names this: `repo`'s create/update/delete,
-    /// or `account`'s read/manage.
-    #[serde(default)]
-    pub action: Vec<String>,
-    #[serde(default, rename = "manage")]
-    pub manage: Vec<String>,
-    /// `rpc` methods (0011 `RpcPermission.lxm`).
-    #[serde(default)]
-    pub lxm: Vec<String>,
-    /// `rpc`'s audience. `inherit_aud` is a coarser stand-in for "any
-    /// audience" until this server can resolve the reference implementation's
-    /// "the requesting PDS itself" semantics for `inheritAud`.
-    #[serde(default)]
-    pub aud: Option<String>,
-    #[serde(default, rename = "inheritAud")]
-    pub inherit_aud: bool,
-    /// `blob` mime-type patterns (0011 `BlobPermission.accept`).
-    #[serde(default)]
-    pub accept: Vec<String>,
-    /// `identity`'s attribute (`handle` or `*`) or `account`'s (`email`,
-    /// `repo`, or `status`).
-    #[serde(default)]
-    pub attr: Option<String>,
+/// Anybody may publish a lexicon and name it in a scope, so what one can take
+/// up is limited, to more than any needs.
+const MAX_RESPONSE_SIZE: usize = 256 * 1024;
+const MAX_NAMES: usize = 1000;
+const CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(512).unwrap();
+
+/// The most a scope may grow to as the lexicons it names are filled in. An
+/// access token carries it in a header.
+pub const MAX_SCOPE_LENGTH: usize = 64 * 1024;
+
+/// What a published lexicon gives the scopes that name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Definition {
+    PermissionSet {
+        /// The set's name and description, as shown to users.
+        title: Option<String>,
+        detail: Option<String>,
+        permissions: Vec<Permission>,
+    },
+    Space(SpaceDeclaration),
 }
 
+/// What an `include:` confers: the scopes of the set it names, with what the
+/// set says of itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IncludedSet {
+    pub title: Option<String>,
+    pub detail: Option<String>,
+    pub scopes: Vec<String>,
+}
+
+/// A space type declaration (0016 §Space type declarations).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpaceDeclaration {
+    /// The name shown to users.
+    pub title: Option<String>,
+    /// The collections a grant has when it names none.
+    pub collections: Vec<String>,
+}
+
+impl Definition {
+    fn from_record(nsid: &str, record: &Value) -> anyhow::Result<Self> {
+        if record["id"] != nsid {
+            anyhow::bail!("the record is for another lexicon");
+        }
+        let main = &record["defs"]["main"];
+        let text = |key: &str| main[key].as_str().map(str::to_owned);
+        let entries = |key: &str| main[key].as_array().into_iter().flatten();
+        let (definition, names) = match main["type"].as_str() {
+            Some("permission-set") => {
+                let permissions: Vec<Permission> = entries("permissions")
+                    .filter_map(|entry| Permission::from_entry(entry.as_object()?))
+                    .collect();
+                let names = permissions.iter().map(|entry| 1 + entry.params.len()).sum();
+                let definition = Definition::PermissionSet {
+                    title: text("title"),
+                    detail: text("detail"),
+                    permissions,
+                };
+                (definition, names)
+            }
+            Some("space") => {
+                let collections: Vec<String> = entries("collections")
+                    .filter_map(Value::as_str)
+                    .filter(|collection| ensure_valid_nsid(*collection).is_ok())
+                    .map(str::to_owned)
+                    .collect();
+                let names = collections.len();
+                let title = text("title");
+                let declaration = SpaceDeclaration { title, collections };
+                (Definition::Space(declaration), names)
+            }
+            _ => anyhow::bail!("neither a permission set nor a space type"),
+        };
+        if names > MAX_NAMES {
+            anyhow::bail!("it names more than {MAX_NAMES} things");
+        }
+        Ok(definition)
+    }
+}
+
+/// One entry of a permission set: the resource it names and its parameters, an
+/// array being one pair per value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Permission {
+    resource: String,
+    params: Vec<(String, String)>,
+}
+
+/// The parameters given as an array; any other is a single value.
+const LISTS: [&str; 4] = ["action", "collection", "lxm", "manage"];
+
 impl Permission {
-    /// The equivalent `space:` scope string, or `None` when this entry is not a
-    /// space grant.
-    ///
-    /// Producing a scope string rather than a parsed grant means the resolved
-    /// permissions are evaluated by exactly the same code as an inline
-    /// `space:` scope, instead of a second implementation that could disagree
-    /// with the first.
-    #[must_use]
-    pub fn to_space_scope(&self) -> Option<String> {
-        if self.resource != "space" {
-            return None;
+    /// `None` when a value is not of the kind its parameter takes.
+    fn from_entry(entry: &Map<String, Value>) -> Option<Self> {
+        let mut params = Vec::new();
+        for (key, value) in entry {
+            let list = LISTS.contains(&key.as_str());
+            match value {
+                _ if key == "type" || key == "resource" => {}
+                Value::Array(values) if list && !values.is_empty() => {
+                    for value in values {
+                        params.push((key.clone(), value.as_str()?.to_owned()));
+                    }
+                }
+                Value::String(value) if !list => params.push((key.clone(), value.clone())),
+                Value::Bool(flag) if key == "inheritAud" => {
+                    params.push((key.clone(), flag.to_string()));
+                }
+                _ => return None,
+            }
         }
-        let space_type = self.space_type.as_deref()?;
-        let mut scope = format!("{}{space_type}", crate::space_scope::SPACE_SCOPE_PREFIX);
-        let mut params: Vec<String> = Vec::new();
-        if let Some(authority) = &self.authority {
-            params.push(format!("authority={authority}"));
-        }
-        if let Some(skey) = &self.skey {
-            params.push(format!("skey={skey}"));
-        }
-        for collection in &self.collection {
-            params.push(format!("collection={collection}"));
-        }
-        for action in &self.action {
-            params.push(format!("action={action}"));
-        }
-        for op in &self.manage {
-            params.push(format!("manage={op}"));
-        }
-        if !params.is_empty() {
-            scope.push('?');
-            scope.push_str(&params.join("&"));
-        }
-        Some(scope)
+        Some(Permission {
+            resource: entry.get("resource")?.as_str()?.to_owned(),
+            params,
+        })
     }
 
-    /// The equivalent scope string for any of the five proposal-0011
-    /// resource kinds this entry names, or `None` when it names none of them
-    /// (an unrecognised `resource`, or one missing the field its kind
-    /// requires).
+    /// The scope this entry grants a session that includes its set, which the
+    /// same parsers then read as they would one the client wrote out.
     ///
-    /// This is the general form of [`Self::to_space_scope`]: before it
-    /// existed, a permission set's `repo`/`rpc`/`blob`/`identity`/`account`
-    /// entries silently expanded into nothing (only `space` was handled),
-    /// so a client that granted only a permission set -- the mechanism the
-    /// proposal actually expects real clients to use -- ended up with an
-    /// *unrestricted* session instead of the restricted one it asked for.
-    /// Resolving every kind here, and feeding the result through the same
-    /// parser an inline scope goes through, closes that gap.
-    #[must_use]
-    pub fn to_scope_string(&self) -> Option<String> {
-        self.to_scope_string_with(None)
-    }
-
-    /// [`Self::to_scope_string`] for a set included with an audience: an
-    /// `rpc` permission that inherits its audience takes that one.
-    #[must_use]
-    pub fn to_scope_string_with(&self, inherited_aud: Option<&str>) -> Option<String> {
+    /// `None` when it grants nothing: it names a resource a set cannot give
+    /// access to (`blob`, `identity`, `account`), something outside the set's
+    /// own namespace, or a parameter or value not understood here, which may
+    /// well have been there to narrow it.
+    fn scope(&self, include: &IncludeScope) -> Option<String> {
         match self.resource.as_str() {
-            "space" => self.to_space_scope(),
-            "repo" => self.to_repo_scope(),
-            "blob" => self.to_blob_scope(),
-            "rpc" => self.to_rpc_scope(inherited_aud),
-            "identity" => self.to_identity_scope(),
-            "account" => self.to_account_scope(),
+            "repo" => self.repo_scope(include),
+            "rpc" => self.rpc_scope(include),
+            "space" => self.space_scope(include),
             _ => None,
         }
     }
 
-    fn to_repo_scope(&self) -> Option<String> {
-        if self.collection.is_empty() {
-            return None;
+    fn repo_scope(&self, include: &IncludeScope) -> Option<String> {
+        let (mut collections, mut actions) = (Vec::new(), Vec::new());
+        for (key, value) in &self.params {
+            match (key.as_str(), value.as_str()) {
+                ("collection", nsid) if include.has_authority_over(nsid) => collections.push(nsid),
+                ("action", "create" | "update" | "delete") => {
+                    actions.push(format!("action={value}"));
+                }
+                _ => return None,
+            }
         }
-        let actions = self.action.iter().map(|a| format!("action={a}")).collect();
-        Some(scope_string(
-            "repo",
-            "collection",
-            &self.collection,
-            actions,
-        ))
+        scope_string("repo", "collection", &collections, actions)
     }
 
-    fn to_blob_scope(&self) -> Option<String> {
-        if self.accept.is_empty() {
-            return None;
+    fn rpc_scope(&self, include: &IncludeScope) -> Option<String> {
+        let (mut lxms, mut any_aud, mut inherit_aud) = (Vec::new(), false, false);
+        for (key, value) in &self.params {
+            match (key.as_str(), value.as_str()) {
+                ("lxm", nsid) if include.has_authority_over(nsid) => lxms.push(nsid),
+                ("aud", "*") => any_aud = true,
+                ("inheritAud", flag) => inherit_aud = flag == "true",
+                _ => return None,
+            }
         }
-        Some(scope_string("blob", "accept", &self.accept, Vec::new()))
-    }
-
-    fn to_rpc_scope(&self, inherited_aud: Option<&str>) -> Option<String> {
-        if self.lxm.is_empty() {
-            return None;
-        }
-        let aud = if self.inherit_aud {
-            Some(inherited_aud.unwrap_or("*").to_string())
-        } else {
-            self.aud.clone()
+        let aud = match (any_aud, inherit_aud) {
+            (true, false) => "*",
+            (false, true) => include.aud.as_deref()?,
+            _ => return None,
         };
-        let aud = aud?;
-        Some(scope_string(
-            "rpc",
-            "lxm",
-            &self.lxm,
-            vec![format!("aud={aud}")],
-        ))
+        // A DID may carry a percent sign, which a scope string escapes.
+        let aud = format!("aud={}", aud.replace('%', "%25"));
+        scope_string("rpc", "lxm", &lxms, vec![aud])
     }
 
-    fn to_identity_scope(&self) -> Option<String> {
-        let attr = self.attr.as_deref()?;
-        Some(format!("{}{attr}", crate::oauth_scope::IDENTITY_PREFIX))
-    }
-
-    fn to_account_scope(&self) -> Option<String> {
-        let attr = self.attr.as_deref()?;
-        if self.action.is_empty() {
-            return Some(format!("{}{attr}", crate::oauth_scope::ACCOUNT_PREFIX));
+    /// Only the space type is held to the set's namespace: its records may be
+    /// of any other (0016 §Permission sets).
+    fn space_scope(&self, include: &IncludeScope) -> Option<String> {
+        let (types, params): (Vec<_>, Vec<_>) = self
+            .params
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .partition(|(key, _)| *key == "spaceType");
+        match types[..] {
+            [(_, space_type)] if include.has_authority_over(space_type) => {
+                let scope = SpaceScope::from_params(space_type, params).ok()?;
+                Some(scope.to_string())
+            }
+            _ => None,
         }
-        let params: Vec<String> = self.action.iter().map(|a| format!("action={a}")).collect();
-        Some(format!(
-            "{}{attr}?{}",
-            crate::oauth_scope::ACCOUNT_PREFIX,
-            params.join("&")
-        ))
     }
 }
 
@@ -213,8 +240,9 @@ impl Permission {
 /// `key` value goes in the positional slot (`rpc:<lxm>?aud=...`), several go
 /// in the query form, which has no colon (`rpc?lxm=...&lxm=...&aud=...`). The
 /// reference parser rejects an empty positional slot (`rpc:?lxm=...`).
-fn scope_string(resource: &str, key: &str, values: &[String], params: Vec<String>) -> String {
+fn scope_string(resource: &str, key: &str, values: &[&str], params: Vec<String>) -> Option<String> {
     let (head, params): (String, Vec<String>) = match values {
+        [] => return None,
         [value] => (format!("{resource}:{value}"), params),
         _ => (
             resource.to_string(),
@@ -225,55 +253,16 @@ fn scope_string(resource: &str, key: &str, values: &[String], params: Vec<String
                 .collect(),
         ),
     };
-    if params.is_empty() {
+    Some(if params.is_empty() {
         head
     } else {
         format!("{head}?{}", params.join("&"))
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct SchemaDef {
-    #[serde(default, rename = "type")]
-    def_type: String,
-    #[serde(default)]
-    permissions: Vec<Permission>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SchemaRecord {
-    #[serde(default)]
-    defs: HashMap<String, SchemaDef>,
+    })
 }
 
 #[derive(Debug, Deserialize)]
 struct GetRecordOutput {
-    value: SchemaRecord,
-}
-
-/// The permissions a fetched `com.atproto.lexicon.schema` record publishes.
-fn permissions_from_record(record: &SchemaRecord) -> Vec<Permission> {
-    record
-        .defs
-        .values()
-        .filter(|def| def.def_type == "permission-set")
-        .flat_map(|def| def.permissions.iter().cloned())
-        .collect()
-}
-
-/// The scope strings a permission set confers -- across all five proposal
-/// 0011 resource kinds, not just `space:` -- for the audience it was
-/// included with.
-fn render_scopes(permissions: &[Permission], inherited_aud: Option<&str>) -> Vec<String> {
-    permissions
-        .iter()
-        .filter_map(|permission| permission.to_scope_string_with(inherited_aud))
-        .collect()
-}
-
-#[cfg(test)]
-fn resource_scopes_from_record(record: &SchemaRecord) -> Vec<String> {
-    render_scopes(&permissions_from_record(record), None)
+    value: Value,
 }
 
 /// What follows `include:` in a scope: the set's NSID and, optionally, the
@@ -295,11 +284,8 @@ impl IncludeScope {
         Nsid::parse(nsid).map_err(|error| unresolved(format!("invalid nsid: {error}")))?;
         let mut aud = None;
         for pair in params.split('&').filter(|pair| !pair.is_empty()) {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            match key {
-                "aud" if !value.is_empty() && aud.is_none() => {
-                    aud = Some(crate::oauth_scope::percent_decoded(value));
-                }
+            match pair.strip_prefix("aud=").map(percent_decoded) {
+                Some(value) if aud.is_none() && is_service_reference(&value) => aud = Some(value),
                 _ => return Err(unresolved(format!("unexpected include parameter: {pair}"))),
             }
         }
@@ -308,16 +294,30 @@ impl IncludeScope {
             aud,
         })
     }
+
+    /// Whether the set may grant access to `nsid`: only to names in its own
+    /// group or below it, and never to a wildcard (0011 §Namespace Authority).
+    fn has_authority_over(&self, nsid: &str) -> bool {
+        let group = self.nsid.rfind('.').map_or("", |dot| &self.nsid[..=dot]);
+        !group.is_empty() && nsid.starts_with(group) && ensure_valid_nsid(nsid).is_ok()
+    }
+}
+
+/// Whether `value` names a service of a DID, `<did>#<service id>`.
+fn is_service_reference(value: &str) -> bool {
+    value
+        .split_once('#')
+        .is_some_and(|(did, service)| ensure_valid_did(did).is_ok() && !service.is_empty())
 }
 
 struct CacheEntry {
-    permissions: Vec<Permission>,
+    /// What was last resolved, which a failure to fetch it again leaves.
+    definition: Option<Definition>,
     expires: Instant,
-    /// Set when the entry records a failed fetch rather than a resolved set.
-    failed: bool,
 }
 
-/// A permission set could not be fetched or read.
+/// A lexicon a scope names could not be fetched, or is not what the scope
+/// needs it to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionSetError {
     pub nsid: String,
@@ -326,20 +326,25 @@ pub struct PermissionSetError {
 
 impl std::fmt::Display for PermissionSetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "permission set {} unresolved: {}",
-            self.nsid, self.reason
-        )
+        write!(f, "lexicon {} unresolved: {}", self.nsid, self.reason)
     }
 }
 
 impl std::error::Error for PermissionSetError {}
 
-/// Resolves and caches permission sets.
-#[derive(Default)]
+/// Resolves the lexicons scopes name, remembering them in a cache its clones
+/// have in common.
+#[derive(Clone)]
 pub struct PermissionSetResolver {
-    cache: RwLock<HashMap<String, CacheEntry>>,
+    cache: Arc<Mutex<LruCache<String, CacheEntry>>>,
+}
+
+impl Default for PermissionSetResolver {
+    fn default() -> Self {
+        PermissionSetResolver {
+            cache: Arc::new(Mutex::new(LruCache::new(CACHE_CAPACITY))),
+        }
+    }
 }
 
 impl PermissionSetResolver {
@@ -348,99 +353,181 @@ impl PermissionSetResolver {
         Self::default()
     }
 
-    /// The scope strings an `include:<nsid>` confers, across every
-    /// proposal-0011 resource kind the set names. Empty when the set names no
-    /// grants, and also when it could not be resolved -- the two are the same
-    /// denial from a caller's point of view.
-    pub async fn resolved_scopes(&self, include: &str) -> Vec<String> {
-        self.try_resolved_scopes(include).await.unwrap_or_default()
-    }
-
-    /// Like [`Self::resolved_scopes`], but tells a set that confers nothing
-    /// apart from one that could not be resolved. A remembered failure is
-    /// reported as such until it expires.
-    pub async fn try_resolved_scopes(
-        &self,
-        include: &str,
-    ) -> Result<Vec<String>, PermissionSetError> {
+    /// What follows `include:` in a scope, resolved.
+    pub async fn included_set(&self, include: &str) -> Result<IncludedSet, PermissionSetError> {
         let include = IncludeScope::parse(include)?;
-        let permissions = self.permissions(&include.nsid).await?;
-        Ok(render_scopes(&permissions, include.aud.as_deref()))
-    }
-
-    /// The set's published permissions, from the cache or fetched.
-    async fn permissions(&self, nsid: &str) -> Result<Vec<Permission>, PermissionSetError> {
-        if let Some(entry) = self.cache.read().await.get(nsid) {
-            if entry.expires > Instant::now() {
-                return if entry.failed {
-                    Err(PermissionSetError {
-                        nsid: nsid.to_string(),
-                        reason: "recent fetch failed".to_string(),
-                    })
-                } else {
-                    Ok(entry.permissions.clone())
-                };
-            }
-        }
-        let result = self.fetch(nsid).await.map_err(|error| {
-            tracing::debug!(%nsid, %error, "permission set unresolved; it confers nothing");
-            PermissionSetError {
-                nsid: nsid.to_string(),
-                reason: error.to_string(),
-            }
-        });
-        let ttl = if result.is_ok() { OK_TTL } else { ERR_TTL };
-        self.cache.write().await.insert(
-            nsid.to_string(),
-            CacheEntry {
-                permissions: result.clone().unwrap_or_default(),
-                expires: Instant::now() + ttl,
-                failed: result.is_err(),
-            },
-        );
-        result
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn prime(&self, nsid: &str, permissions: Vec<Permission>) {
-        self.cache.write().await.insert(
-            nsid.to_string(),
-            CacheEntry {
+        match self.definition(&include.nsid).await? {
+            Definition::PermissionSet {
+                title,
+                detail,
                 permissions,
-                expires: Instant::now() + OK_TTL,
-                failed: false,
-            },
-        );
+            } => Ok(IncludedSet {
+                title,
+                detail,
+                scopes: permissions
+                    .iter()
+                    .filter_map(|permission| permission.scope(&include))
+                    .collect(),
+            }),
+            Definition::Space(_) => Err(PermissionSetError {
+                nsid: include.nsid,
+                reason: "not a permission set".to_string(),
+            }),
+        }
     }
 
-    async fn fetch(&self, nsid: &str) -> anyhow::Result<Vec<Permission>> {
-        let parsed = Nsid::parse(nsid).map_err(|e| anyhow::anyhow!("invalid nsid: {e}"))?;
-        let authority = parsed.authority();
-        let did = resolve_lexicon_authority(&authority).await?;
-        let endpoint = resolve_pds_endpoint(&did).await?;
-        let client = crate::outbound::client()
-            .builder()
-            .timeout(FETCH_TIMEOUT)
-            .build()?;
-        let url = crate::outbound::client().checked(&format!(
-            "{}/xrpc/com.atproto.repo.getRecord",
-            endpoint.trim_end_matches('/')
-        ))?;
-        let response = client
-            .get(url.clone())
-            .query(&[
-                ("repo", did.as_str()),
-                ("collection", SCHEMA_COLLECTION),
-                ("rkey", nsid),
-            ])
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            anyhow::bail!("{url} returned {}", response.status());
+    /// The declaration of the space type `nsid`.
+    pub async fn space_declaration(
+        &self,
+        nsid: &str,
+    ) -> Result<SpaceDeclaration, PermissionSetError> {
+        match self.definition(nsid).await? {
+            Definition::Space(declaration) => Ok(declaration),
+            Definition::PermissionSet { .. } => Err(PermissionSetError {
+                nsid: nsid.to_string(),
+                reason: "not a space type".to_string(),
+            }),
         }
-        let output: GetRecordOutput = response.json().await?;
-        Ok(permissions_from_record(&output.value))
     }
+
+    /// Gives each `space:` grant that may write but names no collections those
+    /// its space type declares now (0016 §Matching). One whose declaration
+    /// cannot be resolved is left as it is, and confers no writes. So are the
+    /// rest once that has taken as long as one look-up may, or the scopes
+    /// would grow longer than they may.
+    pub async fn declare_collections(&self, scopes: &mut [String]) {
+        self.declare_within(FETCH_TIMEOUT, scopes).await;
+    }
+
+    async fn declare_within(&self, patience: Duration, scopes: &mut [String]) {
+        let started = Instant::now();
+        let mut length: usize = scopes.iter().map(String::len).sum();
+        for scope in scopes {
+            let Ok(mut grant) = SpaceScope::parse(scope) else {
+                continue;
+            };
+            let Some(space_type) = grant.undeclared_type() else {
+                continue;
+            };
+            match self.space_declaration(space_type).await {
+                Ok(declaration) => {
+                    grant.collections = Some(declaration.collections);
+                    let declared = grant.to_string();
+                    length += declared.len();
+                    if length > MAX_SCOPE_LENGTH {
+                        tracing::warn!(%scope, length, "too many collections to fill in");
+                        break;
+                    }
+                    *scope = declared;
+                }
+                Err(error) => {
+                    tracing::warn!(%scope, %error, "a space grant's collections are unknown");
+                }
+            }
+            if started.elapsed() > patience {
+                tracing::warn!(length, "no time left to fill in space grants");
+                break;
+            }
+        }
+    }
+
+    /// The published definition of `nsid`. One already known is answered at
+    /// once when it is due to be fetched again, for later requests to have.
+    async fn definition(&self, nsid: &str) -> Result<Definition, PermissionSetError> {
+        let now = Instant::now();
+        let (known, overdue) = match self.cache().get_mut(nsid) {
+            Some(entry) if now < entry.expires => {
+                return entry.definition.clone().ok_or_else(|| PermissionSetError {
+                    nsid: nsid.to_string(),
+                    reason: "recent fetch failed".to_string(),
+                });
+            }
+            Some(entry) => {
+                let overdue = now >= entry.expires + STALE_TTL;
+                // Nobody else fetches it meanwhile.
+                entry.expires = now + ERR_TTL;
+                (entry.definition.clone(), overdue)
+            }
+            None => (None, true),
+        };
+        match known {
+            Some(definition) if !overdue => {
+                let (resolver, nsid) = (self.clone(), nsid.to_string());
+                let known = Some(definition.clone());
+                tokio::spawn(async move { resolver.refresh(&nsid, known).await });
+                Ok(definition)
+            }
+            known => self.refresh(nsid, known).await,
+        }
+    }
+
+    /// Fetches the definition of `nsid`, or makes do with the one `known`.
+    async fn refresh(
+        &self,
+        nsid: &str,
+        known: Option<Definition>,
+    ) -> Result<Definition, PermissionSetError> {
+        let fetched = tokio::time::timeout(FETCH_TIMEOUT, fetch(nsid)).await;
+        match fetched.unwrap_or_else(|_| Err(anyhow::anyhow!("timed out"))) {
+            Ok(definition) => {
+                self.remember(nsid, Some(definition.clone()), OK_TTL);
+                Ok(definition)
+            }
+            Err(error) => {
+                tracing::warn!(%nsid, %error, known = known.is_some(), "lexicon unresolved");
+                self.remember(nsid, known.clone(), ERR_TTL);
+                known.ok_or_else(|| PermissionSetError {
+                    nsid: nsid.to_string(),
+                    reason: error.to_string(),
+                })
+            }
+        }
+    }
+
+    fn remember(&self, nsid: &str, definition: Option<Definition>, ttl: Duration) {
+        let entry = CacheEntry {
+            definition,
+            expires: Instant::now() + ttl,
+        };
+        self.cache().put(nsid.to_string(), entry);
+    }
+
+    fn cache(&self) -> MutexGuard<'_, LruCache<String, CacheEntry>> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Remembers `main` as the published definition of `nsid`.
+    #[cfg(test)]
+    pub fn prime(&self, nsid: &str, main: Value) {
+        let record = serde_json::json!({"id": nsid, "defs": {"main": main}});
+        let definition = Definition::from_record(nsid, &record).unwrap();
+        self.remember(nsid, Some(definition), OK_TTL);
+    }
+}
+
+async fn fetch(nsid: &str) -> anyhow::Result<Definition> {
+    let parsed = Nsid::parse(nsid).map_err(|error| anyhow::anyhow!("invalid nsid: {error}"))?;
+    let did = match env_str("PDS_LEXICON_AUTHORITY_DID") {
+        Some(did) => did,
+        None => resolve_lexicon_authority(&parsed.authority()).await?,
+    };
+    let endpoint = resolve_pds_endpoint(&did).await?;
+    let client = crate::outbound::lookup_client();
+    let mut url = client.checked(&format!(
+        "{}/xrpc/com.atproto.repo.getRecord",
+        endpoint.trim_end_matches('/')
+    ))?;
+    url.query_pairs_mut()
+        .append_pair("repo", &did)
+        .append_pair("collection", SCHEMA_COLLECTION)
+        .append_pair("rkey", nsid);
+    let response = client.get(url, Redirects::None).await?;
+    let (status, body) = SafeClient::read_bounded(response, MAX_RESPONSE_SIZE).await?;
+    if !status.is_success() {
+        anyhow::bail!("{endpoint} answered {status}");
+    }
+    let output: GetRecordOutput = serde_json::from_slice(&body)?;
+    Definition::from_record(nsid, &output.value)
 }
 
 /// `_lexicon.<authority>` TXT -> the DID publishing that authority's lexicons.
@@ -462,12 +549,7 @@ async fn resolve_lexicon_authority(authority: &str) -> anyhow::Result<String> {
 }
 
 async fn resolve_pds_endpoint(did: &str) -> anyhow::Result<String> {
-    use rsky_identity::did::did_resolver::DidResolver;
-    use rsky_identity::types::{DidResolverOpts, MemoryCache};
-    use std::sync::Arc;
-
-    let plc_url = rsky_common::env::env_str("PDS_DID_PLC_URL")
-        .unwrap_or_else(|| "https://plc.directory".to_string());
+    let plc_url = env_str("PDS_DID_PLC_URL").unwrap_or_else(|| "https://plc.directory".to_string());
     let resolver = DidResolver::new(DidResolverOpts {
         timeout: None,
         plc_url: Some(plc_url),
@@ -483,47 +565,41 @@ async fn resolve_pds_endpoint(did: &str) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("no #atproto_pds service in the DID document for {did}"))
 }
 
-/// Rocket-managed handle for the resolver, so its cache is shared across
-/// requests rather than rebuilt per session.
-#[derive(Default)]
+/// The resolver shared by every request, whose cache issuing a token and
+/// enforcing one then have in common.
+#[derive(Clone, Default)]
 pub struct SharedPermissionSets {
     pub resolver: PermissionSetResolver,
 }
 
-/// Expand every `include:` in a session's granted scopes into the scope
-/// strings it confers (`repo:`, `blob:`, `rpc:`, `identity:`, `account:`, or
-/// `space:`), appended to the scopes as granted.
+/// Expand every `include:` in a session's granted scopes into the `repo:`,
+/// `rpc:` and `space:` scopes it confers, appended to the scopes as granted.
 ///
 /// The result is fed to the same parser an inline scope of that kind goes
 /// through, so a resolved permission behaves identically to one the client
-/// wrote out. This is what makes a permission-set-only grant (no bare
-/// `repo:`/`blob:`/etc. alongside the `include:`) actually restrict the
-/// session instead of leaving `GrantedScopes` with nothing to enforce.
+/// wrote out. This is what makes a permission-set-only grant (no bare `repo:`
+/// alongside the `include:`) actually restrict the session instead of leaving
+/// `GrantedScopes` with nothing to enforce.
 pub async fn expand_includes(resolver: &PermissionSetResolver, granted: &[String]) -> Vec<String> {
     let mut expanded = granted.to_vec();
     for scope in granted {
-        if let Some(nsid) = scope.strip_prefix(crate::oauth_scope::INCLUDE_PREFIX) {
-            expanded.extend(resolver.resolved_scopes(nsid).await);
+        if let Some(include) = scope.strip_prefix(crate::oauth_scope::INCLUDE_PREFIX) {
+            let set = resolver.included_set(include).await.unwrap_or_default();
+            expanded.extend(set.scopes);
         }
     }
     expanded
 }
 
 #[cfg(test)]
-pub(crate) fn repo_permission(collection: &str) -> Permission {
-    Permission {
-        resource: "repo".into(),
-        collection: vec![collection.into()],
-        ..Default::default()
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oauth_scope::{GrantedScopes, RepoAction};
+    use crate::space_scope::{ManageOp, SpaceAction};
+    use serde_json::json;
 
     /// The real `app.bulleted.spaceAccess` record, fetched from
-    /// `did:plc:geqwme5xqva5iasvlrwi4izj` on 2026-08-13. Vendored because the
+    /// `did:plc:geqwme5xqva5iasvlrwi4izj` on 2026-12-15. Vendored because the
     /// bug this file exists to fix was invisible to every round-trip test:
     /// they only ever asked our own code whether it agreed with itself.
     const BULLETED_SPACE_ACCESS: &str = r#"{
@@ -534,7 +610,7 @@ mod tests {
         "main": {
           "type": "permission-set",
           "title": "Bulleted spaces",
-          "detail": "Read the outlines shared in your Bulleted spaces, and write your own bullets in them.",
+          "detail": "Read the outlines shared in your Bulleted spaces, write your own bullets in them, and create, rename and delete the spaces you own.",
           "permissions": [
             {
               "type": "permission",
@@ -550,280 +626,419 @@ mod tests {
                 "app.bulleted.commentPolicy"
               ],
               "action": ["read", "create", "update", "delete"]
+            },
+            {
+              "type": "permission",
+              "resource": "space",
+              "spaceType": "app.bulleted.space",
+              "manage": ["create", "update", "delete"],
+              "action": ["read_self"]
             }
           ]
         }
       }
     }"#;
 
-    fn bulleted_scopes() -> Vec<String> {
-        let record: SchemaRecord = serde_json::from_str(BULLETED_SPACE_ACCESS).unwrap();
-        resource_scopes_from_record(&record)
-    }
-
-    #[test]
-    fn a_published_set_becomes_scope_strings_the_normal_parser_accepts() {
-        let scopes = bulleted_scopes();
-        assert_eq!(scopes.len(), 1);
-        let scope = &scopes[0];
-        assert!(scope.starts_with("space:app.bulleted.space?"), "{scope}");
-        assert!(scope.contains("authority=*"), "{scope}");
-        assert!(scope.contains("collection=app.bulleted.node"), "{scope}");
-        assert!(scope.contains("action=create"), "{scope}");
-        // The whole point: it parses as a grant, not just as a string.
-        crate::space_scope::SpaceScope::parse(scope).expect("resolved scope must parse");
-    }
-
-    #[test]
-    fn entries_that_are_not_space_grants_are_skipped() {
-        let repo_grant = Permission {
-            resource: "repo".to_string(),
-            collection: vec!["app.bulleted.node".to_string()],
-            action: vec!["create".to_string()],
-            ..Default::default()
-        };
-        assert!(repo_grant.to_space_scope().is_none());
-        // A space entry with no space type names no spaces, so it grants none.
-        let untyped = Permission {
-            resource: "space".to_string(),
-            space_type: None,
-            ..repo_grant.clone()
-        };
-        assert!(untyped.to_space_scope().is_none());
-    }
-
-    #[test]
-    fn a_bare_space_grant_needs_no_query_string() {
-        let bare = Permission {
-            resource: "space".to_string(),
-            space_type: Some("app.bulleted.space".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(bare.to_space_scope().unwrap(), "space:app.bulleted.space");
-    }
-
-    #[test]
-    fn manage_ops_survive_the_round_trip() {
-        let managing = Permission {
-            resource: "space".to_string(),
-            space_type: Some("app.bulleted.space".to_string()),
-            authority: Some("self".to_string()),
-            skey: Some("main".to_string()),
-            manage: vec!["create".to_string(), "delete".to_string()],
-            ..Default::default()
-        };
-        let scope = managing.to_space_scope().unwrap();
-        assert_eq!(
-            scope,
-            "space:app.bulleted.space?authority=self&skey=main&manage=create&manage=delete"
+    /// What `include:<set>` confers when the set's entries are `permissions`.
+    async fn conferred(include: &str, permissions: Value) -> Vec<String> {
+        let resolver = PermissionSetResolver::new();
+        let nsid = include.split('?').next().unwrap();
+        resolver.prime(
+            nsid,
+            json!({"type": "permission-set", "permissions": permissions}),
         );
-        crate::space_scope::SpaceScope::parse(&scope).unwrap();
+        resolver.included_set(include).await.unwrap().scopes
     }
 
-    #[test]
-    fn to_scope_string_expands_repo_blob_rpc_identity_and_account() {
-        let repo = Permission {
-            resource: "repo".to_string(),
-            collection: vec!["app.bulleted.node".to_string()],
-            action: vec!["create".to_string()],
-            ..Default::default()
-        };
-        let scope = repo.to_scope_string().unwrap();
-        assert_eq!(scope, "repo:app.bulleted.node?action=create");
-        assert!(crate::oauth_scope::GrantedScopes::parse(&[scope])
-            .allows_repo("app.bulleted.node", crate::oauth_scope::RepoAction::Create));
-
-        let blob = Permission {
-            resource: "blob".to_string(),
-            accept: vec!["image/*".to_string()],
-            ..Default::default()
-        };
-        let scope = blob.to_scope_string().unwrap();
-        assert_eq!(scope, "blob:image/*");
-        assert!(crate::oauth_scope::GrantedScopes::parse(&[scope]).allows_blob("image/png"));
-
-        let rpc = Permission {
-            resource: "rpc".to_string(),
-            lxm: vec!["com.example.method".to_string()],
-            aud: Some("did:web:example.com".to_string()),
-            ..Default::default()
-        };
-        let scope = rpc.to_scope_string().unwrap();
-        assert_eq!(scope, "rpc:com.example.method?aud=did:web:example.com");
-        assert!(crate::oauth_scope::GrantedScopes::parse(&[scope])
-            .allows_rpc("com.example.method", "did:web:example.com"));
-
-        let identity = Permission {
-            resource: "identity".to_string(),
-            attr: Some("handle".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(identity.to_scope_string().unwrap(), "identity:handle");
-
-        let account = Permission {
-            resource: "account".to_string(),
-            attr: Some("email".to_string()),
-            action: vec!["manage".to_string()],
-            ..Default::default()
-        };
-        assert_eq!(
-            account.to_scope_string().unwrap(),
-            "account:email?action=manage"
+    /// `declare_collections` on one scope, where `app.example.forum` declares
+    /// two collections.
+    async fn declared(scope: &str) -> String {
+        let resolver = PermissionSetResolver::new();
+        let collections = ["app.example.post", "app.example.reply"];
+        resolver.prime(
+            "app.example.forum",
+            json!({"type": "space", "title": "Forum", "key": "any", "collections": collections}),
         );
+        let mut scopes = [scope.to_string()];
+        resolver.declare_collections(&mut scopes).await;
+        let [scope] = scopes;
+        scope
+    }
 
-        // Missing the field its kind requires: no grant.
-        assert!(Permission {
-            resource: "rpc".to_string(),
-            lxm: vec!["com.example.method".to_string()],
-            ..Default::default()
+    #[tokio::test]
+    async fn a_published_set_becomes_scopes_the_normal_parser_accepts() {
+        let record: Value = serde_json::from_str(BULLETED_SPACE_ACCESS).unwrap();
+        let nsid = "app.bulleted.spaceAccess";
+        let resolver = PermissionSetResolver::new();
+        resolver.prime(nsid, record["defs"]["main"].clone());
+        let set = resolver.included_set(nsid).await.unwrap();
+        assert_eq!(set.title.unwrap(), "Bulleted spaces");
+        assert!(set.detail.unwrap().starts_with("Read the outlines shared"));
+        let scopes: Vec<SpaceScope> = set
+            .scopes
+            .iter()
+            .map(|scope| SpaceScope::parse(scope).unwrap())
+            .collect();
+        assert_eq!(scopes.len(), 2);
+        assert_eq!(scopes[0].space_type, "app.bulleted.space");
+        assert_eq!(scopes[0].authority, "*");
+        assert!(scopes[0].permits_read());
+        assert!(scopes[0].permits_record_write(SpaceAction::Create, "app.bulleted.node"));
+        assert!(scopes[0].manage.is_empty());
+        assert!(scopes[1].permits_manage(ManageOp::Delete));
+    }
+
+    /// 0011 §Namespace Authority: a set names what is in its own group or
+    /// below, so a set cannot hand out what its author does not own.
+    #[tokio::test]
+    async fn a_set_grants_only_what_is_in_its_namespace() {
+        let set = "app.example.feed.authBasic";
+        for (nsid, allowed) in [
+            ("app.example.feed.post", true),
+            ("app.example.feed.draft.note", true),
+            ("app.example.actor.profile", false),
+            ("app.example.feeds.post", false),
+            ("app.example.profile", false),
+            ("app.bsky.feed.post", false),
+            ("app.example.feed.*", false),
+            ("*", false),
+        ] {
+            let granted = conferred(
+                set,
+                json!([
+                    {"type": "permission", "resource": "repo", "collection": [nsid]},
+                    {"type": "permission", "resource": "rpc", "lxm": [nsid], "aud": "*"},
+                    {"type": "permission", "resource": "space", "spaceType": nsid},
+                ]),
+            )
+            .await;
+            let expected = [
+                format!("repo:{nsid}"),
+                format!("rpc:{nsid}?aud=*"),
+                format!("space:{nsid}"),
+            ];
+            assert_eq!(granted, &expected[..if allowed { 3 } else { 0 }], "{nsid}");
         }
-        .to_scope_string()
-        .is_none());
-        // An unrecognised resource confers nothing.
-        assert!(Permission {
-            resource: "unknown-future-resource".to_string(),
-            ..Default::default()
+        // One name outside it takes the whole permission with it.
+        let mixed = ["app.example.feed.post", "app.bsky.feed.post"];
+        let granted = conferred(
+            set,
+            json!([
+                {"type": "permission", "resource": "repo", "collection": mixed},
+                {"type": "permission", "resource": "rpc", "lxm": mixed, "aud": "*"},
+            ]),
+        )
+        .await;
+        assert!(granted.is_empty(), "{granted:?}");
+    }
+
+    /// 0016 §Permission sets: only the space type is held to the namespace.
+    #[tokio::test]
+    async fn the_records_of_a_space_may_be_of_any_namespace() {
+        let granted = conferred(
+            "app.example.access",
+            json!([{
+                "type": "permission",
+                "resource": "space",
+                "spaceType": "app.example.forum",
+                "authority": "*",
+                "skey": "main",
+                "collection": ["app.example.post", "app.bsky.feed.like"],
+                "action": ["read", "create"],
+                "manage": ["update"],
+            }]),
+        )
+        .await;
+        assert_eq!(
+            granted,
+            ["space:app.example.forum?authority=*&skey=main\
+              &collection=app.example.post&collection=app.bsky.feed.like\
+              &action=read&action=create&manage=update"]
+        );
+        assert!(SpaceScope::parse(&granted[0]).is_ok());
+    }
+
+    /// A set gives no access to these, so an entry for one is skipped.
+    #[tokio::test]
+    async fn a_set_gives_no_access_to_the_account_itself() {
+        let granted = conferred(
+            "app.example.access",
+            json!([
+                {"type": "permission", "resource": "blob", "accept": ["image/*"]},
+                {"type": "permission", "resource": "identity", "attr": "handle"},
+                {"type": "permission", "resource": "account", "attr": "email"},
+                {"type": "permission", "resource": "later"},
+                {"type": "permission"},
+                "not an entry",
+                {"type": "permission", "resource": "repo", "collection": ["app.example.post"]},
+            ]),
+        )
+        .await;
+        assert_eq!(granted, ["repo:app.example.post"]);
+    }
+
+    /// What is not understood may be there to narrow a permission, so it takes
+    /// that permission with it, and no other.
+    #[tokio::test]
+    async fn a_permission_not_fully_understood_is_skipped_alone() {
+        let post = "app.example.post";
+        let forum = "app.example.forum";
+        for entry in [
+            json!({"resource": "repo", "collection": [post], "until": "tomorrow"}),
+            json!({"resource": "repo", "collection": [post], "max": 3}),
+            json!({"resource": "repo", "collection": [post], "action": ["create", "archive"]}),
+            json!({"resource": "repo", "collection": [post], "action": []}),
+            json!({"resource": "repo", "collection": [post], "action": "create"}),
+            json!({"resource": "repo", "collection": [post, 3]}),
+            json!({"resource": "repo", "collection": post}),
+            json!({"resource": "repo"}),
+            json!({"resource": "rpc", "lxm": [post], "aud": ["*"]}),
+            json!({"resource": "rpc", "lxm": [post], "aud": "*", "until": "tomorrow"}),
+            json!({"resource": "space", "spaceType": [forum]}),
+            json!({"resource": "space", "spaceType": forum, "until": "tomorrow"}),
+            json!({"resource": "space", "spaceType": forum, "authority": "somebody"}),
+            json!({"resource": "space", "spaceType": forum, "action": []}),
+            json!({"resource": "space", "collection": [post]}),
+        ] {
+            let other = json!({"resource": "repo", "collection": ["app.example.like"]});
+            let granted = conferred("app.example.access", json!([entry, other])).await;
+            assert_eq!(granted, ["repo:app.example.like"], "{entry}");
         }
-        .to_scope_string()
-        .is_none());
     }
 
     /// Several collections or methods use the query form, which has no colon
     /// (`repo?collection=...`), as the reference implementation writes it.
-    #[test]
-    fn to_scope_string_uses_the_query_form_for_several_values() {
-        let repo = Permission {
-            resource: "repo".to_string(),
-            collection: vec!["app.example.a".to_string(), "app.example.b".to_string()],
-            action: vec!["create".to_string()],
-            ..Default::default()
-        };
-        let scope = repo.to_scope_string().unwrap();
+    #[tokio::test]
+    async fn several_values_use_the_query_form() {
+        let granted = conferred(
+            "app.example.access",
+            json!([
+                {"resource": "repo", "collection": ["app.example.a", "app.example.b"],
+                 "action": ["create"]},
+                {"resource": "rpc", "lxm": ["app.example.getA", "app.example.getB"], "aud": "*"},
+            ]),
+        )
+        .await;
         assert_eq!(
-            scope,
-            "repo?collection=app.example.a&collection=app.example.b&action=create"
+            granted,
+            [
+                "repo?collection=app.example.a&collection=app.example.b&action=create",
+                "rpc?lxm=app.example.getA&lxm=app.example.getB&aud=*",
+            ]
         );
-        let granted = crate::oauth_scope::GrantedScopes::parse(&[scope]);
-        assert!(granted.allows_repo("app.example.b", crate::oauth_scope::RepoAction::Create));
-        assert!(!granted.allows_repo("app.example.b", crate::oauth_scope::RepoAction::Delete));
-
-        let rpc = Permission {
-            resource: "rpc".to_string(),
-            lxm: vec![
-                "app.example.getA".to_string(),
-                "app.example.getB".to_string(),
-            ],
-            aud: Some("*".to_string()),
-            ..Default::default()
-        };
-        let scope = rpc.to_scope_string().unwrap();
-        assert_eq!(scope, "rpc?lxm=app.example.getA&lxm=app.example.getB&aud=*");
-        assert!(crate::oauth_scope::GrantedScopes::parse(&[scope])
-            .allows_rpc("app.example.getB", "did:web:api.example.com"));
-
-        let blob = Permission {
-            resource: "blob".to_string(),
-            accept: vec!["image/*".to_string(), "video/mp4".to_string()],
-            ..Default::default()
-        };
-        let scope = blob.to_scope_string().unwrap();
-        assert_eq!(scope, "blob?accept=image/*&accept=video/mp4");
-        let granted = crate::oauth_scope::GrantedScopes::parse(&[scope]);
-        assert!(granted.allows_blob("video/mp4"));
-        assert!(!granted.allows_blob("text/plain"));
+        let granted = GrantedScopes::parse(&granted);
+        assert!(granted.allows_repo("app.example.b", RepoAction::Create));
+        assert!(!granted.allows_repo("app.example.b", RepoAction::Delete));
+        assert!(granted.allows_rpc("app.example.getB", "did:web:api.example.com"));
     }
 
-    /// The bug this whole file exists to fix: a permission set naming only a
-    /// `repo:` grant (no `space:`) used to expand into nothing, so a session
-    /// that granted only `include:<nsid>` ended up with no `repo:` scope at
-    /// all. Expanding non-space entries is what gives such a session the
-    /// grants it was actually issued.
+    /// An `rpc` permission of a set may go to any service or to the one its
+    /// `include:` names, and not to one the set names.
+    #[tokio::test]
+    async fn the_audience_of_a_call_is_any_or_the_one_the_include_names() {
+        let lxm = ["app.example.getThing"];
+        let permissions = json!([
+            {"resource": "rpc", "lxm": lxm, "inheritAud": true},
+            {"resource": "rpc", "lxm": lxm, "inheritAud": false, "aud": "*"},
+            {"resource": "rpc", "lxm": lxm, "inheritAud": true, "aud": "*"},
+            {"resource": "rpc", "lxm": lxm, "aud": "did:web:api.example.com#svc"},
+            {"resource": "rpc", "lxm": lxm},
+        ]);
+        let named = "app.example.access?aud=did:web:localhost%253A8080%23svc";
+        let granted = conferred(named, permissions.clone()).await;
+        assert_eq!(
+            granted,
+            [
+                "rpc:app.example.getThing?aud=did:web:localhost%253A8080#svc",
+                "rpc:app.example.getThing?aud=*",
+            ]
+        );
+        assert!(GrantedScopes::parse(&granted[..1])
+            .allows_rpc("app.example.getThing", "did:web:localhost%3A8080#svc"));
+        let unnamed = conferred("app.example.access", permissions).await;
+        assert_eq!(unnamed, ["rpc:app.example.getThing?aud=*"]);
+    }
+
+    /// A permission set naming only a `repo:` grant gives a session that
+    /// granted only `include:<nsid>` that grant and no other.
     #[tokio::test]
     async fn a_permission_set_only_grant_restricts_rather_than_failing_open() {
-        const REPO_ONLY_SET: &str = r#"{
-          "$type": "com.atproto.lexicon.schema",
-          "lexicon": 1,
-          "id": "app.example.repoAccess",
-          "defs": {
-            "main": {
-              "type": "permission-set",
-              "permissions": [
-                {
-                  "type": "permission",
-                  "resource": "repo",
-                  "action": ["create", "update", "delete"],
-                  "collection": ["app.bsky.feed.post"]
-                }
-              ]
-            }
-          }
-        }"#;
-        let record: SchemaRecord = serde_json::from_str(REPO_ONLY_SET).unwrap();
-        let scopes = resource_scopes_from_record(&record);
-        assert_eq!(scopes.len(), 1);
+        let resolver = PermissionSetResolver::new();
+        let repo = json!({"resource": "repo", "collection": ["app.example.post"]});
+        resolver.prime(
+            "app.example.access",
+            json!({"type": "permission-set", "permissions": [repo]}),
+        );
+        let granted = [
+            "atproto".to_string(),
+            "include:app.example.access".to_string(),
+        ];
+        let expanded = expand_includes(&resolver, &granted).await;
+        assert_eq!(expanded[..2], granted);
+        let granted = GrantedScopes::parse(&expanded);
+        assert!(granted.allows_repo("app.example.post", RepoAction::Create));
+        assert!(!granted.allows_repo("app.example.like", RepoAction::Create));
+    }
 
-        // Simulate what `expand_includes` produces for a session that
-        // granted only the permission set: `atproto` plus the resolved
-        // `repo:` scope, no bare `repo:` of its own.
-        let mut granted = vec!["atproto".to_string()];
-        granted.extend(scopes);
-        let granted_scopes = crate::oauth_scope::GrantedScopes::parse(&granted);
-        assert!(granted_scopes
-            .allows_repo("app.bsky.feed.post", crate::oauth_scope::RepoAction::Create));
-        assert!(!granted_scopes
-            .allows_repo("app.bsky.feed.like", crate::oauth_scope::RepoAction::Create));
+    #[tokio::test]
+    async fn expansion_leaves_scopes_that_are_not_includes_alone() {
+        let resolver = PermissionSetResolver::new();
+        let granted = vec!["atproto".to_string(), "blob:image/*".to_string()];
+        assert_eq!(expand_includes(&resolver, &granted).await, granted);
+    }
+
+    /// 0016 §Matching: a grant that names no collections has those its space
+    /// type declares.
+    #[tokio::test]
+    async fn a_grant_naming_no_collections_takes_those_its_type_declares() {
+        let bare = "space:app.example.forum?authority=*";
+        let filled = declared(bare).await;
+        assert_eq!(
+            filled,
+            "space:app.example.forum?authority=*\
+             &collection=app.example.post&collection=app.example.reply"
+        );
+        let grant = SpaceScope::parse(&filled).unwrap();
+        assert!(grant.permits_record_write(SpaceAction::Create, "app.example.post"));
+        assert!(!grant.permits_record_write(SpaceAction::Create, "app.example.like"));
+        for unchanged in [
+            "atproto",
+            "space:app.example.forum?collection=app.example.other",
+            "space:app.example.forum?action=read",
+            "space:app.example.forum?action=read_self&manage=create",
+            "space:*?authority=*",
+            // not declared anywhere: it stays a grant without writes
+            "space:invalid.example.forum?authority=*",
+        ] {
+            assert_eq!(declared(unchanged).await, unchanged);
+        }
+    }
+
+    #[test]
+    fn only_a_lexicon_for_the_name_asked_for_defines_it() {
+        let set = json!({"type": "permission-set", "permissions": []});
+        let record = |id: &str, def: &str, main: &Value| json!({"id": id, "defs": {def: main}});
+        let nsid = "app.example.access";
+        assert!(matches!(
+            Definition::from_record(nsid, &record(nsid, "main", &set)).unwrap(),
+            Definition::PermissionSet { permissions, .. } if permissions.is_empty()
+        ));
+        for other in [
+            record("app.example.other", "main", &set),
+            record(nsid, "extra", &set),
+            record(nsid, "main", &json!({"type": "record"})),
+            json!({}),
+        ] {
+            assert!(Definition::from_record(nsid, &other).is_err(), "{other}");
+        }
+        let names = json!(["app.example.post", "app.example.*", "*", 3]);
+        let space = json!({"type": "space", "collections": names});
+        assert_eq!(
+            Definition::from_record(nsid, &record(nsid, "main", &space)).unwrap(),
+            Definition::Space(SpaceDeclaration {
+                title: None,
+                collections: vec!["app.example.post".to_string()],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_defined_as_something_else_does_not_resolve() {
+        let resolver = PermissionSetResolver::new();
+        resolver.prime(
+            "app.example.access",
+            json!({"type": "permission-set", "permissions": []}),
+        );
+        resolver.prime("app.example.forum", json!({"type": "space"}));
+        let error = resolver.included_set("app.example.forum").await;
+        assert_eq!(error.unwrap_err().reason, "not a permission set");
+        let error = resolver.space_declaration("app.example.access").await;
+        assert_eq!(error.unwrap_err().reason, "not a space type");
     }
 
     #[tokio::test]
     async fn an_unresolvable_set_confers_nothing_and_is_not_retried_immediately() {
         let resolver = PermissionSetResolver::new();
         // `.invalid` is reserved by RFC 2606 and never resolves.
-        let first = resolver.resolved_scopes("invalid.example.nothing").await;
-        assert!(first.is_empty());
+        let include = "invalid.example.nothing";
+        let granted = [format!("include:{include}")];
+        assert_eq!(expand_includes(&resolver, &granted).await, granted);
         // The failure is remembered, so the next call is a cache hit rather
         // than another DNS lookup, and it still reports as a failure.
-        {
-            let cached = resolver.cache.read().await;
-            assert!(cached["invalid.example.nothing"].failed);
-        }
-        let err = resolver
-            .try_resolved_scopes("invalid.example.nothing")
-            .await
-            .unwrap_err();
-        assert_eq!(err.nsid, "invalid.example.nothing");
-        assert_eq!(err.reason, "recent fetch failed");
-        assert!(err.to_string().contains("invalid.example.nothing"));
+        let error = resolver.included_set(include).await.unwrap_err();
+        assert_eq!(error.nsid, include);
+        assert_eq!(error.reason, "recent fetch failed");
+        assert!(error.to_string().contains(include));
+        // Until it is due again.
+        resolver.remember(include, None, Duration::ZERO);
+        let error = resolver.included_set(include).await.unwrap_err();
+        assert_ne!(error.reason, "recent fetch failed");
     }
 
+    /// A lexicon resolved once is answered while it is fetched again, and
+    /// when that fails.
     #[tokio::test]
-    async fn a_cached_set_is_served_as_resolved() {
+    async fn a_failure_to_fetch_a_lexicon_again_leaves_the_one_known() {
+        let nsid = "invalid.example.known";
+        for (overdue, fetching) in [(Duration::ZERO, true), (STALE_TTL, false)] {
+            let resolver = PermissionSetResolver::new();
+            resolver.prime(nsid, json!({"type": "space"}));
+            let known = resolver.definition(nsid).await.unwrap();
+            resolver.cache().get_mut(nsid).unwrap().expires = Instant::now() - overdue;
+            assert_eq!(resolver.definition(nsid).await.unwrap(), known);
+            // A fetch still under way holds the cache too.
+            assert_eq!(Arc::strong_count(&resolver.cache) == 2, fetching);
+            assert!(resolver.cache().get(nsid).unwrap().expires > Instant::now());
+            assert_eq!(resolver.definition(nsid).await.unwrap(), known);
+        }
+    }
+
+    /// 0011 and 0016 set no limits, and anybody can publish a lexicon.
+    #[tokio::test]
+    async fn what_lexicons_can_take_up_is_limited() {
+        let names = |count: usize| -> Vec<String> {
+            let label = "x".repeat(59);
+            (0..count)
+                .map(|n| format!("app.example.{label}{n}"))
+                .collect()
+        };
+        let parse = |main: Value| {
+            Definition::from_record("a.b.c", &json!({"id": "a.b.c", "defs": {"main": main}}))
+        };
+        let space = |count| json!({"type": "space", "collections": names(count)});
+        assert!(parse(space(MAX_NAMES)).is_ok());
+        assert!(parse(space(MAX_NAMES + 1)).is_err());
+        let set = |count| {
+            let entry = json!({"resource": "repo", "collection": names(count)});
+            json!({"type": "permission-set", "permissions": [entry]})
+        };
+        assert!(parse(set(MAX_NAMES - 1)).is_ok());
+        assert!(parse(set(MAX_NAMES)).is_err());
+
         let resolver = PermissionSetResolver::new();
-        resolver
-            .prime(
-                "app.example.cached",
-                vec![repo_permission("app.example.record")],
-            )
-            .await;
-        assert_eq!(
-            resolver
-                .try_resolved_scopes("app.example.cached")
-                .await
-                .unwrap(),
-            vec!["repo:app.example.record".to_string()]
-        );
-        // an expired entry is fetched again
-        resolver.cache.write().await.insert(
-            "invalid.example.expired".to_string(),
-            CacheEntry {
-                permissions: vec![repo_permission("app.example.record")],
-                expires: Instant::now() - Duration::from_secs(1),
-                failed: false,
-            },
-        );
-        assert!(resolver
-            .try_resolved_scopes("invalid.example.expired")
-            .await
-            .is_err());
+        let bare: Vec<String> = (0..3).map(|n| format!("space:app.example.t{n}")).collect();
+        for n in 0..3 {
+            resolver.prime(&format!("app.example.t{n}"), space(300));
+        }
+        let mut scopes = bare.clone();
+        resolver.declare_collections(&mut scopes).await;
+        let filled: Vec<bool> = scopes.iter().zip(&bare).map(|(a, b)| a != b).collect();
+        assert_eq!(filled, [true, true, false]);
+
+        let mut late = bare.clone();
+        resolver.declare_within(Duration::ZERO, &mut late).await;
+        assert_ne!(late[0], bare[0]);
+        assert_eq!(late[1..], bare[1..], "no time was left for these");
+        assert!(scopes.iter().map(String::len).sum::<usize>() <= MAX_SCOPE_LENGTH);
+    }
+
+    #[test]
+    fn the_names_remembered_are_bounded() {
+        let resolver = PermissionSetResolver::new();
+        for n in 0..CACHE_CAPACITY.get() + 5 {
+            resolver.remember(&format!("app.example.n{n}"), None, OK_TTL);
+        }
+        assert_eq!(resolver.cache().len(), CACHE_CAPACITY.get());
     }
 
     /// The whole chain against the live network: `_lexicon.bulleted.app` TXT,
@@ -835,94 +1050,46 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires network and a third-party PDS"]
     async fn resolves_the_real_bulleted_permission_set() {
-        let resolver = PermissionSetResolver::new();
-        let scopes = resolver.resolved_scopes("app.bulleted.spaceAccess").await;
+        let nsid = "app.bulleted.spaceAccess";
+        let record: Value = serde_json::from_str(BULLETED_SPACE_ACCESS).unwrap();
         assert_eq!(
-            scopes,
-            bulleted_scopes(),
+            PermissionSetResolver::new().definition(nsid).await.unwrap(),
+            Definition::from_record(nsid, &record).unwrap(),
             "the published set no longer matches the vendored fixture"
         );
     }
 
     #[test]
     fn include_scopes_carry_an_optional_audience() {
+        let include = |aud: Option<&str>| IncludeScope {
+            nsid: "app.bsky.authViewAll".into(),
+            aud: aud.map(str::to_string),
+        };
         assert_eq!(
             IncludeScope::parse("app.bsky.authViewAll").unwrap(),
-            IncludeScope {
-                nsid: "app.bsky.authViewAll".into(),
-                aud: None
-            }
+            include(None)
         );
-        assert_eq!(
-            IncludeScope::parse("app.bsky.authViewAll?aud=did:web:api.bsky.app%23bsky_appview")
-                .unwrap(),
-            IncludeScope {
-                nsid: "app.bsky.authViewAll".into(),
-                aud: Some("did:web:api.bsky.app#bsky_appview".into())
-            }
-        );
-        let error = IncludeScope::parse("app.bsky.authViewAll?aud=").unwrap_err();
-        assert_eq!(error.reason, "unexpected include parameter: aud=");
-        let error = IncludeScope::parse("app.bsky.authViewAll?lxm=x").unwrap_err();
-        assert_eq!(error.reason, "unexpected include parameter: lxm=x");
-        let error = IncludeScope::parse("app.bsky.authViewAll?aud=a&aud=b").unwrap_err();
-        assert!(error.reason.contains("aud=b"));
+        let service = "did:web:api.bsky.app#bsky_appview";
+        for aud in [service, "did:web:api.bsky.app%23bsky_appview"] {
+            let parsed = IncludeScope::parse(&format!("app.bsky.authViewAll?aud={aud}"));
+            assert_eq!(parsed.unwrap(), include(Some(service)));
+        }
+        for params in [
+            "aud=",
+            "aud=*",
+            "aud=did:web:api.bsky.app",
+            "aud=did:web:api.bsky.app%23",
+            "aud=api.bsky.app%23bsky_appview",
+            "aud=did:web:a.example%23x&aud=did:web:b.example%23x",
+            "lxm=x",
+            "aud",
+        ] {
+            let error = IncludeScope::parse(&format!("app.bsky.authViewAll?{params}"));
+            let reason = error.unwrap_err().reason;
+            let last = params.split('&').next_back().unwrap();
+            assert_eq!(reason, format!("unexpected include parameter: {last}"));
+        }
         let error = IncludeScope::parse("not an nsid").unwrap_err();
         assert!(error.reason.starts_with("invalid nsid"), "{error}");
-    }
-
-    /// The reference's rule: an `rpc` permission that inherits its audience
-    /// takes the one the `include:` names; without one it keeps this
-    /// server's any-audience stand-in.
-    #[tokio::test]
-    async fn an_inherited_audience_comes_from_the_include() {
-        let resolver = PermissionSetResolver::new();
-        resolver
-            .prime(
-                "app.example.viewAll",
-                vec![
-                    Permission {
-                        resource: "rpc".into(),
-                        lxm: vec!["app.example.getThing".into()],
-                        inherit_aud: true,
-                        ..Default::default()
-                    },
-                    Permission {
-                        resource: "rpc".into(),
-                        lxm: vec!["app.example.getOther".into()],
-                        aud: Some("*".into()),
-                        ..Default::default()
-                    },
-                ],
-            )
-            .await;
-        assert_eq!(
-            resolver
-                .try_resolved_scopes("app.example.viewAll?aud=did:web:api.example.com%23svc")
-                .await
-                .unwrap(),
-            [
-                "rpc:app.example.getThing?aud=did:web:api.example.com#svc",
-                "rpc:app.example.getOther?aud=*",
-            ]
-        );
-        assert_eq!(
-            resolver.resolved_scopes("app.example.viewAll").await,
-            [
-                "rpc:app.example.getThing?aud=*",
-                "rpc:app.example.getOther?aud=*",
-            ]
-        );
-        assert!(resolver
-            .resolved_scopes("app.example.viewAll?nope=1")
-            .await
-            .is_empty());
-    }
-
-    #[tokio::test]
-    async fn expansion_leaves_scopes_that_are_not_includes_alone() {
-        let resolver = PermissionSetResolver::new();
-        let granted = vec!["atproto".to_string(), "blob:image/*".to_string()];
-        assert_eq!(expand_includes(&resolver, &granted).await, granted);
     }
 }

@@ -7,15 +7,19 @@
 //! attestation's `kid`. `jti` is single-use.
 
 use async_trait::async_trait;
-use rsky_space::credential::{self, ATTESTATION_TYP};
-use rsky_space::jwk::{verify_es256, JwkSet};
+use lru::LruCache;
+use rsky_identity::safe_fetch::{Redirects, SafeClient};
+use rsky_space::credential::{self, ATTESTATION_TYP, CREDENTIAL_MAX_AGE_SECS};
+use rsky_space::jwk::{verify_es256, EcJwk, JwkSet};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::num::NonZeroUsize;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::error::{HostError, Result};
-use crate::managing_app::require_https;
 
 /// Maximum tolerated clock skew for a future `iat`.
 pub const MAX_IAT_SKEW_SECS: u64 = 60;
@@ -35,18 +39,43 @@ pub struct ClientMetadata {
 pub trait MetadataFetcher: Send + Sync {
     async fn client_metadata(&self, client_id: &str) -> Result<ClientMetadata>;
     async fn jwks(&self, url: &str) -> Result<JwkSet>;
+
+    /// Drops what is remembered from `url`, unless it was fetched just now.
+    /// Whether anything was dropped, so that another fetch may answer
+    /// differently.
+    fn forget(&self, _url: &str) -> bool {
+        false
+    }
 }
 
-/// Replay protection: `consume` returns true when `jti` was unseen (and records
-/// it until `exp`), false when it was already used.
+/// Replay protection: `consume` returns true when `key` was unseen (and records
+/// it until `exp`), false when it was already used. Entries past their `exp` at
+/// `now` are dropped.
 #[async_trait]
 pub trait JtiStore: Send + Sync {
-    async fn consume(&self, jti: &str, exp: u64) -> Result<bool>;
+    async fn consume(&self, key: &str, exp: u64, now: u64) -> Result<bool>;
 }
 
-/// Entries expiring this long before an incoming token's `exp` are certainly
-/// past their own expiry (attestations are short-lived) and safe to purge.
-pub(crate) const JTI_PURGE_GRACE_SECS: u64 = 3600;
+/// What a single-use token is remembered by: its kind and issuer as well as
+/// its `jti`, which only the issuer keeps unique, at a fixed length.
+pub fn replay_key(kind: &str, iss: &str, jti: &str) -> String {
+    let named = serde_json::json!([kind, iss, jti]).to_string();
+    hex::encode(Sha256::digest(named))
+}
+
+/// A token that may be used once, and has not been yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SingleUse {
+    pub key: String,
+    pub exp: u64,
+}
+
+impl SingleUse {
+    /// Uses the token up. Answers whether this was its first use.
+    pub async fn consume(&self, store: &dyn JtiStore, now: u64) -> Result<bool> {
+        store.consume(&self.key, self.exp, now).await
+    }
+}
 
 #[derive(Default)]
 pub struct InMemoryJtiStore {
@@ -55,21 +84,56 @@ pub struct InMemoryJtiStore {
 
 #[async_trait]
 impl JtiStore for InMemoryJtiStore {
-    async fn consume(&self, jti: &str, exp: u64) -> Result<bool> {
+    async fn consume(&self, key: &str, exp: u64, now: u64) -> Result<bool> {
         let mut seen = self.seen.lock().unwrap();
-        seen.retain(|_, e| e.saturating_add(JTI_PURGE_GRACE_SECS) > exp);
-        Ok(seen.insert(jti.to_string(), exp).is_none())
+        seen.retain(|_, exp| *exp >= now);
+        Ok(seen.insert(key.to_string(), exp).is_none())
     }
 }
 
-/// Verify a client attestation end-to-end and return the attested `client_id`.
+/// The key a client publishes under `kid`.
+async fn published_key(
+    fetcher: &dyn MetadataFetcher,
+    client_id: &str,
+    kid: &str,
+) -> Result<Option<EcJwk>> {
+    let mut may_look_again = true;
+    loop {
+        let metadata = fetcher.client_metadata(client_id).await?;
+        if metadata.client_id != client_id {
+            return Err(HostError::Attestation(
+                "metadata client_id does not match iss".into(),
+            ));
+        }
+        let uri = metadata.jwks_uri.filter(|_| metadata.jwks.is_none());
+        let jwks = match (metadata.jwks, &uri) {
+            (Some(jwks), _) => jwks,
+            (None, Some(uri)) => fetcher.jwks(uri).await?,
+            (None, None) => {
+                return Err(HostError::Attestation("client publishes no jwks".into()));
+            }
+        };
+        if let Some(jwk) = jwks.find(kid) {
+            return Ok(Some(jwk.clone()));
+        }
+        // The client may have published the key since its set was read.
+        let forgotten = fetcher.forget(client_id) | uri.is_some_and(|uri| fetcher.forget(&uri));
+        if !forgotten || !may_look_again {
+            return Ok(None);
+        }
+        may_look_again = false;
+    }
+}
+
+/// Verify a client attestation and return the attested `client_id`. The
+/// attestation is for the caller to use up, once it grants what was asked for:
+/// anyone can be a client, so a refused request must leave nothing stored.
 pub async fn verify_client_attestation(
     jwt: &str,
     authority_did: &str,
     fetcher: &dyn MetadataFetcher,
-    jti_store: &dyn JtiStore,
     now: u64,
-) -> Result<String> {
+) -> Result<(String, SingleUse)> {
     let decoded = credential::decode(jwt).map_err(|e| HostError::Attestation(e.to_string()))?;
     if decoded.header.typ != ATTESTATION_TYP {
         return Err(HostError::Attestation(format!(
@@ -97,8 +161,7 @@ pub async fn verify_client_attestation(
             "client_id is not an https url".into(),
         ));
     }
-    let want_aud = format!("{authority_did}#atproto_space_host");
-    if claims.aud.as_deref() != Some(want_aud.as_str()) {
+    if !credential::names_space_host(claims.aud.as_deref(), authority_did) {
         return Err(HostError::Attestation("aud != space host".into()));
     }
     if now >= claims.exp {
@@ -107,91 +170,126 @@ pub async fn verify_client_attestation(
     if claims.iat > now + MAX_IAT_SKEW_SECS {
         return Err(HostError::Attestation("iat too far in the future".into()));
     }
-
-    let metadata = fetcher.client_metadata(&claims.iss).await?;
-    if metadata.client_id != claims.iss {
-        return Err(HostError::Attestation(
-            "metadata client_id does not match iss".into(),
-        ));
+    if claims.exp > now + CREDENTIAL_MAX_AGE_SECS {
+        return Err(HostError::Attestation("not short-lived".into()));
     }
-    let jwks = match (metadata.jwks, metadata.jwks_uri) {
-        (Some(jwks), _) => jwks,
-        (None, Some(url)) => fetcher.jwks(&url).await?,
-        (None, None) => {
-            return Err(HostError::Attestation("client publishes no jwks".into()));
-        }
-    };
-    let jwk = jwks
-        .find(kid)
+
+    let jwk = published_key(fetcher, &claims.iss, kid)
+        .await?
         .ok_or_else(|| HostError::Attestation(format!("no jwk with kid {kid}")))?;
-    verify_es256(jwk, &decoded.signing_input, &decoded.signature)
+    verify_es256(&jwk, &decoded.signing_input, &decoded.signature)
         .map_err(|e| HostError::Attestation(e.to_string()))?;
 
-    // Consume the nonce only after the signature proves the attestation genuine.
-    if !jti_store.consume(&claims.jti, claims.exp).await? {
-        return Err(HostError::Attestation("jti replayed".into()));
-    }
-    Ok(claims.iss.clone())
+    let once = SingleUse {
+        key: replay_key("attestation", &claims.iss, &claims.jti),
+        exp: claims.exp,
+    };
+    Ok((claims.iss.clone(), once))
 }
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// HTTPS [`MetadataFetcher`] with a response-size cap.
-pub struct HttpMetadataFetcher {
-    http: reqwest::Client,
+/// How long a client's metadata and keys are remembered, and those of how
+/// many clients (reference `client-attestation-verifier.ts`).
+const REMEMBERED_FOR: Duration = Duration::from_secs(60 * 60);
+const MAX_REMEMBERED: NonZeroUsize = NonZeroUsize::new(500).unwrap();
+/// A response over this size is used and not remembered.
+const MAX_REMEMBERED_BYTES: usize = 64 * 1024;
+/// How old what is remembered must be to be fetched again for a key it lacks,
+/// since anybody can name a key that does not exist.
+const FETCH_AGAIN_AFTER: Duration = Duration::from_secs(60);
+
+/// Responses by URL, with when each was fetched.
+type Remembered<T> = Mutex<LruCache<String, (Instant, T)>>;
+
+fn lock<T>(remembered: &Remembered<T>) -> MutexGuard<'_, LruCache<String, (Instant, T)>> {
+    remembered.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Default for HttpMetadataFetcher {
-    fn default() -> Self {
-        Self::new()
-    }
+fn forget_if_older<T>(remembered: &Remembered<T>, url: &str, age: Duration) -> bool {
+    let mut remembered = lock(remembered);
+    let old = remembered
+        .peek(url)
+        .is_some_and(|(fetched, _)| fetched.elapsed() >= age);
+    old && remembered.pop(url).is_some()
+}
+
+/// HTTPS [`MetadataFetcher`]. The attestation being checked names the URL, so
+/// it is only reached through the [`SafeClient`]: no redirects, and a bounded
+/// body. A client's syncer brings an attestation with every credential it
+/// asks for, so what a client publishes is remembered.
+pub struct HttpMetadataFetcher {
+    client: SafeClient,
+    metadata: Remembered<ClientMetadata>,
+    jwks: Remembered<JwkSet>,
+    fetch_again_after: Duration,
 }
 
 impl HttpMetadataFetcher {
-    pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(FETCH_TIMEOUT)
-            .build()
-            .expect("reqwest client");
-        Self { http }
+    pub fn new(client: SafeClient) -> Self {
+        Self {
+            client,
+            metadata: Mutex::new(LruCache::new(MAX_REMEMBERED)),
+            jwks: Mutex::new(LruCache::new(MAX_REMEMBERED)),
+            fetch_again_after: FETCH_AGAIN_AFTER,
+        }
     }
 
     async fn fetch_capped(&self, url: &str) -> Result<Vec<u8>> {
-        require_https(url).map_err(|_| HostError::Attestation(format!("url not https: {url}")))?;
-        let mut response = self.http.get(url).send().await.map_err(transport_err)?;
-        if !response.status().is_success() {
-            return Err(HostError::Attestation(format!(
-                "{url} returned {}",
-                response.status()
-            )));
+        let failed = |reason: String| HostError::Attestation(format!("{url}: {reason}"));
+        let target = self
+            .client
+            .checked(url)
+            .map_err(|e| failed(e.to_string()))?;
+        let response = self
+            .client
+            .get(target, Redirects::None)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        let (status, body) = SafeClient::read_bounded(response, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        if !status.is_success() {
+            return Err(failed(format!("returned {status}")));
         }
-        let mut buf = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport_err)? {
-            if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err(HostError::Attestation(format!("{url} response too large")));
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        Ok(buf)
+        Ok(body)
     }
-}
 
-fn transport_err(e: reqwest::Error) -> HostError {
-    HostError::Attestation(e.to_string())
+    async fn fetch<T: Clone + DeserializeOwned>(
+        &self,
+        remembered: &Remembered<T>,
+        url: &str,
+        what: &str,
+    ) -> Result<T> {
+        if let Some((fetched, value)) = lock(remembered).get(url) {
+            if fetched.elapsed() < REMEMBERED_FOR {
+                return Ok(value.clone());
+            }
+        }
+        let bytes = self.fetch_capped(url).await?;
+        let value: T = serde_json::from_slice(&bytes)
+            .map_err(|e| HostError::Attestation(format!("bad {what}: {e}")))?;
+        if bytes.len() <= MAX_REMEMBERED_BYTES {
+            lock(remembered).put(url.to_string(), (Instant::now(), value.clone()));
+        }
+        Ok(value)
+    }
 }
 
 #[async_trait]
 impl MetadataFetcher for HttpMetadataFetcher {
     async fn client_metadata(&self, client_id: &str) -> Result<ClientMetadata> {
-        let bytes = self.fetch_capped(client_id).await?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| HostError::Attestation(format!("bad client metadata: {e}")))
+        self.fetch(&self.metadata, client_id, "client metadata")
+            .await
     }
 
     async fn jwks(&self, url: &str) -> Result<JwkSet> {
-        let bytes = self.fetch_capped(url).await?;
-        serde_json::from_slice(&bytes).map_err(|e| HostError::Attestation(format!("bad jwks: {e}")))
+        self.fetch(&self.jwks, url, "jwks").await
+    }
+
+    fn forget(&self, url: &str) -> bool {
+        let metadata = forget_if_older(&self.metadata, url, self.fetch_again_after);
+        forget_if_older(&self.jwks, url, self.fetch_again_after) || metadata
     }
 }
 
@@ -204,7 +302,6 @@ mod tests {
     use p256::ecdsa::{Signature, SigningKey};
     use rsky_space::credential::{encode, JwtHeader, SpaceClaims};
     use rsky_space::jwk::EcJwk;
-    use sha2::{Digest, Sha256};
 
     const AUTHORITY: &str = "did:plc:auth";
     const CLIENT_ID: &str = "https://app.example.com/client-metadata.json";
@@ -245,7 +342,7 @@ mod tests {
                 kid: Some("key-1".to_string()),
                 iss: CLIENT_ID.to_string(),
                 sub: CLIENT_ID.to_string(),
-                aud: Some(format!("{AUTHORITY}#atproto_space_host")),
+                aud: Some(format!("{AUTHORITY}#atproto_pds")),
                 iat: 1000,
                 exp: 1060,
                 jti: "attest-jti".to_string(),
@@ -312,8 +409,8 @@ mod tests {
     }
 
     async fn verify(jwt: &str, fetcher: &MockFetcher) -> Result<String> {
-        let store = InMemoryJtiStore::default();
-        verify_client_attestation(jwt, AUTHORITY, fetcher, &store, 1030).await
+        let (client_id, _) = verify_client_attestation(jwt, AUTHORITY, fetcher, 1030).await?;
+        Ok(client_id)
     }
 
     #[tokio::test]
@@ -408,7 +505,7 @@ mod tests {
             ),
             (
                 Attestation {
-                    aud: Some("did:plc:other#atproto_space_host".to_string()),
+                    aud: Some("did:plc:other#atproto_pds".to_string()),
                     ..Default::default()
                 },
                 "aud",
@@ -435,6 +532,13 @@ mod tests {
                 },
                 "iat",
             ),
+            (
+                Attestation {
+                    exp: 1030 + CREDENTIAL_MAX_AGE_SECS + 1,
+                    ..Default::default()
+                },
+                "short-lived",
+            ),
         ];
         for (attestation, needle) in cases {
             let msg = verify(&attestation.jwt(), &MockFetcher::inline())
@@ -453,15 +557,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replayed_jti_rejected() {
+    async fn an_attestation_is_used_up_once() {
         let store = InMemoryJtiStore::default();
         let fetcher = MockFetcher::inline();
         let jwt = Attestation::default().jwt();
-        verify_client_attestation(&jwt, AUTHORITY, &fetcher, &store, 1030)
-            .await
-            .unwrap();
-        let replay = verify_client_attestation(&jwt, AUTHORITY, &fetcher, &store, 1030).await;
-        assert!(matches!(replay, Err(HostError::Attestation(m)) if m.contains("replayed")));
+        for first in [true, false] {
+            let (_, once) = verify_client_attestation(&jwt, AUTHORITY, &fetcher, 1030)
+                .await
+                .unwrap();
+            assert_eq!(once.consume(&store, 1030).await.unwrap(), first);
+        }
     }
 
     #[tokio::test]
@@ -487,26 +592,43 @@ mod tests {
         assert!(matches!(err, Err(HostError::Attestation(_))));
     }
 
+    /// An entry is kept until its own expiry has passed, whatever the expiry
+    /// of the tokens that follow it.
     #[tokio::test]
-    async fn jti_store_purges_expired_entries() {
+    async fn jti_store_keeps_an_entry_until_it_expires() {
         let store = InMemoryJtiStore::default();
-        assert!(store.consume("a", 100).await.unwrap());
-        assert!(!store.consume("a", 100).await.unwrap());
-        // A much later token purges "a" (its exp is long past), freeing the slot.
-        assert!(store
-            .consume("b", 100 + JTI_PURGE_GRACE_SECS)
-            .await
-            .unwrap());
-        assert!(store
-            .consume("a", 100 + JTI_PURGE_GRACE_SECS)
-            .await
-            .unwrap());
+        assert!(store.consume("a", 100, 50).await.unwrap());
+        assert!(!store.consume("a", 100, 50).await.unwrap());
+        assert!(store.consume("b", 1_000_000, 50).await.unwrap());
+        assert!(!store.consume("a", 100, 100).await.unwrap());
+        assert!(store.consume("a", 200, 101).await.unwrap());
+    }
+
+    /// Two issuers may pick the same `jti`, and a token of one kind never
+    /// stands in for one of the other.
+    #[test]
+    fn a_replay_key_names_the_kind_and_the_issuer() {
+        let key = replay_key("attestation", CLIENT_ID, "1");
+        assert_eq!(key.len(), 64);
+        assert_eq!(key, replay_key("attestation", CLIENT_ID, "1"));
+        assert_ne!(key, replay_key("delegation", CLIENT_ID, "1"));
+        assert_ne!(
+            key,
+            replay_key("attestation", "https://other.example.com/", "1")
+        );
+        assert_ne!(key, replay_key("attestation", CLIENT_ID, "2"));
     }
 
     mod http_fetcher {
         use super::*;
+        use rsky_identity::safe_fetch::NetworkPolicy;
+        use std::time::Duration;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn fetcher(policy: NetworkPolicy) -> HttpMetadataFetcher {
+            HttpMetadataFetcher::new(SafeClient::new(policy, Duration::from_secs(10)).unwrap())
+        }
 
         #[tokio::test]
         async fn fetches_metadata_and_jwks() {
@@ -530,7 +652,7 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let fetcher = HttpMetadataFetcher::default();
+            let fetcher = fetcher(NetworkPolicy::PERMISSIVE);
             let url = format!("{}/client-metadata.json", server.uri());
             let got = fetcher.client_metadata(&url).await.unwrap();
             assert_eq!(got.client_id, CLIENT_ID);
@@ -538,12 +660,110 @@ mod tests {
             assert_eq!(jwks.find("key-1"), Some(&client_jwk("key-1")));
         }
 
+        /// A client's metadata and keys are fetched once, and again when an
+        /// attestation names a key that is not among them.
         #[tokio::test]
-        async fn rejects_http_urls_errors_and_oversized_bodies() {
-            let fetcher = HttpMetadataFetcher::new();
-            let err = fetcher.client_metadata("http://app.example.com/meta").await;
-            assert!(matches!(err, Err(HostError::Attestation(m)) if m.contains("https")));
+        async fn what_a_client_publishes_is_remembered_until_it_lacks_a_key() {
+            let server = MockServer::start().await;
+            let client_id = format!("{}/client-metadata.json", server.uri());
+            let jwks_uri = format!("{}/jwks.json", server.uri());
+            Mock::given(method("GET"))
+                .and(path("/client-metadata.json"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"client_id": client_id, "jwks_uri": jwks_uri}),
+                ))
+                .mount(&server)
+                .await;
+            let publish = |kid: &'static str| {
+                let keys = serde_json::json!({"keys": [client_jwk(kid)]});
+                Mock::given(method("GET"))
+                    .and(path("/jwks.json"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(keys))
+                    .mount_as_scoped(&server)
+            };
+            let fetches = || async { server.received_requests().await.unwrap().len() };
+            let mut fetcher = fetcher(NetworkPolicy::PERMISSIVE);
 
+            let before = publish("key-1").await;
+            for _ in 0..3 {
+                let key = published_key(&fetcher, &client_id, "key-1").await.unwrap();
+                assert_eq!(key, Some(client_jwk("key-1")));
+            }
+            assert_eq!(fetches().await, 2);
+            drop(before);
+
+            // Just fetched, so a key it lacks is not looked for again yet.
+            let _after = publish("key-2").await;
+            let key = published_key(&fetcher, &client_id, "key-2").await.unwrap();
+            assert_eq!(key, None);
+            let fetched = fetches().await;
+            fetcher.fetch_again_after = Duration::ZERO;
+            let key = published_key(&fetcher, &client_id, "key-2").await.unwrap();
+            assert_eq!(key, Some(client_jwk("key-2")));
+            assert_eq!(fetches().await, fetched + 2);
+        }
+
+        #[tokio::test]
+        async fn a_large_response_is_not_remembered() {
+            let server = MockServer::start().await;
+            let client_id = format!("{}/client-metadata.json", server.uri());
+            let metadata = serde_json::json!({
+                "client_id": client_id,
+                "client_name": "n".repeat(MAX_REMEMBERED_BYTES),
+            });
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(metadata))
+                .expect(2)
+                .mount(&server)
+                .await;
+            let fetcher = fetcher(NetworkPolicy::PERMISSIVE);
+            for _ in 0..2 {
+                fetcher.client_metadata(&client_id).await.unwrap();
+            }
+            assert!(!fetcher.forget(&client_id));
+        }
+
+        /// The URL comes from the attestation, so one the outbound policy does
+        /// not permit is refused without being contacted.
+        #[tokio::test]
+        async fn a_url_the_policy_refuses_is_never_contacted() {
+            let server = MockServer::start().await;
+            for url in [
+                server.uri(),
+                "http://app.example.com/meta".to_string(),
+                "https://10.0.0.8/meta".to_string(),
+                "https://[::1]/meta".to_string(),
+            ] {
+                let err = fetcher(NetworkPolicy::PUBLIC).client_metadata(&url).await;
+                assert!(matches!(err, Err(HostError::Attestation(_))), "{url}");
+            }
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+
+        /// Client metadata is served where the `client_id` says it is: a
+        /// redirect is not an answer, and its target is not fetched.
+        #[tokio::test]
+        async fn a_redirect_is_not_followed() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/moved"))
+                .respond_with(
+                    ResponseTemplate::new(302)
+                        .insert_header("location", format!("{}/target", server.uri())),
+                )
+                .mount(&server)
+                .await;
+            let err = fetcher(NetworkPolicy::PERMISSIVE)
+                .client_metadata(&format!("{}/moved", server.uri()))
+                .await;
+            assert!(matches!(err, Err(HostError::Attestation(m)) if m.contains("302")));
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1, "only the first URL is fetched");
+        }
+
+        #[tokio::test]
+        async fn rejects_errors_and_oversized_bodies() {
+            let fetcher = fetcher(NetworkPolicy::PERMISSIVE);
             let server = MockServer::start().await;
             Mock::given(method("GET"))
                 .and(path("/missing"))
@@ -569,7 +789,7 @@ mod tests {
             assert!(matches!(err, Err(HostError::Attestation(m)) if m.contains("404")));
 
             let err = fetcher.jwks(&format!("{}/huge", server.uri())).await;
-            assert!(matches!(err, Err(HostError::Attestation(m)) if m.contains("too large")));
+            assert!(matches!(err, Err(HostError::Attestation(m)) if m.contains("exceeds")));
 
             let err = fetcher
                 .client_metadata(&format!("{}/notjson", server.uri()))

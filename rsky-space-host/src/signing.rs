@@ -1,8 +1,13 @@
 //! secp256k1 signing for the space authority.
 //!
-//! The authority owns the space's `#atproto_space` signing key and uses it to
-//! mint space credentials. Signing follows the atproto convention: sha256 the
-//! message, ECDSA-sign, normalize to low-S, serialize compact (r||s).
+//! The authority owns the signing key it mints space credentials with. Under
+//! the 0016 beta that is the account's `#atproto` key: a credential's `kid`
+//! MUST be `#atproto`, and a verifier resolves that fragment of the
+//! authority's DID document. The alpha had a dedicated `#atproto_space` key;
+//! the beta drops it.
+//!
+//! Signing follows the atproto convention: sha256 the message, ECDSA-sign,
+//! normalize to low-S, serialize compact (r||s).
 
 use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
 use sha2::{Digest, Sha256};
@@ -31,7 +36,9 @@ impl Signer {
         Self { secret, did_key }
     }
 
-    /// The authority's `did:key`, e.g. published as `#atproto_space`.
+    /// The authority's `did:key`. It must be published as `#atproto` in the
+    /// authority's DID document, because that is the key every credential
+    /// this host mints names.
     pub fn did_key(&self) -> &str {
         &self.did_key
     }

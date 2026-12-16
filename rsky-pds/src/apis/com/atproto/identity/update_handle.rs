@@ -108,9 +108,12 @@ pub async fn update_handle(
     .await
     {
         Ok(_) => Ok(()),
-        Err(error) => {
-            tracing::error!("@LOG: ERROR: {error}");
-            Err(ApiError::RuntimeError)
-        }
+        Err(error) => match error.downcast::<crate::handle::errors::Error>() {
+            Ok(refusal) => Err(refusal.into()),
+            Err(error) => {
+                tracing::error!("@LOG: ERROR: {error}");
+                Err(ApiError::RuntimeError)
+            }
+        },
     }
 }

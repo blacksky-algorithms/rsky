@@ -57,8 +57,7 @@ pub async fn normalize_and_validate_handle(
         }
 
         // Verify resolution of a non-service domain
-        let mut lock = ctx.id_resolver.id_resolver.write().await;
-        match lock.handle.resolve(&handle).await.unwrap() {
+        match ctx.id_resolver.resolve_handle(&handle).await {
             Some(resolved_did) => {
                 if resolved_did != opts.did.unwrap() {
                     return Err(Error::new(

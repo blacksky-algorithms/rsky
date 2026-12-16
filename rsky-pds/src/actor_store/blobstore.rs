@@ -8,7 +8,7 @@ use futures::future::BoxFuture;
 use lexicon_cid::Cid;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[derive(Debug, thiserror::Error)]
 #[error("Blob not found")]
@@ -169,6 +169,7 @@ impl BlobStore for UnavailableBlobStore {
 }
 
 /// Builds the configured blobstore implementation for a given actor.
+#[derive(Clone)]
 pub struct BlobstoreFactory {
     cfg: BlobstoreConfig,
     aws_cfg: SdkConfig,
@@ -482,6 +483,7 @@ pub struct MemoryBlobStore {
     state: Mutex<MemoryBlobStoreState>,
     next_key: AtomicU64,
     destructive_calls: AtomicU64,
+    deletes_hang: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -530,6 +532,17 @@ impl MemoryBlobStore {
     /// answer leaves the object in place, as a lost response would.
     pub fn fail_next_delete(&self, key: &str, error: DeleteError) {
         self.lock().failing_deletes.insert(key.to_owned(), error);
+    }
+
+    /// Leaves every later delete without an answer.
+    pub fn hang_deletes(&self) {
+        self.deletes_hang.store(true, Ordering::SeqCst);
+    }
+
+    async fn answer_delete(&self) {
+        if self.deletes_hang.load(Ordering::SeqCst) {
+            std::future::pending().await
+        }
     }
 
     /// Places an object at a physical key, as a writer outside this
@@ -612,6 +625,7 @@ impl BlobStore for MemoryBlobStore {
     fn delete_object(&self, key: String) -> BoxFuture<'_, std::result::Result<(), DeleteError>> {
         Box::pin(async move {
             self.destructive();
+            self.answer_delete().await;
             let mut state = self.lock();
             if let Some(error) = state.failing_deletes.remove(&key) {
                 return Err(error);
@@ -747,6 +761,7 @@ impl BlobStore for MemoryBlobStore {
     fn delete(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             self.destructive();
+            self.answer_delete().await;
             self.lock().stored.remove(&cid.to_string());
             Ok(())
         })

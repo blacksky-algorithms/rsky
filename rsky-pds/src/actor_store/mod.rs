@@ -1,6 +1,7 @@
 // based on https://github.com/bluesky-social/atproto/blob/main/packages/pds/src/actor-store/actor-store.ts
 // per-actor sqlite storage with a reader/transactor split
 
+use crate::account_manager::AccountManager;
 use crate::actor_store::blob::{apply_write_blobs_in, BlobReader, PromotedBlob};
 use crate::actor_store::blobstore::BlobStore;
 use crate::actor_store::db::{get_db, get_migrated_db, ActorDb};
@@ -8,14 +9,16 @@ use crate::actor_store::preference::PreferenceReader;
 use crate::actor_store::record::{delete_record_in, index_record_in, RecordReader};
 use crate::actor_store::repo::sql_repo::{apply_commit_in, SqlRepoReader};
 use crate::actor_store::repo::types::SyncEvtData;
-use crate::actor_store::space::SpaceStore;
+use crate::actor_store::space::{
+    blob_refs_in_record, ImportedRecord, SpaceCommitResult, SpaceStore, SpaceWrite,
+};
 use crate::admission::Admission;
 use crate::background::BackgroundQueue;
 use crate::config::ActorStoreConfig;
 use crate::kem::KemRetry;
 use crate::lifecycle::LifecycleStore;
 use crate::locks::{FileLock, LockDir};
-use crate::publication::settle_pending_work;
+use crate::publication::{settle_pending_work, sync_account_root};
 use crate::sequencer::events::{format_seq_commit, format_seq_sync_evt, sync_evt_data_from_commit};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use lexicon_cid::Cid;
@@ -30,17 +33,19 @@ use rsky_repo::types::{
     PreparedWrite, RecordCreateOrUpdateOp, RecordWriteEnum, RecordWriteOp, WriteOpAction,
 };
 use rsky_repo::util::format_data_key;
+use rsky_space::space_id::SpaceId;
 use rsky_syntax::aturi::AtUri;
 use rusqlite::OptionalExtension;
 use secp256k1::{Keypair, Secp256k1, SecretKey};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{OwnedMutexGuard, RwLock};
 
@@ -53,6 +58,9 @@ pub mod preference;
 pub mod record;
 pub mod repo;
 pub mod space;
+
+/// How long [`ActorStore::exclude_writers`] waits for writes in flight.
+const EXCLUDE_WRITERS_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 enum FormatCommitError {
@@ -340,6 +348,27 @@ pub struct ActorStore {
     inflight: Arc<Mutex<HashMap<String, usize>>>,
     /// DIDs whose deletion is in progress; no write is admitted for them.
     tombstones: crate::lifecycle::Tombstones,
+    /// Holds the account root an actor's store must match before its pending
+    /// mark is cleared. Blob work run without it leaves the mark in place.
+    account_manager: Option<AccountManager>,
+    /// Actors whose queued blob work has not started yet.
+    queued_blob_work: Arc<Mutex<HashSet<String>>>,
+}
+
+/// What every write to an actor's store holds: its turn among this process's
+/// writers, and the shared lock a drain waits on.
+struct WriteLocks {
+    _file_lock: Option<FileLock>,
+    _guard: OwnedMutexGuard<()>,
+}
+
+/// One actor's space tables, held for a write. The guards are released with
+/// it, so the actor's locks are held for exactly as long as the caller keeps
+/// this.
+pub struct SpaceTransaction {
+    pub space: SpaceStore,
+    _inflight: InflightGuard,
+    _locks: WriteLocks,
 }
 
 /// What identity work holds for its actor while it runs: the in-flight count
@@ -429,7 +458,13 @@ impl ActorStore {
             lock_dir: None,
             read_only: false,
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            account_manager: None,
+            queued_blob_work: Arc::default(),
         }
+    }
+    pub fn with_account_manager(mut self, account_manager: AccountManager) -> Self {
+        self.account_manager = Some(account_manager);
+        self
     }
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
@@ -527,6 +562,18 @@ impl ActorStore {
     pub async fn exists(&self, did: &str) -> Result<bool> {
         let location = self.get_location(did)?;
         Ok(tokio::fs::try_exists(&location.db_location).await?)
+    }
+
+    /// Whether `did`'s store is here and its account active. An account that
+    /// moves to another host leaves its store behind, deactivated.
+    pub async fn active_here(&self, did: &str) -> Result<bool> {
+        if !self.exists(did).await? {
+            return Ok(false);
+        }
+        match &self.account_manager {
+            Some(accounts) => accounts.is_account_activated(did).await,
+            None => Ok(true),
+        }
     }
 
     pub async fn keypair(&self, did: &str) -> Result<Keypair> {
@@ -634,34 +681,94 @@ impl ActorStore {
         self.open_db(did, OpenMode::Write).await
     }
 
+    /// Keeps every writer of the actor's store waiting, in this process and
+    /// in any other that shares the lock directory.
+    pub async fn exclude_writers(&self, did: &str) -> Result<Option<FileLock>> {
+        match &self.lock_dir {
+            Some(lock_dir) => Ok(Some(
+                lock_dir
+                    .exclusive_within(did, EXCLUDE_WRITERS_TIMEOUT)
+                    .await?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    async fn lock_writes(&self, did: &str) -> Result<WriteLocks> {
+        let guard = self.did_lock(did).lock_owned().await;
+        let file_lock = match &self.lock_dir {
+            Some(lock_dir) => Some(lock_dir.shared(did).await?),
+            None => None,
+        };
+        Ok(WriteLocks {
+            _file_lock: file_lock,
+            _guard: guard,
+        })
+    }
+
     /// Runs the store's journaled blob work in the background and clears
-    /// the actor's pending mark once nothing is outstanding.
+    /// the actor's pending mark once nothing is outstanding. Work journaled
+    /// before a queued run starts is part of that run.
     pub fn queue_blob_work(&self, did: &str, blobstore: Arc<dyn BlobStore>) {
         if let Err(refused) = self.admission.admit_worker(did) {
             tracing::warn!(%refused, "blob work not run");
             return;
         }
+        if !self.queued_blob_work().insert(did.to_owned()) {
+            return;
+        }
+        let store = self.clone();
         let did = did.to_owned();
-        let db = self.write_db_cached(&did);
-        let lifecycle = self.lifecycle.clone();
-        let background_queue = self.background_queue.clone();
-        let coexistence = self.coexistence;
         self.background_queue.add(async move {
-            let Some(db) = db else { return Ok(()) };
-            let blob = BlobReader::new(blobstore, db.clone(), background_queue, coexistence);
-            blob.run_blob_work().await?;
-            // queued only after a publication that brought the account root
-            // up to date, so the root is current here
-            settle_pending_work(&lifecycle, &db, &blob, &did, true).await
+            store.queued_blob_work().remove(&did);
+            store.run_blob_work(&did, blobstore).await
         });
     }
 
-    fn write_db_cached(&self, did: &str) -> Option<ActorDb> {
-        let mut cache = self.cache.lock().expect("actor store cache poisoned");
-        cache
-            .get(did)
-            .filter(|entry| entry.migrated)
-            .map(|entry| entry.db.clone())
+    fn queued_blob_work(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.queued_blob_work
+            .lock()
+            .expect("queued blob work poisoned")
+    }
+
+    /// Takes the actor's locks for one object at a time, so that a long list
+    /// does not hold up the actor's own writes.
+    async fn run_blob_work(&self, did: &str, blobstore: Arc<dyn BlobStore>) -> Result<()> {
+        let pending = match self.hold_for_blob_work(did, &blobstore).await? {
+            Some((blob, _locks)) => blob.pending_blob_work().await?,
+            None => return Ok(()),
+        };
+        for id in pending {
+            if let Some((blob, _locks)) = self.hold_for_blob_work(did, &blobstore).await? {
+                blob.run_blob_work(id).await?;
+            }
+        }
+        let Some(account_manager) = &self.account_manager else {
+            return Ok(());
+        };
+        if let Some((blob, _locks)) = self.hold_for_blob_work(did, &blobstore).await? {
+            let _publishing = self.publish_lock(did).lock_owned().await;
+            let root_current = sync_account_root(&blob.db, account_manager, did).await?;
+            settle_pending_work(&self.lifecycle, &blob.db, &blob, did, root_current).await?;
+        }
+        Ok(())
+    }
+
+    /// The store's blobs with its writers kept out, or `None` when the actor
+    /// is gone.
+    async fn hold_for_blob_work(
+        &self,
+        did: &str,
+        blobstore: &Arc<dyn BlobStore>,
+    ) -> Result<Option<(BlobReader, WriteLocks)>> {
+        let locks = self.lock_writes(did).await?;
+        self.admission.admit_worker(did)?;
+        if !self.exists(did).await? {
+            return Ok(None);
+        }
+        let db = self.open_db(did, OpenMode::Write).await?;
+        let blob = BlobReader::new(blobstore.clone(), db, self.coexistence);
+        Ok(Some((blob, locks)))
     }
 
     async fn open_db(&self, did: &str, mode: OpenMode) -> Result<ActorDb> {
@@ -721,10 +828,15 @@ impl ActorStore {
             did,
             db,
             blobstore,
-            self.background_queue.clone(),
             key_location,
             self.coexistence,
         ))
+    }
+
+    /// The spaces in an actor's store, for reading.
+    pub async fn read_space(&self, did: &str) -> Result<SpaceStore> {
+        let db = self.open_db(did, OpenMode::Read).await?;
+        Ok(SpaceStore::new(did.to_string(), db).with_coexistence(self.coexistence))
     }
 
     pub async fn transact(
@@ -765,31 +877,37 @@ impl ActorStore {
         admit(&self.admission, &did)?;
         crate::lifecycle::assert_not_deleting(&self.tombstones, &did)?;
         let inflight = InflightGuard::new(&did, &self.inflight);
-        let guard = self.did_lock(&did).lock_owned().await;
-        let file_lock = match &self.lock_dir {
-            Some(lock_dir) => Some(lock_dir.shared(&did).await?),
-            None => None,
-        };
+        let locks = self.lock_writes(&did).await?;
         admit(&self.admission, &did)?;
         crate::lifecycle::assert_not_deleting(&self.tombstones, &did)?;
         let db = self.open_db(&did, OpenMode::Write).await?;
         let key_location = self.get_location(&did)?.key_location;
-        let reader = ActorStoreReader::new(
-            did,
-            db,
-            blobstore,
-            self.background_queue.clone(),
-            key_location,
-            self.coexistence,
-        );
+        let reader = ActorStoreReader::new(did, db, blobstore, key_location, self.coexistence);
         let keypair = reader.keypair().await?;
         Ok(ActorStoreTransactor {
             reader,
             keypair,
-            lifecycle: self.lifecycle.clone(),
+            store: self.clone(),
             _inflight: inflight,
-            _file_lock: file_lock,
-            _guard: guard,
+            _locks: locks,
+        })
+    }
+
+    /// Holds one actor's space tables for a write, under the same admission,
+    /// lifecycle and lock checks as any other write, but without opening a
+    /// blobstore or loading the signing key.
+    pub async fn transact_space(&self, did: &str) -> Result<SpaceTransaction> {
+        self.admission.admit_mutation(did)?;
+        crate::lifecycle::assert_not_deleting(&self.tombstones, did)?;
+        let inflight = InflightGuard::new(did, &self.inflight);
+        let locks = self.lock_writes(did).await?;
+        self.admission.admit_mutation(did)?;
+        crate::lifecycle::assert_not_deleting(&self.tombstones, did)?;
+        let db = self.open_db(did, OpenMode::Write).await?;
+        Ok(SpaceTransaction {
+            space: SpaceStore::new(did.to_string(), db).with_coexistence(self.coexistence),
+            _inflight: inflight,
+            _locks: locks,
         })
     }
 
@@ -933,6 +1051,30 @@ impl ActorStore {
         Ok(key_did)
     }
 
+    /// `reserveKemKey`: a P-256 key kept beside the signing-key reservations,
+    /// under `{did}.kem` when a DID is given (so asking again answers the
+    /// same key) or else under the key's own did:key. Answers its did:key.
+    pub async fn reserve_kem_key(&self, did: Option<&str>) -> Result<String> {
+        let location = match did {
+            Some(did) => {
+                assert_safe_path_part(did)?;
+                let location = self.reserved_key_dir.join(format!("{did}.kem"));
+                if let Some(key) = read_kem_key(&location).await? {
+                    return crate::kem::kem_did_key(&key);
+                }
+                Some(location)
+            }
+            None => None,
+        };
+        // Bound first: a `thread_rng` temporary held across an await would make the future `!Send`.
+        let key = p256::SecretKey::random(&mut rand::thread_rng());
+        let key_did = crate::kem::kem_did_key(&key)?;
+        let location = location.unwrap_or_else(|| self.reserved_key_dir.join(&key_did));
+        tokio::fs::create_dir_all(&self.reserved_key_dir).await?;
+        atomic_write_key(&location, &key.to_bytes()).await?;
+        Ok(key_did)
+    }
+
     pub async fn get_reserved_keypair(&self, signing_key_or_did: &str) -> Result<Option<Keypair>> {
         assert_safe_path_part(signing_key_or_did)?;
         load_key(&self.reserved_key_dir.join(signing_key_or_did)).await
@@ -971,7 +1113,6 @@ impl ActorStoreReader {
         did: String,
         db: ActorDb,
         blobstore: Arc<dyn BlobStore>,
-        background_queue: BackgroundQueue,
         key_location: PathBuf,
         coexistence: bool,
     ) -> Self {
@@ -983,8 +1124,8 @@ impl ActorStoreReader {
             ))),
             record: RecordReader::new(did.clone(), db.clone()),
             pref: PreferenceReader::new(did.clone(), db.clone()),
-            space: SpaceStore::new(did.clone(), db.clone()),
-            blob: BlobReader::new(blobstore, db, background_queue, coexistence),
+            space: SpaceStore::new(did.clone(), db.clone()).with_coexistence(coexistence),
+            blob: BlobReader::new(blobstore, db, coexistence),
             did,
             key_location,
         }
@@ -1055,10 +1196,9 @@ impl ActorStoreReader {
 pub struct ActorStoreTransactor {
     reader: ActorStoreReader,
     pub keypair: Keypair,
-    lifecycle: LifecycleStore,
+    store: ActorStore,
     _inflight: InflightGuard,
-    _file_lock: Option<FileLock>,
-    _guard: OwnedMutexGuard<()>,
+    _locks: WriteLocks,
 }
 
 impl Deref for ActorStoreTransactor {
@@ -1244,7 +1384,7 @@ impl ActorStoreTransactor {
             supersede_pending,
             repair_step,
         } = options;
-        self.lifecycle.mark_pending_work(&self.did).await?;
+        self.store.lifecycle.mark_pending_work(&self.did).await?;
         let did = self.did.clone();
         let now = self.storage.read().await.now.clone();
         let commit = commit.clone();
@@ -1253,7 +1393,8 @@ impl ActorStoreTransactor {
         let intents = intents.to_vec();
         let coexistence = self.blob.coexistence;
         let new_blocks = commit.new_blocks.clone();
-        self.record
+        let released = self
+            .record
             .db
             .tx(move |tx| {
                 apply_commit_in(tx, &did, &now, &commit, expected_root.as_ref())?;
@@ -1277,7 +1418,7 @@ impl ActorStoreTransactor {
                         }
                     }
                 }
-                apply_write_blobs_in(tx, &writes, &promoted, coexistence, &now)?;
+                let released = apply_write_blobs_in(tx, &writes, &promoted, coexistence, &now)?;
                 if supersede_pending {
                     tx.execute(
                         "UPDATE publish_intent SET state = 'superseded' WHERE state = 'pending'",
@@ -1304,13 +1445,87 @@ impl ActorStoreTransactor {
                         now
                     ])?;
                 }
-                Ok(())
+                Ok(released)
             })
             .await?;
+        self.delete_released_blobs(&released);
         let storage_guard = self.storage.read().await;
         let mut cache_guard = storage_guard.cache.write().await;
         cache_guard.add_map(new_blocks)?;
         Ok(())
+    }
+
+    /// Has the objects a write released deleted in the background, once this
+    /// transactor is dropped. Under coexistence they are the collector's.
+    fn delete_released_blobs(&self, released: &[String]) {
+        if !released.is_empty() && !self.blob.coexistence {
+            self.store
+                .queue_blob_work(&self.did, self.blob.blobstore.clone());
+        }
+    }
+
+    /// Makes a change that may journal blob work, and has that work run in the
+    /// background once this transactor is dropped. The actor is marked first,
+    /// so that work left by a process that stops is finished by the next.
+    pub async fn with_blob_work<T>(
+        &self,
+        change: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        self.store.lifecycle.mark_pending_work(&self.did).await?;
+        let changed = change.await;
+        self.store
+            .queue_blob_work(&self.did, self.blob.blobstore.clone());
+        changed
+    }
+
+    /// Writes to the account's repo in a space. As for a public write, the
+    /// blobs are promoted before the transaction that records it, so a write
+    /// whose blob is missing commits nothing.
+    pub async fn write_to_space(
+        &self,
+        space: &SpaceId,
+        writes: Vec<SpaceWrite>,
+        window: usize,
+    ) -> Result<SpaceCommitResult> {
+        let mut promoted = Vec::new();
+        for write in &writes {
+            if let SpaceWrite::Create { value, .. } | SpaceWrite::Update { value, .. } = write {
+                for blob in blob_refs_in_record(value) {
+                    promoted.extend(self.blob.promote_blob(&blob).await?);
+                }
+            }
+        }
+        let may_release_blobs = writes
+            .iter()
+            .any(|write| !matches!(write, SpaceWrite::Create { .. }));
+        let applied = self.space.apply_writes(space, writes, promoted, window);
+        if may_release_blobs {
+            self.with_blob_work(applied).await
+        } else {
+            applied.await
+        }
+    }
+
+    /// Replaces the account's repo in a space with an imported one. A blob
+    /// the imported records name is often uploaded afterwards, which promotes
+    /// it then (see `track_untethered_blob`).
+    pub async fn import_space_repo(
+        &self,
+        space: &SpaceId,
+        records: Vec<ImportedRecord>,
+        published: Vec<SpaceWrite>,
+        window: usize,
+    ) -> Result<SpaceCommitResult> {
+        let blobs: Vec<String> = records
+            .iter()
+            .flat_map(|record| record.blob_cids.iter().cloned())
+            .collect();
+        let promoted = self.blob.promote_uploaded(&blobs).await?;
+        self.with_blob_work(
+            self.space
+                .replace_repo(space, records, promoted, published, window),
+        )
+        .await
     }
 
     /// Formats a commit and returns the root it was formatted against, which
@@ -1388,7 +1603,7 @@ impl ActorStoreTransactor {
             .map(write_to_op)
             .collect::<Result<Vec<RecordWriteOp>>>()?;
 
-        let floor = self.lifecycle.revision_floor(&self.did).await?;
+        let floor = self.store.lifecycle.revision_floor(&self.did).await?;
         let mut commit = repo
             .format_commit_above(
                 RecordWriteEnum::List(write_ops),
@@ -1460,5 +1675,7 @@ impl ActorStoreTransactor {
     }
 }
 
+#[cfg(test)]
+mod blob_release_tests;
 #[cfg(test)]
 mod tests;

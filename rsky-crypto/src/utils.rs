@@ -1,6 +1,6 @@
 use crate::constants::{BASE58_MULTIBASE_PREFIX, DID_KEY_PREFIX};
+use crate::multibase::multibase_to_bytes;
 use anyhow::{bail, Result};
-use multibase::decode;
 use multibase::Base::Base58Btc;
 use secp256k1::rand::rngs::OsRng;
 use secp256k1::rand::RngCore;
@@ -18,8 +18,7 @@ pub fn extract_prefixed_bytes(multikey: String) -> Result<Vec<u8>> {
     if !multikey.starts_with(BASE58_MULTIBASE_PREFIX) {
         bail!("Incorrect prefix for multikey: {multikey}")
     }
-    let (_base, bytes) = decode(&multikey)?;
-    Ok(bytes)
+    multibase_to_bytes(multikey)
 }
 
 pub fn has_prefix(bytes: &Vec<u8>, prefix: &Vec<u8>) -> bool {
@@ -71,6 +70,11 @@ mod tests {
     #[test]
     fn extract_prefixed_bytes_requires_base58btc() {
         assert!(extract_prefixed_bytes("bAbc".to_string()).is_err());
+    }
+
+    #[test]
+    fn extract_prefixed_bytes_rejects_a_string_longer_than_any_key() {
+        assert!(extract_prefixed_bytes(format!("z{}", "1".repeat(1_000))).is_err());
     }
 
     #[test]

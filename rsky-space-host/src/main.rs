@@ -3,23 +3,22 @@
 
 use clap::Parser;
 use rsky_identity::did::did_resolver::DidResolver;
+use rsky_identity::safe_fetch::SafeClient;
 use rsky_identity::types::{DidResolverOpts, MemoryCache};
 use rsky_oauth::dpop::{DpopManager, InMemoryReplayStore};
 use rsky_space::space_id::SpaceId;
-use rsky_space_host::appaccess::AppAccess;
 use rsky_space_host::attestation::HttpMetadataFetcher;
 use rsky_space_host::authority::Authority;
-use rsky_space_host::config::{Config, PolicyMode};
+use rsky_space_host::config::Config;
 use rsky_space_host::http::{router, AppState, DEFAULT_REGISTRATION_TTL_SECS};
 use rsky_space_host::keys::{DocKeyResolver, ResolverDocSource};
-use rsky_space_host::managing_app::HttpManagingApp;
-use rsky_space_host::membership::InMemoryMembership;
 use rsky_space_host::notify::HttpNotifier;
-use rsky_space_host::policy::Policy;
 use rsky_space_host::signing::Signer;
 use rsky_space_host::store::SqliteStore;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const OUTBOUND_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -53,7 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.space_type().to_string(),
         cfg.space_skey().to_string(),
     );
-    let authority = Authority::new(space, signer.clone(), AppAccess::Open);
+    let authority = Authority::new(space, signer.clone());
 
     let now: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(unix_now);
     let jti: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(random_jti);
@@ -62,39 +61,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         plc_url: Some(cfg.plc_url.clone()),
         did_cache: std::sync::Arc::new(MemoryCache::new(None, None)),
     })));
-    let policy = match cfg.policy {
-        PolicyMode::Public => Policy::Public,
-        PolicyMode::MemberList => {
-            Policy::MemberList(Arc::new(InMemoryMembership::new(cfg.member_dids())))
-        }
-        PolicyMode::ManagingApp => Policy::ManagingApp {
-            service_id: cfg.managing_app.clone(),
-            client: Arc::new(HttpManagingApp::new(
-                cfg.managing_app.clone(),
-                cfg.authority_did.clone(),
-                signer.clone(),
-                docs.clone(),
-                now.clone(),
-                jti.clone(),
-            )),
-        },
-    };
+    let outbound = SafeClient::new(cfg.network_policy(), OUTBOUND_TIMEOUT)?;
+    let policy = cfg.policy(&signer, &docs, &outbound, &now, &jti);
     let store = Arc::new(SqliteStore::open(&cfg.db_path)?);
     let state = AppState {
         authority: Arc::new(authority),
         policy: Arc::new(policy),
         keys: Arc::new(DocKeyResolver::new(docs.clone())),
         docs,
-        metadata: Arc::new(HttpMetadataFetcher::new()),
+        metadata: Arc::new(HttpMetadataFetcher::new(outbound.clone())),
         jti_store: store.clone(),
         writers: store.clone(),
         registrations: store,
         notifier: Arc::new(HttpNotifier::new(
             cfg.authority_did.clone(),
             signer,
+            outbound.clone(),
             now.clone(),
             jti.clone(),
         )),
+        outbound,
         dpop: Arc::new(DpopManager::new(
             None,
             Box::new(InMemoryReplayStore::default()),

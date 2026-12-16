@@ -11,13 +11,12 @@ use crate::rate_limits::{Caller, RateLimits};
 use crate::repo::prepare::{prepare_delete, PrepareDeleteOpts};
 use crate::SharedSequencer;
 use anyhow::{bail, Result};
-use lexicon_cid::Cid;
 use rocket::serde::json::Json;
 use rocket::State;
+use rsky_common::ipld::parse_cid;
 use rsky_lexicon::com::atproto::repo::{CommitMeta, DeleteRecordInput, DeleteRecordOutput};
 use rsky_repo::types::PreparedWrite;
 use rsky_syntax::aturi::AtUri;
-use std::str::FromStr;
 
 async fn inner_delete_record(
     body: Json<DeleteRecordInput>,
@@ -53,11 +52,11 @@ async fn inner_delete_record(
             }
 
             let swap_commit_cid = match swap_commit {
-                Some(swap_commit) => Some(Cid::from_str(&swap_commit)?),
+                Some(swap_commit) => Some(parse_cid(&swap_commit)?),
                 None => None,
             };
             let swap_record_cid = match swap_record {
-                Some(swap_record) => Some(Cid::from_str(&swap_record)?),
+                Some(swap_record) => Some(parse_cid(&swap_record)?),
                 None => None,
             };
 

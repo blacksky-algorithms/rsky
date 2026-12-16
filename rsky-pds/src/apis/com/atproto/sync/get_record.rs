@@ -8,9 +8,9 @@ use crate::auth_verifier::OptionalAccessOrAdminToken;
 use anyhow::{bail, Result};
 use lexicon_cid::Cid;
 use rocket::{Responder, State};
+use rsky_common::ipld::parse_cid;
 use rsky_repo::storage::types::RepoStorage;
 use rsky_repo::types::RecordPath;
-use std::str::FromStr;
 
 #[derive(Responder)]
 #[response(status = 200, content_type = "application/vnd.ipld.car")]
@@ -41,7 +41,7 @@ async fn inner_get_record(
         actor_store.note_exposure(&did, &root.rev).await?;
     }
     let commit: Option<Cid> = match commit {
-        Some(commit) => Some(Cid::from_str(&commit)?),
+        Some(commit) => Some(parse_cid(&commit)?),
         None => storage_guard.get_root().await,
     };
 

@@ -1,4 +1,5 @@
 use super::body::OAuthBody;
+use super::scope_names::NameLookup;
 use super::{
     cookie_test_cookie, cookie_test_passed_cookie, csrf_token, device_cookie,
     ensure_device_session, now_secs, DeviceSession, SharedOAuthProvider, COOKIE_TEST,
@@ -13,8 +14,6 @@ use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::server::activate_account::activate_account_for;
 use crate::config::ServerConfig;
 use crate::metrics::{record_login_success, record_oauth_authorization_granted};
-use crate::oauth_scope::INCLUDE_PREFIX;
-use crate::permission_set::SharedPermissionSets;
 use crate::ui::client::client_view;
 use crate::ui::pages::oauth::SignUpStep;
 use crate::ui::pages::oauth::{
@@ -23,7 +22,7 @@ use crate::ui::pages::oauth::{
 };
 use crate::ui::pages::AccountCardView;
 use crate::ui::respond::{render_page, render_page_with_script, UiHtml, FORM_SUBMIT_SCRIPT};
-use crate::ui::scopes::{permission_groups, IncludeSetView};
+use crate::ui::scopes::permission_groups;
 use crate::ui::shell::PageShell;
 use crate::ui::technical::technical_items;
 use crate::ui::{SignUp, UiState};
@@ -44,7 +43,6 @@ use rsky_oauth::{
     OAuthError, TokenRequest,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::io::Cursor;
 use url::Url;
 
@@ -520,57 +518,26 @@ fn reactivate_page(
     }
 }
 
-/// Every `include:` set the request names, resolved so the page shows what
-/// each one confers. A set that cannot be resolved fails the page, as it
-/// would fail the grant.
-async fn include_sets(
-    sets: &SharedPermissionSets,
-    scopes: &[String],
-) -> Result<BTreeMap<String, IncludeSetView>, String> {
-    let mut views = BTreeMap::new();
-    for nsid in scopes.iter().filter_map(|s| s.strip_prefix(INCLUDE_PREFIX)) {
-        if views.contains_key(nsid) {
-            continue;
-        }
-        let scopes = sets
-            .resolver
-            .try_resolved_scopes(nsid)
-            .await
-            .map_err(|error| {
-                tracing::warn!(%error, nsid, "permission set could not be resolved for consent");
-                PERMISSION_SETS_UNAVAILABLE.to_string()
-            })?;
-        views.insert(
-            nsid.to_string(),
-            IncludeSetView {
-                title: None,
-                detail: None,
-                scopes,
-            },
-        );
-    }
-    Ok(views)
-}
-
+/// The consent page, showing what each scope confers. A permission set that
+/// cannot be resolved fails the page, as it would fail the grant.
 async fn consent_page(
     ui: &UiState,
-    sets: &SharedPermissionSets,
+    shared: &SharedOAuthProvider,
+    lookup: &NameLookup<'_>,
     page: &AuthorizePageData,
     session: &DeviceSession,
     account: &AccountInfo,
     session_token: Option<String>,
 ) -> Result<ConsentPage, HtmlPage> {
     let shell = &ui.shell;
-    let include_sets = include_sets(sets, &page.scopes)
-        .await
-        .map_err(|message| render_error(shell, Status::BadRequest, message))?;
+    let mut scopes = page.scopes.clone();
+    shared.allow_spaces(&page.client_id, &mut scopes);
+    let names = lookup.names(&scopes).await.map_err(|error| {
+        tracing::warn!(%error, "permission set could not be resolved for consent");
+        render_error(shell, Status::BadRequest, PERMISSION_SETS_UNAVAILABLE)
+    })?;
     let first_party = page.client_trusted && ui.is_first_party_client(&page.client_id);
-    let grouping = permission_groups(
-        &page.scopes,
-        &include_sets,
-        first_party,
-        shell.app_name.as_deref(),
-    );
+    let grouping = permission_groups(&scopes, &names, first_party, shell.app_name.as_deref());
     Ok(ConsentPage {
         shell: (**shell).clone(),
         client: client_view(page),
@@ -581,9 +548,10 @@ async fn consent_page(
         scope_raw: page.scopes.join(" "),
         only_atproto: grouping.only_atproto,
         identity_warning: grouping.identity_warning,
+        all_spaces_warning: grouping.all_spaces_warning,
         email_optional: grouping.can_drop_email,
         groups: grouping.groups,
-        technical: technical_items(&page.scopes),
+        technical: technical_items(&scopes),
         session_token,
         accept_action: ACCEPT_ACTION.to_string(),
         reject_action: REJECT_ACTION.to_string(),
@@ -602,7 +570,8 @@ pub(crate) fn either(result: Result<HtmlPage, HtmlPage>) -> HtmlPage {
 /// reactivation offer for a deactivated account, otherwise consent.
 async fn account_page(
     ui: &UiState,
-    sets: &SharedPermissionSets,
+    shared: &SharedOAuthProvider,
+    lookup: &NameLookup<'_>,
     page: &AuthorizePageData,
     session: &DeviceSession,
     account: &AccountInfo,
@@ -615,7 +584,7 @@ async fn account_page(
             &reactivate_page(ui, page, session, account, session_token, None),
         ));
     }
-    let consent = consent_page(ui, sets, page, session, account, session_token).await?;
+    let consent = consent_page(ui, shared, lookup, page, session, account, session_token).await?;
     Ok(render_page(Status::Ok, &ui.shell, &consent))
 }
 
@@ -802,7 +771,7 @@ pub async fn oauth_authorize(
     jar: &CookieJar<'_>,
     info: OAuthRequestInfo,
     shared: &State<SharedOAuthProvider>,
-    sets: &State<SharedPermissionSets>,
+    lookup: NameLookup<'_>,
     ui: &State<UiState>,
     cfg: &State<ServerConfig>,
 ) -> Result<Redirect, HtmlPage> {
@@ -896,7 +865,7 @@ pub async fn oauth_authorize(
                 .find(|info| info.account.did == selected && !info.login_required)
             {
                 return Err(either(
-                    account_page(ui, sets, &page, &session, &info.account, None).await,
+                    account_page(ui, shared, &lookup, &page, &session, &info.account, None).await,
                 ));
             }
         }
@@ -972,7 +941,7 @@ pub async fn oauth_authorize_sign_in(
     jar: &CookieJar<'_>,
     info: OAuthRequestInfo,
     shared: &State<SharedOAuthProvider>,
-    sets: &State<SharedPermissionSets>,
+    lookup: NameLookup<'_>,
     ui: &State<UiState>,
 ) -> Result<Redirect, HtmlPage> {
     let shell = &ui.shell;
@@ -1061,7 +1030,8 @@ pub async fn oauth_authorize_sign_in(
         Ok(result) => Err(either(
             account_page(
                 ui,
-                sets,
+                shared,
+                &lookup,
                 &page,
                 &session,
                 &result.account,
@@ -1109,7 +1079,7 @@ pub async fn oauth_authorize_select(
     jar: &CookieJar<'_>,
     info: OAuthRequestInfo,
     shared: &State<SharedOAuthProvider>,
-    sets: &State<SharedPermissionSets>,
+    lookup: NameLookup<'_>,
     ui: &State<UiState>,
 ) -> Result<Redirect, HtmlPage> {
     let shell = &ui.shell;
@@ -1191,7 +1161,7 @@ pub async fn oauth_authorize_select(
         ));
     }
     Err(either(
-        account_page(ui, sets, &page, &session, &account, None).await,
+        account_page(ui, shared, &lookup, &page, &session, &account, None).await,
     ))
 }
 
@@ -1422,7 +1392,7 @@ pub async fn oauth_authorize_reactivate(
     jar: &CookieJar<'_>,
     info: OAuthRequestInfo,
     shared: &State<SharedOAuthProvider>,
-    sets: &State<SharedPermissionSets>,
+    lookup: NameLookup<'_>,
     ui: &State<UiState>,
     sequencer: &State<SharedSequencer>,
     blobstore_factory: &State<BlobstoreFactory>,
@@ -1535,7 +1505,8 @@ pub async fn oauth_authorize_reactivate(
     Err(either(
         account_page(
             ui,
-            sets,
+            shared,
+            &lookup,
             &page,
             &session,
             &account,
@@ -1586,39 +1557,6 @@ mod tests {
         form.scope = Some("atproto account:email".into());
         form.allow_email = None;
         assert_eq!(form.granted_scope().as_deref(), Some("atproto"));
-    }
-
-    #[tokio::test]
-    async fn include_sets_resolve_once_per_set_and_fail_closed() {
-        let sets = SharedPermissionSets::default();
-        sets.resolver
-            .prime(
-                "app.example.set",
-                vec![crate::permission_set::repo_permission("app.example.record")],
-            )
-            .await;
-        let views = include_sets(
-            &sets,
-            &[
-                "atproto".into(),
-                "include:app.example.set".into(),
-                "include:app.example.set".into(),
-                "include:app.example.set?aud=did:web:x%23y".into(),
-            ],
-        )
-        .await
-        .unwrap();
-        assert_eq!(views.len(), 2);
-        assert_eq!(views["app.example.set"].scopes, ["repo:app.example.record"]);
-        assert_eq!(
-            views["app.example.set?aud=did:web:x%23y"].scopes,
-            ["repo:app.example.record"]
-        );
-        assert!(views["app.example.set"].title.is_none());
-        let error = include_sets(&sets, &["include:invalid.example.nothing".into()])
-            .await
-            .unwrap_err();
-        assert_eq!(error, PERMISSION_SETS_UNAVAILABLE);
     }
 
     #[test]

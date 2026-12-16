@@ -2,10 +2,15 @@
 
 mod common;
 
-use common::{create_account, get_client};
+use common::{create_account, create_active_account, get_client};
 use rocket::http::{ContentType, Header, Status};
 use rocket::local::asynchronous::Client;
-use rsky_pds::rate_limits::{RateLimits, CREATE_SESSION, GLOBAL_IP};
+use rsky_pds::actor_store::ActorStore;
+use rsky_pds::rate_limits::{
+    Limit, RateLimits, CREATE_SESSION, GLOBAL_IP, NOTIFY_CREDENTIALS_REVOKED, NOTIFY_REPO_UPDATE,
+    REPO_WRITES, SPACE_WRITES,
+};
+use rsky_pds::space_auth::mint_space_service_token;
 use serde_json::{json, Value};
 
 const DID: &str = "did:plc:khvyd3oiw46vif5gm7hijslk";
@@ -168,6 +173,53 @@ async fn limits_follow_the_reference_table() {
         assert_ne!(response.status(), Status::NotFound, "{path}");
     }
 
+    // notices from other servers are charged to the account that signed
+    // them, whichever name they come under
+    let keypair = client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .keypair(DID)
+        .await
+        .unwrap();
+    let space = format!("at:space/{DID}/com.example.forum/main");
+    let revision = rsky_common::tid::TID::next_str(None).unwrap();
+    let write = json!({"space": space, "repo": DID, "repoRev": revision});
+    let revocation = json!({"space": space, "credentials": ["jti"]});
+    for (names, notice, budget) in [
+        (
+            ["notifyRepoUpdate", "notifyWrite"],
+            write,
+            NOTIFY_REPO_UPDATE,
+        ),
+        (
+            ["notifyCredentialsRevoked", "notifyCredentialRevoked"],
+            revocation,
+            NOTIFY_CREDENTIALS_REVOKED,
+        ),
+    ] {
+        let notify = |name: &str| {
+            let lxm = format!("com.atproto.space.{name}");
+            let token = mint_space_service_token(&keypair, DID, DID, &lxm).unwrap();
+            client
+                .post(format!("/xrpc/{lxm}"))
+                .header(ContentType::JSON)
+                .header(Header::new("Authorization", format!("Bearer {token}")))
+                .body(notice.to_string())
+                .dispatch()
+        };
+        limits.consume(&budget[0], DID, 1_498).await.unwrap();
+        for name in names {
+            let status = notify(name).await.status();
+            assert_ne!(status, Status::TooManyRequests, "{name}");
+            assert_ne!(status, Status::Unauthorized, "{name}");
+        }
+        for name in names {
+            let status = notify(name).await.status();
+            assert_eq!(status, Status::TooManyRequests, "{name}");
+        }
+    }
+
     // the global budget: 3000 XRPC requests per address in five minutes,
     // keyed by the forwarded address; the budget is spent down directly
     // rather than with three thousand requests
@@ -201,4 +253,110 @@ async fn limits_follow_the_reference_table() {
         .dispatch()
         .await;
     assert_eq!(bypassed.status(), Status::Ok);
+}
+
+/// Writes to spaces are charged by kind, to the account that makes them, from
+/// a budget apart from the one for its public repo.
+#[tokio::test]
+async fn space_writes_have_a_budget_of_their_own() {
+    const AUTHORITY: &str = "did:plc:spacewriterbudgetaaaaaaa";
+    std::env::set_var("PDS_RATE_LIMITS_ENABLED", "true");
+    std::env::set_var("PDS_RATE_LIMIT_BYPASS_KEY", "bypass-me");
+    let (_dir, client) = get_client().await;
+    let token = create_active_account(&client, AUTHORITY, "spacewriter").await;
+    let post = |method: &str, body: &Value, bypass: &'static str| {
+        let request = client
+            .post(format!("/xrpc/com.atproto.{method}"))
+            .header(ContentType::JSON)
+            .header(Header::new("Authorization", format!("Bearer {token}")))
+            .header(Header::new("x-ratelimit-bypass", bypass))
+            .body(body.to_string());
+        async move {
+            let response = request.dispatch().await;
+            let status = response.status();
+            (status, response.into_json().await.unwrap_or(Value::Null))
+        }
+    };
+    let limits = client.rocket().state::<RateLimits>().unwrap();
+    let spent = |budget: [Limit; 2]| async move {
+        let mut spent = Vec::new();
+        for limit in budget {
+            let left = limits.consume(&limit, AUTHORITY, 0).await.unwrap();
+            spent.push(limit.points - left.remaining);
+        }
+        spent
+    };
+
+    let created = json!({"spaceType": "com.example.forum", "skey": "main",
+                         "policy": {"$type": "com.atproto.memberspace.policy"}});
+    let (status, body) = post("space.createSpace", &created, "").await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let space = body["uri"].as_str().unwrap().to_string();
+    let record = |rkey: &str| {
+        json!({"space": space, "repo": AUTHORITY, "collection": "com.example.post",
+               "rkey": rkey, "record": {"text": rkey}})
+    };
+    let write = |kind: &str, rkey: &str| {
+        json!({"$type": format!("com.atproto.space.applyWrites#{kind}"),
+               "collection": "com.example.post", "rkey": rkey, "value": {"text": kind}})
+    };
+    let writes = [
+        write("create", "3kbatched"),
+        write("update", "3kbatched"),
+        write("delete", "3kbatched"),
+    ];
+    let member = |did: &str| json!({"space": space, "did": did, "read": true, "write": true});
+    let listed = |did: &str| json!({"did": did, "read": true, "write": true});
+    let [one, two, three, four] = ["one", "two", "three", "four"].map(|m| format!("did:plc:{m}"));
+    let before = spent(REPO_WRITES).await;
+    let mut total = 0;
+    for (method, body, points) in [
+        ("space.createRecord", record("3kone"), 3),
+        ("space.putRecord", record("3kone"), 2),
+        ("space.deleteRecord", record("3kone"), 1),
+        (
+            "space.applyWrites",
+            json!({"space": space, "repo": AUTHORITY, "writes": writes}),
+            6,
+        ),
+        (
+            "memberspace.putMembers",
+            json!({"space": space, "members": [listed(&one), listed(&two)]}),
+            4,
+        ),
+        ("memberspace.putMember", member(&three), 2),
+        ("simplespace.addMember", member(&four), 2),
+        (
+            "memberspace.removeMembers",
+            json!({"space": space, "dids": [one, two]}),
+            2,
+        ),
+        ("memberspace.removeMember", member(&three), 1),
+        ("simplespace.removeMember", member(&four), 1),
+        (
+            "space.removeWriter",
+            json!({"space": space, "repo": AUTHORITY}),
+            1,
+        ),
+        (
+            "space.clearRecords",
+            json!({"space": space, "repo": AUTHORITY}),
+            1,
+        ),
+    ] {
+        let (status, answer) = post(method, &body, "").await;
+        assert_eq!(status, Status::Ok, "{method}: {answer}");
+        total += points;
+        assert_eq!(spent(SPACE_WRITES).await, [total, total], "{method}");
+    }
+    assert_eq!(spent(REPO_WRITES).await, before);
+
+    let left = SPACE_WRITES[0].points - total;
+    let hour = limits.consume(&SPACE_WRITES[0], AUTHORITY, left).await;
+    assert_eq!(hour.unwrap().remaining, 0);
+    let (status, body) = post("space.createRecord", &record("3klate"), "").await;
+    assert_eq!(status, Status::TooManyRequests, "{body}");
+    assert_eq!(body["error"], "RateLimitExceeded");
+    let (status, body) = post("space.createRecord", &record("3klate"), "bypass-me").await;
+    assert_eq!(status, Status::Ok, "{body}");
 }

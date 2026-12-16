@@ -11,13 +11,12 @@ use crate::rate_limits::{Caller, RateLimits};
 use crate::repo::prepare::{prepare_create, prepare_update, PrepareCreateOpts, PrepareUpdateOpts};
 use crate::SharedSequencer;
 use anyhow::{bail, Result};
-use lexicon_cid::Cid;
 use rocket::serde::json::Json;
 use rocket::State;
+use rsky_common::ipld::parse_cid;
 use rsky_lexicon::com::atproto::repo::{PutRecordInput, PutRecordOutput};
-use rsky_repo::types::{CommitDataWithOps, PreparedWrite};
+use rsky_repo::types::PreparedWrite;
 use rsky_syntax::aturi::AtUri;
-use std::str::FromStr;
 
 #[tracing::instrument(skip_all)]
 async fn inner_put_record(
@@ -56,55 +55,52 @@ async fn inner_put_record(
         }
         let uri = AtUri::make(did.clone(), Some(collection.clone()), Some(rkey.clone()))?;
         let swap_commit_cid = match swap_commit {
-            Some(swap_commit) => Some(Cid::from_str(&swap_commit)?),
+            Some(swap_commit) => Some(parse_cid(&swap_commit)?),
             None => None,
         };
         let swap_record_cid = match swap_record {
-            Some(swap_record) => Some(Cid::from_str(&swap_record)?),
+            Some(swap_record) => Some(parse_cid(&swap_record)?),
             None => None,
         };
-        let (commit, write): (Option<CommitDataWithOps>, PreparedWrite) = {
-            let mut actor_txn = actor_store
-                .transact(did.clone(), blobstore_factory.blobstore(did.clone()))
-                .await?;
+        let mut actor_txn = actor_store
+            .transact(did.clone(), blobstore_factory.blobstore(did.clone()))
+            .await?;
 
-            let current = actor_txn.record.get_record(&uri, None, Some(true)).await?;
-            tracing::debug!("@LOG: debug inner_put_record, current: {current:?}");
-            let write: PreparedWrite = if current.is_some() {
-                PreparedWrite::Update(
-                    prepare_update(PrepareUpdateOpts {
-                        did: did.clone(),
-                        collection,
-                        rkey,
-                        swap_cid: swap_record_cid,
-                        record: serde_json::from_value(record)?,
-                        validate,
-                    })
-                    .await?,
-                )
-            } else {
-                PreparedWrite::Create(
-                    prepare_create(PrepareCreateOpts {
-                        did: did.clone(),
-                        collection,
-                        rkey: Some(rkey),
-                        swap_cid: swap_record_cid,
-                        record: serde_json::from_value(record)?,
-                        validate,
-                    })
-                    .await?,
-                )
-            };
+        let current = actor_txn.record.get_record(&uri, None, Some(true)).await?;
+        tracing::debug!("@LOG: debug inner_put_record, current: {current:?}");
+        let write: PreparedWrite = if current.is_some() {
+            PreparedWrite::Update(
+                prepare_update(PrepareUpdateOpts {
+                    did: did.clone(),
+                    collection,
+                    rkey,
+                    swap_cid: swap_record_cid,
+                    record: serde_json::from_value(record)?,
+                    validate,
+                })
+                .await?,
+            )
+        } else {
+            PreparedWrite::Create(
+                prepare_create(PrepareCreateOpts {
+                    did: did.clone(),
+                    collection,
+                    rkey: Some(rkey),
+                    swap_cid: swap_record_cid,
+                    record: serde_json::from_value(record)?,
+                    validate,
+                })
+                .await?,
+            )
+        };
 
-            match current {
-                Some(current) if current.cid == write.cid().unwrap().to_string() => (None, write),
-                _ => {
-                    let commit = actor_txn
-                        .process_writes(vec![write.clone()], swap_commit_cid)
-                        .await?;
-                    (Some(commit), write)
-                }
-            }
+        let commit = match current {
+            Some(current) if current.cid == write.cid().unwrap().to_string() => None,
+            _ => Some(
+                actor_txn
+                    .process_writes(vec![write.clone()], swap_commit_cid)
+                    .await?,
+            ),
         };
 
         if commit.is_some() {

@@ -46,6 +46,10 @@ pub struct Metrics {
     pub blob_upload_bytes: IntCounter,
     pub accounts_created: IntCounterVec,
     pub kem_keys: IntCounterVec,
+    pub space_write_notices: IntCounterVec,
+    pub space_write_notices_waiting: IntGauge,
+    pub space_syncer_notices: IntCounterVec,
+    pub space_syncer_notices_waiting: IntGauge,
     pub oauth_authorization_grants: IntCounterVec,
     pub oauth_sessions_revoked: IntCounter,
     draining: AtomicBool,
@@ -265,6 +269,28 @@ impl Metrics {
                 "KEM key publication attempts, by outcome",
                 &["outcome"],
             ),
+            space_write_notices: counter_vec(
+                &registry,
+                "pds_space_write_notices_total",
+                "Attempts to have a write notice taken by the space's host, by outcome",
+                &["outcome"],
+            ),
+            space_write_notices_waiting: gauge(
+                &registry,
+                "pds_space_write_notices_waiting",
+                "Write notices waiting on another server",
+            ),
+            space_syncer_notices: counter_vec(
+                &registry,
+                "pds_space_syncer_notices_total",
+                "Attempts to tell a registered syncer of a space's update, by outcome",
+                &["outcome"],
+            ),
+            space_syncer_notices_waiting: gauge(
+                &registry,
+                "pds_space_syncer_notices_waiting",
+                "Expiry and deletion notices waiting on a syncer",
+            ),
             oauth_authorization_grants: counter_vec(
                 &registry,
                 "pds_oauth_authorization_grants_total",
@@ -436,6 +462,28 @@ pub fn record_kem_key(outcome: &str) {
     METRICS.kem_keys.with_label_values(&[outcome]).inc();
 }
 
+pub fn record_space_write_notice(outcome: &str) {
+    METRICS
+        .space_write_notices
+        .with_label_values(&[outcome])
+        .inc();
+}
+
+pub fn set_space_write_notices_waiting(count: usize) {
+    METRICS.space_write_notices_waiting.set(count as i64);
+}
+
+pub fn record_space_syncer_notice(outcome: &str) {
+    METRICS
+        .space_syncer_notices
+        .with_label_values(&[outcome])
+        .inc();
+}
+
+pub fn set_space_syncer_notices_waiting(count: usize) {
+    METRICS.space_syncer_notices_waiting.set(count as i64);
+}
+
 pub fn record_oauth_authorization_granted(client_first_party: bool) {
     METRICS
         .oauth_authorization_grants
@@ -494,6 +542,10 @@ mod tests {
         record_firehose_subscriber_disconnected();
         record_account_created("self_service", true, false);
         record_kem_key("published");
+        record_space_write_notice("told");
+        set_space_write_notices_waiting(3);
+        record_space_syncer_notice("told");
+        set_space_syncer_notices_waiting(4);
         record_oauth_authorization_granted(true);
         record_oauth_sessions_revoked(0);
         record_oauth_sessions_revoked(2);
@@ -516,6 +568,10 @@ mod tests {
             "pds_blob_upload_bytes_total ",
             "pds_accounts_created_total{deactivated=\"false\",invited=\"true\",source=\"self_service\"}",
             "pds_spaces_migration_kem_keys_total{outcome=\"published\"}",
+            "pds_space_write_notices_total{outcome=\"told\"}",
+            "pds_space_write_notices_waiting ",
+            "pds_space_syncer_notices_total{outcome=\"told\"}",
+            "pds_space_syncer_notices_waiting ",
             "pds_oauth_authorization_grants_total{client_first_party=\"true\"}",
             "pds_oauth_sessions_revoked_total ",
             "pds_xrpc_requests_total{method=\"com.atproto.server.getSession\",status=\"200\"}",

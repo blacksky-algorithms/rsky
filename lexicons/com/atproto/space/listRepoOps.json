@@ -4,41 +4,35 @@
   "defs": {
     "main": {
       "type": "query",
-      "description": "Primary sync mechanism: a permissioned repo's operation log since a given revision, inlining record values by default. Set excludeValues for metadata-only entries. The oplog is a transport optimization; a host may compact or drop it, and a syncer that cannot find its since revision falls back to full-state recovery via getRepo. Requires a covering OAuth scope or a space credential; implemented by a repo host.",
+      "description": "List operations on a space repo after a given revision. Used for incremental sync. Hosts may truncate the log, so use getRepo for a full sync. Responses are authenticated with a MAC. Requires auth as the repo's account or with a space credential; implemented by PDS.",
       "parameters": {
         "type": "params",
-        "required": [
-          "space",
-          "repo"
-        ],
+        "required": ["space", "repo"],
         "properties": {
           "space": {
             "type": "string",
-            "description": "Permissioned space URI, in the form at://{authority}/space/{spaceType}/{skey}. Not a standard at-uri."
+            "format": "space-ref"
           },
           "repo": {
             "type": "string",
-            "format": "did",
-            "description": "The DID of the repo's author."
+            "format": "did"
           },
           "since": {
             "type": "string",
-            "format": "tid",
-            "description": "Return operations after this revision. When omitted, return the earliest available operations."
-          },
-          "cursor": {
-            "type": "string"
+            "format": "tid"
           },
           "limit": {
             "type": "integer",
             "minimum": 1,
             "maximum": 1000,
-            "default": 500
+            "default": 100
+          },
+          "cursor": {
+            "type": "string"
           },
           "excludeValues": {
             "type": "boolean",
-            "default": false,
-            "description": "When true, omit inlined record values and return only operation metadata."
+            "default": false
           }
         }
       },
@@ -46,37 +40,72 @@
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": [
-            "ops"
-          ],
+          "required": ["ops", "commit"],
           "properties": {
-            "cursor": {
-              "type": "string"
-            },
             "ops": {
               "type": "array",
               "items": {
                 "type": "ref",
-                "ref": "com.atproto.space.defs#repoOp"
+                "ref": "#opEntry"
               }
             },
             "commit": {
               "type": "ref",
-              "ref": "com.atproto.space.defs#signedCommit",
-              "description": "The repo's current signed commit. Present if and only if this page includes the last available operation for the repo."
+              "ref": "com.atproto.space.defs#commit",
+              "description": "The repo's current commit. A syncer compares it against its own set hash once it has applied the last page, which has no cursor."
+            },
+            "cursor": {
+              "type": "string"
             }
           }
         }
       },
       "errors": [
         {
-          "name": "HistoryUnavailable",
-          "description": "The requested since revision is no longer covered by the host's operation log. Fall back to full-state recovery."
+          "name": "InvalidSpaceMac",
+          "description": "The MAC requested in the Accept-Signature header is missing or invalid."
         },
-        {
-          "name": "RepoNotFound"
-        }
+        { "name": "SpaceNotFound" },
+        { "name": "RepoNotFound" },
+        { "name": "RepoTakendown" },
+        { "name": "RepoSuspended" },
+        { "name": "RepoDeactivated" },
+        { "name": "InvalidCursor" }
       ]
+    },
+    "opEntry": {
+      "type": "object",
+      "description": "Operations that share a rev were applied in the same commit.",
+      "required": ["rev", "collection", "rkey", "cid", "prev"],
+      "nullable": ["cid", "prev"],
+      "properties": {
+        "rev": {
+          "type": "string",
+          "format": "tid"
+        },
+        "collection": {
+          "type": "string",
+          "format": "nsid"
+        },
+        "rkey": {
+          "type": "string",
+          "format": "record-key"
+        },
+        "cid": {
+          "type": "string",
+          "format": "cid",
+          "description": "CID of the record after the operation. Null for deletes."
+        },
+        "prev": {
+          "type": "string",
+          "format": "cid",
+          "description": "CID of the record before the operation. Null for creates."
+        },
+        "value": {
+          "type": "unknown",
+          "description": "Omitted for deletes, if excludeValues is set, or if the record has since changed."
+        }
+      }
     }
   }
 }

@@ -1,5 +1,4 @@
 use crate::lexicon::LEXICONS;
-use anyhow::bail;
 use lazy_static::lazy_static;
 use lexicon_cid::Cid;
 use rsky_common::ipld::cid_for_cbor;
@@ -69,7 +68,11 @@ pub fn blobs_for_write(record: RepoRecord, validate: bool) -> anyhow::Result<Vec
     if validate {
         for r#ref in refs.clone() {
             if matches!(r#ref.r#ref.original, JsonBlobRef::Untyped(_)) {
-                bail!("Legacy blob ref at `{}`", r#ref.path.join("/"))
+                return Err(InvalidRecord(format!(
+                    "Legacy blob ref at `{}`",
+                    r#ref.path.join("/")
+                ))
+                .into());
             }
         }
     }
@@ -465,5 +468,20 @@ mod tests {
         let refs = find_blob_refs(Lex::Map(record), None, None);
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].path.join("/"), "embed/images/image");
+    }
+
+    #[test]
+    fn a_validated_record_may_not_hold_a_legacy_blob() {
+        let record: RepoRecord = serde_json::from_value(json!({
+            "$type": "app.bsky.feed.post",
+            "photo": { "cid": VIDEO_CID, "mimeType": "image/png" },
+        }))
+        .unwrap();
+        let refusal = blobs_for_write(record.clone(), true).unwrap_err();
+        assert!(
+            refusal.to_string().contains("Legacy blob ref at `photo`"),
+            "{refusal}"
+        );
+        assert_eq!(blobs_for_write(record, false).unwrap().len(), 1);
     }
 }

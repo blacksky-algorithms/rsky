@@ -30,6 +30,14 @@ pub fn client() -> &'static SafeClient {
     &CLIENT
 }
 
+static LOOKUP_CLIENT: LazyLock<SafeClient> =
+    LazyLock::new(|| SafeClient::new(policy(), Duration::from_secs(10)).expect("reqwest client"));
+
+/// [`client`], for what a request in hand is waiting on.
+pub fn lookup_client() -> &'static SafeClient {
+    &LOOKUP_CLIENT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -42,6 +50,8 @@ mod tests {
             policy(),
             NetworkPolicy::PUBLIC | NetworkPolicy::PERMISSIVE
         ));
-        assert!(client().checked("https://example.com/").is_ok());
+        for client in [client(), lookup_client()] {
+            assert!(client.checked("https://example.com/").is_ok());
+        }
     }
 }

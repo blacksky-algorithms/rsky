@@ -2,95 +2,80 @@
   "lexicon": 1,
   "id": "com.atproto.space.defs",
   "defs": {
-    "signedCommit": {
+    "commit": {
       "type": "object",
-      "description": "A signed commit summarizing the current contents of a permissioned repo. The signature covers only the (space, author, rev, ikm) context; the content digest is bound by a symmetric MAC keyed from the public ikm, so a rebroadcast commit is deniable.",
-      "required": ["ver", "hash", "ikm", "sig", "mac", "rev"],
+      "description": "Commit to the current state of a space repo. Not signed; authenticated by the repo host with a MAC instead.",
+      "required": ["ver", "repo", "space", "rev", "data"],
       "properties": {
         "ver": {
           "type": "integer",
           "description": "Commit format version, currently 1."
         },
-        "hash": {
-          "type": "bytes",
-          "description": "sha256 of the repo's LtHash state (32 bytes).",
-          "maxLength": 32
+        "repo": {
+          "type": "string",
+          "format": "did"
         },
-        "ikm": {
-          "type": "bytes",
-          "description": "Per-signature nonce (32 random bytes), freshly generated for each reader the commit is served to.",
-          "maxLength": 32
-        },
-        "sig": {
-          "type": "bytes",
-          "description": "Signature over the domain-separated commit context by the account's signing key."
-        },
-        "mac": {
-          "type": "bytes",
-          "description": "HMAC-SHA256(HKDF-SHA256(ikm, ctx), hash), binding the repo hash to this commit's context.",
-          "maxLength": 32
+        "space": {
+          "type": "string",
+          "format": "space-ref"
         },
         "rev": {
           "type": "string",
-          "format": "tid",
-          "description": "Commit revision (TID), also bound into the commit context."
+          "format": "tid"
+        },
+        "data": {
+          "type": "bytes",
+          "description": "SHA-256 digest of the repo's LtHash state."
         }
       }
     },
-    "repoOp": {
+    "repoWrite": {
       "type": "object",
-      "description": "A single entry in a permissioned repo's operation log. Operations applied atomically share a rev.",
-      "required": ["rev", "collection", "rkey"],
-      "nullable": ["cid"],
+      "description": "A repo in the space advanced to a new revision.",
+      "required": ["repo", "repoRev", "data", "spaceRev"],
       "properties": {
-        "rev": {
+        "repo": {
+          "type": "string",
+          "format": "did"
+        },
+        "repoRev": {
+          "type": "string",
+          "format": "tid"
+        },
+        "data": {
+          "type": "bytes",
+          "description": "SHA-256 digest of the repo's LtHash state."
+        },
+        "spaceRev": {
           "type": "string",
           "format": "tid",
-          "description": "The revision this operation was committed at."
+          "description": "The space revision at which this update was sequenced."
         },
-        "collection": { "type": "string", "format": "nsid" },
-        "rkey": { "type": "string", "format": "record-key" },
-        "cid": {
+        "prevSpaceRev": {
           "type": "string",
-          "format": "cid",
-          "description": "For creates and updates, the new record CID. Absent or null for deletes."
-        },
-        "prev": {
-          "type": "string",
-          "format": "cid",
-          "description": "For updates and deletes, the previous record CID. Absent for creates."
-        },
-        "value": {
-          "type": "unknown",
-          "description": "The record's current value, inlined by default. Omitted when excludeValues is set, or when a later operation has superseded this path."
+          "format": "tid",
+          "description": "The space revision before this update, if any. Set in notifySpaceUpdate, where a gap indicates missed notifications, which can be recovered with listWriters."
         }
       }
     },
-    "repoRef": {
+    "repoRemoved": {
       "type": "object",
-      "description": "A repo in a space's writer set: an account that has written at least one record into the space, with its current head as far as the space host has been notified.",
-      "required": ["did", "rev"],
+      "description": "A repo was removed from the writer set.",
+      "required": ["repo", "spaceRev"],
       "properties": {
-        "did": { "type": "string", "format": "did" },
-        "rev": {
+        "repo": {
+          "type": "string",
+          "format": "did"
+        },
+        "spaceRev": {
           "type": "string",
           "format": "tid",
-          "description": "The repo's current commit revision."
+          "description": "The space revision at which this update was sequenced."
         },
-        "hash": {
+        "prevSpaceRev": {
           "type": "string",
-          "description": "Hex-encoded sha256 of the repo's current LtHash state, if the space host tracks it."
-        }
-      }
-    },
-    "commitMeta": {
-      "type": "object",
-      "required": ["rev", "hash"],
-      "properties": {
-        "rev": { "type": "string", "format": "tid" },
-        "hash": {
-          "type": "string",
-          "description": "Hex-encoded sha256 of the repo's LtHash state after this commit."
+          "format": "tid",
+          "description": "The space revision before this update, if any. Set in notifySpaceUpdate, where a gap indicates missed notifications, which can be recovered with listWriters."
         }
       }
     }

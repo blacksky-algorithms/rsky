@@ -1579,12 +1579,21 @@ async fn a_failed_account_lookup_refuses_attributed_mutations() {
         (503, "RouterLookupUnavailable")
     );
     assert_eq!(h.ts_main.hits(), 0);
-    assert_eq!(
-        rsky_pds_router::metrics::METRICS
-            .writes_rejected
-            .with_label_values(&["lookup"])
-            .get(),
-        before + 2
+    // `>=`, not `==`. METRICS is process-global and cargo runs these tests as
+    // parallel threads of one binary, so another test's "lookup" refusal can
+    // land between the read of `before` and this check --
+    // `a_failing_account_database_pins_nothing_and_refuses_attributed_mutations`
+    // produces one. `>=` still fails if this test's own two refusals went
+    // uncounted, which is what the assertion is for; it only stops counting
+    // other tests' work as this test's.
+    let after = rsky_pds_router::metrics::METRICS
+        .writes_rejected
+        .with_label_values(&["lookup"])
+        .get();
+    assert!(
+        after >= before + 2,
+        "expected at least two lookup refusals to be counted, saw {} after {before}",
+        after
     );
     // an unattributed mutation still needs no lookup
     let invite = h

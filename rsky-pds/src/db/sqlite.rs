@@ -1,7 +1,7 @@
 // based on https://github.com/bluesky-social/atproto/blob/main/packages/pds/src/db/db.ts
 // and https://github.com/bluesky-social/atproto/blob/main/packages/pds/src/db/util.ts
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -103,14 +103,25 @@ impl Db {
     /// Opens an existing database so that no statement can change it; the
     /// file's journal mode is left as it is.
     pub fn open_read_only(location: impl AsRef<Path>) -> Result<Self> {
+        Ok(Db {
+            conn: Arc::new(Mutex::new(Self::read_only_conn(location)?)),
+        })
+    }
+
+    fn read_only_conn(location: impl AsRef<Path>) -> Result<Connection> {
         let conn = Connection::open_with_flags(
             location,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(Duration::from_millis(RETRY_TIMEOUT_MS))?;
-        Ok(Db {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+        Ok(conn)
+    }
+
+    /// A read-only connection of its own to this database's file, for a read
+    /// so long that nothing else should wait for it.
+    pub fn reader(&self) -> Result<Connection> {
+        let path = self.path().filter(|path| !path.as_os_str().is_empty());
+        Self::read_only_conn(path.context("the database has no file")?)
     }
 
     fn setup_conn(conn: &Connection, synchronous: Synchronous) -> Result<()> {
@@ -156,6 +167,16 @@ impl Db {
             retry_sqlite(|| f(&mut conn))
         })
         .await?
+    }
+
+    /// Runs `f` against one unchanging view of the database, whatever is
+    /// written meanwhile.
+    pub async fn snapshot<F, T>(&self, f: F) -> Result<T>
+    where
+        F: Fn(&Transaction) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.run(move |conn| f(&conn.transaction()?)).await
     }
 
     /// Runs `f` inside a `BEGIN IMMEDIATE` transaction, committing on Ok
@@ -212,6 +233,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_snapshot_does_not_see_later_writes() {
+        let (dir, db) = temp_db();
+        db.run(|conn| Ok(conn.execute_batch("CREATE TABLE t (val INTEGER)")?))
+            .await
+            .unwrap();
+        let writer = Connection::open(dir.path().join("test.sqlite")).unwrap();
+        let writer = Mutex::new(writer);
+        let count = |conn: &Connection| -> Result<i64> {
+            Ok(conn.query_row("SELECT count(*) FROM t", [], |row| row.get(0))?)
+        };
+        let seen = db
+            .snapshot(move |tx| {
+                let before = count(tx)?;
+                writer
+                    .lock()
+                    .unwrap()
+                    .execute("INSERT INTO t VALUES (1)", [])?;
+                Ok((before, count(tx)?))
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, (0, 0));
+        assert_eq!(db.run(move |conn| count(conn)).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
     async fn open_with_full_synchronous() {
         let dir = tempfile::tempdir().unwrap();
         let location = dir.path().join("full.sqlite");
@@ -254,6 +301,16 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("readonly"), "{err}");
         assert!(Db::open_read_only(dir.path().join("missing.sqlite")).is_err());
+
+        // and so does a second connection to a database open for writing
+        let reader = Db::open(&location).unwrap().reader().unwrap();
+        let val: String = reader
+            .query_row("SELECT val FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(val, "a");
+        assert!(reader.execute("INSERT INTO t VALUES ('b')", []).is_err());
+        let err = Db::open(":memory:").unwrap().reader().unwrap_err();
+        assert!(err.to_string().contains("no file"), "{err}");
     }
 
     #[tokio::test]

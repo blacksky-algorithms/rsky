@@ -23,6 +23,21 @@ use rsky_repo::sync::consumer::{verify_diff, VerifyRepoInput};
 use rsky_repo::types::{PreparedWrite, RecordWriteDescript, VerifiedDiff};
 use std::num::NonZeroU64;
 
+/// The most bytes an import's body may hold: the operator's limit for every
+/// import, or `default` without one.
+pub fn import_limit(default: usize) -> usize {
+    env_int("PDS_MAX_REPO_IMPORT_SIZE").unwrap_or(default)
+}
+
+pub fn require_accepting_imports(cfg: &ServerConfig) -> Result<(), ApiError> {
+    if !cfg.service.accepting_imports {
+        return Err(ApiError::InvalidRequest(
+            "Service is not accepting repo imports".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub struct ImportRepoInput {
     car_with_root: CarWithRoot,
 }
@@ -33,9 +48,7 @@ impl<'r> FromData<'r> for ImportRepoInput {
 
     #[tracing::instrument(skip_all)]
     async fn from_data(req: &'r Request<'_>, data: Data<'r>) -> Outcome<'r, Self, Self::Error> {
-        let max_import_size = env_int("PDS_MAX_REPO_IMPORT_SIZE")
-            .map(|bytes| bytes.bytes())
-            .unwrap_or_else(|| 100.mebibytes());
+        let max_import_size = import_limit(100 * 1024 * 1024).bytes();
         match req.headers().get_one(header::CONTENT_LENGTH.as_ref()) {
             None => {
                 let error = ApiError::InvalidRequest("Missing content-length header".to_string());
@@ -83,11 +96,7 @@ pub async fn import_repo(
     actor_store: &State<ActorStore>,
     cfg: &State<ServerConfig>,
 ) -> Result<(), ApiError> {
-    if !cfg.service.accepting_imports {
-        return Err(ApiError::InvalidRequest(
-            "Service is not accepting repo imports".to_string(),
-        ));
-    }
+    require_accepting_imports(cfg)?;
     let requester = auth.did().await?;
     let mut actor_txn = actor_store
         .transact(

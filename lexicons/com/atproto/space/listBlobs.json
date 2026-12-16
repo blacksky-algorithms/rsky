@@ -4,19 +4,18 @@
   "defs": {
     "main": {
       "type": "query",
-      "description": "List the CIDs of blobs referenced by records in a permissioned repo, for a syncer mirroring them. Requires a covering OAuth scope or a space credential; implemented by a repo host.",
+      "description": "List blob CIDs referenced by records in a space repo. Requires auth as the repo's account or with a space credential; implemented by PDS.",
       "parameters": {
         "type": "params",
         "required": ["space", "repo"],
         "properties": {
           "space": {
             "type": "string",
-            "description": "Permissioned space URI, in the form at://{authority}/space/{spaceType}/{skey}. Not a standard at-uri."
+            "format": "space-ref"
           },
           "repo": {
             "type": "string",
-            "format": "did",
-            "description": "The DID of the repo's author."
+            "format": "did"
           },
           "limit": {
             "type": "integer",
@@ -41,7 +40,13 @@
           }
         }
       },
-      "errors": [{ "name": "RepoNotFound" }, { "name": "SpaceNotFound" }]
+      "errors": [
+        { "name": "SpaceNotFound" },
+        { "name": "RepoNotFound" },
+        { "name": "RepoTakendown" },
+        { "name": "RepoSuspended" },
+        { "name": "RepoDeactivated" }
+      ]
     }
   }
 }

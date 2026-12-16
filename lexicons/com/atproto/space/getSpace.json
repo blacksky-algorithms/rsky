@@ -4,14 +4,14 @@
   "defs": {
     "main": {
       "type": "query",
-      "description": "Describe a space, including host-specific configuration. Requires a space credential; implemented by a space host.",
+      "description": "Get a space and its policy. Requires auth as the space authority, implemented by PDS.",
       "parameters": {
         "type": "params",
         "required": ["space"],
         "properties": {
           "space": {
             "type": "string",
-            "description": "Permissioned space URI, in the form at://{authority}/space/{spaceType}/{skey}. Not a standard at-uri."
+            "format": "space-ref"
           }
         }
       },
@@ -19,21 +19,25 @@
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": ["space", "config"],
+          "required": ["space", "policy"],
           "properties": {
             "space": {
               "type": "string",
-              "description": "Permissioned space URI, in the form at://{authority}/space/{spaceType}/{skey}. Not a standard at-uri."
+              "format": "space-ref"
             },
-            "config": {
+            "policy": {
               "type": "union",
-              "refs": ["com.atproto.simplespace.defs#config"],
-              "description": "Host-specific space configuration. Open union; space-management implementations other than simplespace supply their own config types."
+              "description": "PDSes must support all of the listed policies. Other space hosts may support only some of them, and any host may support policies beyond those listed.",
+              "refs": [
+                "com.atproto.personalspace.policy",
+                "com.atproto.memberspace.policy",
+                "com.atproto.managedspace.policy"
+              ]
             }
           }
         }
       },
-      "errors": [{ "name": "SpaceNotFound" }]
+      "errors": [{ "name": "SpaceNotFound" }, { "name": "NotAuthorized" }]
     }
   }
 }

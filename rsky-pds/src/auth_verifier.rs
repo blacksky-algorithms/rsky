@@ -257,7 +257,7 @@ pub async fn access_check(
         Ok(access) => Outcome::Success(access),
         Err(error) => match error.downcast_ref() {
             Some(AuthError::AccountDeactivated(error)) => Outcome::Error((
-                Status::BadRequest,
+                Status::Unauthorized,
                 AuthError::AccountDeactivated(error.to_string()),
             )),
             Some(AuthError::AccountNotFound(error)) => Outcome::Error((
@@ -265,7 +265,7 @@ pub async fn access_check(
                 AuthError::AccountNotFound(error.to_string()),
             )),
             Some(AuthError::AccountTakedown(error)) => Outcome::Error((
-                Status::BadRequest,
+                Status::Unauthorized,
                 AuthError::AccountTakedown(error.to_string()),
             )),
             Some(AuthError::AuthRequired(error)) => Outcome::Error((
@@ -313,7 +313,8 @@ impl<'r> FromRequest<'r> for AccessFullImport {
     }
 }
 
-/// Auth for the permissioned-space session surface.
+/// Auth for the permissioned-space session surface, for an account that is
+/// neither taken down nor deactivated.
 ///
 /// A full session passes. So does an OAuth session that speaks the granular
 /// scope grammar -- its `space:` grants (inline or resolved from an
@@ -330,38 +331,121 @@ impl<'r> FromRequest<'r> for AccessSpace {
     type Error = AuthError;
 
     async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        let outcome = access_check(
-            req,
-            vec![
-                AuthScope::Access,
-                AuthScope::AppPass,
-                AuthScope::AppPassPrivileged,
-            ],
-            None,
-        )
-        .await;
-        match outcome {
-            Outcome::Success(access) => {
-                let credentials = access.credentials.as_ref();
-                let is_full =
-                    credentials.and_then(|c| c.scope.as_ref()) == Some(&AuthScope::Access);
-                let speaks_grammar = credentials
-                    .map(|c| c.granted_scopes.is_some())
-                    .unwrap_or(false);
-                if is_full || speaks_grammar {
-                    Outcome::Success(AccessSpace { access })
-                } else {
-                    let error =
-                        AuthError::BadJwt("space methods require an OAuth session".to_string());
-                    req.local_cache(|| Some(ApiError::from(&error)));
-                    Outcome::Error((Status::BadRequest, error))
+        space_access(req, &[], Some(true), Some(true))
+            .await
+            .map(|access| AccessSpace { access })
+    }
+}
+
+/// [`AccessSpace`] that also admits a deactivated account, which an account
+/// is on its new host while its spaces are imported (0016 §Account migration).
+pub struct AccessSpaceImport {
+    pub access: AccessOutput,
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for AccessSpaceImport {
+    type Error = AuthError;
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        space_access(req, &[], Some(true), Some(false))
+            .await
+            .map(|access| AccessSpaceImport { access })
+    }
+}
+
+/// [`AccessSpace`] for what an account reads of its own spaces, whatever its
+/// status.
+pub struct AccessSpaceRead {
+    pub access: AccessOutput,
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for AccessSpaceRead {
+    type Error = AuthError;
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        space_access(req, &[], None, None)
+            .await
+            .map(|access| AccessSpaceRead { access })
+    }
+}
+
+/// [`AccessSpaceRead`] that also admits a taken-down account's own session.
+///
+/// 0016 §Account migration: a taken-down account "should still be able to
+/// export its spaces through `listSpaces`, `exportSpaceMeta`, `getRepo`,
+/// `listBlobs`, and `getBlob`". The first two take this guard.
+pub struct AccessSpaceAllowTakendown {
+    pub access: AccessOutput,
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for AccessSpaceAllowTakendown {
+    type Error = AuthError;
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        space_access(req, &[AuthScope::Takendown], None, None)
+            .await
+            .map(|access| AccessSpaceAllowTakendown { access })
+    }
+}
+
+/// Whether a session may use space methods at all: one with full access or an
+/// `additional` scope, or an OAuth session, whose grants each request is then
+/// checked against. An app password is neither (0016 §Legacy sessions).
+pub(crate) fn may_use_spaces(credentials: &Credentials, additional: &[AuthScope]) -> bool {
+    let full_access = credentials
+        .scope
+        .as_ref()
+        .is_some_and(|scope| *scope == AuthScope::Access || additional.contains(scope));
+    full_access || credentials.granted_scopes.is_some()
+}
+
+/// The space guards' check, admitting `additional` session scopes as full
+/// access beside the usual ones.
+async fn space_access(
+    req: &Request<'_>,
+    additional: &[AuthScope],
+    check_takedown: Option<bool>,
+    check_deactivated: Option<bool>,
+) -> Outcome<AccessOutput, AuthError> {
+    let mut scopes = vec![
+        AuthScope::Access,
+        AuthScope::AppPass,
+        AuthScope::AppPassPrivileged,
+    ];
+    scopes.extend_from_slice(additional);
+    let opts = ValidateAccessTokenOpts {
+        check_takedown,
+        check_deactivated,
+    };
+    match access_check(req, scopes, Some(opts)).await {
+        Outcome::Success(mut access) => {
+            if access
+                .credentials
+                .as_ref()
+                .is_some_and(|credentials| may_use_spaces(credentials, additional))
+            {
+                let granted = access.credentials.as_mut();
+                if let (Some(scopes), Some(sets)) = (
+                    granted.and_then(|credentials| credentials.granted_scopes.as_mut()),
+                    req.rocket().state::<SharedPermissionSets>(),
+                ) {
+                    sets.resolver.declare_collections(scopes).await;
                 }
+                Outcome::Success(access)
+            } else {
+                let error = AuthError::BadJwt("space methods require an OAuth session".to_string());
+                req.local_cache(|| Some(ApiError::from(&error)));
+                Outcome::Error((Status::BadRequest, error))
             }
-            Outcome::Error(error) => {
-                req.local_cache(|| Some(ApiError::from(&error.1)));
-                Outcome::Error(error)
+        }
+        refused => {
+            if let Outcome::Error((_, error)) = &refused {
+                req.local_cache(|| Some(ApiError::from(error)));
             }
-            Outcome::Forward(_) => panic!("Outcome::Forward returned"),
+            refused
         }
     }
 }
@@ -391,11 +475,12 @@ async fn full_access_check(
     let scopes = full_access_scopes(req, extra);
     match access_check(req, scopes, opts).await {
         Outcome::Success(access) => Outcome::Success(access),
-        Outcome::Error(error) => {
-            req.local_cache(|| Some(ApiError::from(&error.1)));
-            Outcome::Error(error)
+        refused => {
+            if let Outcome::Error((_, error)) = &refused {
+                req.local_cache(|| Some(ApiError::from(error)));
+            }
+            refused
         }
-        Outcome::Forward(_) => panic!("Outcome::Forward returned"),
     }
 }
 
@@ -1207,12 +1292,13 @@ async fn validate_dpop_access_token(
     // session carrying one and nothing else has no grants to evaluate until it
     // is fetched. Expanding here means the resolved permissions are parsed by
     // the same code as an inline `space:` scope.
-    let granted_scopes = match request.rocket().state::<SharedPermissionSets>() {
-        Some(shared) => {
-            crate::permission_set::expand_includes(&shared.resolver, &verified.scopes).await
+    let mut granted_scopes = match request.rocket().state::<SharedPermissionSets>() {
+        Some(sets) => {
+            crate::permission_set::expand_includes(&sets.resolver, &verified.scopes).await
         }
         None => verified.scopes.clone(),
     };
+    shared.allow_spaces(&verified.client_id, &mut granted_scopes);
     if !scopes.is_empty() && !scopes.contains(&scope) {
         bail!("Bad token scope")
     }

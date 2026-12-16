@@ -69,8 +69,7 @@ async fn inner_resolve_handle(
     }
 
     if did.is_none() {
-        let mut lock = id_resolver.id_resolver.write().await;
-        did = lock.handle.resolve(&handle).await.ok().flatten();
+        did = id_resolver.resolve_handle(&handle).await;
     }
 
     did.map(|did| ResolveHandleOutput { did })
