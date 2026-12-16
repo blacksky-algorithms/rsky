@@ -1,5 +1,5 @@
 use crate::error::DaemonError;
-use crate::store::SpaceStore;
+use crate::store::{head_order, HeadOrder, SpaceStore};
 use crate::types::{
     CanonicalRecord, Did, Nsid, RecordKey, RecordOp, RepoHead, SpaceMeta, Tid, VerifiedRepoDelta,
     VerifiedRepoSnapshot, WriterStatus,
@@ -104,6 +104,18 @@ impl SqliteStore {
             space,
             conn: Mutex::new(conn),
         })
+    }
+
+    fn stored_rev(conn: &Connection, repo: &Did) -> Result<Option<Tid>, DaemonError> {
+        let rev: Option<Option<String>> = conn
+            .query_row(
+                "SELECT rev FROM repo_heads WHERE repo = ?1",
+                params![repo.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        rev.flatten().map(Tid::parse).transpose()
     }
 
     fn ensure_not_purged(conn: &Connection) -> Result<(), DaemonError> {
@@ -240,6 +252,10 @@ impl SpaceStore for SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
         Self::ensure_not_purged(&tx)?;
+        let stored = Self::stored_rev(&tx, repo)?;
+        if head_order(stored.as_ref(), &delta.final_rev) == HeadOrder::Stale {
+            return Ok(());
+        }
         for op in &delta.ops {
             match op {
                 RecordOp::Create(rec) | RecordOp::Update { record: rec, .. } => {
@@ -295,6 +311,14 @@ impl SpaceStore for SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
         Self::ensure_not_purged(&tx)?;
+        if let Some(head) = Self::stored_rev(&tx, repo)? {
+            if head_order(Some(&head), &snapshot.rev) == HeadOrder::Stale {
+                return Err(DaemonError::StaleSnapshot {
+                    snapshot: snapshot.rev.as_str().to_string(),
+                    head: head.as_str().to_string(),
+                });
+            }
+        }
         tx.execute(
             "DELETE FROM records WHERE repo = ?1",
             params![repo.as_str()],

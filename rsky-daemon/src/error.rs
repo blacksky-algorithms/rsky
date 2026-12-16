@@ -42,6 +42,15 @@ pub enum DaemonError {
     #[error("application not authorized: {0}")]
     AppNotAuthorized(String),
 
+    #[error("account not authorized: {0}")]
+    AccountNotAuthorized(String),
+
+    #[error("not authorized: {0}")]
+    NotAuthorized(String),
+
+    #[error("space credential rejected: {0}")]
+    CredentialRejected(String),
+
     #[error("invalid client attestation: {0}")]
     InvalidClientAttestation(String),
 
@@ -106,6 +115,9 @@ pub enum DaemonError {
     #[error("store error: {0}")]
     Store(String),
 
+    #[error("snapshot at {snapshot} is older than the stored head at {head}")]
+    StaleSnapshot { snapshot: String, head: String },
+
     #[error("auth provider error: {0}")]
     AuthProvider(String),
 
@@ -114,6 +126,14 @@ pub enum DaemonError {
 
     #[error("store lease lost: {0}")]
     LeaseLost(String),
+}
+
+fn credential_rejected(status: u16, code: &str) -> bool {
+    status == 401
+        || matches!(
+            code,
+            "InvalidToken" | "ExpiredToken" | "CredentialRevoked" | "AuthMissing"
+        )
 }
 
 impl DaemonError {
@@ -145,6 +165,8 @@ impl DaemonError {
             Self::RepoNotFound => ErrorDisposition::WriterEmpty,
             Self::SpaceNotFound(_)
             | Self::AppNotAuthorized(_)
+            | Self::AccountNotAuthorized(_)
+            | Self::NotAuthorized(_)
             | Self::InvalidClientAttestation(_)
             | Self::InvalidDelegationToken(_)
             | Self::RegistrationNotConfirmed(_)
@@ -156,6 +178,8 @@ impl DaemonError {
                 ErrorDisposition::PermanentPark
             }
             Self::AuthorityUnavailable(_)
+            | Self::CredentialRejected(_)
+            | Self::StaleSnapshot { .. }
             | Self::UpstreamHttp { .. }
             | Self::Fetch(_)
             | Self::Identity(_)
@@ -177,12 +201,15 @@ impl DaemonError {
             "SpaceDeleted" => Self::SpaceDeleted,
             "SpaceNotFound" => Self::SpaceNotFound(message),
             "AppNotAuthorized" => Self::AppNotAuthorized(message),
+            "AccountNotAuthorized" => Self::AccountNotAuthorized(message),
+            "NotAuthorized" => Self::NotAuthorized(message),
             "InvalidClientAttestation" => Self::InvalidClientAttestation(message),
             "InvalidDelegationToken" => Self::InvalidDelegationToken(message),
             "RegistrationNotConfirmed" => Self::RegistrationNotConfirmed(message),
             "InvalidCursor" => Self::InvalidCursor(message),
             "RepoTakendown" | "AccountTakedown" | "RepoDeactivated" | "AccountDeactivated"
             | "RepoSuspended" | "AccountSuspended" => Self::AuthorityUnavailable(message),
+            code if credential_rejected(status, code) => Self::CredentialRejected(message),
             code => Self::UpstreamHttp {
                 status,
                 error: code.to_string(),
@@ -201,10 +228,12 @@ impl DaemonError {
             "InvalidCursor" => Self::InvalidCursor(message),
             "InvalidSpaceMac" => Self::MacVerificationFailed(message),
             "RepoNotFound" => Self::RepoNotFound,
+            "SpaceNotFound" => Self::SpaceNotFound(message),
             "RepoTakendown" | "AccountTakedown" => Self::RepoTakendown,
             "RepoDeactivated" | "AccountDeactivated" => Self::RepoDeactivated,
             "RepoSuspended" | "AccountSuspended" => Self::RepoSuspended,
             "BlobNotFound" => Self::BlobNotFound(message),
+            code if credential_rejected(status, code) => Self::CredentialRejected(message),
             code => Self::UpstreamHttp {
                 status,
                 error: code.to_string(),
@@ -217,6 +246,49 @@ impl DaemonError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_refusal_asks_for_depends_on_its_name() {
+        type Classify = fn(u16, &str, String) -> DaemonError;
+        let authority: Classify =
+            |status, name, message| DaemonError::from_space_host_xrpc(status, Some(name), message);
+        let writer: Classify =
+            |status, name, message| DaemonError::from_repo_host_xrpc(status, Some(name), message);
+        let cases: [(Classify, u16, &str, ErrorDisposition); 8] = [
+            (
+                authority,
+                403,
+                "AccountNotAuthorized",
+                ErrorDisposition::PermanentPark,
+            ),
+            (
+                authority,
+                400,
+                "NotAuthorized",
+                ErrorDisposition::PermanentPark,
+            ),
+            (authority, 400, "ExpiredToken", ErrorDisposition::Retryable),
+            (authority, 401, "Anything", ErrorDisposition::Retryable),
+            (
+                writer,
+                401,
+                "CredentialRevoked",
+                ErrorDisposition::Retryable,
+            ),
+            (writer, 400, "InvalidToken", ErrorDisposition::Retryable),
+            (
+                writer,
+                404,
+                "SpaceNotFound",
+                ErrorDisposition::PermanentPark,
+            ),
+            (writer, 404, "RepoNotFound", ErrorDisposition::WriterEmpty),
+        ];
+        for (classify, status, name, expected) in cases {
+            let error = classify(status, name, String::new());
+            assert_eq!(error.disposition(), expected, "{status} {name}");
+        }
+    }
 
     #[test]
     fn disposition_covers_every_variant() {

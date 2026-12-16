@@ -1,5 +1,3 @@
-use crate::auth::SyncAssertions;
-use crate::client::space_host::HttpSpaceHost;
 use crate::error::{DaemonError, ErrorDisposition};
 use crate::store::SpaceStore;
 use crate::sync::{SpaceSyncer, UpdateAction};
@@ -57,37 +55,11 @@ impl<S: SpaceStore> SpaceSyncer<S> {
         }
 
         match input.update {
-            SpaceUpdateEvent::SpaceDeleted => match self.authorize().await {
-                Err(DaemonError::SpaceDeleted) => Ok(UpdateAction::SpacePurged),
-                Ok(_) => Ok(UpdateAction::DeletionUnconfirmed),
-                Err(DaemonError::AuthProvider(_)) => {
-                    // 0016 §Space deletion: authority returns SpaceDeleted regardless of auth.
-                    let authority_did = Did::parse(&self.config.space.authority)?;
-                    let authority_id = self
-                        .resources
-                        .resolver
-                        .resolve(&authority_did, false)
-                        .await?;
-                    let space_host = HttpSpaceHost::new(&self.resources.safe_http);
-                    match space_host
-                        .authorize_space_sync(
-                            &authority_id.pds_url,
-                            &self.config.space,
-                            &SyncAssertions::default(),
-                            None,
-                        )
-                        .await
-                    {
-                        Err(DaemonError::SpaceDeleted) => {
-                            self.mark_deleted_and_purge().await?;
-                            Ok(UpdateAction::SpacePurged)
-                        }
-                        Ok(_) => Ok(UpdateAction::DeletionUnconfirmed),
-                        Err(e) => Err(e),
-                    }
-                }
-                Err(e) => Err(e),
-            },
+            SpaceUpdateEvent::SpaceDeleted => Ok(if self.confirm_deleted().await? {
+                UpdateAction::SpacePurged
+            } else {
+                UpdateAction::DeletionUnconfirmed
+            }),
             SpaceUpdateEvent::RegistrationExpired { .. } => {
                 self.authorize().await?;
                 self.sweep_inner().await?;
@@ -172,7 +144,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::NoopAuthProvider;
+    use crate::auth::{NoopAuthProvider, SyncAssertions};
     use crate::identity::{IdentityResolver, ResolvedIdentity};
     use crate::metrics::NoopMetrics;
     use crate::store::memory::InMemoryStore;

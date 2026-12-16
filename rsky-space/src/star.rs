@@ -505,13 +505,10 @@ impl Drisl {
                             }
                             b as u64
                         }
-                        _ => return Err(err("a cid link's length is not canonical")),
+                        _ => {
+                            return Err(err("a cid link's length is not canonical or is too long"))
+                        }
                     };
-                    // The narrowest head that holds the length, as every
-                    // other length is held to.
-                    if (info == 24 && value < 24) || (info == 25 && value < 0x100) {
-                        return Err(err("a cid link's length is not canonical"));
-                    }
                     *pos = at;
                     value
                 };
@@ -1616,15 +1613,14 @@ mod tests {
             .to_string();
         assert!(message.contains("after its cid"), "unexpected: {message}");
 
-        // The 2-byte width is still read when the length needs it. No cid
-        // is that long, so what follows is refused as a cid, not as a head.
+        // No cid needs the 2-byte width, so nothing written in it is read.
         let mut long = vec![0xd8, 0x2a, 0x59, 0x01, 0x00, 0x00];
         long.extend([0xffu8; 255]);
         let mut pos = 0;
         let message = Drisl::decode(&long, &mut pos)
             .expect_err("256 bytes are not a cid")
             .to_string();
-        assert!(message.contains("invalid cid"), "unexpected: {message}");
+        assert!(message.contains("too long"), "unexpected: {message}");
 
         // A map nested past the depth limit. Arrays already have a test;
         // maps carry their own check and had none.

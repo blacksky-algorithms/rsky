@@ -327,7 +327,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-        // PermanentPark error (AppNotAuthorized) -> 400 Bad Request (no 72h retry storm).
+        // A refusal that asking again will not change -> 400, so it is not sent again.
         Mock::given(method("POST"))
             .and(path("/xrpc/com.atproto.space.authorizeSpaceSync"))
             .respond_with(
@@ -345,7 +345,7 @@ mod tests {
                         serde_json::to_vec(&json!({
                             "space": space.space_ref(),
                             "token": token.as_str(),
-                            "update": {"$type": "com.atproto.space.notifySpaceUpdate#spaceDeleted"}
+                            "update": {"$type": "com.atproto.space.notifySpaceUpdate#registrationExpired"}
                         }))
                         .unwrap(),
                     ))

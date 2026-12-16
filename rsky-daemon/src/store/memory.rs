@@ -1,5 +1,5 @@
 use crate::error::DaemonError;
-use crate::store::SpaceStore;
+use crate::store::{head_order, HeadOrder, SpaceStore};
 use crate::types::{
     CanonicalRecord, Did, Nsid, RecordKey, RecordOp, RepoHead, SpaceMeta, Tid, VerifiedRepoDelta,
     VerifiedRepoSnapshot, WriterStatus,
@@ -109,6 +109,10 @@ impl SpaceStore for InMemoryStore {
         if guard.purged {
             return Err(DaemonError::SpaceDeleted);
         }
+        let stored = guard.heads.get(repo).and_then(|h| h.rev.as_ref());
+        if head_order(stored, &delta.final_rev) == HeadOrder::Stale {
+            return Ok(());
+        }
         let entry = guard.records.entry(repo.clone()).or_default();
         for op in &delta.ops {
             match op {
@@ -136,6 +140,14 @@ impl SpaceStore for InMemoryStore {
         let mut guard = self.inner.write().expect("store lock poisoned");
         if guard.purged {
             return Err(DaemonError::SpaceDeleted);
+        }
+        if let Some(head) = guard.heads.get(repo).and_then(|h| h.rev.as_ref()) {
+            if head_order(Some(head), &snapshot.rev) == HeadOrder::Stale {
+                return Err(DaemonError::StaleSnapshot {
+                    snapshot: snapshot.rev.as_str().to_string(),
+                    head: head.as_str().to_string(),
+                });
+            }
         }
         let mut map = BTreeMap::new();
         for rec in &snapshot.records {

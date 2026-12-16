@@ -2,23 +2,25 @@ pub mod notify;
 pub mod repo;
 pub mod writers;
 
-use crate::auth::SyncAuthProvider;
+use crate::auth::{SyncAssertions, SyncAuthProvider};
 use crate::client::repo_host::HttpRepoHost;
 use crate::client::space_host::HttpSpaceHost;
-use crate::error::DaemonError;
+use crate::error::{DaemonError, ErrorDisposition};
 use crate::identity::IdentityResolver;
 use crate::metrics::SyncMetrics;
 use crate::store::SpaceStore;
-use crate::types::{Did, SpaceCredential, SpaceSyncerConfig, Tid};
+use crate::types::{Did, NotifyConfig, SpaceCredential, SpaceSyncerConfig, Tid};
 use bytes::Bytes;
 use lexicon_cid::Cid;
 use rsky_identity::safe_fetch::SafeClient;
 use rsky_lexicon::com::atproto::space::{
     ConfirmRegistrationInput, ConfirmRegistrationOutput, NotifySpaceUpdateInput,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 pub use notify::confirm_registration;
 
@@ -74,6 +76,7 @@ pub struct SpaceSyncer<S: SpaceStore> {
     pub(crate) resources: SyncerResources,
     pub(crate) credential: Mutex<Option<SpaceCredential>>,
     auth_lock: Mutex<()>,
+    registered: AtomicBool,
     deleted: CancellationToken,
 }
 
@@ -91,6 +94,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             resources,
             credential: Mutex::new(None),
             auth_lock: Mutex::new(()),
+            registered: AtomicBool::new(false),
             deleted: CancellationToken::new(),
         }
     }
@@ -100,6 +104,50 @@ impl<S: SpaceStore> SpaceSyncer<S> {
     #[must_use]
     pub fn deleted_token(&self) -> CancellationToken {
         self.deleted.clone()
+    }
+
+    /// Whether the authority confirmed the notice registration of the current
+    /// credential. Without one no notices come, and the space must be polled.
+    #[must_use]
+    pub fn is_registered(&self) -> bool {
+        self.registered.load(Ordering::Acquire)
+    }
+
+    /// Forget `rejected` so that the next call authorizes anew, unless another
+    /// caller has already replaced it.
+    pub(crate) async fn discard_credential(&self, rejected: &SpaceCredential) {
+        let mut cached = self.credential.lock().await;
+        if cached.as_ref().is_some_and(|c| c.jti == rejected.jti) {
+            *cached = None;
+        }
+    }
+
+    /// Ask the authority whether the space is deleted, and purge it if so. A
+    /// deleted space is answered as such whoever asks (0016, "Space deletion").
+    pub async fn confirm_deleted(&self) -> Result<bool, DaemonError> {
+        let authority = Did::parse(&self.config.space.authority)?;
+        let id = self.resources.resolver.resolve(&authority, false).await?;
+        self.confirm_deleted_at(&id.pds_url).await
+    }
+
+    async fn confirm_deleted_at(&self, pds_url: &Url) -> Result<bool, DaemonError> {
+        let answer = HttpSpaceHost::new(&self.resources.safe_http)
+            .authorize_space_sync(
+                pds_url,
+                &self.config.space,
+                &SyncAssertions::default(),
+                None,
+            )
+            .await;
+        match answer {
+            Err(DaemonError::SpaceDeleted) => {
+                self.mark_deleted_and_purge().await?;
+                Ok(true)
+            }
+            Ok(_) => Ok(false),
+            Err(err) if err.disposition() == ErrorDisposition::PermanentPark => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) async fn mark_deleted_and_purge(&self) -> Result<(), DaemonError> {
@@ -187,29 +235,32 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             .resolver
             .resolve(&authority_did, false)
             .await?;
-        let authority_aud = format!("{}#atproto_pds", self.config.space.authority);
-        let assertions = self
-            .auth
-            .auth_assertions(&self.config.space, &authority_aud)
-            .await?;
-
-        let space_host = HttpSpaceHost::new(&self.resources.safe_http);
-        let (cred, space_rev) = match space_host
-            .authorize_space_sync(
-                &authority_id.pds_url,
-                &self.config.space,
-                &assertions,
-                self.config.notify.as_ref(),
-            )
-            .await
-        {
+        let mut notify = self.config.notify.as_ref();
+        let mut answer = self.request_credential(&authority_id.pds_url, notify).await;
+        if let Err(DaemonError::RegistrationNotConfirmed(reason)) = &answer {
+            tracing::warn!(
+                space = %self.config.space.space_ref(),
+                reason,
+                "notice registration not confirmed, authorizing without it"
+            );
+            notify = None;
+            answer = self.request_credential(&authority_id.pds_url, None).await;
+        }
+        let (cred, space_rev) = match answer {
             Ok(res) => res,
             Err(DaemonError::SpaceDeleted) => {
                 self.mark_deleted_and_purge().await?;
                 return Err(DaemonError::SpaceDeleted);
             }
+            Err(err @ DaemonError::AuthProvider(_)) => {
+                return Err(match self.confirm_deleted_at(&authority_id.pds_url).await {
+                    Ok(true) => DaemonError::SpaceDeleted,
+                    _ => err,
+                });
+            }
             Err(e) => return Err(e),
         };
+        self.registered.store(notify.is_some(), Ordering::Release);
 
         *self.credential.lock().await = Some(cred.clone());
         let mut meta = self.store.space_meta().await?;
@@ -218,6 +269,23 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             self.store.save_space_meta(&meta).await?;
         }
         Ok((cred, space_rev))
+    }
+
+    /// One `authorizeSpaceSync` call. Assertions are single-use, so each call
+    /// asks the provider for new ones.
+    async fn request_credential(
+        &self,
+        pds_url: &Url,
+        notify: Option<&NotifyConfig>,
+    ) -> Result<(SpaceCredential, Option<Tid>), DaemonError> {
+        let audience = format!("{}#atproto_pds", self.config.space.authority);
+        let assertions = self
+            .auth
+            .auth_assertions(&self.config.space, &audience)
+            .await?;
+        HttpSpaceHost::new(&self.resources.safe_http)
+            .authorize_space_sync(pds_url, &self.config.space, &assertions, notify)
+            .await
     }
 
     /// Run a full or incremental `listWriters` sweep and sync every updated writer repo.

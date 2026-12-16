@@ -3,8 +3,8 @@ use crate::error::{DaemonError, ErrorDisposition};
 use crate::store::SpaceStore;
 use crate::sync::SpaceSyncer;
 use crate::types::{
-    CanonicalRecord, Did, Nsid, RecordKey, RecordOp, RepoHead, Tid, VerifiedRepoDelta,
-    VerifiedRepoSnapshot, WriterStatus,
+    CanonicalRecord, Did, Nsid, RecordKey, RecordOp, RepoHead, SpaceCredential, Tid,
+    VerifiedRepoDelta, VerifiedRepoSnapshot, WriterStatus,
 };
 use bytes::Bytes;
 use lexicon_cid::Cid;
@@ -122,7 +122,39 @@ fn verify_and_fold_ops(
     Ok((verified, lthash))
 }
 
+/// What has been tried again for one writer: each remedy is worth one attempt.
+#[derive(Default)]
+struct WriterRetry {
+    refreshed: bool,
+    reauthorized: bool,
+}
+
 impl<S: SpaceStore> SpaceSyncer<S> {
+    /// Whether a failed call to a writer's host is worth repeating. A rejected
+    /// credential is replaced. A host that has no such repo, or whose MAC does
+    /// not verify, may be one the writer has left, so the DID is resolved anew.
+    async fn retry_writer(
+        &self,
+        retry: &mut WriterRetry,
+        cred: &SpaceCredential,
+        err: &DaemonError,
+    ) -> bool {
+        if matches!(err, DaemonError::CredentialRejected(_)) && !retry.reauthorized {
+            self.discard_credential(cred).await;
+            retry.reauthorized = true;
+            return true;
+        }
+        let moved = match err.disposition() {
+            ErrorDisposition::RefreshDidAndRetry => {
+                self.resources.metrics.record_mac_retry();
+                true
+            }
+            ErrorDisposition::WriterEmpty | ErrorDisposition::WriterUnavailable => true,
+            _ => matches!(err, DaemonError::SpaceNotFound(_)),
+        };
+        moved && !std::mem::replace(&mut retry.refreshed, true)
+    }
+
     async fn resolve_writer_with_kem(
         &self,
         repo: &Did,
@@ -139,7 +171,6 @@ impl<S: SpaceStore> SpaceSyncer<S> {
     /// with a forced DID refresh on MAC failure and falling back to framed STAR
     /// recovery if history is unavailable or diverged.
     pub(crate) async fn sync_repo_inner(&self, repo: &Did) -> Result<(), DaemonError> {
-        let cred = self.ensure_credential().await?;
         let existing_head = self.store.repo_head(repo).await?;
         let since = existing_head.as_ref().and_then(|h| h.rev.as_ref());
         let base_lthash = existing_head
@@ -149,22 +180,16 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             .unwrap_or_default();
 
         let client = HttpRepoHost::new(&self.resources.safe_http);
-        let mut attempt = 0u8;
+        let mut retry = WriterRetry::default();
         let pages = loop {
-            let force = attempt > 0;
-            let (pds_url, kem_key) = self.resolve_writer_with_kem(repo, force).await?;
+            let cred = self.ensure_credential().await?;
+            let (pds_url, kem_key) = self.resolve_writer_with_kem(repo, retry.refreshed).await?;
             match client
                 .list_repo_ops(&pds_url, &self.config.space, repo, &kem_key, &cred, since)
                 .await
             {
                 Ok(p) => break p,
-                Err(err)
-                    if err.disposition() == ErrorDisposition::RefreshDidAndRetry
-                        && attempt == 0 =>
-                {
-                    self.resources.metrics.record_mac_retry();
-                    attempt += 1;
-                }
+                Err(err) if self.retry_writer(&mut retry, &cred, &err).await => {}
                 Err(err) if err.disposition() == ErrorDisposition::RecoverFullRepo => {
                     return self.recover_repo_inner(repo).await;
                 }
@@ -211,25 +236,18 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             .acquire()
             .await
             .map_err(|_| DaemonError::Store("recovery limiter closed".into()))?;
-        let cred = self.ensure_credential().await?;
         let client = HttpRepoHost::new(&self.resources.safe_http);
 
-        let mut attempt = 0u8;
+        let mut retry = WriterRetry::default();
         let validated = loop {
-            let force = attempt > 0;
-            let (pds_url, kem_key) = self.resolve_writer_with_kem(repo, force).await?;
+            let cred = self.ensure_credential().await?;
+            let (pds_url, kem_key) = self.resolve_writer_with_kem(repo, retry.refreshed).await?;
             match client
                 .get_repo(&pds_url, &self.config.space, repo, &kem_key, &cred)
                 .await
             {
                 Ok(v) => break v,
-                Err(err)
-                    if err.disposition() == ErrorDisposition::RefreshDidAndRetry
-                        && attempt == 0 =>
-                {
-                    self.resources.metrics.record_mac_retry();
-                    attempt += 1;
-                }
+                Err(err) if self.retry_writer(&mut retry, &cred, &err).await => {}
                 Err(err) => {
                     self.resources.metrics.record_recovery(false);
                     self.resources.metrics.record_error(err.disposition());

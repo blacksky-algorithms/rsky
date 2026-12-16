@@ -24,12 +24,14 @@ pub trait SpaceStore: Send + Sync {
     async fn space_meta(&self) -> Result<SpaceMeta, DaemonError>;
     async fn save_space_meta(&self, meta: &SpaceMeta) -> Result<(), DaemonError>;
     async fn repo_head(&self, repo: &Did) -> Result<Option<RepoHead>, DaemonError>;
+    /// A delta that ends below the stored head changes nothing.
     async fn commit_repo_delta(
         &self,
         repo: &Did,
         delta: &VerifiedRepoDelta,
         new_head: &RepoHead,
     ) -> Result<(), DaemonError>;
+    /// A snapshot below the stored head fails with [`DaemonError::StaleSnapshot`].
     async fn replace_repo_snapshot(
         &self,
         repo: &Did,
@@ -40,6 +42,23 @@ pub trait SpaceStore: Send + Sync {
     async fn set_writer_status(&self, repo: &Did, status: WriterStatus) -> Result<(), DaemonError>;
     async fn list_repos(&self) -> Result<Vec<Did>, DaemonError>;
     async fn purge_space(&self) -> Result<(), DaemonError>;
+}
+
+/// What a store does with a verified change, given the head it already has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadOrder {
+    Apply,
+    Stale,
+}
+
+/// A change below the stored head was overtaken by a concurrent sync. One at
+/// the same revision still applies: it carries the writer's status.
+pub(crate) fn head_order(stored: Option<&Tid>, incoming: &Tid) -> HeadOrder {
+    if stored.is_some_and(|head| incoming < head) {
+        HeadOrder::Stale
+    } else {
+        HeadOrder::Apply
+    }
 }
 
 /// Thin decorator over any [`SpaceStore`] that fires a post-commit [`Notify`]

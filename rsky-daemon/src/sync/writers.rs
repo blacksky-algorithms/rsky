@@ -11,8 +11,6 @@ const OFFLINE_RESWEEP_HOURS: i64 = 72;
 
 impl<S: SpaceStore> SpaceSyncer<S> {
     pub(crate) async fn sweep_inner(&self) -> Result<SweepReport, DaemonError> {
-        let cred = self.ensure_credential().await?;
-
         let meta = self.store.space_meta().await?;
         let now = self.config.clock.now();
         let mut full_resweep = meta
@@ -32,27 +30,34 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             .resolve(&authority_did, false)
             .await?;
         let space_host = HttpSpaceHost::new(&self.resources.safe_http);
-        let entries = match space_host
-            .list_writers(
-                &authority_id.pds_url,
-                &self.config.space,
-                &cred,
-                cursor.clone(),
-            )
-            .await
-        {
-            Ok(entries) => entries,
-            Err(DaemonError::InvalidCursor(_)) if cursor.is_some() => {
-                full_resweep = true;
-                space_host
-                    .list_writers(&authority_id.pds_url, &self.config.space, &cred, None)
-                    .await?
+        let mut from = cursor;
+        let mut reauthorized = false;
+        let entries = loop {
+            let cred = self.ensure_credential().await?;
+            match space_host
+                .list_writers(
+                    &authority_id.pds_url,
+                    &self.config.space,
+                    &cred,
+                    from.clone(),
+                )
+                .await
+            {
+                Ok(entries) => break entries,
+                Err(DaemonError::InvalidCursor(_)) if from.is_some() => {
+                    full_resweep = true;
+                    from = None;
+                }
+                Err(DaemonError::CredentialRejected(_)) if !reauthorized => {
+                    self.discard_credential(&cred).await;
+                    reauthorized = true;
+                }
+                Err(DaemonError::SpaceDeleted) => {
+                    self.mark_deleted_and_purge().await?;
+                    return Err(DaemonError::SpaceDeleted);
+                }
+                Err(e) => return Err(e),
             }
-            Err(DaemonError::SpaceDeleted) => {
-                self.mark_deleted_and_purge().await?;
-                return Err(DaemonError::SpaceDeleted);
-            }
-            Err(e) => return Err(e),
         };
 
         let mut report = SweepReport {
