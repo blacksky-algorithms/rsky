@@ -1,7 +1,8 @@
 //! Member-list storage (spec §memberspace).
 //!
 //! A memberspace authorizes a user when their member-list entry has the
-//! corresponding `read` or `write` boolean set. Under `managedspace` the
+//! corresponding `read` or `write` boolean set, or when the policy opens that
+//! access to accounts the list leaves out. Under `managedspace` the
 //! decision moves to the managing app (see [`crate::managing_app`]) and this
 //! store is not consulted.
 
@@ -19,21 +20,17 @@ pub struct MemberAccess {
 }
 
 impl MemberAccess {
-    pub const NONE: Self = MemberAccess {
-        read: false,
-        write: false,
-    };
     pub const READ_WRITE: Self = MemberAccess {
         read: true,
         write: true,
     };
 }
 
-/// The member list's answer for one DID: their `read`/`write` booleans, both
-/// false for a non-member.
+/// The member list's answer for one DID: their `read`/`write` booleans, or
+/// `None` when they are not on it.
 #[async_trait]
 pub trait MembershipStore: Send + Sync {
-    async fn member_access(&self, did: &str) -> Result<MemberAccess>;
+    async fn member_access(&self, did: &str) -> Result<Option<MemberAccess>>;
 }
 
 /// In-memory membership set (tests, and a stand-in until the Postgres-backed
@@ -74,14 +71,8 @@ impl InMemoryMembership {
 
 #[async_trait]
 impl MembershipStore for InMemoryMembership {
-    async fn member_access(&self, did: &str) -> Result<MemberAccess> {
-        Ok(self
-            .members
-            .read()
-            .unwrap()
-            .get(did)
-            .copied()
-            .unwrap_or_default())
+    async fn member_access(&self, did: &str) -> Result<Option<MemberAccess>> {
+        Ok(self.members.read().unwrap().get(did).copied())
     }
 }
 
@@ -92,10 +83,7 @@ mod tests {
     #[tokio::test]
     async fn set_remove_membership() {
         let members = InMemoryMembership::default();
-        assert_eq!(
-            members.member_access("did:plc:user").await.unwrap(),
-            MemberAccess::NONE
-        );
+        assert_eq!(members.member_access("did:plc:user").await.unwrap(), None);
         members.set(
             "did:plc:user",
             MemberAccess {
@@ -105,15 +93,12 @@ mod tests {
         );
         assert_eq!(
             members.member_access("did:plc:user").await.unwrap(),
-            MemberAccess {
+            Some(MemberAccess {
                 read: true,
                 write: false
-            }
+            })
         );
         members.remove("did:plc:user");
-        assert_eq!(
-            members.member_access("did:plc:user").await.unwrap(),
-            MemberAccess::NONE
-        );
+        assert_eq!(members.member_access("did:plc:user").await.unwrap(), None);
     }
 }

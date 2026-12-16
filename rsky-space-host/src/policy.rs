@@ -68,10 +68,7 @@ impl Policy {
                 members,
                 ..
             } => {
-                if match access {
-                    Access::Read => *public_read,
-                    Access::Write => *public_write,
-                } {
+                if *public_read && access == Access::Read {
                     return Ok(true);
                 }
                 let Some(did) = user_did else {
@@ -79,8 +76,10 @@ impl Policy {
                 };
                 let member = members.member_access(did).await?;
                 Ok(match access {
-                    Access::Read => member.read,
-                    Access::Write => member.write,
+                    Access::Read => member.is_some_and(|member| member.read),
+                    // A listed member's own setting keeps them out of a space
+                    // that any other account may write to.
+                    Access::Write => member.map_or(*public_write, |member| member.write),
                 })
             }
             // The app is asked whether or not the request names a user: it
@@ -352,6 +351,47 @@ mod tests {
             .authorizes(SPACE, Some("did:plc:anyone"), Access::Write, None)
             .await
             .unwrap());
+
+        let policy = memberspace(false, true);
+        assert!(policy
+            .authorizes(SPACE, Some("did:plc:anyone"), Access::Write, None)
+            .await
+            .unwrap());
+        assert!(!policy
+            .authorizes(SPACE, Some("did:plc:anyone"), Access::Read, None)
+            .await
+            .unwrap());
+        assert!(!policy
+            .authorizes(SPACE, None, Access::Write, None)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_member_without_write_access_is_kept_out_of_a_space_open_to_writes() {
+        let listed = |read, write| MemberAccess { read, write };
+        let policy = Policy::Memberspace {
+            public_read: false,
+            public_write: true,
+            allowed_apps: None,
+            publish_policy: false,
+            publish_members: false,
+            members: Arc::new(InMemoryMembership::with_access([
+                ("did:plc:muted".to_string(), listed(true, false)),
+                ("did:plc:writer".to_string(), listed(true, true)),
+            ])),
+        };
+        for (did, may_write) in [
+            ("did:plc:muted", false),
+            ("did:plc:writer", true),
+            ("did:plc:anyone", true),
+        ] {
+            let authorized = policy
+                .authorizes(SPACE, Some(did), Access::Write, None)
+                .await
+                .unwrap();
+            assert_eq!(authorized, may_write, "{did}");
+        }
     }
 
     #[tokio::test]

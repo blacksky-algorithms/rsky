@@ -185,18 +185,13 @@ struct StoredMembership {
 
 #[async_trait]
 impl MembershipStore for StoredMembership {
-    async fn member_access(&self, did: &str) -> rsky_space_host::Result<MemberAccess> {
+    async fn member_access(&self, did: &str) -> rsky_space_host::Result<Option<MemberAccess>> {
         let access = self
             .store
             .member_access(&self.space_uri, did)
             .await
             .map_err(|error| HostError::Membership(error.to_string()))?;
-        Ok(
-            access.map_or(MemberAccess::NONE, |(read, write)| MemberAccess {
-                read,
-                write,
-            }),
-        )
+        Ok(access.map(|(read, write)| MemberAccess { read, write }))
     }
 }
 
