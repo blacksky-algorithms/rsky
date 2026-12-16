@@ -564,6 +564,18 @@ impl ActorStore {
         Ok(tokio::fs::try_exists(&location.db_location).await?)
     }
 
+    /// Whether `did`'s store is here and its account active. An account that
+    /// moves to another host leaves its store behind, deactivated.
+    pub async fn active_here(&self, did: &str) -> Result<bool> {
+        if !self.exists(did).await? {
+            return Ok(false);
+        }
+        match &self.account_manager {
+            Some(accounts) => accounts.is_account_activated(did).await,
+            None => Ok(true),
+        }
+    }
+
     pub async fn keypair(&self, did: &str) -> Result<Keypair> {
         let location = self.get_location(did)?;
         match load_key(&location.key_location).await? {

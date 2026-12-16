@@ -143,8 +143,8 @@ pub fn sign_with_keypair(keypair: &Keypair, input: &[u8]) -> Result<Vec<u8>, Str
     Ok(sig.serialize_compact().to_vec())
 }
 
-/// Resolve a DID's atproto signing key as a `did:key`. Accounts hosted here
-/// are answered from the local actor store; remote DIDs resolve through the
+/// Resolve a DID's atproto signing key as a `did:key`. Accounts active here
+/// are answered from the local actor store; other DIDs resolve through the
 /// id resolver's DID document, preferring the fragments in `key_ids` order.
 pub async fn resolve_signing_did_key(
     actor_store: &ActorStore,
@@ -152,7 +152,13 @@ pub async fn resolve_signing_did_key(
     did: &str,
     key_ids: &[&str],
 ) -> Result<String> {
-    resolve_signing_did_key_cached(actor_store, id_resolver, did, key_ids, false).await
+    let resolve =
+        |refresh| resolve_signing_did_key_cached(actor_store, id_resolver, did, key_ids, refresh);
+    match resolve(false).await {
+        // The document may have been read before the key was in it.
+        Err(error) if error.is::<NoSigningKey>() => resolve(true).await,
+        resolved => resolved,
+    }
 }
 
 /// The key `did` signs with, optionally ignoring the cached DID document.
@@ -168,7 +174,7 @@ async fn resolve_signing_did_key_cached(
     key_ids: &[&str],
     force_refresh: bool,
 ) -> Result<String> {
-    if actor_store.exists(did).await.unwrap_or(false) {
+    if actor_store.active_here(did).await.unwrap_or(false) {
         let keypair = actor_store.keypair(did).await?;
         return Ok(encode_did_key(&keypair.public_key()));
     }

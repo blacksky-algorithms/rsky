@@ -5897,6 +5897,10 @@ async fn space_sync_names_a_taken_down_or_deactivated_account() {
     let (status, body) = get_json(&s.client, &get_record, &credential).await;
     assert_eq!(status, Status::Ok, "{body}");
 
+    // The credentials of an account that is not active are checked with the
+    // key its document names, which is still this host's.
+    let signing_key = actor_keypair(&s.client, AUTHOR_DID).await.public_key();
+    common::set_signing_key_of(AUTHOR_DID, encode_did_key(&signing_key));
     account_manager
         .deactivate_account(AUTHOR_DID, None)
         .await

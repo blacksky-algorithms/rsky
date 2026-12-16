@@ -21,14 +21,17 @@
 
 mod common;
 
-use common::{get_client_in, set_published_signing_key};
+use common::{create_active_account, get_client_in, set_published_signing_key};
 use rocket::http::{Header, Status};
 use rocket::local::asynchronous::Client;
 use rsky_crypto::utils::encode_did_key;
+use rsky_pds::account_manager::AccountManager;
+use rsky_pds::actor_store::ActorStore;
 use rsky_space::credential::{encode, Confirmation, JwtHeader, SpaceClaims, CREDENTIAL_TYP};
 use secp256k1::{Keypair, Secp256k1, SecretKey};
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Mutex;
 
 /// A space on an authority this host does not hold.
 const AUTHORITY: &str = "did:plc:credentialrotation7777";
@@ -56,6 +59,9 @@ fn key_after() -> Keypair {
     let secp = Secp256k1::new();
     Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[0x6bu8; 32]).unwrap())
 }
+
+/// The tests here publish one key after another in the one mock directory.
+static DIRECTORY: Mutex<()> = Mutex::const_new(());
 
 /// What the mock directory publishes as the authority's `#atproto` method.
 /// Calling it again is the rotation.
@@ -135,8 +141,34 @@ fn refused_on_auth(status: Status, body: &Value) -> bool {
         || body["error"].as_str() == Some("InvalidToken")
 }
 
+/// An account that moves to another host leaves its store behind,
+/// deactivated, with the key it signed with here. Its credentials are its new
+/// host's from then on, signed with the key its document names.
+#[tokio::test]
+async fn a_credential_of_an_account_that_moved_away_is_checked_with_its_new_key() {
+    let _directory = DIRECTORY.lock().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let client = get_client_in(dir.path()).await;
+    create_active_account(&client, AUTHORITY, "moved").await;
+    let reader = p256::ecdsa::SigningKey::from_slice(&[0x52; 32]).expect("a reader key");
+    let stores = client.rocket().state::<ActorStore>().unwrap();
+    let kept_here = stores.keypair(AUTHORITY).await.unwrap();
+    publish(&key_after());
+
+    let (status, body) = present(&client, &credential_for(&kept_here, &reader), &reader).await;
+    assert!(!refused_on_auth(status, &body), "{status} {body}");
+
+    let accounts = client.rocket().state::<AccountManager>().unwrap();
+    accounts.deactivate_account(AUTHORITY, None).await.unwrap();
+    let (status, body) = present(&client, &credential_for(&key_after(), &reader), &reader).await;
+    assert!(!refused_on_auth(status, &body), "{status} {body}");
+    let (status, body) = present(&client, &credential_for(&kept_here, &reader), &reader).await;
+    assert!(refused_on_auth(status, &body), "{status} {body}");
+}
+
 #[tokio::test]
 async fn a_credential_signed_with_a_rotated_authority_key_is_accepted() {
+    let _directory = DIRECTORY.lock().await;
     let dir = tempfile::tempdir().expect("temp dir");
     let client = get_client_in(dir.path()).await;
     let reader = p256::ecdsa::SigningKey::from_slice(&[0x52; 32]).expect("a reader key");

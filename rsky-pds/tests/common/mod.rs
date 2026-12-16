@@ -24,6 +24,17 @@ pub fn set_published_signing_key(signing_key: Option<String>) {
     *PUBLISHED_SIGNING_KEY.lock().unwrap() = signing_key;
 }
 
+/// The `#atproto` verification method of one did's document, when a test sets
+/// one; otherwise it is [`PUBLISHED_SIGNING_KEY`]'s.
+static SIGNING_KEYS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+#[allow(dead_code)] // only the space test binary drives this
+pub fn set_signing_key_of(did: &str, signing_key: String) {
+    let mut keys = SIGNING_KEYS.lock().unwrap();
+    keys.retain(|(d, _)| d != did);
+    keys.push((did.to_string(), signing_key));
+}
+
 /// The `atproto_kem` verification method the mock directory serves from
 /// `/{did}/data`, when a test sets one.
 static PUBLISHED_KEM_KEY: Mutex<Option<String>> = Mutex::new(None);
@@ -134,9 +145,14 @@ fn start_mock_plc_directory() -> u16 {
                 // The published key, when set, is also the document's
                 // `#atproto` verification method so service tokens the
                 // account signs verify against it.
-                let verification_methods = PUBLISHED_SIGNING_KEY
+                let own_key = SIGNING_KEYS
                     .lock()
                     .unwrap()
+                    .iter()
+                    .find(|(d, _)| *d == did)
+                    .map(|(_, key)| key.clone());
+                let verification_methods = own_key
+                    .or_else(|| PUBLISHED_SIGNING_KEY.lock().unwrap().clone())
                     .as_deref()
                     .and_then(|key| key.strip_prefix("did:key:"))
                     .map(|multibase| {
