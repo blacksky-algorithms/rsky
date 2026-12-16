@@ -2,6 +2,7 @@
 
 use crate::auth::{NoopAuthProvider, SyncAssertions, SyncAuthProvider};
 use crate::error::DaemonError;
+use crate::host::bff::{non_empty_secret, BffClient, BffDelegated};
 use crate::host::Host;
 use crate::types::SecretString;
 use async_trait::async_trait;
@@ -42,7 +43,9 @@ async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, Dae
     response.error_for_status().map_err(failed)
 }
 
-async fn json_of<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T, DaemonError> {
+pub(crate) async fn json_of<T: DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+) -> Result<T, DaemonError> {
     send(request).await?.json().await.map_err(failed)
 }
 
@@ -123,11 +126,13 @@ impl Host {
 
     /// What authorizes this syncer for the space bound at `generation`.
     pub(crate) fn auth_provider(&self, generation: i64) -> Arc<dyn SyncAuthProvider> {
-        let bff = self.config.bff_url.as_ref().map(|url| BffClient {
-            http: self.http.clone(),
-            url: url.trim_end_matches('/').to_string(),
-            token: SecretString::new(&self.config.bff_token),
-            profile: self.config.bff_profile.clone(),
+        let bff = self.config.bff_url.as_deref().map(|url| {
+            BffClient::new(
+                self.http.clone(),
+                url,
+                &self.config.bff_token,
+                self.config.bff_profile.clone(),
+            )
         });
         match (&self.config.auth_url, bff) {
             (Some(url), bff) if generation > 0 => Arc::new(Delegated {
@@ -146,104 +151,6 @@ impl Host {
             }),
             _ => Arc::new(NoopAuthProvider),
         }
-    }
-}
-
-/// Calls a BFF's internal attestation and delegation endpoints.
-struct BffClient {
-    http: reqwest::Client,
-    url: String,
-    token: SecretString,
-    profile: Option<String>,
-}
-
-impl BffClient {
-    async fn client_attestation(&self, authority_aud: &str) -> Result<SecretString, DaemonError> {
-        #[derive(Deserialize)]
-        struct Response {
-            attestation: String,
-        }
-        let mut body = json!({ "aud": authority_aud });
-        if let Some(profile) = &self.profile {
-            body["profile"] = json!(profile);
-        }
-        let response: Response = json_of(
-            self.http
-                .post(format!("{}/internal/client-attestation", self.url))
-                .bearer_auth(self.token.as_str())
-                .json(&body),
-        )
-        .await
-        .map_err(|error| DaemonError::AuthProvider(error.to_string()))?;
-        non_empty_secret(response.attestation, "client attestation")
-    }
-
-    async fn delegation_token(
-        &self,
-        subject_did: &str,
-        space_ref: &str,
-    ) -> Result<SecretString, DaemonError> {
-        #[derive(Deserialize)]
-        struct Response {
-            token: String,
-        }
-        let managed = json_of::<Response>(
-            self.http
-                .get(format!(
-                    "{}/internal/xrpc/com.atproto.space.getDelegationToken",
-                    self.url
-                ))
-                .query(&[("space", space_ref)])
-                .bearer_auth(self.token.as_str())
-                .header("X-BFF-DID", subject_did),
-        )
-        .await;
-        let response = match managed {
-            Ok(response) => response,
-            Err(DaemonError::UpstreamHttp { status: 404, .. }) => json_of::<Response>(
-                self.http
-                    .post(format!("{}/internal/space/delegation-token", self.url))
-                    .bearer_auth(self.token.as_str())
-                    .json(&json!({ "did": subject_did, "space": space_ref })),
-            )
-            .await
-            .map_err(|error| DaemonError::AuthProvider(error.to_string()))?,
-            Err(error) => return Err(DaemonError::AuthProvider(error.to_string())),
-        };
-        non_empty_secret(response.token, "delegation token")
-    }
-}
-
-fn non_empty_secret(value: String, label: &str) -> Result<SecretString, DaemonError> {
-    if value.trim().is_empty() {
-        return Err(DaemonError::AuthProvider(format!("empty {label}")));
-    }
-    Ok(SecretString::new(value))
-}
-
-/// Asks a BFF for both a client attestation and a space delegation token.
-struct BffDelegated {
-    bff: BffClient,
-    subject_did: Option<String>,
-}
-
-#[async_trait]
-impl SyncAuthProvider for BffDelegated {
-    async fn auth_assertions(
-        &self,
-        space: &SpaceId,
-        authority_aud: &str,
-    ) -> Result<SyncAssertions, DaemonError> {
-        let subject_did = self.subject_did.as_deref().unwrap_or(&space.authority);
-        let delegation_token = self
-            .bff
-            .delegation_token(subject_did, &space.space_ref())
-            .await?;
-        let client_attestation = self.bff.client_attestation(authority_aud).await?;
-        Ok(SyncAssertions {
-            delegation_token: Some(delegation_token),
-            client_attestation: Some(client_attestation),
-        })
     }
 }
 

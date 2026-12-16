@@ -1,6 +1,7 @@
 //! A service that syncs many spaces and tells other services what changed.
 
 pub mod acorn;
+pub mod bff;
 pub mod config;
 pub mod db;
 pub mod deliver;
