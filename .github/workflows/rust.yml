@@ -106,7 +106,9 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ${{ matrix.package }}
+          # The key leaves out the build profile, and a full match is never saved
+          # again, so a change of profile needs a new name here.
+          shared-key: ${{ matrix.package }}-test
           # build-and-test saves this cache; one saved here holds no build.
           save-if: false
       - name: Run cargo check for ${{ matrix.package }}
@@ -139,7 +141,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ${{ matrix.package }}
+          shared-key: ${{ matrix.package }}-test
       # rsky-pds links over fifty test programs, which takes most of an hour
       # in release. Its release build is the image build's.
       - name: Run cargo build for ${{ matrix.package }}
@@ -232,8 +234,8 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          # Its own key: build-and-test (rsky-pds) builds in release and runs
-          # beside this, and two jobs writing one key contend.
+          # Its own key: build-and-test (rsky-pds) runs beside this, and two
+          # jobs writing one key contend.
           shared-key: space-interop
       # A step of its own so that ghcr.io being unreachable reads as what it
       # is, rather than as the space tests failing. The image is linux/amd64
@@ -241,10 +243,8 @@ jobs:
       # `--platform linux/amd64` and emulation.
       - name: Pull the reference PDS image
         run: docker pull "$TS_PDS_IMAGE"
-      # Debug, not --release as build-and-test uses: nothing here is
-      # performance-sensitive, and the release build is the slow half of that
-      # job. Without TS_PDS_IMAGE the test skips, so the pull above is what
-      # makes it run.
+      # Without TS_PDS_IMAGE the test skips, so the pull above is what makes it
+      # run.
       - name: Run the space interop test
         run: cargo test -p rsky-pds --test space_interop_tests
       # The other direction: the reference's own client reading a space this
