@@ -1256,7 +1256,8 @@ async fn clearing_a_repo_with_no_records_changes_nothing() {
 }
 
 /// A repo's revisions only go up, even when its last one is ahead of this
-/// host's clock: syncers ignore a revision that does not.
+/// host's clock: syncers ignore a revision that does not. Its operation log
+/// starts over, and does not pass for the history before it.
 #[tokio::test]
 async fn clearing_and_importing_advance_past_the_current_revision() {
     let (_dir, store) = store().await;
@@ -1268,13 +1269,10 @@ async fn clearing_and_importing_advance_past_the_current_revision() {
         .unwrap()
         .as_micros() as usize
         + 3_600_000_000;
-    let mut current = TID::from_time(ahead, 0).to_string();
-    let created = vec![create("a", "one")];
-    store
-        .apply_writes(&space, created, vec![], window)
-        .await
-        .unwrap();
-    let (ahead_uri, ahead_rev) = (uri.clone(), current.clone());
+    let ahead = TID::from_time(ahead, 0).to_string();
+    let write = |rkey| store.apply_writes(&space, vec![create(rkey, "one")], vec![], window);
+    write("first").await.unwrap();
+    let (ahead_uri, ahead_rev) = (uri.clone(), ahead.clone());
     store
         .db
         .run(move |conn| {
@@ -1295,6 +1293,8 @@ async fn clearing_and_importing_advance_past_the_current_revision() {
         blob_cids: vec![],
     };
     for imports in [false, true] {
+        let written = write("a").await.unwrap().rev;
+        assert!(written > ahead, "{written} after {ahead}");
         let commit = if imports {
             let records = vec![imported()];
             store
@@ -1304,10 +1304,13 @@ async fn clearing_and_importing_advance_past_the_current_revision() {
         } else {
             store.clear_repo(&space, &[]).await.unwrap().unwrap()
         };
-        assert!(commit.rev > current, "{} after {current}", commit.rev);
-        current = commit.rev;
-        let state = store.live_repo_state(&uri).await.unwrap();
-        assert_eq!(state.rev, current);
+        assert!(commit.rev > written, "{} after {written}", commit.rev);
+        let page = store.list_repo_ops(&uri, None, None, 10).await.unwrap();
+        assert!(page.ops.is_empty(), "{:?}", page.ops);
+        assert_eq!(page.repo.rev, commit.rev);
+        assert!(page.repo.has_history_since(Some(&commit.rev)));
+        assert!(!page.repo.has_history_since(Some(&written)));
+        assert!(!page.repo.has_history_since(None));
     }
 }
 

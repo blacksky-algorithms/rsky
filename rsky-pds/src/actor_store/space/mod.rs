@@ -2180,8 +2180,8 @@ fn put_repo_state_in(
     Ok(())
 }
 
-/// Advances a repo to the revision after its current one with an empty
-/// operation log, and answers that revision.
+/// Advances a repo to the revision after its current one with an operation log
+/// that starts there, and answers that revision.
 fn restart_repo_in(
     tx: &Transaction,
     space: &SpaceId,
@@ -2193,7 +2193,7 @@ fn restart_repo_in(
     let rev = TID::next_str(current.map(|repo| repo.rev))?;
     put_repo_state_in(tx, space, &rev, lthash, now)?;
     tx.execute(
-        "UPDATE space_repo SET oplog_floor_rev = NULL WHERE space_uri = ?1",
+        "UPDATE space_repo SET oplog_floor_rev = rev WHERE space_uri = ?1",
         [&space_uri],
     )?;
     tx.execute("DELETE FROM space_oplog WHERE space_uri = ?1", [&space_uri])?;
