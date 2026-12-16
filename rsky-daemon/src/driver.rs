@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Backoff and parking policy for [`FailureState`].
 ///
-/// Defaults match the production invariant: 30s → 900s exponential backoff for
+/// Defaults: 30s → 900s exponential backoff for
 /// transient failures, park after 3 consecutive permanent failures, reprobe
 /// hourly (3600s), and auto-unpark on recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -13,7 +13,7 @@ const OFFLINE_RESWEEP_HOURS: i64 = 72;
 /// Statelessly verify a `com.atproto.space.confirmRegistration` request against
 /// the expected space and [`NotifyToken`], echoing the challenge on success.
 ///
-/// Multi-replica hosts (e.g., `acorn-syncer`) can call this directly from any
+/// Multi-replica hosts can call this directly from any
 /// replica without instantiating a [`SpaceSyncer`].
 pub fn confirm_registration(
     expected_space: &SpaceId,
