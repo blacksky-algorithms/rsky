@@ -8697,3 +8697,198 @@ async fn an_empty_space_says_repo_not_found_not_space_not_found() {
         "getSpace did not answer for an existing but empty space: {body}"
     );
 }
+
+/// A write naming a blob that was never uploaded is refused, and leaves no
+/// record behind. The repo already holds a record here, so the refusal cannot
+/// be read off a repo that was never created: that weaker case is covered in
+/// [`blob_upload_and_space_get_blob`], and it passed while this one did not.
+///
+/// Comail's mail delivery rests on this. An error has to mean the batch did
+/// not commit, or an SMTP retry meets a half-written mailbox. Their August
+/// 2026 certification of rsky recorded it as the one failing check --
+/// "rejected missing-blob write left a durable record" -- in
+/// `providers/rsky-certification.json` of `comail-atproto/space-host`, and
+/// carried a patch of their own to reorder the write.
+#[tokio::test]
+async fn a_refused_missing_blob_write_leaves_no_record_among_a_repo_s_records() {
+    let s = setup().await;
+
+    // The repo exists and holds a record, so what follows is answered by the
+    // repo rather than by its absence.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({
+            "space": s.space,
+            "repo": AUTHOR_DID,
+            "collection": COLLECTION,
+            "rkey": "3kalreadyhere",
+            "record": {"text": "already here"}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let unknown = "bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy";
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({
+            "space": s.space,
+            "repo": AUTHOR_DID,
+            "collection": COLLECTION,
+            "rkey": "3kmissingblob",
+            "record": {
+                "text": "missing blob",
+                "embed": {"$type": "blob", "ref": {"$link": unknown}, "mimeType": "image/png", "size": 8}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "BlobNotFound", "{body}");
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kmissingblob",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "the refused record stayed readable: {body}"
+    );
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}&collection={COLLECTION}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let rkeys: Vec<&str> = body["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["rkey"].as_str().unwrap())
+        .collect();
+    assert_eq!(rkeys, ["3kalreadyhere"], "the refused record was listed: {body}");
+}
+
+/// Comail keeps a mailbox in a space on the account's own PDS: an RFC 5322
+/// message as a blob, and three collections of records that name it, written
+/// in one batch. This is their round-trip, from the integration test their
+/// `patches/rsky-atomic-referenced-blobs.patch` adds, including the denial
+/// another account meets when it knows the exact CID.
+#[tokio::test]
+async fn comail_mailbox_space_round_trips_authority_records() {
+    use sha2::Digest as _;
+
+    let s = setup().await;
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.simplespace.createSpace",
+        &s.author_token,
+        json!({"type": "email.atmos.mailbox", "skey": "primary"}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let mailbox = body["uri"].as_str().unwrap().to_string();
+    assert_eq!(
+        mailbox,
+        format!("at://{AUTHOR_DID}/space/email.atmos.mailbox/primary")
+    );
+
+    let raw = b"Message-ID: <rsky-mailbox@example.test>\r\nSubject: isolated proof\r\n\r\nprivate body\r\n";
+    let response = s
+        .client
+        .post("/xrpc/com.atproto.repo.uploadBlob")
+        .header(ContentType::new("message", "rfc822"))
+        .header(bearer(&s.author_token))
+        .body(raw.as_slice())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let upload: Value = response.into_json().await.unwrap();
+    let blob = upload["blob"].clone();
+    let blob_cid = blob["ref"]["$link"].as_str().unwrap().to_string();
+    let sha256 = hex::encode(sha2::Sha256::digest(raw));
+    let rkey = format!("sha256-{sha256}");
+    let folder_rkey = "folder-inbox";
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.applyWrites",
+        &s.author_token,
+        json!({
+            "space": mailbox,
+            "repo": AUTHOR_DID,
+            "validate": false,
+            "writes": [
+                {"action": "create", "collection": "email.atmos.folder", "rkey": folder_rkey,
+                 "value": {"$type": "email.atmos.folder", "name": "INBOX", "role": "inbox",
+                           "uidValidity": 1, "revision": 1, "updatedAt": "1970-01-01T00:00:00Z"}},
+                {"action": "create", "collection": "email.atmos.message", "rkey": rkey,
+                 "value": {"$type": "email.atmos.message", "raw": blob, "sha256": sha256,
+                           "size": raw.len(), "deliveryFingerprint": rkey, "initialMailbox": "INBOX"}},
+                {"action": "create", "collection": "email.atmos.messageState", "rkey": rkey,
+                 "value": {"$type": "email.atmos.messageState", "message": rkey,
+                           "mailboxIds": [folder_rkey], "keywords": ["$seen"],
+                           "revision": 1, "updatedAt": "1970-01-01T00:00:00Z"}}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["results"].as_array().unwrap().len(), 3, "{body}");
+
+    for collection in [
+        "email.atmos.folder",
+        "email.atmos.message",
+        "email.atmos.messageState",
+    ] {
+        let (status, body) = get_json(
+            &s.client,
+            &format!(
+                "/xrpc/com.atproto.space.listRecords?space={mailbox}&repo={AUTHOR_DID}&collection={collection}"
+            ),
+            &s.author_token,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(body["records"].as_array().unwrap().len(), 1, "{body}");
+    }
+
+    let response = s
+        .client
+        .get(format!(
+            "/xrpc/com.atproto.space.getBlob?space={mailbox}&repo={AUTHOR_DID}&cid={blob_cid}"
+        ))
+        .header(bearer(&s.author_token))
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    assert_eq!(response.into_bytes().await.unwrap(), raw.as_slice());
+
+    // Another account holds a session of its own and the exact CID, and still
+    // cannot read the mailbox.
+    let response = s
+        .client
+        .get(format!(
+            "/xrpc/com.atproto.space.getBlob?space={mailbox}&repo={AUTHOR_DID}&cid={blob_cid}"
+        ))
+        .header(bearer(&s.member_token))
+        .dispatch()
+        .await;
+    assert_ne!(response.status(), Status::Ok);
+}
