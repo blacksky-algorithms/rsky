@@ -1084,6 +1084,39 @@ async fn a_deletion_is_told_to_every_syncer_however_long_it_takes() {
     );
 }
 
+/// A space made again is another one: a syncer that has registered for it is
+/// no longer told that the first was deleted, and any other still is.
+#[tokio::test]
+async fn a_syncer_of_the_space_made_anew_is_not_told_of_the_deletion() {
+    let (_dir, client, token) = pds().await;
+    let hosted = Hosted::open(&client, token, "madeanew").await;
+    let (returning, gone) = (Host::answering(500).await, Host::answering(500).await);
+    for syncer in [&returning, &gone] {
+        hosted.register(&syncer.server.uri(), "old", ACTIVE).await;
+    }
+    hosted.delete().await;
+    assert_eq!(hosted.waiting().await, 2);
+
+    let skey = hosted.space.rsplit('/').next().unwrap();
+    let body = json!({"spaceType": SPACE_TYPE, "skey": skey, "policy": {"$type": "com.atproto.memberspace.policy"}});
+    post(
+        &client,
+        "com.atproto.space.createSpace",
+        &hosted.session,
+        body,
+    )
+    .await;
+    hosted
+        .register(&returning.server.uri(), "new", ACTIVE)
+        .await;
+    returning.answers.set(200);
+    gone.answers.set(200);
+    hosted.after(1).await;
+    assert_eq!(hosted.waiting().await, 0);
+    assert_eq!(updates(&returning, 200), vec![]);
+    assert_eq!(updates(&gone, 200), vec![told("old", "spaceDeleted")]);
+}
+
 /// "Registrations lapse but are not dropped, so syncers are prompted to
 /// reauthorize on the first update after the spaces resume" (§Deactivation &
 /// deletion): a suspended authority's notices wait, however long it takes.

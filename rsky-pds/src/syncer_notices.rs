@@ -383,21 +383,17 @@ impl SyncerNotices {
                 _ => Standing::Held,
             });
         }
-        let Notice::Expired { lapsed_at, .. } = &kept.notice else {
-            return Ok(Standing::Owed);
-        };
         let store = self.stores.read_space(authority).await?;
-        let registrations = store.sync_registrations(&kept.space.uri()).await?;
-        let unrenewed = registrations.iter().any(|registration| {
-            registration.endpoint == kept.endpoint
-                && registration.token == kept.token
-                && registration.expires_at == *lapsed_at
-        });
-        Ok(if unrenewed {
-            Standing::Owed
-        } else {
-            Standing::Moot
-        })
+        let mut registrations = store.sync_registrations(&kept.space.uri()).await?;
+        registrations.retain(|registration| registration.endpoint == kept.endpoint);
+        let owed = match &kept.notice {
+            Notice::Expired { lapsed_at, .. } => registrations.iter().any(|registration| {
+                registration.token == kept.token && registration.expires_at == *lapsed_at
+            }),
+            // One that has registered since is syncing the space made anew.
+            Notice::Deleted => registrations.is_empty(),
+        };
+        Ok(if owed { Standing::Owed } else { Standing::Moot })
     }
 
     async fn send(&self, kept: &KeptNotice, now: DateTime<Utc>) -> Result<(), Undelivered> {
