@@ -66,13 +66,11 @@ pub async fn memberspace_put_member(
     )
     .await?;
     if !write {
-        crate::apis::com::atproto::space::space_update::remove_writer_and_notify(
-            &reader.space,
-            &space_id,
-            &member,
-        )
-        .await
-        .map_err(space_def_error)?;
+        write_notices
+            .syncers
+            .remove_writer(&reader.space, &space_id, &member)
+            .await
+            .map_err(space_def_error)?;
     }
     index_membership(actor_store, blobstore_factory, &space_id, &member, true).await;
     Ok(())

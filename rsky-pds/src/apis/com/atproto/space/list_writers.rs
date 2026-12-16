@@ -5,11 +5,9 @@ use crate::apis::com::atproto::space::host::{local_space_def, require_authority_
 use crate::apis::com::atproto::space::{parse_space_uri, space_error};
 use crate::apis::ApiError;
 use crate::space_auth::SpaceCredentialAuth;
-use base64::engine::general_purpose::STANDARD_NO_PAD;
-use base64::Engine;
 use rocket::serde::json::Json;
 use rocket::State;
-use serde_json::{json, Value};
+use rsky_lexicon::com::atproto::space::{ListWritersOutput, WriterEntry};
 
 /// The writer set (0016 beta, proposal §The sync boundary): each repo's
 /// latest update after space revision `cursor`, oldest first, as a
@@ -31,7 +29,7 @@ pub async fn space_list_writers(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     account_manager: AccountManager,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<ListWritersOutput>, ApiError> {
     let space_id = parse_space_uri(&space)?;
     if auth.space_uri != space_id.uri() {
         return Err(ApiError::InvalidToken("Token is invalid".to_string()));
@@ -46,35 +44,26 @@ pub async fn space_list_writers(
     let cursor = (rows.len() == limit)
         .then(|| rows.last().map(|row| row.writer.space_rev.clone()))
         .flatten();
-    let repos: Vec<Value> = rows
+    let repos = rows
         .into_iter()
         .map(|row| {
             let writer = row.writer;
             if row.removed {
-                json!({
-                    "$type": "com.atproto.space.defs#repoRemoved",
-                    "repo": writer.did,
-                    "spaceRev": writer.space_rev,
-                })
-            } else {
-                let data = writer
+                return WriterEntry::RepoRemoved {
+                    repo: writer.did,
+                    space_rev: writer.space_rev,
+                };
+            }
+            WriterEntry::RepoWrite {
+                repo: writer.did,
+                repo_rev: writer.rev,
+                data: writer
                     .hash
-                    .as_deref()
                     .and_then(|hash| hex::decode(hash).ok())
-                    .unwrap_or_else(|| vec![0u8; 32]);
-                json!({
-                    "$type": "com.atproto.space.defs#repoWrite",
-                    "repo": writer.did,
-                    "repoRev": writer.rev,
-                    "data": {"$bytes": STANDARD_NO_PAD.encode(data)},
-                    "spaceRev": writer.space_rev,
-                })
+                    .unwrap_or_else(|| vec![0u8; 32]),
+                space_rev: writer.space_rev,
             }
         })
         .collect();
-    let mut output = json!({ "repos": repos });
-    if let Some(cursor) = cursor {
-        output["cursor"] = json!(cursor);
-    }
-    Ok(Json(output))
+    Ok(Json(ListWritersOutput { cursor, repos }))
 }

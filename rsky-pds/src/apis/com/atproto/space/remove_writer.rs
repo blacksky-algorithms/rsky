@@ -5,6 +5,7 @@ use crate::apis::com::atproto::space::{parse_space_uri, require_manage, space_de
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
 use crate::space_scope::ManageOp;
+use crate::write_notices::WriteNotices;
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::RemoveWriterInput;
@@ -24,6 +25,7 @@ pub async fn space_remove_writer(
     auth: AccessSpace,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
+    write_notices: &State<WriteNotices>,
 ) -> Result<(), ApiError> {
     let RemoveWriterInput { space, did: writer } = body.into_inner();
     let space_id = parse_space_uri(&space)?;
@@ -39,12 +41,10 @@ pub async fn space_remove_writer(
         .live_space_def(&space_id.uri())
         .await
         .map_err(space_def_error)?;
-    crate::apis::com::atproto::space::space_update::remove_writer_and_notify(
-        &reader.space,
-        &space_id,
-        &writer,
-    )
-    .await
-    .map_err(space_def_error)?;
+    write_notices
+        .syncers
+        .remove_writer(&reader.space, &space_id, &writer)
+        .await
+        .map_err(space_def_error)?;
     Ok(())
 }

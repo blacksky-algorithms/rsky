@@ -39,7 +39,6 @@ pub mod logging;
 pub mod mailer;
 pub mod metrics;
 pub mod models;
-pub mod notice_outbox;
 pub mod oauth;
 pub mod oauth_scope;
 pub mod outbound;
@@ -58,6 +57,7 @@ pub mod space_mac;
 pub mod space_scope;
 pub mod spaces_migration;
 pub mod spool;
+pub mod syncer_notices;
 pub mod telemetry;
 pub mod ui;
 pub mod well_known;
@@ -585,7 +585,6 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .expect("Failed to open lifecycle database");
 
     let background_queue = BackgroundQueue::default();
-    let notice_outbox = notice_outbox::NoticeOutbox::new(account_db.clone());
     let account_manager = AccountManager::new(account_db);
     let branding = ui::branding::Branding::from_env(&cfg.service.hostname)
         .expect("the branding environment must parse");
@@ -731,17 +730,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .with_admission(admission.clone())
         .with_account_manager(account_manager.clone())
         .with_lock_dir(lock_dir)
-        .with_read_only(read_only)
-        .with_notice_outbox(notice_outbox.clone());
-    // The outbox needs the stores to drop a registration whose expiry notice
-    // it gave up on, and the stores hold the outbox, so it is handed them
-    // here rather than at its construction — without an outbox of their own,
-    // so the two do not keep each other alive. The delivery passes start
-    // after this, so none runs without them.
-    notice_outbox.attach_stores(actor_store.clone().without_notice_outbox());
-    if !read_only {
-        notice_outbox::spawn_passes(notice_outbox.clone(), notice_outbox::PASS_INTERVAL);
-    }
+        .with_read_only(read_only);
     let write_notices = write_notices::WriteNotices::new(
         account_manager.clone(),
         actor_store.clone(),
@@ -750,7 +739,10 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         cfg.service.public_url.clone(),
     );
     if !read_only {
-        write_notices::spawn_passes(write_notices.clone(), write_notices::PASS_INTERVAL);
+        write_notices::spawn_passes(
+            write_notices.clone(),
+            apis::com::atproto::space::delivery::PASS_INTERVAL,
+        );
     }
     let shared_oauth_provider = oauth::SharedOAuthProvider::new(
         account_manager::oauth_store::PdsOAuthStore::new(
@@ -1012,7 +1004,6 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .manage(local_viewer)
         .manage(app_view_agent)
         .manage(account_manager)
-        .manage(notice_outbox)
         .manage(write_notices)
         .manage(shared_oauth_provider)
         .manage(ui_state)

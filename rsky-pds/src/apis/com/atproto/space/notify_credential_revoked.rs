@@ -139,7 +139,7 @@ async fn accept_revocation(
             .space
             .drop_sync_registrations_for(&space_id.uri(), credentials)
             .await
-            .inspect_err(crate::apis::com::atproto::space::space_update::warn_store_fault);
+            .inspect_err(crate::syncer_notices::warn_store_fault);
     }
     Ok(())
 }

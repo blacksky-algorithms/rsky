@@ -1,13 +1,13 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::repo_not_found;
-use crate::apis::com::atproto::space::space_update::{notify_registered_syncers, SpaceUpdate};
 use crate::apis::com::atproto::space::{
     parse_space_uri, queue_space_deleted_notifications, require_manage, space_def_error,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
 use crate::space_scope::ManageOp;
+use crate::write_notices::WriteNotices;
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::DeleteSpaceInput;
@@ -28,6 +28,7 @@ pub async fn space_delete_space(
     auth: AccessSpace,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
+    write_notices: &State<WriteNotices>,
 ) -> Result<(), ApiError> {
     let DeleteSpaceInput { space } = body.into_inner();
     let space_id = parse_space_uri(&space)?;
@@ -58,7 +59,10 @@ pub async fn space_delete_space(
     if existing.deleted {
         // A delete that stopped before every syncer's notice was kept left
         // the registrations still owed one.
-        notify_registered_syncers(&own_space, &space_id, SpaceUpdate::SpaceDeleted).await;
+        write_notices
+            .syncers
+            .tell_deleted(&own_space, &space_id)
+            .await;
         return Ok(());
     }
     // Everything that can fail is read before anything is deleted, and the
@@ -81,7 +85,10 @@ pub async fn space_delete_space(
     // The transactor holds the account's write lock.
     drop(transactor);
     // Every syncer registered through authorizeSpaceSync, lapsed or not.
-    notify_registered_syncers(&own_space, &space_id, SpaceUpdate::SpaceDeleted).await;
+    write_notices
+        .syncers
+        .tell_deleted(&own_space, &space_id)
+        .await;
 
     // A local writer's repo stops telling the space's syncers of its writes;
     // its records stay the writer's.

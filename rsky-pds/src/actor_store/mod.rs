@@ -348,8 +348,6 @@ pub struct ActorStore {
     inflight: Arc<Mutex<HashMap<String, usize>>>,
     /// DIDs whose deletion is in progress; no write is admitted for them.
     tombstones: crate::lifecycle::Tombstones,
-    /// Handed to each space store, for the notices it must deliver reliably.
-    notice_outbox: Option<crate::notice_outbox::NoticeOutbox>,
     /// Holds the account root an actor's store must match before its pending
     /// mark is cleared. Blob work run without it leaves the mark in place.
     account_manager: Option<AccountManager>,
@@ -460,24 +458,12 @@ impl ActorStore {
             lock_dir: None,
             read_only: false,
             inflight: Arc::new(Mutex::new(HashMap::new())),
-            notice_outbox: None,
             account_manager: None,
             queued_blob_work: Arc::default(),
         }
     }
     pub fn with_account_manager(mut self, account_manager: AccountManager) -> Self {
         self.account_manager = Some(account_manager);
-        self
-    }
-    pub fn with_notice_outbox(mut self, outbox: crate::notice_outbox::NoticeOutbox) -> Self {
-        self.notice_outbox = Some(outbox);
-        self
-    }
-    /// The same stores, with no outbox to hand them. The outbox itself holds
-    /// one of these, to drop a registration it gave up on; without this the
-    /// two would hold each other.
-    pub fn without_notice_outbox(mut self) -> Self {
-        self.notice_outbox = None;
         self
     }
     pub fn with_read_only(mut self, read_only: bool) -> Self {
@@ -826,18 +812,19 @@ impl ActorStore {
     ) -> Result<ActorStoreReader> {
         let db = self.open_db(&did, OpenMode::Read).await?;
         let key_location = self.get_location(&did)?.key_location;
-        Ok(self.with_space_outbox(ActorStoreReader::new(
+        Ok(ActorStoreReader::new(
             did,
             db,
             blobstore,
             key_location,
             self.coexistence,
-        )))
+        ))
     }
 
-    fn with_space_outbox(&self, mut reader: ActorStoreReader) -> ActorStoreReader {
-        reader.space = reader.space.with_outbox(self.notice_outbox.clone());
-        reader
+    /// The spaces in an actor's store, for reading.
+    pub async fn read_space(&self, did: &str) -> Result<SpaceStore> {
+        let db = self.open_db(did, OpenMode::Read).await?;
+        Ok(SpaceStore::new(did.to_string(), db).with_coexistence(self.coexistence))
     }
 
     pub async fn transact(
@@ -883,13 +870,7 @@ impl ActorStore {
         crate::lifecycle::assert_not_deleting(&self.tombstones, &did)?;
         let db = self.open_db(&did, OpenMode::Write).await?;
         let key_location = self.get_location(&did)?.key_location;
-        let reader = self.with_space_outbox(ActorStoreReader::new(
-            did,
-            db,
-            blobstore,
-            key_location,
-            self.coexistence,
-        ));
+        let reader = ActorStoreReader::new(did, db, blobstore, key_location, self.coexistence);
         let keypair = reader.keypair().await?;
         Ok(ActorStoreTransactor {
             reader,
@@ -902,9 +883,7 @@ impl ActorStore {
 
     /// Holds one actor's space tables for a write, under the same admission,
     /// lifecycle and lock checks as any other write, but without opening a
-    /// blobstore or loading the signing key. The host-wide notice outbox
-    /// writes through this when it drops a registration whose expiry notice
-    /// it gave up on: it has no blob to reach and no commit to sign.
+    /// blobstore or loading the signing key.
     pub async fn transact_space(&self, did: &str) -> Result<SpaceTransaction> {
         self.admission.admit_mutation(did)?;
         crate::lifecycle::assert_not_deleting(&self.tombstones, did)?;

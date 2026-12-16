@@ -379,9 +379,6 @@ pub struct DeletedSpace {
 pub struct SpaceStore {
     pub did: String,
     db: ActorDb,
-    /// Where notices that must be delivered reliably are kept, when the
-    /// server has one; without it they are retried in-process.
-    outbox: Option<crate::notice_outbox::NoticeOutbox>,
     /// As for [`crate::actor_store::blob::BlobReader`].
     coexistence: bool,
 }
@@ -407,7 +404,6 @@ impl SpaceStore {
         SpaceStore {
             did,
             db,
-            outbox: None,
             coexistence: false,
         }
     }
@@ -415,15 +411,6 @@ impl SpaceStore {
     pub fn with_coexistence(mut self, coexistence: bool) -> Self {
         self.coexistence = coexistence;
         self
-    }
-
-    pub fn with_outbox(mut self, outbox: Option<crate::notice_outbox::NoticeOutbox>) -> Self {
-        self.outbox = outbox;
-        self
-    }
-
-    pub fn outbox(&self) -> Option<&crate::notice_outbox::NoticeOutbox> {
-        self.outbox.as_ref()
     }
 
     /// Apply a batch of writes to one space's repo in a single transaction:
@@ -1819,24 +1806,21 @@ impl SpaceStore {
             .await
     }
 
-    /// Drop a registration that lapsed and has had its expiry notice, so a
-    /// space does not carry it on every write for ever
-    /// (0016 beta, §Registering for notifications).
-    ///
-    /// `expires_at` is checked again here: a syncer that reauthorized since
-    /// the notice has a later expiry, and keeps its registration.
+    /// Drop the registration that lapsed at `lapsed_at`, so a space does not
+    /// carry it on every write for ever (0016 beta, §Registering for
+    /// notifications). One renewed since has a later expiry, and is kept.
     pub async fn remove_lapsed_sync_registration(
         &self,
         space_uri: &str,
         endpoint: &str,
         token: &str,
-        now: &str,
+        lapsed_at: &str,
     ) -> Result<()> {
-        let (space_uri, endpoint, token, now) = (
+        let (space_uri, endpoint, token, lapsed_at) = (
             space_uri.to_string(),
             endpoint.to_string(),
             token.to_string(),
-            now.to_string(),
+            lapsed_at.to_string(),
         );
         self.db
             .run(move |conn| {
@@ -1844,8 +1828,8 @@ impl SpaceStore {
                     conn.execute(
                         "DELETE FROM space_sync_registration \
                          WHERE space_uri = ?1 AND endpoint = ?2 AND token = ?3 \
-                         AND expiry_notified = 1 AND expires_at <= ?4",
-                        params![space_uri, endpoint, token, now],
+                         AND expires_at = ?4",
+                        params![space_uri, endpoint, token, lapsed_at],
                     )?;
                 }
                 Ok(())
@@ -1853,26 +1837,28 @@ impl SpaceStore {
             .await
     }
 
-    /// Record that a lapsed registration was sent its expiry notice; answers
-    /// whether this call recorded it (and so should send it).
+    /// Record that the syncer is told its registration lapsed at `lapsed_at`;
+    /// answers whether this call recorded it (and so should tell it).
     pub async fn mark_expiry_notified(
         &self,
         space_uri: &str,
         endpoint: &str,
         token: &str,
+        lapsed_at: &str,
     ) -> Result<bool> {
-        let (space_uri, endpoint, token) = (
+        let (space_uri, endpoint, token, lapsed_at) = (
             space_uri.to_string(),
             endpoint.to_string(),
             token.to_string(),
+            lapsed_at.to_string(),
         );
         self.db
             .run(move |conn| {
                 let changed = conn.execute(
                     "UPDATE space_sync_registration SET expiry_notified = 1 \
                      WHERE space_uri = ?1 AND endpoint = ?2 AND token = ?3 \
-                     AND expiry_notified = 0",
-                    params![space_uri, endpoint, token],
+                     AND expires_at = ?4 AND expiry_notified = 0",
+                    params![space_uri, endpoint, token, lapsed_at],
                 )?;
                 Ok(changed == 1)
             })

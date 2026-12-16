@@ -9,11 +9,12 @@ use crate::apis::ApiError;
 use crate::SharedIdResolver;
 use rocket::serde::json::Json;
 use rocket::State;
-use rsky_lexicon::com::atproto::space::SpaceSyncNotify;
-use rsky_lexicon::com::atproto::space::{AuthorizeSpaceSyncInput, AuthorizeSpaceSyncOutput};
+use rsky_lexicon::com::atproto::space::{
+    AuthorizeSpaceSyncInput, AuthorizeSpaceSyncOutput, ConfirmRegistrationInput,
+    ConfirmRegistrationOutput, SpaceSyncNotify,
+};
 use rsky_space::credential::{decode, Confirmation};
 use rsky_space::space_id::SpaceId;
-use serde_json::{json, Value};
 use std::time::Duration;
 
 /// The lexicon's bound on a notify token and a challenge.
@@ -125,7 +126,7 @@ async fn drop_registration(
             .space
             .drop_sync_registration(&space_id.uri(), &notify.endpoint, &notify.token)
             .await
-            .inspect_err(crate::apis::com::atproto::space::space_update::warn_store_fault);
+            .inspect_err(crate::syncer_notices::warn_store_fault);
     }
 }
 
@@ -208,11 +209,11 @@ async fn confirm(space_id: &SpaceId, notify: &SpaceSyncNotify) -> Result<(), Api
         .transport()
         .post(url)
         .timeout(CONFIRM_TIMEOUT)
-        .json(&json!({
-            "space": space_id.display_uri(),
-            "token": notify.token,
-            "challenge": challenge,
-        }))
+        .json(&ConfirmRegistrationInput {
+            space: space_id.display_uri(),
+            token: notify.token.clone(),
+            challenge: challenge.clone(),
+        })
         .send()
         .await
         .map_err(not_confirmed)?;
@@ -223,10 +224,8 @@ async fn confirm(space_id: &SpaceId, notify: &SpaceSyncNotify) -> Result<(), Api
     if !status.is_success() {
         return Err(not_confirmed(format!("the endpoint answered {status}")));
     }
-    let echoed = serde_json::from_slice::<Value>(&body)
-        .ok()
-        .and_then(|body| body["challenge"].as_str().map(str::to_string));
-    if echoed.as_deref() != Some(challenge.as_str()) {
+    let echoed = serde_json::from_slice::<ConfirmRegistrationOutput>(&body);
+    if !echoed.is_ok_and(|echoed| echoed.challenge == challenge) {
         return Err(not_confirmed("the endpoint did not echo the challenge"));
     }
     Ok(())

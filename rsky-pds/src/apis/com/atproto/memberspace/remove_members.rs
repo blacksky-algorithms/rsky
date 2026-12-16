@@ -52,13 +52,11 @@ pub async fn memberspace_remove_members(
         .await
         .map_err(space_def_error)?;
     for member in &removed {
-        crate::apis::com::atproto::space::space_update::remove_writer_and_notify(
-            &reader.space,
-            &space_id,
-            member,
-        )
-        .await
-        .map_err(space_def_error)?;
+        write_notices
+            .syncers
+            .remove_writer(&reader.space, &space_id, member)
+            .await
+            .map_err(space_def_error)?;
     }
     unpublish_members(
         actor_store,

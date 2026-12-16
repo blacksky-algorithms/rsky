@@ -21,52 +21,35 @@ use crate::actor_store::space::{SpaceCommitResult, SpacePolicy, SpaceStore, Writ
 use crate::actor_store::{local_table_exists, ActorStore};
 use crate::apis::com::atproto::repo::{assert_repo_availability, RepoUnavailable};
 use crate::apis::com::atproto::space::delivery::{
-    is_transient, post_write_notice, spawn_write_notice,
+    self, answer, attempt_all, is_transient, post_write_notice, spawn_write_notice, waiting,
+    Resting, Undelivered, CONCURRENCY, FIRST_ATTEMPT, FIRST_RETRY, MAX_REST, MAX_RETRY, RETENTION,
 };
 use crate::apis::com::atproto::space::get_space_credential::host_error;
 use crate::apis::com::atproto::space::host::{
     def_policy, local_space_def, require_authority_active, HostedSpace,
-};
-use crate::apis::com::atproto::space::space_update::{
-    notify_registered_syncers, warn_store_fault, SpaceUpdate,
 };
 use crate::apis::com::atproto::space::{deliver_notifications, space_error, syncer_notice_body};
 use crate::apis::ApiError;
 use crate::background::BackgroundQueue;
 use crate::db::sqlite::Db;
 use crate::metrics;
-use crate::notice_outbox::{warn_pass_failed, RETENTION};
 use crate::space_auth::NOTIFY_WRITE_LXM;
+use crate::syncer_notices::{warn_store_fault, SyncerNotices};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use futures::stream::{self, TryStreamExt};
 use rocket::State;
 use rsky_identity::did::did_resolver::DidResolver;
 use rsky_lexicon::com::atproto::managedspace::Access;
-use rsky_lexicon::com::atproto::space::NotifyWriteInput;
+use rsky_lexicon::com::atproto::space::{NotifyWriteInput, SpaceUpdateEvent};
 use rsky_space::space_id::SpaceId;
 use rsky_space_host::keys::service_endpoint_from_doc;
 use rsky_space_host::managing_app::split_service_id;
 use rsky_space_host::signing::Signer;
 use rusqlite::{params, Transaction};
 use secp256k1::Keypair;
-use std::collections::HashMap;
-use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
-/// The wait before the first retry; it doubles from there.
-const FIRST_RETRY: Duration = Duration::from_secs(5);
-/// The longest a server that did not answer is left alone.
-const MAX_REST: Duration = Duration::from_secs(600);
-/// The longest wait between attempts for any other reason.
-const MAX_RETRY: Duration = Duration::from_secs(3600);
-/// How long a new notice is left to its first attempt before a pass takes it.
-const FIRST_ATTEMPT: Duration = Duration::from_secs(60);
-/// How often the background pass runs.
-pub const PASS_INTERVAL: Duration = Duration::from_secs(5);
-/// How many notices are attempted at once.
-const CONCURRENCY: usize = 16;
 /// How many due notices a pass reads at a time.
 const BATCH: i64 = 200;
 
@@ -90,102 +73,6 @@ struct KeptNotice {
     give_up_at: DateTime<Utc>,
 }
 
-/// Why an attempt did not deliver a notice.
-#[derive(Debug, PartialEq, Eq)]
-enum Undelivered {
-    /// It was refused, it is too old, or the account or the space it is about
-    /// is gone: a later attempt would go the same way.
-    Dropped(String),
-    /// `server` did not answer.
-    Unanswered { server: String, reason: String },
-    /// Not attempted, because `server` did not answer a short while ago.
-    Resting { server: String },
-    /// Something else, which says nothing of the server's other notices.
-    Failed(String),
-}
-
-impl From<anyhow::Error> for Undelivered {
-    fn from(error: anyhow::Error) -> Self {
-        Undelivered::Failed(error.to_string())
-    }
-}
-
-impl Undelivered {
-    fn label(&self) -> &'static str {
-        match self {
-            Undelivered::Dropped(_) => "dropped",
-            Undelivered::Unanswered { .. } => "unanswered",
-            Undelivered::Resting { .. } => "resting",
-            Undelivered::Failed(_) => "failed",
-        }
-    }
-}
-
-/// How long a server that did not answer is left alone.
-#[derive(Debug, Clone, Copy)]
-struct Rest {
-    until: DateTime<Utc>,
-    length: Duration,
-}
-
-/// The servers that did not answer. A managing app is named by its DID, and a
-/// space host by its endpoint.
-#[derive(Default)]
-struct Resting(Mutex<HashMap<String, Rest>>);
-
-impl Resting {
-    /// Make a request of `server`, unless it did not answer a short while
-    /// ago. `request` answers why `server` did not, when it does not.
-    async fn ask<T>(
-        &self,
-        server: &str,
-        now: DateTime<Utc>,
-        request: impl Future<Output = Result<T, String>>,
-    ) -> Result<T, Undelivered> {
-        let server = server.to_string();
-        if self.at(now).contains(&server) {
-            return Err(Undelivered::Resting { server });
-        }
-        match request.await {
-            Ok(answer) => {
-                self.rests().remove(&server);
-                Ok(answer)
-            }
-            Err(reason) => {
-                let mut rests = self.rests();
-                let length = match rests.get(&server) {
-                    // Another request made at the same time failed first.
-                    Some(rest) if rest.until > now => rest.length,
-                    Some(rest) => (rest.length * 2).min(MAX_REST),
-                    None => FIRST_RETRY,
-                };
-                let until = now + length;
-                rests.insert(server.clone(), Rest { until, length });
-                Err(Undelivered::Unanswered { server, reason })
-            }
-        }
-    }
-
-    /// The servers to leave alone at `now`.
-    fn at(&self, now: DateTime<Utc>) -> Vec<String> {
-        self.rests()
-            .iter()
-            .filter(|(_, rest)| rest.until > now)
-            .map(|(server, _)| server.clone())
-            .collect()
-    }
-
-    /// Forget each server whose rest ended so long ago that no notice still
-    /// waits on it.
-    fn forget_old(&self, now: DateTime<Utc>) {
-        self.rests().retain(|_, rest| rest.until + MAX_REST > now);
-    }
-
-    fn rests(&self) -> MutexGuard<'_, HashMap<String, Rest>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
 #[derive(Clone)]
 pub struct WriteNotices {
     accounts: AccountManager,
@@ -193,6 +80,8 @@ pub struct WriteNotices {
     blobstores: BlobstoreFactory,
     resolver: DidResolver,
     public_url: String,
+    /// Tells the syncers of the spaces hosted here.
+    pub syncers: SyncerNotices,
     /// The first attempts. Not waited for at shutdown, as a kept notice is
     /// sent after the restart.
     first_attempts: BackgroundQueue,
@@ -210,6 +99,7 @@ impl WriteNotices {
         public_url: String,
     ) -> Self {
         WriteNotices {
+            syncers: SyncerNotices::new(accounts.clone(), stores.clone()),
             accounts,
             stores,
             blobstores,
@@ -331,14 +221,16 @@ impl WriteNotices {
         // A notice without its data, which the alpha allows, cannot make the
         // beta's repoWrite.
         if let Some(data) = data {
-            let update = SpaceUpdate::RepoWrite {
+            let update = SpaceUpdateEvent::RepoWrite {
                 repo: repo.clone(),
                 repo_rev: repo_rev.clone(),
                 data: data.clone(),
                 space_rev: advance.space_rev.clone(),
                 prev_space_rev: advance.prev_space_rev.clone(),
             };
-            notify_registered_syncers(store, space, update).await;
+            self.syncers
+                .tell(store, space, &advance.space_rev, update)
+                .await;
         }
         let subscribers = store
             .host_notify_endpoints(&space.uri(), &rsky_common::now())
@@ -400,33 +292,18 @@ impl WriteNotices {
     pub async fn deliver_due(&self, now: DateTime<Utc>) -> Result<()> {
         let _pass = self.pass.lock().await;
         self.resting.forget_old(now);
-        loop {
-            let due = due(self.db(), self.resting.at(now), now).await?;
-            if due.is_empty() {
-                break;
-            }
-            stream::iter(due.into_iter().map(Ok))
-                .try_for_each_concurrent(CONCURRENCY, |kept| self.deliver(kept, now))
-                .await?;
-        }
+        attempt_all(
+            || due(self.db(), self.resting.at(now), now),
+            |kept| self.deliver(kept, now),
+        )
+        .await?;
         metrics::set_space_write_notices_waiting(self.pending().await?);
         Ok(())
     }
 
     /// How many notices are waiting.
     pub async fn pending(&self) -> Result<usize> {
-        self.db()
-            .run(|conn| {
-                if !local_table_exists(conn, TABLE)? {
-                    return Ok(0);
-                }
-                let count: i64 =
-                    conn.query_row("SELECT COUNT(*) FROM rsky_space_write_notice", [], |row| {
-                        row.get(0)
-                    })?;
-                Ok(count as usize)
-            })
-            .await
+        waiting(self.db(), TABLE).await
     }
 
     /// Wait for the first attempts under way.
@@ -533,12 +410,8 @@ impl WriteNotices {
             if matches!(&refused, Some((tried, _)) if *tried == host) {
                 break;
             }
-            let request = async {
-                match post_write_notice(&keypair, notice, authority, &host).await? {
-                    status @ (429 | 502..=504) => Err(format!("answered {status}")),
-                    status => Ok(status),
-                }
-            };
+            let request =
+                async { answer(post_write_notice(&keypair, notice, authority, &host).await?) };
             match self.resting.ask(&host, now, request).await? {
                 200..=299 => return Ok(()),
                 status if is_transient(status) => {
@@ -623,22 +496,23 @@ fn app_to_ask(policy: &SpacePolicy, notice: &WriteNotice) -> Option<String> {
     }
 }
 
-/// Run a pass every `interval`, for the life of the process.
+/// Deliver what is due every `interval`, for the life of the process: to the
+/// spaces' hosts, and to the syncers of the spaces hosted here.
 pub fn spawn_passes(notices: WriteNotices, interval: Duration) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(interval).await;
-            let _ = notices
-                .deliver_due(Utc::now())
-                .await
-                .inspect_err(warn_pass_failed);
-        }
+    let syncers = notices.syncers.clone();
+    delivery::spawn_passes(interval, move |now| {
+        let notices = notices.clone();
+        async move { notices.deliver_due(now).await }
+    });
+    delivery::spawn_passes(interval, move |now| {
+        let syncers = syncers.clone();
+        async move { syncers.deliver_due(now).await }
     });
 }
 
-/// Created by the first notice rather than at startup, as the syncer outbox's
-/// table is, so a host serving a reference PDS's data leaves its schema alone
-/// until a notice is kept. Times are in milliseconds.
+/// Created by the first notice rather than at startup, so a host serving a
+/// reference PDS's data leaves its schema alone until a notice is kept. Times
+/// are in milliseconds.
 const TABLE: &str = "rsky_space_write_notice";
 const CREATE_TABLE: &str = "\
     CREATE TABLE IF NOT EXISTS rsky_space_write_notice (\
@@ -788,61 +662,6 @@ mod tests {
 
     fn at(seconds: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(seconds, 0).unwrap()
-    }
-
-    /// Ask `HOST` at `now`: it answers, or it does not.
-    async fn ask(resting: &Resting, now: i64, answers: bool) -> Result<(), &'static str> {
-        let answer = answers.then_some(()).ok_or_else(|| "timed out".to_string());
-        let asked = resting.ask(HOST, at(now), async { answer }).await;
-        asked.map_err(|undelivered| undelivered.label())
-    }
-
-    #[tokio::test]
-    async fn a_server_is_left_alone_longer_each_time_it_does_not_answer() {
-        let resting = Resting::default();
-        let mut now = 0;
-        for rest in [5, 10, 20, 40, 80, 160, 320, 600, 600] {
-            assert_eq!(ask(&resting, now, false).await, Err("unanswered"));
-            assert_eq!(resting.at(at(now + rest - 1)), [HOST]);
-            assert_eq!(
-                ask(&resting, now + rest - 1, true).await,
-                Err("resting"),
-                "asked again before {rest} seconds had passed"
-            );
-            now += rest;
-            assert!(resting.at(at(now)).is_empty(), "still resting at {rest}");
-        }
-        // Once it answers, it starts over.
-        assert_eq!(ask(&resting, now, true).await, Ok(()));
-        assert_eq!(ask(&resting, now, false).await, Err("unanswered"));
-        assert!(resting.at(at(now + 5)).is_empty());
-    }
-
-    #[tokio::test]
-    async fn requests_that_fail_at_the_same_time_count_once() {
-        let resting = Resting::default();
-        let request = || async {
-            let failure = async {
-                tokio::task::yield_now().await;
-                Err::<(), _>("timed out".to_string())
-            };
-            resting.ask(HOST, at(0), failure).await.unwrap_err().label()
-        };
-        assert_eq!(
-            tokio::join!(request(), request()),
-            ("unanswered", "unanswered")
-        );
-        assert!(resting.at(at(5)).is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_server_no_notice_waits_on_any_more_is_forgotten() {
-        let resting = Resting::default();
-        assert_eq!(ask(&resting, 0, false).await, Err("unanswered"));
-        resting.forget_old(at(5 + 599));
-        assert_eq!(resting.rests().len(), 1);
-        resting.forget_old(at(5 + 600));
-        assert!(resting.rests().is_empty());
     }
 
     fn space() -> SpaceId {

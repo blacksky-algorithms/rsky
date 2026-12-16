@@ -53,7 +53,6 @@ pub mod publish;
 pub mod put_record;
 pub mod register_notify;
 pub mod remove_writer;
-pub mod space_update;
 pub mod unregister_notify;
 pub mod update_space;
 

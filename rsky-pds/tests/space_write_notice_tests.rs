@@ -6,6 +6,9 @@
 //! an app manages it. The notice is kept until that server has answered, and
 //! the write does not wait for it.
 //!
+//! So is the word a space hosted here owes its registered syncers: that their
+//! registration lapsed, or that the space was deleted.
+//!
 //! The other servers here are local ones, which the outbound transport only
 //! reaches in development mode: `pds` sets `PDS_DEV_MODE` before the server
 //! makes its first outbound request. The server retries on its own every few
@@ -19,6 +22,7 @@ use rsky_pds::account_manager::AccountManager;
 use rsky_pds::actor_store::blobstore::BlobstoreFactory;
 use rsky_pds::actor_store::{ActorStore, ActorStoreReader};
 use rsky_pds::config::ServerConfig;
+use rsky_pds::syncer_notices::SyncerNotices;
 use rsky_pds::write_notices::{spawn_passes, WriteNotices};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -742,4 +746,411 @@ async fn a_suspended_authoritys_syncers_hear_nothing_until_it_is_back() {
     assert_eq!(updates.len(), 1, "{updates:?}");
     assert_eq!(updates[0]["update"]["repoRev"], after.as_str());
     assert!(updates[0]["update"]["prevSpaceRev"].is_string());
+}
+
+const ACTIVE: &str = "2999-01-01T00:00:00.000Z";
+const LAPSED: &str = "2000-01-01T00:00:00.000Z";
+
+/// A space hosted here, whose syncers are told of what happens in it.
+struct Hosted<'a> {
+    client: &'a Client,
+    writer: String,
+    authority: String,
+    session: String,
+    space: String,
+}
+
+impl<'a> Hosted<'a> {
+    async fn open(client: &'a Client, writer: String, name: &str) -> Hosted<'a> {
+        let authority = authority(name);
+        let config = client.rocket().state::<ServerConfig>().unwrap();
+        set_pds_endpoint(&authority, &config.service.public_url);
+        let (session, space) = open_space(client, &authority).await;
+        Hosted {
+            client,
+            writer,
+            authority,
+            session,
+            space,
+        }
+    }
+
+    fn syncers(&self) -> &SyncerNotices {
+        &notices(self.client).syncers
+    }
+
+    async fn register(&self, endpoint: &str, token: &str, expires_at: &str) {
+        store(self.client, &self.authority)
+            .await
+            .space
+            .put_sync_registration(&self.space, endpoint, token, expires_at, "jti")
+            .await
+            .unwrap();
+    }
+
+    /// The tokens still registered.
+    async fn registered(&self) -> Vec<String> {
+        let store = store(self.client, &self.authority).await;
+        let registrations = store.space.sync_registrations(&self.space).await.unwrap();
+        let mut tokens: Vec<_> = registrations.into_iter().map(|r| r.token).collect();
+        tokens.sort();
+        tokens
+    }
+
+    /// Write to the space, and wait for the attempts it leads to.
+    async fn write(&self, rkey: &str) -> String {
+        let written = write(self.client, &self.writer, &self.space, rkey).await;
+        attempts_made(self.client).await;
+        self.after(0).await;
+        written
+    }
+
+    async fn delete(&self) {
+        let body = json!({"space": self.space});
+        post(
+            self.client,
+            "com.atproto.space.deleteSpace",
+            &self.session,
+            body,
+        )
+        .await;
+        self.after(0).await;
+    }
+
+    /// Make the attempts due `hours` from now.
+    async fn after(&self, hours: i64) {
+        self.syncers().first_attempts_made().await;
+        let now = Utc::now() + Duration::hours(hours);
+        self.syncers().deliver_due(now).await.unwrap();
+    }
+
+    async fn waiting(&self) -> usize {
+        self.syncers().pending().await.unwrap()
+    }
+}
+
+/// The kinds of update a syncer was sent and answered with `status`, with the
+/// token each was sent under.
+fn updates(syncer: &Host, status: u16) -> Vec<(String, String)> {
+    let kind = |update: &Value| {
+        let name = update["update"]["$type"].as_str().unwrap().to_string();
+        let name = name.rsplit('#').next().unwrap().to_string();
+        (update["token"].as_str().unwrap().to_string(), name)
+    };
+    syncer.sent(status).iter().map(kind).collect()
+}
+
+fn told(token: &str, kind: &str) -> (String, String) {
+    (token.to_string(), kind.to_string())
+}
+
+#[tokio::test]
+async fn a_lapsed_syncer_is_told_once_however_long_it_takes() {
+    let (_dir, client, token) = pds().await;
+    let hosted = Hosted::open(&client, token, "lapsed").await;
+    let syncer = Host::answering(503).await;
+    hosted.register(&syncer.server.uri(), "token", LAPSED).await;
+    assert_eq!(hosted.waiting().await, 0);
+
+    hosted.write("3kfirst").await;
+    hosted.write("3ksecond").await;
+    assert!(!syncer.sent(503).is_empty(), "no attempt was made");
+    assert_eq!(hosted.waiting().await, 1);
+
+    syncer.answers.set(200);
+    hosted.after(1).await;
+    hosted.write("3kthird").await;
+    hosted.after(2).await;
+    assert_eq!(
+        updates(&syncer, 200),
+        vec![told("token", "registrationExpired")]
+    );
+    let update = &syncer.sent(200)[0];
+    assert!(update["update"]["spaceRev"].is_string(), "{update}");
+    assert!(update["space"].as_str().unwrap().starts_with("at:space/"));
+    assert_eq!(hosted.waiting().await, 0);
+    // It is still to be told if the space is deleted.
+    assert_eq!(hosted.registered().await, ["token"]);
+}
+
+#[tokio::test]
+async fn a_restart_does_not_lose_a_syncers_notice() {
+    let (dir, client, token) = pds().await;
+    let hosted = Hosted::open(&client, token, "syncrestart").await;
+    let syncer = Host::answering(503).await;
+    hosted.register(&syncer.server.uri(), "token", LAPSED).await;
+    hosted.write("3kkept").await;
+    drop(hosted);
+    drop(client);
+
+    let client = common::get_client_in(dir.path()).await;
+    syncer.answers.set(200);
+    let syncers = &notices(&client).syncers;
+    let later = Utc::now() + Duration::hours(1);
+    syncers.deliver_due(later).await.unwrap();
+    assert_eq!(
+        updates(&syncer, 200),
+        vec![told("token", "registrationExpired")]
+    );
+    assert_eq!(syncers.pending().await.unwrap(), 0);
+}
+
+/// A lapsed registration is kept for its syncer to be told of a deletion. One
+/// that cannot be told that it lapsed is dropped with the notice.
+#[tokio::test]
+async fn a_syncer_that_cannot_be_told_it_lapsed_is_unregistered() {
+    let (_dir, client, token) = pds().await;
+    let hosted = Hosted::open(&client, token, "unregistered").await;
+    let refusing = Host::answering(400).await;
+    let failing = Host::answering(500).await;
+    let taking = Host::answering(200).await;
+    for (syncer, token, expires_at) in [
+        (refusing.server.uri(), "refusing", LAPSED),
+        ("not a url".to_string(), "unreachable", LAPSED),
+        (failing.server.uri(), "failing", LAPSED),
+        (taking.server.uri(), "taking", LAPSED),
+        (refusing.server.uri(), "active", ACTIVE),
+    ] {
+        hosted.register(&syncer, token, expires_at).await;
+    }
+
+    hosted.write("3klapsed").await;
+    assert_eq!(hosted.registered().await, ["active", "failing", "taking"]);
+    assert_eq!(hosted.waiting().await, 1);
+    hosted.after(71).await;
+    assert_eq!(hosted.waiting().await, 1);
+    assert_eq!(hosted.registered().await, ["active", "failing", "taking"]);
+    hosted.after(74).await;
+    assert_eq!(hosted.waiting().await, 0);
+    assert_eq!(hosted.registered().await, ["active", "taking"]);
+}
+
+#[tokio::test]
+async fn a_syncer_that_renewed_is_not_told_it_lapsed() {
+    let (_dir, client, token) = pds().await;
+    let hosted = Hosted::open(&client, token, "renewed").await;
+    let syncer = Host::answering(500).await;
+    let endpoint = syncer.server.uri();
+    hosted.register(&endpoint, "token", LAPSED).await;
+    hosted.write("3klapsed").await;
+    assert_eq!(hosted.waiting().await, 1);
+
+    syncer.answers.set(200);
+    hosted.register(&endpoint, "token", ACTIVE).await;
+    hosted.after(1).await;
+    assert_eq!(hosted.waiting().await, 0);
+    assert_eq!(updates(&syncer, 200), vec![]);
+
+    // Its next lapse is told.
+    let again = "2001-01-01T00:00:00.000Z";
+    hosted.register(&endpoint, "token", again).await;
+    hosted.write("3kagain").await;
+    assert_eq!(
+        updates(&syncer, 200),
+        vec![told("token", "registrationExpired")]
+    );
+}
+
+/// Every registered syncer is told, whether or not its registration lapsed.
+#[tokio::test]
+async fn a_deletion_is_told_to_every_syncer_however_long_it_takes() {
+    let (_dir, client, token) = pds().await;
+    let hosted = Hosted::open(&client, token, "spacegone").await;
+    let syncer = Host::answering(500).await;
+    let endpoint = syncer.server.uri();
+    hosted.register(&endpoint, "lapsed", LAPSED).await;
+    hosted.write("3klapsed").await;
+    hosted.register(&endpoint, "active", ACTIVE).await;
+
+    hosted.delete().await;
+    assert_eq!(hosted.registered().await, Vec::<String>::new());
+    hosted.delete().await;
+    // The lapse it was not told of yet no longer matters.
+    syncer.answers.set(200);
+    hosted.after(1).await;
+    assert_eq!(hosted.waiting().await, 0);
+    let mut sent = updates(&syncer, 200);
+    sent.sort();
+    assert_eq!(
+        sent,
+        vec![
+            told("active", "spaceDeleted"),
+            told("lapsed", "spaceDeleted")
+        ]
+    );
+}
+
+/// "Registrations lapse but are not dropped, so syncers are prompted to
+/// reauthorize on the first update after the spaces resume" (§Deactivation &
+/// deletion): a suspended authority's notices wait, however long it takes.
+#[tokio::test]
+async fn a_suspended_authoritys_notices_wait_for_it() {
+    let (_dir, client, token) = pds().await;
+    let hosted = Hosted::open(&client, token, "syncsuspended").await;
+    let syncer = Host::answering(500).await;
+    hosted.register(&syncer.server.uri(), "token", LAPSED).await;
+    hosted.write("3klapsed").await;
+
+    let accounts = accounts(&client);
+    let takedown = |applied: bool| StatusAttr {
+        applied,
+        r#ref: applied.then(|| "test".to_string()),
+    };
+    accounts
+        .takedown_account(&hosted.authority, takedown(true))
+        .await
+        .unwrap();
+    syncer.answers.set(200);
+    for hours in [1, 100, 200] {
+        hosted.after(hours).await;
+        assert_eq!(hosted.waiting().await, 1);
+        assert_eq!(hosted.registered().await, ["token"]);
+    }
+    assert_eq!(updates(&syncer, 200), vec![]);
+
+    accounts
+        .takedown_account(&hosted.authority, takedown(false))
+        .await
+        .unwrap();
+    hosted.after(202).await;
+    assert_eq!(
+        updates(&syncer, 200),
+        vec![told("token", "registrationExpired")]
+    );
+    assert_eq!(hosted.waiting().await, 0);
+}
+
+#[tokio::test]
+async fn a_deleted_authoritys_notices_are_dropped() {
+    let (_dir, client, token) = pds().await;
+    let hosted = Hosted::open(&client, token, "syncdeleted").await;
+    let syncer = Host::answering(500).await;
+    hosted.register(&syncer.server.uri(), "token", LAPSED).await;
+    hosted.write("3klapsed").await;
+
+    let accounts = accounts(&client);
+    accounts.delete_account(&hosted.authority).await.unwrap();
+    syncer.answers.set(200);
+    hosted.after(1).await;
+    assert_eq!(hosted.waiting().await, 0);
+    assert_eq!(updates(&syncer, 200), vec![]);
+}
+
+/// An endpoint that does not answer is left alone for a while: it is not sent
+/// every notice that waits on it, and holds up none for another.
+#[tokio::test]
+async fn a_syncer_that_does_not_answer_holds_up_no_other() {
+    let (_dir, client, token) = pds().await;
+    let hosted = Hosted::open(&client, token, "syncdown").await;
+    let (down, up) = (Host::answering(503).await, Host::answering(200).await);
+    // More than two passes can have under way at once: the server may make one
+    // of its own.
+    let many = 40;
+    for n in 0..many {
+        hosted
+            .register(&down.server.uri(), &format!("down{n}"), LAPSED)
+            .await;
+    }
+    hosted.register(&up.server.uri(), "up", LAPSED).await;
+
+    hosted.write("3klapsed").await;
+    assert_eq!(updates(&up, 200), vec![told("up", "registrationExpired")]);
+    assert_eq!(hosted.waiting().await, many);
+
+    let first = down.sent(503).len();
+    hosted.after(1).await;
+    let sent = down.sent(503).len() - first;
+    assert!((1..many).contains(&sent), "sent {sent}");
+    assert_eq!(hosted.waiting().await, many);
+}
+
+/// What is due is sent without anyone asking.
+#[tokio::test]
+async fn the_background_passes_tell_the_syncers() {
+    let (_dir, client, token) = pds().await;
+    let hosted = Hosted::open(&client, token, "syncbackground").await;
+    let syncer = Host::answering(500).await;
+    hosted.register(&syncer.server.uri(), "token", LAPSED).await;
+    hosted.write("3kdue").await;
+
+    syncer.answers.set(200);
+    account_db(
+        &client,
+        "UPDATE rsky_space_syncer_notice SET next_attempt_at = 0",
+    )
+    .await;
+    spawn_passes(
+        notices(&client).clone(),
+        std::time::Duration::from_millis(10),
+    );
+    for _ in 0..500 {
+        if hosted.waiting().await == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        updates(&syncer, 200),
+        vec![told("token", "registrationExpired")]
+    );
+}
+
+async fn account_db(client: &Client, sql: &'static str) {
+    accounts(client)
+        .db
+        .run(move |conn| Ok(conn.execute_batch(sql)?))
+        .await
+        .unwrap();
+}
+
+/// A lapse whose notice cannot be kept is told of after the next update.
+#[tokio::test]
+async fn a_lapse_that_cannot_be_kept_is_told_another_time() {
+    let (_dir, client, token) = pds().await;
+    let hosted = Hosted::open(&client, token, "syncunkept").await;
+    let syncer = Host::answering(200).await;
+    hosted.register(&syncer.server.uri(), "token", LAPSED).await;
+    account_db(
+        &client,
+        "CREATE TABLE rsky_space_syncer_notice (other TEXT)",
+    )
+    .await;
+    write(&client, &hosted.writer, &hosted.space, "3kunkept").await;
+    attempts_made(&client).await;
+    hosted.syncers().first_attempts_made().await;
+    assert_eq!(updates(&syncer, 200), vec![]);
+
+    account_db(&client, "DROP TABLE rsky_space_syncer_notice").await;
+    hosted.write("3kagain").await;
+    assert_eq!(
+        updates(&syncer, 200),
+        vec![told("token", "registrationExpired")]
+    );
+}
+
+/// A notice whose registration cannot be read is kept for later, up to the 72
+/// hours that any other is.
+#[tokio::test]
+async fn a_store_fault_does_not_lose_a_syncers_notice() {
+    let (_dir, client, token) = pds().await;
+    let hosted = Hosted::open(&client, token, "syncfault").await;
+    let syncer = Host::answering(500).await;
+    hosted.register(&syncer.server.uri(), "token", LAPSED).await;
+    hosted.write("3klapsed").await;
+    let authority = store(&client, &hosted.authority).await;
+    let break_table = "DROP TABLE space_sync_registration; \
+                       CREATE TABLE space_sync_registration (other TEXT)";
+    authority
+        .record
+        .db
+        .run(move |conn| Ok(conn.execute_batch(break_table)?))
+        .await
+        .unwrap();
+
+    syncer.answers.set(200);
+    hosted.after(1).await;
+    assert_eq!(hosted.waiting().await, 1);
+    hosted.after(74).await;
+    assert_eq!(hosted.waiting().await, 0);
+    assert_eq!(updates(&syncer, 200), vec![]);
 }
