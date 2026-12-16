@@ -5542,6 +5542,22 @@ async fn legacy_simplespace_methods_forward_to_their_successors() {
     .await;
     assert_eq!(status, Status::Ok, "{body}");
     assert_eq!(members().await, json!([]));
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.simplespace.deleteSpace",
+        &s.author_token,
+        json!({"space": legacy}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let (status, body) = get_json(
+        &s.client,
+        &format!("/xrpc/com.atproto.memberspace.listMembers?space={legacy}"),
+        &s.author_token,
+    )
+    .await;
+    assert_ne!(status, Status::Ok, "{body}");
 }
 
 /// The alpha's response MACs (spec §Requesting a MAC): a syncer names an
@@ -6637,6 +6653,19 @@ async fn deleting_a_space_record_twice_is_no_error() {
     let swap = "bafyreidfayvfuwqa7qlnopdjiqrxzs6blmoeu4rujcjtnci5beludirz2a";
     let (status, body) = delete(Some(swap)).await;
     assert_ne!(status, Status::Ok, "{body}");
+}
+
+#[tokio::test]
+async fn an_admin_reads_a_blobs_takedown_status() {
+    let s = setup().await;
+    let blob = upload_image(&s.client, &s.author_token, image(1)).await;
+    let cid = blob["ref"]["$link"].as_str().unwrap();
+    let path = format!("/xrpc/com.atproto.admin.getSubjectStatus?did={AUTHOR_DID}&blob={cid}");
+    let admin = vec![("authorization", common::get_admin_token())];
+    let (status, body) = get_with_headers(&s.client, &path, admin).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["subject"]["cid"], cid, "{body}");
+    assert_eq!(body["takedown"]["applied"], false, "{body}");
 }
 
 /// The admin methods act on public records: one of a space is not taken

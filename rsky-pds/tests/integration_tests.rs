@@ -771,6 +771,16 @@ async fn test_identity_resolution() {
     let body: serde_json::Value = response.into_json().await.unwrap();
     assert_eq!(body["error"], "DidNotFound");
 
+    let response = client
+        .get(
+            "/xrpc/com.atproto.identity.resolveIdentity?identifier=nobody.invalid-host.example.com",
+        )
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::BadRequest);
+    let body: serde_json::Value = response.into_json().await.unwrap();
+    assert_eq!(body["error"], "HandleNotFound");
+
     // a second account whose handle is not claimed by its (mock) DID document
     // fails bi-directional verification in both directions
     let bar_did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
@@ -986,4 +996,101 @@ async fn test_delete_record_returns_commit_or_empty_object() {
     assert_eq!(response.content_type(), Some(ContentType::JSON));
     let body: serde_json::Value = response.into_json().await.expect("a JSON body, not empty");
     assert_eq!(body, json!({}));
+}
+
+/// `swapCommit` and `swapRecord` name what the caller last saw, and a write is
+/// made only while that still holds.
+#[tokio::test]
+async fn writes_are_made_only_over_the_commit_and_record_they_name() {
+    const STALE: &str = "bafyreidfayvfuwqa7qlnopdjiqrxzs6blmoeu4rujcjtnci5beludirz2a";
+    const COLLECTION: &str = "com.example.record";
+    let (_dir, client) = common::get_client().await;
+    let token = get_access_token(&client).await;
+    let did = "did:plc:khvyd3oiw46vif5gm7hijslk";
+    client
+        .rocket()
+        .state::<rsky_pds::account_manager::AccountManager>()
+        .unwrap()
+        .activate_account(did)
+        .await
+        .unwrap();
+    let post = |method: &str, body: serde_json::Value| {
+        let request = client
+            .post(format!("/xrpc/com.atproto.repo.{method}"))
+            .header(ContentType::JSON)
+            .header(Header::new("Authorization", format!("Bearer {token}")))
+            .body(body.to_string());
+        async move {
+            let response = request.dispatch().await;
+            let status = response.status();
+            let body: serde_json::Value = response.into_json().await.unwrap_or_default();
+            (status, body)
+        }
+    };
+    let latest = || async {
+        let response = client
+            .get(format!("/xrpc/com.atproto.sync.getLatestCommit?did={did}"))
+            .dispatch()
+            .await;
+        let body: serde_json::Value = response.into_json().await.unwrap();
+        body["cid"].as_str().unwrap().to_string()
+    };
+    let record = json!({"$type": COLLECTION, "text": "swap"});
+    let create = |rkey: &str, swap: Option<&str>| {
+        let body = json!({
+            "repo": did, "collection": COLLECTION, "rkey": rkey, "validate": false,
+            "record": record, "swapCommit": swap
+        });
+        post("createRecord", body)
+    };
+    let (status, first) = create("swap1", None).await;
+    assert_eq!(status, Status::Ok, "{first}");
+    let head = latest().await;
+
+    let (status, body) = create("swap2", Some(STALE)).await;
+    assert_ne!(status, Status::Ok, "{body}");
+    let (status, second) = create("swap2", Some(&head)).await;
+    assert_eq!(status, Status::Ok, "{second}");
+    let head = latest().await;
+
+    let batch = |swap: &str| {
+        let body = json!({
+            "repo": did, "validate": false, "swapCommit": swap,
+            "writes": [{
+                "$type": "com.atproto.repo.applyWrites#create",
+                "collection": COLLECTION, "rkey": "swap3", "value": record
+            }]
+        });
+        post("applyWrites", body)
+    };
+    let (status, body) = batch(STALE).await;
+    assert_ne!(status, Status::Ok, "{body}");
+    let (status, third) = batch(&head).await;
+    assert_eq!(status, Status::Ok, "{third}");
+    let head = third["commit"]["cid"].as_str().unwrap();
+    assert_eq!(head, latest().await);
+
+    let delete = |commit: &str, cid: &str| {
+        let body = json!({
+            "repo": did, "collection": COLLECTION, "rkey": "swap1",
+            "swapCommit": commit, "swapRecord": cid
+        });
+        post("deleteRecord", body)
+    };
+    let cid = first["cid"].as_str().unwrap();
+    for (commit, record) in [(STALE, cid), (head, STALE)] {
+        let (status, body) = delete(commit, record).await;
+        assert_ne!(status, Status::Ok, "{body}");
+    }
+    let (status, body) = delete(head, cid).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let head = body["commit"]["cid"].as_str().unwrap();
+
+    let response = client
+        .get(format!(
+            "/xrpc/com.atproto.sync.getRecord?did={did}&collection={COLLECTION}&rkey=swap2&commit={head}"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
 }

@@ -187,6 +187,25 @@ async fn the_allowlist_gates_writes_and_reloads_without_a_restart() {
     assert_eq!(json["error"], "NotAdmitted");
     assert!(json["message"].as_str().unwrap().contains("draining"));
     assert_eq!(retry_after.as_deref(), Some("1"));
+    let response = client
+        .post("/xrpc/com.atproto.memberspace.putMember")
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", token.clone()))
+        .body(
+            json!({
+                "space": format!("at:space/{DID}/com.example.forum/main"),
+                "did": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+                "read": true,
+                "write": true,
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    let status = response.status();
+    let json: Value = response.into_json().await.unwrap();
+    assert_eq!(status, Status::ServiceUnavailable, "{json}");
+    assert_eq!(json["error"], "NotAdmitted", "{json}");
     let (status, json) = drain_status(&client, true).await;
     assert_eq!(status, Status::Ok);
     assert_eq!(json["state"], "draining");

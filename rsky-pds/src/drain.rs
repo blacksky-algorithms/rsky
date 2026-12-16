@@ -138,7 +138,10 @@ mod tests {
     use crate::crawlers::Crawlers;
     use crate::lifecycle::LifecycleStore;
     use crate::sequencer::Sequencer;
-    use rsky_repo::types::{PreparedCreateOrUpdate, PreparedWrite, WriteOpAction};
+    use rsky_repo::types::{
+        BlobConstraint, PreparedBlobRef, PreparedCreateOrUpdate, PreparedDelete, PreparedWrite,
+        WriteOpAction,
+    };
     use secp256k1::{Keypair, Secp256k1, SecretKey};
     use tokio::sync::RwLock;
 
@@ -155,6 +158,10 @@ mod tests {
     }
 
     async fn world(allowlist: &str) -> World {
+        world_running(allowlist, BackgroundQueue::default()).await
+    }
+
+    async fn world_running(allowlist: &str, background: BackgroundQueue) -> World {
         let dir = tempfile::tempdir().unwrap();
         let lifecycle = LifecycleStore::open(dir.path().join("rsky/lifecycle.sqlite"))
             .await
@@ -167,7 +174,7 @@ mod tests {
                 directory: dir.path().join("actors").to_str().unwrap().to_owned(),
                 cache_size: 10,
             },
-            BackgroundQueue::default(),
+            background,
             lifecycle,
         )
         .with_admission(Arc::new(Admission::from_file(&path).unwrap()))
@@ -380,5 +387,63 @@ mod tests {
         assert_eq!(status.repair_pending, 1);
         assert!(!status.fully_drained);
         let _ = world.dir.path();
+    }
+
+    /// Work journaled by a write may still wait in the background.
+    #[tokio::test]
+    async fn a_drain_does_the_blob_work_still_waiting() {
+        let stalled = BackgroundQueue::new(0);
+        let world = world_running("version = 1\ndefault = \"active\"\n", stalled).await;
+        world.actor_store.create(DID, &keypair()).await.unwrap();
+        let mut txn = world
+            .actor_store
+            .transact(DID.to_owned(), world.blobstore.clone())
+            .await
+            .unwrap();
+        txn.create_repo(vec![], true).await.unwrap();
+        let metadata = txn
+            .blob
+            .upload_blob_and_get_metadata("text/plain".to_owned(), b"photo".to_vec())
+            .await
+            .unwrap();
+        let photo = txn.blob.track_untethered_blob(metadata).await.unwrap();
+        let cid = photo.get_cid().unwrap();
+        let PreparedWrite::Create(mut create) = post("3lfixtureaa2a") else {
+            unreachable!()
+        };
+        create.blobs = vec![PreparedBlobRef {
+            cid,
+            mime_type: photo.get_mime_type().to_owned(),
+            constraints: BlobConstraint {
+                max_size: None,
+                accept: None,
+            },
+        }];
+        let deletion = PreparedWrite::Delete(PreparedDelete {
+            action: WriteOpAction::Delete,
+            uri: create.uri.clone(),
+            swap_cid: None,
+        });
+        txn.process_writes(vec![PreparedWrite::Create(create)], None)
+            .await
+            .unwrap();
+        txn.process_writes(vec![deletion], None).await.unwrap();
+        drop(txn);
+        assert!(world.blobstore.has_stored(cid).await.unwrap());
+
+        let drained = drain_did(
+            &world.actor_store,
+            &world.sequencer,
+            &world.account_manager,
+            &world.repairs,
+            &world.lock_dir,
+            world.blobstore.clone(),
+            DID,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(drained.fully_drained, "{drained:?}");
+        assert!(!world.blobstore.has_stored(cid).await.unwrap());
     }
 }

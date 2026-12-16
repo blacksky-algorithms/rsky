@@ -689,6 +689,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_attestation_is_taken_once() {
+        let auth = authority();
+        let policy = member_policy(&["did:plc:member"]);
+        let (delegation, user_key) = user_delegation(&auth, "did:plc:member", 1000);
+        let attestation = attestation_jwt(&auth, 1000);
+        let used = InMemoryJtiStore::default();
+        let resolver = FixedKey(user_key);
+        let binding = Confirmation::jkt("test-jkt");
+        let ask = || {
+            auth.get_space_credential(
+                Some(&delegation),
+                Some(&attestation),
+                &policy,
+                &resolver,
+                &InlineJwksFetcher,
+                &used,
+                1000,
+                "jti".into(),
+                &binding,
+            )
+        };
+        ask().await.unwrap();
+        let refusal = ask().await.unwrap_err();
+        assert!(
+            matches!(&refusal, HostError::Attestation(reason) if reason == "jti replayed"),
+            "{refusal:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn allowlist_refuses_a_non_member_as_a_user_first() {
         let auth = authority();
         let policy = allowlist_policy(&["did:plc:member"], vec![CLIENT_ID.to_string()]);

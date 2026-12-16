@@ -21,6 +21,15 @@ fn space_uri() -> String {
     format!("at://{DID}/space/{SPACE_TYPE}/main")
 }
 
+fn actor_store_path(dir: &std::path::Path) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(DID.as_bytes()));
+    dir.join("actors")
+        .join(&hash[0..2])
+        .join(DID)
+        .join("store.sqlite")
+}
+
 /// A server with the OAuth test account, a full-access password session for
 /// it, and a space it owns created with `policy`.
 async fn setup(policy: Value) -> (tempfile::TempDir, Client, String) {
@@ -98,7 +107,7 @@ async fn update_space(client: &Client, token: &str, policy: Value) {
 
 #[tokio::test]
 async fn update_space_publishes_and_unpublishes_existing_members() {
-    let (_dir, client, token) = setup(json!({"$type": "com.atproto.memberspace.policy"})).await;
+    let (dir, client, token) = setup(json!({"$type": "com.atproto.memberspace.policy"})).await;
     let (status, body) = post_json(
         &client,
         "/xrpc/com.atproto.memberspace.putMember",
@@ -124,6 +133,16 @@ async fn update_space_publishes_and_unpublishes_existing_members() {
     assert_eq!(status, Status::Ok, "{body}");
     // Not published while the flag is off.
     assert_eq!(member_records(&client, &token).await, vec![]);
+    // Older versions stored the authority as a member of its own space. It is
+    // not published as one.
+    rusqlite::Connection::open(actor_store_path(dir.path()))
+        .unwrap()
+        .execute(
+            "INSERT INTO space_member (space_uri, did, read, write, added_at) \
+             VALUES (?1, ?2, 1, 1, '2026-01-01T00:00:00.000Z')",
+            [space_uri().as_str(), DID],
+        )
+        .unwrap();
 
     update_space(
         &client,
@@ -454,4 +473,23 @@ async fn published_records_sit_at_the_paths_the_spec_names() {
         vec![MEMBER],
         "the member record is not keyed by the member's did"
     );
+}
+
+/// Only a memberspace has a member list to change.
+#[tokio::test]
+async fn a_space_of_another_policy_has_no_members_to_put() {
+    let (_dir, client, token) = setup(json!({
+        "$type": "com.atproto.managedspace.policy",
+        "managingApp": "did:web:app.example.com#manager"
+    }))
+    .await;
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.memberspace.putMember",
+        &token,
+        json!({"space": space_uri(), "did": MEMBER, "read": true, "write": false}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "PolicyMismatch", "{body}");
 }

@@ -396,6 +396,10 @@ impl PermissionSetResolver {
     /// rest once that has taken as long as one look-up may, or the scopes
     /// would grow longer than they may.
     pub async fn declare_collections(&self, scopes: &mut [String]) {
+        self.declare_within(FETCH_TIMEOUT, scopes).await;
+    }
+
+    async fn declare_within(&self, patience: Duration, scopes: &mut [String]) {
         let started = Instant::now();
         let mut length: usize = scopes.iter().map(String::len).sum();
         for scope in scopes {
@@ -420,7 +424,7 @@ impl PermissionSetResolver {
                     tracing::warn!(%scope, %error, "a space grant's collections are unknown");
                 }
             }
-            if started.elapsed() > FETCH_TIMEOUT {
+            if started.elapsed() > patience {
                 tracing::warn!(length, "no time left to fill in space grants");
                 break;
             }
@@ -1020,6 +1024,11 @@ mod tests {
         resolver.declare_collections(&mut scopes).await;
         let filled: Vec<bool> = scopes.iter().zip(&bare).map(|(a, b)| a != b).collect();
         assert_eq!(filled, [true, true, false]);
+
+        let mut late = bare.clone();
+        resolver.declare_within(Duration::ZERO, &mut late).await;
+        assert_ne!(late[0], bare[0]);
+        assert_eq!(late[1..], bare[1..], "no time was left for these");
         assert!(scopes.iter().map(String::len).sum::<usize>() <= MAX_SCOPE_LENGTH);
     }
 
