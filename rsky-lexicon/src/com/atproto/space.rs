@@ -784,6 +784,102 @@ pub struct NotifySpaceDeletedInput {
     pub space: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListWritersParams {
+    pub space: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "$type")]
+pub enum WriterEntry {
+    #[serde(rename = "com.atproto.space.defs#repoWrite")]
+    RepoWrite {
+        repo: String,
+        #[serde(rename = "repoRev")]
+        repo_rev: String,
+        #[serde(with = "crate::atproto_bytes")]
+        data: Vec<u8>,
+        #[serde(rename = "spaceRev")]
+        space_rev: String,
+    },
+    #[serde(rename = "com.atproto.space.defs#repoRemoved")]
+    RepoRemoved {
+        repo: String,
+        #[serde(rename = "spaceRev")]
+        space_rev: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListWritersOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    pub repos: Vec<WriterEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmRegistrationInput {
+    pub space: String,
+    pub token: String,
+    pub challenge: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmRegistrationOutput {
+    pub challenge: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "$type")]
+pub enum SpaceUpdateEvent {
+    #[serde(rename = "com.atproto.space.defs#repoWrite")]
+    RepoWrite {
+        repo: String,
+        #[serde(rename = "repoRev")]
+        repo_rev: String,
+        #[serde(with = "crate::atproto_bytes")]
+        data: Vec<u8>,
+        #[serde(rename = "spaceRev")]
+        space_rev: String,
+        #[serde(
+            rename = "prevSpaceRev",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        prev_space_rev: Option<String>,
+    },
+    #[serde(rename = "com.atproto.space.defs#repoRemoved")]
+    RepoRemoved {
+        repo: String,
+        #[serde(rename = "spaceRev")]
+        space_rev: String,
+        #[serde(
+            rename = "prevSpaceRev",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        prev_space_rev: Option<String>,
+    },
+    #[serde(rename = "com.atproto.space.notifySpaceUpdate#registrationExpired")]
+    RegistrationExpired {
+        #[serde(rename = "spaceRev", default, skip_serializing_if = "Option::is_none")]
+        space_rev: Option<String>,
+    },
+    #[serde(rename = "com.atproto.space.notifySpaceUpdate#spaceDeleted")]
+    SpaceDeleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifySpaceUpdateInput {
+    pub space: String,
+    pub token: String,
+    pub update: SpaceUpdateEvent,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1497,6 +1593,108 @@ mod tests {
                 space: SPACE.to_string(),
             },
             r#"{"space":"at://did:plc:auth/space/com.example.forum/self"}"#,
+        );
+    }
+
+    #[test]
+    fn beta_list_writers_roundtrip() {
+        let beta_space = "at:space/did:plc:auth/com.example.forum/self";
+        roundtrip(
+            &ListWritersParams {
+                space: beta_space.to_string(),
+                limit: Some(50),
+                cursor: Some("3jzfcijpj2z2a".to_string()),
+            },
+            r#"{"space":"at:space/did:plc:auth/com.example.forum/self","limit":50,"cursor":"3jzfcijpj2z2a"}"#,
+        );
+        roundtrip(
+            &ListWritersOutput {
+                cursor: Some("3jzfcijpj2z2d".to_string()),
+                repos: vec![
+                    WriterEntry::RepoWrite {
+                        repo: "did:plc:alice".to_string(),
+                        repo_rev: "3jzfcijpj2z2b".to_string(),
+                        data: vec![1, 2, 3],
+                        space_rev: "3jzfcijpj2z2c".to_string(),
+                    },
+                    WriterEntry::RepoRemoved {
+                        repo: "did:plc:bob".to_string(),
+                        space_rev: "3jzfcijpj2z2d".to_string(),
+                    },
+                ],
+            },
+            r#"{"cursor":"3jzfcijpj2z2d","repos":[{"$type":"com.atproto.space.defs#repoWrite","repo":"did:plc:alice","repoRev":"3jzfcijpj2z2b","data":{"$bytes":"AQID"},"spaceRev":"3jzfcijpj2z2c"},{"$type":"com.atproto.space.defs#repoRemoved","repo":"did:plc:bob","spaceRev":"3jzfcijpj2z2d"}]}"#,
+        );
+    }
+
+    #[test]
+    fn beta_confirm_registration_and_notify_space_update_roundtrip() {
+        let beta_space = "at:space/did:plc:auth/com.example.forum/self";
+        roundtrip(
+            &ConfirmRegistrationInput {
+                space: beta_space.to_string(),
+                token: "tok-1".to_string(),
+                challenge: "chal-1".to_string(),
+            },
+            r#"{"space":"at:space/did:plc:auth/com.example.forum/self","token":"tok-1","challenge":"chal-1"}"#,
+        );
+        roundtrip(
+            &ConfirmRegistrationOutput {
+                challenge: "chal-1".to_string(),
+            },
+            r#"{"challenge":"chal-1"}"#,
+        );
+        roundtrip(
+            &NotifySpaceUpdateInput {
+                space: beta_space.to_string(),
+                token: "tok-1".to_string(),
+                update: SpaceUpdateEvent::RepoWrite {
+                    repo: "did:plc:alice".to_string(),
+                    repo_rev: "3jzfcijpj2z2b".to_string(),
+                    data: vec![1, 2, 3],
+                    space_rev: "3jzfcijpj2z2c".to_string(),
+                    prev_space_rev: Some("3jzfcijpj2z2a".to_string()),
+                },
+            },
+            r#"{"space":"at:space/did:plc:auth/com.example.forum/self","token":"tok-1","update":{"$type":"com.atproto.space.defs#repoWrite","repo":"did:plc:alice","repoRev":"3jzfcijpj2z2b","data":{"$bytes":"AQID"},"spaceRev":"3jzfcijpj2z2c","prevSpaceRev":"3jzfcijpj2z2a"}}"#,
+        );
+        roundtrip(
+            &NotifySpaceUpdateInput {
+                space: beta_space.to_string(),
+                token: "tok-1".to_string(),
+                update: SpaceUpdateEvent::RepoRemoved {
+                    repo: "did:plc:bob".to_string(),
+                    space_rev: "3jzfcijpj2z2d".to_string(),
+                    prev_space_rev: None,
+                },
+            },
+            r#"{"space":"at:space/did:plc:auth/com.example.forum/self","token":"tok-1","update":{"$type":"com.atproto.space.defs#repoRemoved","repo":"did:plc:bob","spaceRev":"3jzfcijpj2z2d"}}"#,
+        );
+        roundtrip(
+            &NotifySpaceUpdateInput {
+                space: beta_space.to_string(),
+                token: "tok-1".to_string(),
+                update: SpaceUpdateEvent::RegistrationExpired {
+                    space_rev: Some("3jzfcijpj2z2e".to_string()),
+                },
+            },
+            r#"{"space":"at:space/did:plc:auth/com.example.forum/self","token":"tok-1","update":{"$type":"com.atproto.space.notifySpaceUpdate#registrationExpired","spaceRev":"3jzfcijpj2z2e"}}"#,
+        );
+        roundtrip(
+            &NotifySpaceUpdateInput {
+                space: beta_space.to_string(),
+                token: "tok-1".to_string(),
+                update: SpaceUpdateEvent::RegistrationExpired { space_rev: None },
+            },
+            r#"{"space":"at:space/did:plc:auth/com.example.forum/self","token":"tok-1","update":{"$type":"com.atproto.space.notifySpaceUpdate#registrationExpired"}}"#,
+        );
+        roundtrip(
+            &NotifySpaceUpdateInput {
+                space: beta_space.to_string(),
+                token: "tok-1".to_string(),
+                update: SpaceUpdateEvent::SpaceDeleted,
+            },
+            r#"{"space":"at:space/did:plc:auth/com.example.forum/self","token":"tok-1","update":{"$type":"com.atproto.space.notifySpaceUpdate#spaceDeleted"}}"#,
         );
     }
 }
