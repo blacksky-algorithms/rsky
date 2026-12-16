@@ -257,7 +257,7 @@ pub async fn access_check(
         Ok(access) => Outcome::Success(access),
         Err(error) => match error.downcast_ref() {
             Some(AuthError::AccountDeactivated(error)) => Outcome::Error((
-                Status::BadRequest,
+                Status::Unauthorized,
                 AuthError::AccountDeactivated(error.to_string()),
             )),
             Some(AuthError::AccountNotFound(error)) => Outcome::Error((
@@ -265,7 +265,7 @@ pub async fn access_check(
                 AuthError::AccountNotFound(error.to_string()),
             )),
             Some(AuthError::AccountTakedown(error)) => Outcome::Error((
-                Status::BadRequest,
+                Status::Unauthorized,
                 AuthError::AccountTakedown(error.to_string()),
             )),
             Some(AuthError::AuthRequired(error)) => Outcome::Error((
@@ -313,7 +313,8 @@ impl<'r> FromRequest<'r> for AccessFullImport {
     }
 }
 
-/// Auth for the permissioned-space session surface.
+/// Auth for the permissioned-space session surface, for an account that is
+/// neither taken down nor deactivated.
 ///
 /// A full session passes. So does an OAuth session that speaks the granular
 /// scope grammar -- its `space:` grants (inline or resolved from an
@@ -330,16 +331,51 @@ impl<'r> FromRequest<'r> for AccessSpace {
     type Error = AuthError;
 
     async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        AccessSpace::from_request_admitting(req, &[]).await
+        space_access(req, &[], Some(true), Some(true))
+            .await
+            .map(|access| AccessSpace { access })
     }
 }
 
-/// [`AccessSpace`] that also admits a taken-down account's own session.
+/// [`AccessSpace`] that also admits a deactivated account, which an account
+/// is on its new host while its spaces are imported (0016 §Account migration).
+pub struct AccessSpaceImport {
+    pub access: AccessOutput,
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for AccessSpaceImport {
+    type Error = AuthError;
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        space_access(req, &[], Some(true), Some(false))
+            .await
+            .map(|access| AccessSpaceImport { access })
+    }
+}
+
+/// [`AccessSpace`] for what an account reads of its own spaces, whatever its
+/// status.
+pub struct AccessSpaceRead {
+    pub access: AccessOutput,
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for AccessSpaceRead {
+    type Error = AuthError;
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        space_access(req, &[], None, None)
+            .await
+            .map(|access| AccessSpaceRead { access })
+    }
+}
+
+/// [`AccessSpaceRead`] that also admits a taken-down account's own session.
 ///
 /// 0016 §Account migration: a taken-down account "should still be able to
 /// export its spaces through `listSpaces`, `exportSpaceMeta`, `getRepo`,
-/// `listBlobs`, and `getBlob`". The first two take this guard. No other
-/// space method does, so a taken-down account still cannot write.
+/// `listBlobs`, and `getBlob`". The first two take this guard.
 pub struct AccessSpaceAllowTakendown {
     pub access: AccessOutput,
 }
@@ -349,11 +385,9 @@ impl<'r> FromRequest<'r> for AccessSpaceAllowTakendown {
     type Error = AuthError;
 
     async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        AccessSpace::from_request_admitting(req, &[AuthScope::Takendown])
+        space_access(req, &[AuthScope::Takendown], None, None)
             .await
-            .map(|space| AccessSpaceAllowTakendown {
-                access: space.access,
-            })
+            .map(|access| AccessSpaceAllowTakendown { access })
     }
 }
 
@@ -368,41 +402,43 @@ pub(crate) fn may_use_spaces(credentials: &Credentials, additional: &[AuthScope]
     full_access || credentials.granted_scopes.is_some()
 }
 
-impl AccessSpace {
-    /// The guard, admitting `additional` session scopes as full access
-    /// beside the usual ones.
-    async fn from_request_admitting(
-        req: &Request<'_>,
-        additional: &[AuthScope],
-    ) -> Outcome<Self, AuthError> {
-        let mut scopes = vec![
-            AuthScope::Access,
-            AuthScope::AppPass,
-            AuthScope::AppPassPrivileged,
-        ];
-        scopes.extend_from_slice(additional);
-        let outcome = access_check(req, scopes, None).await;
-        match outcome {
-            Outcome::Success(access) => {
-                if access
-                    .credentials
-                    .as_ref()
-                    .is_some_and(|credentials| may_use_spaces(credentials, additional))
-                {
-                    Outcome::Success(AccessSpace { access })
-                } else {
-                    let error =
-                        AuthError::BadJwt("space methods require an OAuth session".to_string());
-                    req.local_cache(|| Some(ApiError::from(&error)));
-                    Outcome::Error((Status::BadRequest, error))
-                }
+/// The space guards' check, admitting `additional` session scopes as full
+/// access beside the usual ones.
+async fn space_access(
+    req: &Request<'_>,
+    additional: &[AuthScope],
+    check_takedown: Option<bool>,
+    check_deactivated: Option<bool>,
+) -> Outcome<AccessOutput, AuthError> {
+    let mut scopes = vec![
+        AuthScope::Access,
+        AuthScope::AppPass,
+        AuthScope::AppPassPrivileged,
+    ];
+    scopes.extend_from_slice(additional);
+    let opts = ValidateAccessTokenOpts {
+        check_takedown,
+        check_deactivated,
+    };
+    match access_check(req, scopes, Some(opts)).await {
+        Outcome::Success(access) => {
+            if access
+                .credentials
+                .as_ref()
+                .is_some_and(|credentials| may_use_spaces(credentials, additional))
+            {
+                Outcome::Success(access)
+            } else {
+                let error = AuthError::BadJwt("space methods require an OAuth session".to_string());
+                req.local_cache(|| Some(ApiError::from(&error)));
+                Outcome::Error((Status::BadRequest, error))
             }
-            Outcome::Error(error) => {
-                req.local_cache(|| Some(ApiError::from(&error.1)));
-                Outcome::Error(error)
-            }
-            Outcome::Forward(_) => panic!("Outcome::Forward returned"),
         }
+        Outcome::Error(error) => {
+            req.local_cache(|| Some(ApiError::from(&error.1)));
+            Outcome::Error(error)
+        }
+        Outcome::Forward(_) => panic!("Outcome::Forward returned"),
     }
 }
 

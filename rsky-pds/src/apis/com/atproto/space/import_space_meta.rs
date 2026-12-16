@@ -7,7 +7,7 @@ use crate::apis::com::atproto::space::{
     parse_space_uri, read_archive, require_manage, space_def_error,
 };
 use crate::apis::ApiError;
-use crate::auth_verifier::AccessSpace;
+use crate::auth_verifier::AccessSpaceImport;
 use crate::space_scope::ManageOp;
 use rocket::data::Data;
 use rocket::State;
@@ -28,7 +28,7 @@ fn invalid_space_meta(message: impl Into<String>) -> ApiError {
 #[rocket::post("/xrpc/com.atproto.space.importSpaceMeta", data = "<body>")]
 pub async fn space_import_space_meta(
     body: Data<'_>,
-    auth: AccessSpace,
+    auth: AccessSpaceImport,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
 ) -> Result<(), ApiError> {

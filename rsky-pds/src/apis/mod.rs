@@ -358,6 +358,7 @@ pub enum ApiError {
     RuntimeError,
     InvalidLogin,
     AccountTakendown,
+    AccountDeactivated,
     InvalidRequest(String),
     ExpiredToken,
     /// A refresh token that was revoked or already rotated past its grace period.
@@ -452,6 +453,12 @@ impl<'r, 'o: 'r> ::rocket::response::Responder<'r, 'o> for ApiError {
                 401,
                 "AccountTakedown",
                 "Account has been taken down".to_string(),
+                __req,
+            ),
+            ApiError::AccountDeactivated => json_error(
+                401,
+                "AccountDeactivated",
+                "Account is deactivated".to_string(),
                 __req,
             ),
             ApiError::RepoNotFound(message) => json_error(400, "RepoNotFound", message, __req),
@@ -946,6 +953,8 @@ impl From<&AuthError> for ApiError {
             }
             AuthError::Forbidden(message) => ApiError::Forbidden(message.clone()),
             AuthError::BadJwt(message) => ApiError::InvalidToken(message.clone()),
+            AuthError::AccountTakedown(_) => ApiError::AccountTakendown,
+            AuthError::AccountDeactivated(_) => ApiError::AccountDeactivated,
             // A revoked credential, or one from an untrusted issuer or for
             // the wrong audience, is an authentication failure and surfaces
             // as 401.

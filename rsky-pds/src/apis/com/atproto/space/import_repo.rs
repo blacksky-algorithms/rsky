@@ -7,7 +7,7 @@ use crate::apis::com::atproto::space::{
     parse_space_uri, read_archive, require_repo_matches_subject, space_error,
 };
 use crate::apis::ApiError;
-use crate::auth_verifier::AccessSpace;
+use crate::auth_verifier::AccessSpaceImport;
 use crate::space_auth::session_permits;
 use crate::space_scope::{SpaceAction, SpaceRequest};
 use rocket::data::Data;
@@ -36,7 +36,7 @@ fn invalid_repo_file(message: impl Into<String>) -> ApiError {
 pub async fn space_import_repo(
     space: Option<String>,
     body: Data<'_>,
-    auth: AccessSpace,
+    auth: AccessSpaceImport,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
 ) -> Result<(), ApiError> {

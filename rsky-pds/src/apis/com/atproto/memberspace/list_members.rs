@@ -4,7 +4,7 @@ use crate::apis::com::atproto::memberspace::require_memberspace;
 use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{parse_space_uri, require_read_self, space_def_error};
 use crate::apis::ApiError;
-use crate::auth_verifier::AccessSpace;
+use crate::auth_verifier::AccessSpaceRead;
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::memberspace::{ListMembersOutput, Member};
@@ -17,7 +17,7 @@ pub async fn memberspace_list_members(
     space: String,
     limit: Option<i64>,
     cursor: Option<String>,
-    auth: AccessSpace,
+    auth: AccessSpaceRead,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
 ) -> Result<Json<ListMembersOutput>, ApiError> {

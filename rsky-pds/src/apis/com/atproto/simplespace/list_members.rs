@@ -3,7 +3,7 @@ use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::memberspace::list_members::memberspace_list_members;
 use crate::apis::com::atproto::simplespace::adapters::new_member_to_old;
 use crate::apis::ApiError;
-use crate::auth_verifier::AccessSpace;
+use crate::auth_verifier::AccessSpaceRead;
 use rocket::serde::json::Json;
 use rocket::State;
 #[allow(deprecated)]
@@ -20,7 +20,7 @@ pub async fn simplespace_list_members(
     space: String,
     limit: Option<i64>,
     cursor: Option<String>,
-    auth: AccessSpace,
+    auth: AccessSpaceRead,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
 ) -> Result<Json<ListMembersOutput>, ApiError> {

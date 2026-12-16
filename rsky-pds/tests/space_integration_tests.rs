@@ -6886,6 +6886,84 @@ async fn a_taken_down_account_can_still_export_its_spaces() {
     assert_ne!(status, Status::Ok, "createRecord: {body}");
 }
 
+/// An account that is taken down, or deactivated, changes nothing in its
+/// spaces and lets no app speak for it in another's. Its archives are taken
+/// while it is deactivated, as it is on its new host until it has moved
+/// (0016 §Account migration), and it always reads its own member lists.
+#[tokio::test]
+async fn an_account_that_is_not_active_changes_nothing_in_its_spaces() {
+    use rsky_lexicon::com::atproto::admin::StatusAttr;
+    const CHANGES: [&str; 18] = [
+        "com.atproto.space.createSpace",
+        "com.atproto.space.updateSpace",
+        "com.atproto.space.deleteSpace",
+        "com.atproto.space.createRecord",
+        "com.atproto.space.putRecord",
+        "com.atproto.space.deleteRecord",
+        "com.atproto.space.applyWrites",
+        "com.atproto.space.clearRecords",
+        "com.atproto.space.removeWriter",
+        "com.atproto.memberspace.putMember",
+        "com.atproto.memberspace.putMembers",
+        "com.atproto.memberspace.removeMember",
+        "com.atproto.memberspace.removeMembers",
+        "com.atproto.simplespace.createSpace",
+        "com.atproto.simplespace.updateSpace",
+        "com.atproto.simplespace.deleteSpace",
+        "com.atproto.simplespace.addMember",
+        "com.atproto.simplespace.removeMember",
+    ];
+    const IMPORTS: [(&str, &str); 2] = [
+        ("com.atproto.space.importRepo", "InvalidRepoFile"),
+        ("com.atproto.space.importSpaceMeta", "InvalidSpaceMeta"),
+    ];
+    let s = setup().await;
+    let accounts = s.client.rocket().state::<AccountManager>().unwrap();
+    let takedown = |applied| StatusAttr {
+        applied,
+        r#ref: applied.then(|| "test-takedown".to_string()),
+    };
+    let refusal_of = |(status, body): (Status, Value)| {
+        assert_ne!(status, Status::Ok, "{body}");
+        body["error"].as_str().unwrap_or_default().to_string()
+    };
+    for refused_as in ["AccountTakedown", "AccountDeactivated"] {
+        let taken_down = refused_as == "AccountTakedown";
+        if taken_down {
+            let status = takedown(true);
+            accounts.takedown_account(AUTHOR_DID, status).await.unwrap();
+        } else {
+            let status = takedown(false);
+            accounts.takedown_account(AUTHOR_DID, status).await.unwrap();
+            accounts.deactivate_account(AUTHOR_DID, None).await.unwrap();
+        }
+        for method in CHANGES {
+            let path = format!("/xrpc/{method}");
+            let answer = post_json(&s.client, &path, &s.author_token, json!({})).await;
+            assert_eq!(refusal_of(answer), refused_as, "{method}");
+        }
+        let delegation = format!(
+            "/xrpc/com.atproto.space.getDelegationToken?space={}",
+            s.space
+        );
+        let answer = get_json(&s.client, &delegation, &s.author_token).await;
+        assert_eq!(refusal_of(answer), refused_as, "getDelegationToken");
+        for (method, unreadable) in IMPORTS {
+            let path = format!("/xrpc/{method}");
+            let answer = post_bytes(&s.client, &path, &s.author_token, vec![0]).await;
+            let expected = if taken_down { refused_as } else { unreadable };
+            assert_eq!(refusal_of(answer), expected, "{method}");
+        }
+        for group in ["memberspace", "simplespace"] {
+            let path = format!("/xrpc/com.atproto.{group}.listMembers?space={}", s.space);
+            let (status, body) = get_json(&s.client, &path, &s.author_token).await;
+            assert_eq!(status, Status::Ok, "{path}: {body}");
+        }
+    }
+    accounts.activate_account(AUTHOR_DID).await.unwrap();
+    create_post(&s, "3kback", "active again").await;
+}
+
 /// Reads a vendored lexicon, as `space_lexicon_tests.rs` does.
 fn vendored_lexicon(group: &str, name: &str) -> Value {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
