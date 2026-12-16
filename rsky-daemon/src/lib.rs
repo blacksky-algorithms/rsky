@@ -1,46 +1,40 @@
-//! `rsky-daemon` — the permissioned-data syncer daemon.
-//!
-//! A syncer keeps its own copy of a space by pulling each member's permissioned
-//! repo directly from that member's PDS (there is no relay), verifying the
-//! deniable signed commit, and indexing the records for downstream readers (the
-//! Blacksky appview reads this index). It is a dedicated service — NOT the
-//! appview — because permissioned data is a parallel protocol.
-//!
-//! - [`engine`] — pure incremental sync: apply an oplog to the index, maintain
-//!   the running [`rsky_space::LtHash`], authenticate against the signed
-//!   commit, detect divergence.
-//! - [`recovery`] — full-state recovery from a `getRepo` CAR when incremental
-//!   sync cannot proceed.
-//! - [`xrpc`] / [`repohost`] — HTTP clients for the space host and members'
-//!   repo hosts.
-//! - [`credentials`] — delegation-token → space-credential lifecycle.
-//! - [`notify`] — the inbound `notifyWrite` / `notifySpaceDeleted` listener.
-//! - [`runner`] — the loop composing all of the above.
-//! - [`index`] / [`sqlite_index`] — the synced record index.
+//! Keeps copies of AT Protocol permissioned spaces in step with their authorities.
 
-pub mod config;
-pub mod credentials;
-pub mod dpop;
-pub mod engine;
+pub mod auth;
+pub mod client;
+pub mod driver;
 pub mod error;
-pub mod index;
-pub mod notify;
-pub mod recovery;
-pub mod repohost;
-pub mod runner;
-pub mod sqlite_index;
-pub mod xrpc;
+#[cfg(feature = "host")]
+pub mod host;
+pub mod identity;
+pub mod metrics;
+#[cfg(feature = "server")]
+pub mod server;
+pub mod store;
+pub mod sync;
+// Kept under tests/ so coverage tooling classifies the harness as test code.
+#[cfg(feature = "test-support")]
+#[path = "../tests/harness/mod.rs"]
+pub mod test_support;
+pub mod types;
 
-pub use credentials::{
-    unix_now, CredentialProvider, CredentialSource, DelegationSource, PdsDelegationSource,
-    StaticCredential,
+pub use auth::{NoopAuthProvider, SyncAssertions, SyncAuthProvider};
+pub use driver::{
+    DriverConfig, DriverStopReason, FailureAction, FailurePolicy, FailureState, SpaceDriver,
 };
-pub use engine::{sync_repo, CommitKeyResolver, SyncOutcome};
-pub use error::{DaemonError, Result};
-pub use index::{InMemoryIndex, SpaceIndex};
-pub use notify::{router as notify_router, NotifyState, WriteNotice};
-pub use recovery::recover_repo;
-pub use repohost::{HttpRepoHost, OplogPage, RepoHostClient};
-pub use runner::{run, sync_repo_healing, sync_space_once, RunnerOptions, SweepReport};
-pub use sqlite_index::{SpaceScopedIndex, SqliteIndex};
-pub use xrpc::{HttpSpaceHost, SpaceHostClient};
+pub use error::{DaemonError, ErrorDisposition};
+pub use identity::{IdentityResolver, ResolvedIdentity, RskyIdentityResolver};
+pub use metrics::{NoopMetrics, SyncMetrics};
+pub use rsky_space::SpaceId;
+#[cfg(feature = "sqlite")]
+pub use store::SqliteStore;
+pub use store::{InMemoryStore, NotifyingStore, SpaceStore};
+pub use sync::{
+    confirm_registration, SpaceSyncer, SweepReport, SyncerResources, UpdateAction,
+    DEFAULT_MAX_BLOB_BYTES,
+};
+pub use types::{
+    CanonicalRecord, Clock, Did, NotifyConfig, NotifyToken, Nsid, RecordKey, RecordOp, RepoHead,
+    SecretString, SpaceCredential, SpaceMeta, SpaceSyncerConfig, SystemClock, Tid,
+    VerifiedRepoDelta, VerifiedRepoSnapshot, WriterStatus,
+};

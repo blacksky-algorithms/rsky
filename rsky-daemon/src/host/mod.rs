@@ -1,0 +1,710 @@
+//! A service that syncs many spaces and tells other services what changed.
+
+pub mod acorn;
+pub mod config;
+pub mod db;
+pub mod deliver;
+pub mod identity;
+pub mod import;
+pub mod metrics;
+pub mod outbox;
+pub mod server;
+pub mod store;
+
+use crate::driver::{FailureAction, FailurePolicy, FailureState};
+use crate::error::DaemonError;
+use crate::host::acorn::{Binding, ACK_DELETED, ACK_OBSERVED, ACTIVE, DELETING, REGISTERED};
+use crate::host::config::HostConfig;
+use crate::host::db::{Db, Wake};
+use crate::host::deliver::Destination;
+use crate::host::identity::ServiceIdentity;
+use crate::host::metrics::HostMetrics;
+use crate::host::outbox::{Projector, HOUR_SECS};
+use crate::host::store::SpaceHandle;
+use crate::identity::RskyIdentityResolver;
+use crate::store::sqlite::db_err;
+use crate::sync::{SpaceSyncer, SweepReport, SyncerResources, DEFAULT_MAX_BLOB_BYTES};
+use crate::types::{Clock, NotifyConfig, SpaceSyncerConfig};
+use rsky_identity::safe_fetch::{NetworkPolicy, SafeClient};
+use rsky_space::SpaceId;
+use rusqlite::{params, OptionalExtension};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+/// How long a space stays in use after a notice or a change. Only then is its
+/// registration renewed: one that lapses is told of by the authority once the
+/// space changes.
+pub(crate) const HOT_SECS: i64 = 1800;
+/// When a space is taken up again whose sync never ended.
+const LEASE_SECS: i64 = 900;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_WAIT: Duration = Duration::from_secs(1);
+
+const STATIC: i64 = 1;
+const LISTED: i64 = 2;
+
+type Syncer = SpaceSyncer<SpaceHandle>;
+
+pub struct Host {
+    config: HostConfig,
+    db: Db,
+    clock: Arc<dyn Clock>,
+    http: reqwest::Client,
+    identity: ServiceIdentity,
+    notify_secret: Vec<u8>,
+    resources: SyncerResources,
+    resolver: Arc<RskyIdentityResolver>,
+    metrics: Arc<HostMetrics>,
+    destinations: Vec<Arc<Destination>>,
+    /// The syncers of the spaces in use, with their credentials.
+    live: Mutex<HashMap<i64, Arc<Syncer>>>,
+    running: Mutex<HashSet<i64>>,
+    /// Whether the spaces were listed since the start.
+    listed: AtomicBool,
+    due: Notify,
+    rediscover: Arc<Notify>,
+    written: Arc<Notify>,
+}
+
+/// A space taken up to be synced.
+struct Job {
+    id: i64,
+    space: SpaceId,
+    generation: i64,
+    wake: Wake,
+    lease: i64,
+    hot_until: i64,
+    failures: (u32, u32),
+    unacknowledged: bool,
+}
+
+/// Marks a space as being synced until dropped.
+struct Running<'a>(&'a Mutex<HashSet<i64>>, i64);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        lock(self.0).remove(&self.1);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Host {
+    pub async fn open(config: HostConfig, clock: Arc<dyn Clock>) -> Result<Arc<Self>, DaemonError> {
+        let identity = ServiceIdentity::new(&config.service_did, &config.signing_key)?;
+        let policy = if config.permissive_network {
+            NetworkPolicy::PERMISSIVE
+        } else {
+            NetworkPolicy::PUBLIC
+        };
+        let metrics = Arc::new(HostMetrics::default());
+        let resolver = Arc::new(RskyIdentityResolver::with_clock(
+            config.plc_url.clone(),
+            policy,
+            clock.clone(),
+        ));
+        let resources = SyncerResources {
+            recovery_limiter: Arc::new(Semaphore::new(2)),
+            blob_transfer_limiter: Arc::new(Semaphore::new(1)),
+            safe_http: SafeClient::new(policy, HTTP_TIMEOUT)?,
+            resolver: resolver.clone(),
+            metrics: metrics.clone(),
+            max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
+        };
+        let http = reqwest::Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| DaemonError::Store(error.to_string()))?;
+        let mut destinations = Vec::new();
+        for (projector, url, audience) in [
+            (Projector::Feeds, &config.feeds_url, &config.feeds_did),
+            (Projector::AppView, &config.appview_url, &config.appview_did),
+        ] {
+            let Some(url) = url else { continue };
+            if audience.is_empty() {
+                let name = projector.name();
+                return Err(DaemonError::Identity(format!(
+                    "{name} has a URL but no DID"
+                )));
+            }
+            destinations.push(Arc::new(Destination::new(projector, url, audience)));
+        }
+
+        let db = Db::open(&config.db_path)?;
+        if let Some(index) = config.index_db_path.clone().filter(|path| path.exists()) {
+            let named = db.write(move |tx| import::import(tx, &index)).await?;
+            tracing::info!(named, "read the earlier index");
+        }
+        let now = clock.now().timestamp();
+        let fixed = config.space.as_deref().map(SpaceId::parse).transpose()?;
+        db.write(move |tx| {
+            tx.execute("UPDATE spaces SET sources = sources & ~?1", [STATIC])
+                .map_err(db_err)?;
+            if let Some(space) = fixed {
+                tx.execute(
+                    "INSERT INTO spaces (space, sources, due_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (space) DO UPDATE SET sources = sources | ?2,
+                     status = 'wanted', absent_since = NULL, due_at = ?3",
+                    params![space.space_ref(), STATIC, now],
+                )
+                .map_err(db_err)?;
+            }
+            // Notices were missed while the daemon was down.
+            tx.execute("UPDATE spaces SET due_at = ?1 WHERE hot_until > ?1", [now])
+                .map_err(db_err)?;
+            Ok(())
+        })
+        .await?;
+
+        Ok(Arc::new(Self {
+            notify_secret: match &config.notify_secret {
+                Some(secret) => secret.clone().into_bytes(),
+                None => identity.notify_secret(),
+            },
+            listed: AtomicBool::new(config.spaces_url.is_none()),
+            config,
+            db,
+            clock,
+            http,
+            identity,
+            resources,
+            resolver,
+            metrics,
+            destinations,
+            live: Mutex::default(),
+            running: Mutex::default(),
+            due: Notify::new(),
+            rediscover: Arc::new(Notify::new()),
+            written: Arc::new(Notify::new()),
+        }))
+    }
+
+    pub(crate) fn now(&self) -> i64 {
+        self.clock.now().timestamp()
+    }
+
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.listed.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn destinations(&self) -> &[Arc<Destination>] {
+        &self.destinations
+    }
+
+    /// Run until `stop`, then finish what is under way.
+    pub async fn run(self: &Arc<Self>, stop: CancellationToken) {
+        let mut loops = JoinSet::new();
+        let (host, stopped) = (self.clone(), stop.clone());
+        loops.spawn(async move { host.keep_listing(stopped).await });
+        let (host, stopped) = (self.clone(), stop.clone());
+        loops.spawn(async move { host.keep_syncing(stopped).await });
+        for destination in &self.destinations {
+            let (host, to, stopped) = (self.clone(), destination.clone(), stop.clone());
+            loops.spawn(async move { host.keep_delivering(&to, stopped).await });
+        }
+        while loops.join_next().await.is_some() {
+            stop.cancel();
+        }
+    }
+
+    async fn keep_listing(&self, stop: CancellationToken) {
+        let interval = Duration::from_secs(self.config.sweep_interval_secs.unsigned_abs());
+        while !stop.is_cancelled() {
+            if let Err(error) = self.discover().await {
+                tracing::error!(%error, "could not list the spaces");
+            }
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = self.rediscover.notified() => tokio::time::sleep(IDLE_WAIT).await,
+                () = tokio::time::sleep(interval) => {}
+            }
+        }
+    }
+
+    async fn keep_syncing(self: Arc<Self>, stop: CancellationToken) {
+        let mut jobs = JoinSet::new();
+        while !stop.is_cancelled() {
+            let free = usize::from(self.config.workers).saturating_sub(jobs.len());
+            match self.take_due(free).await {
+                Ok(taken) => {
+                    for job in taken {
+                        let host = self.clone();
+                        jobs.spawn(async move { host.sync(job).await });
+                    }
+                }
+                Err(error) => tracing::error!(%error, "could not read which spaces are due"),
+            }
+            tokio::select! {
+                () = stop.cancelled() => {}
+                Some(_) = jobs.join_next() => {}
+                () = self.due.notified(), if free > 0 => {}
+                () = tokio::time::sleep(IDLE_WAIT) => {}
+            }
+        }
+        while jobs.join_next().await.is_some() {}
+    }
+
+    async fn keep_delivering(&self, to: &Destination, stop: CancellationToken) {
+        let pace = Duration::from_millis(self.config.request_interval_ms);
+        while !stop.is_cancelled() {
+            let written = self.written.notified();
+            let wait = match self.deliver(to).await {
+                Ok(true) => {
+                    tokio::time::sleep(pace).await;
+                    continue;
+                }
+                Ok(false) => IDLE_WAIT,
+                Err(error) => {
+                    tracing::error!(%error, destination = to.projector.name(), "could not deliver");
+                    IDLE_WAIT
+                }
+            };
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = written => {}
+                () = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+
+    /// List the spaces, take up the new ones and let go of those withdrawn.
+    /// A listing that fails changes nothing.
+    pub async fn discover(&self) -> Result<(), DaemonError> {
+        let listing = self.list_spaces().await;
+        self.metrics.discovery(listing.is_ok());
+        let Some(listing) = listing? else {
+            return Ok(());
+        };
+        let (now, grace) = (self.now(), self.config.absent_grace_secs);
+        let (gone, owed) = self
+            .db
+            .write(move |tx| {
+                for binding in &listing {
+                    take_binding(tx, binding, now)?;
+                }
+                let listed: HashSet<String> = listing
+                    .iter()
+                    .map(|binding| binding.space.space_ref())
+                    .collect();
+                let held: Vec<(i64, String, Option<i64>)> = rows(
+                    tx,
+                    "SELECT id, space, absent_since FROM spaces
+                     WHERE sources & 1 = 0 AND status = 'wanted'",
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                let mut gone = Vec::new();
+                for (id, space, absent_since) in held {
+                    match absent_since {
+                        _ if listed.contains(&space) => {}
+                        Some(since) if now - since > grace => {
+                            tracing::warn!(space, "deleting the copy of a space no longer listed");
+                            db::purge(tx, id)?;
+                            gone.push(id);
+                        }
+                        _ => {
+                            tx.execute(
+                                "UPDATE spaces SET absent_since = COALESCE(absent_since, ?2)
+                                 WHERE id = ?1",
+                                params![id, now],
+                            )
+                            .map_err(db_err)?;
+                        }
+                    }
+                }
+                let owed: Vec<(i64, String, i64, bool)> = rows(
+                    tx,
+                    &format!(
+                        "SELECT id, space, generation, acorn_state = '{DELETING}' FROM spaces
+                         WHERE absent_since IS NULL AND (acorn_state = '{DELETING}'
+                         OR (acorn_state = '{REGISTERED}' AND last_synced_at IS NOT NULL))"
+                    ),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
+                gone.extend(
+                    owed.iter()
+                        .filter(|(.., is_deleting)| *is_deleting)
+                        .map(|(id, ..)| id),
+                );
+                Ok((gone, owed))
+            })
+            .await?;
+        self.listed.store(true, Ordering::Release);
+        self.due.notify_one();
+        lock(&self.live).retain(|id, _| !gone.contains(id));
+        for (id, space, generation, is_deleting) in owed {
+            let method = if is_deleting {
+                ACK_DELETED
+            } else {
+                ACK_OBSERVED
+            };
+            let space = SpaceId::parse(&space)?;
+            self.report(method, id, &space, generation).await;
+        }
+        Ok(())
+    }
+
+    /// Acknowledge a stage of a space's life. It is acknowledged again each
+    /// time the spaces are listed, until it has moved on.
+    async fn report(&self, method: &'static str, id: i64, space: &SpaceId, generation: i64) {
+        let noted = match self.acknowledge(method, space, generation).await {
+            Ok(()) => {
+                self.db
+                    .write(move |tx| {
+                        tx.execute(
+                            "UPDATE spaces SET acorn_state = ?3
+                             WHERE id = ?1 AND generation = ?2 AND acorn_state = ?4",
+                            params![id, generation, ACTIVE, REGISTERED],
+                        )
+                        .map_err(db_err)?;
+                        Ok(())
+                    })
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match noted {
+            Ok(()) => {
+                tracing::info!(space = %space.space_ref(), generation, method, "acknowledged")
+            }
+            Err(error) => {
+                tracing::warn!(space = %space.space_ref(), generation, method, %error, "not acknowledged");
+            }
+        }
+    }
+
+    /// Sync every space that is due, and wait for them.
+    pub async fn sync_due(self: &Arc<Self>) -> Result<usize, DaemonError> {
+        let taken = self.take_due(usize::from(self.config.workers)).await?;
+        let count = taken.len();
+        let mut jobs = JoinSet::new();
+        for job in taken {
+            let host = self.clone();
+            jobs.spawn(async move { host.sync(job).await });
+        }
+        while jobs.join_next().await.is_some() {}
+        Ok(count)
+    }
+
+    async fn take_due(&self, most: usize) -> Result<Vec<Job>, DaemonError> {
+        let running = lock(&self.running).clone();
+        let now = self.now();
+        let jobs = self
+            .db
+            .write(move |tx| {
+                let due: Vec<(Job, String)> = rows(
+                    tx,
+                    &format!(
+                        "SELECT id, space, generation, wake, hot_until, transient_failures,
+                         permanent_failures, acorn_state = '{REGISTERED}'
+                         FROM spaces WHERE due_at <= {now} AND COALESCE(retry_at, 0) <= {now}
+                         AND status = 'wanted' AND absent_since IS NULL AND sources != 0
+                         ORDER BY due_at LIMIT {}",
+                        most + running.len()
+                    ),
+                    |row| {
+                        let job = Job {
+                            id: row.get(0)?,
+                            space: SpaceId::new("", "", ""),
+                            generation: row.get(2)?,
+                            wake: Wake::from_number(row.get(3)?),
+                            lease: now + LEASE_SECS,
+                            hot_until: row.get(4)?,
+                            failures: (row.get(5)?, row.get(6)?),
+                            unacknowledged: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
+                        };
+                        Ok((job, row.get(1)?))
+                    },
+                )?;
+                let mut jobs = Vec::new();
+                for (mut job, space) in due {
+                    if running.contains(&job.id) || jobs.len() == most {
+                        continue;
+                    }
+                    job.space = SpaceId::parse(&space)?;
+                    tx.execute(
+                        "UPDATE spaces SET due_at = ?2 WHERE id = ?1",
+                        params![job.id, job.lease],
+                    )
+                    .map_err(db_err)?;
+                    jobs.push(job);
+                }
+                Ok(jobs)
+            })
+            .await?;
+        lock(&self.running).extend(jobs.iter().map(|job| job.id));
+        Ok(jobs)
+    }
+
+    async fn sync(&self, job: Job) {
+        let _running = Running(&self.running, job.id);
+        let syncer = self.syncer(&job);
+        let outcome = bring_up_to_date(&syncer, job.wake).await;
+        if let Err(error) = self.finish(&job, &syncer, outcome).await {
+            tracing::error!(space = %job.space.space_ref(), %error, "could not note a sync");
+        }
+    }
+
+    fn syncer(&self, job: &Job) -> Arc<Syncer> {
+        let mut live = lock(&self.live);
+        if let Some(syncer) = live.get(&job.id) {
+            if syncer.store().generation == job.generation {
+                return syncer.clone();
+            }
+        }
+        let mut config = SpaceSyncerConfig::new(job.space.clone());
+        config.clock = self.clock.clone();
+        config.notify = self
+            .config
+            .notify_endpoint
+            .clone()
+            .map(|endpoint| NotifyConfig {
+                endpoint,
+                token: self.notify_token(&job.space),
+            });
+        let handle = SpaceHandle {
+            db: self.db.clone(),
+            id: job.id,
+            generation: job.generation,
+            space: job.space.clone(),
+            projectors: self.destinations.iter().map(|to| to.projector).collect(),
+            written: self.written.clone(),
+        };
+        let syncer = Arc::new(SpaceSyncer::new(
+            config,
+            Arc::new(handle),
+            self.auth_provider(job.generation),
+            self.resources.clone(),
+        ));
+        live.insert(job.id, syncer.clone());
+        syncer
+    }
+
+    /// Decide when the space is due next.
+    async fn finish(
+        &self,
+        job: &Job,
+        syncer: &Syncer,
+        outcome: Result<SweepReport, DaemonError>,
+    ) -> Result<(), DaemonError> {
+        let now = self.now();
+        let space = job.space.space_ref();
+        let mut failures = FailureState::restore(FailurePolicy::default(), job.failures);
+        let mut hot_until = job.hot_until;
+        let mut is_kept = true;
+        let (next, retry_at) = match &outcome {
+            Ok(report) => {
+                failures.record_success();
+                if report.writers_synced + report.writers_removed > 0 {
+                    hot_until = now + HOT_SECS;
+                }
+                let is_polled = self.config.notify_endpoint.is_none() || !syncer.is_registered();
+                let soon = now + self.config.sweep_interval_secs;
+                let next = if hot_until > now {
+                    let renewal = syncer.cached_credential().await;
+                    renewal.map_or(soon, |held| soon.min(held.renew_at() as i64))
+                } else if is_polled || report.writers_failed > 0 {
+                    soon
+                } else {
+                    is_kept = false;
+                    now + self.config.cold_sweep_hours * HOUR_SECS
+                };
+                tracing::info!(space, ?report, "swept");
+                (Some(next.max(now + 1)), None)
+            }
+            // Bound anew meanwhile, and due already.
+            Err(DaemonError::LeaseLost(_)) => return Ok(()),
+            Err(error) => {
+                self.resources.metrics.record_error(error.disposition());
+                let action = failures.record_error(error.disposition(), self.clock.now());
+                tracing::warn!(space, %error, ?action, "could not sync");
+                match action {
+                    FailureAction::Backoff { next_retry_at: at }
+                    | FailureAction::Parked { next_probe_at: at } => {
+                        (Some(at.timestamp()), Some(at.timestamp()))
+                    }
+                    FailureAction::Halt => {
+                        is_kept = false;
+                        (None, Some(now + HOUR_SECS))
+                    }
+                }
+            }
+        };
+        if !is_kept {
+            lock(&self.live).remove(&job.id);
+        }
+        let is_swept = outcome.is_ok();
+        let (id, lease, generation) = (job.id, job.lease, job.generation);
+        self.db
+            .write(move |tx| {
+                // A notice that came meanwhile has moved the due time.
+                tx.execute(
+                    "UPDATE spaces SET
+                     wake = IIF(?3 AND due_at = ?2, 0, wake),
+                     due_at = IIF(due_at = ?2, ?4, due_at),
+                     retry_at = ?5, hot_until = MAX(hot_until, ?6),
+                     transient_failures = ?7, permanent_failures = ?8
+                     WHERE id = ?1 AND generation = ?9",
+                    params![
+                        id,
+                        lease,
+                        is_swept,
+                        next,
+                        retry_at,
+                        hot_until,
+                        failures.consecutive_transient(),
+                        failures.consecutive_permanent(),
+                        generation
+                    ],
+                )
+                .map_err(db_err)?;
+                Ok(())
+            })
+            .await?;
+        if is_swept && job.unacknowledged {
+            self.report(ACK_OBSERVED, job.id, &job.space, job.generation)
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Bring the gauges up to date.
+    pub(crate) async fn measure(&self) -> Result<(), DaemonError> {
+        let (spaces, outbox) = self
+            .db
+            .read(|tx| {
+                let spaces: Vec<(String, i64)> = rows(
+                    tx,
+                    "SELECT CASE WHEN status = 'wanted' AND absent_since IS NOT NULL
+                     THEN 'absent' WHEN transient_failures + permanent_failures > 0
+                     THEN 'failing' ELSE status END AS state, COUNT(*)
+                     FROM spaces GROUP BY state",
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let outbox: Vec<(String, String, i64)> = rows(
+                    tx,
+                    "SELECT projector, COALESCE(reason, 'due'), COUNT(*)
+                     FROM outbox GROUP BY 1, 2",
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                Ok((spaces, outbox))
+            })
+            .await?;
+        self.metrics.spaces.reset();
+        for (state, count) in spaces {
+            self.metrics.spaces.with_label_values(&[&state]).set(count);
+        }
+        self.metrics.outbox.reset();
+        for (destination, reason, count) in outbox {
+            self.metrics
+                .outbox
+                .with_label_values(&[&destination, &reason])
+                .set(count);
+        }
+        Ok(())
+    }
+}
+
+async fn bring_up_to_date(syncer: &Syncer, wake: Wake) -> Result<SweepReport, DaemonError> {
+    match wake {
+        Wake::Deleted if syncer.confirm_deleted().await? => return Err(DaemonError::SpaceDeleted),
+        Wake::Reauthorize => {
+            syncer.authorize().await?;
+        }
+        Wake::Deleted | Wake::Sweep => {}
+    }
+    syncer.sweep().await
+}
+
+fn rows<T>(
+    tx: &rusqlite::Transaction<'_>,
+    query: &str,
+    read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, DaemonError> {
+    let mut statement = tx.prepare(query).map_err(db_err)?;
+    let rows = statement.query_map([], read).map_err(db_err)?;
+    rows.collect::<Result<_, _>>().map_err(db_err)
+}
+
+/// Note what the listing says of one space.
+fn take_binding(
+    tx: &rusqlite::Transaction<'_>,
+    binding: &Binding,
+    now: i64,
+) -> Result<(), DaemonError> {
+    let space = binding.space.space_ref();
+    let known: Option<(i64, i64, i64, String, Option<i64>)> = tx
+        .query_row(
+            "SELECT id, generation, sources, status, retry_at FROM spaces WHERE space = ?1",
+            [&space],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(db_err)?;
+    let id = match &known {
+        Some((id, ..)) => *id,
+        None => {
+            tx.execute("INSERT INTO spaces (space) VALUES (?1)", [&space])
+                .map_err(db_err)?;
+            tx.last_insert_rowid()
+        }
+    };
+    tx.execute(
+        "UPDATE spaces SET sources = sources | ?2, acorn_state = ?3, absent_since = NULL
+         WHERE id = ?1",
+        params![id, LISTED, binding.state],
+    )
+    .map_err(db_err)?;
+    if binding.state == DELETING {
+        tx.execute(
+            "UPDATE spaces SET generation = ?2 WHERE id = ?1",
+            params![id, binding.generation],
+        )
+        .map_err(db_err)?;
+        return db::purge(tx, id);
+    }
+    let (is_rebound, is_first_listed, is_deleted, retry_at) = match known {
+        Some((_, generation, sources, status, retry_at)) => (
+            generation != binding.generation,
+            sources & LISTED == 0,
+            status == "deleted",
+            retry_at.unwrap_or(0),
+        ),
+        None => (true, true, false, 0),
+    };
+    if is_rebound {
+        // Nothing held is certain to be of the new binding's space.
+        tx.execute(
+            "UPDATE spaces SET generation = ?2, status = 'wanted', last_synced_at = NULL,
+             space_rev = NULL, retry_at = NULL, transient_failures = 0,
+             permanent_failures = 0 WHERE id = ?1",
+            params![id, binding.generation],
+        )
+        .map_err(db_err)?;
+        tx.execute("UPDATE repo_heads SET rev = NULL WHERE space_id = ?1", [id])
+            .map_err(db_err)?;
+    } else if is_deleted && retry_at <= now {
+        tx.execute("UPDATE spaces SET status = 'wanted' WHERE id = ?1", [id])
+            .map_err(db_err)?;
+    } else if is_deleted || !is_first_listed {
+        return Ok(());
+    }
+    db::wake(tx, id, Wake::Sweep, now)
+}

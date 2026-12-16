@@ -319,6 +319,16 @@ pub fn verify_space_credential_binding(
     Ok(binding)
 }
 
+/// Generate a fresh P-256 credential-binding keypair: the `SigningKey` used to
+/// sign `Atproto-Space-Credential` HTTP Message Signatures and its compressed
+/// P-256 `did:key` sent as `credentialKey` in `authorizeSpaceSync`.
+pub fn generate_credential_key() -> (p256::ecdsa::SigningKey, String) {
+    let secret = p256::SecretKey::random(&mut rand::rngs::OsRng);
+    let did_key = crate::kem::p256_did_key(&secret.public_key())
+        .expect("fresh P-256 public key encodes as did:key");
+    (p256::ecdsa::SigningKey::from(secret), did_key)
+}
+
 fn b64(s: &str) -> Result<Vec<u8>> {
     URL_SAFE_NO_PAD
         .decode(s)
@@ -844,5 +854,25 @@ mod tests {
             ),
             Err(SpaceError::InvalidClaim(_))
         ));
+    }
+
+    #[test]
+    fn generate_credential_key_binds_and_signs_credential_use() {
+        let (key_a, did_key_a) = generate_credential_key();
+        let (_, did_key_b) = generate_credential_key();
+        assert_ne!(did_key_a, did_key_b);
+
+        let cnf = Confirmation::kid(&did_key_a).unwrap();
+        assert_eq!(cnf.kid.as_deref(), Some(did_key_a.as_str()));
+
+        let headers =
+            crate::http_signature::sign_credential_use("hdr.pay.sig", "did:plc:repo", &key_a);
+        let req = crate::http_signature::SignedRequest {
+            authorization: &headers.authorization,
+            audience: &headers.audience,
+            signature_input: &headers.signature_input,
+            signature: &headers.signature,
+        };
+        crate::http_signature::verify_credential_use(&req, &did_key_a).unwrap();
     }
 }

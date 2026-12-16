@@ -8225,36 +8225,42 @@ dependencies = [
 
 [[package]]
 name = "rsky-daemon"
-version = "0.4.4"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "axum 0.7.9",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "cid",
  "clap",
  "hex",
+ "hmac 0.12.1",
+ "p256 0.13.2",
+ "prometheus",
  "rand 0.8.5",
  "reqwest 0.12.23",
  "rsky-common",
  "rsky-crypto",
+ "rsky-daemon",
  "rsky-identity",
  "rsky-lexicon",
- "rsky-oauth",
  "rsky-space",
  "rsky-syntax",
  "rusqlite",
  "secp256k1",
  "serde",
- "serde_bytes",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-util",
  "tower 0.4.13",
  "tracing",
  "tracing-subscriber",
+ "url",
  "wiremock",
 ]
 
@@ -8318,7 +8324,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-identity"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8391,7 +8397,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-lexicon"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8465,11 +8471,13 @@ dependencies = [
  "atrium-xrpc-client",
  "aws-config",
  "aws-sdk-s3",
+ "axum 0.7.9",
  "base64 0.22.1",
  "base64-url",
  "base64ct",
  "chrono",
  "cid",
+ "clap",
  "data-encoding",
  "dotenvy",
  "email_address",
@@ -8504,6 +8512,7 @@ dependencies = [
  "rocket_ws",
  "rsky-common",
  "rsky-crypto",
+ "rsky-daemon",
  "rsky-identity",
  "rsky-lexicon",
  "rsky-oauth",
@@ -8683,7 +8692,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-space"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",

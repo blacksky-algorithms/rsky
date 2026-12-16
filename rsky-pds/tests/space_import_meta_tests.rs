@@ -206,5 +206,6 @@ async fn import_space_meta_reads_a_digest_written_as_text() {
         .iter()
         .find(|(key, _)| *key == format!("writer/{WRITER}"))
         .unwrap();
-    assert_eq!(writer["data"], json!(vec![7; 32]), "{writer}");
+    let bytes = format!("{}Bwc", "BwcH".repeat(10));
+    assert_eq!(writer["data"], json!({"$bytes": bytes}), "{writer}");
 }

@@ -38,6 +38,7 @@ pub mod star;
 pub mod types;
 
 pub use car::{repo_car_bytes, repo_car_head, write_car_block, write_repo_car, RepoCarValidator};
+pub use credential::generate_credential_key;
 pub use error::{Result, SpaceError};
 pub use jwk::{verify_es256, EcJwk, JwkSet};
 pub use lthash::LtHash;
@@ -46,4 +47,8 @@ pub use response_mac::{
     compute_response_record_mac, verify_response_mac, RESPONSE_COMMIT_TAG, RESPONSE_RECORD_TAG,
 };
 pub use space_id::{is_space_uri, RecordId, SpaceId};
+pub use star::{
+    canonical_cbor_to_json, extract_blob_cids, json_to_canonical_cbor, validate_repo_star,
+    ValidatedRepoRecord, ValidatedRepoStar,
+};
 pub use types::{RepoOp, RepoRef, SignedCommit};

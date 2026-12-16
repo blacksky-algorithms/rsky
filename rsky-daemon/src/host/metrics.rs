@@ -1,0 +1,136 @@
+use crate::error::ErrorDisposition;
+use crate::host::outbox::Projector;
+use crate::metrics::SyncMetrics;
+use prometheus::{Encoder, IntCounter, IntCounterVec, IntGaugeVec, Opts, Registry, TextEncoder};
+
+/// Counts without a label for each space, of which there may be many.
+pub struct HostMetrics {
+    registry: Registry,
+    sweeps: IntCounter,
+    writers: IntCounter,
+    recoveries: IntCounterVec,
+    mac_retries: IntCounter,
+    errors: IntCounterVec,
+    notices: IntCounterVec,
+    discoveries: IntCounterVec,
+    sent: IntCounterVec,
+    pub(crate) spaces: IntGaugeVec,
+    pub(crate) outbox: IntGaugeVec,
+}
+
+impl Default for HostMetrics {
+    fn default() -> Self {
+        let registry = Registry::new();
+        let counter = |name: &str, help: &str| {
+            let counter = IntCounter::new(name, help).expect("a valid name");
+            registry
+                .register(Box::new(counter.clone()))
+                .expect("a name used once");
+            counter
+        };
+        let counters = |name: &str, help: &str, labels: &[&str]| {
+            let counters = IntCounterVec::new(Opts::new(name, help), labels).expect("a valid name");
+            registry
+                .register(Box::new(counters.clone()))
+                .expect("a name used once");
+            counters
+        };
+        let gauges = |name: &str, help: &str, labels: &[&str]| {
+            let gauges = IntGaugeVec::new(Opts::new(name, help), labels).expect("a valid name");
+            registry
+                .register(Box::new(gauges.clone()))
+                .expect("a name used once");
+            gauges
+        };
+        Self {
+            sweeps: counter("daemon_sweeps_total", "Sweeps of a space that succeeded"),
+            writers: counter("daemon_writers_synced_total", "Repos brought up to date"),
+            recoveries: counters(
+                "daemon_recoveries_total",
+                "Repos fetched whole",
+                &["result"],
+            ),
+            mac_retries: counter("daemon_mac_retries_total", "Responses whose MAC was wrong"),
+            errors: counters("daemon_errors_total", "Failures by what follows", &["kind"]),
+            notices: counters(
+                "daemon_notices_total",
+                "Notices from authorities",
+                &["kind"],
+            ),
+            discoveries: counters(
+                "daemon_discoveries_total",
+                "Listings of the spaces to sync",
+                &["result"],
+            ),
+            sent: counters(
+                "daemon_projected_ops_total",
+                "Operations sent to a destination",
+                &["destination", "result"],
+            ),
+            spaces: gauges("daemon_spaces", "Spaces by state", &["state"]),
+            outbox: gauges(
+                "daemon_outbox_rows",
+                "Records a destination is yet to be told of",
+                &["destination", "reason"],
+            ),
+            registry,
+        }
+    }
+}
+
+fn result(succeeded: bool) -> &'static str {
+    if succeeded {
+        "ok"
+    } else {
+        "error"
+    }
+}
+
+impl HostMetrics {
+    pub(crate) fn notice(&self, kind: &str) {
+        self.notices.with_label_values(&[kind]).inc();
+    }
+
+    pub(crate) fn discovery(&self, succeeded: bool) {
+        self.discoveries
+            .with_label_values(&[result(succeeded)])
+            .inc();
+    }
+
+    pub(crate) fn sent(&self, projector: Projector, succeeded: bool, ops: usize) {
+        self.sent
+            .with_label_values(&[projector.name(), result(succeeded)])
+            .inc_by(ops as u64);
+    }
+
+    pub(crate) fn render(&self) -> String {
+        let mut text = Vec::new();
+        TextEncoder::new()
+            .encode(&self.registry.gather(), &mut text)
+            .expect("writing to memory");
+        String::from_utf8(text).expect("the text format is UTF-8")
+    }
+}
+
+impl SyncMetrics for HostMetrics {
+    fn record_sweep(&self, writers_synced: usize) {
+        self.sweeps.inc();
+        self.writers.inc_by(writers_synced as u64);
+    }
+
+    fn record_recovery(&self, succeeded: bool) {
+        self.recoveries
+            .with_label_values(&[result(succeeded)])
+            .inc();
+    }
+
+    fn record_mac_retry(&self) {
+        self.mac_retries.inc();
+    }
+
+    fn record_error(&self, disposition: ErrorDisposition) {
+        self.errors
+            .with_label_values(&[&format!("{disposition:?}")])
+            .inc();
+    }
+}
