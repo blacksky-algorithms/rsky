@@ -8,6 +8,9 @@ use crate::apis::com::atproto::space::{
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
+use crate::rate_limits::{
+    Caller, RateLimits, CREATE_POINTS, DELETE_POINTS, SPACE_WRITES, UPDATE_POINTS,
+};
 use crate::space_auth::session_permits;
 use crate::space_scope::{SpaceAction, SpaceRequest};
 use crate::write_notices::WriteNotices;
@@ -36,6 +39,8 @@ pub async fn space_apply_writes(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     write_notices: &State<WriteNotices>,
+    limits: &State<RateLimits>,
+    caller: Caller,
 ) -> Result<Json<ApplyWritesOutput>, ApiError> {
     let ApplyWritesInput {
         space,
@@ -52,6 +57,17 @@ pub async fn space_apply_writes(
             "too many writes. max: {MAX_WRITES}"
         )));
     }
+    let points = writes
+        .iter()
+        .map(|write| match write.kind() {
+            Some("create") => CREATE_POINTS,
+            Some("update") => UPDATE_POINTS,
+            _ => DELETE_POINTS,
+        })
+        .sum();
+    limits
+        .consume_all(&SPACE_WRITES, &did, points, caller.bypass)
+        .await?;
     let mut prepared = Vec::with_capacity(writes.len());
     for write in writes {
         let action = match write.kind() {

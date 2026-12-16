@@ -419,13 +419,18 @@ XRPC requests per address per five minutes (repository exports have their
 own 6000), and the per-route limits on session creation, account creation,
 uploads, handle updates, password and email flows, and repository writes
 (creates 3, updates 2, deletes 1 point against 5000 per hour and 35000 per
-day). An exhausted limit answers `429 RateLimitExceeded` with `RateLimit-*`
-and `Retry-After` headers. The address is the first `X-Forwarded-For`
-entry when present. With `PDS_REDIS_SCRATCH_ADDRESS` the windows live in
-that redis under the reference's keys and script (`rl-global-ip:<ip>`,
-`rl-repo-write-hour:<did>`, `com.atproto.server.createSession-0:<key>`,
-and so on), so a reference PDS sharing the redis charges the same budgets;
-a redis that stops answering lets requests through and counts them in
+day). Writes to spaces are counted the same way against a budget of their
+own, and so are changes to a space's members (2 points for each put, 1 for
+each removed). What other servers report (`notifyRepoUpdate`,
+`notifyCredentialsRevoked`) is limited to 1500 an hour and 10000 a day for
+each account they report for. An exhausted limit answers
+`429 RateLimitExceeded` with `RateLimit-*` and `Retry-After` headers. The
+address is the first `X-Forwarded-For` entry when present. With
+`PDS_REDIS_SCRATCH_ADDRESS` the windows live in that redis under the
+reference's keys and script (`rl-global-ip:<ip>`,
+`rl-repo-write-hour:<did>`, `com.atproto.server.createSession-0:<key>`, and
+so on), so a reference PDS sharing the redis charges the same budgets; a
+redis that stops answering lets requests through and counts them in
 `pds_rate_limit_store_errors_total`. Without it the windows live in this
 process's memory.
 

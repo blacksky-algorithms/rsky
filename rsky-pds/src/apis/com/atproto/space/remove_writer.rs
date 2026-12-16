@@ -4,6 +4,7 @@ use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{parse_space_uri, require_manage, space_def_error};
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
+use crate::rate_limits::{Caller, RateLimits, DELETE_POINTS, SPACE_WRITES};
 use crate::space_scope::ManageOp;
 use crate::write_notices::WriteNotices;
 use rocket::serde::json::Json;
@@ -26,11 +27,16 @@ pub async fn space_remove_writer(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     write_notices: &State<WriteNotices>,
+    limits: &State<RateLimits>,
+    caller: Caller,
 ) -> Result<(), ApiError> {
     let RemoveWriterInput { space, did: writer } = body.into_inner();
     let space_id = parse_space_uri(&space)?;
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
+    limits
+        .consume_all(&SPACE_WRITES, &did, DELETE_POINTS, caller.bypass)
+        .await?;
     require_manage(&credentials, &did, &space_id, ManageOp::Update)?;
     let reader = actor_store
         .read(did.clone(), blobstore_factory.blobstore(did.clone()))

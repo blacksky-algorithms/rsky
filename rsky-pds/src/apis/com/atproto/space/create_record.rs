@@ -8,6 +8,7 @@ use crate::apis::com::atproto::space::{
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
+use crate::rate_limits::{Caller, RateLimits, CREATE_POINTS, SPACE_WRITES};
 use crate::space_auth::session_permits;
 use crate::space_scope::{SpaceAction, SpaceRequest};
 use crate::write_notices::WriteNotices;
@@ -29,6 +30,8 @@ pub async fn space_create_record(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     write_notices: &State<WriteNotices>,
+    limits: &State<RateLimits>,
+    caller: Caller,
 ) -> Result<Json<CreateRecordOutput>, ApiError> {
     let CreateRecordInput {
         space,
@@ -41,6 +44,9 @@ pub async fn space_create_record(
     let space_id = parse_space_uri(&space)?;
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
+    limits
+        .consume_all(&SPACE_WRITES, &did, CREATE_POINTS, caller.bypass)
+        .await?;
     require_repo_matches_subject(&repo, &did)?;
     reject_managed_collections(&space_id, &did, &collection)?;
     if ensure_valid_nsid(&collection).is_err() {

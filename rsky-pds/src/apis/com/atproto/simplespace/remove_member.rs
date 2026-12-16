@@ -3,6 +3,7 @@ use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::memberspace::remove_member::memberspace_remove_member;
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
+use crate::rate_limits::{Caller, RateLimits};
 use crate::write_notices::WriteNotices;
 use rocket::serde::json::Json;
 use rocket::State;
@@ -25,6 +26,8 @@ pub async fn simplespace_remove_member(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     write_notices: &State<WriteNotices>,
+    limits: &State<RateLimits>,
+    caller: Caller,
 ) -> Result<(), ApiError> {
     // Legacy API - supported indefinitely
     // Translates old format to new and forwards
@@ -38,6 +41,8 @@ pub async fn simplespace_remove_member(
         actor_store,
         blobstore_factory,
         write_notices,
+        limits,
+        caller,
     )
     .await
 }

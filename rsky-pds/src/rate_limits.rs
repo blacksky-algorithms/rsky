@@ -159,6 +159,12 @@ pub const REQUEST_EMAIL_UPDATE: [Limit; 2] = [
     ),
 ];
 pub const REPO_WRITES: [Limit; 2] = [REPO_WRITE_HOUR, REPO_WRITE_DAY];
+/// What one account may write to spaces, apart from what it writes to its
+/// public repo.
+pub const SPACE_WRITES: [Limit; 2] = [
+    limit("space-write-hour", "rl-space-write-hour", HOUR, 5000),
+    limit("space-write-day", "rl-space-write-day", DAY, 35000),
+];
 /// What one writer's host may report, also under the alpha's `notifyWrite`.
 pub const NOTIFY_REPO_UPDATE: [Limit; 2] = [
     limit(
@@ -192,10 +198,12 @@ pub const NOTIFY_CREDENTIALS_REVOKED: [Limit; 2] = [
 ];
 
 /// Every limit this server charges.
-pub const ALL_LIMITS: [Limit; 24] = [
+pub const ALL_LIMITS: [Limit; 26] = [
     GLOBAL_IP,
     REPO_WRITE_HOUR,
     REPO_WRITE_DAY,
+    SPACE_WRITES[0],
+    SPACE_WRITES[1],
     CREATE_SESSION[0],
     CREATE_SESSION[1],
     CREATE_ACCOUNT[0],
@@ -219,7 +227,8 @@ pub const ALL_LIMITS: [Limit; 24] = [
     NOTIFY_CREDENTIALS_REVOKED[1],
 ];
 
-/// Points a repository write costs, as the reference charges them.
+/// Points a write to a repository or a space costs, as the reference charges
+/// them.
 pub const CREATE_POINTS: u32 = 3;
 pub const UPDATE_POINTS: u32 = 2;
 pub const DELETE_POINTS: u32 = 1;

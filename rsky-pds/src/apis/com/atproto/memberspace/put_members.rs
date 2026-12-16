@@ -8,6 +8,7 @@ use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{parse_space_uri, require_manage, space_def_error};
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
+use crate::rate_limits::{Caller, RateLimits, SPACE_WRITES, UPDATE_POINTS};
 use crate::space_scope::ManageOp;
 use crate::write_notices::WriteNotices;
 use rocket::serde::json::Json;
@@ -30,6 +31,8 @@ pub async fn memberspace_put_members(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     write_notices: &State<WriteNotices>,
+    limits: &State<RateLimits>,
+    caller: Caller,
 ) -> Result<(), ApiError> {
     let PutMembersInput { space, members } = body.into_inner();
     let space_id = parse_space_uri(&space)?;
@@ -37,6 +40,10 @@ pub async fn memberspace_put_members(
     let did = credentials.did.clone().expect("did populated");
     require_manage(&credentials, &did, &space_id, ManageOp::Update)?;
     require_batch_size(members.len())?;
+    let points = UPDATE_POINTS * members.len() as u32;
+    limits
+        .consume_all(&SPACE_WRITES, &did, points, caller.bypass)
+        .await?;
     if let Some(member) = members.iter().find(|m| !m.did.starts_with("did:")) {
         return Err(ApiError::InvalidRequest(format!(
             "invalid did: {}",

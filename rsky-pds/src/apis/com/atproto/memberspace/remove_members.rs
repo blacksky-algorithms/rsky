@@ -8,6 +8,7 @@ use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{parse_space_uri, require_manage, space_def_error};
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
+use crate::rate_limits::{Caller, RateLimits, DELETE_POINTS, SPACE_WRITES};
 use crate::space_scope::ManageOp;
 use crate::write_notices::WriteNotices;
 use rocket::serde::json::Json;
@@ -29,6 +30,8 @@ pub async fn memberspace_remove_members(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     write_notices: &State<WriteNotices>,
+    limits: &State<RateLimits>,
+    caller: Caller,
 ) -> Result<(), ApiError> {
     let RemoveMembersInput { space, dids } = body.into_inner();
     let space_id = parse_space_uri(&space)?;
@@ -36,6 +39,10 @@ pub async fn memberspace_remove_members(
     let did = credentials.did.clone().expect("did populated");
     require_manage(&credentials, &did, &space_id, ManageOp::Update)?;
     require_batch_size(dids.len())?;
+    let points = DELETE_POINTS * dids.len() as u32;
+    limits
+        .consume_all(&SPACE_WRITES, &did, points, caller.bypass)
+        .await?;
     let reader = actor_store
         .read(did.clone(), blobstore_factory.blobstore(did.clone()))
         .await
