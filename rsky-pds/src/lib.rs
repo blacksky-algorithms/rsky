@@ -90,6 +90,15 @@ pub struct SharedIdResolver {
     pub id_resolver: RwLock<IdResolver>,
 }
 
+impl SharedIdResolver {
+    /// The DID a handle resolves to over the network. The look-up runs on a
+    /// copy of the resolver: a slow one must not hold up other resolutions.
+    pub async fn resolve_handle(&self, handle: &String) -> Option<String> {
+        let mut resolver = self.id_resolver.read().await.handle.clone();
+        resolver.resolve(handle).await.ok().flatten()
+    }
+}
+
 pub struct SharedLocalViewer {
     pub local_viewer: RwLock<LocalViewerCreator>,
 }
