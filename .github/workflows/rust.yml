@@ -106,18 +106,20 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ${{ matrix.package }}
+          # The key leaves out the build profile, and a full match is never saved
+          # again, so a change of profile needs a new name here.
+          shared-key: ${{ matrix.package }}-test
+          # build-and-test saves this cache; one saved here holds no build.
+          save-if: false
       - name: Run cargo check for ${{ matrix.package }}
         run: cargo check -p ${{ matrix.package }}
 
   # Parallel build and test job for each package
   build-and-test:
-    needs: [determine-workspace-members, check]
+    needs: determine-workspace-members
     runs-on: ubuntu-latest
     # A test that hangs otherwise burns the 6-hour runner cap before failing.
-    # rsky-pds alone takes about 45 minutes (a 16-minute release build, then
-    # 29 minutes of tests), so the limit leaves it room to grow.
-    timeout-minutes: 75
+    timeout-minutes: 45
     if: ${{ needs.determine-workspace-members.outputs.workspace_members != '[]' }}
     strategy:
       fail-fast: false
@@ -139,9 +141,21 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ${{ matrix.package }}
+          shared-key: ${{ matrix.package }}-test
+      # rsky-pds links over fifty test programs, which takes most of an hour
+      # in release. Its release build is the image build's.
       - name: Run cargo build for ${{ matrix.package }}
+        if: matrix.package != 'rsky-pds'
         run: cargo build --release -p ${{ matrix.package }}
+      - name: Install the mold linker
+        if: matrix.package == 'rsky-pds'
+        run: sudo apt-get update && sudo apt-get install -y mold
+      - name: Run cargo test for rsky-pds
+        if: matrix.package == 'rsky-pds'
+        run: mold -run cargo test -p rsky-pds
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_PROFILE_TEST_DEBUG: 0
       # rsky-wintermute's DB-backed tests (indexer::tests, ingester::tests) need
       # a live Postgres carrying the Bluesky appview dataplane schema; they are
       # not gated behind a feature or #[ignore], so a stock image alone fails
@@ -179,6 +193,7 @@ jobs:
               -v ON_ERROR_STOP=1 -q < "$migration"
           done
       - name: Run cargo test for ${{ matrix.package }}
+        if: matrix.package != 'rsky-pds'
         run: cargo test --release -p ${{ matrix.package }}
         env:
           DATABASE_URL: postgresql://postgres:postgres@localhost:5432/bsky_test
@@ -196,11 +211,8 @@ jobs:
   # The space interop test, which reads a space from a reference PDS running
   # in a container (rsky-pds/tests/space_interop_tests.rs).
   #
-  # Standalone rather than a step in build-and-test (rsky-pds): that job runs
-  # about 45 minutes against a 75-minute cap, and its headroom is there to be
-  # grown into. Here the test runs beside it instead, so it costs no wall
-  # clock, reports in a fraction of the time when interop breaks, and needs no
-  # release build.
+  # Standalone rather than a step in build-and-test (rsky-pds), so it costs no
+  # wall clock and reports early when interop breaks.
   space-interop:
     needs: determine-workspace-members
     runs-on: ubuntu-latest
@@ -222,8 +234,8 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          # Its own key: build-and-test (rsky-pds) builds in release and runs
-          # beside this, and two jobs writing one key contend.
+          # Its own key: build-and-test (rsky-pds) runs beside this, and two
+          # jobs writing one key contend.
           shared-key: space-interop
       # A step of its own so that ghcr.io being unreachable reads as what it
       # is, rather than as the space tests failing. The image is linux/amd64
@@ -231,10 +243,8 @@ jobs:
       # `--platform linux/amd64` and emulation.
       - name: Pull the reference PDS image
         run: docker pull "$TS_PDS_IMAGE"
-      # Debug, not --release as build-and-test uses: nothing here is
-      # performance-sensitive, and the release build is the slow half of that
-      # job. Without TS_PDS_IMAGE the test skips, so the pull above is what
-      # makes it run.
+      # Without TS_PDS_IMAGE the test skips, so the pull above is what makes it
+      # run.
       - name: Run the space interop test
         run: cargo test -p rsky-pds --test space_interop_tests
       # The other direction: the reference's own client reading a space this
@@ -262,8 +272,6 @@ jobs:
     needs: determine-workspace-members
     runs-on: ubuntu-latest
     env:
-      CARGO_BUILD_JOBS: 2
-      RUST_TEST_THREADS: 2
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     if: |
@@ -290,6 +298,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: coverage-pds
+      - name: Install the mold linker
+        run: sudo apt-get update && sudo apt-get install -y mold
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
       # rsky-lexicon runs here for the changed-line gate below. It is not in
@@ -297,7 +307,7 @@ jobs:
       # crate's generated-style types would move it without meaning anything.
       - name: Run the PDS crates' tests under coverage
         run: >-
-          cargo llvm-cov --no-report --no-fail-fast
+          mold -run cargo llvm-cov --no-report --no-fail-fast
           -p rsky-pds -p rsky-oauth -p rsky-oauth-client -p rsky-space -p rsky-space-host -p rsky-daemon
           -p rsky-lexicon
       - name: Enforce the crate-wide line floor

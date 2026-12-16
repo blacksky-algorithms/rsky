@@ -1014,6 +1014,12 @@ impl ActorStore {
             let mut cache = self.cache.lock().expect("actor store cache poisoned");
             cache.pop(did);
         }
+        let location = self.get_location(did)?;
+        if tokio::fs::try_exists(&location.directory).await? {
+            tokio::fs::remove_dir_all(&location.directory).await?;
+        }
+        // Last, so that work waiting on them finds the directory gone instead of
+        // taking new locks and opening the store while it is being removed.
         {
             let mut locks = self.locks.lock().expect("actor store locks poisoned");
             locks.remove(did);
@@ -1024,10 +1030,6 @@ impl ActorStore {
                 .lock()
                 .expect("actor store publish locks poisoned");
             locks.remove(did);
-        }
-        let location = self.get_location(did)?;
-        if tokio::fs::try_exists(&location.directory).await? {
-            tokio::fs::remove_dir_all(&location.directory).await?;
         }
         Ok(())
     }
