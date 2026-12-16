@@ -23,6 +23,7 @@ secp256k1 = { workspace = true }
 sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+lru = "0.14"
 rusqlite = { workspace = true }
 thiserror = "1.0"
 async-trait = "0.1"

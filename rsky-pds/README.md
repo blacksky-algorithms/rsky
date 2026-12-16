@@ -152,8 +152,8 @@ Mount a volume at `PDS_DATA_DIRECTORY` to persist data.
 | `PDS_ADMIN_PASS` | Admin password for admin endpoints |
 | `PDS_CONTACT_EMAIL_ADDRESS` | Contact email in server metadata |
 | `PDS_PRIVACY_POLICY_URL`, `PDS_TERMS_OF_SERVICE_URL` | Policy links |
-| `PDS_ACCEPTING_REPO_IMPORTS` | Allow `importRepo` (default true) |
-| `PDS_MAX_REPO_IMPORT_SIZE` | Largest `importRepo` body in bytes (default 100 MiB) |
+| `PDS_ACCEPTING_REPO_IMPORTS` | Allow `importRepo`, for public repos and spaces (default true) |
+| `PDS_MAX_REPO_IMPORT_SIZE` | Largest `importRepo` body in bytes (default 100 MiB, and never more than 64 MiB for a space) |
 | `PDS_READ_ONLY` | Serve reads only (see below) |
 | `PDS_SHUTDOWN_GRACE_SECS` | How long in-flight requests may finish after SIGTERM or SIGINT (default 100) |
 | `PDS_LOG_FORMAT` | `json` (default; one object per line in the reference PDS's shape), `text`, or `traced` (JSON lines carrying the OpenTelemetry trace and span ids) |

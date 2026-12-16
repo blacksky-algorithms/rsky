@@ -4576,7 +4576,7 @@ async fn import_repo_rejects_malformed_archives() {
             repo_archive(
                 Some(space),
                 AUTHOR_DID,
-                None,
+                Some(vec![0u8; 32]),
                 vec![("norkey", post_record("x"))],
             ),
             "InvalidRepoFile",
@@ -4588,7 +4588,7 @@ async fn import_repo_rejects_malformed_archives() {
             repo_archive(
                 Some(space),
                 AUTHOR_DID,
-                None,
+                Some(vec![0u8; 32]),
                 vec![(&record_path, vec![0xff])],
             ),
             "InvalidRepoFile",
@@ -4600,7 +4600,7 @@ async fn import_repo_rejects_malformed_archives() {
             repo_archive(
                 Some(space),
                 AUTHOR_DID,
-                None,
+                Some(vec![0u8; 32]),
                 vec![(&record_path, [post_record("x"), vec![0x00]].concat())],
             ),
             "InvalidRepoFile",
@@ -7056,7 +7056,8 @@ async fn an_account_that_is_not_active_changes_nothing_in_its_spaces() {
         assert_eq!(refusal_of(answer), refused_as, "getDelegationToken");
         for (method, unreadable) in IMPORTS {
             let path = format!("/xrpc/{method}");
-            let answer = post_bytes(&s.client, &path, &s.author_token, vec![0]).await;
+            let archive = [rsky_space::star::STAR_MAGIC.as_slice(), &[0xff]].concat();
+            let answer = post_bytes(&s.client, &path, &s.author_token, archive).await;
             let expected = if taken_down { refused_as } else { unreadable };
             assert_eq!(refusal_of(answer), expected, "{method}");
         }

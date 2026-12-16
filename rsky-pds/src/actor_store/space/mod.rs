@@ -10,7 +10,7 @@ use crate::actor_store::local_table_exists;
 use anyhow::Result;
 use lexicon_cid::Cid;
 use rsky_common::env::env_int;
-use rsky_common::ipld::cid_for_cbor;
+use rsky_common::ipld::{cid_for_cbor, parse_cid};
 use rsky_common::tid::TID;
 use rsky_repo::types::{BlobConstraint, PreparedBlobRef};
 use rsky_space::lthash::{element, LtHash};
@@ -18,7 +18,6 @@ use rsky_space::space_id::SpaceId;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::Value as JsonValue;
 use std::collections::BTreeSet;
-use std::str::FromStr;
 use thiserror::Error;
 
 pub mod commit;
@@ -358,7 +357,7 @@ pub fn blob_refs_in_record(record: &JsonValue) -> Vec<PreparedBlobRef> {
             let cid = blob.get("ref")?.get("$link")?.as_str()?;
             let mime_type = blob.get("mimeType").and_then(JsonValue::as_str);
             Some((
-                Cid::from_str(cid).ok()?,
+                parse_cid(cid).ok()?,
                 mime_type.unwrap_or("application/octet-stream"),
             ))
         })
@@ -389,7 +388,7 @@ pub fn legacy_blob_in_record(record: &JsonValue) -> Option<&str> {
     objects_in_record(record).into_iter().find_map(|object| {
         let cid = object.get("cid")?.as_str()?;
         object.get("mimeType")?.as_str()?;
-        (object.len() == 2 && Cid::from_str(cid).is_ok()).then_some(cid)
+        (object.len() == 2 && parse_cid(cid).is_ok()).then_some(cid)
     })
 }
 

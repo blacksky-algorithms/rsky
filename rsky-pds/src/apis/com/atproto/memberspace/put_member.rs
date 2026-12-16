@@ -1,6 +1,8 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::memberspace::{index_membership, require_memberspace};
+use crate::apis::com::atproto::memberspace::{
+    index_membership, require_member_did, require_memberspace,
+};
 use crate::apis::com::atproto::space::publish::publish_members;
 use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{parse_space_uri, require_manage, space_def_error};
@@ -43,9 +45,7 @@ pub async fn memberspace_put_member(
         .consume_all(&SPACE_WRITES, &did, UPDATE_POINTS, caller.bypass)
         .await?;
     require_manage(&credentials, &did, &space_id, ManageOp::Update)?;
-    if !member.starts_with("did:") {
-        return Err(ApiError::InvalidRequest(format!("invalid did: {member}")));
-    }
+    require_member_did(&member)?;
     let reader = actor_store
         .read(did.clone(), blobstore_factory.blobstore(did.clone()))
         .await

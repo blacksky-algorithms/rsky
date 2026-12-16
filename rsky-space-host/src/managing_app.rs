@@ -25,15 +25,17 @@
 //! an XRPC error naming anything but `MethodNotImplemented` -- never on an
 //! answer, a refusal, or any other error, so a "no" can never become a "yes"
 //! by asking elsewhere. Each call is signed for its own method (`lxm`). The
-//! method an app answered is remembered per endpoint for the life of the
-//! process, so an app on a later method pays the extra round trips once.
+//! method an app answered is remembered for the endpoints asked most recently,
+//! so an app on a later method seldom pays the extra round trips.
 
 use async_trait::async_trait;
+use lru::LruCache;
 use rsky_identity::safe_fetch::SafeClient;
 use rsky_lexicon::com::atproto::managedspace::{Access, CheckUserAccessOutput};
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use sha2::{Digest, Sha256};
+use std::num::NonZeroUsize;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use crate::error::{HostError, Result};
 use crate::keys::{service_endpoint_from_doc, DocSource};
@@ -83,10 +85,19 @@ struct CheckAccessOutput {
     write: Option<bool>,
 }
 
-/// The method each managing-app endpoint last answered on.
-fn answered_by() -> &'static Mutex<HashMap<String, CheckMethod>> {
-    static ANSWERED_BY: OnceLock<Mutex<HashMap<String, CheckMethod>>> = OnceLock::new();
-    ANSWERED_BY.get_or_init(|| Mutex::new(HashMap::new()))
+/// How many endpoints' methods are remembered.
+const MAX_REMEMBERED: NonZeroUsize = NonZeroUsize::new(1_000).unwrap();
+
+/// The method each managing-app endpoint last answered on. Whoever configures
+/// a space names its endpoint, so each is kept as a hash.
+fn answered_by() -> MutexGuard<'static, LruCache<[u8; 32], CheckMethod>> {
+    static ANSWERED_BY: LazyLock<Mutex<LruCache<[u8; 32], CheckMethod>>> =
+        LazyLock::new(|| Mutex::new(LruCache::new(MAX_REMEMBERED)));
+    ANSWERED_BY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn endpoint_key(endpoint: &str) -> [u8; 32] {
+    Sha256::digest(endpoint).into()
 }
 
 /// Whether a response says the method is not served at all, as opposed to an
@@ -324,32 +335,22 @@ impl ManagingAppClient for HttpManagingApp {
         let endpoint = self.endpoint().await?;
         // The method this endpoint answered on before goes first; the rest
         // follow in chain order, so an app that changes method is followed.
-        let remembered = answered_by()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&endpoint)
-            .copied();
+        let key = endpoint_key(&endpoint);
+        let remembered = answered_by().get(&key).copied();
         let order = remembered.into_iter().chain(
             CheckMethod::CHAIN
                 .into_iter()
                 .filter(|m| Some(*m) != remembered),
         );
         for method in order {
-            match self
+            let answer = self
                 .ask(&endpoint, method, space, Some(user_did), access, client_id)
-                .await
-            {
-                Ok(None) => {
-                    tracing::debug!(%endpoint, method = method.nsid(), "managing app does not serve this method");
-                }
-                answered => {
-                    answered_by()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(endpoint.clone(), method);
-                    return answered.map(|decision| decision.unwrap_or(false));
-                }
+                .await?;
+            if let Some(allowed) = answer {
+                answered_by().put(key, method);
+                return Ok(allowed);
             }
+            tracing::debug!(%endpoint, method = method.nsid(), "managing app does not serve this method");
         }
         Err(HostError::ManagingApp(format!(
             "{endpoint} serves no access-check method"
@@ -430,10 +431,7 @@ mod tests {
     /// wiremock reuses its servers across tests, so an endpoint may come with
     /// the method an earlier test's app answered on.
     fn client(endpoint: &str, timeout: Duration) -> HttpManagingApp {
-        answered_by()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(endpoint);
+        answered_by().pop(&endpoint_key(endpoint));
         HttpManagingApp::new(
             format!("{APP_DID}#managing_app"),
             "did:plc:auth".to_string(),

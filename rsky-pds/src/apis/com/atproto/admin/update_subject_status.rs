@@ -6,12 +6,11 @@ use crate::auth_verifier::Moderator;
 use crate::metrics::record_oauth_sessions_revoked;
 use crate::SharedSequencer;
 use anyhow::Result;
-use lexicon_cid::Cid;
 use rocket::serde::json::Json;
 use rocket::State;
+use rsky_common::ipld::parse_cid;
 use rsky_lexicon::com::atproto::admin::{Subject, SubjectStatus, UpdateSubjectStatusOutput};
 use rsky_syntax::aturi::AtUri;
-use std::str::FromStr;
 
 async fn inner_update_subject_status(
     body: Json<SubjectStatus>,
@@ -53,10 +52,12 @@ async fn inner_update_subject_status(
                     )
                     .await?;
                 actor_store
-                    .with_blob_work(actor_store.blob.update_blob_takedown_status(
-                        Cid::from_str(&subject.cid)?,
-                        takedown.clone(),
-                    ))
+                    .with_blob_work(
+                        actor_store.blob.update_blob_takedown_status(
+                            parse_cid(&subject.cid)?,
+                            takedown.clone(),
+                        ),
+                    )
                     .await?;
             }
         }

@@ -43,6 +43,7 @@ use hkdf::Hkdf;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::{ecdh::diffie_hellman, PublicKey, SecretKey};
 use rocket::request::{FromRequest, Outcome, Request};
+use rsky_space::kem::{p256_did_key, p256_key};
 use sha2::Sha256;
 
 /// Parsed `Atproto-Space-Want-Mac` header.
@@ -185,57 +186,16 @@ pub fn parse_mac_from_header(header: &str) -> Result<[u8; 32], MacError> {
     decoded.try_into().map_err(|_| MacError::InvalidHeader)
 }
 
-/// Parse P-256 public key from did:key format.
-///
-/// P-256 did:key uses the `zDna` multibase prefix (base58btc).
-/// Multicodec prefix for P-256 public key (compressed) is 0x1200.
-/// In varint encoding: 0x80 (0 with continuation bit), 0x24 (36 = 0x1200 >> 7).
+/// Parse a P-256 public key from its `did:key`.
 pub fn parse_p256_did_key(did_key: &str) -> Result<PublicKey, MacError> {
-    // Verify prefix
-    let key_part = did_key
-        .strip_prefix("did:key:")
-        .ok_or_else(|| MacError::InvalidKeyShare(did_key.to_string()))?;
-
-    // Verify P-256 multibase prefix 'z' (base58btc) and 'Dna' start
-    if !key_part.starts_with("zDna") {
-        return Err(MacError::InvalidKeyShare(format!(
-            "Expected P-256 did:key (zDna prefix), got: {}",
-            key_part
-        )));
-    }
-
-    // Decode base58btc (strip 'z' prefix)
-    let decoded = bs58::decode(&key_part[1..])
-        .into_vec()
-        .map_err(|_| MacError::InvalidKeyShare("Invalid base58".to_string()))?;
-
-    // Verify multicodec prefix for P-256 public key (compressed)
-    // 0x1200 in varint: [0x80, 0x24] (0 with continuation, then 36)
-    if decoded.len() < 2 || decoded[0] != 0x80 || decoded[1] != 0x24 {
-        return Err(MacError::InvalidKeyShare(
-            "Invalid multicodec prefix (expected P-256: 0x80 0x24)".to_string(),
-        ));
-    }
-
-    // The remaining bytes are the compressed point; a `zDna` key always
-    // decodes to 33 of them, and the parse refuses any other length.
-    PublicKey::from_sec1_bytes(&decoded[2..])
-        .map_err(|_| MacError::InvalidKeyShare("Invalid P-256 point".to_string()))
+    p256_key(did_key).map_err(|error| MacError::InvalidKeyShare(error.to_string()))
 }
 
-/// Encode P-256 public key as did:key format.
+/// Encode a P-256 public key as a `did:key`.
 ///
 /// Used for creating ephemeral key shares.
 pub fn encode_p256_did_key(public_key: &PublicKey) -> String {
-    // Compress the public key (33 bytes)
-    let compressed = public_key.to_encoded_point(true);
-
-    // Build multicodec-prefixed bytes
-    let mut bytes = vec![0x80, 0x24]; // P-256 multicodec varint
-    bytes.extend_from_slice(compressed.as_bytes());
-
-    // Encode as base58btc with 'z' prefix
-    format!("did:key:z{}", bs58::encode(&bytes).into_string())
+    p256_did_key(public_key).expect("a P-256 key has a did:key form")
 }
 
 /// Derive shared secret for MAC computation (host side).
@@ -758,12 +718,16 @@ mod tests {
     }
 
     #[test]
-    fn a_did_key_with_the_wrong_multicodec_is_refused() {
-        // `zDna` alone decodes to bytes that are not the P-256 multicodec.
-        assert!(matches!(
-            parse_p256_did_key("did:key:zDna"),
-            Err(MacError::InvalidKeyShare(_))
-        ));
+    fn a_key_share_that_is_no_key_is_refused() {
+        // `zDna` alone decodes to bytes that are not the P-256 multicodec,
+        // and the last is longer than any key.
+        let too_long = format!("did:key:zDna{}", "e".repeat(1_000));
+        for key_share in ["did:key:zDna", "did:web:example.com", &too_long] {
+            assert!(matches!(
+                parse_p256_did_key(key_share),
+                Err(MacError::InvalidKeyShare(_))
+            ));
+        }
     }
     use rand::thread_rng;
 

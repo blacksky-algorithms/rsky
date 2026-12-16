@@ -11,13 +11,12 @@ use crate::rate_limits::{Caller, RateLimits};
 use crate::repo::prepare::{prepare_create, prepare_delete, PrepareCreateOpts, PrepareDeleteOpts};
 use crate::SharedSequencer;
 use anyhow::{bail, Result};
-use lexicon_cid::Cid;
 use rocket::serde::json::Json;
 use rocket::State;
+use rsky_common::ipld::parse_cid;
 use rsky_lexicon::com::atproto::repo::{CreateRecordInput, CreateRecordOutput};
 use rsky_repo::types::{PreparedDelete, PreparedWrite};
 use rsky_syntax::aturi::AtUri;
-use std::str::FromStr;
 
 async fn inner_create_record(
     body: Json<CreateRecordInput>,
@@ -53,7 +52,7 @@ async fn inner_create_record(
             bail!("AuthRequiredError")
         }
         let swap_commit_cid = match swap_commit {
-            Some(swap_commit) => Some(Cid::from_str(&swap_commit)?),
+            Some(swap_commit) => Some(parse_cid(&swap_commit)?),
             None => None,
         };
         let write = prepare_create(PrepareCreateOpts {

@@ -23,22 +23,19 @@ pub trait DocSource: Send + Sync {
 
 /// [`DocSource`] backed by rsky-identity's plc/web resolver.
 pub struct ResolverDocSource {
-    resolver: tokio::sync::Mutex<DidResolver>,
+    resolver: DidResolver,
 }
 
 impl ResolverDocSource {
     pub fn new(resolver: DidResolver) -> Self {
-        Self {
-            resolver: tokio::sync::Mutex::new(resolver),
-        }
+        Self { resolver }
     }
 }
 
 #[async_trait]
 impl DocSource for ResolverDocSource {
     async fn did_document(&self, did: &str) -> Result<DidDocument> {
-        let resolver = self.resolver.lock().await;
-        resolver
+        self.resolver
             .ensure_resolve(&did.to_string(), None)
             .await
             .map_err(|e| HostError::Resolution(e.to_string()))

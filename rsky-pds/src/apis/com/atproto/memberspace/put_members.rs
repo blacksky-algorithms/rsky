@@ -1,7 +1,7 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::memberspace::{
-    index_membership, require_batch_size, require_memberspace,
+    index_membership, require_batch_size, require_member_did, require_memberspace,
 };
 use crate::apis::com::atproto::space::publish::publish_members;
 use crate::apis::com::atproto::space::repo_not_found;
@@ -44,11 +44,8 @@ pub async fn memberspace_put_members(
     limits
         .consume_all(&SPACE_WRITES, &did, points, caller.bypass)
         .await?;
-    if let Some(member) = members.iter().find(|m| !m.did.starts_with("did:")) {
-        return Err(ApiError::InvalidRequest(format!(
-            "invalid did: {}",
-            member.did
-        )));
+    for member in &members {
+        require_member_did(&member.did)?;
     }
     let members: Vec<(String, bool, bool)> = members
         .into_iter()

@@ -7,6 +7,7 @@ use crate::types::{
 use anyhow::{bail, Result};
 use futures::{stream, Stream, StreamExt, TryStreamExt};
 use lexicon_cid::Cid;
+use rsky_common::ipld::parse_cid;
 use rsky_common::sign::sign_without_indexmap;
 use rsky_common::tid::Ticker;
 use rsky_lexicon::blob_refs::{BlobRef, JsonBlobRef};
@@ -62,7 +63,7 @@ pub fn lex_to_ipld(val: Lex) -> Ipld {
         // writes CBOR tag 42; a JSON-shaped `$link` map produces a different
         // block and a different CID than every other implementation.
         Lex::Blob(blob) => match blob.original {
-            JsonBlobRef::Typed(typed) => match typed.r#ref.link.parse::<Cid>() {
+            JsonBlobRef::Typed(typed) => match parse_cid(&typed.r#ref.link) {
                 Ok(cid) => Ipld::Map(BTreeMap::from([
                     ("$type".to_string(), Ipld::String("blob".to_string())),
                     ("ref".to_string(), Ipld::Link(cid)),

@@ -8,9 +8,9 @@ use crate::auth_verifier::OptionalAccessOrAdminToken;
 use anyhow::{bail, Result};
 use lexicon_cid::Cid;
 use rocket::{Responder, State};
+use rsky_common::ipld::parse_cid;
 use rsky_repo::car::blocks_to_car_file;
 use rsky_repo::storage::readable_blockstore::ReadableBlockstore;
-use std::str::FromStr;
 
 #[derive(Responder)]
 #[response(status = 200, content_type = "application/vnd.ipld.car")]
@@ -33,7 +33,7 @@ async fn inner_get_blocks(
 
     let cids: Vec<Cid> = cids
         .into_iter()
-        .map(|c| Cid::from_str(&c).map_err(anyhow::Error::new))
+        .map(|c| parse_cid(&c))
         .collect::<Result<Vec<Cid>>>()?;
 
     let reader = actor_store

@@ -5,12 +5,11 @@ use crate::apis::ApiError;
 use crate::auth_verifier::Moderator;
 use anyhow::{bail, Result};
 use futures::try_join;
-use lexicon_cid::Cid;
 use rocket::serde::json::Json;
 use rocket::State;
+use rsky_common::ipld::parse_cid;
 use rsky_lexicon::com::atproto::admin::{RepoBlobRef, RepoRef, Subject, SubjectStatus};
 use rsky_lexicon::com::atproto::repo::StrongRef;
-use std::str::FromStr;
 
 async fn inner_get_subject_status(
     did: Option<String>,
@@ -31,7 +30,7 @@ async fn inner_get_subject_status(
 
                 let takedown = actor_store
                     .blob
-                    .get_blob_takedown_status(Cid::from_str(&blob)?)
+                    .get_blob_takedown_status(parse_cid(&blob)?)
                     .await?;
                 if let Some(takedown) = takedown {
                     body = Some(SubjectStatus {

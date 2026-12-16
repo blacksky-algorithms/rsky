@@ -8,9 +8,8 @@ use crate::auth_verifier::OptionalAccessOrAdminToken;
 use crate::exports::{BlobBody, ExportGuard, Exports};
 use anyhow::{bail, Result};
 use aws_sdk_s3::operation::get_object::GetObjectError;
-use lexicon_cid::Cid;
 use rocket::State;
-use std::str::FromStr;
+use rsky_common::ipld::parse_cid;
 
 async fn inner_get_blob(
     did: String,
@@ -28,7 +27,7 @@ async fn inner_get_blob(
     };
     let _ = assert_repo_availability(&did, is_user_or_admin, &account_manager).await?;
 
-    let cid = Cid::from_str(&cid)?;
+    let cid = parse_cid(&cid)?;
     let actor_store = actor_store
         .read(did.clone(), blobstore_factory.blobstore(did.clone()))
         .await?;

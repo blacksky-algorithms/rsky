@@ -11,13 +11,12 @@ use crate::rate_limits::{Caller, RateLimits};
 use crate::repo::prepare::{prepare_create, prepare_update, PrepareCreateOpts, PrepareUpdateOpts};
 use crate::SharedSequencer;
 use anyhow::{bail, Result};
-use lexicon_cid::Cid;
 use rocket::serde::json::Json;
 use rocket::State;
+use rsky_common::ipld::parse_cid;
 use rsky_lexicon::com::atproto::repo::{PutRecordInput, PutRecordOutput};
 use rsky_repo::types::PreparedWrite;
 use rsky_syntax::aturi::AtUri;
-use std::str::FromStr;
 
 #[tracing::instrument(skip_all)]
 async fn inner_put_record(
@@ -56,11 +55,11 @@ async fn inner_put_record(
         }
         let uri = AtUri::make(did.clone(), Some(collection.clone()), Some(rkey.clone()))?;
         let swap_commit_cid = match swap_commit {
-            Some(swap_commit) => Some(Cid::from_str(&swap_commit)?),
+            Some(swap_commit) => Some(parse_cid(&swap_commit)?),
             None => None,
         };
         let swap_record_cid = match swap_record {
-            Some(swap_record) => Some(Cid::from_str(&swap_record)?),
+            Some(swap_record) => Some(parse_cid(&swap_record)?),
             None => None,
         };
         let mut actor_txn = actor_store

@@ -24,6 +24,11 @@ use rsky_space_host::authority::Authority;
 use rsky_space_host::error::HostError;
 use rsky_space_host::signing::Signer;
 use secp256k1::SecretKey;
+use std::sync::LazyLock;
+
+/// What the clients that ask for credentials publish, kept between requests.
+static CLIENTS: LazyLock<HttpMetadataFetcher> =
+    LazyLock::new(|| HttpMetadataFetcher::new(outbound::lookup_client().clone()));
 
 /// The delegation token, when presented as this request's bearer credential,
 /// and the thumbprint of the DPoP key, when the request carries a proof.
@@ -179,7 +184,7 @@ pub(crate) async fn issue_credential(
             client_attestation.as_deref(),
             &policy,
             &FixedKeyResolver(user_key.unwrap_or_default()),
-            &HttpMetadataFetcher::new(outbound::lookup_client().clone()),
+            &*CLIENTS,
             &ActorJtiStore(space_store.clone()),
             now_secs(),
             get_random_str(),

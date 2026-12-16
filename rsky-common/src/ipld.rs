@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 use lexicon_cid::Cid;
 use multihash::Multihash;
 use serde::Serialize;
@@ -7,6 +7,18 @@ use sha2::{Digest, Sha256};
 const SHA2_256: u64 = 0x12;
 const DAGCBORCODEC: u64 = 0x71;
 const RAWCODEC: u64 = 0x55;
+
+/// The longest a CID string is in atproto. Some bases take time in the square
+/// of their length to decode, so a longer string is refused unread.
+pub const MAX_CID_LENGTH: usize = 256;
+
+/// Parse a CID that came from a request or a record.
+pub fn parse_cid(cid: &str) -> Result<Cid> {
+    if cid.len() > MAX_CID_LENGTH {
+        bail!("CID is too long: {} characters", cid.len());
+    }
+    Ok(Cid::try_from(cid)?)
+}
 
 pub fn cid_for_cbor<T: Serialize>(data: &T) -> Result<Cid> {
     let bytes = crate::struct_to_cbor(data)?;
@@ -42,6 +54,17 @@ mod tests {
             cid.to_string(),
             "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
         );
+    }
+
+    #[test]
+    fn parse_cid_reads_a_cid_and_refuses_a_string_longer_than_one() {
+        let cid = sha256_to_cid(Sha256::digest(b"").to_vec());
+        assert_eq!(parse_cid(&cid.to_string()).unwrap(), cid);
+        assert!(parse_cid("not a cid").is_err());
+
+        let refusal = |length| parse_cid(&"b".repeat(length)).unwrap_err().to_string();
+        assert!(!refusal(MAX_CID_LENGTH).contains("too long"));
+        assert!(refusal(MAX_CID_LENGTH + 1).contains("too long"));
     }
 
     #[test]

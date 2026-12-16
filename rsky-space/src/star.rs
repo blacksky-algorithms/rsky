@@ -11,12 +11,15 @@
 //! alpha: [ magic | len | metadata ] [ len | path | len | record ]...
 //! ```
 //!
-//! [`decode_star`] reads both. The byte after the metadata tells them apart: in
+//! [`StarReader`] reads both. The byte after the metadata tells them apart: in
 //! the alpha form it starts a key length, and no profile's key is 0 or 1 bytes
 //! long, so `0x00` and `0x01` there can only be the beta's markers.
 
 use crate::error::SpaceError;
 use lexicon_cid::Cid;
+use rsky_common::ipld::parse_cid;
+use rsky_syntax::nsid::ensure_valid_nsid;
+use rsky_syntax::record_key::ensure_valid_record_key;
 use serde_json::Value;
 
 /// DAG-CBOR's tag for a CID link.
@@ -139,7 +142,7 @@ impl Drisl {
             // with a `$link` key, which would encode to different bytes.
             Value::Object(map) if map.len() == 1 => match map.get("$link") {
                 Some(Value::String(cid)) => {
-                    Drisl::Link(Cid::try_from(cid.as_str()).map_err(|_| err("$link is not a cid"))?)
+                    Drisl::Link(parse_cid(cid).map_err(|_| err("$link is not a cid"))?)
                 }
                 _ => Drisl::Map(
                     map.iter()
@@ -609,100 +612,138 @@ pub fn space_meta_section(key: &str) -> u8 {
     }
 }
 
-/// Parse a STAR archive, framed or not. Errors on a bad magic, malformed item,
-/// non-text metadata, duplicate or out-of-order key, an item over the archive
-/// limits, a framed archive without its end byte, or bytes after it.
-pub fn decode_star(bytes: &[u8]) -> Result<StarArchive, SpaceError> {
-    if bytes.len() < 4 || bytes[..4] != STAR_MAGIC {
-        return Err(err("bad star magic"));
+/// The collection and record key a repo archive's key names:
+/// `{collection}/{rkey}`.
+pub fn record_path(key: &str) -> Option<(&str, &str)> {
+    key.split_once('/').filter(|(collection, rkey)| {
+        ensure_valid_nsid(*collection).is_ok() && ensure_valid_record_key(*rkey).is_ok()
+    })
+}
+
+/// A length-prefixed item of at most `limit` bytes.
+fn read_item<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    limit: usize,
+    name: &str,
+) -> Result<&'a [u8], SpaceError> {
+    let len = read_varint(bytes, pos)? as usize;
+    if len > limit {
+        return Err(err(format!("{name} over the archive limit")));
     }
-    let mut pos = 4usize;
-    let meta_len = read_varint(bytes, &mut pos)? as usize;
-    if meta_len > MAX_METADATA_BYTES {
-        return Err(err("metadata over the archive limit"));
+    let item = bytes
+        .get(*pos..*pos + len)
+        .ok_or_else(|| err(format!("truncated {name}")))?;
+    *pos += len;
+    Ok(item)
+}
+
+/// A STAR archive, framed or not, read in place: the metadata first, then
+/// each pair as it is asked for.
+#[derive(Debug)]
+pub struct StarReader<'a> {
+    metadata: Drisl,
+    bytes: &'a [u8],
+    pos: usize,
+    framed: bool,
+    sectioned: bool,
+    last_key: Option<&'a str>,
+}
+
+impl<'a> StarReader<'a> {
+    /// Errors on a bad magic, and on metadata that is malformed, over the
+    /// archive limit or names no profile.
+    pub fn new(bytes: &'a [u8]) -> Result<Self, SpaceError> {
+        if !bytes.starts_with(&STAR_MAGIC) {
+            return Err(err("bad star magic"));
+        }
+        let mut pos = STAR_MAGIC.len();
+        let meta_bytes = read_item(bytes, &mut pos, MAX_METADATA_BYTES, "metadata")?;
+        let mut inner = 0usize;
+        let metadata = Drisl::decode(meta_bytes, &mut inner)?;
+        if inner != meta_bytes.len() {
+            return Err(err("trailing bytes in metadata"));
+        }
+        // The metadata is a map naming the profile. Nothing here used to require
+        // that, so an archive whose metadata was an int, an array, or a map with
+        // no `$type` decoded cleanly and left every later reader to discover the
+        // profile was missing.
+        if !matches!(metadata, Drisl::Map(_)) {
+            return Err(err("metadata is not a map"));
+        }
+        let Some(profile) = metadata.get("$type").and_then(Drisl::as_str) else {
+            return Err(err("metadata has no $type"));
+        };
+        // Only the 0016 beta's meta profile divides its body into sections. A repo
+        // archive is one run of record paths ordered over the whole body, and so
+        // is the alpha's meta archive, which carries the same profile and is told
+        // apart by the form of the space ref in its metadata.
+        let sectioned = profile == PROFILE_SPACE_META
+            && metadata
+                .get("space")
+                .and_then(Drisl::as_str)
+                .is_some_and(|space| space.starts_with(crate::space_id::SPACE_URI_PREFIX));
+        let framed = matches!(bytes.get(pos), Some(&PAIR_MARKER) | Some(&END_MARKER));
+        Ok(StarReader {
+            metadata,
+            bytes,
+            pos,
+            framed,
+            sectioned,
+            last_key: None,
+        })
     }
-    let end = pos
-        .checked_add(meta_len)
-        .ok_or_else(|| err("metadata length overflow"))?;
-    let meta_bytes = bytes
-        .get(pos..end)
-        .ok_or_else(|| err("truncated metadata"))?;
-    let mut inner = 0usize;
-    let metadata = Drisl::decode(meta_bytes, &mut inner)?;
-    if inner != meta_bytes.len() {
-        return Err(err("trailing bytes in metadata"));
+
+    pub fn metadata(&self) -> &Drisl {
+        &self.metadata
     }
-    // The metadata is a map naming the profile. Nothing here used to require
-    // that, so an archive whose metadata was an int, an array, or a map with
-    // no `$type` decoded cleanly and left every later reader to discover the
-    // profile was missing.
-    if !matches!(metadata, Drisl::Map(_)) {
-        return Err(err("metadata is not a map"));
-    }
-    if metadata.get("$type").and_then(Drisl::as_str).is_none() {
-        return Err(err("metadata has no $type"));
-    }
-    pos = end;
-    // Only the 0016 beta's meta profile divides its body into sections. A repo
-    // archive is one run of record paths ordered over the whole body, and so
-    // is the alpha's meta archive, which carries the same profile and is told
-    // apart by the form of the space ref in its metadata.
-    let sectioned = metadata.get("$type").and_then(Drisl::as_str) == Some(PROFILE_SPACE_META)
-        && metadata
-            .get("space")
-            .and_then(Drisl::as_str)
-            .is_some_and(|space| space.starts_with(crate::space_id::SPACE_URI_PREFIX));
-    let framed = matches!(bytes.get(pos), Some(&PAIR_MARKER) | Some(&END_MARKER));
-    let mut pairs: Vec<(String, Vec<u8>)> = Vec::new();
-    loop {
-        if framed {
-            match bytes.get(pos) {
-                Some(&PAIR_MARKER) => pos += 1,
-                Some(&END_MARKER) if pos + 1 == bytes.len() => break,
+
+    /// The next pair, or `None` at the end of the archive. Errors on a
+    /// malformed item or one over the archive limits, a duplicate or
+    /// out-of-order key, a framed archive without its end byte, or bytes
+    /// after it.
+    pub fn next_pair(&mut self) -> Result<Option<(&'a str, &'a [u8])>, SpaceError> {
+        if self.framed {
+            match self.bytes.get(self.pos) {
+                Some(&PAIR_MARKER) => self.pos += 1,
+                Some(&END_MARKER) if self.pos + 1 == self.bytes.len() => return Ok(None),
                 Some(&END_MARKER) => return Err(err("bytes after the end of the archive")),
                 Some(_) => return Err(err("expected a pair or the end of the archive")),
                 None => return Err(err("archive has no end byte")),
             }
-        } else if pos == bytes.len() {
-            break;
+        } else if self.pos == self.bytes.len() {
+            return Ok(None);
         }
-        let key_len = read_varint(bytes, &mut pos)? as usize;
-        if key_len > MAX_KEY_BYTES {
-            return Err(err("key over the archive limit"));
-        }
-        let end = pos
-            .checked_add(key_len)
-            .ok_or_else(|| err("key length overflow"))?;
-        let key_bytes = bytes.get(pos..end).ok_or_else(|| err("truncated key"))?;
-        let key = std::str::from_utf8(key_bytes)
-            .map_err(|_| err("invalid utf-8 key"))?
-            .to_string();
-        pos = end;
-        let value_len = read_varint(bytes, &mut pos)? as usize;
-        if value_len > MAX_VALUE_BYTES {
-            return Err(err("value over the archive limit"));
-        }
-        let end = pos
-            .checked_add(value_len)
-            .ok_or_else(|| err("value length overflow"))?;
-        let value = bytes
-            .get(pos..end)
-            .ok_or_else(|| err("truncated value"))?
-            .to_vec();
-        pos = end;
-        if let Some((last, _)) = pairs.last() {
-            let (section, last_section) = if sectioned {
-                (space_meta_section(&key), space_meta_section(last))
+        let key = read_item(self.bytes, &mut self.pos, MAX_KEY_BYTES, "key")?;
+        let key = std::str::from_utf8(key).map_err(|_| err("invalid utf-8 key"))?;
+        let value = read_item(self.bytes, &mut self.pos, MAX_VALUE_BYTES, "value")?;
+        if let Some(last) = self.last_key {
+            let (section, last_section) = if self.sectioned {
+                (space_meta_section(key), space_meta_section(last))
             } else {
                 (0, 0)
             };
-            if (section, key.as_str()) <= (last_section, last.as_str()) {
+            if (section, key) <= (last_section, last) {
                 return Err(err("star keys out of order or duplicated"));
             }
         }
-        pairs.push((key, value));
+        self.last_key = Some(key);
+        Ok(Some((key, value)))
     }
-    Ok(StarArchive { metadata, pairs })
+}
+
+/// A whole STAR archive, copied out of `bytes`. [`StarReader`] reads one that
+/// may be large without holding every pair.
+pub fn decode_star(bytes: &[u8]) -> Result<StarArchive, SpaceError> {
+    let mut reader = StarReader::new(bytes)?;
+    let mut pairs = Vec::new();
+    while let Some((key, value)) = reader.next_pair()? {
+        pairs.push((key.to_string(), value.to_vec()));
+    }
+    Ok(StarArchive {
+        metadata: reader.metadata,
+        pairs,
+    })
 }
 
 #[cfg(test)]
@@ -1797,6 +1838,8 @@ mod tests {
         // A one-key map that is not a link stays a map.
         let plain = Drisl::from_json(&serde_json::json!({"$link": 1})).unwrap();
         assert!(matches!(plain, Drisl::Map(_)));
+        let too_long = serde_json::json!({"$link": format!("z{}", "1".repeat(1_000))});
+        assert!(Drisl::from_json(&too_long).is_err());
     }
 
     /// Archive limits (proposal §Archive limits): metadata 64 KiB, each key

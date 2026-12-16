@@ -99,7 +99,7 @@ fn labeled_expand(id: &[u8], prk: &[u8], label: &[u8], info: &[u8]) -> Result<[u
 }
 
 /// A P-256 `did:key` as a public key. Any other key is refused.
-fn p256_key(did_key: &str) -> Result<PublicKey> {
+pub fn p256_key(did_key: &str) -> Result<PublicKey> {
     let parsed = rsky_crypto::did::parse_did_key(&did_key.to_string())
         .map_err(|_| SpaceError::Crypto("invalid KEM key".to_string()))?;
     if parsed.jwt_alg != rsky_crypto::constants::P256_JWT_ALG {
@@ -111,7 +111,8 @@ fn p256_key(did_key: &str) -> Result<PublicKey> {
         .map_err(|_| SpaceError::Crypto("invalid KEM key".to_string()))
 }
 
-fn p256_did_key(key: &PublicKey) -> Result<String> {
+/// A P-256 public key as a `did:key`.
+pub fn p256_did_key(key: &PublicKey) -> Result<String> {
     rsky_crypto::did::format_did_key(
         rsky_crypto::constants::P256_JWT_ALG.to_string(),
         key.to_encoded_point(true).as_bytes().to_vec(),

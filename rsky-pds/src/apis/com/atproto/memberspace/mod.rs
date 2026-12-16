@@ -4,9 +4,12 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::{SpaceDefRow, SpacePolicy};
 use crate::actor_store::ActorStore;
+use crate::apis::com::atproto::space::publish::member_record_key;
 use crate::apis::ApiError;
 use rocket::State;
 use rsky_space::space_id::SpaceId;
+use rsky_syntax::did::ensure_valid_did;
+use rsky_syntax::record_key::ensure_valid_record_key;
 
 pub mod list_members;
 pub mod put_member;
@@ -31,6 +34,15 @@ pub fn require_memberspace(def: &SpaceDefRow) -> Result<(), ApiError> {
             format!("space policy {} has no member list", def.policy.type_name()),
         ))
     }
+}
+
+/// A member is a DID whose published record has a valid key: another would
+/// leave the authority's repo with a path no reader accepts.
+pub fn require_member_did(did: &str) -> Result<(), ApiError> {
+    if ensure_valid_did(did).is_err() || ensure_valid_record_key(member_record_key(did)).is_err() {
+        return Err(ApiError::InvalidRequest(format!("invalid did: {did}")));
+    }
+    Ok(())
 }
 
 pub fn require_batch_size(len: usize) -> Result<(), ApiError> {
@@ -84,6 +96,26 @@ fn warn_unindexed(result: anyhow::Result<()>, joined: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_member_is_a_did_that_makes_a_record_key() {
+        for did in [
+            "did:plc:vwzwgnygau7ed7b7wt5ux7y2",
+            "did:web:localhost%3A2583",
+        ] {
+            assert!(require_member_did(did).is_ok(), "{did}");
+        }
+        let long = format!("did:web:{}", "a".repeat(512));
+        for did in [
+            "someone.example.com",
+            "did:plc:abc/def",
+            "did:plc:abc ",
+            "did:web:example.com%3A1%3A2",
+            &long,
+        ] {
+            assert!(require_member_did(did).is_err(), "{did}");
+        }
+    }
 
     #[test]
     fn only_a_failed_index_is_warned_about() {

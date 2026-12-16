@@ -1,13 +1,15 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::{blob_cids_in_record, decode_record, oplog_window, ImportedRecord};
 use crate::actor_store::ActorStore;
+use crate::apis::com::atproto::repo::import_repo::{import_limit, require_accepting_imports};
 use crate::apis::com::atproto::space::publish::{published_creates, MANAGED_COLLECTIONS};
-use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{
-    parse_space_uri, read_archive, require_repo_matches_subject, space_error,
+    internal_error, parse_space_uri, read_archive, repo_not_found, require_repo_matches_subject,
+    space_error,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpaceImport;
+use crate::config::ServerConfig;
 use crate::space_auth::require_scope;
 use crate::space_scope::{SpaceAction, SpaceRequest};
 use rocket::data::Data;
@@ -15,16 +17,166 @@ use rocket::State;
 use rsky_space::car::{cid_for_block, RepoCarValidator};
 use rsky_space::lthash::{element, LtHash};
 use rsky_space::space_id::SpaceId;
-use rsky_space::star::{decode_star, Drisl, STAR_MAGIC};
+use rsky_space::star::{record_path, Drisl, StarReader, STAR_MAGIC};
+use std::fmt::Display;
+use std::time::Duration;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 const DAG_CBOR: u64 = 0x71;
 const MAX_ARCHIVE: usize = 64 * 1024 * 1024;
+/// Far more than an archive of `MAX_ARCHIVE` bytes holds of real records.
+const MAX_RECORDS: usize = 500_000;
+
+/// Reading an archive's records takes a core for as long as it lasts, so only
+/// a few are read at once.
+static READING: Semaphore = Semaphore::const_new(2);
+const WAIT_TO_READ: Duration = Duration::from_secs(30);
 
 /// The name `importRepo`'s lexicon declares for a body that is not a repo
 /// archive this host can take: malformed, truncated, or not matching its own
 /// commit digest.
 fn invalid_repo_file(message: impl Into<String>) -> ApiError {
     ApiError::BadRequest("InvalidRepoFile".to_string(), message.into())
+}
+
+fn bad_archive(error: impl Display) -> ApiError {
+    invalid_repo_file(format!("bad repo archive: {error}"))
+}
+
+fn bad_record(error: impl Display) -> ApiError {
+    invalid_repo_file(format!("bad record bytes: {error}"))
+}
+
+async fn turn_to_read(wait: Duration) -> Result<SemaphorePermit<'static>, ApiError> {
+    match tokio::time::timeout(wait, READING.acquire()).await {
+        Ok(Ok(turn)) => Ok(turn),
+        _ => Err(ApiError::Overloaded(
+            "too many concurrent repo imports".to_string(),
+        )),
+    }
+}
+
+/// The space an archive belongs to and the digest its commit carries, read
+/// ahead of the records. Refused unless the repo is `did`'s own.
+async fn read_commit(
+    bytes: &[u8],
+    space: Option<&str>,
+    did: &str,
+) -> Result<(SpaceId, Vec<u8>), ApiError> {
+    if !bytes.starts_with(&STAR_MAGIC) {
+        // A CAR's commit names neither: its space comes from the query, and
+        // its repo is taken to be the account's own.
+        let Some(space) = space.filter(|space| !space.is_empty()) else {
+            return Err(ApiError::InvalidRequest(
+                "a space is required when importing a CAR archive".to_string(),
+            ));
+        };
+        let space_id = parse_space_uri(space)?;
+        let car = RepoCarValidator::new(bytes).await.map_err(bad_archive)?;
+        return Ok((space_id, car.commit().hash.to_vec()));
+    }
+    let archive = StarReader::new(bytes).map_err(bad_archive)?;
+    let metadata = archive.metadata();
+    let Some(space) = metadata.get("space").and_then(Drisl::as_str) else {
+        return Err(invalid_repo_file("repo archive does not name its space"));
+    };
+    let space_id = SpaceId::parse(space)
+        .map_err(|_| invalid_repo_file(format!("repo archive names an invalid space: {space}")))?;
+    let repo = metadata.get("repo").and_then(Drisl::as_str);
+    require_repo_matches_subject(repo.unwrap_or_default(), did).map_err(|_| {
+        ApiError::BadRequest(
+            "RepoMismatch".to_string(),
+            "repo must equal the authenticated subject".to_string(),
+        )
+    })?;
+    match metadata.get("data") {
+        Some(Drisl::Bytes(digest)) => Ok((space_id, digest.clone())),
+        _ => Err(invalid_repo_file("repo archive has no commit digest")),
+    }
+}
+
+/// An archive's records as they are read, with the digest they add up to.
+struct Records {
+    kept: Vec<ImportedRecord>,
+    digest: LtHash,
+    limit: usize,
+}
+
+impl Records {
+    fn add(
+        &mut self,
+        path: &str,
+        bytes: Vec<u8>,
+        record: &serde_json::Value,
+    ) -> Result<(), ApiError> {
+        let Some((collection, rkey)) = record_path(path) else {
+            return Err(invalid_repo_file(format!("bad record path: {path}")));
+        };
+        if !record.is_object() {
+            return Err(bad_record(format!("{path} is not an object")));
+        }
+        let cid = cid_for_block(DAG_CBOR, &bytes).to_string();
+        self.digest.add(&element(collection, rkey, &cid));
+        // Policy and member records are a copy of the stored configuration
+        // (spec §Publishing to readers): the archive's copies are dropped and,
+        // for the authority, republished from the stored def.
+        if MANAGED_COLLECTIONS.contains(&collection) {
+            return Ok(());
+        }
+        if self.kept.len() == self.limit {
+            return Err(invalid_repo_file(format!(
+                "repo archive holds more than {} records",
+                self.limit
+            )));
+        }
+        self.kept.push(ImportedRecord {
+            collection: collection.to_string(),
+            rkey: rkey.to_string(),
+            cid,
+            bytes,
+            blob_cids: blob_cids_in_record(record),
+        });
+        Ok(())
+    }
+}
+
+/// The records of an archive, up to `limit` of them, whose digest must be the
+/// one its commit carries: another means it is corrupt or truncated.
+fn read_records(
+    bytes: &[u8],
+    digest: &[u8],
+    limit: usize,
+) -> Result<Vec<ImportedRecord>, ApiError> {
+    let mut records = Records {
+        kept: Vec::new(),
+        digest: LtHash::new(),
+        limit,
+    };
+    if bytes.starts_with(&STAR_MAGIC) {
+        let mut archive = StarReader::new(bytes).map_err(bad_archive)?;
+        while let Some((path, value)) = archive.next_pair().map_err(bad_archive)? {
+            let record = Drisl::decode_all(value).map_err(bad_record)?;
+            records.add(path, value.to_vec(), &record.to_json())?;
+        }
+    } else {
+        // The archive is in memory, so this never waits.
+        let blocks = tokio::runtime::Handle::current()
+            .block_on(async {
+                let car = RepoCarValidator::new(bytes).await?;
+                car.into_records(digest).await
+            })
+            .map_err(bad_archive)?;
+        for (path, _, value) in blocks {
+            let record = decode_record(&value).map_err(bad_record)?;
+            records.add(&path, value, &record)?;
+        }
+    }
+    if records.digest.hash().as_slice() != digest {
+        return Err(invalid_repo_file(
+            "repo archive digest does not match its commit",
+        ));
+    }
+    Ok(records.kept)
 }
 
 /// `com.atproto.space.importRepo`: import the authenticated account's repo
@@ -39,116 +191,13 @@ pub async fn space_import_repo(
     auth: AccessSpaceImport,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
+    cfg: &State<ServerConfig>,
 ) -> Result<(), ApiError> {
+    require_accepting_imports(cfg)?;
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
-    let bytes = read_archive(body, MAX_ARCHIVE).await?;
-
-    let (space_uri, repo, commit_data, records): (
-        String,
-        String,
-        Option<Vec<u8>>,
-        Vec<ImportedRecord>,
-    ) = if bytes.len() >= 4 && bytes[..4] == STAR_MAGIC {
-        let archive = decode_star(&bytes)
-            .map_err(|error| invalid_repo_file(format!("bad repo archive: {error}")))?;
-        let meta = &archive.metadata;
-        // A STAR archive names its own space, so one that names none, or
-        // names one that does not parse, is an archive this host cannot take
-        // rather than a request missing or misusing a parameter. The shared
-        // `parse_space_uri` below answers `InvalidRequest`, which is right
-        // for the CAR path, where the space comes from the query.
-        match meta.get("space").and_then(Drisl::as_str) {
-            None => return Err(invalid_repo_file("repo archive does not name its space")),
-            Some(uri) => {
-                parse_space_uri(uri).map_err(|_| {
-                    invalid_repo_file(format!("repo archive names an invalid space: {uri}"))
-                })?;
-            }
-        }
-        let (space_uri, repo) = (
-            meta.get("space")
-                .and_then(Drisl::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            meta.get("repo")
-                .and_then(Drisl::as_str)
-                .unwrap_or_default()
-                .to_string(),
-        );
-        let commit_data = match meta.get("data") {
-            Some(Drisl::Bytes(b)) => Some(b.clone()),
-            _ => None,
-        };
-        let mut records = Vec::with_capacity(archive.pairs.len());
-        for (path, value) in &archive.pairs {
-            let (collection, rkey) = path
-                .split_once('/')
-                .ok_or_else(|| invalid_repo_file(format!("bad record path: {path}")))?;
-            let cid = cid_for_block(DAG_CBOR, value).to_string();
-            let decoded = Drisl::decode_all(value)
-                .map_err(|error| invalid_repo_file(format!("bad record bytes: {error}")))?;
-            records.push(ImportedRecord {
-                collection: collection.to_string(),
-                rkey: rkey.to_string(),
-                cid,
-                bytes: value.clone(),
-                blob_cids: blob_cids_in_record(&decoded.to_json()),
-            });
-        }
-        (space_uri, repo, commit_data, records)
-    } else {
-        let validator = RepoCarValidator::new(&bytes[..])
-            .await
-            .map_err(|error| invalid_repo_file(format!("bad repo archive: {error}")))?;
-        let commit = validator.commit().clone();
-        let commit_hash = commit.hash.to_vec();
-        let raw = validator
-            .into_records(&commit_hash)
-            .await
-            .map_err(|error| invalid_repo_file(format!("bad repo archive: {error}")))?;
-        let mut records = Vec::with_capacity(raw.len());
-        for (path, cid, value) in raw {
-            let (collection, rkey) = path
-                .split_once('/')
-                .ok_or_else(|| invalid_repo_file(format!("bad record path: {path}")))?;
-            // A record that doesn't decode is the caller's archive, as in the STAR path.
-            let decoded = decode_record(&value)
-                .map_err(|error| invalid_repo_file(format!("bad record bytes: {error}")))?;
-            records.push(ImportedRecord {
-                collection: collection.to_string(),
-                rkey: rkey.to_string(),
-                cid: cid.to_string(),
-                bytes: value,
-                blob_cids: blob_cids_in_record(&decoded),
-            });
-        }
-        // The CAR commit does not name its space or repo; the space
-        // comes from the query param and the repo is the authenticated
-        // account's own.
-        (
-            space.clone().unwrap_or_default(),
-            did.clone(),
-            Some(commit_hash),
-            records,
-        )
-    };
-
-    if space_uri.is_empty() {
-        return Err(ApiError::InvalidRequest(
-            "a space is required when importing a CAR archive".to_string(),
-        ));
-    }
-    let space_id: SpaceId = parse_space_uri(&space_uri)?;
-    // Only importRepo's lexicon declares a name for this; the other writers
-    // that share the check answer InvalidRequest, which is all their lexicons
-    // allow.
-    require_repo_matches_subject(&repo, &did).map_err(|_| {
-        ApiError::BadRequest(
-            "RepoMismatch".to_string(),
-            "repo must equal the authenticated subject".to_string(),
-        )
-    })?;
+    let bytes = read_archive(body, import_limit(MAX_ARCHIVE).min(MAX_ARCHIVE)).await?;
+    let (space_id, digest) = read_commit(&bytes, space.as_deref(), &did).await?;
     // An import replaces the account's whole repo in the space, whatever
     // collections the archive happens to hold (an empty one included): the
     // session needs whole-space read and create/update/delete over every
@@ -172,28 +221,13 @@ pub async fn space_import_repo(
     for request in &whole_repo {
         require_scope(&credentials, &did, &space_id, request)?;
     }
-    // The archive's commit digest is recomputed from its records: a missing
-    // digest leaves the archive unverifiable, a mismatch means it is corrupt
-    // or truncated.
-    let Some(want) = commit_data else {
-        return Err(invalid_repo_file("repo archive has no commit digest"));
-    };
-    let mut lthash = LtHash::new();
-    for record in &records {
-        lthash.add(&element(&record.collection, &record.rkey, &record.cid));
-    }
-    if lthash.hash().as_slice() != want.as_slice() {
-        return Err(invalid_repo_file(
-            "repo archive digest does not match its commit",
-        ));
-    }
-    // Policy and member records are a copy of the stored configuration
-    // (spec §Publishing to readers): the archive's copies are dropped and,
-    // for the authority, republished from the stored def below.
-    let records: Vec<ImportedRecord> = records
-        .into_iter()
-        .filter(|record| !MANAGED_COLLECTIONS.contains(&record.collection.as_str()))
-        .collect();
+    let turn = turn_to_read(WAIT_TO_READ).await?;
+    let records = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        read_records(&bytes, &digest, MAX_RECORDS)
+    })
+    .await
+    .map_err(internal_error("reading a repo archive"))??;
     // Replacing the repo and republishing the authority's policy and member
     // records are one transaction (reference `importRepo.ts`), so a failed
     // republish leaves the repo as it was. The configuration is read under
@@ -232,4 +266,85 @@ pub async fn space_import_repo(
         .await
         .map_err(space_error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsky_space::star::encode_star;
+    use serde_json::json;
+
+    const DID: &str = "did:plc:writer";
+    const SPACE: &str = "at://did:plc:authority/space/com.example.forum/main";
+
+    /// An archive of `paths`, each holding the same small record, and the
+    /// digest its commit carries.
+    fn archive(paths: &[&str]) -> (Vec<u8>, Vec<u8>) {
+        let record = Drisl::from_json(&json!({"$type": "com.example.post"}))
+            .unwrap()
+            .encode_to_vec();
+        let cid = cid_for_block(DAG_CBOR, &record).to_string();
+        let mut digest = LtHash::new();
+        let mut pairs = Vec::new();
+        for path in paths {
+            let (collection, rkey) = path.split_once('/').unwrap();
+            digest.add(&element(collection, rkey, &cid));
+            pairs.push((path.to_string(), record.clone()));
+        }
+        let metadata = Drisl::from_json(&json!({
+            "$type": "atproto-space-repo", "ver": 1, "space": SPACE, "repo": DID
+        }))
+        .unwrap();
+        (encode_star(&metadata, &pairs), digest.hash().to_vec())
+    }
+
+    /// Policy and member records count towards the digest, not towards what
+    /// is kept.
+    #[test]
+    fn an_archive_holds_so_many_records_and_no_more() {
+        let (bytes, digest) = archive(&[
+            "com.atproto.memberspace.member/did:plc:someone",
+            "com.example.post/3ka",
+            "com.example.post/3kb",
+        ]);
+        let kept = read_records(&bytes, &digest, 2).unwrap();
+        let rkeys: Vec<&str> = kept.iter().map(|record| record.rkey.as_str()).collect();
+        assert_eq!(rkeys, ["3ka", "3kb"]);
+        let refused = read_records(&bytes, &digest, 1).unwrap_err().to_string();
+        assert!(refused.contains("more than 1 records"), "{refused}");
+    }
+
+    #[test]
+    fn a_path_that_names_no_record_is_refused() {
+        for path in [
+            "com.example.post/",
+            "com.example.post/a/b",
+            "com.example.post/..",
+            "com.example.post/a b",
+            "post/3ka",
+        ] {
+            let (bytes, digest) = archive(&[path]);
+            let refused = read_records(&bytes, &digest, 10).unwrap_err().to_string();
+            assert!(refused.contains("bad record path"), "{path}: {refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_commit_without_a_digest_is_refused() {
+        let (bytes, _) = archive(&[]);
+        let refused = read_commit(&bytes, None, DID)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("no commit digest"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn an_import_is_refused_while_others_are_read() {
+        let turns = READING.acquire_many(2).await.unwrap();
+        let refused = turn_to_read(Duration::ZERO).await.unwrap_err();
+        assert!(matches!(refused, ApiError::Overloaded(_)));
+        drop(turns);
+        assert!(turn_to_read(Duration::ZERO).await.is_ok());
+    }
 }

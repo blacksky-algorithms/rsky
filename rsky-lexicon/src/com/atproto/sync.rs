@@ -1,3 +1,4 @@
+use crate::blob_refs::parse_cid;
 use chrono::{DateTime, Utc};
 use lexicon_cid::Cid;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -250,9 +251,7 @@ where
             // Check if the map contains the "$link" key
             if let Some(Value::String(link)) = map.get("$link") {
                 // Attempt to parse the CID from the string value
-                Cid::try_from(link.as_str())
-                    .map(Some)
-                    .map_err(serde::de::Error::custom)
+                parse_cid(link).map(Some).map_err(serde::de::Error::custom)
             } else {
                 // Return error if "$link" is missing or not a string
                 Err(serde::de::Error::custom(
@@ -310,7 +309,7 @@ where
         }
 
         fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<LenientCid, E> {
-            Cid::try_from(v)
+            parse_cid(v)
                 .map(LenientCid)
                 .map_err(|e| E::custom(format!("Failed to deserialize Cid: {}", e)))
         }
@@ -342,7 +341,7 @@ where
                 serde::de::value::MapAccessDeserializer::new(map),
             )?;
             match map.get("$link") {
-                Some(Value::String(link)) => Cid::try_from(link.as_str())
+                Some(Value::String(link)) => parse_cid(link)
                     .map(LenientCid)
                     .map_err(serde::de::Error::custom),
                 _ => Err(serde::de::Error::custom(

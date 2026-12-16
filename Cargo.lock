@@ -1352,15 +1352,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bs58"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf88ba1141d185c399bee5288d850d63b8369520c1eafc32a0430b5b6c287bf4"
-dependencies = [
- "tinyvec",
-]
-
-[[package]]
 name = "built"
 version = "0.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8191,7 +8182,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-common"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "base64ct",
@@ -8219,7 +8210,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-crypto"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8477,7 +8468,6 @@ dependencies = [
  "base64 0.22.1",
  "base64-url",
  "base64ct",
- "bs58",
  "chrono",
  "cid",
  "data-encoding",
@@ -8730,6 +8720,7 @@ dependencies = [
  "clap",
  "hex",
  "http-body-util",
+ "lru 0.14.0",
  "p256 0.13.2",
  "rand 0.8.5",
  "reqwest 0.12.23",
