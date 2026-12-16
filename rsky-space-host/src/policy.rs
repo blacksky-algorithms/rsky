@@ -174,9 +174,11 @@ mod tests {
 
     const SPACE: &str = "at://did:plc:auth/space/community.blacksky.feed/main";
 
+    type Asked = (String, String, Access, Option<String>);
+
     struct RecordingApp {
         allow: bool,
-        seen: std::sync::Mutex<Vec<(String, String, Access, Option<String>)>>,
+        seen: std::sync::Mutex<Vec<Asked>>,
     }
 
     #[async_trait]

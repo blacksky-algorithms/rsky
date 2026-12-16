@@ -352,12 +352,9 @@ mod tests {
         Config::try_parse_from(all).expect("parses")
     }
 
-    fn deps() -> (
-        Signer,
-        Arc<ResolverDocSource>,
-        Arc<dyn Fn() -> u64 + Send + Sync>,
-        Arc<dyn Fn() -> String + Send + Sync>,
-    ) {
+    type Shared<T> = Arc<dyn Fn() -> T + Send + Sync>;
+
+    fn deps() -> (Signer, Arc<ResolverDocSource>, Shared<u64>, Shared<String>) {
         let signer = Signer::from_hex(&"aa".repeat(32)).expect("a valid key");
         let docs = Arc::new(ResolverDocSource::new(DidResolver::new(DidResolverOpts {
             timeout: None,

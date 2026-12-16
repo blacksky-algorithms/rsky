@@ -61,7 +61,7 @@ async fn import_size_and_acceptance_follow_the_settings() {
         "/xrpc/com.atproto.space.importSpaceMeta",
     ];
     for path in space_imports {
-        let (status, body) = post_archive(&client, &fixture, path).await;
+        let (status, body) = post_archive(&client, fixture, path).await;
         assert_eq!(status, Status::BadRequest, "{path}");
         assert_eq!(body["error"], "InvalidRequest", "{path}");
         assert_eq!(
@@ -74,10 +74,10 @@ async fn import_size_and_acceptance_follow_the_settings() {
     let (fixture, _dir, client) = get_client_with_fixture_copy().await;
     for path in space_imports {
         std::env::set_var("PDS_MAX_REPO_IMPORT_SIZE", "16");
-        let (status, body) = post_archive(&client, &fixture, path).await;
+        let (status, body) = post_archive(&client, fixture, path).await;
         assert_eq!(status, Status::PayloadTooLarge, "{path}: {body}");
         std::env::remove_var("PDS_MAX_REPO_IMPORT_SIZE");
-        let (status, body) = post_archive(&client, &fixture, path).await;
+        let (status, body) = post_archive(&client, fixture, path).await;
         assert_eq!(status, Status::BadRequest, "{path}: {body}");
         assert!(
             body["message"].as_str().unwrap().contains("archive: "),
