@@ -71,6 +71,7 @@ impl SpaceStore {
                 Some((_, true)) => empty_deleted_space(tx, space, coexistence)?,
                 None => {}
             }
+            let stored = serde_json::to_string(&policy)?;
             tx.execute(
                 "INSERT INTO space_def \
                  (space_uri, space_type, skey, policy, deleted, created_at) \
@@ -81,7 +82,7 @@ impl SpaceStore {
                     uri,
                     space.space_type,
                     space.skey,
-                    serde_json::to_string(&policy)?,
+                    stored,
                     rsky_common::now()
                 ],
             )?;
@@ -104,9 +105,10 @@ impl SpaceStore {
         self.change(space, window, move |tx, space, _| {
             let uri = space.uri();
             let replaced = live_policy(tx, &uri)?;
+            let stored = serde_json::to_string(&policy)?;
             tx.execute(
                 "UPDATE space_def SET policy = ?2 WHERE space_uri = ?1",
-                params![uri, serde_json::to_string(&policy)?],
+                params![uri, stored],
             )?;
             let mut change = ConfigChange::default();
             if replaced.type_name() != policy.type_name() {

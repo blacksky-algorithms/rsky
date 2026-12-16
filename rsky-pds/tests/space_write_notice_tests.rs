@@ -1084,6 +1084,23 @@ async fn a_deletion_is_told_to_every_syncer_however_long_it_takes() {
     );
 }
 
+#[tokio::test]
+async fn a_deletion_a_syncer_refuses_is_dropped() {
+    let (_dir, client, token) = pds().await;
+    let hosted = Hosted::open(&client, token, "spacerefused").await;
+    let syncer = Host::answering(400).await;
+    let endpoint = syncer.server.uri();
+    hosted.register(&endpoint, "active", ACTIVE).await;
+    hosted.delete().await;
+    hosted.after(1).await;
+    assert_eq!(hosted.waiting().await, 0);
+    assert_eq!(
+        updates(&syncer, 400),
+        vec![told("active", "spaceDeleted")],
+        "told once"
+    );
+}
+
 /// A space made again is another one: a syncer that has registered for it is
 /// no longer told that the first was deleted, and any other still is.
 #[tokio::test]

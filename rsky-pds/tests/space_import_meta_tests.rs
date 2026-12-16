@@ -177,3 +177,34 @@ async fn import_space_meta_leaves_the_space_untouched_when_it_fails_partway() {
     assert_ne!(status, Status::Ok, "{body}");
     assert_eq!(after, before, "the import was stored in part");
 }
+
+/// Older versions exported a writer's digest as hex text.
+#[tokio::test]
+async fn import_space_meta_reads_a_digest_written_as_text() {
+    let (_dir, client, token) = setup().await;
+    let metadata = json!({
+        "$type": rsky_space::star::PROFILE_SPACE_META,
+        "ver": 1,
+        "space": space_uri()
+    });
+    let pairs = [
+        (
+            "policy".to_string(),
+            drisl(json!({"$type": "com.atproto.memberspace.policy"})),
+        ),
+        (
+            format!("writer/{WRITER}"),
+            drisl(json!({"rev": "3kwriterrev22", "data": "07".repeat(32)})),
+        ),
+    ];
+    let metadata = rsky_space::star::Drisl::from_json(&metadata).unwrap();
+    let archive = rsky_space::star::encode_star(&metadata, &pairs);
+    let (status, body) = post_bytes(&client, IMPORT_META, &token, archive).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let exported = exported_meta(&client, &token).await;
+    let (_, writer) = exported
+        .iter()
+        .find(|(key, _)| *key == format!("writer/{WRITER}"))
+        .unwrap();
+    assert_eq!(writer["data"], json!(vec![7; 32]), "{writer}");
+}

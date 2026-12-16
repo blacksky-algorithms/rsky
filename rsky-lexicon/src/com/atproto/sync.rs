@@ -645,4 +645,19 @@ mod tests {
         assert_eq!(decoded.commit, commit.commit);
         assert_eq!(decoded.blocks, commit.blocks);
     }
+
+    #[test]
+    fn a_blob_list_takes_the_json_form_of_a_link() {
+        #[derive(Deserialize)]
+        struct Blobs {
+            #[serde(deserialize_with = "deserialize_cid_vec_v1")]
+            blobs: Vec<Cid>,
+        }
+        let parse = |link: &str| {
+            let json = serde_json::json!({"blobs": [{"$link": link}]});
+            serde_json::from_value::<Blobs>(json).map(|parsed| parsed.blobs)
+        };
+        assert_eq!(parse(TEST_CID).unwrap(), [Cid::from_str(TEST_CID).unwrap()]);
+        assert!(parse("not a cid").is_err());
+    }
 }

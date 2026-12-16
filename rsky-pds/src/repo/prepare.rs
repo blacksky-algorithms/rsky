@@ -469,4 +469,19 @@ mod tests {
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].path.join("/"), "embed/images/image");
     }
+
+    #[test]
+    fn a_validated_record_may_not_hold_a_legacy_blob() {
+        let record: RepoRecord = serde_json::from_value(json!({
+            "$type": "app.bsky.feed.post",
+            "photo": { "cid": VIDEO_CID, "mimeType": "image/png" },
+        }))
+        .unwrap();
+        let refusal = blobs_for_write(record.clone(), true).unwrap_err();
+        assert!(
+            refusal.to_string().contains("Legacy blob ref at `photo`"),
+            "{refusal}"
+        );
+        assert_eq!(blobs_for_write(record, false).unwrap().len(), 1);
+    }
 }

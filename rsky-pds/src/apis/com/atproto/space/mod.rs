@@ -191,17 +191,6 @@ pub fn require_read_self(
     require_authority(credentials, did, space, &SpaceRequest::ReadSelf)
 }
 
-/// Resolve the caller's keypair for signed notifications.
-pub async fn actor_keypair(
-    actor_store: &ActorStore,
-    did: &str,
-) -> Result<secp256k1::Keypair, ApiError> {
-    actor_store
-        .keypair(did)
-        .await
-        .map_err(internal_error("missing actor keypair"))
-}
-
 /// A write names the repo it targets, which must be the authenticated one:
 /// there is no delegated writing into someone else's permissioned repo.
 pub fn require_repo_matches_subject(repo: &str, subject: &str) -> Result<(), ApiError> {

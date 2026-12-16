@@ -601,3 +601,17 @@ async fn import_repo_refuses_a_deleted_space() {
         "the refused import wrote to the deleted space's repo"
     );
 }
+
+#[tokio::test]
+async fn import_repo_refuses_a_record_that_is_not_an_object() {
+    let (_dir, client, token) = setup(memberspace()).await;
+    create_record(&client, &token, POSTS, "3kheld").await;
+    let archive = digested_archive(vec![(format!("{POSTS}/3klist"), json!(["a", "b"]))]);
+    let (status, body) = post_bytes(&client, IMPORT, &token, archive).await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRepoFile", "{body}");
+    assert_eq!(
+        repo_paths(&client, &token).await,
+        vec![format!("{POSTS}/3kheld")]
+    );
+}

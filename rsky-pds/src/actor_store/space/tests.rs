@@ -50,21 +50,15 @@ fn delete(rkey: &str) -> SpaceWrite {
 /// LtHash over the current record rows, recomputed from scratch.
 async fn from_scratch_hash(store: &SpaceStore, space_uri: &str) -> [u8; 32] {
     let mut lt = LtHash::new();
-    let mut cursor = None;
-    loop {
-        let page = store
-            .list_records(space_uri, None, 100, cursor, false)
-            .await
-            .unwrap();
-        for row in &page.records {
-            lt.add(&element(&row.collection, &row.rkey, &row.cid));
-        }
-        if !page.has_more {
-            return lt.hash();
-        }
-        let last = page.records.last().unwrap();
-        cursor = Some(format!("{}/{}", last.collection, last.rkey));
+    let page = store
+        .list_records(space_uri, None, 100, None, false)
+        .await
+        .unwrap();
+    assert!(!page.has_more);
+    for row in &page.records {
+        lt.add(&element(&row.collection, &row.rkey, &row.cid));
     }
+    lt.hash()
 }
 
 #[tokio::test]

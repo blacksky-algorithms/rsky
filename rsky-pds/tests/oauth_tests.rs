@@ -655,6 +655,47 @@ async fn oauth_trusted_client_gets_silent_consent_after_a_grant() {
     assert!(location.contains("state=state-456"), "{location}");
 }
 
+/// Nothing can be consented to while what it would grant is unknown.
+#[tokio::test]
+async fn a_permission_set_that_cannot_be_resolved_is_not_put_up_for_consent() {
+    let scope = "atproto repo:com.example.record";
+    let client_id = loopback_client_id(scope);
+    let (dir, client) = get_oauth_client().await;
+    create_active_account(&client).await;
+    let key = dpop_key();
+    let (request_uri, _) = run_par_scoped(&client, &key, &client_id, scope).await;
+    let session = open_authorize_page_scoped(&client, &client_id, &request_uri).await;
+    let changed = rusqlite::Connection::open(dir.path().join("account.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE authorization_request SET parameters = replace(parameters, \
+             'repo:com.example.record', 'include:com.example.invalid-host.missing')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let response = client
+        .post("/oauth/authorize/sign-in")
+        .header(ContentType::Form)
+        .cookie(("device-id", session.cookie.clone()))
+        .body(form_encode(&[
+            ("request_uri", &request_uri),
+            ("client_id", &client_id),
+            ("csrf", &session.csrf),
+            ("identifier", "foo@example.com"),
+            ("password", "password"),
+            ("remember", "on"),
+        ]))
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::BadRequest);
+    let html = response.into_string().await.unwrap();
+    assert!(
+        html.contains("Unable to retrieve permission sets"),
+        "{html}"
+    );
+}
+
 #[tokio::test]
 async fn oauth_device_cookie_with_stale_session_is_replaced() {
     let (_dir, client) = get_oauth_client().await;
@@ -911,6 +952,22 @@ async fn identity_handle_declaration_allows_handle_and_denies_other_attr() {
     .await;
     assert_ne!(status, Status::Forbidden, "body was {body}");
     assert_ne!(body["error"], "InsufficientScope", "body was {body}");
+
+    // A handle of another domain must already resolve to the account.
+    let (access_token, key) = granular_access_token(&client, "atproto identity:handle").await;
+    let (status, body) = dispatch_scoped_post(
+        &client,
+        "/xrpc/com.atproto.identity.updateHandle",
+        &access_token,
+        &key,
+        ContentType::JSON,
+        json!({ "handle": "nobody.invalid-host.example.com" })
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "body was {body}");
+    assert_eq!(body["error"], "InvalidHandle", "body was {body}");
 
     // An `identity:` grant for an attribute this server does not recognise
     // (this parser only accepts `handle`/`*`) permits nothing.

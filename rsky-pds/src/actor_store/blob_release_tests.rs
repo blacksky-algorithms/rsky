@@ -426,3 +426,14 @@ async fn blob_work_for_an_account_that_is_gone_does_nothing() {
     drop(alice);
     assert!(world.is_stored(&photo).await);
 }
+
+#[tokio::test]
+async fn blob_work_of_an_account_that_is_gone_is_nothing_to_do() {
+    let world = world(false).await;
+    let gone = "did:example:gone";
+    world
+        .store
+        .run_blob_work(gone, world.blobstore.clone())
+        .await
+        .unwrap();
+}

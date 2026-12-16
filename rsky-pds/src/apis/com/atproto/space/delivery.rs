@@ -621,4 +621,32 @@ mod tests {
         );
         assert_eq!(sent.lock().unwrap().len(), 1);
     }
+
+    #[tokio::test]
+    async fn a_resting_server_is_not_sent_a_best_effort_notice() {
+        let sender = BestEffort::new(Arc::default());
+        let asked = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let asked = asked.clone();
+            let request = async move {
+                asked.fetch_add(1, Ordering::SeqCst);
+                Err("timed out".to_string())
+            };
+            sender.send("did:example:alice", vec![(HOST.to_string(), request)]);
+            sender.sent().await;
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_fails_is_followed_by_the_next() {
+        let (made, mut passes) = tokio::sync::mpsc::unbounded_channel();
+        spawn_passes(Duration::from_millis(1), move |_| {
+            let _ = made.send(());
+            async { anyhow::bail!("store fault") }
+        });
+        for _ in 0..2 {
+            passes.recv().await.unwrap();
+        }
+    }
 }

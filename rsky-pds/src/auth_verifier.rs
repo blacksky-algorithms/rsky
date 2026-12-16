@@ -441,11 +441,12 @@ async fn space_access(
                 Outcome::Error((Status::BadRequest, error))
             }
         }
-        Outcome::Error(error) => {
-            req.local_cache(|| Some(ApiError::from(&error.1)));
-            Outcome::Error(error)
+        refused => {
+            if let Outcome::Error((_, error)) = &refused {
+                req.local_cache(|| Some(ApiError::from(error)));
+            }
+            refused
         }
-        Outcome::Forward(_) => panic!("Outcome::Forward returned"),
     }
 }
 
@@ -474,11 +475,12 @@ async fn full_access_check(
     let scopes = full_access_scopes(req, extra);
     match access_check(req, scopes, opts).await {
         Outcome::Success(access) => Outcome::Success(access),
-        Outcome::Error(error) => {
-            req.local_cache(|| Some(ApiError::from(&error.1)));
-            Outcome::Error(error)
+        refused => {
+            if let Outcome::Error((_, error)) = &refused {
+                req.local_cache(|| Some(ApiError::from(error)));
+            }
+            refused
         }
-        Outcome::Forward(_) => panic!("Outcome::Forward returned"),
     }
 }
 

@@ -1240,10 +1240,9 @@ pub enum BlobMismatch {
 }
 
 fn is_missing(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<BlobMismatch>(),
-        Some(BlobMismatch::Missing(_))
-    )
+    error
+        .downcast_ref()
+        .is_some_and(|mismatch| matches!(mismatch, BlobMismatch::Missing(_)))
 }
 
 /// The stored blob must be what the record says it is. Like the
