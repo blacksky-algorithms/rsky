@@ -97,6 +97,7 @@ ALTER TABLE space_writer DROP COLUMN space_rev;
 ALTER TABLE space_writer DROP COLUMN removed;
 DROP INDEX space_blob_ref_record_idx;
 DROP INDEX space_blob_ref_blob_cid_idx;
+DROP INDEX space_used_jti_exp_idx;
 
 DELETE FROM migrations WHERE name IN ('006', '007', '008', '009', '010');
 ```

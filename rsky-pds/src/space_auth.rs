@@ -22,6 +22,7 @@ use crate::auth_verifier::{
     access_check, bearer_token_from_req, dpop_token_from_req, may_use_spaces, AdminToken,
     AuthError, AuthScope, Credentials,
 };
+use crate::rate_limits::{Caller, Limit, RateLimits};
 use crate::space_scope::{self, SpaceRequest, SpaceScope};
 use crate::SharedIdResolver;
 use anyhow::{bail, Result};
@@ -40,6 +41,8 @@ use rsky_space::credential::{
 };
 use rsky_space::http_signature;
 use rsky_space::space_id::SpaceId;
+use rsky_space_host::attestation::replay_key;
+use rsky_syntax::did::ensure_valid_did;
 use secp256k1::{Keypair, Message};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -128,6 +131,9 @@ pub const SPACE_SERVICE_TOKEN_TTL_SECS: u64 = 60;
 /// Allowance for clock drift between the issuer and this PDS when checking
 /// `iat`/`exp` on inbound service tokens.
 pub const SPACE_SERVICE_CLOCK_SKEW_SECS: u64 = 30;
+/// How long after it was issued a service token is accepted.
+const SPACE_SERVICE_TOKEN_MAX_AGE_SECS: u64 =
+    SPACE_SERVICE_TOKEN_TTL_SECS + SPACE_SERVICE_CLOCK_SKEW_SECS;
 
 pub fn now_secs() -> u64 {
     SystemTime::now()
@@ -794,6 +800,34 @@ pub struct SpaceServiceClaims {
     pub jti: String,
 }
 
+impl SpaceServiceClaims {
+    /// What the token is remembered by once it is used.
+    pub fn replay_key(&self) -> String {
+        replay_key("service", &self.iss, &self.jti)
+    }
+
+    /// Until when [`verify_space_service_token`] accepts the token, however
+    /// long it was issued for.
+    pub fn accepted_until(&self) -> u64 {
+        let oldest = self.iat.saturating_add(SPACE_SERVICE_TOKEN_MAX_AGE_SECS);
+        self.exp.min(oldest)
+    }
+}
+
+/// The DID of `id`, a DID with or without a service fragment.
+pub fn bare_did(id: &str) -> &str {
+    id.split_once('#').map_or(id, |(did, _)| did)
+}
+
+/// Who a space service token has to be addressed to.
+#[derive(Debug, Clone, Copy)]
+pub enum Recipient<'a> {
+    /// The host of a space, by the DID of the space's authority.
+    SpaceHost(&'a str),
+    /// The repo host of an account, whichever of the accounts here it is.
+    RepoHost,
+}
+
 /// Mint a service token signed by the actor's own signing key.
 pub fn mint_space_service_token(
     keypair: &Keypair,
@@ -822,16 +856,16 @@ pub fn mint_space_service_token(
     Ok(format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig)))
 }
 
-/// Verify an inbound space service token: expiry, `lxm` binding, and the
-/// issuer's signature (local accounts answered from the actor store, remote
-/// issuers from their DID document `#atproto` key). Returns the claims; the
-/// caller checks `iss`/`aud` against the request semantics.
+/// Verify an inbound space service token: expiry, audience, `lxm` binding,
+/// and the issuer's signature (local accounts answered from the actor store,
+/// remote issuers from their DID document `#atproto` key). Returns the claims;
+/// the caller checks `iss` against the request semantics.
 pub async fn verify_space_service_token(
     actor_store: &ActorStore,
     id_resolver: &SharedIdResolver,
     token: &str,
     expected_lxm: &str,
-    expected_aud: &str,
+    recipient: Recipient<'_>,
 ) -> Result<SpaceServiceClaims> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
@@ -854,16 +888,19 @@ pub async fn verify_space_service_token(
     if claims.iat > now + SPACE_SERVICE_CLOCK_SKEW_SECS {
         bail!(AuthError::AuthRequired("jwt iat in the future".to_string()));
     }
-    if now.saturating_sub(claims.iat) > SPACE_SERVICE_TOKEN_TTL_SECS + SPACE_SERVICE_CLOCK_SKEW_SECS
-    {
+    if now.saturating_sub(claims.iat) > SPACE_SERVICE_TOKEN_MAX_AGE_SECS {
         bail!(AuthError::AuthRequired("jwt iat too old".to_string()));
     }
-    // aud must name the recipient (recipient audience validation): the bare
-    // DID of the token audience must be the recipient this PDS acts as, or
-    // any account this PDS hosts (broadcast notifications name a specific
-    // local subscriber rather than the caller's expected recipient).
-    let aud_did = claims.aud.split('#').next().unwrap_or(&claims.aud);
-    if aud_did != expected_aud && !actor_store.exists(aud_did).await.unwrap_or(false) {
+    // A token addressed to anyone else here is refused too: one account's
+    // token must not act on another's spaces.
+    let aud_did = bare_did(&claims.aud);
+    let addressed_here = match recipient {
+        Recipient::SpaceHost(authority) => aud_did == authority,
+        Recipient::RepoHost => {
+            ensure_valid_did(aud_did).is_ok() && actor_store.exists(aud_did).await?
+        }
+    };
+    if !addressed_here {
         bail!(AuthError::BadJwtAudience(claims.aud.clone()));
     }
     if claims.lxm != expected_lxm {
@@ -871,7 +908,7 @@ pub async fn verify_space_service_token(
             "bad lxm: expected {expected_lxm}"
         )));
     }
-    let iss_did = claims.iss.split('#').next().unwrap_or(&claims.iss);
+    let iss_did = bare_did(&claims.iss);
     let did_key =
         match resolve_signing_did_key(actor_store, id_resolver, iss_did, ATPROTO_KEY_IDS).await {
             Ok(did_key) => did_key,
@@ -906,6 +943,60 @@ pub async fn verify_space_service_token(
         bail!(AuthError::AuthRequired("bad jwt signature".to_string()));
     }
     Ok(claims)
+}
+
+/// The service token a notice from another server came with, and what it is
+/// checked against.
+pub struct ServiceToken<'r> {
+    token: String,
+    caller: Caller,
+    limits: &'r State<RateLimits>,
+    actor_store: &'r State<ActorStore>,
+    id_resolver: &'r State<SharedIdResolver>,
+}
+
+impl ServiceToken<'_> {
+    /// [`verify_space_service_token`], charging `limits` to the issuer.
+    pub async fn verify(
+        &self,
+        lxm: &str,
+        recipient: Recipient<'_>,
+        limits: &[Limit],
+    ) -> Result<SpaceServiceClaims, ApiError> {
+        let claims = verify_space_service_token(
+            self.actor_store,
+            self.id_resolver,
+            &self.token,
+            lxm,
+            recipient,
+        )
+        .await?;
+        self.limits
+            .consume_all(limits, &claims.iss, 1, self.caller.bypass)
+            .await?;
+        Ok(claims)
+    }
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for ServiceToken<'r> {
+    type Error = ApiError;
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        let Ok(Some(token)) = bearer_token_from_req(req) else {
+            // The default catcher answers with the cached error.
+            let error = ApiError::AuthRequiredError("service auth required".to_string());
+            req.local_cache(|| Some(error.clone()));
+            return Outcome::Error((Status::Unauthorized, error));
+        };
+        Outcome::Success(ServiceToken {
+            token,
+            caller: req.guard().await.expect("Caller never fails"),
+            limits: req.guard().await.expect("RateLimits managed"),
+            actor_store: req.guard().await.expect("ActorStore managed"),
+            id_resolver: req.guard().await.expect("SharedIdResolver managed"),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1167,7 +1258,7 @@ mod tests {
             &id_resolver,
             &token,
             NOTIFY_WRITE_LXM,
-            "did:plc:auth",
+            Recipient::SpaceHost("did:plc:auth"),
         )
         .await
         .unwrap();
@@ -1180,7 +1271,7 @@ mod tests {
             &id_resolver,
             &token,
             NOTIFY_SPACE_DELETED_LXM,
-            "did:plc:auth",
+            Recipient::SpaceHost("did:plc:auth"),
         )
         .await
         .unwrap_err();
@@ -1192,7 +1283,7 @@ mod tests {
             &id_resolver,
             "a.b",
             NOTIFY_WRITE_LXM,
-            "did:plc:auth"
+            Recipient::SpaceHost("did:plc:auth")
         )
         .await
         .is_err());
@@ -1219,7 +1310,7 @@ mod tests {
             &id_resolver,
             &expired,
             NOTIFY_WRITE_LXM,
-            "did:plc:auth",
+            Recipient::SpaceHost("did:plc:auth"),
         )
         .await
         .unwrap_err();
@@ -1235,7 +1326,7 @@ mod tests {
             &id_resolver,
             &parts.join("."),
             NOTIFY_WRITE_LXM,
-            "did:plc:auth",
+            Recipient::SpaceHost("did:plc:auth"),
         )
         .await
         .is_err());
@@ -1253,10 +1344,53 @@ mod tests {
             &id_resolver,
             &other,
             NOTIFY_WRITE_LXM,
-            "did:plc:auth"
+            Recipient::SpaceHost("did:plc:auth")
         )
         .await
         .is_err());
+
+        // addressed to an account here that is not the one the space is of
+        let elsewhere = mint_space_service_token(
+            &keypair,
+            "did:plc:writer",
+            "did:plc:writer",
+            NOTIFY_WRITE_LXM,
+        )
+        .unwrap();
+        for (recipient, accepted) in [
+            (Recipient::SpaceHost("did:plc:auth"), false),
+            (Recipient::SpaceHost("did:plc:writer"), true),
+            (Recipient::RepoHost, true),
+        ] {
+            let verified = verify_space_service_token(
+                &actor_store,
+                &id_resolver,
+                &elsewhere,
+                NOTIFY_WRITE_LXM,
+                recipient,
+            )
+            .await;
+            assert_eq!(verified.is_ok(), accepted, "{recipient:?}");
+        }
+        // addressed to no account here, or to nobody
+        for aud in ["did:plc:auth", "did:plc:auth#atproto_pds", "nobody", ""] {
+            let token = mint_space_service_token(&keypair, "did:plc:writer", aud, NOTIFY_WRITE_LXM)
+                .unwrap();
+            let err = verify_space_service_token(
+                &actor_store,
+                &id_resolver,
+                &token,
+                NOTIFY_WRITE_LXM,
+                Recipient::RepoHost,
+            )
+            .await
+            .unwrap_err();
+            let refused = err.downcast_ref::<AuthError>();
+            assert!(
+                matches!(refused, Some(AuthError::BadJwtAudience(_))),
+                "{aud}: {err}"
+            );
+        }
 
         // local key resolution shortcut yields the account key
         let did_key = resolve_signing_did_key(

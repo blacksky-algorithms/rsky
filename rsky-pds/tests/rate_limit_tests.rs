@@ -5,7 +5,11 @@ mod common;
 use common::{create_account, get_client};
 use rocket::http::{ContentType, Header, Status};
 use rocket::local::asynchronous::Client;
-use rsky_pds::rate_limits::{RateLimits, CREATE_SESSION, GLOBAL_IP};
+use rsky_pds::actor_store::ActorStore;
+use rsky_pds::rate_limits::{
+    RateLimits, CREATE_SESSION, GLOBAL_IP, NOTIFY_CREDENTIALS_REVOKED, NOTIFY_REPO_UPDATE,
+};
+use rsky_pds::space_auth::mint_space_service_token;
 use serde_json::{json, Value};
 
 const DID: &str = "did:plc:khvyd3oiw46vif5gm7hijslk";
@@ -166,6 +170,53 @@ async fn limits_follow_the_reference_table() {
             .await;
         assert_ne!(response.status(), Status::TooManyRequests, "{path}");
         assert_ne!(response.status(), Status::NotFound, "{path}");
+    }
+
+    // notices from other servers are charged to the account that signed
+    // them, whichever name they come under
+    let keypair = client
+        .rocket()
+        .state::<ActorStore>()
+        .unwrap()
+        .keypair(DID)
+        .await
+        .unwrap();
+    let space = format!("at:space/{DID}/com.example.forum/main");
+    let revision = rsky_common::tid::TID::next_str(None).unwrap();
+    let write = json!({"space": space, "repo": DID, "repoRev": revision});
+    let revocation = json!({"space": space, "credentials": ["jti"]});
+    for (names, notice, budget) in [
+        (
+            ["notifyRepoUpdate", "notifyWrite"],
+            write,
+            NOTIFY_REPO_UPDATE,
+        ),
+        (
+            ["notifyCredentialsRevoked", "notifyCredentialRevoked"],
+            revocation,
+            NOTIFY_CREDENTIALS_REVOKED,
+        ),
+    ] {
+        let notify = |name: &str| {
+            let lxm = format!("com.atproto.space.{name}");
+            let token = mint_space_service_token(&keypair, DID, DID, &lxm).unwrap();
+            client
+                .post(format!("/xrpc/{lxm}"))
+                .header(ContentType::JSON)
+                .header(Header::new("Authorization", format!("Bearer {token}")))
+                .body(notice.to_string())
+                .dispatch()
+        };
+        limits.consume(&budget[0], DID, 1_498).await.unwrap();
+        for name in names {
+            let status = notify(name).await.status();
+            assert_ne!(status, Status::TooManyRequests, "{name}");
+            assert_ne!(status, Status::Unauthorized, "{name}");
+        }
+        for name in names {
+            let status = notify(name).await.status();
+            assert_eq!(status, Status::TooManyRequests, "{name}");
+        }
     }
 
     // the global budget: 3000 XRPC requests per address in five minutes,

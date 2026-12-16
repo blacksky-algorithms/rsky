@@ -47,7 +47,7 @@ pub trait JtiStore: Send + Sync {
 
 /// What a single-use token is remembered by: its kind and issuer as well as
 /// its `jti`, which only the issuer keeps unique, at a fixed length.
-pub(crate) fn replay_key(kind: &str, iss: &str, jti: &str) -> String {
+pub fn replay_key(kind: &str, iss: &str, jti: &str) -> String {
     let named = serde_json::json!([kind, iss, jti]).to_string();
     hex::encode(Sha256::digest(named))
 }

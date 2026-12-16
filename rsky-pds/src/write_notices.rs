@@ -33,7 +33,7 @@ use crate::apis::ApiError;
 use crate::background::BackgroundQueue;
 use crate::db::sqlite::Db;
 use crate::metrics;
-use crate::space_auth::NOTIFY_WRITE_LXM;
+use crate::space_auth::{now_secs, SpaceServiceClaims, NOTIFY_WRITE_LXM};
 use crate::syncer_notices::{warn_store_fault, SyncerNotices};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -158,31 +158,84 @@ impl WriteNotices {
         matches!(outcome, Ok(()) | Err(Undelivered::Dropped(_)))
     }
 
-    /// The space host's part of a write notice: when the space's policy lets
-    /// the repo write, record its latest revision in the writer set and tell
-    /// the registered syncers. Answers whether the policy did.
-    ///
-    /// A suspended authority's writer set is kept current, but its syncers
-    /// hear nothing until it is back (§Deactivation & deletion).
-    pub async fn record(
+    /// The space host's part of a write notice about an account here.
+    /// Answers whether the space's policy lets the repo write.
+    async fn record(&self, hosted: HostedSpace, notice: &WriteNotice) -> Result<bool, ApiError> {
+        let may_write = self.may_write(&hosted, notice).await?;
+        if may_write {
+            self.advance(hosted, notice).await?;
+        }
+        Ok(may_write)
+    }
+
+    /// The space host's part of a write notice from another server, which
+    /// came with a token of `claims`.
+    pub async fn accept(
         &self,
-        (def, store, keypair): HostedSpace,
+        notice: &WriteNotice,
+        claims: &SpaceServiceClaims,
+    ) -> Result<(), ApiError> {
+        let hosted = self.hosted_space(&notice.space).await?;
+        if !self.may_write(&hosted, notice).await? {
+            return Err(ApiError::Forbidden(format!(
+                "repo {} is not authorized to write in this space",
+                notice.repo
+            )));
+        }
+        // Kept only for a writer the policy lets in: anyone can sign a token.
+        let unused = hosted
+            .1
+            .consume_jti(
+                &claims.replay_key(),
+                claims.accepted_until() as i64,
+                now_secs() as i64,
+            )
+            .await
+            .map_err(space_error)?;
+        if !unused {
+            return Err(ApiError::AuthRequiredError(
+                "the token was used already".to_string(),
+            ));
+        }
+        self.advance(hosted, notice).await
+    }
+
+    /// Whether the space's policy lets the repo of `notice` write. One that
+    /// no longer may is taken out of the writer set: this host will not hear
+    /// of what its account deletes from here on, so syncers drop the repo.
+    async fn may_write(
+        &self,
+        (def, store, keypair): &HostedSpace,
         notice: &WriteNotice,
     ) -> Result<bool, ApiError> {
+        let (space, repo) = (&notice.space, &notice.repo);
+        let signer = Signer::from_secret(keypair.secret_key());
+        let authorized = def_policy(def, store, signer, &space.authority, &self.resolver)
+            .authorizes(&space.uri(), Some(repo), Access::Write, None)
+            .await
+            .map_err(host_error)?;
+        if !authorized {
+            self.syncers
+                .remove_writer(store, space, repo)
+                .await
+                .map_err(space_error)?;
+        }
+        Ok(authorized)
+    }
+
+    /// Record the latest revision of a repo that may write in the writer set,
+    /// and tell the registered syncers.
+    async fn advance(
+        &self,
+        (_, store, keypair): HostedSpace,
+        notice: &WriteNotice,
+    ) -> Result<(), ApiError> {
         let WriteNotice {
             space,
             repo,
             repo_rev,
             data,
         } = notice;
-        let signer = Signer::from_secret(keypair.secret_key());
-        let authorized = def_policy(&def, &store, signer, &space.authority, &self.resolver)
-            .authorizes(&space.uri(), Some(repo), Access::Write, None)
-            .await
-            .map_err(host_error)?;
-        if !authorized {
-            return Ok(false);
-        }
         let advance = store
             .upsert_writer(
                 &space.uri(),
@@ -194,15 +247,15 @@ impl WriteNotices {
             .map_err(space_error)?;
         let Some(advance) = advance else {
             tracing::debug!(space = %space.uri(), %repo, %repo_rev, "write notice does not advance the writer");
-            return Ok(true);
+            return Ok(());
         };
-        match require_authority_active(&self.accounts, space).await {
-            Ok(()) => self.tell_syncers(&store, keypair, notice, advance).await,
-            Err(reason) => {
-                tracing::debug!(%reason, space = %space.uri(), "syncers not told of a write");
-            }
+        if require_authority_active(&self.accounts, space)
+            .await
+            .is_ok()
+        {
+            self.tell_syncers(&store, keypair, notice, advance).await;
         }
-        Ok(true)
+        Ok(())
     }
 
     async fn tell_syncers(

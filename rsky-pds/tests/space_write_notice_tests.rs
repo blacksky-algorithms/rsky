@@ -24,6 +24,7 @@ use rsky_pds::actor_store::{ActorStore, ActorStoreReader};
 use rsky_pds::config::ServerConfig;
 use rsky_pds::syncer_notices::SyncerNotices;
 use rsky_pds::write_notices::{spawn_passes, WriteNotices};
+use rsky_space::space_id::SpaceId;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -730,6 +731,16 @@ async fn a_suspended_authoritys_syncers_hear_nothing_until_it_is_back() {
     let during = write(&client, &token, &space, "3kduring").await;
     attempts_made(&client).await;
     assert_eq!(tracked(&client, &authority, &space).await, Some(during));
+    let removed = notices(&client)
+        .syncers
+        .remove_writer(
+            &store(&client, &authority).await.space,
+            &SpaceId::parse(&space).unwrap(),
+            WRITER,
+        )
+        .await;
+    removed.unwrap();
+    assert_eq!(tracked(&client, &authority, &space).await, None);
 
     accounts
         .takedown_account(&authority, takedown(false))

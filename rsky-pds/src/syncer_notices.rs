@@ -18,6 +18,7 @@ use crate::apis::com::atproto::space::delivery::{
     answer, attempt_all, is_transient, waiting, Resting, Undelivered, CONCURRENCY, FIRST_ATTEMPT,
     FIRST_RETRY, MAX_REST, MAX_RETRY, RETENTION,
 };
+use crate::apis::com::atproto::space::host::require_authority_active;
 use crate::background::BackgroundQueue;
 use crate::db::sqlite::Db;
 use crate::metrics;
@@ -121,7 +122,9 @@ impl SyncerNotices {
     /// Tell the syncers registered for `space`, whose authority's store is
     /// `store`, of `update`, which took it to `space_rev`. One whose
     /// registration has lapsed is told of that instead, and then of nothing
-    /// more until it registers again. Waits for none of them.
+    /// more until it registers again. Waits for none of them. Those of a
+    /// suspended authority hear nothing (§Deactivation & deletion), and find
+    /// the update in the writer set once it is back.
     pub async fn tell(
         &self,
         store: &SpaceStore,
@@ -129,6 +132,10 @@ impl SyncerNotices {
         space_rev: &str,
         update: SpaceUpdateEvent,
     ) {
+        if let Err(reason) = require_authority_active(&self.accounts, space).await {
+            tracing::debug!(%reason, space = %space.uri(), "syncers not told of an update");
+            return;
+        }
         let now = Utc::now();
         let (active, lapsed): (Vec<_>, Vec<_>) = registered(store, space)
             .await

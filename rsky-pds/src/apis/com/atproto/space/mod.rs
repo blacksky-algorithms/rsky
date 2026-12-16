@@ -47,7 +47,6 @@ pub mod list_repos;
 pub mod list_spaces;
 pub mod list_writers;
 pub mod notify_credential_revoked;
-pub mod notify_space_deleted;
 pub mod notify_write;
 pub mod publish;
 pub mod put_record;

@@ -334,13 +334,15 @@ pub const ACTOR_DB_MIGRATIONS: &[Migration] = &[
         sql: "ALTER TABLE space_writer ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;",
     },
     // A space's blob references are looked up by record, to drop them, and by
-    // blob, to tell whether anything still uses it.
+    // blob, to tell whether anything still uses it. Used tokens are dropped
+    // by their expiry.
     Migration {
         name: "010",
         sql: "\
     CREATE INDEX space_blob_ref_record_idx \
         ON space_blob_ref (space_uri, collection, rkey);\
-    CREATE INDEX space_blob_ref_blob_cid_idx ON space_blob_ref (blob_cid);",
+    CREATE INDEX space_blob_ref_blob_cid_idx ON space_blob_ref (blob_cid);\
+    CREATE INDEX space_used_jti_exp_idx ON space_used_jti (exp);",
     },
 ];
 

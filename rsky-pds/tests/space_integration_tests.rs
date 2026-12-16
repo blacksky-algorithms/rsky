@@ -4,7 +4,7 @@ use rsky_crypto::utils::encode_did_key;
 use rsky_pds::account_manager::AccountManager;
 use rsky_pds::actor_store::ActorStore;
 use rsky_pds::config::ServerConfig;
-use rsky_pds::space_auth::{mint_space_service_token, NOTIFY_SPACE_DELETED_LXM, NOTIFY_WRITE_LXM};
+use rsky_pds::space_auth::{mint_space_service_token, NOTIFY_WRITE_LXM};
 use rsky_space::car::RepoCarValidator;
 use rsky_space::commit::verify_commit;
 use serde_json::{json, Value};
@@ -121,7 +121,8 @@ async fn get_json(client: &Client, path: &str, token: &str) -> (Status, Value) {
     (status, body)
 }
 
-/// Bytes the server takes for an image, different for each `n`.
+/// Bytes the server takes for an image, different for each `n`. The tests
+/// share a blob directory, so each uses its own.
 fn image(n: u8) -> Vec<u8> {
     vec![0x89, 0x50, 0x4E, 0x47, n, n, n, n]
 }
@@ -1937,6 +1938,7 @@ async fn downgrade_store_before_json_policies(client: &Client, did: &str) {
              ALTER TABLE space_writer DROP COLUMN removed;\
              DROP INDEX space_blob_ref_record_idx;\
              DROP INDEX space_blob_ref_blob_cid_idx;\
+             DROP INDEX space_used_jti_exp_idx;\
              DELETE FROM migrations WHERE name IN ('006', '007', '008', '009', '010');",
         )
         .unwrap();
@@ -2156,6 +2158,167 @@ async fn notify_repo_update_advances_the_writer_set() {
     // Only the repo's own account may report it.
     let (status, _) = notify(AUTHOR_DID, TID::from_time(now_micros(), 0).to_string()).await;
     assert_ne!(status, Status::Ok);
+}
+
+/// The names a repo host may send a write notice under: the 0016 beta's and
+/// the alpha's.
+const WRITE_NOTICES: [&str; 2] = [
+    rsky_pds::space_auth::NOTIFY_REPO_UPDATE_LXM,
+    NOTIFY_WRITE_LXM,
+];
+
+/// A repo revision made `seconds` from now.
+fn rev_at(seconds: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64;
+    rsky_common::tid::TID::from_time((now + seconds * 1_000_000) as usize, 0).to_string()
+}
+
+/// Send the notice `lxm` that `repo` is at `rev`, with the token `token`.
+async fn notify_of_write(
+    s: &Setup,
+    lxm: &str,
+    token: &str,
+    repo: &str,
+    rev: &str,
+) -> (Status, Value) {
+    post_json(
+        &s.client,
+        &format!("/xrpc/{lxm}"),
+        token,
+        json!({"space": s.space, "repo": repo, "repoRev": rev, "data": {"$bytes": "AQID"}}),
+    )
+    .await
+}
+
+/// The revision the space's writer set has for `did`.
+async fn tracked_rev(s: &Setup, did: &str) -> Option<String> {
+    let store = s.client.rocket().state::<ActorStore>().unwrap();
+    let authority = store.read_space(AUTHOR_DID).await.unwrap();
+    let writers = authority.list_writers(&s.space, 100, None).await.unwrap();
+    let writer = writers.into_iter().find(|writer| writer.did == did);
+    writer.map(|writer| writer.rev)
+}
+
+/// A token signed for one account's spaces says nothing about another's,
+/// though both accounts are on this host.
+#[tokio::test]
+async fn a_write_notice_is_taken_only_for_the_authority_it_is_addressed_to() {
+    let s = setup().await;
+    let member = actor_keypair(&s.client, MEMBER_DID).await;
+    for lxm in WRITE_NOTICES {
+        let rev = rev_at(0);
+        let elsewhere = mint_space_service_token(&member, MEMBER_DID, MEMBER_DID, lxm).unwrap();
+        let (status, body) = notify_of_write(&s, lxm, &elsewhere, MEMBER_DID, &rev).await;
+        assert_eq!(status, Status::Unauthorized, "{lxm}: {body}");
+        assert_ne!(tracked_rev(&s, MEMBER_DID).await.as_ref(), Some(&rev));
+
+        let here = mint_space_service_token(&member, MEMBER_DID, AUTHOR_DID, lxm).unwrap();
+        let (status, body) = notify_of_write(&s, lxm, &here, MEMBER_DID, &rev).await;
+        assert_eq!(status, Status::Ok, "{lxm}: {body}");
+        assert_eq!(tracked_rev(&s, MEMBER_DID).await, Some(rev));
+    }
+}
+
+#[tokio::test]
+async fn a_write_notices_token_is_taken_once() {
+    let s = setup().await;
+    let member = actor_keypair(&s.client, MEMBER_DID).await;
+    for lxm in WRITE_NOTICES {
+        let token = mint_space_service_token(&member, MEMBER_DID, AUTHOR_DID, lxm).unwrap();
+        let first = rev_at(0);
+        let (status, body) = notify_of_write(&s, lxm, &token, MEMBER_DID, &first).await;
+        assert_eq!(status, Status::Ok, "{lxm}: {body}");
+        let (status, body) = notify_of_write(&s, lxm, &token, MEMBER_DID, &rev_at(60)).await;
+        assert_eq!(status, Status::Unauthorized, "{lxm}: {body}");
+        assert_eq!(tracked_rev(&s, MEMBER_DID).await, Some(first), "{lxm}");
+    }
+}
+
+/// A revision from the future would keep every later write of the repo from
+/// advancing it, so the alpha's notice is held to the beta's rule.
+#[tokio::test]
+async fn a_write_notices_revision_is_checked_under_either_name() {
+    let s = setup().await;
+    let member = actor_keypair(&s.client, MEMBER_DID).await;
+    for lxm in WRITE_NOTICES {
+        for (rev, error) in [
+            (rev_at(600), "FutureRev"),
+            ("3kshort".to_string(), "InvalidRequest"),
+            ("0000000000001".to_string(), "InvalidRequest"),
+        ] {
+            let token = mint_space_service_token(&member, MEMBER_DID, AUTHOR_DID, lxm).unwrap();
+            let (status, body) = notify_of_write(&s, lxm, &token, MEMBER_DID, &rev).await;
+            assert_eq!(status, Status::BadRequest, "{lxm} {rev}: {body}");
+            assert_eq!(body["error"], error, "{lxm} {rev}: {body}");
+        }
+        assert_eq!(tracked_rev(&s, MEMBER_DID).await, None);
+    }
+}
+
+async fn set_open_to_writes(s: &Setup, public_write: bool) {
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.updateSpace",
+        &s.author_token,
+        json!({"space": s.space, "policy": {
+            "$type": "com.atproto.memberspace.policy", "publicWrite": public_write,
+        }}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+}
+
+/// A host tells the space of a repo's writes for as long as the repo may
+/// write, so one that no longer may is taken out of the writer set: what its
+/// account deletes later would not reach the space's syncers.
+#[tokio::test]
+async fn a_writer_that_lost_access_leaves_the_writer_set_with_its_next_notice() {
+    const OUTSIDER: &str = "did:plc:writesuninvitedzzzzzzzzz";
+    let s = setup().await;
+    let outsider = remote_account(&s.client, OUTSIDER).await;
+    let token = || {
+        let lxm = rsky_pds::space_auth::NOTIFY_REPO_UPDATE_LXM;
+        mint_space_service_token(&outsider, OUTSIDER, AUTHOR_DID, lxm).unwrap()
+    };
+    let notify = |rev: String| {
+        let (s, token) = (&s, token());
+        async move { notify_of_write(s, WRITE_NOTICES[0], &token, OUTSIDER, &rev).await }
+    };
+
+    set_open_to_writes(&s, true).await;
+    let rev = rev_at(0);
+    let (status, body) = notify(rev.clone()).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(tracked_rev(&s, OUTSIDER).await, Some(rev));
+
+    set_open_to_writes(&s, false).await;
+    let (status, body) = notify(rev_at(1)).await;
+    assert_eq!(status, Status::Forbidden, "{body}");
+    assert_eq!(tracked_rev(&s, OUTSIDER).await, None);
+}
+
+#[tokio::test]
+async fn a_member_without_write_access_may_not_write_to_a_space_open_to_writes() {
+    let s = setup().await;
+    set_open_to_writes(&s, true).await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.putMember",
+        &s.author_token,
+        json!({"space": s.space, "did": MEMBER_DID, "read": true, "write": false}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let member = actor_keypair(&s.client, MEMBER_DID).await;
+    for lxm in WRITE_NOTICES {
+        let token = mint_space_service_token(&member, MEMBER_DID, AUTHOR_DID, lxm).unwrap();
+        let (status, body) = notify_of_write(&s, lxm, &token, MEMBER_DID, &rev_at(0)).await;
+        assert_eq!(status, Status::Forbidden, "{lxm}: {body}");
+        assert_eq!(tracked_rev(&s, MEMBER_DID).await, None, "{lxm}");
+    }
 }
 
 /// The 0016 beta's writer set (proposal §The sync boundary): listWriters
@@ -2651,6 +2814,8 @@ async fn host_methods_and_notifications() {
     }
 
     // inbound notifyWrite from a member's repo host
+    let first_rev = rsky_common::tid::TID::next_str(None).unwrap();
+    let second_rev = rsky_common::tid::TID::next_str(Some(first_rev.clone())).unwrap();
     let member_keypair = actor_keypair(&s.client, MEMBER_DID).await;
     let service_token = mint_space_service_token(
         &member_keypair,
@@ -2663,7 +2828,7 @@ async fn host_methods_and_notifications() {
         &s.client,
         "/xrpc/com.atproto.space.notifyWrite",
         &service_token,
-        json!({"space": s.space, "repo": MEMBER_DID, "rev": "3kmemberrev"}),
+        json!({"space": s.space, "repo": MEMBER_DID, "rev": first_rev}),
     )
     .await;
     assert_eq!(status, Status::Ok);
@@ -2687,7 +2852,7 @@ async fn host_methods_and_notifications() {
             .cloned()
             .unwrap()
     };
-    for (rev, advances) in [("3kmemberrew", true), ("3kmemberreu", false)] {
+    for (rev, advances) in [(&second_rev, true), (&first_rev, false)] {
         let token = mint_space_service_token(
             &member_keypair,
             MEMBER_DID,
@@ -2711,7 +2876,8 @@ async fn host_methods_and_notifications() {
         .await;
         let member = member_entry(&body);
         assert_eq!(
-            member["repoRev"], "3kmemberrew",
+            member["repoRev"],
+            second_rev.as_str(),
             "{rev} advances: {advances}"
         );
         assert_eq!(member["data"]["$bytes"], "AQID");
@@ -2721,14 +2887,15 @@ async fn host_methods_and_notifications() {
     let bad_token =
         mint_space_service_token(&member_keypair, MEMBER_DID, AUTHOR_DID, NOTIFY_WRITE_LXM)
             .unwrap();
-    let (status, _) = post_json(
+    let (status, body) = post_json(
         &s.client,
         "/xrpc/com.atproto.space.notifyWrite",
         &bad_token,
-        json!({"space": s.space, "repo": AUTHOR_DID, "rev": "3kforged"}),
+        json!({"space": s.space, "repo": AUTHOR_DID, "rev": second_rev}),
     )
     .await;
-    assert_ne!(status, Status::Ok);
+    assert_eq!(status, Status::Forbidden, "{body}");
+    assert_eq!(body["error"], "Forbidden", "{body}");
     // missing auth is rejected
     let response = s
         .client
@@ -2917,150 +3084,6 @@ async fn delete_space_flow() {
         .await;
 }
 
-/// A notifySpaceDeleted an alpha host sends is verified and answered; the
-/// local repo stays the member's own and readable by them (0016 beta, §Space
-/// deletion), and only the space's authority may send it.
-#[tokio::test]
-async fn inbound_notify_space_deleted_leaves_local_repos_readable() {
-    let (_dir, client) = common::get_client().await;
-    let author_token = create_active_account(&client, AUTHOR_DID, "spcauthor2").await;
-
-    // A repo in a space anchored on a REMOTE authority: the local account
-    // simply writes into it.
-    let remote_space = "at://did:plc:remoteauthority/space/com.example.forum/main";
-    let (status, _) = post_json(
-        &client,
-        "/xrpc/com.atproto.space.createRecord",
-        &author_token,
-        json!({
-            "space": remote_space,
-            "repo": AUTHOR_DID,
-            "collection": COLLECTION,
-            "record": {"text": "in a remote space"}
-        }),
-    )
-    .await;
-    assert_eq!(status, Status::Ok);
-    client
-        .rocket()
-        .state::<ActorStore>()
-        .unwrap()
-        .background_queue
-        .process_all()
-        .await;
-
-    // A personal space anchored on the local account exercises the
-    // service-auth verification path hermetically. It is created before it is
-    // written to: the authority may not write into a space that does not
-    // exist, as the reference refuses that in `ensureRepo`. This test used to
-    // rely on the first write creating the space, which left a repo with no
-    // definition behind it.
-    let local_space = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/self");
-    let (status, body) = post_json(
-        &client,
-        "/xrpc/com.atproto.space.createSpace",
-        &author_token,
-        json!({
-            "spaceType": SPACE_TYPE,
-            "skey": "self",
-            "policy": {"$type": "com.atproto.personalspace.policy"},
-        }),
-    )
-    .await;
-    assert_eq!(status, Status::Ok, "{body}");
-    let (status, _) = post_json(
-        &client,
-        "/xrpc/com.atproto.space.createRecord",
-        &author_token,
-        json!({
-            "space": local_space,
-            "repo": AUTHOR_DID,
-            "collection": COLLECTION,
-            "record": {"text": "personal"}
-        }),
-    )
-    .await;
-    assert_eq!(status, Status::Ok);
-
-    let keypair = client
-        .rocket()
-        .state::<ActorStore>()
-        .unwrap()
-        .keypair(AUTHOR_DID)
-        .await
-        .unwrap();
-    // aud names the recipient (the local authority), per audience validation.
-    let token =
-        mint_space_service_token(&keypair, AUTHOR_DID, AUTHOR_DID, NOTIFY_SPACE_DELETED_LXM)
-            .unwrap();
-    let (status, _) = post_json(
-        &client,
-        "/xrpc/com.atproto.space.notifySpaceDeleted",
-        &token,
-        json!({"space": local_space}),
-    )
-    .await;
-    assert_eq!(status, Status::Ok);
-    // the repo is not flagged: its owner still reads it
-    let (status, body) = get_json(
-        &client,
-        &format!("/xrpc/com.atproto.space.listRepoOps?space={local_space}&repo={AUTHOR_DID}"),
-        &author_token,
-    )
-    .await;
-    assert_eq!(status, Status::Ok, "{body}");
-
-    // a non-authority issuer cannot delete someone else's space
-    let token = mint_space_service_token(
-        &keypair,
-        AUTHOR_DID,
-        "did:web:somesyncer.example",
-        NOTIFY_SPACE_DELETED_LXM,
-    )
-    .unwrap();
-    let (status, _) = post_json(
-        &client,
-        "/xrpc/com.atproto.space.notifySpaceDeleted",
-        &token,
-        json!({"space": remote_space}),
-    )
-    .await;
-    assert_ne!(status, Status::Ok);
-    // the remote-space repo is untouched
-    let (status, _) = get_json(
-        &client,
-        &format!("/xrpc/com.atproto.space.listRepoOps?space={remote_space}&repo={AUTHOR_DID}"),
-        &author_token,
-    )
-    .await;
-    assert_eq!(status, Status::Ok);
-
-    // wrong lxm is rejected
-    let token = mint_space_service_token(
-        &keypair,
-        AUTHOR_DID,
-        "did:web:somesyncer.example",
-        NOTIFY_WRITE_LXM,
-    )
-    .unwrap();
-    let (status, _) = post_json(
-        &client,
-        "/xrpc/com.atproto.space.notifySpaceDeleted",
-        &token,
-        json!({"space": local_space}),
-    )
-    .await;
-    assert_ne!(status, Status::Ok);
-    // missing auth is rejected
-    let response = client
-        .post("/xrpc/com.atproto.space.notifySpaceDeleted")
-        .header(ContentType::JSON)
-        .body(json!({"space": local_space}).to_string())
-        .dispatch()
-        .await;
-    assert_ne!(response.status(), Status::Ok);
-}
-
 /// Account migration (spec §Account migration) imports the repo first and
 /// copies the blobs afterwards, so on the new host a space record referencing
 /// a blob exists before that blob is uploaded. `uploadBlob` makes a blob
@@ -3129,7 +3152,7 @@ async fn a_blob_uploaded_after_its_space_record_becomes_readable() {
 #[tokio::test]
 async fn a_photo_shared_to_a_space_outlives_its_public_post() {
     let s = setup().await;
-    let photo = upload_image(&s.client, &s.author_token, image(5)).await;
+    let photo = upload_image(&s.client, &s.author_token, image(7)).await;
     let post =
         json!({"repo": AUTHOR_DID, "collection": "app.bsky.feed.post", "rkey": "3jt5vlkoraa2a"});
     let mut public = post.clone();
@@ -3155,7 +3178,7 @@ async fn a_photo_shared_to_a_space_outlives_its_public_post() {
     assert_eq!(status, Status::Ok, "{body}");
     assert!(image_is_stored(&s.client, &photo).await);
     let served = get_space_blob(&s.client, &s.space, &photo, &s.author_token).await;
-    assert_eq!(served, (Status::Ok, image(5)));
+    assert_eq!(served, (Status::Ok, image(7)));
 
     let delete = "/xrpc/com.atproto.space.deleteRecord";
     let (status, body) = post_json(&s.client, delete, &s.author_token, private).await;
@@ -3231,7 +3254,7 @@ async fn blob_upload_and_space_get_blob() {
     let credential = mint_credential(&s).await;
 
     // upload a blob as the author, then reference it from a space record
-    let blob = upload_image(&s.client, &s.author_token, image(1)).await;
+    let blob = upload_image(&s.client, &s.author_token, image(8)).await;
     let blob_cid = blob["ref"]["$link"].as_str().unwrap().to_string();
 
     // a record referencing a blob that was never uploaded, or that is not
@@ -3349,7 +3372,7 @@ async fn blob_upload_and_space_get_blob() {
 
     // the member fetches the blob through the space credential
     let served = get_space_blob(&s.client, &s.space, &blob, &credential).await;
-    assert_eq!(served, (Status::Ok, image(1)));
+    assert_eq!(served, (Status::Ok, image(8)));
 
     // an unreferenced blob is not served through the space
     let (status, _) = get_json(
@@ -3620,24 +3643,24 @@ async fn notify_edges_and_allowlist_view() {
     )
     .await;
     assert_ne!(status, Status::Ok);
-    // notifySpaceDeleted signed by a key the resolver cannot vouch for
+    // notifyWrite signed by a key the resolver cannot vouch for
     // (unknown issuer resolves to a doc without verification methods)
     let member_keypair = actor_keypair(&s.client, MEMBER_DID).await;
     let unknown_iss = mint_space_service_token(
         &member_keypair,
         "did:plc:unknownissuer",
         AUTHOR_DID,
-        NOTIFY_SPACE_DELETED_LXM,
+        NOTIFY_WRITE_LXM,
     )
     .unwrap();
-    let (status, _) = post_json(
+    let (status, body) = post_json(
         &s.client,
-        "/xrpc/com.atproto.space.notifySpaceDeleted",
+        "/xrpc/com.atproto.space.notifyWrite",
         &unknown_iss,
-        json!({"space": s.space}),
+        json!({"space": s.space, "repo": "did:plc:unknownissuer", "rev": "3k"}),
     )
     .await;
-    assert_ne!(status, Status::Ok);
+    assert_eq!(status, Status::Unauthorized, "{body}");
 
     // an allow-list config is surfaced through getSpace
     let (status, _) = post_json(
@@ -5158,8 +5181,7 @@ async fn a_revoked_credential_from_a_remote_authority_is_refused() {
         json!({"space": space, "credentials": ["remote-jti-2"]}),
     )
     .await;
-    assert_eq!(status, Status::BadRequest, "{body}");
-    assert_eq!(body["error"], "InvalidToken", "{body}");
+    assert_eq!(status, Status::Unauthorized, "{body}");
 }
 
 /// A credential that names its space in the 0016 beta form (`sub` is
@@ -5337,6 +5359,17 @@ async fn notify_credential_revoked_rejects_bad_requests() {
         );
     }
 
+    // a jti nobody would mint
+    let (status, body) = post_json(
+        &s.client,
+        NOTIFY_CREDENTIAL_REVOKED,
+        &valid,
+        json!({"space": s.space, "credentials": ["a", "j".repeat(129)]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "InvalidRequest", "{body}");
+
     // a token that is not a service JWT, or is for another method
     let wrong_lxm =
         mint_space_service_token(&author_keypair, AUTHOR_DID, AUTHOR_DID, NOTIFY_WRITE_LXM)
@@ -5368,17 +5401,13 @@ async fn notify_credential_revoked_rejects_bad_requests() {
         json!({"space": s.space, "credentials": ["a"]}),
     )
     .await;
-    assert_ne!(status, Status::Ok, "{body}");
-    assert_eq!(body["error"], "InvalidToken", "{body}");
+    assert_eq!(status, Status::Forbidden, "{body}");
+    assert_eq!(body["error"], "Forbidden", "{body}");
 
     // none of the rejected requests recorded anything
     assert!(!credential_revoked(&s.client, &s.space, "a").await);
 }
 
-/// The bearer-token guard answers a missing token with 401, but unlike
-/// notifyWrite's guard it never records its `ApiError` in the request's local
-/// cache, so the default catcher has nothing to render and answers 500
-/// `InternalServerError` instead.
 #[tokio::test]
 async fn notify_credential_revoked_without_a_token_is_unauthorized() {
     let s = setup().await;
@@ -6550,54 +6579,6 @@ async fn a_deleted_space_leaves_a_member_s_records_readable_to_the_member_only()
     );
 }
 
-/// A host that keeps the alpha's `notifySpaceDeleted` may still send it to a
-/// member's host. The member's records stay the member's (0016 beta, §Space
-/// deletion): the notice does not make them unreadable to the member.
-#[tokio::test]
-async fn an_alpha_space_deleted_notice_leaves_the_member_s_records_readable() {
-    use rsky_pds::space_auth::NOTIFY_SPACE_DELETED_LXM;
-    let (_dir, client) = common::get_client().await;
-    let member_token = create_active_account(&client, AUTHOR_DID, "spcalphadel").await;
-    let authority = remote_account(&client, REMOTE_AUTHORITY).await;
-    let space = format!("at://{REMOTE_AUTHORITY}/space/{SPACE_TYPE}/main");
-    let (status, body) = post_json(
-        &client,
-        "/xrpc/com.atproto.space.createRecord",
-        &member_token,
-        json!({"space": space, "repo": AUTHOR_DID, "collection": COLLECTION,
-               "rkey": "3kmine", "record": {"text": "mine"}}),
-    )
-    .await;
-    assert_eq!(status, Status::Ok, "{body}");
-
-    let token = mint_space_service_token(
-        &authority,
-        REMOTE_AUTHORITY,
-        AUTHOR_DID,
-        NOTIFY_SPACE_DELETED_LXM,
-    )
-    .unwrap();
-    let (status, body) = post_json(
-        &client,
-        "/xrpc/com.atproto.space.notifySpaceDeleted",
-        &token,
-        json!({"space": space}),
-    )
-    .await;
-    assert_eq!(status, Status::Ok, "{body}");
-
-    let (status, body) = get_json(
-        &client,
-        &format!(
-            "/xrpc/com.atproto.space.listRecords?space={space}&repo={AUTHOR_DID}&collection={COLLECTION}"
-        ),
-        &member_token,
-    )
-    .await;
-    assert_eq!(status, Status::Ok, "the member's own list: {body}");
-    assert_eq!(body["records"].as_array().unwrap().len(), 1, "{body}");
-}
-
 /// A space record gets the checks a public record gets (`prepare_create`):
 /// one without `$type` is given its collection's, and one whose `$type` names
 /// another collection is refused unless `validate` is false, in createRecord,
@@ -7616,7 +7597,7 @@ async fn an_admin_can_read_a_record_from_a_taken_down_repo() {
 #[tokio::test]
 async fn a_blob_only_a_space_record_references_is_not_public() {
     let s = setup().await;
-    let blob = upload_image(&s.client, &s.author_token, image(9)).await;
+    let blob = upload_image(&s.client, &s.author_token, image(10)).await;
     let blob_cid = blob["ref"]["$link"].as_str().unwrap().to_string();
 
     let (status, body) = post_json(
