@@ -63,6 +63,20 @@ pub fn replay_key(kind: &str, iss: &str, jti: &str) -> String {
     hex::encode(Sha256::digest(named))
 }
 
+/// A token that may be used once, and has not been yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SingleUse {
+    pub key: String,
+    pub exp: u64,
+}
+
+impl SingleUse {
+    /// Uses the token up. Answers whether this was its first use.
+    pub async fn consume(&self, store: &dyn JtiStore, now: u64) -> Result<bool> {
+        store.consume(&self.key, self.exp, now).await
+    }
+}
+
 #[derive(Default)]
 pub struct InMemoryJtiStore {
     seen: Mutex<HashMap<String, u64>>,
@@ -111,14 +125,15 @@ async fn published_key(
     }
 }
 
-/// Verify a client attestation end-to-end and return the attested `client_id`.
+/// Verify a client attestation and return the attested `client_id`. The
+/// attestation is for the caller to use up, once it grants what was asked for:
+/// anyone can be a client, so a refused request must leave nothing stored.
 pub async fn verify_client_attestation(
     jwt: &str,
     authority_did: &str,
     fetcher: &dyn MetadataFetcher,
-    jti_store: &dyn JtiStore,
     now: u64,
-) -> Result<String> {
+) -> Result<(String, SingleUse)> {
     let decoded = credential::decode(jwt).map_err(|e| HostError::Attestation(e.to_string()))?;
     if decoded.header.typ != ATTESTATION_TYP {
         return Err(HostError::Attestation(format!(
@@ -166,12 +181,11 @@ pub async fn verify_client_attestation(
     verify_es256(&jwk, &decoded.signing_input, &decoded.signature)
         .map_err(|e| HostError::Attestation(e.to_string()))?;
 
-    // Consume the nonce only after the signature proves the attestation genuine.
-    let key = replay_key("attestation", &claims.iss, &claims.jti);
-    if !jti_store.consume(&key, claims.exp, now).await? {
-        return Err(HostError::Attestation("jti replayed".into()));
-    }
-    Ok(claims.iss.clone())
+    let once = SingleUse {
+        key: replay_key("attestation", &claims.iss, &claims.jti),
+        exp: claims.exp,
+    };
+    Ok((claims.iss.clone(), once))
 }
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -396,8 +410,8 @@ mod tests {
     }
 
     async fn verify(jwt: &str, fetcher: &MockFetcher) -> Result<String> {
-        let store = InMemoryJtiStore::default();
-        verify_client_attestation(jwt, AUTHORITY, fetcher, &store, 1030).await
+        let (client_id, _) = verify_client_attestation(jwt, AUTHORITY, fetcher, 1030).await?;
+        Ok(client_id)
     }
 
     #[tokio::test]
@@ -544,15 +558,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replayed_jti_rejected() {
+    async fn an_attestation_is_used_up_once() {
         let store = InMemoryJtiStore::default();
         let fetcher = MockFetcher::inline();
         let jwt = Attestation::default().jwt();
-        verify_client_attestation(&jwt, AUTHORITY, &fetcher, &store, 1030)
-            .await
-            .unwrap();
-        let replay = verify_client_attestation(&jwt, AUTHORITY, &fetcher, &store, 1030).await;
-        assert!(matches!(replay, Err(HostError::Attestation(m)) if m.contains("replayed")));
+        for first in [true, false] {
+            let (_, once) = verify_client_attestation(&jwt, AUTHORITY, &fetcher, 1030)
+                .await
+                .unwrap();
+            assert_eq!(once.consume(&store, 1030).await.unwrap(), first);
+        }
     }
 
     #[tokio::test]

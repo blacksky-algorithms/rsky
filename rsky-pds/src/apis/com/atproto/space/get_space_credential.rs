@@ -1,8 +1,9 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::SpaceStore;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::host::{
-    def_policy, local_space_def, ActorJtiStore, FixedKeyResolver,
+    def_policy, local_space_def, require_authority_active, ActorJtiStore, FixedKeyResolver,
 };
 use crate::apis::com::atproto::space::parse_space_uri;
 use crate::apis::ApiError;
@@ -17,7 +18,7 @@ use rocket::serde::json::Json;
 use rocket::State;
 use rsky_common::get_random_str;
 use rsky_lexicon::com::atproto::space::{GetSpaceCredentialInput, GetSpaceCredentialOutput};
-use rsky_space::credential::{decode, verify_signature, Confirmation};
+use rsky_space::credential::{decode, verify_delegation_token, verify_signature, Confirmation};
 use rsky_space::space_id::SpaceId;
 use rsky_space_host::attestation::HttpMetadataFetcher;
 use rsky_space_host::authority::Authority;
@@ -94,6 +95,7 @@ pub async fn space_get_space_credential(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     id_resolver: &State<SharedIdResolver>,
+    account_manager: AccountManager,
 ) -> Result<Json<GetSpaceCredentialOutput>, ApiError> {
     let GetSpaceCredentialInput {
         space,
@@ -130,6 +132,7 @@ pub async fn space_get_space_credential(
         actor_store,
         blobstore_factory,
         id_resolver,
+        &account_manager,
     )
     .await?;
     Ok(Json(GetSpaceCredentialOutput { credential }))
@@ -156,15 +159,18 @@ pub(crate) async fn issue_credential(
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
     id_resolver: &State<SharedIdResolver>,
+    account_manager: &AccountManager,
 ) -> Result<Issued, ApiError> {
-    let (def, space_store, keypair) =
-        local_space_def(actor_store, blobstore_factory, space_id).await?;
-
+    require_authority_active(account_manager, space_id).await?;
+    // Checked before the space is looked for, so that a token that is no good
+    // gets the same answer whether or not there is such a space.
     let (account, user_key) = match &delegation_token {
-        Some(token) => Some(delegation_issuer(token, actor_store, id_resolver).await?),
+        Some(token) => Some(delegation_issuer(token, space_id, actor_store, id_resolver).await?),
         None => None,
     }
     .unzip();
+    let (def, space_store, keypair) =
+        local_space_def(actor_store, blobstore_factory, space_id).await?;
 
     let signer = Signer::from_secret(
         SecretKey::from_slice(&keypair.secret_bytes()).expect("actor key is a valid secret"),
@@ -199,11 +205,12 @@ pub(crate) async fn issue_credential(
     })
 }
 
-/// The issuer of a delegation token, and the key to check it against: the
+/// The issuer of a delegation token for `space`, and the key it is signed with: the
 /// issuer's `#atproto` key, read again past the cache when the one held did
 /// not sign the token, as the user may have rotated it since.
 async fn delegation_issuer(
     token: &str,
+    space: &SpaceId,
     actor_store: &ActorStore,
     id_resolver: &SharedIdResolver,
 ) -> Result<(String, String), ApiError> {
@@ -220,12 +227,16 @@ async fn delegation_issuer(
                 HostError::Resolution(reason)
             })
         })?;
-    if verify_signature(&decoded, &key).is_ok() {
-        return Ok((user.clone(), key));
-    }
-    let fresh =
-        refreshed_signing_did_key(actor_store, id_resolver, user, ATPROTO_KEY_IDS, &key).await;
-    Ok((user.clone(), fresh.unwrap_or(key)))
+    let key = if verify_signature(&decoded, &key).is_ok() {
+        key
+    } else {
+        refreshed_signing_did_key(actor_store, id_resolver, user, ATPROTO_KEY_IDS, &key)
+            .await
+            .unwrap_or(key)
+    };
+    verify_delegation_token(token, &space.uri(), &space.authority, &key, now_secs())
+        .map_err(|error| host_error(HostError::Delegation(error.to_string())))?;
+    Ok((user.clone(), key))
 }
 
 /// What a space host answers when its policy refuses a request, or could not

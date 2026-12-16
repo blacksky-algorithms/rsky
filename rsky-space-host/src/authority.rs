@@ -8,7 +8,9 @@ use rsky_space::credential::{
 };
 use rsky_space::space_id::SpaceId;
 
-use crate::attestation::{replay_key, verify_client_attestation, JtiStore, MetadataFetcher};
+use crate::attestation::{
+    replay_key, verify_client_attestation, JtiStore, MetadataFetcher, SingleUse,
+};
 use crate::error::{HostError, Result};
 use crate::policy::Policy;
 use crate::signing::Signer;
@@ -106,13 +108,13 @@ impl Authority {
         // bare header value is never consulted. A presented attestation that
         // does not verify is refused whatever the policy. It is verified
         // before the user is decided because a managing app is told it.
-        let attested_client_id = match attestation_jwt {
-            Some(jwt) => Some(
-                verify_client_attestation(jwt, self.authority_did(), metadata, jti_store, now)
-                    .await?,
-            ),
+        let (attested_client_id, attestation) = match attestation_jwt {
+            Some(jwt) => {
+                Some(verify_client_attestation(jwt, self.authority_did(), metadata, now).await?)
+            }
             None => None,
-        };
+        }
+        .unzip();
         // Verify the delegation token when one was presented: resolve the
         // user's key, check typ/sub/aud/exp/sig.
         let delegation = match delegation_jwt {
@@ -157,12 +159,19 @@ impl Authority {
                 },
             );
         }
-        // A delegation token is single-use. It is used up by the request it
-        // gets a credential for, and by no other.
+        // Both tokens are single-use. They are used up by the request that
+        // gets a credential for them, and by no other.
+        if let Some(attestation) = attestation {
+            if !attestation.consume(jti_store, now).await? {
+                return Err(HostError::Attestation("jti replayed".into()));
+            }
+        }
         if let Some(claims) = delegation {
-            let key = replay_key("delegation", &claims.iss, &claims.jti);
-            let accepted_until = claims.exp + CLOCK_SKEW_SEC;
-            if !jti_store.consume(&key, accepted_until, now).await? {
+            let delegation = SingleUse {
+                key: replay_key("delegation", &claims.iss, &claims.jti),
+                exp: claims.exp + CLOCK_SKEW_SEC,
+            };
+            if !delegation.consume(jti_store, now).await? {
                 return Err(HostError::Delegation("jti replayed".into()));
             }
         }

@@ -239,17 +239,15 @@ pub(crate) async fn refreshed_signing_did_key(
 /// The 0016 alpha's dedicated space signing key, which the beta drops. Still
 /// resolved for a credential that names it, since this host answers alpha
 /// callers.
-pub const SPACE_KEY_IDS: &[&str] = &["atproto_space"];
+pub const SPACE_KEY_IDS: &[&str] = &["atproto_space", "atproto"];
 /// Delegation tokens are always signed by the account `#atproto` key.
 pub const ATPROTO_KEY_IDS: &[&str] = &["atproto"];
 
-/// The DID-document fragment a space credential is verified with: the one its
-/// own `kid` names, and no other.
-///
-/// The beta fixes that at `#atproto` and the reference refuses anything else
-/// (`parseSpaceToken`). The alpha signed with `#atproto_space` and named it.
-/// Trying one and then the other would check a credential against a key it
-/// did not name.
+/// The DID-document keys a space credential may be signed with, by the key its
+/// `kid` names. The beta fixes that at `#atproto`, and the reference refuses
+/// anything else (`parseSpaceToken`). The alpha named `#atproto_space`; rsky
+/// before 1.16 does too, but signs with `#atproto` and publishes no other, so
+/// that key stands in where `#atproto_space` is not published.
 pub fn credential_key_ids(kid: Option<&str>) -> &'static [&'static str] {
     match kid.map(|kid| kid.trim_start_matches('#')) {
         Some("atproto_space") => SPACE_KEY_IDS,
@@ -257,36 +255,19 @@ pub fn credential_key_ids(kid: Option<&str>) -> &'static [&'static str] {
     }
 }
 
-/// A space credential is verified with the key its own `kid` names, and with
-/// no other. The 0016 beta fixes that at `#atproto` and the reference refuses
-/// anything else (`parseSpaceToken` in `packages/space/src/credential.ts`
-/// compares for equality); the alpha signed with a dedicated `#atproto_space`
-/// key and named it, and this branch still answers alpha callers.
-///
-/// Trying one and then the other, as `SPACE_KEY_IDS` did, means a credential
-/// from an authority that publishes both is checked against a key it did not
-/// name.
 #[cfg(test)]
 mod credential_key_tests {
     use super::*;
 
     #[test]
-    fn a_credential_is_verified_with_the_key_it_names_and_no_other() {
-        assert_eq!(credential_key_ids(Some("#atproto")), ["atproto"]);
-        assert_eq!(credential_key_ids(Some("atproto")), ["atproto"]);
+    fn a_credential_is_verified_with_the_key_it_names() {
+        for kid in [Some("#atproto"), Some("atproto"), None] {
+            assert_eq!(credential_key_ids(kid), ["atproto"]);
+        }
         assert_eq!(
             credential_key_ids(Some("#atproto_space")),
-            ["atproto_space"]
+            ["atproto_space", "atproto"]
         );
-        // A credential naming no key is the beta's, which fixes it at
-        // `#atproto`.
-        assert_eq!(credential_key_ids(None), ["atproto"]);
-        // Neither choice falls through to the other: each names one key.
-        let tried: Vec<usize> = [Some("#atproto"), Some("#atproto_space"), None]
-            .into_iter()
-            .map(|kid| credential_key_ids(kid).len())
-            .collect();
-        assert_eq!(tried, [1, 1, 1], "each kid may try exactly one key");
     }
 }
 

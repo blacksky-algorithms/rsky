@@ -3,7 +3,7 @@ use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::NewSyncRegistration;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::get_space_credential::{issue_credential, Issued};
-use crate::apis::com::atproto::space::host::{require_authority_active, space_is_deleted};
+use crate::apis::com::atproto::space::host::space_is_deleted;
 use crate::apis::com::atproto::space::{
     credential_expiry, format_expiry, internal_error, parse_space_uri, space_error,
 };
@@ -61,7 +61,6 @@ pub async fn space_authorize_space_sync(
             "the space has been deleted".to_string(),
         ));
     }
-    require_authority_active(&account_manager, &space_id).await?;
     // Settled before the delegation token is consumed, so a request that
     // names no usable key does not burn its single-use grant finding out.
     let binding = Confirmation::kid(&credential_key)
@@ -77,6 +76,7 @@ pub async fn space_authorize_space_sync(
         actor_store,
         blobstore_factory,
         id_resolver,
+        &account_manager,
     )
     .await;
     let issued = match issued {

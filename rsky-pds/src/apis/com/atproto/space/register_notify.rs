@@ -1,7 +1,8 @@
+use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::space::Subscriber;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::space::host::local_space_def;
+use crate::apis::com::atproto::space::host::{local_space_def, require_authority_active};
 use crate::apis::com::atproto::space::{
     credential_expiry, format_expiry, parse_space_uri, space_error,
 };
@@ -38,6 +39,7 @@ pub async fn space_register_notify(
     blobstore_factory: &State<BlobstoreFactory>,
     id_resolver: &State<SharedIdResolver>,
     write_notices: &State<WriteNotices>,
+    account_manager: AccountManager,
 ) -> Result<Json<RegisterNotifyOutput>, ApiError> {
     let RegisterNotifyInput {
         space,
@@ -56,6 +58,7 @@ pub async fn space_register_notify(
     }
     let service = service
         .ok_or_else(|| ApiError::InvalidRequest("registerNotify requires a service".to_string()))?;
+    require_authority_active(&account_manager, &space_id).await?;
     let (_, space_store, _) = local_space_def(actor_store, blobstore_factory, &space_id).await?;
     let endpoint = endpoint_of(&service, id_resolver)
         .await

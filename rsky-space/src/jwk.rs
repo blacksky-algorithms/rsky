@@ -8,7 +8,8 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use serde::{Deserialize, Serialize};
+use rsky_crypto::types::VerifyOptions;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{Result, SpaceError};
 
@@ -79,12 +80,15 @@ fn decode_coord(b64: &str, name: &str) -> Result<Vec<u8>> {
 /// Verify an ES256 signature over a JWT signing input
 /// (`header_b64.payload_b64` bytes) against a P-256 JWK.
 ///
-/// `sig` must be the compact 64-byte low-S `r || s` encoding; anything else is
-/// rejected as a bad signature.
+/// `sig` is the 64-byte `r || s` encoding, as a JWT carries it. RFC 7518 does
+/// not ask for a low `s`, and WebCrypto and Node do not make one.
 pub fn verify_es256(jwk: &EcJwk, signing_input: &[u8], sig: &[u8]) -> Result<()> {
     jwk.validate()?;
     let point = jwk.sec1_point()?;
-    let ok = rsky_crypto::p256::operations::verify_sig(&point, signing_input, sig, None)
+    let any_s = Some(VerifyOptions {
+        allow_malleable_sig: Some(true),
+    });
+    let ok = rsky_crypto::p256::operations::verify_sig(&point, signing_input, sig, any_s)
         .map_err(|e| SpaceError::Crypto(e.to_string()))?;
     if ok {
         Ok(())
@@ -93,10 +97,22 @@ pub fn verify_es256(jwk: &EcJwk, signing_input: &[u8], sig: &[u8]) -> Result<()>
     }
 }
 
-/// A JWKS document (`jwks` / `jwks_uri` in client metadata).
+/// A JWKS document (`jwks` / `jwks_uri` in client metadata). Keys of other
+/// kinds in it are passed over.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct JwkSet {
+    #[serde(deserialize_with = "ec_keys")]
     pub keys: Vec<EcJwk>,
+}
+
+fn ec_keys<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<EcJwk>, D::Error> {
+    let keys = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(keys
+        .into_iter()
+        .filter_map(|key| serde_json::from_value(key).ok())
+        .collect())
 }
 
 impl JwkSet {
@@ -150,6 +166,31 @@ mod tests {
         let jwk = jwk_for(&key, Some("key-1"));
         let sig = sign(&key, INPUT);
         verify_es256(&jwk, INPUT, &sig).unwrap();
+    }
+
+    #[test]
+    fn a_signature_with_a_high_s_is_accepted() {
+        let key = signing_key();
+        let low = Signature::from_slice(&sign(&key, INPUT)).unwrap();
+        let high = Signature::from_scalars(low.r(), -low.s()).unwrap();
+        assert!(high.normalize_s().is_some());
+        verify_es256(&jwk_for(&key, None), INPUT, &high.to_vec()).unwrap();
+    }
+
+    #[test]
+    fn keys_of_other_kinds_are_passed_over() {
+        let mut set = serde_json::json!({ "keys": [
+            {"kty": "OKP", "crv": "Ed25519", "x": "abc", "kid": "okp"},
+            {"kty": "RSA", "n": "abc", "e": "AQAB", "kid": "rsa"},
+        ]});
+        let key = jwk_for(&signing_key(), Some("key-1"));
+        set["keys"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::to_value(&key).unwrap());
+        let set = JwkSet::from_json(&set.to_string()).unwrap();
+        assert_eq!(set.find("key-1"), Some(&key));
+        assert!(set.find("rsa").is_none());
     }
 
     #[test]

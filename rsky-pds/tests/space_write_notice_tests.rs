@@ -248,7 +248,8 @@ async fn a_refused_notice_is_dropped() {
     let refused = write(&client, &token, &space(&authority, "main"), "3krefused").await;
     attempts_made(&client).await;
     assert_eq!(waiting(&client).await, 0);
-    assert_eq!(host.told(400), vec![refused]);
+    // With the beta's method, then the alpha's.
+    assert_eq!(host.told(400), vec![refused.clone(), refused]);
 }
 
 #[tokio::test]

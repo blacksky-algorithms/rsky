@@ -7,6 +7,7 @@
 //! the network error, so it is tested without a network.
 
 use crate::actor_store::local_table_exists;
+use crate::apis::com::atproto::space::syncer_notice_body;
 use crate::background::BackgroundQueue;
 use crate::db::sqlite::Db;
 use crate::metrics;
@@ -289,24 +290,28 @@ where
 }
 
 /// Whether a status is worth retrying: a timeout, too early, too many
-/// requests, or a server error.
+/// requests, or a server error other than a method not implemented.
 pub fn is_transient(status: u16) -> bool {
-    matches!(status, 408 | 425 | 429) || (500..=599).contains(&status)
+    matches!(status, 408 | 425 | 429 | 500 | 502..=599)
 }
 
 /// One attempt at a write notice: the 0016 beta's `notifyRepoUpdate`, then the
-/// alpha's `notifyWrite` when the host answers 404, as it does not serve it.
-/// `post` sends one method (by NSID) and answers the status, or a network
+/// alpha's `notifyWrite` when the host refuses that. One that does not serve
+/// the beta's answers 400, 401, 404 or 501, depending on what it runs. When it
+/// takes neither, its answer to the first stands. `post` sends one method (by NSID) and answers the status, or a network
 /// error.
 pub async fn send_write_notice<P, Fut>(mut post: P) -> Result<u16, String>
 where
     P: FnMut(&'static str) -> Fut,
     Fut: Future<Output = Result<u16, String>>,
 {
-    match post(NOTIFY_REPO_UPDATE).await? {
-        404 => post(NOTIFY_WRITE).await,
-        status => Ok(status),
+    let settles = |status: u16| (200..300).contains(&status) || is_transient(status);
+    let status = post(NOTIFY_REPO_UPDATE).await?;
+    if settles(status) {
+        return Ok(status);
     }
+    let of_alpha = post(NOTIFY_WRITE).await?;
+    Ok(if settles(of_alpha) { of_alpha } else { status })
 }
 
 /// The 0016 beta's write notice.
@@ -330,14 +335,13 @@ pub async fn post_write_notice(
         } else {
             notice.space.uri()
         };
-        let body = serde_json::to_value(NotifyWriteInput {
+        let body = syncer_notice_body(&NotifyWriteInput {
             space,
             repo: notice.repo.clone(),
             rev: notice.repo_rev.clone(),
             data: notice.data.clone(),
             ..Default::default()
-        })
-        .expect("NotifyWriteInput serializes");
+        });
         let token = mint_space_service_token(keypair, &notice.repo, aud, nsid);
         async move {
             let token = token.map_err(|error| error.to_string())?;
@@ -552,15 +556,16 @@ mod tests {
         for status in [408, 425, 429, 500, 502, 503, 504] {
             assert!(is_transient(status), "{status}");
         }
-        for status in [200, 400, 401, 403, 404, 409, 413] {
+        for status in [200, 400, 401, 403, 404, 409, 413, 501] {
             assert!(!is_transient(status), "{status}");
         }
     }
 
     #[tokio::test]
-    async fn the_beta_notice_falls_back_to_notify_write_on_404() {
+    async fn the_beta_notice_falls_back_to_notify_write_where_it_is_refused() {
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let post = |answers: &'static [(&'static str, u16)]| {
+        let post = |answers: &[(&'static str, u16)]| {
+            let answers = answers.to_vec();
             let sent = sent.clone();
             move |nsid: &'static str| {
                 sent.lock().unwrap().push(nsid);
@@ -594,6 +599,20 @@ mod tests {
                 "com.atproto.space.notifyWrite"
             ]
         );
+        // rsky before 1.16 answers as its proxy does, without an account.
+        for refusal in [400, 401, 501] {
+            let answers = [
+                ("com.atproto.space.notifyRepoUpdate", refusal),
+                ("com.atproto.space.notifyWrite", 200),
+            ];
+            assert_eq!(send_write_notice(post(&answers)).await, Ok(200));
+        }
+        // A host that takes neither is taken at its first word.
+        let answers = [
+            ("com.atproto.space.notifyRepoUpdate", 403),
+            ("com.atproto.space.notifyWrite", 404),
+        ];
+        assert_eq!(send_write_notice(post(&answers)).await, Ok(403));
         // Any other answer to notifyRepoUpdate is the answer.
         sent.lock().unwrap().clear();
         assert_eq!(

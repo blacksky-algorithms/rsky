@@ -500,11 +500,18 @@ async fn credential_mint_flow() {
     assert_ne!(status, Status::Ok);
 
     // a space this host does not answer for is refused
+    let elsewhere = "at://did:plc:elsewhere/space/com.example.forum/main";
+    let (_, body) = get_json(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.getDelegationToken?space={elsewhere}"),
+        &s.member_token,
+    )
+    .await;
     let (status, body) = post_json(
         &s.client,
         "/xrpc/com.atproto.space.getSpaceCredential",
-        &delegation,
-        json!({ "space": "at://did:plc:elsewhere/space/com.example.forum/main" }),
+        body["token"].as_str().unwrap(),
+        json!({ "space": elsewhere }),
     )
     .await;
     assert_eq!(status, Status::BadRequest);
@@ -3448,19 +3455,16 @@ async fn credential_edge_cases() {
     // getSpaceCredential for a nonexistent space under a local authority
     let (_, body) = get_json(
         &s.client,
-        &format!(
-            "/xrpc/com.atproto.space.getDelegationToken?space={}",
-            s.space
-        ),
+        &format!("/xrpc/com.atproto.space.getDelegationToken?space={nonexistent}"),
         &s.member_token,
     )
     .await;
-    let delegation = body["token"].as_str().unwrap().to_string();
+    let nonexistent = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/nonexistent");
     let (status, body) = post_json(
         &s.client,
         "/xrpc/com.atproto.space.getSpaceCredential",
-        &delegation,
-        json!({ "space": format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/nonexistent") }),
+        body["token"].as_str().unwrap(),
+        json!({ "space": nonexistent }),
     )
     .await;
     assert_eq!(status, Status::BadRequest);
@@ -5923,18 +5927,24 @@ async fn space_sync_names_a_taken_down_or_deactivated_account() {
         .await
         .unwrap();
     let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
-    let (status, body) = get_json(
+    for method in ["listWriters", "listRepos"] {
+        let path = format!("/xrpc/com.atproto.space.{method}?space={beta}");
+        let (status, body) = get_json(&s.client, &path, &credential).await;
+        assert_eq!(status, Status::BadRequest, "{method}: {body}");
+        assert_eq!(body["error"], "RepoDeactivated", "{method}: {body}");
+    }
+    for method in ["authorizeSpaceSync", "getSpaceCredential"] {
+        let path = format!("/xrpc/com.atproto.space.{method}");
+        let asked = json!({"space": beta, "credentialKey": p256_did_key(0x41)});
+        let (status, body) = post_unauthenticated(&s.client, &path, asked).await;
+        assert_eq!(status, Status::BadRequest, "{method}: {body}");
+        assert_eq!(body["error"], "RepoDeactivated", "{method}: {body}");
+    }
+    let (status, body) = post_json(
         &s.client,
-        &format!("/xrpc/com.atproto.space.listWriters?space={beta}"),
+        "/xrpc/com.atproto.space.registerNotify",
         &credential,
-    )
-    .await;
-    assert_eq!(status, Status::BadRequest, "{body}");
-    assert_eq!(body["error"], "RepoDeactivated", "{body}");
-    let (status, body) = post_unauthenticated(
-        &s.client,
-        "/xrpc/com.atproto.space.authorizeSpaceSync",
-        json!({"space": beta, "credentialKey": p256_did_key(0x41)}),
+        json!({"space": beta, "service": "did:web:syncer.example.com"}),
     )
     .await;
     assert_eq!(status, Status::BadRequest, "{body}");
@@ -6754,21 +6764,21 @@ async fn refusals_carry_the_names_the_lexicons_declare() {
     );
     assert_eq!(body["error"], "RecordAlreadyExists", "{body}");
 
-    // Exchanging a delegation token that is not one.
-    let (status, body) = post_json(
-        &s.client,
-        "/xrpc/com.atproto.space.authorizeSpaceSync",
-        &s.author_token,
-        json!({"space": s.space, "credentialKey": p256_did_key(0x44),
-               "delegationToken": "not.a.token"}),
-    )
-    .await;
-    assert_ne!(
-        status,
-        Status::Ok,
-        "a bad delegation token was accepted: {body}"
-    );
-    assert_eq!(body["error"], "InvalidDelegationToken", "{body}");
+    // Exchanging a delegation token that is not one. The answer does not tell
+    // whether there is such a space.
+    let absent = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/absent");
+    for space in [&s.space, &absent] {
+        let (status, body) = post_json(
+            &s.client,
+            "/xrpc/com.atproto.space.authorizeSpaceSync",
+            &s.author_token,
+            json!({"space": space, "credentialKey": p256_did_key(0x44),
+                   "delegationToken": "not.a.token"}),
+        )
+        .await;
+        assert_eq!(status, Status::BadRequest, "{space}: {body}");
+        assert_eq!(body["error"], "InvalidDelegationToken", "{space}: {body}");
+    }
 }
 
 /// The other three reads that declare `InvalidCursor`.
