@@ -7,7 +7,8 @@ use crate::actor_store::space::commit::{sign_commit, to_lexicon};
 use crate::actor_store::space::{
     legacy_blob_in_record, oplog_window, SpaceCommitResult, SpaceStoreError, SpaceWrite,
 };
-use crate::actor_store::{ActorStore, ActorStoreReader};
+use crate::actor_store::{ActorStore, ActorStoreReader, ReadOnlyMode};
+use crate::admission::NotAdmitted;
 use crate::apis::com::atproto::repo::assert_repo_availability;
 use crate::apis::ApiError;
 use crate::space_auth::require_scope;
@@ -97,6 +98,9 @@ pub fn parse_space_uri(space: &str) -> Result<SpaceId, ApiError> {
 /// own caller always has one, so this is a named function rather than a
 /// closure at each call site.
 pub fn repo_not_found(error: anyhow::Error) -> ApiError {
+    if error.is::<NotAdmitted>() || error.is::<ReadOnlyMode>() {
+        return error.into();
+    }
     ApiError::BadRequest("RepoNotFound".to_string(), error.to_string())
 }
 
@@ -130,6 +134,9 @@ pub fn space_error(error: anyhow::Error) -> ApiError {
         }
         Some(SpaceStoreError::InvalidCursor(_)) => {
             ApiError::BadRequest("InvalidCursor".to_string(), error.to_string())
+        }
+        Some(SpaceStoreError::PolicyMismatch(_)) => {
+            ApiError::BadRequest("PolicyMismatch".to_string(), error.to_string())
         }
         None => error.into(),
     }

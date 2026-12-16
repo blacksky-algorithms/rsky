@@ -801,11 +801,13 @@ async fn space_def_crud_and_members() {
         Some(SpaceStoreError::SpaceNotFound(_))
     ));
 
-    store.create_space_def(def.clone()).await.unwrap();
+    let created = space();
+    let create_space = || store.create_space(&created, def.policy.clone(), DEFAULT_OPLOG_WINDOW);
+    create_space().await.unwrap();
     assert_eq!(store.live_space_def(&uri).await.unwrap(), def);
 
     // duplicate creation is rejected
-    let err = store.create_space_def(def.clone()).await.unwrap_err();
+    let err = create_space().await.unwrap_err();
     assert!(matches!(
         err.downcast_ref::<SpaceStoreError>(),
         Some(SpaceStoreError::RecordExists(_))
@@ -818,16 +820,13 @@ async fn space_def_crud_and_members() {
         }),
         ..def.clone()
     };
-    store.update_space_def(updated.clone()).await.unwrap();
+    let update = |space| store.update_space(space, updated.policy.clone(), DEFAULT_OPLOG_WINDOW);
+    let updated_space = space();
+    update(&updated_space).await.unwrap();
     assert_eq!(store.live_space_def(&uri).await.unwrap(), updated);
 
-    let err = store
-        .update_space_def(SpaceDefRow {
-            space_uri: "at://missing/space/x/y".to_string(),
-            ..updated.clone()
-        })
-        .await
-        .unwrap_err();
+    let missing = SpaceId::new(AUTHORITY, SPACE_TYPE, "missing");
+    let err = update(&missing).await.unwrap_err();
     assert!(matches!(
         err.downcast_ref::<SpaceStoreError>(),
         Some(SpaceStoreError::SpaceNotFound(_))
@@ -877,23 +876,7 @@ async fn space_def_crud_and_members() {
         Some((true, false))
     );
     assert_eq!(store.member_access(&uri, "did:plc:m9").await.unwrap(), None);
-    store.remove_member(&uri, "did:plc:m1").await.unwrap();
-    assert!(matches!(
-        store
-            .remove_member(&uri, "did:plc:m1")
-            .await
-            .unwrap_err()
-            .downcast_ref::<SpaceStoreError>(),
-        Some(SpaceStoreError::MemberNotFound(_))
-    ));
-    assert_eq!(
-        dids(store.list_members(&uri, 10, None).await.unwrap()),
-        vec!["did:plc:m2"]
-    );
-    store.clear_members(&uri).await.unwrap();
-    assert!(store.list_members(&uri, 10, None).await.unwrap().is_empty());
-
-    // deletion flags and blocks re-creation and updates, and answers the
+    // deletion flags and blocks updates, and answers the
     // members there were, keeping no list of them or of the writers
     store
         .put_member(&uri, "did:plc:m3", true, true)
@@ -904,14 +887,29 @@ async fn space_def_crud_and_members() {
         .await
         .unwrap();
     let deleted = store.delete_space(&uri).await.unwrap();
-    assert_eq!(deleted, vec!["did:plc:m3"]);
+    assert_eq!(deleted, ["did:plc:m1", "did:plc:m2", "did:plc:m3"]);
     assert!(store.list_writers(&uri, 10, None).await.unwrap().is_empty());
     assert!(store.delete_space(&uri).await.unwrap().is_empty());
     for late in [
-        store.put_member(&uri, "did:plc:m4", true, true).await,
         store
-            .put_members(&uri, vec![("did:plc:m4".to_string(), true, true)])
-            .await,
+            .put_members(&space(), vec![], DEFAULT_OPLOG_WINDOW)
+            .await
+            .map(|_| ()),
+        store
+            .remove_members(&space(), vec![], DEFAULT_OPLOG_WINDOW)
+            .await
+            .map(|_| ()),
+        update(&updated_space).await.map(|_| ()),
+        store
+            .apply_writes(
+                &space(),
+                vec![super::tests::create("late", "late")],
+                vec![],
+                DEFAULT_OPLOG_WINDOW,
+            )
+            .await
+            .map(|_| ()),
+        store.clear_repo(&space(), &[]).await.map(|_| ()),
         store
             .upsert_writer(&uri, "did:plc:w1", "3kwriterrew", None)
             .await
@@ -926,16 +924,6 @@ async fn space_def_crud_and_members() {
     assert!(matches!(
         err.downcast_ref::<SpaceStoreError>(),
         Some(SpaceStoreError::SpaceDeleted(_))
-    ));
-    let err = store.create_space_def(def).await.unwrap_err();
-    assert!(matches!(
-        err.downcast_ref::<SpaceStoreError>(),
-        Some(SpaceStoreError::SpaceDeleted(_))
-    ));
-    let err = store.update_space_def(updated.clone()).await.unwrap_err();
-    assert!(matches!(
-        err.downcast_ref::<SpaceStoreError>(),
-        Some(SpaceStoreError::SpaceNotFound(_))
     ));
     // ... and imports: importSpaceMeta does not bring a deleted space back.
     let err = store
@@ -1084,7 +1072,10 @@ async fn writing_a_policy_migrates_an_older_store_first() {
     let store = SpaceStore::new(DID.to_string(), db.clone());
     let uri = space().uri();
 
-    store.create_space_def(managed_def(&uri)).await.unwrap();
+    store
+        .create_space(&space(), managed_def(&uri).policy, DEFAULT_OPLOG_WINDOW)
+        .await
+        .unwrap();
 
     // The JSON policy went into a store already at the JSON schema, so no
     // later migration can rewrite it.
@@ -1419,7 +1410,10 @@ async fn a_lapse_is_claimed_once() {
 async fn a_deleted_space_takes_no_registrations() {
     let (_dir, store) = store().await;
     let uri = space().uri();
-    store.create_space_def(managed_def(&uri)).await.unwrap();
+    store
+        .create_space(&space(), managed_def(&uri).policy, DEFAULT_OPLOG_WINDOW)
+        .await
+        .unwrap();
     store.delete_space(&uri).await.unwrap();
     let refused = [
         store.put_subscriber(&uri, subscriber(1), FOREVER).await,

@@ -229,7 +229,9 @@ impl WriteNotices {
             repo_rev,
             data,
         } = notice;
-        let advance = store
+        let held = self.stores.transact_space(&space.authority).await?;
+        let advance = held
+            .space
             .upsert_writer(
                 &space.uri(),
                 repo,
@@ -238,6 +240,7 @@ impl WriteNotices {
             )
             .await
             .map_err(space_error)?;
+        drop(held);
         let Some(advance) = advance else {
             tracing::debug!(space = %space.uri(), %repo, %repo_rev, "write notice does not advance the writer");
             return Ok(());

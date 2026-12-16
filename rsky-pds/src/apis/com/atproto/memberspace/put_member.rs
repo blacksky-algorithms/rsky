@@ -1,9 +1,8 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
+use crate::actor_store::space::oplog_window;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::memberspace::{
-    index_membership, require_member_did, require_memberspace,
-};
-use crate::apis::com::atproto::space::publish::publish_members;
+use crate::apis::com::atproto::memberspace::require_member_did;
+use crate::apis::com::atproto::space::publish::announce;
 use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{parse_space_uri, require_manage, space_def_error};
 use crate::apis::ApiError;
@@ -46,38 +45,26 @@ pub async fn memberspace_put_member(
         .await?;
     require_manage(&credentials, &did, &space_id, ManageOp::Update)?;
     require_member_did(&member)?;
-    let reader = actor_store
-        .read(did.clone(), blobstore_factory.blobstore(did.clone()))
+    let held = actor_store
+        .transact_space(&did)
         .await
         .map_err(repo_not_found)?;
-    let def = reader
+    let change = held
         .space
-        .live_space_def(&space_id.uri())
+        .put_members(&space_id, vec![(member, read, write)], oplog_window())
         .await
         .map_err(space_def_error)?;
-    require_memberspace(&def)?;
-    reader
-        .space
-        .put_member(&space_id.uri(), &member, read, write)
-        .await
-        .map_err(space_def_error)?;
-    publish_members(
+    let store = held.space.clone();
+    // Holds the account's write lock.
+    drop(held);
+    announce(
         actor_store,
         blobstore_factory,
         write_notices,
-        &did,
+        &store,
         &space_id,
-        &def.policy,
-        &[(member.clone(), read, write)],
+        change,
     )
-    .await?;
-    if !write {
-        write_notices
-            .syncers
-            .remove_writer(&reader.space, &space_id, &member)
-            .await
-            .map_err(space_def_error)?;
-    }
-    index_membership(actor_store, blobstore_factory, &space_id, &member, true).await;
+    .await;
     Ok(())
 }

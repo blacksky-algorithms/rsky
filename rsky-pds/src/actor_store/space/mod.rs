@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 use thiserror::Error;
 
 pub mod commit;
+pub mod config;
 pub mod export;
 
 pub const DEFAULT_OPLOG_WINDOW: usize = 10_000;
@@ -60,6 +61,8 @@ pub enum SpaceStoreError {
     InvalidSwap(Option<String>),
     #[error("InvalidCursor: `{0}`")]
     InvalidCursor(String),
+    #[error("PolicyMismatch: a `{0}` has no member list")]
+    PolicyMismatch(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -802,44 +805,6 @@ impl SpaceStore {
 
     // ---- space-host role: definitions, members, writers, syncers, jti ----
 
-    pub async fn create_space_def(&self, def: SpaceDefRow) -> Result<()> {
-        self.ensure_json_policies().await?;
-        let created_at = rsky_common::now();
-        self.db
-            .run(move |conn| {
-                let existing: Option<i64> = conn
-                    .query_row(
-                        "SELECT deleted FROM space_def WHERE space_uri = ?1",
-                        [&def.space_uri],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                match existing {
-                    Some(0) => {
-                        return Err(SpaceStoreError::RecordExists(def.space_uri.clone()).into())
-                    }
-                    Some(_) => {
-                        return Err(SpaceStoreError::SpaceDeleted(def.space_uri.clone()).into())
-                    }
-                    None => {}
-                }
-                conn.execute(
-                    "INSERT INTO space_def \
-                     (space_uri, space_type, skey, policy, deleted, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-                    params![
-                        def.space_uri,
-                        def.space_type,
-                        def.skey,
-                        serde_json::to_string(&def.policy).expect("policy object"),
-                        created_at
-                    ],
-                )?;
-                Ok(())
-            })
-            .await
-    }
-
     /// The space's latest revision: the newest writer-set update's. `None`
     /// before its first update.
     pub async fn latest_space_rev(&self, space_uri: &str) -> Result<Option<String>> {
@@ -903,28 +868,8 @@ impl SpaceStore {
         Ok(def)
     }
 
-    pub async fn update_space_def(&self, def: SpaceDefRow) -> Result<()> {
-        self.ensure_json_policies().await?;
-        self.db
-            .run(move |conn| {
-                let n = conn.execute(
-                    "UPDATE space_def SET policy = ?2 \
-                     WHERE space_uri = ?1 AND deleted = 0",
-                    params![
-                        def.space_uri,
-                        serde_json::to_string(&def.policy).expect("policy object"),
-                    ],
-                )?;
-                if n == 0 {
-                    return Err(SpaceStoreError::SpaceNotFound(def.space_uri.clone()).into());
-                }
-                Ok(())
-            })
-            .await
-    }
-
-    /// `putMember` semantics: add a member or replace their `read`/`write`
-    /// access together, restamping the row's rev and timestamp.
+    /// A row of the member list, without a policy to hold it to.
+    #[cfg(test)]
     pub async fn put_member(
         &self,
         space_uri: &str,
@@ -932,73 +877,9 @@ impl SpaceStore {
         read: bool,
         write: bool,
     ) -> Result<()> {
-        // Writing the per-member flags needs them to exist; a read of this
-        // table no longer brings the store forward.
-        self.ensure_json_policies().await?;
         let (space_uri, did) = (space_uri.to_string(), did.to_string());
         self.db
-            .tx(move |tx| {
-                require_not_deleted(tx, &space_uri)?;
-                put_member_row(tx, &space_uri, &did, read, write)
-            })
-            .await
-    }
-
-    pub async fn remove_member(&self, space_uri: &str, did: &str) -> Result<()> {
-        let (space_uri, did) = (space_uri.to_string(), did.to_string());
-        self.db
-            .run(move |conn| {
-                let n = conn.execute(
-                    "DELETE FROM space_member WHERE space_uri = ?1 AND did = ?2",
-                    params![space_uri, did],
-                )?;
-                if n == 0 {
-                    return Err(SpaceStoreError::MemberNotFound(did.clone()).into());
-                }
-                Ok(())
-            })
-            .await
-    }
-
-    /// `putMembers`: [`SpaceStore::put_member`] for each entry, in one
-    /// transaction, so a failure partway leaves the list as it was.
-    pub async fn put_members(
-        &self,
-        space_uri: &str,
-        members: Vec<(String, bool, bool)>,
-    ) -> Result<()> {
-        self.ensure_json_policies().await?;
-        let space_uri = space_uri.to_string();
-        self.db
-            .tx(move |tx| {
-                require_not_deleted(tx, &space_uri)?;
-                for (did, read, write) in &members {
-                    put_member_row(tx, &space_uri, did, *read, *write)?;
-                }
-                Ok(())
-            })
-            .await
-    }
-
-    /// `removeMembers`: drop each DID from the member list in one
-    /// transaction, giving the ones that were members. A DID that is not a
-    /// member is ignored.
-    pub async fn remove_members(&self, space_uri: &str, dids: Vec<String>) -> Result<Vec<String>> {
-        let space_uri = space_uri.to_string();
-        self.db
-            .tx(move |tx| {
-                let mut removed = Vec::new();
-                for did in &dids {
-                    let n = tx.execute(
-                        "DELETE FROM space_member WHERE space_uri = ?1 AND did = ?2",
-                        params![space_uri, did],
-                    )?;
-                    if n > 0 {
-                        removed.push(did.clone());
-                    }
-                }
-                Ok(removed)
-            })
+            .tx(move |tx| put_member_row(tx, &space_uri, &did, read, write))
             .await
     }
 
@@ -1019,21 +900,6 @@ impl SpaceStore {
             .await
     }
 
-    /// Drop the whole member list: a policy migration discards the previous
-    /// policy's state (spec §Space policy).
-    pub async fn clear_members(&self, space_uri: &str) -> Result<()> {
-        let space_uri = space_uri.to_string();
-        self.db
-            .run(move |conn| {
-                conn.execute(
-                    "DELETE FROM space_member WHERE space_uri = ?1",
-                    params![space_uri],
-                )?;
-                Ok(())
-            })
-            .await
-    }
-
     /// Remove `did` from the writer set (`com.atproto.space.removeWriter`, and
     /// the `removeMember`/`putMember` write-revocation SHOULD), sequenced like
     /// a write (0016 beta, proposal §The sync boundary): its row is marked
@@ -1043,28 +909,7 @@ impl SpaceStore {
         self.ensure_sequenced_writer_set().await?;
         let (space_uri, did) = (space_uri.to_string(), did.to_string());
         self.db
-            .tx(move |tx| {
-                collect_removed_writers(tx, &space_uri)?;
-                let latest: Option<String> = tx.query_row(
-                    "SELECT MAX(space_rev) FROM space_writer WHERE space_uri = ?1",
-                    params![space_uri],
-                    |row| row.get(0),
-                )?;
-                let latest = latest.filter(|latest| !latest.is_empty());
-                let space_rev = latest
-                    .clone()
-                    .and_then(|latest| rsky_common::tid::TID::next_str(Some(latest)).ok())
-                    .map_or_else(|| rsky_common::tid::TID::next_str(None), Ok)?;
-                let changed = tx.execute(
-                    "UPDATE space_writer SET removed = 1, space_rev = ?3 \
-                     WHERE space_uri = ?1 AND did = ?2 AND removed = 0",
-                    params![space_uri, did, space_rev],
-                )?;
-                Ok((changed > 0).then_some(WriterAdvance {
-                    space_rev,
-                    prev_space_rev: latest,
-                }))
-            })
+            .tx(move |tx| remove_writer_in(tx, &space_uri, &did))
             .await
     }
 
@@ -1169,6 +1014,7 @@ impl SpaceStore {
         self.db
             .tx(move |tx| {
                 let space_uri = space.uri();
+                require_not_deleted(tx, &space_uri)?;
                 let now = rsky_common::now();
                 let dropped = tx.execute(
                     "DELETE FROM space_record WHERE space_uri = ?1 \
@@ -2036,18 +1882,7 @@ fn upsert_writer_row(
     hash: Option<String>,
 ) -> Result<Option<WriterAdvance>> {
     collect_removed_writers(conn, space_uri)?;
-    // Each accepted update takes the next space revision: a TID after the
-    // space's latest, so the writer set reads as a feed.
-    let latest: Option<String> = conn.query_row(
-        "SELECT MAX(space_rev) FROM space_writer WHERE space_uri = ?1",
-        params![space_uri],
-        |row| row.get(0),
-    )?;
-    let latest = latest.filter(|latest| !latest.is_empty());
-    let space_rev = latest
-        .clone()
-        .and_then(|latest| rsky_common::tid::TID::next_str(Some(latest)).ok())
-        .map_or_else(|| rsky_common::tid::TID::next_str(None), Ok)?;
+    let (space_rev, prev_space_rev) = next_space_rev(conn, space_uri)?;
     let changed = conn.execute(
         "INSERT INTO space_writer (space_uri, did, rev, hash, space_rev) \
          VALUES (?1, ?2, ?3, ?4, ?5) \
@@ -2061,8 +1896,39 @@ fn upsert_writer_row(
     )?;
     Ok((changed > 0).then_some(WriterAdvance {
         space_rev,
-        prev_space_rev: latest,
+        prev_space_rev,
     }))
+}
+
+/// [`SpaceStore::remove_writer`] in a transaction.
+fn remove_writer_in(tx: &Transaction, space_uri: &str, did: &str) -> Result<Option<WriterAdvance>> {
+    collect_removed_writers(tx, space_uri)?;
+    let (space_rev, prev_space_rev) = next_space_rev(tx, space_uri)?;
+    let changed = tx.execute(
+        "UPDATE space_writer SET removed = 1, space_rev = ?3 \
+         WHERE space_uri = ?1 AND did = ?2 AND removed = 0",
+        params![space_uri, did, space_rev],
+    )?;
+    Ok((changed > 0).then_some(WriterAdvance {
+        space_rev,
+        prev_space_rev,
+    }))
+}
+
+/// The space revision an accepted update takes, a TID after the space's
+/// latest so that the writer set reads as a feed, and that latest one.
+fn next_space_rev(conn: &Connection, space_uri: &str) -> Result<(String, Option<String>)> {
+    let latest: Option<String> = conn.query_row(
+        "SELECT MAX(space_rev) FROM space_writer WHERE space_uri = ?1",
+        params![space_uri],
+        |row| row.get(0),
+    )?;
+    let latest = latest.filter(|latest| !latest.is_empty());
+    let next = latest
+        .clone()
+        .and_then(|latest| TID::next_str(Some(latest)).ok())
+        .map_or_else(|| TID::next_str(None), Ok)?;
+    Ok((next, latest))
 }
 
 /// Removes a space's blob references and answers the blobs they named.
@@ -2160,6 +2026,7 @@ fn apply_writes_tx(
 ) -> Result<SpaceCommitResult> {
     let space_uri = space.uri();
     let space_uri = space_uri.as_str();
+    require_not_deleted(tx, space_uri)?;
     let (prev_rev, mut lthash) = match repo_state_in(tx, space_uri)? {
         Some(repo) if repo.deleted => {
             return Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into())
@@ -2284,5 +2151,7 @@ fn compact_oplog(tx: &Transaction, space_uri: &str, window: usize) -> Result<()>
     Ok(())
 }
 
+#[cfg(test)]
+mod config_tests;
 #[cfg(test)]
 mod tests;

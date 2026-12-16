@@ -1,9 +1,8 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
+use crate::actor_store::space::oplog_window;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::memberspace::{
-    index_membership, require_batch_size, require_memberspace,
-};
-use crate::apis::com::atproto::space::publish::unpublish_members;
+use crate::apis::com::atproto::memberspace::require_batch_size;
+use crate::apis::com::atproto::space::publish::announce;
 use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{parse_space_uri, require_manage, space_def_error};
 use crate::apis::ApiError;
@@ -43,39 +42,26 @@ pub async fn memberspace_remove_members(
     limits
         .consume_all(&SPACE_WRITES, &did, points, caller.bypass)
         .await?;
-    let reader = actor_store
-        .read(did.clone(), blobstore_factory.blobstore(did.clone()))
+    let held = actor_store
+        .transact_space(&did)
         .await
         .map_err(repo_not_found)?;
-    let def = reader
+    let change = held
         .space
-        .live_space_def(&space_id.uri())
+        .remove_members(&space_id, dids, oplog_window())
         .await
         .map_err(space_def_error)?;
-    require_memberspace(&def)?;
-    let removed = reader
-        .space
-        .remove_members(&space_id.uri(), dids)
-        .await
-        .map_err(space_def_error)?;
-    for member in &removed {
-        write_notices
-            .syncers
-            .remove_writer(&reader.space, &space_id, member)
-            .await
-            .map_err(space_def_error)?;
-    }
-    unpublish_members(
+    let store = held.space.clone();
+    // Holds the account's write lock.
+    drop(held);
+    announce(
         actor_store,
         blobstore_factory,
         write_notices,
-        &did,
+        &store,
         &space_id,
-        &removed,
+        change,
     )
-    .await?;
-    for member in &removed {
-        index_membership(actor_store, blobstore_factory, &space_id, member, false).await;
-    }
+    .await;
     Ok(())
 }

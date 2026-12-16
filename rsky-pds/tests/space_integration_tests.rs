@@ -685,6 +685,23 @@ async fn authorize_space_sync_issues_a_credential_and_the_space_rev() {
     .await;
     assert_eq!(status, Status::BadRequest, "{body}");
     assert_eq!(body["error"], "SpaceDeleted", "{body}");
+
+    // Its authority may create it again.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": "gone", "policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let (status, body) = post_unauthenticated(
+        &s.client,
+        path,
+        json!({"space": gone, "credentialKey": key}),
+    )
+    .await;
+    assert_ne!(body["error"], "SpaceDeleted", "{status} {body}");
 }
 
 #[tokio::test]

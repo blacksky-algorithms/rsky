@@ -14,7 +14,7 @@
 //! a write or of the deletion, with the alpha's methods.
 
 use crate::account_manager::AccountManager;
-use crate::actor_store::space::{SpaceStore, SyncRegistration};
+use crate::actor_store::space::{SpaceStore, SyncRegistration, WriterAdvance};
 use crate::actor_store::{local_table_exists, ActorStore};
 use crate::apis::com::atproto::repo::{assert_repo_availability, RepoUnavailable};
 use crate::apis::com::atproto::space::delivery::{
@@ -232,23 +232,36 @@ impl SyncerNotices {
     }
 
     /// Remove `did` from the space's writer set, sequenced (§The sync
-    /// boundary), and tell the syncers. Answers whether it was in the set.
+    /// boundary), and tell the syncers.
     pub async fn remove_writer(
         &self,
         store: &SpaceStore,
         space: &SpaceId,
         did: &str,
-    ) -> Result<bool> {
-        let Some(advance) = store.remove_writer(&space.uri(), did).await? else {
-            return Ok(false);
-        };
+    ) -> Result<()> {
+        let held = self.stores.transact_space(&space.authority).await?;
+        let removed = held.space.remove_writer(&space.uri(), did).await?;
+        drop(held);
+        if let Some(advance) = removed {
+            self.tell_removed(store, space, did, advance).await;
+        }
+        Ok(())
+    }
+
+    /// Tell the syncers that `did` was removed from the writer set.
+    pub async fn tell_removed(
+        &self,
+        store: &SpaceStore,
+        space: &SpaceId,
+        did: &str,
+        advance: WriterAdvance,
+    ) {
         let update = SpaceUpdateEvent::RepoRemoved {
             repo: did.to_string(),
             space_rev: advance.space_rev.clone(),
             prev_space_rev: advance.prev_space_rev,
         };
         self.tell(store, space, &advance.space_rev, update).await;
-        Ok(true)
     }
 
     /// Keep `notice` for `registration` and make a first attempt. On a store

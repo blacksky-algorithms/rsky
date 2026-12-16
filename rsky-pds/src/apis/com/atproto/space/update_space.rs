@@ -1,8 +1,8 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
-use crate::actor_store::space::SpacePolicy;
+use crate::actor_store::space::oplog_window;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::host::parse_policy;
-use crate::apis::com::atproto::space::publish::{member_dids, reconcile_published};
+use crate::apis::com::atproto::space::publish::announce;
 use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{parse_space_uri, require_manage, space_def_error};
 use crate::apis::ApiError;
@@ -35,50 +35,26 @@ pub async fn space_update_space(
     let did = credentials.did.clone().expect("did populated");
     require_manage(&credentials, &did, &space_id, ManageOp::Update)?;
     let policy = parse_policy(policy)?;
-    let reader = actor_store
-        .read(did.clone(), blobstore_factory.blobstore(did.clone()))
+    let held = actor_store
+        .transact_space(&did)
         .await
         .map_err(repo_not_found)?;
-    let mut def = reader
+    let change = held
         .space
-        .live_space_def(&space_id.uri())
+        .update_space(&space_id, policy, oplog_window())
         .await
         .map_err(space_def_error)?;
-    // Capture the outgoing member list before a policy migration clears it:
-    // its published member records have to come down too.
-    let was_memberspace = matches!(def.policy, SpacePolicy::Memberspace(_));
-    let dropped_members = if was_memberspace {
-        member_dids(&reader.space, &space_id.uri()).await?
-    } else {
-        Vec::new()
-    };
-    if def.policy.type_name() != policy.type_name() {
-        reader
-            .space
-            .clear_members(&space_id.uri())
-            .await
-            .map_err(space_def_error)?;
-    }
-    def.policy = policy.clone();
-    reader
-        .space
-        .update_space_def(def)
-        .await
-        .map_err(space_def_error)?;
-    reconcile_published(
+    let store = held.space.clone();
+    // Holds the account's write lock.
+    drop(held);
+    announce(
         actor_store,
         blobstore_factory,
         write_notices,
-        &reader.space,
-        &did,
+        &store,
         &space_id,
-        &policy,
-        if was_memberspace {
-            dropped_members
-        } else {
-            Vec::new()
-        },
+        change,
     )
-    .await?;
+    .await;
     Ok(())
 }

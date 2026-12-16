@@ -1,7 +1,7 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
+use crate::actor_store::space::{oplog_window, SpaceStoreError};
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::memberspace::{index_membership, require_memberspace};
-use crate::apis::com::atproto::space::publish::unpublish_members;
+use crate::apis::com::atproto::space::publish::announce;
 use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{parse_space_uri, require_manage, space_def_error};
 use crate::apis::ApiError;
@@ -37,35 +37,31 @@ pub async fn memberspace_remove_member(
         .consume_all(&SPACE_WRITES, &did, DELETE_POINTS, caller.bypass)
         .await?;
     require_manage(&credentials, &did, &space_id, ManageOp::Update)?;
-    let reader = actor_store
-        .read(did.clone(), blobstore_factory.blobstore(did.clone()))
+    let held = actor_store
+        .transact_space(&did)
         .await
         .map_err(repo_not_found)?;
-    let def = reader
+    let change = held
         .space
-        .live_space_def(&space_id.uri())
+        .remove_members(&space_id, vec![member.clone()], oplog_window())
         .await
         .map_err(space_def_error)?;
-    require_memberspace(&def)?;
-    reader
-        .space
-        .remove_member(&space_id.uri(), &member)
-        .await
-        .map_err(space_def_error)?;
-    write_notices
-        .syncers
-        .remove_writer(&reader.space, &space_id, &member)
-        .await
-        .map_err(space_def_error)?;
-    unpublish_members(
+    if change.left.is_empty() {
+        return Err(space_def_error(
+            SpaceStoreError::MemberNotFound(member).into(),
+        ));
+    }
+    let store = held.space.clone();
+    // Holds the account's write lock.
+    drop(held);
+    announce(
         actor_store,
         blobstore_factory,
         write_notices,
-        &did,
+        &store,
         &space_id,
-        std::slice::from_ref(&member),
+        change,
     )
-    .await?;
-    index_membership(actor_store, blobstore_factory, &space_id, &member, false).await;
+    .await;
     Ok(())
 }

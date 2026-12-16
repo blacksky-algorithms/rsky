@@ -1,8 +1,8 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
-use crate::actor_store::space::SpaceDefRow;
+use crate::actor_store::space::oplog_window;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::space::host::parse_policy;
-use crate::apis::com::atproto::space::publish::reconcile_published;
+use crate::apis::com::atproto::space::host::{parse_policy, space_is_deleted};
+use crate::apis::com::atproto::space::publish::announce;
 use crate::apis::com::atproto::space::repo_not_found;
 use crate::apis::com::atproto::space::{
     internal_error, require_manage, space_def_error, valid_key_part,
@@ -52,42 +52,36 @@ pub async fn space_create_space(
         Some(skey) => return Err(ApiError::InvalidRequest(format!("invalid skey: {skey}"))),
         None => TID::next_str(None).map_err(internal_error("skey generation"))?,
     };
-    let space = SpaceId::new(did.clone(), space_type.clone(), skey.clone());
+    let space = SpaceId::new(did.clone(), space_type, skey);
     require_manage(&credentials, &did, &space, ManageOp::Create)?;
 
-    let def = SpaceDefRow {
-        space_uri: space.uri(),
-        space_type,
-        skey,
-        policy: policy.clone(),
-        deleted: false,
-    };
-    let reader = actor_store
-        .read(did.clone(), blobstore_factory.blobstore(did.clone()))
+    let transactor = actor_store
+        .transact(did.clone(), blobstore_factory.blobstore(did))
         .await
         .map_err(repo_not_found)?;
-    reader
-        .space
-        .create_space_def(def)
+    let store = transactor.space.clone();
+    // Syncers its deletion did not get to hear of.
+    if space_is_deleted(actor_store, blobstore_factory, &space).await? {
+        write_notices
+            .syncers
+            .tell_deleted(&store, transactor.keypair, &space)
+            .await;
+    }
+    let change = transactor
+        .with_blob_work(store.create_space(&space, policy, oplog_window()))
         .await
         .map_err(space_def_error)?;
-    // The creator is not made a member: the authority reads and writes its
-    // own space under every policy without one (`Policy::authorizes`), and is
-    // never on its own member list, as the 2026-10-29 reference's
-    // `createSpace` and upstream `atproto-pds` leave it. Seeding it put the
-    // authority in `listMembers` and, under `publishMembers`, published it as
-    // a member of its own space.
-    reconcile_published(
+    // The transactor holds the account's write lock.
+    drop(transactor);
+    announce(
         actor_store,
         blobstore_factory,
         write_notices,
-        &reader.space,
-        &did,
+        &store,
         &space,
-        &policy,
-        Vec::new(),
+        change,
     )
-    .await?;
+    .await;
     Ok(Json(CreateSpaceOutput {
         uri: space.uri(),
         space: space.space_ref(),
