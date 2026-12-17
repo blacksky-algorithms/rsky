@@ -3,8 +3,7 @@ use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::publish::reject_managed_collections;
 use crate::apis::com::atproto::space::{
-    commit_space_writes, open_to_write, parse_space_uri, require_repo_matches_subject,
-    space_error,
+    commit_space_writes, open_to_write, parse_space_uri, require_repo_matches_subject, space_error,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;

@@ -211,7 +211,10 @@ async fn setup() -> Setup {
     )
     .await;
     assert_eq!(status, Status::Ok, "{body}");
-    assert_eq!(body["space"], format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main"));
+    assert_eq!(
+        body["space"],
+        format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main")
+    );
     // Most of this file writes with the alpha form, which this host still
     // reads. createSpace answers only the beta `space`, so build it.
     let space = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/main");
@@ -1634,15 +1637,13 @@ async fn star_export_carries_the_commit_and_records() {
     );
     assert_eq!(
         meta.get("data"),
-        Some(&Drisl::Bytes(
-            {
-                use base64::engine::general_purpose::STANDARD_NO_PAD;
-                use base64::Engine;
-                STANDARD_NO_PAD
-                    .decode(head["commit"]["hash"]["$bytes"].as_str().unwrap())
-                    .unwrap()
-            }
-        ))
+        Some(&Drisl::Bytes({
+            use base64::engine::general_purpose::STANDARD_NO_PAD;
+            use base64::Engine;
+            STANDARD_NO_PAD
+                .decode(head["commit"]["hash"]["$bytes"].as_str().unwrap())
+                .unwrap()
+        }))
     );
 
     // Every record, in path order whatever order they were written in.
@@ -8941,7 +8942,11 @@ async fn a_refused_missing_blob_write_leaves_no_record_among_a_repo_s_records() 
         .iter()
         .map(|record| record["rkey"].as_str().unwrap())
         .collect();
-    assert_eq!(rkeys, ["3kalreadyhere"], "the refused record was listed: {body}");
+    assert_eq!(
+        rkeys,
+        ["3kalreadyhere"],
+        "the refused record was listed: {body}"
+    );
 }
 
 /// Comail keeps a mailbox in a space on the account's own PDS: an RFC 5322
@@ -9076,7 +9081,11 @@ async fn list_records_answers_a_space_whose_repo_is_empty() {
         &s.author_token,
     )
     .await;
-    assert_eq!(status, Status::Ok, "an empty space repo was refused: {body}");
+    assert_eq!(
+        status,
+        Status::Ok,
+        "an empty space repo was refused: {body}"
+    );
     assert_eq!(body["records"], json!([]), "{body}");
     assert!(body.get("cursor").is_none(), "{body}");
 }
@@ -9140,7 +9149,11 @@ async fn list_blobs_answers_a_space_whose_repo_is_empty() {
         &s.author_token,
     )
     .await;
-    assert_eq!(status, Status::Ok, "an empty space repo was refused: {body}");
+    assert_eq!(
+        status,
+        Status::Ok,
+        "an empty space repo was refused: {body}"
+    );
     assert_eq!(body["cids"], json!([]), "{body}");
     assert!(body.get("cursor").is_none(), "{body}");
 }
