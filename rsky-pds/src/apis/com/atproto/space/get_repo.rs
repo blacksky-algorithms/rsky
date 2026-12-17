@@ -7,7 +7,7 @@ use crate::actor_store::space::SpaceRecordRow;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::kem::ActorKemKeys;
 use crate::apis::com::atproto::space::{
-    internal_error, open_local_repo, parse_space_uri, space_error,
+    internal_error, open_local_repo, parse_space_uri, space_read_error,
 };
 use crate::apis::ApiError;
 use crate::exports::{until_failure, ByteStream, Exports};
@@ -174,7 +174,7 @@ pub async fn space_get_repo(
         .space
         .export_repo(&space_id.uri(), wants_car, EXPORT_DEADLINE, slot)
         .await
-        .map_err(space_error)?;
+        .map_err(space_read_error)?;
     let hash = export.repo.hash();
     let rev = export.repo.rev.clone();
     let mut responder = if wants_car {

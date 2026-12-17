@@ -253,6 +253,23 @@ pub(crate) fn deleted_as_not_found(error: ApiError) -> ApiError {
     }
 }
 
+/// [`space_error`] for the space read methods, which do not declare
+/// `SpaceDeleted`.
+///
+/// `getRepo`, `listRepoOps`, `getLatestCommit`, `listRecords`, `listBlobs`,
+/// `getRecord` and `getBlob` each declare `SpaceNotFound` and `RepoNotFound`
+/// and no deleted-specific name, so a strict client refuses `SpaceDeleted`
+/// from any of them. The reference cannot answer one here either: its
+/// `deleteSpace` drops the `space_repo` row outright
+/// (`packages/pds/src/actor-store/space/transactor.ts`), so a read of a
+/// deleted space lands on not-found whether or not it had been written to.
+///
+/// `authorizeSpaceSync` is the one space method whose lexicon does declare
+/// `SpaceDeleted`, and it keeps [`space_error`].
+pub fn space_read_error(error: anyhow::Error) -> ApiError {
+    deleted_as_not_found(space_error(error))
+}
+
 /// Apply writes to the caller's repo in a space, then tell the space's host
 /// (spec §Write notifications).
 pub async fn apply_space_writes(
@@ -452,6 +469,30 @@ mod tests {
             repo_not_found(anyhow::anyhow!("no store for did:plc:gone")),
             ApiError::BadRequest(name, message)
                 if name == "RepoNotFound" && message == "no store for did:plc:gone"
+        ));
+    }
+
+    /// The read methods declare `SpaceNotFound` and not `SpaceDeleted`, so a
+    /// deleted space has to reach them under the declared name. Everything
+    /// else [`space_error`] produces is passed straight through, including
+    /// the `SpaceDeleted` that `authorizeSpaceSync` still answers.
+    #[test]
+    fn a_deleted_space_reads_as_not_found() {
+        assert!(matches!(
+            space_read_error(SpaceStoreError::SpaceDeleted("at:space/x/y/z".into()).into()),
+            ApiError::BadRequest(name, _) if name == "SpaceNotFound"
+        ));
+        assert!(matches!(
+            space_error(SpaceStoreError::SpaceDeleted("at:space/x/y/z".into()).into()),
+            ApiError::BadRequest(name, _) if name == "SpaceDeleted"
+        ));
+        assert!(matches!(
+            space_read_error(SpaceStoreError::RepoNotFound("at:space/x/y/z".into()).into()),
+            ApiError::BadRequest(name, _) if name == "RepoNotFound"
+        ));
+        assert!(matches!(
+            space_read_error(SpaceStoreError::SpaceNotFound("at:space/x/y/z".into()).into()),
+            ApiError::BadRequest(name, _) if name == "SpaceNotFound"
         ));
     }
 

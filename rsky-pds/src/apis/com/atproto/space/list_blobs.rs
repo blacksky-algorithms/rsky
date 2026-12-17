@@ -1,7 +1,7 @@
 use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::space::{open_local_repo, parse_space_uri, space_error};
+use crate::apis::com::atproto::space::{open_local_repo, parse_space_uri, space_read_error};
 use crate::apis::ApiError;
 use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceExportAuth};
 use crate::space_scope::SpaceRequest;
@@ -54,12 +54,12 @@ pub async fn space_list_blobs(
         .space
         .readable_repo_state(&space_id.uri())
         .await
-        .map_err(space_error)?;
+        .map_err(space_read_error)?;
     let page = reader
         .space
         .list_space_blobs(&space_id.uri(), cursor, limit as usize)
         .await
-        .map_err(space_error)?;
+        .map_err(space_read_error)?;
     // The cursor follows the rows read, not the rows returned, so filtering
     // cannot make the next page skip anything.
     let cursor = (page.len() as i64 == limit)

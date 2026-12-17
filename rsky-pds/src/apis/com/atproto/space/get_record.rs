@@ -4,7 +4,7 @@ use crate::actor_store::space::decode_record;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::kem::ActorKemKeys;
 use crate::apis::com::atproto::space::{
-    internal_error, open_local_repo, parse_space_uri, space_error,
+    internal_error, open_local_repo, parse_space_uri, space_read_error,
 };
 use crate::apis::ApiError;
 use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceReadAuth};
@@ -55,12 +55,12 @@ pub async fn space_get_record(
         .space
         .readable_repo_state(&space_id.uri())
         .await
-        .map_err(space_error)?;
+        .map_err(space_read_error)?;
     let record = reader
         .space
         .get_record(&space_id.uri(), &collection, &rkey)
         .await
-        .map_err(space_error)?
+        .map_err(space_read_error)?
         .ok_or(ApiError::RecordNotFound)?;
     if let Some(ref cid_param) = cid {
         if record.cid != *cid_param {

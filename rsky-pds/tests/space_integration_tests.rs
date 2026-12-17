@@ -9285,6 +9285,11 @@ async fn space_write_methods_answer_only_their_declared_properties() {
 /// while a deleted space that *had* been written to answered `SpaceDeleted`.
 /// Same space state, two different answers.
 ///
+/// Both now answer `SpaceNotFound`, which these lexicons declare and
+/// `SpaceDeleted` is not among them. The reference reaches the same place by
+/// dropping the `space_repo` row in `deleteSpace`, so a read of a deleted
+/// space is simply a read of a space that is not there.
+///
 /// Found by `anarres-llm` reviewing #391.
 #[tokio::test]
 async fn a_space_deleted_before_its_first_write_is_still_refused() {
@@ -9336,8 +9341,94 @@ async fn a_space_deleted_before_its_first_write_is_still_refused() {
         let (status, body) = get_json(&s.client, &path, &s.author_token).await;
         assert_eq!(status, Status::BadRequest, "{method}: {body}");
         assert_eq!(
-            body["error"], "SpaceDeleted",
+            body["error"], "SpaceNotFound",
             "{method} did not refuse a deleted space: {body}"
+        );
+    }
+}
+
+/// The other half of the same gate: a space deleted *after* it was written to
+/// kept its `space_repo` row, so the read methods answered `SpaceDeleted`.
+/// None of their lexicons declares that name either, so this case was already
+/// out of step with them on `main` -- see the note on
+/// `a_delete_may_be_repeated_but_not_invented`, where `505ce62a` made the
+/// same correction for `deleteSpace`: the reference reserves `SpaceDeleted`
+/// for authorization requests against a deleted space, not for reads.
+///
+/// Both halves now answer the declared `SpaceNotFound`.
+///
+/// Reads authenticated with a *space credential* are a separate path and
+/// still answer `SpaceDeleted` from the request guard
+/// (`rsky-pds/src/space_auth.rs`), which this change does not touch.
+#[tokio::test]
+async fn a_space_deleted_after_a_write_reads_as_not_found() {
+    let s = setup().await;
+    let skey = "deletedwritten";
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": skey,
+               "policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let space = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/{skey}");
+
+    // Written to first, so `delete_space` has a `space_repo` row to flag.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({
+            "space": space,
+            "repo": AUTHOR_DID,
+            "collection": COLLECTION,
+            "rkey": "3kwritten",
+            "record": {"text": "written before the delete"}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": space}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    for (method, path) in [
+        (
+            "listRecords",
+            format!("/xrpc/com.atproto.space.listRecords?space={space}&repo={AUTHOR_DID}"),
+        ),
+        (
+            "listBlobs",
+            format!("/xrpc/com.atproto.space.listBlobs?space={space}&repo={AUTHOR_DID}"),
+        ),
+        (
+            "getRecord",
+            format!(
+                "/xrpc/com.atproto.space.getRecord?space={space}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kwritten"
+            ),
+        ),
+        (
+            "getLatestCommit",
+            format!("/xrpc/com.atproto.space.getLatestCommit?space={space}&repo={AUTHOR_DID}"),
+        ),
+        (
+            "listRepoOps",
+            format!("/xrpc/com.atproto.space.listRepoOps?space={space}&repo={AUTHOR_DID}"),
+        ),
+    ] {
+        let (status, body) = get_json(&s.client, &path, &s.author_token).await;
+        assert_eq!(status, Status::BadRequest, "{method}: {body}");
+        assert_eq!(
+            body["error"], "SpaceNotFound",
+            "{method} answered an undeclared error for a deleted space: {body}"
         );
     }
 }
