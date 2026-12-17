@@ -1647,3 +1647,81 @@ async fn removed_writers_are_collected_after_72_hours() {
         ]
     );
 }
+
+/// A space deleted before its first write is deleted to every read gate.
+///
+/// `delete_space` always flags `space_def`, but its `space_repo` update
+/// touches no row when the authority never wrote to the space. While the two
+/// gates each kept their own deleted check, such a space was `SpaceDeleted` to
+/// `readable_repo_state` and `RepoNotFound` to `live_repo_state` — so
+/// `listRecords` and `getLatestCommit` disagreed about whether it was gone.
+///
+/// Raised by `anarres-llm` on #391.
+#[tokio::test]
+async fn an_unwritten_space_is_deleted_to_both_read_gates() {
+    let (_dir, store) = store().await;
+    let space = space();
+    let uri = space.uri();
+    store
+        .create_space(
+            &space,
+            SpacePolicy::Memberspace(Default::default()),
+            DEFAULT_OPLOG_WINDOW,
+        )
+        .await
+        .unwrap();
+
+    // Nothing is written, so `space_repo` has no row to flag.
+    store.delete_space(&uri).await.unwrap();
+    assert!(store.repo_state(&uri).await.unwrap().is_none());
+
+    for err in [
+        store.readable_repo_state(&uri).await.unwrap_err(),
+        store.live_repo_state(&uri).await.unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                err.downcast_ref::<SpaceStoreError>(),
+                Some(SpaceStoreError::SpaceDeleted(_))
+            ),
+            "{err:?}"
+        );
+    }
+}
+
+/// A 1.15-era store carries the deleted flag on the repo row alone, and both
+/// gates still refuse it. `flag_repo_deleted` stands in for that shape.
+#[tokio::test]
+async fn a_repo_flagged_without_its_definition_is_still_deleted() {
+    let (_dir, store) = store().await;
+    let space = space();
+    let uri = space.uri();
+    store
+        .apply_writes(
+            &space,
+            vec![create("3ka", "hello")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
+        .await
+        .unwrap();
+    assert!(store.flag_repo_deleted(&uri).await.unwrap());
+    assert!(!store
+        .get_space_def(&uri)
+        .await
+        .unwrap()
+        .is_some_and(|d| d.deleted));
+
+    for err in [
+        store.readable_repo_state(&uri).await.unwrap_err(),
+        store.live_repo_state(&uri).await.unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                err.downcast_ref::<SpaceStoreError>(),
+                Some(SpaceStoreError::SpaceDeleted(_))
+            ),
+            "{err:?}"
+        );
+    }
+}
