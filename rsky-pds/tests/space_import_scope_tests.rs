@@ -48,7 +48,7 @@ async fn setup(policy: Value) -> (tempfile::TempDir, Client, String) {
     )
     .await;
     assert_eq!(status, Status::Ok, "{body}");
-    assert_eq!(body["uri"], space_uri());
+    assert_eq!(body["space"], format!("at:space/{DID}/{SPACE_TYPE}/main"));
     (dir, client, token)
 }
 

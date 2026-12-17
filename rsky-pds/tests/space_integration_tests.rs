@@ -211,8 +211,10 @@ async fn setup() -> Setup {
     )
     .await;
     assert_eq!(status, Status::Ok, "{body}");
-    let space = body["uri"].as_str().unwrap().to_string();
-    assert_eq!(space, format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/main"));
+    assert_eq!(body["space"], format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main"));
+    // Most of this file writes with the alpha form, which this host still
+    // reads. createSpace answers only the beta `space`, so build it.
+    let space = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/main");
     let (status, _) = post_json(
         &client,
         "/xrpc/com.atproto.memberspace.putMember",
@@ -325,10 +327,10 @@ async fn memberspace_management() {
     )
     .await;
     assert_eq!(status, Status::Ok);
-    assert!(body["uri"]
+    assert!(body["space"]
         .as_str()
         .unwrap()
-        .starts_with(&format!("at://{AUTHOR_DID}/space/com.example.other/")));
+        .starts_with(&format!("at:space/{AUTHOR_DID}/com.example.other/")));
 
     // non-authority cannot manage
     let (status, _) = post_json(
@@ -1109,9 +1111,11 @@ async fn a_space_is_addressed_by_its_at_space_uri() {
 }
 
 /// putRecord and applyWrites answer record URIs in the form the caller used,
-/// like createRecord. createSpace is given no space URI, so it answers both:
-/// the alpha `uri`, for alpha clients, and the beta `space` the reference
-/// lexicon defines (`com.atproto.space.createSpace`, format `space-ref`).
+/// like createRecord. createSpace is given no space URI, so it answers the
+/// one property the reference lexicon declares and our own copy of
+/// `com.atproto.space.createSpace` repeats: `space`, format `space-ref`. No
+/// `uri` beside it — a strict client reads an undeclared second space field
+/// as a host it cannot place.
 #[tokio::test]
 async fn writes_and_create_space_answer_the_beta_form() {
     let s = setup().await;
@@ -1159,12 +1163,17 @@ async fn writes_and_create_space_answer_the_beta_form() {
     .await;
     assert_eq!(status, Status::Ok, "{body}");
     assert_eq!(
-        body["uri"],
-        format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/second")
-    );
-    assert_eq!(
         body["space"],
         format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/second")
+    );
+    assert!(
+        body.get("uri").is_none(),
+        "createSpace answered an undeclared uri: {body}"
+    );
+    assert_eq!(
+        body.as_object().map(|o| o.len()),
+        Some(1),
+        "createSpace answered more than the declared `space`: {body}"
     );
 }
 

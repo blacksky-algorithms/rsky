@@ -567,7 +567,10 @@ impl App {
             }}),
         )
         .await;
-        (token, created["uri"].as_str().unwrap().to_string())
+        assert!(created["space"].is_string(), "{created}");
+        // The alpha form, which this host still reads, built rather than read
+        // back: createSpace answers only the beta `space`.
+        (token, format!("at://{authority}/space/{SPACE_TYPE}/managed"))
     }
 }
 
@@ -679,7 +682,8 @@ async fn open_space(client: &Client, authority: &str) -> (String, String) {
         }}),
     )
     .await;
-    (token, created["uri"].as_str().unwrap().to_string())
+    assert!(created["space"].is_string(), "{created}");
+    (token, format!("at://{authority}/space/{SPACE_TYPE}/open"))
 }
 
 /// An authority that moved to another host leaves its store here, deactivated.

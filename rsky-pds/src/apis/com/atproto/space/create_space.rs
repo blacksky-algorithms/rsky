@@ -82,8 +82,14 @@ pub async fn space_create_space(
         change,
     )
     .await;
+    // `com.atproto.space.createSpace` declares one output property, `space`,
+    // in the reference lexicon and in our own copy of it. Answering an
+    // undeclared `uri` alongside it broke a strict client that reads the
+    // response with unknown fields disallowed, and that reads a pair of
+    // space fields as a host it cannot place. The beta form is the one we
+    // answer.
     Ok(Json(CreateSpaceOutput {
-        uri: space.uri(),
+        uri: String::new(),
         space: space.space_ref(),
     }))
 }

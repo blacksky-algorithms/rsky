@@ -225,8 +225,9 @@ pub struct CreateSpaceInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateSpaceOutput {
     /// The space in the alpha form, `at://{did}/space/{type}/{skey}`. A beta
-    /// host leaves it out.
-    #[serde(default)]
+    /// host leaves it out, and this one is a beta host: the field stays so an
+    /// alpha host's answer still parses, but is never written.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub uri: String,
     /// The space in the 0016 beta form, `at:space/{did}/{type}/{skey}`
     /// (the reference lexicon's only output field).
@@ -1711,5 +1712,21 @@ mod tests {
         assert_eq!(info.space, space);
         let created: CreateSpaceOutput = serde_json::from_value(body).unwrap();
         assert_eq!(created.space, space);
+        assert_eq!(created.uri, "");
+    }
+
+    /// We are a beta host, so we write what the lexicon declares and nothing
+    /// else: an answer carrying both `space` and the alpha `uri` reads as a
+    /// host a strict client cannot place.
+    #[test]
+    fn create_space_answers_only_the_declared_space() {
+        let created = CreateSpaceOutput {
+            uri: String::new(),
+            space: "at:space/did:plc:auth/com.example.forum/main".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_string(&created).unwrap(),
+            r#"{"space":"at:space/did:plc:auth/com.example.forum/main"}"#
+        );
     }
 }

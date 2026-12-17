@@ -291,7 +291,9 @@ async fn space_writes_have_a_budget_of_their_own() {
                          "policy": {"$type": "com.atproto.memberspace.policy"}});
     let (status, body) = post("space.createSpace", &created, "").await;
     assert_eq!(status, Status::Ok, "{body}");
-    let space = body["uri"].as_str().unwrap().to_string();
+    // createSpace answers the beta `space`; the alpha form this test writes
+    // with is still read, so build it rather than take it from the answer.
+    let space = format!("at://{AUTHORITY}/space/com.example.forum/main");
     let record = |rkey: &str| {
         json!({"space": space, "repo": AUTHORITY, "collection": "com.example.post",
                "rkey": rkey, "record": {"text": rkey}})
