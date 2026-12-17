@@ -7448,18 +7448,6 @@ fn declared_output(group: &str, name: &str) -> (Vec<String>, Vec<String>) {
     (props, required)
 }
 
-/// Every key a response carries is declared by its lexicon, and every key the
-/// lexicon requires is present.
-///
-/// This is the cross-crate check done as a round trip rather than a search.
-/// A grep for wire names cannot work: `#[serde(rename_all = "camelCase")]`
-/// means `publicWrite` never appears as a literal anywhere, it is
-/// `pub public_write` under such a struct. Only serde knows the answer, so
-/// the test asks serde — it drives the real routes and reads the real bodies.
-///
-/// Drift here is what Rudy's daemon findings were: the lexicon says `repo`,
-/// the Rust type says `did`, and nothing fails until another implementation
-/// tries to read it.
 /// `getSpace` answers the alpha's extra fields to an alpha caller and the
 /// lexicon's own shape to a beta one.
 ///
@@ -7518,6 +7506,18 @@ async fn get_space_answers_the_alphas_fields_only_to_an_alpha_caller() {
     );
 }
 
+/// Every key a response carries is declared by its lexicon, and every key the
+/// lexicon requires is present.
+///
+/// This is the cross-crate check done as a round trip rather than a search.
+/// A grep for wire names cannot work: `#[serde(rename_all = "camelCase")]`
+/// means `publicWrite` never appears as a literal anywhere, it is
+/// `pub public_write` under such a struct. Only serde knows the answer, so
+/// the test asks serde — it drives the real routes and reads the real bodies.
+///
+/// Drift here is what Rudy's daemon findings were: the lexicon says `repo`,
+/// the Rust type says `did`, and nothing fails until another implementation
+/// tries to read it.
 #[tokio::test]
 async fn responses_carry_the_keys_their_lexicons_declare() {
     let s = setup().await;
@@ -9273,4 +9273,71 @@ async fn space_write_methods_answer_only_their_declared_properties() {
         Some(0),
         "deleteRecord's lexicon declares an empty output object: {body}"
     );
+}
+
+/// A space deleted before anything was written to it is still refused.
+///
+/// `delete_space` always flags `space_def`, but its `space_repo` update
+/// touches no row when the authority never wrote to the space. The read paths
+/// keyed their deleted check on the repo row alone, so such a space read as
+/// one that merely has no commit yet: an empty 200 from `listRecords` and
+/// `listBlobs`, `RecordNotFound` and `BlobNotFound` from the point lookups,
+/// while a deleted space that *had* been written to answered `SpaceDeleted`.
+/// Same space state, two different answers.
+///
+/// Found by `anarres-llm` reviewing #391.
+#[tokio::test]
+async fn a_space_deleted_before_its_first_write_is_still_refused() {
+    let s = setup().await;
+    let skey = "deletedunwritten";
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": skey,
+               "policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let space = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/{skey}");
+
+    // Deleted without a single write, so `space_repo` has no row to flag.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": space}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    for (method, path) in [
+        (
+            "listRecords",
+            format!("/xrpc/com.atproto.space.listRecords?space={space}&repo={AUTHOR_DID}"),
+        ),
+        (
+            "listBlobs",
+            format!("/xrpc/com.atproto.space.listBlobs?space={space}&repo={AUTHOR_DID}"),
+        ),
+        (
+            "getRecord",
+            format!(
+                "/xrpc/com.atproto.space.getRecord?space={space}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=nope"
+            ),
+        ),
+        (
+            "getBlob",
+            format!(
+                "/xrpc/com.atproto.space.getBlob?space={space}&repo={AUTHOR_DID}&cid=bafkreiabcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqr"
+            ),
+        ),
+    ] {
+        let (status, body) = get_json(&s.client, &path, &s.author_token).await;
+        assert_eq!(status, Status::BadRequest, "{method}: {body}");
+        assert_eq!(
+            body["error"], "SpaceDeleted",
+            "{method} did not refuse a deleted space: {body}"
+        );
+    }
 }

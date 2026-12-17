@@ -474,19 +474,38 @@ impl SpaceStore {
 
     /// Repo state for a read that may legitimately precede the repo's first
     /// commit: a repo that is not there yet answers `None` rather than
-    /// erroring, while a deleted one still errors.
+    /// erroring, while a deleted space still errors.
     ///
-    /// The reference gates its reads this way. `listRecords` reads
-    /// `space_record` with no repo-state check at all
-    /// (`packages/pds/src/api/com/atproto/space/listRecords.ts`, and its
-    /// reader at `actor-store/space/reader.ts:146`), so a space whose repo
-    /// holds no commit lists empty. `RepoNotFound` belongs to `listRepoOps`,
-    /// which is the one read that cannot answer without a repo.
+    /// The reference does not gate these reads at all. Its `listRecords`
+    /// asserts the caller's read and the account's availability and then reads
+    /// `space_record` (`packages/pds/src/api/com/atproto/space/listRecords.ts`,
+    /// and its reader at `actor-store/space/reader.ts:146`), so a space whose
+    /// repo holds no commit lists empty — and so does a deleted one, since the
+    /// path never reaches `getActiveSpacePolicy`, which is where the reference
+    /// checks `deletedAt`. Refusing a deleted space here is ours and stricter,
+    /// kept deliberately and pinned by
+    /// `a_space_deleted_before_its_first_write_is_still_refused`.
+    /// `RepoNotFound` belongs to `listRepoOps`, which is the one read that
+    /// cannot answer without a repo.
+    ///
+    /// The deleted check reads the space definition, not just the repo row.
+    /// `delete_space` always flags `space_def`, but its `space_repo` update
+    /// touches no row when the authority never wrote to the space, so keying
+    /// only on the repo let a space deleted before its first write read as one
+    /// that simply has no commit yet. The repo row is still checked because a
+    /// store migrated from 1.15 can carry the flag there alone — see
+    /// `flag_repo_deleted`.
     pub async fn readable_repo_state(&self, space_uri: &str) -> Result<Option<SpaceRepoState>> {
+        let deleted = SpaceStoreError::SpaceDeleted(space_uri.to_string());
+        if self
+            .get_space_def(space_uri)
+            .await?
+            .is_some_and(|def| def.deleted)
+        {
+            return Err(deleted.into());
+        }
         match self.repo_state(space_uri).await? {
-            Some(repo) if repo.deleted => {
-                Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into())
-            }
+            Some(repo) if repo.deleted => Err(deleted.into()),
             other => Ok(other),
         }
     }
