@@ -142,7 +142,6 @@ pub async fn space_apply_writes(
     }
     if prepared.is_empty() {
         return Ok(Json(ApplyWritesOutput {
-            commit: None,
             results: Some(Vec::new()),
         }));
     }
@@ -179,7 +178,6 @@ pub async fn space_apply_writes(
     // from a client that decodes its lexicon strictly; see the field's own
     // comment on `ApplyWritesOutput`.
     Ok(Json(ApplyWritesOutput {
-        commit: None,
         results: Some(results),
     }))
 }

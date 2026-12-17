@@ -95,8 +95,5 @@ pub async fn space_put_record(
     Ok(Json(PutRecordOutput {
         uri: space_id.display_record_uri(&did, &collection, &rkey),
         cid,
-        // `uri` and `cid` are what this method's lexicon declares; it has
-        // no `commit`, and the reference answers without one.
-        commit: None,
     }))
 }

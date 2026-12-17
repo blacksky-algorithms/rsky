@@ -240,11 +240,6 @@ pub struct CreateSpaceInput {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateSpaceOutput {
-    /// The space in the alpha form, `at://{did}/space/{type}/{skey}`. A beta
-    /// host leaves it out, and this one is a beta host: the field stays so an
-    /// alpha host's answer still parses, but is never written.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub uri: String,
     /// The space in the 0016 beta form, `at:space/{did}/{type}/{skey}`
     /// (the reference lexicon's only output field).
     pub space: String,
@@ -520,14 +515,6 @@ pub struct CreateRecordInput {
 pub struct CreateRecordOutput {
     pub uri: String,
     pub cid: String,
-    /// The commit the write landed in. This method's lexicon declares no
-    /// `commit`, in the reference or in our byte-identical copy, and the
-    /// reference answers without one. The field stays so another host's
-    /// answer still parses, and is never written: a strict client refuses a
-    /// body carrying a property its lexicon does not declare. See
-    /// `ApplyWritesOutput::commit`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub commit: Option<CommitMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -548,14 +535,6 @@ pub struct PutRecordInput {
 pub struct PutRecordOutput {
     pub uri: String,
     pub cid: String,
-    /// The commit the write landed in. This method's lexicon declares no
-    /// `commit`, in the reference or in our byte-identical copy, and the
-    /// reference answers without one. The field stays so another host's
-    /// answer still parses, and is never written: a strict client refuses a
-    /// body carrying a property its lexicon does not declare. See
-    /// `ApplyWritesOutput::commit`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub commit: Option<CommitMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -570,16 +549,7 @@ pub struct DeleteRecordInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeleteRecordOutput {
-    /// The commit the write landed in. This method's lexicon declares no
-    /// `commit`, in the reference or in our byte-identical copy, and the
-    /// reference answers without one. The field stays so another host's
-    /// answer still parses, and is never written: a strict client refuses a
-    /// body carrying a property its lexicon does not declare. See
-    /// `ApplyWritesOutput::commit`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub commit: Option<CommitMeta>,
-}
+pub struct DeleteRecordOutput {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApplyWritesInput {
@@ -624,16 +594,6 @@ impl ApplyWritesOp {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApplyWritesOutput {
-    /// The commit the writes landed in. `com.atproto.space.applyWrites`
-    /// declares one output property, `results`, in the reference lexicon and
-    /// in our byte-identical copy of it; the reference computes a commit and
-    /// uses it to notify, but does not answer with it
-    /// (`packages/pds/src/api/com/atproto/space/applyWrites.ts` returns
-    /// `body: { results }`). The field stays so another host's answer still
-    /// parses, and is never written: a strict client refuses a body carrying
-    /// a property its lexicon does not declare.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub commit: Option<CommitMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub results: Option<Vec<ApplyWritesResult>>,
 }
@@ -1373,12 +1333,8 @@ mod tests {
             &CreateRecordOutput {
                 uri: format!("{SPACE}/did:plc:writer/com.example.post/3jzfcijpj2z2b"),
                 cid: "bafyreianew".to_string(),
-                commit: Some(CommitMeta {
-                    rev: "3jzfcijpj2z2c".to_string(),
-                    hash: "ab12".to_string(),
-                }),
             },
-            r#"{"uri":"at://did:plc:auth/space/com.example.forum/self/did:plc:writer/com.example.post/3jzfcijpj2z2b","cid":"bafyreianew","commit":{"rev":"3jzfcijpj2z2c","hash":"ab12"}}"#,
+            r#"{"uri":"at://did:plc:auth/space/com.example.forum/self/did:plc:writer/com.example.post/3jzfcijpj2z2b","cid":"bafyreianew"}"#,
         );
     }
 
@@ -1400,7 +1356,6 @@ mod tests {
             &PutRecordOutput {
                 uri: format!("{SPACE}/did:plc:writer/com.example.post/3jzfcijpj2z2b"),
                 cid: "bafyreianew".to_string(),
-                commit: None,
             },
             r#"{"uri":"at://did:plc:auth/space/com.example.forum/self/did:plc:writer/com.example.post/3jzfcijpj2z2b","cid":"bafyreianew"}"#,
         );
@@ -1418,15 +1373,7 @@ mod tests {
             },
             r#"{"space":"at://did:plc:auth/space/com.example.forum/self","repo":"did:plc:writer","collection":"com.example.post","rkey":"3jzfcijpj2z2b"}"#,
         );
-        roundtrip(
-            &DeleteRecordOutput {
-                commit: Some(CommitMeta {
-                    rev: "3jzfcijpj2z2c".to_string(),
-                    hash: "ab12".to_string(),
-                }),
-            },
-            r#"{"commit":{"rev":"3jzfcijpj2z2c","hash":"ab12"}}"#,
-        );
+        roundtrip(&DeleteRecordOutput {}, r#"{}"#);
     }
 
     #[test]
@@ -1477,12 +1424,10 @@ mod tests {
         .unwrap();
         let kinds: Vec<Option<&str>> = typed.writes.iter().map(ApplyWritesOp::kind).collect();
         assert_eq!(kinds, [Some("create"), Some("delete"), None]);
+        // `results`, and nothing else: the lexicon declares no `commit`, and
+        // the type no longer carries one to write by accident.
         roundtrip(
             &ApplyWritesOutput {
-                commit: Some(CommitMeta {
-                    rev: "3jzfcijpj2z2c".to_string(),
-                    hash: "ab12".to_string(),
-                }),
                 results: Some(vec![
                     ApplyWritesResult::Create(CreateResult {
                         uri: "u1".to_string(),
@@ -1495,19 +1440,7 @@ mod tests {
                     ApplyWritesResult::Delete(DeleteResult {}),
                 ]),
             },
-            r#"{"commit":{"rev":"3jzfcijpj2z2c","hash":"ab12"},"results":[{"$type":"com.atproto.space.applyWrites#createResult","uri":"u1","cid":"c1"},{"$type":"com.atproto.space.applyWrites#updateResult","uri":"u2","cid":"c2"},{"$type":"com.atproto.space.applyWrites#deleteResult"}]}"#,
-        );
-        // The shape a host actually answers: `results`, and nothing else. The
-        // lexicon declares no `commit`, and a strict client refuses one.
-        roundtrip(
-            &ApplyWritesOutput {
-                commit: None,
-                results: Some(vec![ApplyWritesResult::Create(CreateResult {
-                    uri: "u1".to_string(),
-                    cid: "c1".to_string(),
-                })]),
-            },
-            r#"{"results":[{"$type":"com.atproto.space.applyWrites#createResult","uri":"u1","cid":"c1"}]}"#,
+            r#"{"results":[{"$type":"com.atproto.space.applyWrites#createResult","uri":"u1","cid":"c1"},{"$type":"com.atproto.space.applyWrites#updateResult","uri":"u2","cid":"c2"},{"$type":"com.atproto.space.applyWrites#deleteResult"}]}"#,
         );
     }
 
@@ -1773,16 +1706,16 @@ mod tests {
         assert_eq!(info.space, space);
         let created: CreateSpaceOutput = serde_json::from_value(body).unwrap();
         assert_eq!(created.space, space);
-        assert_eq!(created.uri, "");
     }
 
     /// We are a beta host, so we write what the lexicon declares and nothing
     /// else: an answer carrying both `space` and the alpha `uri` reads as a
-    /// host a strict client cannot place.
+    /// host a strict client cannot place. The type no longer carries `uri` at
+    /// all, so no handler can write one by accident; serde drops it from an
+    /// alpha host's answer, which is what reading one has always relied on.
     #[test]
     fn create_space_answers_only_the_declared_space() {
         let created = CreateSpaceOutput {
-            uri: String::new(),
             space: "at:space/did:plc:auth/com.example.forum/main".to_string(),
         };
         assert_eq!(

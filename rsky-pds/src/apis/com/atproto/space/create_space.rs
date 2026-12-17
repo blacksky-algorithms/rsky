@@ -89,7 +89,6 @@ pub async fn space_create_space(
     // space fields as a host it cannot place. The beta form is the one we
     // answer.
     Ok(Json(CreateSpaceOutput {
-        uri: String::new(),
         space: space.space_ref(),
     }))
 }

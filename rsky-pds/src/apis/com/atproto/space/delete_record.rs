@@ -62,7 +62,7 @@ pub async fn space_delete_record(
         .map_err(space_error)?;
     // Idempotent, as `com.atproto.repo.deleteRecord` is.
     if record.is_none() && swap_record.is_none() {
-        return Ok(Json(DeleteRecordOutput { commit: None }));
+        return Ok(Json(DeleteRecordOutput {}));
     }
     let write = SpaceWrite::Delete {
         collection,
@@ -70,9 +70,5 @@ pub async fn space_delete_record(
         swap_cid: swap_record,
     };
     commit_space_writes(store, write_notices, &space_id, vec![write]).await?;
-    Ok(Json(DeleteRecordOutput {
-        // This method's lexicon declares an empty output object, and the
-        // reference answers `body: {}`.
-        commit: None,
-    }))
+    Ok(Json(DeleteRecordOutput {}))
 }
