@@ -9066,3 +9066,48 @@ async fn list_blobs_answers_a_space_whose_repo_is_empty() {
     assert_eq!(body["cids"], json!([]), "{body}");
     assert!(body.get("cursor").is_none(), "{body}");
 }
+
+/// A space whose repo holds no commit answers its own not-found, not the
+/// repo's.
+///
+/// The third of this family, after `list_records_answers_a_space_whose_repo_is_empty`
+/// and `list_blobs_answers_a_space_whose_repo_is_empty`. `getRecord` and
+/// `getBlob` do refuse here -- the record and the blob really are absent --
+/// but the reference refuses them by name: `RecordNotFound`
+/// (`getRecord.ts`) and `BlobNotFound` (`getBlob.ts`, which withholds the
+/// distinction between an unreferenced blob and a missing one on purpose).
+/// We answered `RepoNotFound` from a gate that ran first.
+///
+/// Found by Comail's `certify-official-v3-hosted` at its
+/// `exercise-unreferenced-blob` stage, which uploads a blob it never
+/// references and then requires the host to withhold it with 404, or 400 and
+/// the code `BlobNotFound`. `RepoNotFound` does not satisfy that, so a host
+/// that behaves correctly still fails certification on the error's name.
+#[tokio::test]
+async fn get_record_and_get_blob_name_what_is_missing_in_an_empty_space() {
+    let s = setup().await;
+    // setup() creates the space; nothing has been written into it.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=nope",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "RecordNotFound", "{body}");
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getBlob?space={}&repo={AUTHOR_DID}&cid=bafkreiabcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqr",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "BlobNotFound", "{body}");
+}
