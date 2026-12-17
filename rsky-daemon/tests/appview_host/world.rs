@@ -43,6 +43,8 @@ pub struct Services {
     pub vouched: Vec<Value>,
     pub vouching_fails: bool,
     pub vouches_nothing: bool,
+    /// What the second host says of accounts. It knows no others.
+    pub statuses: HashMap<String, Value>,
 }
 
 type Shared = (Arc<Mutex<Services>>, Arc<MockClock>);
@@ -103,6 +105,19 @@ async fn vouch(
     .into_response()
 }
 
+async fn status(
+    State((services, _)): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    match services.lock().unwrap().statuses.get(&query["did"]) {
+        Some(status) => Json(status).into_response(),
+        None => {
+            let error = json!({ "error": "RepoNotFound", "message": "no such repo" });
+            (StatusCode::BAD_REQUEST, Json(error)).into_response()
+        }
+    }
+}
+
 pub fn did_document(did: &str, pds: &str, keys: &[(&str, String)]) -> Value {
     let methods = keys.iter().map(|(id, key)| {
         json!({
@@ -155,6 +170,7 @@ impl World {
             .route("/plc/:did", get(document))
             .route(&format!("/appview/xrpc/{LIST_SPACES}"), get(list))
             .route("/app/internal/client-attestation", post(vouch))
+            .route("/second/xrpc/com.atproto.sync.getRepoStatus", get(status))
             .with_state((services.clone(), clock.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -177,6 +193,19 @@ impl World {
 
     pub fn list(&self, spaces: &[&str]) {
         self.services().pages = HashMap::from([(String::new(), page(spaces, None))]);
+    }
+
+    /// A host that also knows which accounts are deleted.
+    pub fn second_host(&self) -> String {
+        format!("{}/second", self.url)
+    }
+
+    /// The space is deleted and made anew, with nobody in it.
+    pub fn recreate_space(&self) {
+        let mut pds = self.pds.state.write().unwrap();
+        pds.writers.clear();
+        pds.repos.clear();
+        pds.space_rev = None;
     }
 
     pub fn config(&self, more: &[&str]) -> HostConfig {
@@ -241,6 +270,22 @@ impl World {
         let done = change(repo, &rev(number));
         self.pds.add_writer(did, repo.clone(), &rev(number));
         done
+    }
+
+    /// The repo of `did` is lost, and the next write to it begins another.
+    pub fn start_over(&self, did: &str) {
+        let mut repos = self.repos.lock().unwrap();
+        let repo = repos.get_mut(did).unwrap();
+        let kem_secret = repo.kem_secret.clone();
+        *repo = RepoData::new(&rev(0));
+        repo.kem_secret = kem_secret;
+    }
+
+    /// Have `did` hosted by `pds` from now on, with nothing carried over.
+    pub fn move_account(&self, did: &str, pds: &MockPds) {
+        let url = pds.url.as_str().trim_end_matches('/');
+        let documents = &mut self.services().documents;
+        documents.get_mut(did).unwrap()["service"][0]["serviceEndpoint"] = url.into();
     }
 
     pub fn post(&self, did: &str, number: usize, rkey: &str, text: &str) -> String {

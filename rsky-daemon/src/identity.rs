@@ -78,6 +78,18 @@ impl RskyIdentityResolver {
             .ok_or_else(|| DaemonError::Identity(format!("{} has no #atproto key", did.as_str())))
     }
 
+    /// The PDS of `did` as of now, whatever was resolved before.
+    pub async fn current_pds(&self, did: &Did) -> Result<Url, DaemonError> {
+        let found = self
+            .inner
+            .resolve(did.as_str().to_string(), Some(true))
+            .await
+            .map_err(|error| DaemonError::Identity(error.to_string()))?;
+        let document =
+            found.ok_or_else(|| DaemonError::Identity(format!("{} is not found", did.as_str())))?;
+        Ok(Self::extract_identity(&document)?.pds_url)
+    }
+
     pub(crate) fn extract_identity(doc: &DidDocument) -> Result<ResolvedIdentity, DaemonError> {
         let pds_full_id = format!("{}#atproto_pds", doc.id);
         let pds_str = doc

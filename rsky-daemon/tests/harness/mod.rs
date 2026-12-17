@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use url::Url;
 
 pub struct MockClock {
@@ -275,6 +275,21 @@ impl RepoData {
     }
 }
 
+/// Holds back an answer that is made until it is let go.
+#[derive(Default)]
+pub struct Gate {
+    pub reached: Notify,
+    pub opened: Notify,
+}
+
+async fn hold(state: &RwLock<MockPdsState>, repo: &str) {
+    let gate = state.read().unwrap().gates.get(repo).cloned();
+    if let Some(gate) = gate {
+        gate.reached.notify_one();
+        gate.opened.notified().await;
+    }
+}
+
 pub struct FaultConfig {
     pub reject_old_kids: HashSet<String>,
     pub tamper_mac: bool,
@@ -327,6 +342,12 @@ pub struct MockPdsState {
     pub repos: HashMap<String, RepoData>,
     pub issued_kids: Vec<String>,
     pub authorizations: Vec<AuthorizeSpaceSyncInput>,
+    /// What `getRepoStatus` says of an account, other than that it is active. A
+    /// number is an HTTP status to fail with.
+    pub account_statuses: HashMap<String, Value>,
+    pub status_requests: Vec<String>,
+    /// Answers about these repos are held back.
+    pub gates: HashMap<String, Arc<Gate>>,
     pub list_writers_cursors: Vec<Option<String>>,
     pub faults: FaultConfig,
     pub in_flight_recoveries: AtomicUsize,
@@ -357,6 +378,9 @@ impl MockPds {
             repos: HashMap::new(),
             issued_kids: Vec::new(),
             authorizations: Vec::new(),
+            account_statuses: HashMap::new(),
+            status_requests: Vec::new(),
+            gates: HashMap::new(),
             list_writers_cursors: Vec::new(),
             faults: FaultConfig::default(),
             in_flight_recoveries: AtomicUsize::new(0),
@@ -374,11 +398,15 @@ impl MockPds {
             )
             .route(
                 "/xrpc/com.atproto.space.listRepoOps",
-                get(handle_list_repo_ops),
+                get(hold_list_repo_ops),
             )
-            .route("/xrpc/com.atproto.space.getRepo", get(handle_get_repo))
+            .route("/xrpc/com.atproto.space.getRepo", get(hold_get_repo))
             .route("/xrpc/com.atproto.space.listBlobs", get(handle_list_blobs))
             .route("/xrpc/com.atproto.space.getBlob", get(handle_get_blob))
+            .route(
+                "/xrpc/com.atproto.sync.getRepoStatus",
+                get(hold_repo_status),
+            )
             .with_state(state.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -503,6 +531,34 @@ fn verify_space_auth(
     };
     verify_credential_use(&req, kid)
         .map_err(|e| xrpc_error(StatusCode::UNAUTHORIZED, "InvalidToken", &e.to_string()))
+}
+
+async fn hold_repo_status(
+    State(state): State<Arc<RwLock<MockPdsState>>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let did = format!("status of {}", query["did"]);
+    let answer = handle_get_repo_status(State(state.clone()), Query(query)).await;
+    hold(&state, &did).await;
+    answer
+}
+
+async fn handle_get_repo_status(
+    State(state): State<Arc<RwLock<MockPdsState>>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let did = &query["did"];
+    let mut state = state.write().unwrap();
+    state.status_requests.push(did.clone());
+    match state.account_statuses.get(did) {
+        Some(Value::Number(code)) => {
+            let code = StatusCode::from_u16(code.as_u64().unwrap() as u16).unwrap();
+            xrpc_error(code, "InternalServerError", "injected status error")
+        }
+        Some(Value::Null) => xrpc_error(StatusCode::BAD_REQUEST, "RepoNotFound", "no such repo"),
+        Some(status) => Json(status.clone()).into_response(),
+        None => Json(json!({ "did": did, "active": true })).into_response(),
+    }
 }
 
 async fn handle_authorize(
@@ -683,6 +739,17 @@ fn attach_commit_mac(
     Ok(())
 }
 
+async fn hold_list_repo_ops(
+    State(state): State<Arc<RwLock<MockPdsState>>>,
+    headers: HeaderMap,
+    Query(params): Query<ListRepoOpsParams>,
+) -> Response {
+    let repo = params.repo.clone();
+    let answer = handle_list_repo_ops(State(state.clone()), headers, Query(params)).await;
+    hold(&state, &repo).await;
+    answer
+}
+
 async fn handle_list_repo_ops(
     State(state): State<Arc<RwLock<MockPdsState>>>,
     headers: HeaderMap,
@@ -770,6 +837,17 @@ async fn handle_list_repo_ops(
         commit: Some(commit),
     };
     (StatusCode::OK, resp_headers, Json(body)).into_response()
+}
+
+async fn hold_get_repo(
+    State(state): State<Arc<RwLock<MockPdsState>>>,
+    headers: HeaderMap,
+    Query(params): Query<GetRepoParams>,
+) -> Response {
+    let repo = format!("all of {}", params.repo);
+    let answer = handle_get_repo(State(state.clone()), headers, Query(params)).await;
+    hold(&state, &repo).await;
+    answer
 }
 
 async fn handle_get_repo(

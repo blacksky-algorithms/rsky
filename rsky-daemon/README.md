@@ -1,0 +1,28 @@
+# rsky-daemon
+
+Syncer for AT Protocol permissioned data, as a library and a service. It pulls
+each member's permissioned repo from their PDS, verifies it, and indexes it so a
+space can be read as one whole.
+
+`rsky-daemon --help` lists every setting. Each can be given as an option or as
+an environment variable.
+
+## Stream
+
+What is held can be served as `network.bsky.jetstream.spaces.subscribeEvents`.
+
+- `DAEMON_STREAM_BIND`: address to serve it on, which must be one of a private
+  network. The database keeps the stream from the first time this is set, also
+  while it is not served.
+- `DAEMON_STREAM_SUBSCRIBER_DIDS`: DIDs that may subscribe.
+- `DAEMON_ACCOUNT_CHECK_HOURS`: how often accounts are checked.
+- `DAEMON_ACCOUNT_STATUS_HOST`: host that must also say that an account is
+  deleted before its records are.
+
+A daemon that keeps the stream also keeps what an account's move leaves behind:
+records that the new host of a writer lacks, or writers that the new host of a
+space does not list, the first time that host is read. After that, what the
+host lacks is deleted, except what was kept before. A deleted record, space or account, or a writer removed
+from the space, is deleted as always.
+
+Do not restore this database from a backup; start with an empty one.

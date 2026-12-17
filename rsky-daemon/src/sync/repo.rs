@@ -1,3 +1,4 @@
+use crate::client::account::status_at_pds;
 use crate::client::repo_host::HttpRepoHost;
 use crate::error::{DaemonError, ErrorDisposition};
 use crate::store::SpaceStore;
@@ -127,6 +128,9 @@ fn verify_and_fold_ops(
 struct WriterRetry {
     refreshed: bool,
     reauthorized: bool,
+    moved: bool,
+    /// The host the repo was last read from, if that is known.
+    read_from: Option<url::Url>,
 }
 
 impl<S: SpaceStore> SpaceSyncer<S> {
@@ -155,6 +159,62 @@ impl<S: SpaceStore> SpaceSyncer<S> {
         moved && !std::mem::replace(&mut retry.refreshed, true)
     }
 
+    /// What an error means for the writer's records, or none if the writer has
+    /// moved and the new host is to be asked. A host answers the same for a
+    /// repo that was emptied, for an account it no longer has, and when it has
+    /// lost everything. Only the first is the writer's wish, and only a host
+    /// that has the account can tell.
+    async fn why_gone(
+        &self,
+        retry: &mut WriterRetry,
+        repo: &Did,
+        asked: &url::Url,
+        err: DaemonError,
+    ) -> Option<DaemonError> {
+        if !self.config.confirms_empty || !matches!(err, DaemonError::RepoNotFound) {
+            return Some(err);
+        }
+        let (space, did) = (self.config.space.space_ref(), repo.as_str());
+        let unsure = |error: DaemonError| {
+            tracing::warn!(space, did, pds = %asked, %error, "keeping the records of a repo that its host no longer has");
+            DaemonError::Identity(format!(
+                "cannot tell whether {did} emptied its repo: {error}"
+            ))
+        };
+        let current = match self.resources.resolver.resolve(repo, true).await {
+            Ok(identity) => identity.pds_url,
+            Err(error) => return Some(unsure(error)),
+        };
+        if current != *asked {
+            if std::mem::replace(&mut retry.moved, true) {
+                return Some(unsure(err));
+            }
+            tracing::info!(space, did, pds = %current, "a writer has moved");
+            return None;
+        }
+        match status_at_pds(&self.resources.safe_http, &current, repo).await {
+            Ok(answer) if answer.active => {
+                // A repo that was not carried over is not one that was emptied.
+                if retry
+                    .read_from
+                    .as_ref()
+                    .is_some_and(|host| *host != current)
+                {
+                    tracing::warn!(space, did, pds = %current, "keeping the records of a repo that the host its account moved to does not have");
+                    return Some(DaemonError::RepoMissing);
+                }
+                tracing::info!(space, did, "a writer has emptied its repo");
+                Some(err)
+            }
+            // The state of the account decides, which is checked by itself.
+            Ok(_) | Err(DaemonError::RepoNotFound) => {
+                tracing::warn!(space, did, pds = %current, "keeping the records of a repo whose account is not active at its host");
+                Some(DaemonError::RepoDeactivated)
+            }
+            Err(error) => Some(unsure(error)),
+        }
+    }
+
     async fn resolve_writer_with_kem(
         &self,
         repo: &Did,
@@ -180,20 +240,26 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             .unwrap_or_default();
 
         let client = HttpRepoHost::new(&self.resources.safe_http);
-        let mut retry = WriterRetry::default();
-        let pages = loop {
+        let mut retry = WriterRetry {
+            read_from: existing_head.as_ref().and_then(|head| head.host.clone()),
+            ..Default::default()
+        };
+        let (host, pages) = loop {
             let cred = self.ensure_credential().await?;
             let (pds_url, kem_key) = self.resolve_writer_with_kem(repo, retry.refreshed).await?;
             match client
                 .list_repo_ops(&pds_url, &self.config.space, repo, &kem_key, &cred, since)
                 .await
             {
-                Ok(p) => break p,
+                Ok(p) => break (pds_url, p),
                 Err(err) if self.retry_writer(&mut retry, &cred, &err).await => {}
                 Err(err) if err.disposition() == ErrorDisposition::RecoverFullRepo => {
                     return self.recover_repo_inner(repo).await;
                 }
                 Err(err) => {
+                    let Some(err) = self.why_gone(&mut retry, repo, &pds_url, err).await else {
+                        continue;
+                    };
                     self.resources.metrics.record_error(err.disposition());
                     return Err(err);
                 }
@@ -223,6 +289,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             data: pages.final_data,
             lthash_state: new_lthash.state_bytes(),
             status: WriterStatus::Active,
+            host: Some(host),
         };
         self.store.commit_repo_delta(repo, &delta, &new_head).await
     }
@@ -238,17 +305,23 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             .map_err(|_| DaemonError::Store("recovery limiter closed".into()))?;
         let client = HttpRepoHost::new(&self.resources.safe_http);
 
-        let mut retry = WriterRetry::default();
-        let validated = loop {
+        let mut retry = WriterRetry {
+            read_from: (self.store.repo_head(repo).await?).and_then(|head| head.host),
+            ..Default::default()
+        };
+        let (host, validated) = loop {
             let cred = self.ensure_credential().await?;
             let (pds_url, kem_key) = self.resolve_writer_with_kem(repo, retry.refreshed).await?;
             match client
                 .get_repo(&pds_url, &self.config.space, repo, &kem_key, &cred)
                 .await
             {
-                Ok(v) => break v,
+                Ok(v) => break (pds_url, v),
                 Err(err) if self.retry_writer(&mut retry, &cred, &err).await => {}
                 Err(err) => {
+                    let Some(err) = self.why_gone(&mut retry, repo, &pds_url, err).await else {
+                        continue;
+                    };
                     self.resources.metrics.record_recovery(false);
                     self.resources.metrics.record_error(err.disposition());
                     return Err(err);
@@ -276,6 +349,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             data: validated.data,
             lthash_state: validated.lthash_state,
             status: WriterStatus::Active,
+            host: Some(host),
         };
         self.store
             .replace_repo_snapshot(repo, &snapshot, &new_head)

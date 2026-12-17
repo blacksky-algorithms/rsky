@@ -1,6 +1,6 @@
 [package]
 name = "rsky-daemon"
-version = "1.1.0"
+version = "1.2.0"
 authors = ["Rudy Fraser <him@rudyfraser.com>"]
 description = "Syncer of AT Protocol permissioned spaces, as a library and a service"
 edition = "2021"
@@ -47,7 +47,7 @@ tracing = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 
 rusqlite = { workspace = true, optional = true }
-axum = { version = "0.7", optional = true }
+axum = { version = "0.7", features = ["ws"], optional = true }
 clap = { version = "4", features = ["derive", "env"], optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optional = true }
 secp256k1 = { workspace = true, optional = true }
@@ -57,5 +57,7 @@ prometheus = { version = "0.13", optional = true }
 rsky-daemon = { path = ".", default-features = false, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 wiremock = "=0.6.3"
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
 tower = { version = "0.4", features = ["util"] }
 tempfile = "3"

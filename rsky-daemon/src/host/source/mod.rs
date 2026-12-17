@@ -88,7 +88,7 @@ fn base(url: &str) -> String {
     url.trim_end_matches('/').to_string()
 }
 
-fn failed(error: reqwest::Error) -> DaemonError {
+pub(crate) fn failed(error: reqwest::Error) -> DaemonError {
     DaemonError::UpstreamHttp {
         status: error.status().map_or(0, |status| status.as_u16()),
         error: "RequestFailed".into(),

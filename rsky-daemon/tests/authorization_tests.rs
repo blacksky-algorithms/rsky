@@ -249,6 +249,7 @@ async fn a_store_keeps_the_newer_of_two_heads() {
             data: LtHash::new().hash(),
             lthash_state: LtHash::new().state_bytes(),
             status,
+            host: None,
         };
         let delta = |rev: &str| VerifiedRepoDelta {
             ops: vec![],

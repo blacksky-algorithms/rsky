@@ -23,6 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     tracing::info!(bind = %config.bind, "listening");
+    let stream_bind = config.stream_bind;
     let host = Host::open(config, Arc::new(SystemClock)).await?;
 
     let stop = CancellationToken::new();
@@ -39,10 +40,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (host, stop) = (host.clone(), stop.clone());
         tokio::spawn(async move { host.run(stop).await })
     };
+    let streaming = match stream_bind {
+        Some(bind) => {
+            let listener = tokio::net::TcpListener::bind(bind).await?;
+            tracing::info!(%bind, "serving the stream");
+            Some(tokio::spawn(
+                host.clone().serve_stream(listener, stop.clone()),
+            ))
+        }
+        None => None,
+    };
     axum::serve(listener, host.router())
         .with_graceful_shutdown(stop.clone().cancelled_owned())
         .await?;
     stop.cancel();
     running.await?;
+    if let Some(streaming) = streaming {
+        streaming.await??;
+    }
     Ok(())
 }

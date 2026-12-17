@@ -130,6 +130,26 @@ pub struct HostConfig {
     #[arg(long, env = "DAEMON_COLD_SWEEP_HOURS", default_value_t = 6, value_parser = clap::value_parser!(i64).range(1..))]
     pub cold_sweep_hours: i64,
 
+    /// Address to serve the stream of what is held on, which must be one of a
+    /// private network. The stream is kept from the first time this is set,
+    /// also while it is not.
+    #[arg(long, env = "DAEMON_STREAM_BIND")]
+    pub stream_bind: Option<SocketAddr>,
+
+    /// DIDs that may subscribe to the stream.
+    #[arg(long, env = "DAEMON_STREAM_SUBSCRIBER_DIDS", value_delimiter = ',')]
+    pub stream_subscribers: Vec<String>,
+
+    /// How often to ask whether an author's account still exists, for the
+    /// stream.
+    #[arg(long, env = "DAEMON_ACCOUNT_CHECK_HOURS", default_value_t = 24)]
+    pub account_check_hours: i64,
+
+    /// Host that must also say that an account is deleted before its records
+    /// are. Without one, the records of such accounts are kept.
+    #[arg(long, env = "DAEMON_ACCOUNT_STATUS_HOST")]
+    pub account_status_host: Option<Url>,
+
     /// How long a space may be missing from the list before its copy is
     /// deleted. An appview source keeps it.
     #[arg(long, env = "DAEMON_ABSENT_GRACE_SECS", default_value_t = 259_200)]
@@ -185,6 +205,7 @@ mod tests {
         assert_eq!(config.space_source, SourceKind::Community);
         assert_eq!(config.space_type, "community.blacksky.feed");
         assert!(!config.permissive_network);
+        assert!(config.stream_bind.is_none() && config.stream_subscribers.is_empty());
         let mut arguments = vec!["rsky-daemon", "--service-did", "did:web:daemon.test"];
         arguments.extend(["--signing-key", "00", "--space-source", "appview"]);
         let config = HostConfig::parse_from(&arguments);

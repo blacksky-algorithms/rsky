@@ -11,6 +11,7 @@ use crate::metrics::SyncMetrics;
 use crate::store::SpaceStore;
 use crate::types::{Did, NotifyConfig, SpaceCredential, SpaceSyncerConfig, Tid};
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use lexicon_cid::Cid;
 use rsky_identity::safe_fetch::SafeClient;
 use rsky_lexicon::com::atproto::space::{
@@ -77,6 +78,7 @@ pub struct SpaceSyncer<S: SpaceStore> {
     pub(crate) credential: Mutex<Option<SpaceCredential>>,
     auth_lock: Mutex<()>,
     registered: AtomicBool,
+    pub(crate) listed_all_at: Mutex<Option<DateTime<Utc>>>,
     deleted: CancellationToken,
 }
 
@@ -95,6 +97,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             credential: Mutex::new(None),
             auth_lock: Mutex::new(()),
             registered: AtomicBool::new(false),
+            listed_all_at: Mutex::new(None),
             deleted: CancellationToken::new(),
         }
     }

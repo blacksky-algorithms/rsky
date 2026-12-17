@@ -96,6 +96,18 @@ struct Claims {
     exp: i64,
 }
 
+fn claims(token: &str) -> Option<Claims> {
+    let claims = token.split('.').nth(1)?;
+    let claims = URL_SAFE_NO_PAD.decode(claims).ok()?;
+    serde_json::from_slice(&claims).ok()
+}
+
+/// Who `token` says has made it, which its signature is yet to prove.
+#[must_use]
+pub fn claimed_issuer(token: &str) -> Option<String> {
+    claims(token).map(|claims| claims.iss)
+}
+
 /// Whether `token` is `issuer`'s to call `method` of `audience`, signed with
 /// the key `did_key`.
 #[must_use]
@@ -108,11 +120,7 @@ pub fn is_valid_token(
     let Some((signed, signature)) = token.rsplit_once('.') else {
         return false;
     };
-    let claims = signed
-        .split_once('.')
-        .and_then(|(_, claims)| URL_SAFE_NO_PAD.decode(claims).ok())
-        .and_then(|claims| serde_json::from_slice::<Claims>(&claims).ok());
-    let (Some(claims), Ok(signature)) = (claims, URL_SAFE_NO_PAD.decode(signature)) else {
+    let (Some(claims), Ok(signature)) = (claims(signed), URL_SAFE_NO_PAD.decode(signature)) else {
         return false;
     };
     claims.iss == issuer

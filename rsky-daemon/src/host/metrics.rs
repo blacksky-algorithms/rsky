@@ -16,6 +16,8 @@ pub struct HostMetrics {
     sent: IntCounterVec,
     pub(crate) spaces: IntGaugeVec,
     pub(crate) outbox: IntGaugeVec,
+    streamed: IntCounterVec,
+    pub(crate) stream: IntGaugeVec,
 }
 
 impl Default for HostMetrics {
@@ -73,6 +75,12 @@ impl Default for HostMetrics {
                 "Records a destination is yet to be told of",
                 &["destination", "reason"],
             ),
+            streamed: counters(
+                "daemon_stream_messages_total",
+                "Messages sent to subscribers",
+                &[],
+            ),
+            stream: gauges("daemon_stream", "State of the stream", &["value"]),
             registry,
         }
     }
@@ -101,6 +109,10 @@ impl HostMetrics {
         self.sent
             .with_label_values(&[projector.name(), result(succeeded)])
             .inc_by(ops as u64);
+    }
+
+    pub(crate) fn streamed(&self, messages: u64) {
+        self.streamed.with_label_values(&[]).inc_by(messages);
     }
 
     pub(crate) fn render(&self) -> String {

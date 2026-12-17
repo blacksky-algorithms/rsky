@@ -295,6 +295,24 @@ pub enum WriterStatus {
     Takendown,
     Deactivated,
     Suspended,
+    /// Its account moved to a host that has no repo of it. What was read
+    /// before is kept.
+    Missing,
+    /// The space moved to a host that does not list it. What was read before
+    /// is kept.
+    Unlisted,
+}
+
+impl WriterStatus {
+    /// What a writer is while `err` keeps its repo from being read.
+    pub(crate) const fn of(err: &DaemonError) -> Self {
+        match err {
+            DaemonError::RepoTakendown => Self::Takendown,
+            DaemonError::RepoDeactivated => Self::Deactivated,
+            DaemonError::RepoMissing => Self::Missing,
+            _ => Self::Suspended,
+        }
+    }
 }
 
 /// Persisted synchronization head for one writer repo in a space.
@@ -305,6 +323,8 @@ pub struct RepoHead {
     pub data: [u8; 32],
     pub lthash_state: [u8; 2048],
     pub status: WriterStatus,
+    /// The host it was last read from, in a store that keeps that.
+    pub host: Option<Url>,
 }
 
 /// Persisted space-level metadata.
@@ -314,6 +334,8 @@ pub struct SpaceMeta {
     pub space_rev: Option<Tid>,
     pub last_synced_at: Option<DateTime<Utc>>,
     pub authority_pds: Option<Url>,
+    /// The host all writers were last listed from, in a store that keeps that.
+    pub listed_pds: Option<Url>,
 }
 
 /// Push notification registration config passed to `authorizeSpaceSync`.
@@ -343,6 +365,14 @@ pub struct SpaceSyncerConfig {
     pub space: SpaceId,
     pub notify: Option<NotifyConfig>,
     pub clock: Arc<dyn Clock>,
+    /// How old the last listing of every writer may be, the first sweep being
+    /// one. A space made anew does not say who wrote to the one before it.
+    /// Unset, all are listed only after three days without a sweep.
+    pub relist_after: Option<chrono::Duration>,
+    /// Whether the host of a writer without a repo must also say that it has
+    /// the account, before the repo is taken to be emptied, and whether what
+    /// is missing at a host that was not read from before is kept.
+    pub confirms_empty: bool,
 }
 
 impl SpaceSyncerConfig {
@@ -351,6 +381,8 @@ impl SpaceSyncerConfig {
             space,
             notify: None,
             clock: Arc::new(SystemClock),
+            relist_after: None,
+            confirms_empty: false,
         }
     }
 }

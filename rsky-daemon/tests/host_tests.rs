@@ -1361,32 +1361,43 @@ async fn until(mut is_so: impl FnMut() -> bool) {
 
 #[tokio::test]
 async fn the_program_serves_until_it_is_told_to_stop() {
-    let port = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let mut program = std::process::Command::new(env!("CARGO_BIN_EXE_rsky-daemon"))
-        .env("DAEMON_SERVICE_IDENTITY", DAEMON)
-        .env("DAEMON_SERVICE_SIGNING_KEY_HEX", KEY)
-        .env("DAEMON_DB_PATH", dir.path().join("daemon.sqlite"))
-        .env("DAEMON_NOTIFY_BIND", format!("127.0.0.1:{port}"))
-        .env("DAEMON_SPACE_HOST_URL", "https://retired.test")
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let url = format!("http://127.0.0.1:{port}/_health");
-    let serving = async {
-        while !matches!(reqwest::get(&url).await, Ok(answer) if answer.status() == 200) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+    for serves_stream in [false, true] {
+        let [port, stream_port] = [(); 2].map(|()| {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut program = std::process::Command::new(env!("CARGO_BIN_EXE_rsky-daemon"));
+        program
+            .env("DAEMON_SERVICE_IDENTITY", DAEMON)
+            .env("DAEMON_SERVICE_SIGNING_KEY_HEX", KEY)
+            .env("DAEMON_DB_PATH", dir.path().join("daemon.sqlite"))
+            .env("DAEMON_NOTIFY_BIND", format!("127.0.0.1:{port}"))
+            .env("DAEMON_SPACE_HOST_URL", "https://retired.test")
+            .stdout(std::process::Stdio::null());
+        let mut urls = vec![(format!("http://127.0.0.1:{port}/_health"), 200)];
+        if serves_stream {
+            program
+                .env("DAEMON_STREAM_BIND", format!("127.0.0.1:{stream_port}"))
+                .env("DAEMON_STREAM_SUBSCRIBER_DIDS", "did:web:indexer.test");
+            let status = "xrpc/network.bsky.jetstream.spaces.getStatus";
+            urls.push((format!("http://127.0.0.1:{stream_port}/{status}"), 401));
         }
-    };
-    tokio::time::timeout(Duration::from_secs(20), serving)
-        .await
-        .unwrap();
-    let told = std::process::Command::new("kill")
-        .args(["-TERM", &program.id().to_string()])
-        .status();
-    assert!(told.unwrap().success());
-    assert!(program.wait().unwrap().success());
+        let mut program = program.spawn().unwrap();
+        let serving = async {
+            for (url, status) in urls {
+                while !matches!(reqwest::get(&url).await, Ok(answer) if answer.status() == status) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), serving)
+            .await
+            .unwrap();
+        let told = std::process::Command::new("kill")
+            .args(["-TERM", &program.id().to_string()])
+            .status();
+        assert!(told.unwrap().success());
+        assert!(program.wait().unwrap().success());
+    }
 }
