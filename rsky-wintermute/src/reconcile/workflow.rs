@@ -93,67 +93,92 @@ pub struct CarContents {
     pub records: HashMap<String, (String, serde_json::Value)>,
 }
 
-/// Reads and verifies an export: the root loads as a repository signed for
-/// `did`, and every record is listed from the merkle search tree.
-pub async fn car_contents(car_bytes: &[u8], did: &str) -> Result<CarContents, WintermuteError> {
-    use rsky_repo::parse::get_and_parse_record;
+/// A verified repository export, whose records are decoded on demand.
+pub struct Export {
+    pub root: Cid,
+    pub rev: String,
+    pub entries: Vec<rsky_repo::mst::Leaf>,
+    blocks: rsky_repo::block_map::BlockMap,
+}
 
-    let mut reader = iroh_car::CarReader::new(Cursor::new(car_bytes.to_vec()))
-        .await
-        .map_err(|e| WintermuteError::Repo(format!("car read failed: {e}")))?;
-    let root = *reader
-        .header()
-        .roots()
-        .first()
-        .ok_or_else(|| WintermuteError::Repo("no root cid".into()))?;
-    let mut blocks = rsky_repo::block_map::BlockMap::new();
-    while let Some((cid, data)) = reader
-        .next_block()
-        .await
-        .map_err(|e| WintermuteError::Repo(format!("read block failed: {e}")))?
-    {
-        blocks.set(cid, data);
-    }
-    let blockstore = MemoryBlockstore::new(Some(blocks))
-        .await
-        .map_err(|e| WintermuteError::Repo(format!("blockstore failed: {e}")))?;
-    let storage = Arc::new(tokio::sync::RwLock::new(blockstore));
-    let mut repo = ReadableRepo::load(storage.clone(), root)
-        .await
-        .map_err(|e| WintermuteError::Repo(format!("repo load failed: {e}")))?;
-    if repo.did() != did {
-        return Err(WintermuteError::Repo(format!(
-            "did mismatch: expected {did}, got {}",
-            repo.did()
-        )));
-    }
-    let leaves = repo
-        .data
-        .list(None, None, None)
-        .await
-        .map_err(|e| WintermuteError::Repo(format!("list failed: {e}")))?;
-    let blocks = {
-        let guard = storage.read().await;
-        guard
-            .get_blocks(leaves.iter().map(|entry| entry.value).collect())
+impl Export {
+    /// Reads and verifies an export: the root loads as a repository signed
+    /// for `did`, and every record is listed from the merkle search tree.
+    pub async fn open(car_bytes: &[u8], did: &str) -> Result<Self, WintermuteError> {
+        let mut reader = iroh_car::CarReader::new(Cursor::new(car_bytes))
             .await
-            .map_err(|e| WintermuteError::Repo(format!("get blocks failed: {e}")))?
-    };
-    let mut records = HashMap::with_capacity(leaves.len());
-    for entry in &leaves {
-        let parsed = get_and_parse_record(&blocks.blocks, entry.value)
-            .map_err(|e| WintermuteError::Repo(format!("record {} unreadable: {e}", entry.key)))?;
+            .map_err(|e| WintermuteError::Repo(format!("car read failed: {e}")))?;
+        let root = *reader
+            .header()
+            .roots()
+            .first()
+            .ok_or_else(|| WintermuteError::Repo("no root cid".into()))?;
+        let mut blocks = rsky_repo::block_map::BlockMap::new();
+        while let Some((cid, data)) = reader
+            .next_block()
+            .await
+            .map_err(|e| WintermuteError::Repo(format!("read block failed: {e}")))?
+        {
+            blocks.set(cid, data);
+        }
+        let blockstore = MemoryBlockstore::new(Some(blocks))
+            .await
+            .map_err(|e| WintermuteError::Repo(format!("blockstore failed: {e}")))?;
+        let storage = Arc::new(tokio::sync::RwLock::new(blockstore));
+        let mut repo = ReadableRepo::load(storage.clone(), root)
+            .await
+            .map_err(|e| WintermuteError::Repo(format!("repo load failed: {e}")))?;
+        if repo.did() != did {
+            return Err(WintermuteError::Repo(format!(
+                "did mismatch: expected {did}, got {}",
+                repo.did()
+            )));
+        }
+        let entries = repo
+            .data
+            .list(None, None, None)
+            .await
+            .map_err(|e| WintermuteError::Repo(format!("list failed: {e}")))?;
+        let blocks = {
+            let guard = storage.read().await;
+            guard
+                .get_blocks(entries.iter().map(|entry| entry.value).collect())
+                .await
+                .map_err(|e| WintermuteError::Repo(format!("get blocks failed: {e}")))?
+                .blocks
+        };
+        Ok(Self {
+            root,
+            rev: repo.commit.rev.clone(),
+            entries,
+            blocks,
+        })
+    }
+
+    /// The JSON of the record stored as `cid`.
+    pub fn record(&self, cid: Cid) -> Result<serde_json::Value, WintermuteError> {
+        let parsed = rsky_repo::parse::get_and_parse_record(&self.blocks, cid)
+            .map_err(|e| WintermuteError::Repo(format!("record {cid} unreadable: {e}")))?;
         let json = serde_json::to_value(&parsed.record)
             .map_err(|e| WintermuteError::Serialization(format!("json failed: {e}")))?;
-        let json = crate::backfiller::convert_record_to_ipld(&json);
+        Ok(crate::backfiller::convert_record_to_ipld(&json))
+    }
+}
+
+/// Every record of an export; one that cannot be read fails it.
+pub async fn car_contents(car_bytes: &[u8], did: &str) -> Result<CarContents, WintermuteError> {
+    let export = Export::open(car_bytes, did).await?;
+    let mut records = HashMap::with_capacity(export.entries.len());
+    for entry in &export.entries {
+        let json = export.record(entry.value)?;
         records.insert(
             path_uri(did, &entry.key).to_string(),
             (entry.value.to_string(), json),
         );
     }
     Ok(CarContents {
-        root,
-        rev: repo.commit.rev.clone(),
+        root: export.root,
+        rev: export.rev,
         records,
     })
 }

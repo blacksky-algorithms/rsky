@@ -98,7 +98,7 @@ fn note(rkey: &str, text: &str) -> RecordCreateOrUpdateOp {
 }
 
 /// A repository built through the real commit path, exported as a CAR.
-struct TestRepo {
+pub(super) struct TestRepo {
     did: String,
     keypair: Keypair,
     repo: Repo,
@@ -106,7 +106,7 @@ struct TestRepo {
 }
 
 impl TestRepo {
-    async fn create(did: &str, notes: &[(&str, &str)]) -> Self {
+    pub(super) async fn create(did: &str, notes: &[(&str, &str)]) -> Self {
         let keypair = keypair();
         let storage = Arc::new(tokio::sync::RwLock::new(
             MemoryBlockstore::new(None).await.unwrap(),
@@ -124,7 +124,7 @@ impl TestRepo {
         }
     }
 
-    async fn write(&mut self, ops: Vec<RecordWriteOp>) {
+    pub(super) async fn write(&mut self, ops: Vec<RecordWriteOp>) {
         let mut repo = Repo::load(self.storage.clone(), Some(self.repo.cid))
             .await
             .unwrap();
@@ -134,7 +134,7 @@ impl TestRepo {
             .unwrap();
     }
 
-    fn rev(&self) -> String {
+    pub(super) fn rev(&self) -> String {
         self.repo.commit.rev.clone()
     }
 
@@ -142,7 +142,7 @@ impl TestRepo {
         self.repo.cid.to_string()
     }
 
-    async fn car(&self) -> Vec<u8> {
+    pub(super) async fn car(&self) -> Vec<u8> {
         let blocks: BlockMap = self.storage.read().await.blocks.read().await.clone();
         rsky_repo::car::blocks_to_car_file(Some(&self.repo.cid), blocks)
             .await

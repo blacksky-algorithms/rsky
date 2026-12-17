@@ -8,8 +8,10 @@
 //! admitted only above the actor's persisted boundary and only from the
 //! actor's current acquisition generation.
 
+pub mod direct;
 pub mod frontier;
 pub mod prune;
+pub mod refresh;
 pub mod workflow;
 
 use crate::types::WintermuteError;
@@ -55,6 +57,19 @@ CREATE TABLE IF NOT EXISTS wintermute.reconcile_journal (
     obligation text,
     report jsonb,
     updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS wintermute.graph_revision (
+    uri text PRIMARY KEY,
+    rev text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS wintermute.graph_export (
+    did text PRIMARY KEY,
+    rev text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS wintermute.audience_refresh (
+    did text PRIMARY KEY,
+    author boolean NOT NULL,
+    next_at timestamptz NOT NULL
 );
 COMMIT;";
 
@@ -344,5 +359,7 @@ pub async fn current_generations(
         .collect())
 }
 
+#[cfg(test)]
+mod refresh_tests;
 #[cfg(test)]
 mod tests;

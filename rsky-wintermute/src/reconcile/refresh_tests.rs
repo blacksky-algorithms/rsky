@@ -1,0 +1,376 @@
+//! Direct indexing and the audience refresh against a live Postgres
+//! (`DATABASE_URL`), with the PLC directory and the host mocked.
+
+use super::direct::{Options, Report, index_export, index_repo, recount_profile};
+use super::prune::Pruned;
+use super::refresh::{Due, due, refresh_due, run};
+use super::tests::TestRepo;
+use crate::SHUTDOWN;
+use deadpool_postgres::Pool;
+use mockito::{Matcher, ServerGuard};
+use rsky_identity::safe_fetch::{NetworkPolicy, SafeClient};
+use rsky_repo::types::{RecordCreateOrUpdateOp, RecordWriteOp, WriteOpAction};
+use serde_json::json;
+use serial_test::serial;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+const FOLLOW: &str = "app.bsky.graph.follow";
+const LONG_AGO: &str = "2020-01-01T00:00:00.000Z";
+
+/// A pool that finds tables of `schema` ahead of the shared ones.
+async fn pool(schema: &str) -> Pool {
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgresql://postgres:postgres@localhost:5432/bsky_test".to_owned());
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{separator}options=-csearch_path%3D{schema},public");
+    let pool = crate::config::create_pg_pool(&url, crate::config::pg_pool_config(2)).unwrap();
+    pool.get()
+        .await
+        .unwrap()
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};"
+        ))
+        .await
+        .unwrap();
+    pool
+}
+
+async fn execute(pool: &Pool, sql: &str) {
+    pool.get().await.unwrap().batch_execute(sql).await.unwrap();
+}
+
+async fn register_spaces(pool: &Pool, spaces: &[(&str, bool)]) {
+    execute(
+        pool,
+        "CREATE TABLE IF NOT EXISTS audience_space (did varchar, active boolean)",
+    )
+    .await;
+    for (did, active) in spaces {
+        pool.get()
+            .await
+            .unwrap()
+            .execute("INSERT INTO audience_space VALUES ($1, $2)", &[did, active])
+            .await
+            .unwrap();
+    }
+}
+
+async fn forget(pool: &Pool, did: &str) {
+    for (table, column) in [
+        ("follow", "creator"),
+        ("list_block", "creator"),
+        ("record", "did"),
+        ("profile_agg", "did"),
+        ("wintermute.graph_revision", "uri"),
+        ("wintermute.graph_export", "did"),
+        ("wintermute.did_progress", "did"),
+        ("wintermute.audience_refresh", "did"),
+    ] {
+        pool.get()
+            .await
+            .unwrap()
+            .execute(
+                &format!("DELETE FROM {table} WHERE strpos({column}, $1) > 0"),
+                &[&did],
+            )
+            .await
+            .unwrap();
+    }
+}
+
+fn follow(rkey: &str, subject: &str) -> RecordCreateOrUpdateOp {
+    RecordCreateOrUpdateOp {
+        action: WriteOpAction::Create,
+        collection: FOLLOW.to_owned(),
+        rkey: rkey.to_owned(),
+        record: serde_json::from_value(json!({
+            "$type": FOLLOW,
+            "subject": subject,
+            "createdAt": LONG_AGO,
+        }))
+        .unwrap(),
+    }
+}
+
+/// A follow indexed long before the repository was exported.
+async fn index_old_follow(pool: &Pool, did: &str, rkey: &str, subject: &str) {
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO follow (uri, cid, creator, \"subjectDid\", \"createdAt\", \"indexedAt\") \
+             VALUES ($1, 'old', $2, $3, $4, $4)",
+            &[
+                &format!("at://{did}/{FOLLOW}/{rkey}"),
+                &did,
+                &subject,
+                &LONG_AGO,
+            ],
+        )
+        .await
+        .unwrap();
+}
+
+async fn followed(pool: &Pool, did: &str) -> Vec<String> {
+    pool.get()
+        .await
+        .unwrap()
+        .query(
+            "SELECT \"subjectDid\" FROM follow WHERE creator = $1 ORDER BY 1",
+            &[&did],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+async fn serve(server: &mut ServerGuard, did: &str, status: usize, car: Vec<u8>) {
+    let id = did.replace(':', "(%3A|:)");
+    server
+        .mock("GET", Matcher::Regex(format!("^/{id}$")))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({
+                "@context": ["https://www.w3.org/ns/did/v1"],
+                "id": did,
+                "service": [{
+                    "id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": server.url(),
+                }],
+            })
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    server
+        .mock("GET", "/xrpc/com.atproto.sync.getRepo")
+        .match_query(Matcher::UrlEncoded("did".into(), did.into()))
+        .with_status(status)
+        .with_body(car)
+        .create_async()
+        .await;
+}
+
+fn http() -> SafeClient {
+    SafeClient::new(NetworkPolicy::PERMISSIVE, Duration::from_secs(10)).unwrap()
+}
+
+/// Hours until each actor is next due.
+async fn scheduled(pool: &Pool, did: &str) -> Option<(bool, f64)> {
+    pool.get()
+        .await
+        .unwrap()
+        .query_opt(
+            "SELECT author, (extract(epoch FROM next_at - now()) / 3600)::float8 \
+             FROM wintermute.audience_refresh WHERE did = $1",
+            &[&did],
+        )
+        .await
+        .unwrap()
+        .map(|row| (row.get(0), row.get(1)))
+}
+
+#[tokio::test]
+async fn an_export_repairs_changed_missing_and_stale_rows() {
+    let pool = pool("direct_test").await;
+    let did = "did:plc:wintermute-direct";
+    forget(&pool, did).await;
+    let mut repo = TestRepo::create(did, &[("aaa", "not indexed")]).await;
+    repo.write(vec![
+        RecordWriteOp::Create(follow("kept", "did:plc:kept")),
+        RecordWriteOp::Create(follow("edited", "did:plc:new")),
+    ])
+    .await;
+    let car = repo.car().await;
+    let both = Options {
+        prune: true,
+        missing_only: true,
+    };
+    let index = async |options, cutoff| {
+        index_export(&pool, did, &car, None, cutoff, options)
+            .await
+            .unwrap()
+    };
+    let cutoff = "2026-01-01T00:00:00.000Z";
+
+    let first = index(Options::default(), cutoff).await;
+    let expected = Report {
+        records: 3,
+        indexed: 2,
+        skipped: 1,
+        ..Report::default()
+    };
+    assert_eq!(first, expected);
+
+    execute(
+        &pool,
+        &format!(
+            "UPDATE follow SET cid = 'old', \"subjectDid\" = 'did:plc:old' \
+             WHERE uri = 'at://{did}/{FOLLOW}/edited'"
+        ),
+    )
+    .await;
+    index_old_follow(&pool, did, "gone", "did:plc:gone").await;
+    let repaired = index(both, cutoff).await;
+    let expected = Report {
+        records: 3,
+        indexed: 1,
+        unchanged: 1,
+        skipped: 1,
+        pruned: Some(Pruned {
+            absent: 1,
+            remaining: 0,
+        }),
+        ..Report::default()
+    };
+    assert_eq!(repaired, expected);
+    assert_eq!(followed(&pool, did).await, ["did:plc:kept", "did:plc:new"]);
+
+    execute(
+        &pool,
+        &format!("UPDATE wintermute.did_progress SET max_rev = 'zzz' WHERE did = '{did}'"),
+    )
+    .await;
+    index_old_follow(&pool, did, "newer", "did:plc:newer").await;
+    let behind = index(both, cutoff).await;
+    assert!(behind.behind && behind.pruned.is_none());
+    assert_eq!(followed(&pool, did).await.len(), 3);
+
+    recount_profile(&pool, did).await.unwrap();
+    let counts = pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT \"postsCount\", \"followsCount\", \"followersCount\" \
+             FROM profile_agg WHERE did = $1",
+            &[&did],
+        )
+        .await
+        .unwrap();
+    let counts: [i64; 3] = [counts.get(0), counts.get(1), counts.get(2)];
+    assert_eq!(counts, [0, 3, 0]);
+
+    let wrong = index_export(&pool, "did:plc:other", &car, None, cutoff, both).await;
+    assert!(wrong.unwrap_err().to_string().contains("did mismatch"));
+}
+
+#[tokio::test]
+async fn a_fenced_actor_is_reported_as_failed() {
+    let pool = pool("direct_fenced_test").await;
+    let did = "did:plc:wintermute-direct-fenced";
+    forget(&pool, did).await;
+    let mut repo = TestRepo::create(did, &[]).await;
+    repo.write(vec![RecordWriteOp::Create(follow("a", "did:plc:a"))])
+        .await;
+    let fence = format!(
+        "INSERT INTO wintermute.reconcile_fence (did, workflow_id) VALUES ('{did}', 'w') \
+         ON CONFLICT DO NOTHING"
+    );
+    execute(&pool, &fence).await;
+    let car = repo.car().await;
+    let report = index_export(&pool, did, &car, None, LONG_AGO, Options::default()).await;
+    execute(
+        &pool,
+        &format!("DELETE FROM wintermute.reconcile_fence WHERE did = '{did}'"),
+    )
+    .await;
+    assert_eq!(report.unwrap().failed, 1);
+}
+
+#[tokio::test]
+async fn without_the_table_there_is_nothing_to_refresh() {
+    let pool = pool("refresh_absent_test").await;
+    assert_eq!(due(&pool).await.unwrap(), []);
+    assert_eq!(refresh_due(&pool, &http()).await.unwrap(), 0);
+}
+
+#[tokio::test]
+#[serial]
+async fn authors_and_owners_of_blocked_lists_are_refreshed_once_a_day() {
+    let pool = pool("refresh_test").await;
+    let author = "did:plc:wintermute-refresh-author";
+    let owner = "did:plc:wintermute-refresh-owner";
+    let former = "did:plc:wintermute-refresh-former";
+    for did in [author, owner, former] {
+        forget(&pool, did).await;
+    }
+    register_spaces(&pool, &[(author, true), (former, false)]).await;
+    for (rkey, list) in [
+        ("a", format!("at://{owner}/app.bsky.graph.list/l")),
+        ("b", "junk".into()),
+    ] {
+        pool.get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO list_block (uri, cid, creator, \"subjectUri\", \"createdAt\", \"indexedAt\") \
+                 VALUES ($1, 'c', $2, $3, $4, '9999')",
+                &[&format!("at://{author}/app.bsky.graph.listblock/{rkey}"), &author, &list, &LONG_AGO],
+            )
+            .await
+            .unwrap();
+    }
+    index_old_follow(&pool, author, "gone", "did:plc:gone").await;
+    let mut repo = TestRepo::create(author, &[]).await;
+    repo.write(vec![RecordWriteOp::Create(follow("a", "did:plc:a"))])
+        .await;
+
+    let entry = |did: &str, author| Due {
+        did: did.to_owned(),
+        author,
+    };
+    let everyone = [entry(author, true), entry(owner, false)];
+    assert_eq!(due(&pool).await.unwrap(), everyone);
+
+    let mut server = mockito::Server::new_async().await;
+    serve(&mut server, author, 200, repo.car().await).await;
+    serve(&mut server, owner, 500, Vec::new()).await;
+    // SAFETY: serial test; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("PLC_URL", server.url()) };
+    let refreshed = refresh_due(&pool, &http()).await;
+    let refused = SafeClient::new(NetworkPolicy::PUBLIC, Duration::from_secs(1)).unwrap();
+    let refused = index_repo(&pool, &refused, author, Options::default()).await;
+    unsafe { std::env::remove_var("PLC_URL") };
+
+    assert_eq!(refreshed.unwrap(), 2);
+    assert!(refused.unwrap_err().to_string().contains("export of"));
+    assert_eq!(followed(&pool, author).await, ["did:plc:a"]);
+    let (is_author, hours) = scheduled(&pool, author).await.unwrap();
+    assert!(is_author && (23.0..=24.0).contains(&hours), "{hours}");
+    let (is_author, hours) = scheduled(&pool, owner).await.unwrap();
+    assert!(!is_author && (0.5..=1.0).contains(&hours), "{hours}");
+    assert_eq!(due(&pool).await.unwrap(), []);
+
+    // Registering a space does not wait for the day to pass.
+    register_spaces(&pool, &[(owner, true)]).await;
+    assert_eq!(due(&pool).await.unwrap(), [entry(owner, true)]);
+    execute(
+        &pool,
+        &format!(
+            "UPDATE wintermute.audience_refresh SET next_at = now() - interval '1 second' \
+             WHERE did = '{author}'"
+        ),
+    )
+    .await;
+    let everyone = [entry(owner, true), entry(author, true)];
+    assert_eq!(due(&pool).await.unwrap(), everyone);
+}
+
+#[tokio::test]
+#[serial(shutdown_flag)]
+async fn the_refresh_runs_until_shutdown() {
+    let pool = pool("refresh_run_test").await;
+    let running = tokio::spawn(run(pool));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!running.is_finished());
+    SHUTDOWN.store(true, Ordering::Relaxed);
+    let stopped = running.await;
+    SHUTDOWN.store(false, Ordering::Relaxed);
+    stopped.unwrap();
+}

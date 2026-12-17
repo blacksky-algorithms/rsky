@@ -1,0 +1,138 @@
+//! Keeps the follows and blocks that decide who may read a limited audience
+//! true to the repositories they come from.
+//!
+//! Every author with an audience space, and every owner of a list such an
+//! author blocks, is compared with their repository when first seen and once
+//! a day after that, one at a time. A deployment without the
+//! `audience_space` table has nothing to refresh.
+
+use super::direct::{Options, index_repo};
+use crate::SHUTDOWN;
+use crate::types::WintermuteError;
+use deadpool_postgres::Pool;
+use rsky_identity::safe_fetch::SafeClient;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+const POLL_INTERVAL: Duration = Duration::from_secs(30);
+const REFRESH_HOURS: i32 = 24;
+const RETRY_HOURS: i32 = 1;
+/// Actors taken per look at who is due, so that a new author waits for few.
+const BATCH: i64 = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Due {
+    pub did: String,
+    /// Has an audience space, rather than only owning a blocked list.
+    pub author: bool,
+}
+
+/// Who is due, authors never refreshed as such first.
+pub(crate) async fn due(pool: &Pool) -> Result<Vec<Due>, WintermuteError> {
+    let client = pool.get().await?;
+    let registered: bool = client
+        .query_one("SELECT to_regclass('audience_space') IS NOT NULL", &[])
+        .await?
+        .get(0);
+    if !registered {
+        return Ok(Vec::new());
+    }
+    let rows = client
+        .query(
+            "WITH author AS (SELECT DISTINCT did FROM audience_space WHERE active), \
+             wanted AS ( \
+                 SELECT did, bool_or(author) AS author FROM ( \
+                     SELECT did::text, true AS author FROM author \
+                     UNION ALL \
+                     SELECT split_part(b.\"subjectUri\", '/', 3), false \
+                     FROM author a JOIN list_block b ON b.creator = a.did \
+                 ) AS w WHERE did LIKE 'did:%' GROUP BY did \
+             ) \
+             SELECT w.did, w.author FROM wanted w \
+             LEFT JOIN wintermute.audience_refresh r ON r.did = w.did \
+             WHERE r.did IS NULL OR r.next_at <= now() OR (w.author AND NOT r.author) \
+             ORDER BY (w.author AND r.author IS NOT TRUE) DESC, r.next_at NULLS FIRST, w.did \
+             LIMIT $1",
+            &[&BATCH],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| Due {
+            did: row.get(0),
+            author: row.get(1),
+        })
+        .collect())
+}
+
+async fn schedule(pool: &Pool, due: &Due, hours: i32) -> Result<(), WintermuteError> {
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO wintermute.audience_refresh (did, author, next_at) \
+             VALUES ($1, $2, now() + make_interval(hours => $3)) \
+             ON CONFLICT (did) DO UPDATE SET \
+               author = EXCLUDED.author, next_at = EXCLUDED.next_at",
+            &[&due.did, &due.author, &hours],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Refreshes everyone in one look at who is due, and returns how many.
+pub(crate) async fn refresh_due(pool: &Pool, http: &SafeClient) -> Result<usize, WintermuteError> {
+    let options = Options {
+        prune: true,
+        missing_only: true,
+    };
+    let due = due(pool).await?;
+    for actor in &due {
+        let hours = match index_repo(pool, http, &actor.did, options).await {
+            Ok(report) => {
+                tracing::info!("audience refresh of {}: {report:?}", actor.did);
+                crate::metrics::AUDIENCE_REFRESH_TOTAL
+                    .with_label_values(&["ok"])
+                    .inc();
+                REFRESH_HOURS
+            }
+            Err(e) => {
+                tracing::warn!("audience refresh of {} failed: {e}", actor.did);
+                crate::metrics::AUDIENCE_REFRESH_TOTAL
+                    .with_label_values(&["failed"])
+                    .inc();
+                RETRY_HOURS
+            }
+        };
+        schedule(pool, actor, hours).await?;
+    }
+    Ok(due.len())
+}
+
+async fn shutdown_requested() {
+    while !SHUTDOWN.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Refreshes whoever is due until shutdown, which interrupts a refresh: the
+/// actor stays due.
+pub async fn run(pool: Pool) {
+    let refresh = async {
+        loop {
+            let refreshed = match crate::outbound::client() {
+                Ok(http) => refresh_due(&pool, &http).await,
+                Err(e) => Err(e),
+            };
+            match refreshed {
+                Ok(0) => {}
+                Ok(_) => continue,
+                Err(e) => tracing::error!("audience refresh failed: {e}"),
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    };
+    tokio::select! {
+        () = shutdown_requested() => tracing::info!("shutdown requested for audience refresh"),
+        () = refresh => {}
+    }
+}

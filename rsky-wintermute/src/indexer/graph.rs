@@ -1,0 +1,561 @@
+//! Writes to the tables that say who follows, blocks and lists whom.
+//!
+//! An edit replaces its row, and nothing older than the last edit or delete
+//! of an address is applied. `wintermute.graph_revision` keeps that revision
+//! for every address edited or deleted; a record only ever created has none.
+
+use crate::types::WintermuteError;
+use deadpool_postgres::{Client, Transaction};
+use std::collections::{BTreeMap, HashSet};
+
+const GRAPH_LOCK_CLASS: i32 = 2;
+
+/// One of the four graph tables.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GraphTable {
+    pub collection: &'static str,
+    name: &'static str,
+    subject: &'static str,
+    /// Columns only this table has, each with the write it is filled from.
+    extra: &'static [(&'static str, &'static str)],
+    /// Whether a row is a follow, which `profile_agg` counts.
+    counted: bool,
+}
+
+pub const FOLLOW: GraphTable = GraphTable {
+    collection: "app.bsky.graph.follow",
+    name: "follow",
+    subject: "\"subjectDid\"",
+    extra: &[("via", "via"), ("\"viaCid\"", "via_cid")],
+    counted: true,
+};
+
+pub const BLOCK: GraphTable = GraphTable {
+    collection: "app.bsky.graph.block",
+    name: "actor_block",
+    subject: "\"subjectDid\"",
+    extra: &[],
+    counted: false,
+};
+
+pub const LIST_ITEM: GraphTable = GraphTable {
+    collection: "app.bsky.graph.listitem",
+    name: "list_item",
+    subject: "\"subjectDid\"",
+    extra: &[("\"listUri\"", "list")],
+    counted: false,
+};
+
+pub const LIST_BLOCK: GraphTable = GraphTable {
+    collection: "app.bsky.graph.listblock",
+    name: "list_block",
+    subject: "\"subjectUri\"",
+    extra: &[],
+    counted: false,
+};
+
+/// The graph table `collection` is indexed into, if it is a graph collection.
+#[must_use]
+pub fn graph_table(collection: &str) -> Option<&'static GraphTable> {
+    [&FOLLOW, &BLOCK, &LIST_ITEM, &LIST_BLOCK]
+        .into_iter()
+        .find(|table| table.collection == collection)
+}
+
+/// One created or edited graph record.
+#[derive(Debug, Clone, Default)]
+pub struct GraphWrite {
+    pub uri: String,
+    pub cid: String,
+    pub creator: String,
+    pub subject: String,
+    pub list: Option<String>,
+    pub via: Option<String>,
+    pub via_cid: Option<String>,
+    pub created_at: String,
+    pub indexed_at: String,
+    pub rev: String,
+    /// The write is an edit, whose revision is kept.
+    pub edited: bool,
+    /// The write was read from a repository export.
+    pub exported: bool,
+    /// The record's JSON where the `record` table also holds it.
+    pub json: Option<String>,
+}
+
+/// One deleted graph record.
+#[derive(Debug, Clone)]
+pub struct GraphDelete {
+    pub uri: String,
+    pub creator: String,
+    pub rev: String,
+}
+
+/// How a batch is applied.
+#[derive(Debug, Clone, Copy)]
+pub struct Mode {
+    /// Move follower counts with the rows.
+    pub count: bool,
+    /// Apply whatever the revisions say, for a reconciliation.
+    pub force: bool,
+}
+
+/// What became of a batch of writes.
+#[derive(Debug, Default)]
+pub struct Written {
+    /// Addresses whose row is new or was replaced.
+    pub changed: HashSet<String>,
+    /// Addresses already past the revision offered.
+    pub refused: HashSet<String>,
+}
+
+/// What is stored about an address.
+#[derive(Debug, Default)]
+struct Stored {
+    cid: Option<String>,
+    /// Revision of the last edit or delete.
+    remembered: Option<String>,
+    /// Revision of the row in the `record` table.
+    recorded: Option<String>,
+    /// Revision of the newest export applied for the author.
+    exported: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    Refuse,
+    Keep,
+    Insert,
+    Replace,
+}
+
+impl Stored {
+    fn decide(&self, write: &GraphWrite, force: bool) -> Decision {
+        let newer =
+            |stored: &Option<String>| !force && stored.as_ref().is_some_and(|rev| *rev > write.rev);
+        if newer(&self.remembered) || newer(&self.recorded) {
+            return Decision::Refuse;
+        }
+        match &self.cid {
+            None => Decision::Insert,
+            Some(cid) if *cid == write.cid => Decision::Keep,
+            // The row has no revision of its own, but no row is newer than
+            // the newest export unless an edit was remembered for it.
+            Some(_)
+                if self.remembered.is_none()
+                    && self.recorded.is_none()
+                    && newer(&self.exported) =>
+            {
+                Decision::Refuse
+            }
+            Some(_) => Decision::Replace,
+        }
+    }
+}
+
+/// The newest write of each address, in address order.
+fn newest(writes: Vec<GraphWrite>) -> Vec<GraphWrite> {
+    let mut by_uri: BTreeMap<String, GraphWrite> = BTreeMap::new();
+    for mut write in writes {
+        match by_uri.get_mut(&write.uri) {
+            Some(held) if held.rev > write.rev => held.edited |= write.edited,
+            Some(held) => {
+                write.edited |= held.edited;
+                *held = write;
+            }
+            None => {
+                by_uri.insert(write.uri.clone(), write);
+            }
+        }
+    }
+    by_uri.into_values().collect()
+}
+
+fn column<T>(writes: &[&GraphWrite], field: impl Fn(&GraphWrite) -> T) -> Vec<T> {
+    writes.iter().map(|write| field(write)).collect()
+}
+
+/// Makes every writer of these authors' graph records wait for this
+/// transaction, so that what is read next stays true until it commits.
+async fn lock_authors(txn: &Transaction<'_>, authors: &[String]) -> Result<(), WintermuteError> {
+    let statement = txn
+        .prepare_cached(
+            "SELECT pg_advisory_xact_lock($1, key) FROM \
+             (SELECT DISTINCT hashtext(did) AS key FROM unnest($2::text[]) AS a(did) \
+              ORDER BY key) AS keys",
+        )
+        .await?;
+    txn.query(&statement, &[&GRAPH_LOCK_CLASS, &authors])
+        .await?;
+    Ok(())
+}
+
+async fn stored(
+    txn: &Transaction<'_>,
+    table: &GraphTable,
+    writes: &[GraphWrite],
+) -> Result<Vec<Stored>, WintermuteError> {
+    let all: Vec<&GraphWrite> = writes.iter().collect();
+    let recorded = writes.iter().any(|write| write.json.is_some());
+    let statement = txn
+        .prepare_cached(&format!(
+            "SELECT t.cid, g.rev, {recorded_rev}, e.rev \
+             FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS s(uri, creator, position) \
+             LEFT JOIN {name} t ON t.uri = s.uri \
+             LEFT JOIN wintermute.graph_revision g ON g.uri = s.uri \
+             LEFT JOIN wintermute.graph_export e ON e.did = s.creator {recorded_join} \
+             ORDER BY s.position",
+            name = table.name,
+            recorded_rev = if recorded { "r.rev" } else { "NULL::varchar" },
+            recorded_join = if recorded {
+                "LEFT JOIN record r ON r.uri = s.uri"
+            } else {
+                ""
+            },
+        ))
+        .await?;
+    let uris = column(&all, |write| write.uri.clone());
+    let creators = column(&all, |write| write.creator.clone());
+    Ok(txn
+        .query(&statement, &[&uris, &creators])
+        .await?
+        .into_iter()
+        .map(|row| Stored {
+            cid: row.get(0),
+            remembered: row.get(1),
+            recorded: row.get(2),
+            exported: row.get(3),
+        })
+        .collect())
+}
+
+/// Signed changes to each account's `(followsCount, followersCount)`.
+#[derive(Default)]
+struct Counts(BTreeMap<String, (i64, i64)>);
+
+impl Counts {
+    fn follow(&mut self, creator: &str, subject: &str, by: i64) {
+        self.0.entry(creator.to_owned()).or_default().0 += by;
+        self.0.entry(subject.to_owned()).or_default().1 += by;
+    }
+
+    async fn apply(mut self, txn: &Transaction<'_>) -> Result<(), WintermuteError> {
+        self.0.retain(|_, by| *by != (0, 0));
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let dids: Vec<&String> = self.0.keys().collect();
+        let follows: Vec<i64> = self.0.values().map(|by| by.0).collect();
+        let followers: Vec<i64> = self.0.values().map(|by| by.1).collect();
+        let statement = txn
+            .prepare_cached(
+                "INSERT INTO profile_agg (did, \"followsCount\", \"followersCount\") \
+                 SELECT d.did, d.follows, d.followers \
+                 FROM unnest($1::text[], $2::int8[], $3::int8[]) AS d(did, follows, followers) \
+                 WHERE (d.follows >= 0 AND d.followers >= 0) \
+                    OR EXISTS (SELECT 1 FROM profile_agg p WHERE p.did = d.did) \
+                 ORDER BY d.did \
+                 ON CONFLICT (did) DO UPDATE SET \
+                   \"followsCount\" = \
+                     GREATEST(COALESCE(profile_agg.\"followsCount\", 0) + EXCLUDED.\"followsCount\", 0), \
+                   \"followersCount\" = \
+                     GREATEST(COALESCE(profile_agg.\"followersCount\", 0) + EXCLUDED.\"followersCount\", 0)",
+            )
+            .await?;
+        txn.execute(&statement, &[&dids, &follows, &followers])
+            .await?;
+        Ok(())
+    }
+}
+
+/// Removes the rows about to be replaced, and returns the subject and the
+/// takedown of each.
+async fn take_replaced(
+    txn: &Transaction<'_>,
+    table: &GraphTable,
+    uris: &[String],
+) -> Result<BTreeMap<String, (String, Option<String>)>, WintermuteError> {
+    if uris.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    // Read through jsonb because not every schema has the column.
+    let statement = txn
+        .prepare_cached(&format!(
+            "DELETE FROM {name} t WHERE t.uri = ANY($1) \
+             RETURNING t.uri, t.{subject}, to_jsonb(t) ->> 'takedownRef'",
+            name = table.name,
+            subject = table.subject,
+        ))
+        .await?;
+    Ok(txn
+        .query(&statement, &[&uris])
+        .await?
+        .into_iter()
+        .map(|row| (row.get(0), (row.get(1), row.get(2))))
+        .collect())
+}
+
+async fn insert(
+    txn: &Transaction<'_>,
+    table: &GraphTable,
+    writes: &[&GraphWrite],
+) -> Result<HashSet<String>, WintermuteError> {
+    if writes.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut columns = String::new();
+    let mut values = String::new();
+    for (column, value) in table.extra {
+        columns = format!("{columns}, {column}");
+        values = format!("{values}, s.{value}");
+    }
+    // Untargeted, because a second record for the same subject is turned
+    // away by the other unique key.
+    let statement = txn
+        .prepare_cached(&format!(
+            "INSERT INTO {name} (uri, cid, creator, {subject}, \"createdAt\", \"indexedAt\"{columns}) \
+             SELECT s.uri, s.cid, s.creator, s.subject, s.created_at, s.indexed_at{values} \
+             FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], \
+                         $7::text[], $8::text[], $9::text[]) \
+               AS s(uri, cid, creator, subject, created_at, indexed_at, list, via, via_cid) \
+             ON CONFLICT DO NOTHING \
+             RETURNING uri",
+            name = table.name,
+            subject = table.subject,
+        ))
+        .await?;
+    Ok(txn
+        .query(
+            &statement,
+            &[
+                &column(writes, |write| write.uri.clone()),
+                &column(writes, |write| write.cid.clone()),
+                &column(writes, |write| write.creator.clone()),
+                &column(writes, |write| write.subject.clone()),
+                &column(writes, |write| write.created_at.clone()),
+                &column(writes, |write| write.indexed_at.clone()),
+                &column(writes, |write| write.list.clone()),
+                &column(writes, |write| write.via.clone()),
+                &column(writes, |write| write.via_cid.clone()),
+            ],
+        )
+        .await?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
+async fn restore_takedowns(
+    txn: &Transaction<'_>,
+    table: &GraphTable,
+    replaced: &BTreeMap<String, (String, Option<String>)>,
+) -> Result<(), WintermuteError> {
+    for (uri, (_, takedown)) in replaced {
+        if let Some(takedown) = takedown {
+            let statement = txn
+                .prepare_cached(&format!(
+                    "UPDATE {} SET \"takedownRef\" = $2 WHERE uri = $1",
+                    table.name
+                ))
+                .await?;
+            txn.execute(&statement, &[uri, takedown]).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn record(txn: &Transaction<'_>, writes: &[&GraphWrite]) -> Result<(), WintermuteError> {
+    let writes: Vec<&GraphWrite> = writes
+        .iter()
+        .copied()
+        .filter(|write| write.json.is_some())
+        .collect();
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let statement = txn
+        .prepare_cached(
+            "INSERT INTO record (uri, cid, did, json, rev, \"indexedAt\") \
+             SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[]) \
+             ON CONFLICT (uri) DO UPDATE SET \
+               rev = EXCLUDED.rev, \
+               cid = EXCLUDED.cid, \
+               json = EXCLUDED.json, \
+               \"indexedAt\" = EXCLUDED.\"indexedAt\"",
+        )
+        .await?;
+    txn.execute(
+        &statement,
+        &[
+            &column(&writes, |write| write.uri.clone()),
+            &column(&writes, |write| write.cid.clone()),
+            &column(&writes, |write| write.creator.clone()),
+            &column(&writes, |write| write.json.clone()),
+            &column(&writes, |write| write.rev.clone()),
+            &column(&writes, |write| write.indexed_at.clone()),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn remember(txn: &Transaction<'_>, writes: &[&GraphWrite]) -> Result<(), WintermuteError> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let statement = txn
+        .prepare_cached(
+            "INSERT INTO wintermute.graph_revision AS g (uri, rev) \
+             SELECT * FROM unnest($1::text[], $2::text[]) \
+             ON CONFLICT (uri) DO UPDATE SET rev = GREATEST(g.rev, EXCLUDED.rev)",
+        )
+        .await?;
+    txn.execute(
+        &statement,
+        &[
+            &column(writes, |write| write.uri.clone()),
+            &column(writes, |write| write.rev.clone()),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn note_exports(
+    txn: &Transaction<'_>,
+    exports: &BTreeMap<&str, &str>,
+) -> Result<(), WintermuteError> {
+    if exports.is_empty() {
+        return Ok(());
+    }
+    let dids: Vec<&str> = exports.keys().copied().collect();
+    let revs: Vec<&str> = exports.values().copied().collect();
+    let statement = txn
+        .prepare_cached(
+            "INSERT INTO wintermute.graph_export AS e (did, rev) \
+             SELECT * FROM unnest($1::text[], $2::text[]) \
+             ON CONFLICT (did) DO UPDATE SET rev = GREATEST(e.rev, EXCLUDED.rev)",
+        )
+        .await?;
+    txn.execute(&statement, &[&dids, &revs]).await?;
+    Ok(())
+}
+
+/// Applies created and edited records of one collection, all or none.
+pub async fn write(
+    client: &mut Client,
+    table: &GraphTable,
+    writes: Vec<GraphWrite>,
+    mode: Mode,
+) -> Result<Written, WintermuteError> {
+    if writes.is_empty() {
+        return Ok(Written::default());
+    }
+    let writes = newest(writes);
+    let txn = client.transaction().await?;
+    let authors: Vec<String> = writes.iter().map(|write| write.creator.clone()).collect();
+    lock_authors(&txn, &authors).await?;
+
+    let mut written = Written::default();
+    let mut applied: Vec<&GraphWrite> = Vec::with_capacity(writes.len());
+    let mut fresh: Vec<&GraphWrite> = Vec::with_capacity(writes.len());
+    let mut replaced: Vec<String> = Vec::new();
+    let mut remembered: Vec<&GraphWrite> = Vec::new();
+    let mut exports: BTreeMap<&str, &str> = BTreeMap::new();
+    for (write, stored) in writes.iter().zip(stored(&txn, table, &writes).await?) {
+        let decision = stored.decide(write, mode.force);
+        if decision == Decision::Refuse {
+            written.refused.insert(write.uri.clone());
+            continue;
+        }
+        applied.push(write);
+        if decision != Decision::Keep {
+            fresh.push(write);
+        }
+        if decision == Decision::Replace {
+            replaced.push(write.uri.clone());
+        }
+        if write.edited || decision == Decision::Replace || stored.remembered.is_some() {
+            remembered.push(write);
+        }
+        if write.exported && stored.exported.is_none_or(|rev| rev < write.rev) {
+            let newest = exports.entry(&write.creator).or_insert(&write.rev);
+            *newest = (*newest).max(&write.rev);
+        }
+    }
+
+    let replaced = take_replaced(&txn, table, &replaced).await?;
+    written.changed = insert(&txn, table, &fresh).await?;
+    restore_takedowns(&txn, table, &replaced).await?;
+    record(&txn, &applied).await?;
+    remember(&txn, &remembered).await?;
+    note_exports(&txn, &exports).await?;
+
+    if table.counted && mode.count {
+        let mut counts = Counts::default();
+        for write in fresh {
+            if let Some((subject, _)) = replaced.get(&write.uri) {
+                counts.follow(&write.creator, subject, -1);
+            }
+            if written.changed.contains(&write.uri) {
+                counts.follow(&write.creator, &write.subject, 1);
+            }
+        }
+        counts.apply(&txn).await?;
+    }
+    txn.commit().await?;
+    Ok(written)
+}
+
+/// Deletes records of one collection, all or none, and keeps the revision of
+/// each delete whether or not there was a row.
+pub async fn delete(
+    client: &mut Client,
+    table: &GraphTable,
+    deletes: &[GraphDelete],
+    mode: Mode,
+) -> Result<(), WintermuteError> {
+    if deletes.is_empty() {
+        return Ok(());
+    }
+    let txn = client.transaction().await?;
+    let authors: Vec<String> = deletes.iter().map(|gone| gone.creator.clone()).collect();
+    lock_authors(&txn, &authors).await?;
+    let statement = txn
+        .prepare_cached(&format!(
+            "WITH d AS ( \
+                 SELECT uri, max(rev) AS rev FROM unnest($1::text[], $2::text[]) AS d(uri, rev) \
+                 GROUP BY uri \
+             ), remembered AS ( \
+                 INSERT INTO wintermute.graph_revision AS g (uri, rev) \
+                 SELECT d.uri, d.rev FROM d \
+                 WHERE $3 OR NOT EXISTS \
+                   (SELECT 1 FROM record r WHERE r.uri = d.uri AND r.rev > d.rev) \
+                 ORDER BY d.uri \
+                 ON CONFLICT (uri) DO UPDATE SET rev = GREATEST(g.rev, EXCLUDED.rev) \
+                   WHERE $3 OR g.rev <= EXCLUDED.rev \
+                 RETURNING uri \
+             ), unrecorded AS ( \
+                 DELETE FROM record r USING remembered m WHERE r.uri = m.uri \
+             ), unduplicated AS ( \
+                 DELETE FROM duplicate_record r USING remembered m WHERE r.uri = m.uri \
+             ) \
+             DELETE FROM {name} t USING remembered m WHERE t.uri = m.uri \
+             RETURNING t.creator, t.{subject}",
+            name = table.name,
+            subject = table.subject,
+        ))
+        .await?;
+    let uris: Vec<&str> = deletes.iter().map(|gone| gone.uri.as_str()).collect();
+    let revs: Vec<&str> = deletes.iter().map(|gone| gone.rev.as_str()).collect();
+    let gone = txn.query(&statement, &[&uris, &revs, &mode.force]).await?;
+    if table.counted && mode.count {
+        let mut counts = Counts::default();
+        for row in &gone {
+            counts.follow(row.get(0), row.get(1), -1);
+        }
+        counts.apply(&txn).await?;
+    }
+    txn.commit().await?;
+    Ok(())
+}

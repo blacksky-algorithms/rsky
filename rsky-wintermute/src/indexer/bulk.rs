@@ -60,16 +60,6 @@ pub const BULK_STAGING_DDL: &str = "\
      via text,
      via_cid text
  );
- CREATE TEMP TABLE IF NOT EXISTS _bulk_follow (
-     uri text NOT NULL,
-     cid text NOT NULL,
-     creator text NOT NULL,
-     subject_did text NOT NULL,
-     created_at text NOT NULL,
-     indexed_at text NOT NULL,
-     via text,
-     via_cid text
- );
  CREATE TEMP TABLE IF NOT EXISTS _bulk_repost (
      uri text NOT NULL,
      cid text NOT NULL,
@@ -86,14 +76,6 @@ pub const BULK_STAGING_DDL: &str = "\
      cid text NOT NULL,
      subject text NOT NULL,
      subject_cid text NOT NULL,
-     created_at text NOT NULL,
-     indexed_at text NOT NULL
- );
- CREATE TEMP TABLE IF NOT EXISTS _bulk_block (
-     uri text NOT NULL,
-     cid text NOT NULL,
-     creator text NOT NULL,
-     subject text NOT NULL,
      created_at text NOT NULL,
      indexed_at text NOT NULL
  );
@@ -129,6 +111,24 @@ fn escape_copy_field(s: &str) -> std::borrow::Cow<'_, str> {
     } else {
         std::borrow::Cow::Borrowed(s)
     }
+}
+
+/// A record's JSON as the `record` table stores it.
+///
+/// `\u0000` is valid JSON per RFC 8259, but Node.js's `JSON.parse()` rejects
+/// it. The column is `text`, so Postgres would not refuse what is left.
+pub fn storable_json(record: &serde_json::Value, uri: &str) -> Result<String, WintermuteError> {
+    let json = serde_json::to_string(record)
+        .map_err(|e| WintermuteError::Serialization(format!("json stringify failed: {e}")))?
+        .replace('\0', "")
+        .replace("\\u0000", "");
+    if serde_json::from_str::<serde_json::Value>(&json).is_err() {
+        tracing::error!("json validation failed for {uri}: serialized JSON does not round-trip");
+        return Err(WintermuteError::Serialization(format!(
+            "json validation failed for {uri}: produced invalid JSON"
+        )));
+    }
+    Ok(json)
 }
 
 // Escape an optional COPY field, emitting the \N NULL marker when the value is absent.
@@ -208,18 +208,6 @@ pub fn drop_repeated_likes(rows: &mut Vec<SubjectRecordRow>) -> usize {
     let before = rows.len();
     rows.retain(|_| first.pop().unwrap_or(true));
     before - rows.len()
-}
-
-/// A follow row for bulk `COPY`: DID subject plus optional via attribution.
-pub struct FollowCopyRow {
-    pub uri: String,
-    pub cid: String,
-    pub creator: String,
-    pub subject_did: String,
-    pub created_at: String,
-    pub indexed_at: String,
-    pub via: Option<String>,
-    pub via_cid: Option<String>,
 }
 
 /// A notification destined for the `notification` table.
@@ -935,126 +923,6 @@ pub async fn copy_insert_likes(
     Ok(applied)
 }
 
-/// Bulk insert follows using `COPY` protocol.
-pub async fn copy_insert_follows(
-    client: &deadpool_postgres::Client,
-    data: &[FollowCopyRow],
-    compute_agg: bool, // false for the bulk CAR load (aggregates recomputed in one pass after)
-) -> Result<std::collections::HashSet<String>, WintermuteError> {
-    use std::time::Instant;
-
-    if data.is_empty() {
-        return Ok(std::collections::HashSet::new());
-    }
-
-    let count = data.len();
-
-    // Phase 1: Table setup
-    let setup_start = Instant::now();
-    client.batch_execute("TRUNCATE _bulk_follow").await?;
-    let setup_ms = setup_start.elapsed().as_millis();
-
-    // Phase 2: COPY data
-    let copy_start = Instant::now();
-    let copy_stmt = client
-        .copy_in("COPY _bulk_follow (uri, cid, creator, subject_did, created_at, indexed_at, via, via_cid) FROM STDIN WITH (FORMAT text, DELIMITER E'\\t')")
-        .await?;
-
-    let sink = copy_stmt;
-    pin_mut!(sink);
-
-    let mut buffer = Vec::with_capacity(data.len() * 200);
-    for row in data {
-        let uri = escape_copy_field(&row.uri);
-        let cid = escape_copy_field(&row.cid);
-        let creator = escape_copy_field(&row.creator);
-        let subject_did = escape_copy_field(&row.subject_did);
-        let created_at = escape_copy_field(&row.created_at);
-        let indexed_at = escape_copy_field(&row.indexed_at);
-        let via = escape_copy_opt(row.via.as_deref());
-        let via_cid = escape_copy_opt(row.via_cid.as_deref());
-        writeln!(
-            buffer,
-            "{uri}\t{cid}\t{creator}\t{subject_did}\t{created_at}\t{indexed_at}\t{via}\t{via_cid}"
-        )
-        .map_err(|e| WintermuteError::Other(format!("buffer write error: {e}")))?;
-    }
-
-    send_copy(sink.as_mut(), buffer).await?;
-    sink.close().await?;
-    let copy_ms = copy_start.elapsed().as_millis();
-
-    // Phase 3: INSERT...ON CONFLICT, returning both pair sides of rows
-    // actually inserted so aggregates can increment exactly.
-    let insert_start = Instant::now();
-    let inserted = client
-        .query(
-            "INSERT INTO follow (uri, cid, creator, \"subjectDid\", \"createdAt\", \"indexedAt\", via, \"viaCid\")
-             SELECT uri, cid, creator, subject_did, created_at, indexed_at, via, via_cid
-             FROM _bulk_follow
-             ON CONFLICT DO NOTHING
-             RETURNING uri, creator, \"subjectDid\"",
-            &[],
-        )
-        .await?;
-    let insert_ms = insert_start.elapsed().as_millis();
-
-    // Phase 4: increment followsCount/followersCount by exact deltas. Full
-    // recounts here scale with each account's lifetime follow graph (a
-    // popular subject re-counted every follower on every new follow).
-    let agg_start = Instant::now();
-    let mut applied = std::collections::HashSet::with_capacity(inserted.len());
-    for row in &inserted {
-        applied.insert(row.get::<_, String>(0));
-    }
-    if compute_agg && !inserted.is_empty() {
-        let mut follows: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-        let mut followers: std::collections::HashMap<String, i64> =
-            std::collections::HashMap::new();
-        for row in &inserted {
-            *follows.entry(row.get::<_, String>(1)).or_insert(0) += 1;
-            *followers.entry(row.get::<_, String>(2)).or_insert(0) += 1;
-        }
-        let (f_dids, f_deltas) = sorted_deltas(follows);
-        client
-            .execute(
-                "INSERT INTO profile_agg (did, \"followsCount\")
-                 SELECT * FROM unnest($1::text[], $2::int8[])
-                 ON CONFLICT (did) DO UPDATE
-                   SET \"followsCount\" = COALESCE(profile_agg.\"followsCount\", 0) + EXCLUDED.\"followsCount\"",
-                &[&f_dids, &f_deltas],
-            )
-            .await?;
-        let (s_dids, s_deltas) = sorted_deltas(followers);
-        client
-            .execute(
-                "INSERT INTO profile_agg (did, \"followersCount\")
-                 SELECT * FROM unnest($1::text[], $2::int8[])
-                 ON CONFLICT (did) DO UPDATE
-                   SET \"followersCount\" = COALESCE(profile_agg.\"followersCount\", 0) + EXCLUDED.\"followersCount\"",
-                &[&s_dids, &s_deltas],
-            )
-            .await?;
-    }
-    let agg_ms = agg_start.elapsed().as_millis();
-
-    // Log if total > 100ms (worth investigating)
-    let total_ms = setup_ms + copy_ms + insert_ms + agg_ms;
-    if total_ms > 100 {
-        tracing::warn!(
-            "SLOW follow bulk: {}ms total (setup={}ms, copy={}ms, insert={}ms, agg={}ms) for {} rows",
-            total_ms,
-            setup_ms,
-            copy_ms,
-            insert_ms,
-            agg_ms,
-            count
-        );
-    }
-
-    Ok(applied)
-}
-
 /// Bulk insert reposts using `COPY` protocol.
 pub async fn copy_insert_reposts(
     client: &deadpool_postgres::Client,
@@ -1230,81 +1098,6 @@ pub async fn copy_insert_quotes(
             copy_ms,
             insert_ms,
             agg_ms,
-            count
-        );
-    }
-
-    Ok(())
-}
-
-/// Bulk insert blocks using `COPY` protocol.
-pub async fn copy_insert_blocks(
-    client: &deadpool_postgres::Client,
-    data: &[(String, String, String, String, String, String)], // uri, cid, creator, subject, created_at, indexed_at
-) -> Result<(), WintermuteError> {
-    use std::time::Instant;
-
-    if data.is_empty() {
-        return Ok(());
-    }
-
-    let count = data.len();
-
-    // Phase 1: Table setup
-    let setup_start = Instant::now();
-    client.batch_execute("TRUNCATE _bulk_block").await?;
-    let setup_ms = setup_start.elapsed().as_millis();
-
-    // Phase 2: COPY data
-    let copy_start = Instant::now();
-    let copy_stmt = client
-        .copy_in("COPY _bulk_block (uri, cid, creator, subject, created_at, indexed_at) FROM STDIN WITH (FORMAT text, DELIMITER E'\\t')")
-        .await?;
-
-    let sink = copy_stmt;
-    pin_mut!(sink);
-
-    let mut buffer = Vec::with_capacity(data.len() * 200);
-    for (uri, cid, creator, subject, created_at, indexed_at) in data {
-        let uri = escape_copy_field(uri);
-        let cid = escape_copy_field(cid);
-        let creator = escape_copy_field(creator);
-        let subject = escape_copy_field(subject);
-        let created_at = escape_copy_field(created_at);
-        let indexed_at = escape_copy_field(indexed_at);
-        writeln!(
-            buffer,
-            "{uri}\t{cid}\t{creator}\t{subject}\t{created_at}\t{indexed_at}"
-        )
-        .map_err(|e| WintermuteError::Other(format!("buffer write error: {e}")))?;
-    }
-
-    send_copy(sink.as_mut(), buffer).await?;
-    sink.close().await?;
-    let copy_ms = copy_start.elapsed().as_millis();
-
-    // Phase 3: INSERT...ON CONFLICT
-    let insert_start = Instant::now();
-    client
-        .execute(
-            "INSERT INTO actor_block (uri, cid, creator, \"subjectDid\", \"createdAt\", \"indexedAt\")
-             SELECT uri, cid, creator, subject, created_at, indexed_at
-             FROM _bulk_block
-             ON CONFLICT DO NOTHING",
-            &[],
-        )
-        .await?;
-    let insert_ms = insert_start.elapsed().as_millis();
-
-    // Log if total > 100ms (worth investigating)
-    let total_ms = setup_ms + copy_ms + insert_ms;
-    if total_ms > 100 {
-        tracing::warn!(
-            "SLOW block bulk: {}ms total (setup={}ms, copy={}ms, insert={}ms) for {} rows",
-            total_ms,
-            setup_ms,
-            copy_ms,
-            insert_ms,
             count
         );
     }
@@ -1593,7 +1386,7 @@ mod tests {
             .collect();
         tables.sort_unstable();
         tables.dedup();
-        assert_eq!(tables.len(), 11);
+        assert_eq!(tables.len(), 9);
         for t in tables {
             assert!(
                 super::BULK_STAGING_DDL.contains(&format!("CREATE TEMP TABLE IF NOT EXISTS {t} (")),
@@ -1608,7 +1401,7 @@ mod tests {
             super::BULK_STAGING_DDL
                 .matches("CREATE TEMP TABLE IF NOT EXISTS")
                 .count(),
-            11
+            9
         );
     }
 

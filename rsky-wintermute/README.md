@@ -104,7 +104,6 @@ RUST_LOG=info \
 | `BACKFILLER_BATCH_SIZE` | `1000` | Repos to dequeue per batch |
 | `BACKFILLER_OUTPUT_HIGH_WATER_MARK` | `100000` | Max records in firehose_backfill before backpressure |
 | `BACKFILLER_TIMEOUT_SECS` | `120` | Timeout for fetching repo CAR from PDS |
-| `INLINE_CONCURRENCY` | `100` | Concurrent inline indexing tasks for firehose events |
 | `DB_POOL_SIZE` | `20` | Connections per pool (4 pools: firehose, labels, indexer, backfiller) |
 | `FETCH_ALLOW_PRIVATE` | (unset) | Let repository and status fetches reach private or plain-http hosts (local development only); otherwise only public https hosts are reachable |
 | `RECONCILE_PDS_URL` | (none) | The PDS `reindex_did` reads frontiers and exports from, as a fixed address |
@@ -200,6 +199,7 @@ Prometheus metrics are exposed at `http://localhost:9090/metrics`:
 - `ingester_firehose_live_length` - Current firehose_live queue size
 - `ingester_firehose_backfill_length` - Current firehose_backfill queue size
 - `ingester_label_live_length` - Current label_live queue size
+- `audience_refresh_total` - Repositories compared for limited audiences, by outcome
 - `ingester_websocket_connections` - Active WebSocket connections
 - `ingester_errors_total` - Ingestion errors by type
 - `indexer_records_processed_total` - Total records processed
@@ -219,7 +219,22 @@ Prometheus metrics are exposed at `http://localhost:9090/metrics`:
 
 ### Cursor Management
 
-Firehose and label cursors are stored in the PostgreSQL `sub_state` table. On restart, wintermute resumes from the last saved cursor position. Cursors are saved every 20 events.
+Firehose and label cursors are stored in the PostgreSQL `sub_state` table. On restart, wintermute resumes from the last saved cursor position. The firehose cursor is saved every 5 seconds. A label cursor is saved in the same transaction as the labels before it, which are applied in order: a label that cannot be written stops its stream, which reconnects and tries again.
+
+### Edited and deleted follows, blocks and lists
+
+An edit of a follow, block, list item or list block replaces its row, and
+follower counts move only when a row does. `wintermute.graph_revision` keeps
+the revision of the last edit or delete of each address for good, and
+`wintermute.graph_export` the newest repository export applied for each
+actor, so that nothing older is applied: not a create that arrives after its
+delete, and not an old export.
+
+Where the appview has an `audience_space` table, every author in it, and
+every owner of a list such an author blocks, is compared with their
+repository when first seen and daily after that, as by
+`direct_index --missing-only --prune`. `wintermute.audience_refresh` holds
+when each is next due. Without that table nothing runs.
 
 ### Backpressure
 

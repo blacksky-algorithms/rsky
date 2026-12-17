@@ -94,7 +94,7 @@ mod indexer_tests {
             "like",
             "follow",
             "repost",
-            "block",
+            "actor_block",
             "profile",
             "feed_generator",
             "list",
@@ -112,6 +112,12 @@ mod indexer_tests {
             "calendar_event",
             "calendar_rsvp",
         ];
+
+        // Deletes are remembered, and would refuse the next run's creates.
+        for (table, column) in [("graph_revision", "uri"), ("graph_export", "did")] {
+            let query = format!("DELETE FROM wintermute.{table} WHERE strpos({column}, $1) > 0");
+            client.execute(&query, &[&did]).await.unwrap();
+        }
 
         // post_agg is keyed by post uri, so it must go before the posts do.
         drop(
@@ -2498,22 +2504,24 @@ mod indexer_tests {
             .await
             .unwrap();
 
-        let follow = bulk::FollowCopyRow {
+        let follow = crate::types::IndexJob {
             uri: format!("at://{creator}/app.bsky.graph.follow/aggfollow1"),
             cid: "bafyreihhl5mpvjkrhnnagen2fomozzhnhhdq2jr6cego2nzbvmwewv5rd4".to_owned(),
-            creator: creator.to_owned(),
-            subject_did: subject.to_owned(),
-            created_at: "2026-07-30T00:00:00.000Z".to_owned(),
+            action: WriteAction::Create,
+            record: Some(serde_json::json!({
+                "subject": subject,
+                "createdAt": "2026-07-30T00:00:00.000Z",
+            })),
             indexed_at: "2026-07-30T00:00:00.000Z".to_owned(),
-            via: None,
-            via_cid: None,
+            rev: "3a".to_owned(),
+            provenance: None,
         };
-        bulk::copy_insert_follows(&client, std::slice::from_ref(&follow), true)
-            .await
-            .unwrap();
-        bulk::copy_insert_follows(&client, std::slice::from_ref(&follow), true)
-            .await
-            .unwrap();
+        let batch = [(b"follow".to_vec(), follow)];
+        for _ in 0..2 {
+            let (results, _) =
+                IndexerManager::process_jobs_batch(&pool, &batch, false, false).await;
+            results[0].1.as_ref().unwrap();
+        }
 
         let row = client
             .query_one(

@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod ingester_tests {
+    use crate::ingester::Message;
     use crate::ingester::{IngesterManager, ParseResult};
     use crate::storage::Storage;
     use crate::types::{CommitData, FirehoseEvent};
@@ -577,6 +578,117 @@ mod ingester_tests {
         assert_eq!(label.uri, "did:plc:user123");
         assert_eq!(label.val, "!takedown");
         assert!(label.neg, "neg should be true for negation labels");
+    }
+
+    /// A pool over its own `label` and `sub_state`, where the label `broken`
+    /// cannot be stored.
+    async fn label_pool(schema: &str) -> deadpool_postgres::Pool {
+        let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:postgres@localhost:5432/bsky_test".to_owned()
+        });
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let url = format!("{url}{separator}options=-csearch_path%3D{schema}");
+        let pool = crate::config::create_pg_pool(&url, crate::config::pg_pool_config(2)).unwrap();
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(&format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}; \
+                 CREATE TABLE label (src varchar, uri varchar, cid varchar, val varchar, \
+                   neg boolean, cts varchar, exp varchar, PRIMARY KEY (src, uri, cid, val), \
+                   CONSTRAINT storable CHECK (val <> 'broken')); \
+                 CREATE TABLE sub_state (service text PRIMARY KEY, cursor bigint NOT NULL);"
+            ))
+            .await
+            .unwrap();
+        pool
+    }
+
+    async fn stream_labels(
+        pool: &deadpool_postgres::Pool,
+        messages: Vec<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+    ) -> Result<(), crate::types::WintermuteError> {
+        let mut messages = futures::stream::iter(messages);
+        crate::ingester::labels::store_stream(pool, "labeler", "labels:labeler", &mut messages)
+            .await
+    }
+
+    /// The labels that apply, and the saved cursor.
+    async fn stored_labels(pool: &deadpool_postgres::Pool) -> (Vec<String>, Option<i64>) {
+        let client = pool.get().await.unwrap();
+        let labels = client
+            .query(
+                "SELECT val FROM label WHERE NOT neg ORDER BY val COLLATE \"C\"",
+                &[],
+            )
+            .await
+            .unwrap();
+        let cursor = client
+            .query_opt(
+                "SELECT cursor FROM sub_state WHERE service = 'labels:labeler'",
+                &[],
+            )
+            .await
+            .unwrap();
+        (
+            labels.into_iter().map(|row| row.get(0)).collect(),
+            cursor.map(|row| row.get(0)),
+        )
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(shutdown_flag)]
+    async fn a_label_that_cannot_be_stored_stops_the_stream_at_its_cursor() {
+        let label = |seq, val, neg| {
+            let cts = "2025-01-20T10:30:00Z";
+            Ok(Message::Binary(create_label_message_with_neg(
+                seq,
+                vec![("did:plc:labeler", "did:plc:subject", val, cts, neg)],
+            )))
+        };
+        let pool = label_pool("label_stream_test").await;
+
+        stream_labels(&pool, vec![label(1, "a", false), Ok(Message::Ping(vec![]))])
+            .await
+            .unwrap();
+        assert_eq!(stored_labels(&pool).await, (vec!["a".to_owned()], Some(1)));
+
+        let rest = || {
+            vec![
+                label(2, "broken", false),
+                label(3, "!takedown", false),
+                Ok(Message::Binary(b"unreadable".to_vec())),
+                label(4, "a", true),
+            ]
+        };
+        stream_labels(&pool, rest()).await.unwrap_err();
+        assert_eq!(stored_labels(&pool).await, (vec!["a".to_owned()], Some(1)));
+
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute("ALTER TABLE label DROP CONSTRAINT storable")
+            .await
+            .unwrap();
+        stream_labels(&pool, rest()).await.unwrap();
+        let kept = vec!["!takedown".to_owned(), "broken".to_owned()];
+        assert_eq!(stored_labels(&pool).await, (kept.clone(), Some(4)));
+
+        // What arrived before the connection broke is kept.
+        let broken = tokio_tungstenite::tungstenite::Error::ConnectionClosed;
+        stream_labels(&pool, vec![label(5, "broken", true), Err(broken)])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            stored_labels(&pool).await,
+            (vec!["!takedown".to_owned()], Some(5))
+        );
+
+        crate::SHUTDOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+        let stopped = stream_labels(&pool, vec![label(6, "late", false)]).await;
+        crate::SHUTDOWN.store(false, std::sync::atomic::Ordering::Relaxed);
+        stopped.unwrap();
+        assert_eq!(stored_labels(&pool).await.1, Some(5));
     }
 
     #[test]

@@ -17,6 +17,32 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+/// The host of an actor's repository.
+///
+/// `PLC_URL` names the PLC directory, as for the ingester, so a network with
+/// its own directory can be indexed; unset, the public one.
+pub async fn resolve_pds(did: &str) -> Result<String, WintermuteError> {
+    let resolver = IdResolver::new(IdentityResolverOpts {
+        timeout: None,
+        plc_url: std::env::var("PLC_URL").ok(),
+        did_cache: None,
+        backup_nameservers: None,
+    });
+    let Ok(Some(doc)) = resolver.did.resolve(did.to_owned(), None).await else {
+        return Err(WintermuteError::Other(format!(
+            "did resolution failed for: {did}"
+        )));
+    };
+    doc.service
+        .into_iter()
+        .flatten()
+        .find(|service| {
+            service.r#type == "AtprotoPersonalDataServer" || service.id == "#atproto_pds"
+        })
+        .map(|service| service.service_endpoint)
+        .ok_or_else(|| WintermuteError::Other(format!("no pds found: {did}")))
+}
+
 pub struct BackfillerManager {
     workers: usize,
     storage: Arc<Storage>,
@@ -255,39 +281,9 @@ impl BackfillerManager {
         let pds_endpoint = if let Some(cached) = pds_cache.get(did) {
             cached.value().clone()
         } else {
-            // PLC_URL names the PLC directory, as for the ingester, so a
-            // network with its own directory can be backfilled; unset, the
-            // public one.
-            let resolver_opts = IdentityResolverOpts {
-                timeout: None,
-                plc_url: std::env::var("PLC_URL").ok(),
-                did_cache: None,
-                backup_nameservers: None,
-            };
-            let resolver = IdResolver::new(resolver_opts);
-            let Ok(Some(doc)) = resolver.did.resolve(did.to_string(), None).await else {
-                metrics::BACKFILLER_REPOS_FAILED_TOTAL.inc();
-                return Err(WintermuteError::Other(format!(
-                    "did resolution failed for: {did}"
-                )));
-            };
-
-            let mut endpoint = None;
-            if let Some(services) = &doc.service {
-                for service in services {
-                    if service.r#type == "AtprotoPersonalDataServer" || service.id == "#atproto_pds"
-                    {
-                        endpoint = Some(service.service_endpoint.clone());
-                        break;
-                    }
-                }
-            }
-
-            let Some(pds_url) = endpoint else {
-                metrics::BACKFILLER_REPOS_FAILED_TOTAL.inc();
-                return Err(WintermuteError::Other(format!("no pds found: {did}")));
-            };
-
+            let pds_url = resolve_pds(did)
+                .await
+                .inspect_err(|_| metrics::BACKFILLER_REPOS_FAILED_TOTAL.inc())?;
             pds_cache.insert(did.to_owned(), pds_url.clone());
             pds_url
         };
