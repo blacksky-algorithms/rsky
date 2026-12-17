@@ -1,7 +1,16 @@
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use url::Url;
+
+/// What says which spaces to sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SourceKind {
+    /// The services behind community feeds.
+    Community,
+    /// An appview, for the spaces of the people who use it.
+    Appview,
+}
 
 /// Keeps a copy of permissioned spaces in step with their authorities, and
 /// tells the services that index them what changed.
@@ -43,6 +52,10 @@ pub struct HostConfig {
     #[arg(long, env = "DAEMON_SPACE_URI")]
     pub space: Option<String>,
 
+    /// What says which spaces to sync.
+    #[arg(long, env = "DAEMON_SPACE_SOURCE", value_enum, default_value_t = SourceKind::Community)]
+    pub space_source: SourceKind,
+
     /// Service that lists the spaces to sync.
     #[arg(long, env = "DAEMON_SPACES_URL")]
     pub spaces_url: Option<String>,
@@ -55,6 +68,10 @@ pub struct HostConfig {
     )]
     pub spaces_key: String,
 
+    /// DID of the service that lists the spaces, for an appview source.
+    #[arg(long, env = "DAEMON_SPACES_SERVICE_DID", default_value = "")]
+    pub spaces_did: String,
+
     /// Sync only the spaces of this authority.
     #[arg(long, env = "DAEMON_AUTHORITY_DID")]
     pub authority: Option<String>,
@@ -63,11 +80,13 @@ pub struct HostConfig {
     #[arg(
         long,
         env = "DAEMON_SPACE_TYPE",
-        default_value = "community.blacksky.feed"
+        default_value = "community.blacksky.feed",
+        default_value_if("space_source", "appview", "community.blacksky.audience")
     )]
     pub space_type: String,
 
-    /// Service that issues delegation tokens for the spaces discovered.
+    /// Service that gives what a space's authority asks for to let this syncer
+    /// read it.
     #[arg(long, env = "DAEMON_AUTH_URL")]
     pub auth_url: Option<String>,
 
@@ -78,6 +97,11 @@ pub struct HostConfig {
         default_value = ""
     )]
     pub auth_key: String,
+
+    /// Which of that service's applications this syncer belongs to, if it
+    /// serves more than one.
+    #[arg(long, env = "DAEMON_AUTH_PROFILE")]
+    pub auth_profile: Option<String>,
 
     #[arg(long, env = "DAEMON_FEEDS_URL")]
     pub feeds_url: Option<String>,
@@ -107,7 +131,7 @@ pub struct HostConfig {
     pub cold_sweep_hours: i64,
 
     /// How long a space may be missing from the list before its copy is
-    /// deleted.
+    /// deleted. An appview source keeps it.
     #[arg(long, env = "DAEMON_ABSENT_GRACE_SECS", default_value_t = 259_200)]
     pub absent_grace_secs: i64,
 
@@ -158,8 +182,18 @@ mod tests {
         ]);
         assert_eq!(config.bind.port(), 8055);
         assert_eq!(config.sweep_interval_secs, 300);
+        assert_eq!(config.space_source, SourceKind::Community);
         assert_eq!(config.space_type, "community.blacksky.feed");
         assert!(!config.permissive_network);
+        let mut arguments = vec!["rsky-daemon", "--service-did", "did:web:daemon.test"];
+        arguments.extend(["--signing-key", "00", "--space-source", "appview"]);
+        let config = HostConfig::parse_from(&arguments);
+        assert_eq!(config.space_type, "community.blacksky.audience");
+        arguments.extend(["--space-type", "com.example.other"]);
+        assert_eq!(
+            HostConfig::parse_from(arguments).space_type,
+            "com.example.other"
+        );
         let set = ["DAEMON_FEEDS_URL", "DAEMON_SPACE_HOST_URL"];
         assert_eq!(retired(set.into_iter()), ["DAEMON_SPACE_HOST_URL"]);
     }

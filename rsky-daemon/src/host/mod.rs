@@ -1,6 +1,5 @@
 //! A service that syncs many spaces and tells other services what changed.
 
-pub mod acorn;
 pub mod config;
 pub mod db;
 pub mod deliver;
@@ -9,17 +8,18 @@ pub mod import;
 pub mod metrics;
 pub mod outbox;
 pub mod server;
+pub mod source;
 pub mod store;
 
 use crate::driver::{FailureAction, FailurePolicy, FailureState};
 use crate::error::DaemonError;
-use crate::host::acorn::{Binding, ACK_DELETED, ACK_OBSERVED, ACTIVE, DELETING, REGISTERED};
 use crate::host::config::HostConfig;
 use crate::host::db::{Db, Wake};
 use crate::host::deliver::Destination;
 use crate::host::identity::ServiceIdentity;
 use crate::host::metrics::HostMetrics;
 use crate::host::outbox::{Projector, HOUR_SECS};
+use crate::host::source::{Binding, SpaceSource, Stage, Tools, ACTIVE, DELETING, REGISTERED};
 use crate::host::store::SpaceHandle;
 use crate::identity::RskyIdentityResolver;
 use crate::store::sqlite::db_err;
@@ -55,7 +55,8 @@ pub struct Host {
     db: Db,
     clock: Arc<dyn Clock>,
     http: reqwest::Client,
-    identity: ServiceIdentity,
+    identity: Arc<ServiceIdentity>,
+    source: Arc<dyn SpaceSource>,
     notify_secret: Vec<u8>,
     resources: SyncerResources,
     resolver: Arc<RskyIdentityResolver>,
@@ -98,7 +99,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Host {
     pub async fn open(config: HostConfig, clock: Arc<dyn Clock>) -> Result<Arc<Self>, DaemonError> {
-        let identity = ServiceIdentity::new(&config.service_did, &config.signing_key)?;
+        let identity = Arc::new(ServiceIdentity::new(
+            &config.service_did,
+            &config.signing_key,
+        )?);
         let policy = if config.permissive_network {
             NetworkPolicy::PERMISSIVE
         } else {
@@ -123,6 +127,14 @@ impl Host {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| DaemonError::Store(error.to_string()))?;
+        let rediscover = Arc::new(Notify::new());
+        let tools = Tools {
+            http: http.clone(),
+            identity: identity.clone(),
+            clock: clock.clone(),
+            rediscover: rediscover.clone(),
+        };
+        let source = source::open(&config, tools)?;
         let mut destinations = Vec::new();
         for (projector, url, audience) in [
             (Projector::Feeds, &config.feeds_url, &config.feeds_did),
@@ -175,6 +187,7 @@ impl Host {
             clock,
             http,
             identity,
+            source,
             resources,
             resolver,
             metrics,
@@ -182,7 +195,7 @@ impl Host {
             live: Mutex::default(),
             running: Mutex::default(),
             due: Notify::new(),
-            rediscover: Arc::new(Notify::new()),
+            rediscover,
             written: Arc::new(Notify::new()),
         }))
     }
@@ -277,15 +290,17 @@ impl Host {
         }
     }
 
-    /// List the spaces, take up the new ones and let go of those withdrawn.
+    /// List the spaces, take up the new ones and let go of those withdrawn,
+    /// if the source is one that ends spaces.
     /// A listing that fails changes nothing.
     pub async fn discover(&self) -> Result<(), DaemonError> {
-        let listing = self.list_spaces().await;
+        let listing = self.source.list().await;
         self.metrics.discovery(listing.is_ok());
         let Some(listing) = listing? else {
             return Ok(());
         };
         let (now, grace) = (self.now(), self.config.absent_grace_secs);
+        let ends_spaces = self.source.ends_spaces();
         let (gone, owed) = self
             .db
             .write(move |tx| {
@@ -305,7 +320,7 @@ impl Host {
                 let mut gone = Vec::new();
                 for (id, space, absent_since) in held {
                     match absent_since {
-                        _ if listed.contains(&space) => {}
+                        _ if !ends_spaces || listed.contains(&space) => {}
                         Some(since) if now - since > grace => {
                             tracing::warn!(space, "deleting the copy of a space no longer listed");
                             db::purge(tx, id)?;
@@ -342,21 +357,21 @@ impl Host {
         self.due.notify_one();
         lock(&self.live).retain(|id, _| !gone.contains(id));
         for (id, space, generation, is_deleting) in owed {
-            let method = if is_deleting {
-                ACK_DELETED
+            let stage = if is_deleting {
+                Stage::Deleted
             } else {
-                ACK_OBSERVED
+                Stage::Observed
             };
             let space = SpaceId::parse(&space)?;
-            self.report(method, id, &space, generation).await;
+            self.report(stage, id, &space, generation).await;
         }
         Ok(())
     }
 
     /// Acknowledge a stage of a space's life. It is acknowledged again each
     /// time the spaces are listed, until it has moved on.
-    async fn report(&self, method: &'static str, id: i64, space: &SpaceId, generation: i64) {
-        let noted = match self.acknowledge(method, space, generation).await {
+    async fn report(&self, stage: Stage, id: i64, space: &SpaceId, generation: i64) {
+        let noted = match self.source.acknowledge(stage, space, generation).await {
             Ok(()) => {
                 self.db
                     .write(move |tx| {
@@ -374,10 +389,10 @@ impl Host {
         };
         match noted {
             Ok(()) => {
-                tracing::info!(space = %space.space_ref(), generation, method, "acknowledged")
+                tracing::info!(space = %space.space_ref(), generation, ?stage, "acknowledged")
             }
             Err(error) => {
-                tracing::warn!(space = %space.space_ref(), generation, method, %error, "not acknowledged");
+                tracing::warn!(space = %space.space_ref(), generation, ?stage, %error, "not acknowledged");
             }
         }
     }
@@ -482,7 +497,7 @@ impl Host {
         let syncer = Arc::new(SpaceSyncer::new(
             config,
             Arc::new(handle),
-            self.auth_provider(job.generation),
+            self.source.auth_provider(job.generation),
             self.resources.clone(),
         ));
         live.insert(job.id, syncer.clone());
@@ -571,7 +586,7 @@ impl Host {
             })
             .await?;
         if is_swept && job.unacknowledged {
-            self.report(ACK_OBSERVED, job.id, &job.space, job.generation)
+            self.report(Stage::Observed, job.id, &job.space, job.generation)
                 .await;
         }
         Ok(())
