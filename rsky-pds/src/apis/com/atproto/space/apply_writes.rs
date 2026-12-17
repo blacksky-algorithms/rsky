@@ -172,11 +172,12 @@ pub async fn space_apply_writes(
             }
         })
         .collect();
-    // `results` is the one output property this method's lexicon declares,
-    // here and in the reference, which computes the commit to notify with but
-    // answers without it. Sending `commit` as well turned every write away
-    // from a client that decodes its lexicon strictly; see the field's own
-    // comment on `ApplyWritesOutput`.
+    // `results` is the one output property this method's lexicon declares
+    // (`lexicons/com/atproto/space/applyWrites.json`), here and in the
+    // reference, which computes the commit to notify with but answers
+    // without it. Sending `commit` as well turned every write away from a
+    // client that decodes its lexicon strictly, so it is not sent and the
+    // output type no longer carries the field.
     Ok(Json(ApplyWritesOutput {
         results: Some(results),
     }))

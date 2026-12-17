@@ -40,12 +40,6 @@ pub struct RepoRef {
     pub hash: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommitMeta {
-    pub rev: String,
-    pub hash: String,
-}
-
 /// A space commit as the 2026-10-22 spaces alpha defines it: unsigned, and
 /// vouched for per request by the `Atproto-Space-Mac` response header rather
 /// than by a signature. [`SignedCommit`] is the earlier shape, which rsky's
