@@ -606,6 +606,14 @@ impl ApplyWritesOp {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApplyWritesOutput {
+    /// The commit the writes landed in. `com.atproto.space.applyWrites`
+    /// declares one output property, `results`, in the reference lexicon and
+    /// in our byte-identical copy of it; the reference computes a commit and
+    /// uses it to notify, but does not answer with it
+    /// (`packages/pds/src/api/com/atproto/space/applyWrites.ts` returns
+    /// `body: { results }`). The field stays so another host's answer still
+    /// parses, and is never written: a strict client refuses a body carrying
+    /// a property its lexicon does not declare.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<CommitMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1470,6 +1478,18 @@ mod tests {
                 ]),
             },
             r#"{"commit":{"rev":"3jzfcijpj2z2c","hash":"ab12"},"results":[{"$type":"com.atproto.space.applyWrites#createResult","uri":"u1","cid":"c1"},{"$type":"com.atproto.space.applyWrites#updateResult","uri":"u2","cid":"c2"},{"$type":"com.atproto.space.applyWrites#deleteResult"}]}"#,
+        );
+        // The shape a host actually answers: `results`, and nothing else. The
+        // lexicon declares no `commit`, and a strict client refuses one.
+        roundtrip(
+            &ApplyWritesOutput {
+                commit: None,
+                results: Some(vec![ApplyWritesResult::Create(CreateResult {
+                    uri: "u1".to_string(),
+                    cid: "c1".to_string(),
+                })]),
+            },
+            r#"{"results":[{"$type":"com.atproto.space.applyWrites#createResult","uri":"u1","cid":"c1"}]}"#,
         );
     }
 

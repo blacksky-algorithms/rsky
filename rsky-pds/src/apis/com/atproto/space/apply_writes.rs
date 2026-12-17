@@ -3,7 +3,7 @@ use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::publish::reject_managed_collections;
 use crate::apis::com::atproto::space::{
-    apply_space_writes, commit_meta, parse_space_uri, prepare_space_record,
+    apply_space_writes, parse_space_uri, prepare_space_record,
     require_repo_matches_subject, valid_key_part,
 };
 use crate::apis::ApiError;
@@ -173,8 +173,13 @@ pub async fn space_apply_writes(
             }
         })
         .collect();
+    // `results` is the one output property this method's lexicon declares,
+    // here and in the reference, which computes the commit to notify with but
+    // answers without it. Sending `commit` as well turned every write away
+    // from a client that decodes its lexicon strictly; see the field's own
+    // comment on `ApplyWritesOutput`.
     Ok(Json(ApplyWritesOutput {
-        commit: Some(commit_meta(&commit)),
+        commit: None,
         results: Some(results),
     }))
 }

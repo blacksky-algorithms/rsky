@@ -1153,6 +1153,18 @@ async fn writes_and_create_space_answer_the_beta_form() {
         body["results"][0]["uri"],
         format!("{beta}/{AUTHOR_DID}/{COLLECTION}/3kbetabatch")
     );
+    // `results` is the one output property the lexicon declares. The
+    // reference computes a commit to notify with and answers without it, and
+    // a client that decodes strictly refuses a body carrying anything more.
+    assert!(
+        body.get("commit").is_none(),
+        "applyWrites answered an undeclared commit: {body}"
+    );
+    assert_eq!(
+        body.as_object().map(|o| o.len()),
+        Some(1),
+        "applyWrites answered more than `results`: {body}"
+    );
 
     let (status, body) = post_json(
         &s.client,
