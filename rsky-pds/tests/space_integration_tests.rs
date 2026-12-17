@@ -9036,3 +9036,33 @@ async fn list_records_still_refuses_a_deleted_space() {
     .await;
     assert_ne!(status, Status::Ok, "a deleted space listed records: {body}");
 }
+
+/// A space whose repo holds no commit yet lists its blobs empty, not refused.
+///
+/// The sibling of `list_records_answers_a_space_whose_repo_is_empty`. The
+/// reference's `listBlobs` asserts the caller's read and the account's
+/// availability and then reads the blob rows, with no repo-state gate
+/// (`packages/pds/src/api/com/atproto/space/listBlobs.ts`), so an empty space
+/// repo lists empty.
+///
+/// Found by Comail's `certify-official-v3-hosted` against the droplet, which
+/// failed at its `inspect-blob-inventory` stage: it takes an inventory of a
+/// fresh space's records *and blobs* before writing anything, and we answered
+/// the blob half with 400 `RepoNotFound`.
+#[tokio::test]
+async fn list_blobs_answers_a_space_whose_repo_is_empty() {
+    let s = setup().await;
+    // setup() creates the space; nothing has been written into it.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listBlobs?space={}&repo={AUTHOR_DID}&limit=1000",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "an empty space repo was refused: {body}");
+    assert_eq!(body["cids"], json!([]), "{body}");
+    assert!(body.get("cursor").is_none(), "{body}");
+}
