@@ -6,12 +6,14 @@ use super::{Provenance, Source, current_generation, progress_of};
 use crate::config::{RECORD_SKIP_BOILERPLATE, ingest_collection_allowed};
 use crate::indexer::IndexerManager;
 use crate::types::{IndexJob, WintermuteError, WriteAction, path_uri};
-use deadpool_postgres::Pool;
+use deadpool_postgres::{Client, Pool};
 use rsky_identity::safe_fetch::{Redirects, SafeClient};
 
 /// How far back an indexed record must date to be pruned: one indexed while
 /// the export was on its way may be newer than it.
 const PRUNE_MARGIN_SECONDS: i64 = 60;
+
+const RECOUNT_LOCK_CLASS: i32 = 4;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Options {
@@ -54,8 +56,9 @@ pub struct Report {
     pub indexed: usize,
     /// Left alone because they are already indexed.
     pub unchanged: usize,
-    /// Not of an indexed collection, or unreadable.
+    /// Of a kind the appview does not index.
     pub skipped: usize,
+    /// Missing from the export, unreadable or not written.
     pub failed: usize,
     pub pruned: Option<Pruned>,
     /// The export is older than what is indexed, so nothing was pruned.
@@ -196,11 +199,12 @@ pub(crate) async fn index_export(
         let record = match export.record(cid) {
             Ok(record) => record,
             Err(e) => {
-                tracing::warn!("skipping {uri}: {e}");
-                report.skipped += 1;
+                tracing::warn!("failed to read {uri}: {e}");
+                report.failed += 1;
                 continue;
             }
         };
+        let taken = IndexerManager::takes_record(did, &collection, &record);
         let job = IndexJob {
             uri,
             cid: cid.to_string(),
@@ -214,7 +218,8 @@ pub(crate) async fn index_export(
             }),
         };
         match IndexerManager::process_job(pool, &job, skip_boilerplate).await {
-            Ok(()) => report.indexed += 1,
+            Ok(()) if taken => report.indexed += 1,
+            Ok(()) => report.skipped += 1,
             Err(e) => {
                 tracing::warn!("failed to index {}: {e}", job.uri);
                 report.failed += 1;
@@ -225,16 +230,33 @@ pub(crate) async fn index_export(
 }
 
 /// Corrects the actor's counts of posts, follows and followers.
-///
-/// The correction is added rather than the count stored, so that a follow
-/// counted meanwhile keeps its effect without anyone waiting for the count.
 pub async fn recount_profile(pool: &Pool, did: &str) -> Result<(), WintermuteError> {
-    let client = pool.get().await?;
-    let row = client
+    let mut client = pool.get().await?;
+    recount_follows(&mut client, did).await?;
+    client
+        .execute(
+            "INSERT INTO profile_agg (did, \"postsCount\") \
+             SELECT $1::varchar, count(*) FROM post WHERE creator = $1::varchar \
+             ON CONFLICT (did) DO UPDATE SET \"postsCount\" = EXCLUDED.\"postsCount\"",
+            &[&did],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Adds what the follow counts are off by, rather than storing the count, so
+/// that a follow counted meanwhile keeps its effect without anyone waiting
+/// for the count. Only another recount waits, or both would add it.
+async fn recount_follows(client: &mut Client, did: &str) -> Result<(), WintermuteError> {
+    let txn = client.transaction().await?;
+    txn.execute(
+        "SELECT pg_advisory_xact_lock($1, hashtext($2))",
+        &[&RECOUNT_LOCK_CLASS, &did],
+    )
+    .await?;
+    let row = txn
         .query_one(
-            "SELECT (SELECT count(*) FROM post WHERE creator = a.did) \
-                      - COALESCE(p.\"postsCount\", 0), \
-                    (SELECT count(*) FROM follow WHERE creator = a.did) \
+            "SELECT (SELECT count(*) FROM follow WHERE creator = a.did) \
                       - COALESCE(p.\"followsCount\", 0), \
                     (SELECT count(*) FROM follow WHERE \"subjectDid\" = a.did) \
                       - COALESCE(p.\"followersCount\", 0) \
@@ -242,19 +264,17 @@ pub async fn recount_profile(pool: &Pool, did: &str) -> Result<(), WintermuteErr
             &[&did],
         )
         .await?;
-    let [posts, follows, followers]: [i64; 3] = [row.get(0), row.get(1), row.get(2)];
-    client
-        .execute(
-            "INSERT INTO profile_agg AS p (did, \"postsCount\", \"followsCount\", \"followersCount\") \
-             VALUES ($1, $2, $3, $4) ON CONFLICT (did) DO UPDATE SET \
-               \"postsCount\" = \
-                 GREATEST(COALESCE(p.\"postsCount\", 0) + EXCLUDED.\"postsCount\", 0), \
-               \"followsCount\" = \
-                 GREATEST(COALESCE(p.\"followsCount\", 0) + EXCLUDED.\"followsCount\", 0), \
-               \"followersCount\" = \
-                 GREATEST(COALESCE(p.\"followersCount\", 0) + EXCLUDED.\"followersCount\", 0)",
-            &[&did, &posts, &follows, &followers],
-        )
-        .await?;
+    let [follows, followers]: [i64; 2] = [row.get(0), row.get(1)];
+    txn.execute(
+        "INSERT INTO profile_agg AS p (did, \"followsCount\", \"followersCount\") \
+         VALUES ($1, $2, $3) ON CONFLICT (did) DO UPDATE SET \
+           \"followsCount\" = \
+             GREATEST(COALESCE(p.\"followsCount\", 0) + EXCLUDED.\"followsCount\", 0), \
+           \"followersCount\" = \
+             GREATEST(COALESCE(p.\"followersCount\", 0) + EXCLUDED.\"followersCount\", 0)",
+        &[&did, &follows, &followers],
+    )
+    .await?;
+    txn.commit().await?;
     Ok(())
 }

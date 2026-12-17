@@ -79,6 +79,7 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, args: &Args) -> 
             "  Pruned: {} absent from the repo, {} still indexed",
             pruned.absent, pruned.remaining
         );
+        println!("  Evicted: {} of others from its lists", pruned.evicted);
     }
     println!(
         "  Indexed: {}, Skipped: {}, Failed: {}",

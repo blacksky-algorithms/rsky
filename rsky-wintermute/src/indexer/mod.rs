@@ -3167,6 +3167,32 @@ impl IndexerManager {
             .collect()
     }
 
+    /// What a graph record points at: its subject and, for an item, its list.
+    fn graph_pointers(
+        table: &graph::GraphTable,
+        record: &serde_json::Value,
+    ) -> Result<(String, Option<String>), WintermuteError> {
+        // Longer than any real one, and than its index would take.
+        let pointer = |name: &str| {
+            sanitize_opt(record.get(name).and_then(|v| v.as_str()))
+                .filter(|value| value.len() <= GRAPH_POINTER_MAX)
+                .ok_or_else(|| WintermuteError::Other(format!("record has no usable {name}")))
+        };
+        let list = (*table == graph::LIST_ITEM)
+            .then(|| pointer("list"))
+            .transpose()?;
+        Ok((pointer("subject")?, list))
+    }
+
+    /// Whether a record by `did` is one that a graph table would take, which
+    /// any record of another collection is.
+    pub(crate) fn takes_record(did: &str, collection: &str, record: &serde_json::Value) -> bool {
+        graph::graph_table(collection).is_none_or(|table| {
+            Self::graph_pointers(table, record)
+                .is_ok_and(|(_, list)| list.is_none_or(|list| graph::owns_list(did, &list)))
+        })
+    }
+
     fn graph_write(
         table: &graph::GraphTable,
         job: &IndexJob,
@@ -3180,18 +3206,7 @@ impl IndexerManager {
             .record
             .as_ref()
             .ok_or_else(|| WintermuteError::Other("missing record for create/update".into()))?;
-        let field = |name: &str| sanitize_opt(record.get(name).and_then(|v| v.as_str()));
-        // Longer than any real one, and than its index would take.
-        let pointer = |name: &str| {
-            field(name)
-                .filter(|value| value.len() <= GRAPH_POINTER_MAX)
-                .ok_or_else(|| WintermuteError::Other(format!("record has no usable {name}")))
-        };
-        let list = if *table == graph::LIST_ITEM {
-            Some(pointer("list")?)
-        } else {
-            None
-        };
+        let (subject, list) = Self::graph_pointers(table, record)?;
         let recorded =
             !(skip_boilerplate && crate::config::boilerplate_collection(table.collection));
         let (created_at, (via, via_cid)) = if *table == graph::FOLLOW {
@@ -3202,7 +3217,8 @@ impl IndexerManager {
             if *table == graph::BLOCK {
                 metrics::INDEXER_BLOCK_EVENTS_TOTAL.inc();
             }
-            let created_at = field("createdAt").filter(|at| at.len() <= GRAPH_POINTER_MAX);
+            let created_at = sanitize_opt(record.get("createdAt").and_then(|v| v.as_str()))
+                .filter(|at| at.len() <= GRAPH_POINTER_MAX);
             (
                 created_at.unwrap_or_else(|| job.indexed_at.clone()),
                 (None, None),
@@ -3212,7 +3228,7 @@ impl IndexerManager {
             uri,
             cid: job.cid.clone(),
             creator: did.to_owned(),
-            subject: pointer("subject")?,
+            subject,
             list,
             via: sanitize_opt(via.as_deref()),
             via_cid: sanitize_opt(via_cid.as_deref()),
@@ -3915,7 +3931,7 @@ impl IndexerManager {
         pool: &Pool,
         label_event: &crate::types::LabelEvent,
     ) -> Result<(), WintermuteError> {
-        labels::store(pool, std::slice::from_ref(label_event), None).await
+        labels::store(pool, std::slice::from_ref(label_event)).await
     }
 
     async fn index_post(

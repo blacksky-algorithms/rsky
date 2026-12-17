@@ -67,6 +67,8 @@ async fn forget(pool: &Pool, did: &str) {
     for (table, column) in [
         ("follow", "creator"),
         ("list_block", "creator"),
+        ("list_item", "creator"),
+        ("post", "creator"),
         ("record", "did"),
         ("profile_agg", "did"),
         ("wintermute.graph_revision", "uri"),
@@ -234,7 +236,7 @@ async fn an_export_repairs_changed_missing_and_stale_rows() {
         skipped: 1,
         pruned: Some(Pruned {
             absent: 1,
-            remaining: 0,
+            ..Pruned::default()
         }),
         ..Report::default()
     };
@@ -348,7 +350,7 @@ async fn a_second_record_for_one_follow_is_missing_only_once() {
 }
 
 #[tokio::test]
-async fn a_record_that_cannot_be_read_is_skipped() {
+async fn a_record_that_cannot_be_read_leaves_the_export_unfinished() {
     let pool = pool("direct_skip_test").await;
     let did = "did:plc:wintermute-unindexable";
     forget(&pool, did).await;
@@ -362,8 +364,48 @@ async fn a_record_that_cannot_be_read_is_skipped() {
     let report = index_export(&pool, did, &car, &known(LONG_AGO), Options::default())
         .await
         .unwrap();
-    assert_eq!((report.records, report.indexed, report.skipped), (2, 1, 1));
+    assert_eq!((report.records, report.indexed), (2, 1));
+    assert_eq!((report.skipped, report.failed), (0, 1));
+    assert!(!report.complete());
     assert_eq!(followed(&pool, did).await, ["did:plc:a"]);
+}
+
+#[tokio::test]
+async fn an_item_of_another_authors_list_is_skipped() {
+    let pool = pool("direct_item_test").await;
+    let did = "did:plc:wintermute-direct-item";
+    forget(&pool, did).await;
+    let item = |rkey: &str, owner: &str| RecordCreateOrUpdateOp {
+        collection: "app.bsky.graph.listitem".to_owned(),
+        record: serde_json::from_value(json!({
+            "$type": "app.bsky.graph.listitem",
+            "list": format!("at://{owner}/app.bsky.graph.list/l"),
+            "subject": "did:plc:a",
+            "createdAt": LONG_AGO,
+        }))
+        .unwrap(),
+        ..follow(rkey, "")
+    };
+    let mut repo = TestRepo::create(did, &[]).await;
+    repo.write(vec![
+        RecordWriteOp::Create(item("own", did)),
+        RecordWriteOp::Create(item("other", "did:plc:owner")),
+    ])
+    .await;
+    let options = Options {
+        prune: true,
+        missing_only: true,
+        current_only: true,
+    };
+    let car = repo.car().await;
+    for (indexed, unchanged) in [(1, 0), (0, 1)] {
+        let report = index_export(&pool, did, &car, &known(LONG_AGO), options)
+            .await
+            .unwrap();
+        assert_eq!((report.indexed, report.unchanged), (indexed, unchanged));
+        assert_eq!(report.skipped, 1);
+        assert!(report.complete());
+    }
 }
 
 /// A follow counted while a recount is under way keeps its effect.
@@ -398,31 +440,86 @@ async fn a_recount_keeps_what_is_counted_meanwhile() {
     .unwrap();
     let recount = tokio::spawn(async move { recount_profile(&recounting, did).await });
     let watcher = shared.get().await.unwrap();
-    loop {
-        let waiting: i64 = watcher
-            .query_one(
-                "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
-                &[&live_pid],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        if waiting > 0 {
-            break;
-        }
+    while waiting_on(&watcher, live_pid).await == 0 {
         tokio::task::yield_now().await;
     }
     txn.commit().await.unwrap();
     recount.await.unwrap().unwrap();
-    let follows: i64 = watcher
+    assert_eq!(counts(&watcher, did).await, (0, 3));
+}
+
+/// How many sessions wait for the one with `pid`, or for one that does.
+async fn waiting_on(watcher: &deadpool_postgres::Client, pid: i32) -> i64 {
+    watcher
         .query_one(
-            "SELECT \"followsCount\" FROM profile_agg WHERE did = $1",
-            &[&did],
+            "WITH RECURSIVE waiting AS ( \
+                 SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) \
+                 UNION SELECT a.pid FROM pg_stat_activity a, waiting w \
+                 WHERE w.pid = ANY(pg_blocking_pids(a.pid)) \
+             ) SELECT count(*) FROM waiting",
+            &[&pid],
         )
         .await
         .unwrap()
+        .get(0)
+}
+
+/// `(postsCount, followsCount)`.
+async fn counts(client: &deadpool_postgres::Client, did: &str) -> (i64, i64) {
+    let row = client
+        .query_one(
+            "SELECT \"postsCount\", \"followsCount\" FROM profile_agg WHERE did = $1",
+            &[&did],
+        )
+        .await
+        .unwrap();
+    (row.get(0), row.get(1))
+}
+
+/// Two recounts that overlap correct the counts once, and the posts are
+/// counted anew, because a post and its count are not written together.
+#[tokio::test]
+async fn recounts_of_one_actor_take_turns() {
+    let shared = pool("recounts_test").await;
+    let did = "did:plc:wintermute-twice-recounted";
+    forget(&shared, did).await;
+    for rkey in ["a", "b"] {
+        index_old_follow(&shared, did, rkey, &format!("did:plc:{rkey}")).await;
+    }
+    execute(
+        &shared,
+        &format!(
+            "INSERT INTO profile_agg (did, \"followsCount\") VALUES ('{did}', 0); \
+             INSERT INTO post (uri, cid, creator, text, \"createdAt\", \"indexedAt\") \
+             VALUES ('at://{did}/app.bsky.feed.post/p', 'c', '{did}', 't', '{LONG_AGO}', '{LONG_AGO}')"
+        ),
+    )
+    .await;
+
+    let mut live = shared.get().await.unwrap();
+    let live_pid: i32 = live
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
         .get(0);
-    assert_eq!(follows, 3);
+    let txn = live.transaction().await.unwrap();
+    txn.batch_execute(&format!(
+        "UPDATE profile_agg SET \"postsCount\" = 50 WHERE did = '{did}'"
+    ))
+    .await
+    .unwrap();
+    let recounting = pool("recounting_test").await;
+    let recounts = [recounting.clone(), recounting]
+        .map(|pool| tokio::spawn(async move { recount_profile(&pool, did).await }));
+    let watcher = shared.get().await.unwrap();
+    while waiting_on(&watcher, live_pid).await < 2 {
+        tokio::task::yield_now().await;
+    }
+    txn.commit().await.unwrap();
+    for recount in recounts {
+        recount.await.unwrap().unwrap();
+    }
+    assert_eq!(counts(&watcher, did).await, (1, 2));
 }
 
 #[tokio::test]

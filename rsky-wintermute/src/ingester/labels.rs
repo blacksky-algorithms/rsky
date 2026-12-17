@@ -1,6 +1,6 @@
 use super::{INTAKE_BATCH_MAX, StreamEnd, drain_ready, subscribe_url};
 use crate::config::DB_POOL_SIZE;
-use crate::indexer::labels::{Position, store};
+use crate::indexer::labels::Stream;
 use crate::types::{Label, LabelEvent, WintermuteError};
 use crate::{SHUTDOWN, metrics, storage::Storage};
 use deadpool_postgres::{Config, ManagerConfig, Pool, RecyclingMethod, Runtime};
@@ -12,6 +12,9 @@ use std::time::Duration;
 use tokio::time::interval;
 use tokio_postgres::NoTls;
 use tokio_tungstenite::tungstenite::Message;
+
+/// How long to wait before asking again for a stream another instance has.
+const CLAIM_INTERVAL: Duration = Duration::from_secs(2);
 
 pub async fn subscribe_labels(
     storage: Arc<Storage>,
@@ -63,18 +66,54 @@ pub async fn subscribe_labels(
     Ok(())
 }
 
+/// Waits until no other instance stores the labels of this host, holding
+/// nothing meanwhile; `None` at shutdown.
+async fn claim(pool: &Pool, labeler_host: &str) -> Result<Option<Stream>, WintermuteError> {
+    let service = format!("labels:{labeler_host}");
+    let mut waiting = false;
+    while !SHUTDOWN.load(Ordering::Relaxed) {
+        let claimed = Stream::claim(pool, &service).await?;
+        if claimed.is_some() {
+            return Ok(claimed);
+        }
+        if !waiting {
+            tracing::info!("another instance stores labels from {labeler_host}, waiting");
+            waiting = true;
+        }
+        tokio::time::sleep(CLAIM_INTERVAL).await;
+    }
+    Ok(None)
+}
+
+/// Where the label stream of a host is. Only a loopback address can ask to be
+/// reached without encryption.
+pub(crate) fn label_stream_url(labeler_host: &str) -> Result<url::Url, WintermuteError> {
+    let url_of = |host: &str| {
+        subscribe_url(host, "com.atproto.label.subscribeLabels")
+            .map_err(|e| WintermuteError::Other(format!("invalid url: {e}")))
+    };
+    let url = url_of(labeler_host)?;
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        _ => false,
+    };
+    match labeler_host.split_once("://") {
+        Some((_, host)) if !loopback => url_of(host),
+        _ => Ok(url),
+    }
+}
+
 pub(crate) async fn connect_and_stream(
     _storage: &Storage,
     labeler_host: &str,
     pool: &Pool,
 ) -> Result<(), WintermuteError> {
-    let cursor_key = format!("labels:{labeler_host}");
-
-    // Get cursor from postgres sub_state table
-    let cursor = get_cursor_from_postgres(pool, &cursor_key).await?;
-
-    let mut url = subscribe_url(labeler_host, "com.atproto.label.subscribeLabels")
-        .map_err(|e| WintermuteError::Other(format!("invalid url: {e}")))?;
+    let mut url = label_stream_url(labeler_host)?;
+    let Some(mut stream) = claim(pool, labeler_host).await? else {
+        return Ok(());
+    };
+    let cursor = stream.received();
 
     // Always pass cursor - if 0, starts from beginning (replays all historical labels)
     url.query_pairs_mut()
@@ -106,11 +145,7 @@ pub(crate) async fn connect_and_stream(
         }
     });
 
-    let mut position = Position {
-        service: &cursor_key,
-        received: cursor,
-    };
-    let streamed = store_stream(pool, labeler_host, &mut position, &mut read).await;
+    let streamed = store_stream(labeler_host, &mut stream, &mut read).await;
     ping_task.abort();
     metrics::INGESTER_WEBSOCKET_CONNECTIONS
         .with_label_values(&["labels"])
@@ -121,9 +156,8 @@ pub(crate) async fn connect_and_stream(
 /// Stores label events in the order they arrive. The first that cannot be
 /// stored ends the stream, so that none after it is stored ahead of it.
 pub(crate) async fn store_stream<S, E>(
-    pool: &Pool,
     labeler_host: &str,
-    position: &mut Position<'_>,
+    stream: &mut Stream,
     read: &mut S,
 ) -> Result<(), WintermuteError>
 where
@@ -140,13 +174,11 @@ where
             .iter()
             .filter_map(|data| parse_or_skip(data, labeler_host))
             .collect();
-        store(pool, &events, Some(position))
-            .await
-            .inspect_err(|_| {
-                metrics::INGESTER_ERRORS_TOTAL
-                    .with_label_values(&["label_store"])
-                    .inc();
-            })?;
+        stream.store(&events).await.inspect_err(|_| {
+            metrics::INGESTER_ERRORS_TOTAL
+                .with_label_values(&["label_store"])
+                .inc();
+        })?;
         metrics::INGESTER_FIREHOSE_EVENTS_TOTAL
             .with_label_values(&["label_live"])
             .inc_by(events.len() as u64);
@@ -243,16 +275,4 @@ pub fn parse_label_message(data: &[u8]) -> Result<Option<LabelEvent>, Wintermute
         seq: body.seq,
         labels,
     }))
-}
-
-async fn get_cursor_from_postgres(pool: &Pool, service: &str) -> Result<i64, WintermuteError> {
-    let client = pool.get().await?;
-    let row = client
-        .query_opt(
-            "SELECT cursor FROM sub_state WHERE service = $1",
-            &[&service],
-        )
-        .await?;
-
-    Ok(row.map_or(0, |r| r.get::<_, i64>("cursor")))
 }

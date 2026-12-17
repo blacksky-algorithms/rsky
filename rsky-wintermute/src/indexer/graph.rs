@@ -10,6 +10,9 @@
 //! One record is indexed per relationship. Others that say the same are kept
 //! in `wintermute.graph_duplicate`, and one takes over when the indexed
 //! record is deleted or edited to say something else.
+//!
+//! A list holds only what its owner put on it: an item in another author's
+//! repository is not indexed.
 
 use crate::types::WintermuteError;
 use deadpool_postgres::{Client, Transaction};
@@ -22,7 +25,7 @@ const GRAPH_LOCK_CLASS: i32 = 2;
 #[derive(Debug, PartialEq, Eq)]
 pub struct GraphTable {
     pub collection: &'static str,
-    name: &'static str,
+    pub name: &'static str,
     /// The column that is unique together with the subject.
     holder: &'static str,
     subject: &'static str,
@@ -68,6 +71,8 @@ pub const LIST_BLOCK: GraphTable = GraphTable {
     counted: false,
 };
 
+pub const TABLES: [&GraphTable; 4] = [&FOLLOW, &BLOCK, &LIST_ITEM, &LIST_BLOCK];
+
 impl GraphTable {
     /// An insert of the rows of `source`, less any whose relationship another
     /// record holds.
@@ -91,9 +96,23 @@ impl GraphTable {
 /// The graph table `collection` is indexed into, if it is a graph collection.
 #[must_use]
 pub fn graph_table(collection: &str) -> Option<&'static GraphTable> {
-    [&FOLLOW, &BLOCK, &LIST_ITEM, &LIST_BLOCK]
+    TABLES
         .into_iter()
         .find(|table| table.collection == collection)
+}
+
+/// Whether `list` is in the repository of `did`.
+#[must_use]
+pub fn owns_list(did: &str, list: &str) -> bool {
+    list.strip_prefix("at://")
+        .and_then(|rest| rest.strip_prefix(did))
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// [`owns_list`] for two SQL expressions.
+#[must_use]
+pub fn owns_list_sql(did: &str, list: &str) -> String {
+    format!("starts_with({list}, 'at://' || {did} || '/')")
 }
 
 /// One created or edited graph record.
@@ -131,6 +150,12 @@ impl GraphWrite {
             holder: self.list.as_ref().unwrap_or(&self.creator).clone(),
             subject: self.subject.clone(),
         }
+    }
+
+    fn belongs(&self) -> bool {
+        self.list
+            .as_ref()
+            .is_none_or(|list| owns_list(&self.creator, list))
     }
 }
 
@@ -481,13 +506,14 @@ async fn promote(
                  FROM unnest($1::text[], $2::text[]) AS v(holder, subject) \
                  JOIN wintermute.graph_duplicate d \
                    ON d.subject = v.subject AND COALESCE(d.list, d.creator) = v.holder \
-                 WHERE split_part(d.uri, '/', 4) = $3 \
+                 WHERE split_part(d.uri, '/', 4) = $3 AND (d.list IS NULL OR {owned}) \
                  ORDER BY v.holder, v.subject, d.takedown_ref IS NOT NULL, d.uri \
              ), promoted AS ( \
                  {insert} RETURNING uri, {holder} AS holder, {subject} AS subject \
              ) \
              DELETE FROM wintermute.graph_duplicate d USING promoted p WHERE d.uri = p.uri \
              RETURNING p.uri, d.takedown_ref, p.holder, p.subject",
+            owned = owns_list_sql("d.creator", "d.list"),
             insert = table.insert_from("next s"),
             holder = table.holder,
             subject = table.subject,
@@ -556,6 +582,17 @@ async fn record(txn: &Transaction<'_>, writes: &[&GraphWrite]) -> Result<(), Win
     Ok(())
 }
 
+async fn unrecord(txn: &Transaction<'_>, uris: &[&str]) -> Result<(), WintermuteError> {
+    if uris.is_empty() {
+        return Ok(());
+    }
+    let statement = txn
+        .prepare_cached("DELETE FROM record WHERE uri = ANY($1)")
+        .await?;
+    txn.execute(&statement, &[&uris]).await?;
+    Ok(())
+}
+
 async fn remember(txn: &Transaction<'_>, writes: &[&GraphWrite]) -> Result<(), WintermuteError> {
     if writes.is_empty() {
         return Ok(());
@@ -619,6 +656,7 @@ pub async fn write(
     let mut replaced: Vec<String> = Vec::new();
     let mut duplicates: Vec<&str> = Vec::new();
     let mut remembered: Vec<&GraphWrite> = Vec::new();
+    let mut unrecorded: Vec<&str> = Vec::new();
     let mut exports: BTreeMap<&str, &str> = BTreeMap::new();
     for (write, stored) in writes.iter().zip(stored(&txn, table, &writes).await?) {
         let decision = stored.decide(write, mode.force);
@@ -626,16 +664,22 @@ pub async fn write(
             written.refused.insert(write.uri.clone());
             continue;
         }
-        applied.push(write);
-        if decision != Decision::Keep {
-            fresh.push(write);
+        let belongs = write.belongs();
+        if belongs {
+            applied.push(write);
+            if decision != Decision::Keep {
+                fresh.push(write);
+            }
+        } else if stored.recorded.is_some() {
+            unrecorded.push(&write.uri);
         }
+        let vacates = decision == Decision::Replace || (!belongs && stored.cid.is_some());
         if stored.duplicate {
             duplicates.push(&write.uri);
-        } else if decision == Decision::Replace {
+        } else if vacates {
             replaced.push(write.uri.clone());
         }
-        if write.edited || decision == Decision::Replace || stored.remembered.is_some() {
+        if write.edited || vacates || stored.remembered.is_some() {
             remembered.push(write);
         }
         if write.exported && stored.exported.is_none_or(|rev| rev < write.rev) {
@@ -655,6 +699,7 @@ pub async fn write(
     takedowns.retain(|uri, _| written.changed.contains(uri));
     restore_takedowns(&txn, table, &takedowns).await?;
     record(&txn, &applied).await?;
+    unrecord(&txn, &unrecorded).await?;
     remember(&txn, &remembered).await?;
     note_exports(&txn, &exports).await?;
 
@@ -743,6 +788,30 @@ pub async fn delete(
     }
     txn.commit().await?;
     Ok(())
+}
+
+/// Removes the items others put on an author's lists, for which the author's
+/// own take over, and returns how many there were.
+pub async fn evict_strangers(client: &mut Client, owner: &str) -> Result<usize, WintermuteError> {
+    let txn = client.transaction().await?;
+    lock_authors(&txn, &[owner.to_owned()]).await?;
+    let rows = txn
+        .query(
+            "WITH evicted AS ( \
+                 DELETE FROM list_item t USING list l \
+                 WHERE l.creator = $1 AND t.\"listUri\" = l.uri AND t.creator <> l.creator \
+                 RETURNING t.uri, t.\"listUri\", t.\"subjectDid\" \
+             ), unrecorded AS ( \
+                 DELETE FROM record r USING evicted e WHERE r.uri = e.uri \
+             ) \
+             SELECT \"listUri\", \"subjectDid\" FROM evicted",
+            &[&owner],
+        )
+        .await?;
+    let vacated = rows.iter().map(|row| relationship_at(row, 0)).collect();
+    promote(&txn, &LIST_ITEM, &vacated).await?;
+    txn.commit().await?;
+    Ok(rows.len())
 }
 
 /// Forgets every revision kept for an author. Only a finished reconciliation

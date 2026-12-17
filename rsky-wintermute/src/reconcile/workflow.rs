@@ -7,7 +7,8 @@
 
 use super::frontier::{Frontier, FrontierClient};
 use super::{GateMode, progress_of};
-use crate::indexer::{IndexerManager, graph};
+use crate::indexer::tables::uri_collection;
+use crate::indexer::{IndexerManager, bulk, graph};
 use crate::types::{IndexJob, WintermuteError, WriteAction, path_uri};
 use deadpool_postgres::{Client, Pool};
 use lexicon_cid::Cid;
@@ -16,6 +17,7 @@ use rsky_repo::storage::memory_blockstore::MemoryBlockstore;
 use rsky_repo::storage::readable_blockstore::ReadableBlockstore;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -183,33 +185,85 @@ pub async fn car_contents(car_bytes: &[u8], did: &str) -> Result<CarContents, Wi
     })
 }
 
+/// What is indexed for one address.
+#[derive(Debug, Default)]
 struct Downstream {
-    cid: String,
-    rev: String,
+    /// CID of its row in the `record` table.
+    recorded: Option<String>,
+    /// CID of its row in a graph table, or of the duplicate kept for one.
+    typed: Option<String>,
+    /// The newest revision known for it. A graph row has none of its own.
+    rev: Option<String>,
+}
+
+impl Downstream {
+    /// Whether every table that should hold the address holds this version.
+    fn holds(&self, uri: &str, cid: &str) -> bool {
+        let is = |held: &Option<String>| held.as_deref() == Some(cid);
+        if uri_collection(uri).is_some_and(|collection| graph::graph_table(&collection).is_some()) {
+            is(&self.typed) && (self.recorded.is_none() || is(&self.recorded))
+        } else {
+            is(&self.recorded)
+        }
+    }
+
+    /// Whether another version than `cid` is held that may be newer than the
+    /// repository.
+    fn overrides(&self, cid: Option<&str>, repo_rev: &str, newer_history: bool) -> bool {
+        let differs = [&self.recorded, &self.typed]
+            .into_iter()
+            .flatten()
+            .any(|held| Some(held.as_str()) != cid);
+        differs
+            && self
+                .rev
+                .as_deref()
+                .map_or(newer_history, |rev| rev > repo_rev)
+    }
 }
 
 async fn downstream_records(
     client: &Client,
     did: &str,
 ) -> Result<HashMap<String, Downstream>, WintermuteError> {
-    let rows = client
-        .query(
-            "SELECT uri, cid, COALESCE(rev, '') FROM record WHERE did = $1",
-            &[&did],
-        )
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| {
-            (
-                row.get::<_, String>(0),
-                Downstream {
-                    cid: row.get(1),
-                    rev: row.get(2),
-                },
-            )
-        })
-        .collect())
+    let mut sql =
+        String::from("SELECT uri, cid, COALESCE(rev, ''), false FROM record WHERE did = $1");
+    for table in graph::TABLES {
+        let _ = write!(
+            sql,
+            " UNION ALL SELECT t.uri, t.cid, g.rev, true FROM {} t \
+             LEFT JOIN wintermute.graph_revision g ON g.uri = t.uri WHERE t.creator = $1",
+            table.name
+        );
+    }
+    sql.push_str(
+        " UNION ALL SELECT d.uri, d.cid, g.rev, true FROM wintermute.graph_duplicate d \
+         LEFT JOIN wintermute.graph_revision g ON g.uri = d.uri \
+         WHERE d.uri >= 'at://' || $1 || '/' AND d.uri < 'at://' || $1 || '0'",
+    );
+    let mut downstream: HashMap<String, Downstream> = HashMap::new();
+    for row in client.query(&sql, &[&did]).await? {
+        let held = downstream.entry(row.get(0)).or_default();
+        let cid = Some(row.get(1));
+        if row.get(3) {
+            held.typed = cid;
+        } else {
+            held.recorded = cid;
+        }
+        held.rev = held.rev.take().max(row.get(2));
+    }
+    Ok(downstream)
+}
+
+/// Whether a job can change what is indexed: one of a collection that is not
+/// kept, or whose record cannot be stored, is dropped.
+fn takes_effect(job: &IndexJob) -> bool {
+    uri_collection(&job.uri)
+        .is_some_and(|collection| crate::config::record_collection_allowed(&collection))
+        && job
+            .record
+            .as_ref()
+            .is_none_or(|record| bulk::storable_json(record, &job.uri).is_ok())
 }
 
 /// The highest of the revisions present.
@@ -421,40 +475,34 @@ fn plan(
         records_inserted: 0,
         newer_downstream: Vec::new(),
     };
+    let newer_history = frontier_rev.is_some_and(|frontier| frontier > repo_rev);
     let mut uris: Vec<&String> = downstream.keys().collect();
     uris.sort();
     for uri in uris {
         let stored = &downstream[uri];
-        match contents.records.get(uri) {
-            None => {
-                if stored.rev.as_str() <= repo_rev {
-                    plan.jobs.push(delete_job(uri, repo_rev));
-                    plan.phantoms_deleted += 1;
-                } else if reset_to_repo {
-                    plan.jobs.push(delete_job(uri, &stored.rev));
-                    plan.phantoms_deleted += 1;
-                } else {
-                    plan.newer_downstream.push(uri.clone());
-                }
-            }
-            Some((cid, json)) if *cid != stored.cid => {
-                if stored.rev.as_str() <= repo_rev {
-                    plan.jobs.push(create_job(uri, cid, json, repo_rev));
-                    plan.records_overwritten += 1;
-                } else if reset_to_repo {
-                    plan.jobs.push(delete_job(uri, &stored.rev));
-                    plan.jobs.push(create_job(uri, cid, json, repo_rev));
-                    plan.records_overwritten += 1;
-                } else {
-                    plan.newer_downstream.push(uri.clone());
-                }
-            }
-            Some(_) => {}
+        let record = contents.records.get(uri);
+        if record.is_some_and(|(cid, _)| stored.holds(uri, cid)) {
+            continue;
+        }
+        let cid = record.map(|(cid, _)| cid.as_str());
+        let newer = stored.overrides(cid, repo_rev, newer_history);
+        if newer && !reset_to_repo {
+            plan.newer_downstream.push(uri.clone());
+            continue;
+        }
+        if newer || record.is_none() {
+            let rev = stored.rev.as_deref().unwrap_or_default().max(repo_rev);
+            plan.jobs.push(delete_job(uri, rev));
+        }
+        if let Some((cid, json)) = record {
+            plan.jobs.push(create_job(uri, cid, json, repo_rev));
+            plan.records_overwritten += 1;
+        } else {
+            plan.phantoms_deleted += 1;
         }
     }
     // absent downstream: an insert is safe only when no newer downstream
     // history could explain the absence
-    let newer_history = frontier_rev.is_some_and(|frontier| frontier > repo_rev);
     let mut missing: Vec<(&String, &(String, serde_json::Value))> = contents
         .records
         .iter()
@@ -534,6 +582,11 @@ async fn reconcile_fenced(
         contents = car_contents(&pds.repo_car(did).await?, did).await?;
         frontier = pds.frontier(did).await?;
     }
+    // What the appview would not index is, for it, not in the repository.
+    contents.records.retain(|uri, (_, record)| {
+        let collection = uri_collection(uri).unwrap_or_default();
+        IndexerManager::takes_record(did, &collection, record)
+    });
     let progress = progress_of(client, did).await?;
     let progress_rev = progress.as_ref().map(|progress| progress.max_rev.clone());
     if !frontier.complete && !opts.break_glass {
@@ -663,6 +716,16 @@ async fn reconcile_fenced(
                 "reconciliation write failed: {e}; the actor stays fenced"
             )));
         }
+    }
+    let settled = downstream_records(client, did).await?;
+    let mut left = self::plan(&contents, &settled, None, true).jobs;
+    left.retain(|(_, job)| takes_effect(job));
+    if let Some((_, job)) = left.first() {
+        return Err(WintermuteError::Other(format!(
+            "{} records still differ after reconciliation, such as {}; the actor stays fenced",
+            left.len(),
+            job.uri
+        )));
     }
     if history_complete
         && persisted_boundary(client, did).await?.as_deref() != Some(boundary.as_str())

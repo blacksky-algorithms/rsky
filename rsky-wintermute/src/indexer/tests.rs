@@ -4212,7 +4212,8 @@ mod indexer_tests {
             pruned,
             Pruned {
                 absent: 5,
-                remaining: 0
+                remaining: 0,
+                ..Pruned::default()
             }
         );
         assert_eq!(prune_indexed(&pool, did).await, kept);
@@ -4229,7 +4230,8 @@ mod indexer_tests {
             again,
             Pruned {
                 absent: 0,
-                remaining: 0
+                remaining: 0,
+                ..Pruned::default()
             }
         );
         prune_reset(&pool, did).await;
@@ -4283,7 +4285,8 @@ mod indexer_tests {
             pruned,
             Pruned {
                 absent: 2,
-                remaining: 1
+                remaining: 1,
+                ..Pruned::default()
             }
         );
         assert_eq!(
@@ -4902,7 +4905,8 @@ mod indexer_tests {
             pruned,
             Pruned {
                 absent: 1,
-                remaining: 1
+                remaining: 1,
+                ..Pruned::default()
             }
         );
         prune_reset(&pool, did).await;

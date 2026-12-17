@@ -1130,6 +1130,169 @@ async fn a_failed_write_leaves_nothing_behind() {
         .unwrap();
 }
 
+const LIST_ITEM: &str = "app.bsky.graph.listitem";
+
+/// An item by `author` that puts their target `a` on a list of `owner`.
+fn item_of(author: &Author, owner: &str, action: WriteAction, rkey: &str, rev: &str) -> IndexJob {
+    let mut job = author.job(action, LIST_ITEM, rkey, "a", rev);
+    let list = author.target("a");
+    job.record.as_mut().unwrap()["list"] =
+        json!(format!("at://{owner}/app.bsky.graph.list/{list}"));
+    job
+}
+
+/// Everything kept for one address, if anything is.
+async fn kept(author: &Author, rkey: &str) -> (bool, bool, bool) {
+    let row = author
+        .client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM list_item WHERE uri = $1), \
+                    EXISTS (SELECT 1 FROM record WHERE uri = $1), \
+                    EXISTS (SELECT 1 FROM wintermute.graph_duplicate WHERE uri = $1)",
+            &[&author.uri(LIST_ITEM, rkey)],
+        )
+        .await
+        .unwrap();
+    (row.get(0), row.get(1), row.get(2))
+}
+
+#[tokio::test]
+async fn an_item_belongs_to_the_owner_of_its_list() {
+    let nothing = (false, false, false);
+    everywhere("owner", async |author, collection| {
+        if collection != LIST_ITEM {
+            return;
+        }
+        let longer = format!("{}-longer", author.did);
+        for (at, owner) in ["did:plc:another", longer.as_str(), ""]
+            .into_iter()
+            .enumerate()
+        {
+            let rkey = format!("other{at}");
+            author
+                .apply(vec![item_of(&author, owner, Create, &rkey, "3a")])
+                .await;
+            assert_eq!(kept(&author, &rkey).await, nothing, "{owner}");
+        }
+        let remembered: i64 = author
+            .client
+            .query_one(
+                "SELECT count(*) FROM wintermute.graph_revision WHERE strpos(uri, $1) > 0",
+                &[&author.did],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(remembered, 0);
+
+        // An edit that moves an item there removes what it said before.
+        for rkey in ["r", "s", "t"] {
+            author
+                .apply(vec![author.job(Create, LIST_ITEM, rkey, "a", "3a")])
+                .await;
+        }
+        author
+            .assert_relationships(LIST_ITEM, &[("r", "a")], &["s", "t"])
+            .await;
+        let moved = |rkey| item_of(&author, "did:plc:another", Update, rkey, "3c");
+        author.apply(vec![moved("t")]).await;
+        assert_eq!(kept(&author, "t").await, nothing);
+        author
+            .assert_relationships(LIST_ITEM, &[("r", "a")], &["s"])
+            .await;
+        author.apply(vec![moved("r")]).await;
+        assert_eq!(kept(&author, "r").await, nothing);
+        author
+            .assert_relationships(LIST_ITEM, &[("s", "a")], &[])
+            .await;
+        assert_eq!(author.remembered(LIST_ITEM).await.as_deref(), Some("3c"));
+
+        author
+            .apply(vec![author.job(Update, LIST_ITEM, "r", "b", "3b")])
+            .await;
+        author.assert_holds(LIST_ITEM, None).await;
+        author
+            .apply(vec![author.job(Update, LIST_ITEM, "r", "b", "3d")])
+            .await;
+        author
+            .assert_holds(LIST_ITEM, Some(("b", "cid-b-3d")))
+            .await;
+    })
+    .await;
+}
+
+/// Rows from before the rule: one indexed, one waiting as a duplicate.
+#[tokio::test]
+async fn items_others_put_on_a_list_give_way_to_its_owners() {
+    let pool = pool();
+    let owner = Author::new(&pool, "list-owner", Path::Batch, false).await;
+    let other = Author::new(&pool, "list-other", Path::Batch, false).await;
+    let own = owner.job(Create, LIST_ITEM, "own", "a", "3a");
+    let list = own.record.as_ref().unwrap()["list"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for statement in [
+        format!(
+            "DELETE FROM list WHERE creator = '{did}'; \
+             INSERT INTO list (uri, cid, creator, name, purpose, \"createdAt\", \"indexedAt\") \
+             VALUES ('{list}', 'c', '{did}', 'n', 'p', '{OLD}', '{OLD}')",
+            did = owner.did
+        ),
+        format!(
+            "INSERT INTO list_item (uri, cid, creator, \"subjectDid\", \"listUri\", \"createdAt\", \"indexedAt\") \
+             VALUES ('{uri}', 'c', '{did}', '{subject}', '{list}', '{OLD}', '{OLD}'); \
+             INSERT INTO record (uri, cid, did, json, \"indexedAt\") \
+             VALUES ('{uri}', 'c', '{did}', '{{}}', '{OLD}')",
+            uri = other.uri(LIST_ITEM, "first"),
+            did = other.did,
+            subject = owner.target("a"),
+        ),
+        format!(
+            "INSERT INTO wintermute.graph_duplicate \
+               (uri, cid, creator, subject, list, created_at, indexed_at) \
+             VALUES ('{uri}', 'c', '{did}', '{subject}', '{list}', '{OLD}', '{OLD}')",
+            uri = other.uri(LIST_ITEM, "second"),
+            did = other.did,
+            subject = owner.target("a"),
+        ),
+    ] {
+        owner.client.batch_execute(&statement).await.unwrap();
+    }
+    owner.apply(vec![own.clone()]).await;
+    assert_eq!(kept(&owner, "own").await, (false, true, true));
+
+    // Their author's repository still holds them; neither belongs.
+    let repo: Vec<(String, String)> = ["first", "second"]
+        .map(|rkey| (other.uri(LIST_ITEM, rkey), "c".to_owned()))
+        .to_vec();
+    let diff = async || {
+        Indexed::load(&pool, &other.did, repo.iter().map(|(uri, _)| uri.as_str()))
+            .await
+            .unwrap()
+            .diff(&repo, NEW, false)
+    };
+    assert_eq!(diff().await.delete, [repo[0].0.clone(), repo[1].0.clone()]);
+
+    let pruned = prune(&pool, &owner.did, &[], "3b", NEW, false)
+        .await
+        .unwrap();
+    assert_eq!((pruned.absent, pruned.evicted), (0, 1));
+    assert_eq!(kept(&other, "first").await, (false, false, false));
+    assert_eq!(kept(&owner, "own").await, (true, true, false));
+
+    // With the owner's gone, the other's does not take its place.
+    owner
+        .apply(vec![owner.job(Delete, LIST_ITEM, "own", "a", "3c")])
+        .await;
+    assert_eq!(kept(&other, "second").await, (false, false, true));
+    let pruned = prune(&pool, &other.did, &diff().await.delete, "3b", NEW, false)
+        .await
+        .unwrap();
+    assert_eq!((pruned.absent, pruned.remaining), (1, 0));
+    assert_eq!(kept(&other, "second").await, (false, false, false));
+}
+
 /// A create read before a delete commits must still see the delete.
 #[tokio::test]
 async fn writers_of_one_author_take_turns() {

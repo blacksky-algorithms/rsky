@@ -1,7 +1,7 @@
 //! Label events against a live Postgres (`DATABASE_URL`).
 
 use super::IndexerManager;
-use super::labels::{Position, store};
+use super::labels::{Stream, store};
 use crate::types::{Label, LabelEvent};
 use deadpool_postgres::Pool;
 
@@ -81,15 +81,20 @@ async fn events_stored_together_end_as_they_do_one_by_one() {
     for size in 1..=events.len() {
         let pool = pool(src).await;
         for run in events.chunks(size) {
-            store(&pool, run, None).await.unwrap();
+            store(&pool, run).await.unwrap();
         }
         assert_eq!(applying(&pool, src).await, expected, "{size} at a time");
     }
 }
 
-/// A subscriber to `service` that has received everything to `received`.
-const fn subscriber(service: &str, received: i64) -> Position<'_> {
-    Position { service, received }
+/// The stream `service` once whoever had it is gone.
+async fn claimed(pool: &Pool, service: &str) -> Stream {
+    loop {
+        if let Some(stream) = Stream::claim(pool, service).await.unwrap() {
+            return stream;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }
 
 async fn saved_cursor(pool: &Pool, service: &str) -> i64 {
@@ -119,7 +124,7 @@ async fn save_cursor(pool: &Pool, service: &str, cursor: i64) {
 }
 
 #[tokio::test]
-async fn a_subscriber_that_lags_another_does_not_undo_its_labels() {
+async fn labels_stored_by_another_are_not_stored_again() {
     let src = "did:plc:labels-overlap";
     let pool = pool(src).await;
     save_cursor(&pool, src, 19).await;
@@ -128,19 +133,15 @@ async fn a_subscriber_that_lags_another_does_not_undo_its_labels() {
         event(21, vec![label(src, None, "!takedown", false)]),
         event(22, vec![label(src, None, "spam", false)]),
     ];
-    let mut ahead = subscriber(src, 19);
-    let mut behind = subscriber(src, 19);
-    store(&pool, &events[..2], Some(&mut ahead)).await.unwrap();
+    let mut stream = claimed(&pool, src).await;
+    store(&pool, &events[..2]).await.unwrap();
+    save_cursor(&pool, src, 21).await;
     for at in 0..2 {
-        store(&pool, &events[at..=at], Some(&mut behind))
-            .await
-            .unwrap();
+        stream.store(&events[at..=at]).await.unwrap();
         assert_eq!(applying(&pool, src).await, pairs(&[("", "!takedown")]));
         assert_eq!(saved_cursor(&pool, src).await, 21);
     }
-    // Whichever gets there first stores what comes next.
-    store(&pool, &events[1..], Some(&mut behind)).await.unwrap();
-    store(&pool, &events[2..], Some(&mut ahead)).await.unwrap();
+    stream.store(&events[1..]).await.unwrap();
     assert_eq!(
         applying(&pool, src).await,
         pairs(&[("", "!takedown"), ("", "spam")])
@@ -149,10 +150,11 @@ async fn a_subscriber_that_lags_another_does_not_undo_its_labels() {
 }
 
 #[tokio::test]
-async fn a_subscriber_waits_for_another_to_finish_storing() {
+async fn a_stream_waits_for_another_to_finish_storing() {
     let src = "did:plc:labels-wait";
     let pool = pool(src).await;
     save_cursor(&pool, src, 19).await;
+    let mut stream = claimed(&pool, src).await;
     let mut other = pool.get().await.unwrap();
     let other_pid: i32 = other
         .query_one("SELECT pg_backend_pid()", &[])
@@ -166,12 +168,9 @@ async fn a_subscriber_waits_for_another_to_finish_storing() {
     )
     .await
     .unwrap();
-    let late = tokio::spawn({
-        let pool = pool.clone();
-        async move {
-            let late = [event(20, vec![label(src, None, "spam", false)])];
-            store(&pool, &late, Some(&mut subscriber(src, 19))).await
-        }
+    let late = tokio::spawn(async move {
+        let late = [event(20, vec![label(src, None, "spam", false)])];
+        stream.store(&late).await
     });
     let watcher = pool.get().await.unwrap();
     loop {
@@ -194,30 +193,70 @@ async fn a_subscriber_waits_for_another_to_finish_storing() {
     assert_eq!(saved_cursor(&pool, src).await, 21);
 }
 
+/// Where a service starts its numbering over, only the order in which one
+/// subscriber received the events tells which label is the later.
 #[tokio::test]
-async fn a_service_that_starts_its_numbering_over_is_still_followed() {
+async fn one_subscriber_at_a_time_follows_a_service_that_starts_over() {
     let src = "did:plc:labels-restart";
     let pool = pool(src).await;
     save_cursor(&pool, src, 100).await;
     let add = |seq, val| event(seq, vec![label(src, None, val, false)]);
-    let mut first = subscriber(src, 100);
-    let mut second = subscriber(src, 100);
+    let mut first = claimed(&pool, src).await;
+    assert!(Stream::claim(&pool, src).await.unwrap().is_none());
 
-    let events = [add(101, "a"), add(1, "b"), add(2, "c")];
-    store(&pool, &events, Some(&mut first)).await.unwrap();
-    assert_eq!(saved_cursor(&pool, src).await, 2);
+    let negated = event(2, vec![label(src, None, "a", true)]);
+    let events = [add(101, "a"), add(1, "b"), negated];
+    first.store(&events).await.unwrap();
+    assert_eq!((first.received(), saved_cursor(&pool, src).await), (2, 2));
+    assert!(Stream::claim(&pool, src).await.unwrap().is_none());
 
-    // The other subscriber sees the same restart, after it was stored.
-    let negated = event(1, vec![label(src, None, "c", true)]);
-    let events = [add(101, "a"), negated, add(2, "c"), add(3, "d")];
-    store(&pool, &events[1..3], Some(&mut second))
-        .await
-        .unwrap();
-    assert_eq!(saved_cursor(&pool, src).await, 2);
-    store(&pool, &events[3..], Some(&mut second)).await.unwrap();
+    // What takes over goes on from where the first one ended.
+    drop(first);
+    let mut second = claimed(&pool, src).await;
+    assert_eq!(second.received(), 2);
+    second.store(&[add(3, "c")]).await.unwrap();
     assert_eq!(saved_cursor(&pool, src).await, 3);
-    let all = pairs(&[("", "a"), ("", "b"), ("", "c"), ("", "d")]);
-    assert_eq!(applying(&pool, src).await, all);
+    assert_eq!(applying(&pool, src).await, pairs(&[("", "b"), ("", "c")]));
+}
+
+#[tokio::test]
+async fn a_subscriber_that_loses_its_connection_can_no_longer_store() {
+    let src = "did:plc:labels-severed";
+    let pool = pool(src).await;
+    save_cursor(&pool, src, 5).await;
+    let mut severed = claimed(&pool, src).await;
+    let ended: bool = pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' \
+             AND classid = 3 AND objid::bigint = (hashtext($1)::bigint & 4294967295)",
+            &[&src],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(ended);
+    let next = claimed(&pool, src).await;
+    let late = [event(6, vec![label(src, None, "spam", false)])];
+    severed.store(&late).await.unwrap_err();
+    assert_eq!(severed.received(), 5);
+    assert_eq!(next.received(), 5);
+    assert_eq!(saved_cursor(&pool, src).await, 5);
+    assert_eq!(applying(&pool, src).await, []);
+}
+
+#[tokio::test]
+async fn a_claim_takes_no_connection_from_the_pool() {
+    let src = "did:plc:labels-claim";
+    let pool = pool(src).await;
+    save_cursor(&pool, src, 5).await;
+    let mut first = claimed(&pool, src).await;
+    assert!(Stream::claim(&pool, src).await.unwrap().is_none());
+    assert_eq!(pool.status().size, 0);
+    first.store(&[]).await.unwrap();
+    assert_eq!(saved_cursor(&pool, src).await, 5);
 }
 
 #[tokio::test]
@@ -228,7 +267,7 @@ async fn a_negation_then_a_label_leaves_the_label() {
         event(1, vec![label(src, None, "!takedown", true)]),
         event(2, vec![label(src, None, "!takedown", false)]),
     ];
-    store(&pool, &events, None).await.unwrap();
+    store(&pool, &events).await.unwrap();
     assert_eq!(applying(&pool, src).await, pairs(&[("", "!takedown")]));
 }
 
@@ -240,9 +279,9 @@ async fn an_unstorable_label_does_not_hold_up_the_rest() {
         label(src, None, &"x".repeat(3000), false),
         label(src, None, "nul\0led", false),
     ];
-    store(&pool, &[event(1, labels)], None).await.unwrap();
+    store(&pool, &[event(1, labels)]).await.unwrap();
     assert_eq!(applying(&pool, src).await, pairs(&[("", "nulled")]));
-    store(&pool, &[], None).await.unwrap();
+    store(&pool, &[]).await.unwrap();
 }
 
 #[tokio::test]

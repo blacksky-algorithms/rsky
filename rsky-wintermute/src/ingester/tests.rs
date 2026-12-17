@@ -609,11 +609,44 @@ mod ingester_tests {
         messages: Vec<Result<Message, tokio_tungstenite::tungstenite::Error>>,
     ) -> Result<(), crate::types::WintermuteError> {
         let mut messages = futures::stream::iter(messages);
-        let mut position = crate::indexer::labels::Position {
-            service: "labels:labeler",
-            received: stored_labels(pool).await.1.unwrap_or(0),
-        };
-        crate::ingester::labels::store_stream(pool, "labeler", &mut position, &mut messages).await
+        let mut stream = claimed(pool, "labels:labeler").await;
+        crate::ingester::labels::store_stream("labeler", &mut stream, &mut messages).await
+    }
+
+    /// The stream `service` once whoever had it is gone.
+    async fn claimed(
+        pool: &deadpool_postgres::Pool,
+        service: &str,
+    ) -> crate::indexer::labels::Stream {
+        loop {
+            let claim = crate::indexer::labels::Stream::claim(pool, service).await;
+            if let Some(stream) = claim.unwrap() {
+                return stream;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    #[test]
+    fn only_a_loopback_address_streams_labels_unencrypted() {
+        let path = "/xrpc/com.atproto.label.subscribeLabels";
+        for (host, expected) in [
+            ("labeler.example", "wss://labeler.example"),
+            ("ws://labeler.example", "wss://labeler.example"),
+            ("http://labeler.example:8080/", "wss://labeler.example:8080"),
+            ("https://labeler.example", "wss://labeler.example"),
+            ("http://10.0.0.1", "wss://10.0.0.1"),
+            ("http://127.0.0.1.example", "wss://127.0.0.1.example"),
+            ("http://[2001:db8::1]", "wss://[2001:db8::1]"),
+            ("ws://localhost:1", "wss://localhost:1"),
+            ("127.0.0.1:1", "wss://127.0.0.1:1"),
+            ("ws://127.0.0.1:1", "ws://127.0.0.1:1"),
+            ("http://[::1]:1", "ws://[::1]:1"),
+        ] {
+            let url = crate::ingester::labels::label_stream_url(host).unwrap();
+            assert_eq!(url.as_str(), format!("{expected}{path}"), "{host}");
+        }
+        crate::ingester::labels::label_stream_url("ws://").unwrap_err();
     }
 
     /// The labels that apply, and the saved cursor.
@@ -2127,6 +2160,68 @@ mod ingester_tests {
             streamed.unwrap();
             let asked = server.await.unwrap();
             assert_eq!(asked, "/xrpc/com.atproto.label.subscribeLabels?cursor=7");
+            pool.get()
+                .await
+                .unwrap()
+                .execute("DELETE FROM sub_state WHERE service = $1", &[&service])
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(shutdown_flag)]
+        async fn a_second_label_subscriber_connects_only_when_it_takes_over() {
+            let pool = test_pool().await;
+            let (storage, _dir) = setup_test_storage();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let service = format!("labels:{host}");
+            crate::ingester::set_cursor_in_postgres(&pool, &service, 7)
+                .await
+                .unwrap();
+            let mut first = super::claimed(&pool, &service).await;
+
+            let second = crate::ingester::labels::connect_and_stream(&storage, &host, &pool);
+            let first = async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let event = crate::types::LabelEvent {
+                    seq: 9,
+                    labels: vec![],
+                };
+                first.store(&[event]).await.unwrap();
+                drop(first);
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut asked = String::new();
+                let mut ws = tokio_tungstenite::accept_hdr_async(
+                    tcp,
+                    |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     response| {
+                        asked = request.uri().to_string();
+                        Ok(response)
+                    },
+                )
+                .await
+                .unwrap();
+                ws.close(None).await.unwrap();
+                while ws.next().await.is_some() {}
+                asked
+            };
+            let (streamed, asked) = tokio::join!(second, first);
+            streamed.unwrap();
+            assert_eq!(asked, "/xrpc/com.atproto.label.subscribeLabels?cursor=9");
+
+            // One that is still waiting at shutdown never connects.
+            let first = super::claimed(&pool, &service).await;
+            drop(listener);
+            let second = crate::ingester::labels::connect_and_stream(&storage, &host, &pool);
+            let shutdown = async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                crate::SHUTDOWN.store(true, Ordering::Relaxed);
+            };
+            let (streamed, ()) = tokio::join!(second, shutdown);
+            crate::SHUTDOWN.store(false, Ordering::Relaxed);
+            streamed.unwrap();
+            drop(first);
             pool.get()
                 .await
                 .unwrap()

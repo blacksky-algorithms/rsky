@@ -219,7 +219,7 @@ Prometheus metrics are exposed at `http://localhost:9090/metrics`:
 
 ### Cursor Management
 
-Firehose and label cursors are stored in the PostgreSQL `sub_state` table. On restart, wintermute resumes from the last saved cursor position. The firehose cursor is saved every 5 seconds. A label cursor is saved in the same transaction as the labels before it, which are applied in order: a label that cannot be written stops its stream, which reconnects and tries again. The cursor is locked while a batch is stored and labels already stored are skipped, so several instances can follow one labeler.
+Firehose and label cursors are stored in the PostgreSQL `sub_state` table. On restart, wintermute resumes from the last saved cursor position. The firehose cursor is saved every 5 seconds. A label cursor is saved in the same transaction as the labels before it, which are applied in order: a label that cannot be written stops its stream, which reconnects and tries again. One instance at a time follows a labeler, because a labeler may start its numbering over, after which sequences alone do not tell which label is the later. The right to is a lock held by the database connection that stores the labels, so an instance that loses the connection stores nothing more; any other instance waits without connecting to the labeler and, once it has the lock, goes on from the saved cursor. Label services are always reached over TLS, except at a loopback address given with `ws://` or `http://`.
 
 ### Edited and deleted follows, blocks and lists
 
@@ -239,13 +239,18 @@ deleted or edited away; counts do not move while either remains. Duplicates
 turned away before this table existed are found only when their author is
 indexed again.
 
+A list item belongs to the owner of its list. One in another author's
+repository is not indexed, and an edit that moves an item to such a list
+removes its row. `direct_index --prune` removes rows indexed before this was
+checked, both those of the account and those of others on its lists.
+
 Where the appview has an `audience_space` table, every author in it, and
 every owner of a list such an author blocks, is compared with their
 repository when first seen and daily after that, as by
 `direct_index --missing-only --prune`. `wintermute.audience_refresh` holds
 when each is next due: a day after a complete comparison, an hour after one
-that failed, left a record unwritten, or met an export older than what is
-indexed. Such an export is not applied; the account is added to
+that failed, could not read or write a record, or met an export older than
+what is indexed. Such an export is not applied; the account is added to
 `wintermute.reconcile_request` for an operator to reconcile, and removed when
 its host catches up or the reconciliation completes. Without the
 `audience_space` table nothing runs.
@@ -285,7 +290,10 @@ reconciliation fetches the export and a fresh, complete frontier from the
 PDS, persists the boundary (the greatest of the previous boundary, the
 frontier, the export's revision, and the PDS's exposed maximum) with a new
 generation before any change, then deletes phantoms, overwrites differing
-records, and inserts missing ones. When the boundary exceeds the export's
+records, and inserts missing ones. What is indexed is read from `record`,
+from the tables of follows, blocks, list items and list blocks, and from
+their remembered duplicates, and read again afterwards: if anything still
+differs, the run fails and the actor stays fenced. When the boundary exceeds the export's
 revision the run ends in the recovery branch: the application fence is
 released so the PDS's recovery commit can be applied, and
 `--verify-recovery` checks that `did_progress.last_commit_cid` names it
