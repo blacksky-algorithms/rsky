@@ -164,9 +164,12 @@ pub struct GetSpaceOutput {
     /// it to `space`, on the spaces branches before they reached `main`.
     /// Clients written against the earlier lexicon require `uri` and reject an
     /// answer without it -- among them `atproto-space-client` up to at least
-    /// `be466e5a`, which Bulleted uses. Sending both lets those clients and
-    /// current ones read the same answer; current clients ignore `uri`, as the
-    /// Lexicon spec asks of fields a schema does not define.
+    /// `be466e5a`, which Bulleted uses.
+    ///
+    /// It is not sent to everyone. The Lexicon spec asks clients to ignore
+    /// fields a schema does not define, but a strict one does not: Comail
+    /// decodes this body with unknown fields disallowed. So the answer is
+    /// chosen per caller, below.
     ///
     /// Answered only to a caller that asked in the alpha's own spelling,
     /// `at://{did}/space/{type}/{skey}` -- which is what those clients send,
