@@ -7381,6 +7381,64 @@ fn declared_output(group: &str, name: &str) -> (Vec<String>, Vec<String>) {
 /// Drift here is what Rudy's daemon findings were: the lexicon says `repo`,
 /// the Rust type says `did`, and nothing fails until another implementation
 /// tries to read it.
+/// `getSpace` answers the alpha's extra fields to an alpha caller and the
+/// lexicon's own shape to a beta one.
+///
+/// The spelling in the query is the tell. A client sends the one its own
+/// lexicon gave it: `at://{did}/space/..` is the alpha's, and the two clients
+/// that need the extras both ask that way -- `atproto-space-client` up to
+/// `be466e5a` (Bulleted) requires `uri`, and Acorn reads `config` back on a
+/// `SpaceExists`. `at:space/{did}/..` is the beta's, and a beta client cannot
+/// take the extras: Comail decodes this body with unknown fields disallowed,
+/// so `config` alone fails it, and its `MatchesResponseSpace` reads `space`
+/// and `uri` together as a host it cannot place.
+#[tokio::test]
+async fn get_space_answers_the_alphas_fields_only_to_an_alpha_caller() {
+    let s = setup().await;
+    let alpha = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/main");
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.getSpace?space={alpha}"),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["space"], alpha, "{body}");
+    assert_eq!(body["uri"], alpha, "an alpha caller lost `uri`: {body}");
+    assert_eq!(
+        body["config"]["$type"], "com.atproto.simplespace.defs#config",
+        "an alpha caller lost `config`: {body}"
+    );
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.getSpace?space={beta}"),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["space"], beta, "{body}");
+    assert!(
+        body["policy"].is_object(),
+        "a beta caller lost `policy`: {body}"
+    );
+    assert!(
+        body.get("uri").is_none(),
+        "a beta caller was answered the alpha `uri`: {body}"
+    );
+    assert!(
+        body.get("config").is_none(),
+        "a beta caller was answered the legacy `config`: {body}"
+    );
+    assert_eq!(
+        body.as_object().map(|o| o.len()),
+        Some(2),
+        "a beta caller was answered more than `space` and `policy`: {body}"
+    );
+}
+
 #[tokio::test]
 async fn responses_carry_the_keys_their_lexicons_declare() {
     let s = setup().await;
@@ -7423,6 +7481,13 @@ async fn responses_carry_the_keys_their_lexicons_declare() {
             format!("/xrpc/com.atproto.space.getSpace?space={}", s.space),
         ),
         (
+            "space",
+            "getSpace",
+            format!(
+                "/xrpc/com.atproto.space.getSpace?space=at:space/{AUTHOR_DID}/{SPACE_TYPE}/main"
+            ),
+        ),
+        (
             "memberspace",
             "listMembers",
             format!(
@@ -7445,13 +7510,17 @@ async fn responses_carry_the_keys_their_lexicons_declare() {
         // A key that appears without being listed fails the test, which is
         // the point: the next one has to be justified too.
         //
-        // `getSpace` answers the beta's `space`/`policy` and also `uri`, for
-        // clients from before that field was renamed, and `config`, for
-        // simplespace clients -- which is what Acorn's feed service and
-        // Bulleted still speak. Both are deliberate; see
-        // `GetSpaceOutput::uri` and `::config`.
-        let allowed_extra: &[&str] = match (group, method) {
-            ("space", "getSpace") => &["uri", "config"],
+        // `getSpace` answers the beta's `space`/`policy` and, *to a caller
+        // that asked in the alpha's own spelling*, also `uri`, for clients
+        // from before that field was renamed, and `config`, for simplespace
+        // clients -- which is what Acorn's feed service and Bulleted still
+        // speak. Asked in the beta's `at:space/` spelling it answers what the
+        // lexicon declares and nothing else, which is why this loop asks it
+        // both ways. Both extras are deliberate; see `GetSpaceOutput::uri`
+        // and `::config`.
+        let asked_in_alpha = path.contains("at://");
+        let allowed_extra: &[&str] = match (group, method, asked_in_alpha) {
+            ("space", "getSpace", true) => &["uri", "config"],
             _ => &[],
         };
         let undeclared: Vec<&String> = got
@@ -7471,7 +7540,7 @@ async fn responses_carry_the_keys_their_lexicons_declare() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 6, "not every route was reached");
+    assert_eq!(checked, 7, "not every route was reached");
 }
 
 /// The JWT header of a compact token.

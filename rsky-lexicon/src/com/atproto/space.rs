@@ -148,8 +148,10 @@ pub struct GetSpaceParams {
     pub space: String,
 }
 
-/// `getSpace`'s output. Build it with [`GetSpaceOutput::new`], which keeps
-/// `space` and `uri` equal.
+/// `getSpace`'s output. [`GetSpaceOutput::new`] answers what the lexicon
+/// declares and nothing else; the alpha's extra fields are added explicitly,
+/// per caller, with [`GetSpaceOutput::with_alpha_uri`] and
+/// [`GetSpaceOutput::with_legacy_config`].
 #[allow(deprecated)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetSpaceOutput {
@@ -166,9 +168,16 @@ pub struct GetSpaceOutput {
     /// current ones read the same answer; current clients ignore `uri`, as the
     /// Lexicon spec asks of fields a schema does not define.
     ///
-    /// Remove it once the clients that matter accept `space`. `default` lets
-    /// rsky read an answer from a host that sends only `space`.
-    #[serde(default)]
+    /// Answered only to a caller that asked in the alpha's own spelling,
+    /// `at://{did}/space/{type}/{skey}` -- which is what those clients send,
+    /// since it is the only spelling their lexicon had. A caller that asks in
+    /// the beta's `at:space/{did}/{type}/{skey}` is a beta client and gets the
+    /// beta's answer, because a strict one refuses two space fields: Comail's
+    /// `MatchesResponseSpace` reads a pair as a host it cannot place. Set with
+    /// [`GetSpaceOutput::with_alpha_uri`].
+    ///
+    /// `default` lets rsky read an answer from a host that sends only `space`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub uri: String,
     pub policy: Policy,
     /// `policy` translated to the `com.atproto.simplespace.defs#config` object
@@ -178,7 +187,8 @@ pub struct GetSpaceOutput {
     /// simplespace API read the space's configuration back from `config`;
     /// among them Acorn, which on a `SpaceExists` from
     /// `simplespace.createSpace` compares `config` against what it asked for.
-    /// Current clients ignore it. Absent unless set with
+    /// Answered on the same condition as `uri`: to a caller that asked in the
+    /// alpha's spelling, which is what Acorn sends. Absent unless set with
     /// [`GetSpaceOutput::with_legacy_config`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<crate::com::atproto::simplespace::TypedConfig>,
@@ -186,15 +196,21 @@ pub struct GetSpaceOutput {
 
 #[allow(deprecated)]
 impl GetSpaceOutput {
-    /// An answer for `space`, with the backwards-compatible `uri` set to the
-    /// same URI.
+    /// The answer the lexicon declares: `space` and `policy`, nothing else.
     pub fn new(space: String, policy: Policy) -> Self {
         Self {
-            uri: space.clone(),
+            uri: String::new(),
             space,
             policy,
             config: None,
         }
+    }
+
+    /// Also answer the space under the alpha's name for it, `uri`. For a
+    /// caller that asked in the alpha's spelling; see [`GetSpaceOutput::uri`].
+    pub fn with_alpha_uri(mut self) -> Self {
+        self.uri = self.space.clone();
+        self
     }
 
     /// Also answer the policy as a legacy simplespace `config`.
@@ -1041,10 +1057,15 @@ mod tests {
             public_read: Some(true),
             ..Default::default()
         });
-        // `uri` repeats `space` for clients written against the earlier
-        // lexicon, which named the field `uri`.
+        // `new` is the shape the lexicon declares: `space` and `policy`.
         roundtrip(
             &GetSpaceOutput::new(SPACE.to_string(), policy.clone()),
+            r#"{"space":"at://did:plc:auth/space/com.example.forum/self","policy":{"$type":"com.atproto.memberspace.policy","publicRead":true}}"#,
+        );
+        // `with_alpha_uri` repeats `space` under the name the earlier lexicon
+        // gave it, for a caller that asked in the alpha's spelling.
+        roundtrip(
+            &GetSpaceOutput::new(SPACE.to_string(), policy.clone()).with_alpha_uri(),
             r#"{"space":"at://did:plc:auth/space/com.example.forum/self","uri":"at://did:plc:auth/space/com.example.forum/self","policy":{"$type":"com.atproto.memberspace.policy","publicRead":true}}"#,
         );
         // An answer with only `space`, as the current lexicon defines it, still
@@ -1070,11 +1091,13 @@ mod tests {
         // The simplespace `config` rides beside `policy`, tagged with its
         // `$type`, for clients that read the space back from `config`.
         roundtrip(
-            &GetSpaceOutput::new(SPACE.to_string(), policy).with_legacy_config(Config {
-                policy: Some("managing-app".to_string()),
-                app_access: Some(AppAccess::Open(AppAccessOpen {})),
-                managing_app: Some("did:web:feeds.example#bsky_fg".to_string()),
-            }),
+            &GetSpaceOutput::new(SPACE.to_string(), policy)
+                .with_alpha_uri()
+                .with_legacy_config(Config {
+                    policy: Some("managing-app".to_string()),
+                    app_access: Some(AppAccess::Open(AppAccessOpen {})),
+                    managing_app: Some("did:web:feeds.example#bsky_fg".to_string()),
+                }),
             r#"{"space":"at://did:plc:auth/space/com.example.forum/self","uri":"at://did:plc:auth/space/com.example.forum/self","policy":{"$type":"com.atproto.managedspace.policy","managingApp":"did:web:feeds.example#bsky_fg"},"config":{"$type":"com.atproto.simplespace.defs#config","policy":"managing-app","appAccess":{"$type":"com.atproto.simplespace.defs#appAccessOpen"},"managingApp":"did:web:feeds.example#bsky_fg"}}"#,
         );
     }
