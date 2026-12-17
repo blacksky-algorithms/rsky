@@ -1,7 +1,7 @@
 //! Label events against a live Postgres (`DATABASE_URL`).
 
 use super::IndexerManager;
-use super::labels::store;
+use super::labels::{Position, store};
 use crate::types::{Label, LabelEvent};
 use deadpool_postgres::Pool;
 
@@ -87,6 +87,139 @@ async fn events_stored_together_end_as_they_do_one_by_one() {
     }
 }
 
+/// A subscriber to `service` that has received everything to `received`.
+const fn subscriber(service: &str, received: i64) -> Position<'_> {
+    Position { service, received }
+}
+
+async fn saved_cursor(pool: &Pool, service: &str) -> i64 {
+    pool.get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT cursor FROM sub_state WHERE service = $1",
+            &[&service],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+async fn save_cursor(pool: &Pool, service: &str, cursor: i64) {
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO sub_state (service, cursor) VALUES ($1, $2) \
+             ON CONFLICT (service) DO UPDATE SET cursor = EXCLUDED.cursor",
+            &[&service, &cursor],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_subscriber_that_lags_another_does_not_undo_its_labels() {
+    let src = "did:plc:labels-overlap";
+    let pool = pool(src).await;
+    save_cursor(&pool, src, 19).await;
+    let events = [
+        event(20, vec![label(src, None, "!takedown", true)]),
+        event(21, vec![label(src, None, "!takedown", false)]),
+        event(22, vec![label(src, None, "spam", false)]),
+    ];
+    let mut ahead = subscriber(src, 19);
+    let mut behind = subscriber(src, 19);
+    store(&pool, &events[..2], Some(&mut ahead)).await.unwrap();
+    for at in 0..2 {
+        store(&pool, &events[at..=at], Some(&mut behind))
+            .await
+            .unwrap();
+        assert_eq!(applying(&pool, src).await, pairs(&[("", "!takedown")]));
+        assert_eq!(saved_cursor(&pool, src).await, 21);
+    }
+    // Whichever gets there first stores what comes next.
+    store(&pool, &events[1..], Some(&mut behind)).await.unwrap();
+    store(&pool, &events[2..], Some(&mut ahead)).await.unwrap();
+    assert_eq!(
+        applying(&pool, src).await,
+        pairs(&[("", "!takedown"), ("", "spam")])
+    );
+    assert_eq!(saved_cursor(&pool, src).await, 22);
+}
+
+#[tokio::test]
+async fn a_subscriber_waits_for_another_to_finish_storing() {
+    let src = "did:plc:labels-wait";
+    let pool = pool(src).await;
+    save_cursor(&pool, src, 19).await;
+    let mut other = pool.get().await.unwrap();
+    let other_pid: i32 = other
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let txn = other.transaction().await.unwrap();
+    txn.execute(
+        "UPDATE sub_state SET cursor = 21 WHERE service = $1",
+        &[&src],
+    )
+    .await
+    .unwrap();
+    let late = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let late = [event(20, vec![label(src, None, "spam", false)])];
+            store(&pool, &late, Some(&mut subscriber(src, 19))).await
+        }
+    });
+    let watcher = pool.get().await.unwrap();
+    loop {
+        let waiting: i64 = watcher
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                &[&other_pid],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if waiting > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    txn.commit().await.unwrap();
+    late.await.unwrap().unwrap();
+    assert_eq!(applying(&pool, src).await, []);
+    assert_eq!(saved_cursor(&pool, src).await, 21);
+}
+
+#[tokio::test]
+async fn a_service_that_starts_its_numbering_over_is_still_followed() {
+    let src = "did:plc:labels-restart";
+    let pool = pool(src).await;
+    save_cursor(&pool, src, 100).await;
+    let add = |seq, val| event(seq, vec![label(src, None, val, false)]);
+    let mut first = subscriber(src, 100);
+    let mut second = subscriber(src, 100);
+
+    let events = [add(101, "a"), add(1, "b"), add(2, "c")];
+    store(&pool, &events, Some(&mut first)).await.unwrap();
+    assert_eq!(saved_cursor(&pool, src).await, 2);
+
+    // The other subscriber sees the same restart, after it was stored.
+    let negated = event(1, vec![label(src, None, "c", true)]);
+    let events = [add(101, "a"), negated, add(2, "c"), add(3, "d")];
+    store(&pool, &events[1..3], Some(&mut second))
+        .await
+        .unwrap();
+    assert_eq!(saved_cursor(&pool, src).await, 2);
+    store(&pool, &events[3..], Some(&mut second)).await.unwrap();
+    assert_eq!(saved_cursor(&pool, src).await, 3);
+    let all = pairs(&[("", "a"), ("", "b"), ("", "c"), ("", "d")]);
+    assert_eq!(applying(&pool, src).await, all);
+}
+
 #[tokio::test]
 async fn a_negation_then_a_label_leaves_the_label() {
     let src = "did:plc:labels-reapply";
@@ -135,6 +268,10 @@ async fn a_queued_label_stays_queued_until_it_is_stored() {
     assert!(!manager.process_next_label().await.unwrap());
     assert_eq!(storage.label_live_len().unwrap(), 0);
     assert_eq!(applying(&pool, src).await, pairs(&[("", "spam")]));
+
+    storage.enqueue_label_live(&event(2, vec![])).unwrap();
+    assert_eq!(manager.dequeue_prioritized_jobs().1.len(), 1);
+    assert_eq!(storage.label_live_len().unwrap(), 0);
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 //! Direct indexing and the audience refresh against a live Postgres
 //! (`DATABASE_URL`), with the PLC directory and the host mocked.
 
-use super::direct::{Options, Report, index_export, index_repo, recount_profile};
+use super::direct::{Known, Options, Report, Rollback, index_export, index_repo, recount_profile};
 use super::prune::Pruned;
 use super::refresh::{Due, due, refresh_due, run};
 use super::tests::TestRepo;
@@ -9,7 +9,7 @@ use crate::SHUTDOWN;
 use deadpool_postgres::Pool;
 use mockito::{Matcher, ServerGuard};
 use rsky_identity::safe_fetch::{NetworkPolicy, SafeClient};
-use rsky_repo::types::{RecordCreateOrUpdateOp, RecordWriteOp, WriteOpAction};
+use rsky_repo::types::{RecordCreateOrUpdateOp, RecordDeleteOp, RecordWriteOp, WriteOpAction};
 use serde_json::json;
 use serial_test::serial;
 use std::sync::atomic::Ordering;
@@ -34,6 +34,13 @@ async fn pool(schema: &str) -> Pool {
         .await
         .unwrap();
     pool
+}
+
+fn known(cutoff: &str) -> Known {
+    Known {
+        cutoff: cutoff.to_owned(),
+        ..Known::default()
+    }
 }
 
 async fn execute(pool: &Pool, sql: &str) {
@@ -64,6 +71,8 @@ async fn forget(pool: &Pool, did: &str) {
         ("profile_agg", "did"),
         ("wintermute.graph_revision", "uri"),
         ("wintermute.graph_export", "did"),
+        ("wintermute.graph_duplicate", "uri"),
+        ("wintermute.reconcile_request", "did"),
         ("wintermute.did_progress", "did"),
         ("wintermute.audience_refresh", "did"),
     ] {
@@ -190,15 +199,16 @@ async fn an_export_repairs_changed_missing_and_stale_rows() {
     let both = Options {
         prune: true,
         missing_only: true,
+        current_only: false,
     };
-    let index = async |options, cutoff| {
-        index_export(&pool, did, &car, None, cutoff, options)
+    let known = known("2026-01-01T00:00:00.000Z");
+    let index = async |options| {
+        index_export(&pool, did, &car, &known, options)
             .await
             .unwrap()
     };
-    let cutoff = "2026-01-01T00:00:00.000Z";
 
-    let first = index(Options::default(), cutoff).await;
+    let first = index(Options::default()).await;
     let expected = Report {
         records: 3,
         indexed: 2,
@@ -216,7 +226,7 @@ async fn an_export_repairs_changed_missing_and_stale_rows() {
     )
     .await;
     index_old_follow(&pool, did, "gone", "did:plc:gone").await;
-    let repaired = index(both, cutoff).await;
+    let repaired = index(both).await;
     let expected = Report {
         records: 3,
         indexed: 1,
@@ -237,8 +247,15 @@ async fn an_export_repairs_changed_missing_and_stale_rows() {
     )
     .await;
     index_old_follow(&pool, did, "newer", "did:plc:newer").await;
-    let behind = index(both, cutoff).await;
-    assert!(behind.behind && behind.pruned.is_none());
+    let behind = index(both).await;
+    assert!(behind.behind && behind.pruned.is_none() && !behind.complete());
+    assert_eq!(behind.rollback, None);
+    let current_only = Options {
+        current_only: true,
+        ..Options::default()
+    };
+    let left_alone = index(current_only).await;
+    assert!(left_alone.behind && left_alone.indexed == 0);
     assert_eq!(followed(&pool, did).await.len(), 3);
 
     recount_profile(&pool, did).await.unwrap();
@@ -256,7 +273,7 @@ async fn an_export_repairs_changed_missing_and_stale_rows() {
     let counts: [i64; 3] = [counts.get(0), counts.get(1), counts.get(2)];
     assert_eq!(counts, [0, 3, 0]);
 
-    let wrong = index_export(&pool, "did:plc:other", &car, None, cutoff, both).await;
+    let wrong = index_export(&pool, "did:plc:other", &car, &known, both).await;
     assert!(wrong.unwrap_err().to_string().contains("did mismatch"));
 }
 
@@ -274,13 +291,221 @@ async fn a_fenced_actor_is_reported_as_failed() {
     );
     execute(&pool, &fence).await;
     let car = repo.car().await;
-    let report = index_export(&pool, did, &car, None, LONG_AGO, Options::default()).await;
+    let report = index_export(&pool, did, &car, &known(LONG_AGO), Options::default()).await;
     execute(
         &pool,
         &format!("DELETE FROM wintermute.reconcile_fence WHERE did = '{did}'"),
     )
     .await;
     assert_eq!(report.unwrap().failed, 1);
+}
+
+#[tokio::test]
+async fn a_second_record_for_one_follow_is_missing_only_once() {
+    let pool = pool("direct_duplicate_test").await;
+    let did = "did:plc:wintermute-twice-followed";
+    forget(&pool, did).await;
+    let mut repo = TestRepo::create(did, &[]).await;
+    repo.write(vec![
+        RecordWriteOp::Create(follow("a", "did:plc:a")),
+        RecordWriteOp::Create(follow("b", "did:plc:a")),
+    ])
+    .await;
+    let car = repo.car().await;
+    let options = Options {
+        prune: true,
+        missing_only: true,
+        current_only: true,
+    };
+    for (indexed, unchanged) in [(2, 0), (0, 2)] {
+        let report = index_export(&pool, did, &car, &known(LONG_AGO), options)
+            .await
+            .unwrap();
+        assert_eq!((report.indexed, report.unchanged), (indexed, unchanged));
+        assert!(report.complete());
+    }
+    assert_eq!(followed(&pool, did).await, ["did:plc:a"]);
+
+    // Once the first is gone from the repository, the second takes over.
+    execute(
+        &pool,
+        &format!("UPDATE follow SET \"indexedAt\" = '{LONG_AGO}' WHERE creator = '{did}'"),
+    )
+    .await;
+    repo.write(vec![RecordWriteOp::Delete(RecordDeleteOp {
+        action: WriteOpAction::Delete,
+        collection: FOLLOW.to_owned(),
+        rkey: "a".to_owned(),
+    })])
+    .await;
+    let car = repo.car().await;
+    let report = index_export(&pool, did, &car, &known("2026-01-01"), options)
+        .await
+        .unwrap();
+    assert_eq!((report.indexed, report.unchanged), (0, 1));
+    assert!(report.complete());
+    assert_eq!(followed(&pool, did).await, ["did:plc:a"]);
+}
+
+#[tokio::test]
+async fn a_record_that_cannot_be_read_is_skipped() {
+    let pool = pool("direct_skip_test").await;
+    let did = "did:plc:wintermute-unindexable";
+    forget(&pool, did).await;
+    let mut repo = TestRepo::create(did, &[]).await;
+    repo.write(vec![
+        RecordWriteOp::Create(follow("a", "did:plc:a")),
+        RecordWriteOp::Create(follow("c", "did:plc:unreadable")),
+    ])
+    .await;
+    let car = repo.car_without("did:plc:unreadable").await;
+    let report = index_export(&pool, did, &car, &known(LONG_AGO), Options::default())
+        .await
+        .unwrap();
+    assert_eq!((report.records, report.indexed, report.skipped), (2, 1, 1));
+    assert_eq!(followed(&pool, did).await, ["did:plc:a"]);
+}
+
+/// A follow counted while a recount is under way keeps its effect.
+#[tokio::test]
+async fn a_recount_keeps_what_is_counted_meanwhile() {
+    let shared = pool("recount_test").await;
+    let recounting = pool("recount_test").await;
+    let did = "did:plc:wintermute-recount";
+    forget(&shared, did).await;
+    for rkey in ["a", "b"] {
+        index_old_follow(&shared, did, rkey, &format!("did:plc:{rkey}")).await;
+    }
+    execute(
+        &shared,
+        &format!("INSERT INTO profile_agg (did, \"followsCount\") VALUES ('{did}', 7)"),
+    )
+    .await;
+
+    let mut live = shared.get().await.unwrap();
+    let live_pid: i32 = live
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let txn = live.transaction().await.unwrap();
+    txn.batch_execute(&format!(
+        "INSERT INTO follow (uri, cid, creator, \"subjectDid\", \"createdAt\", \"indexedAt\") \
+         VALUES ('at://{did}/{FOLLOW}/c', 'c', '{did}', 'did:plc:c', '{LONG_AGO}', '{LONG_AGO}'); \
+         UPDATE profile_agg SET \"followsCount\" = \"followsCount\" + 1 WHERE did = '{did}'"
+    ))
+    .await
+    .unwrap();
+    let recount = tokio::spawn(async move { recount_profile(&recounting, did).await });
+    let watcher = shared.get().await.unwrap();
+    loop {
+        let waiting: i64 = watcher
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                &[&live_pid],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if waiting > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    txn.commit().await.unwrap();
+    recount.await.unwrap().unwrap();
+    let follows: i64 = watcher
+        .query_one(
+            "SELECT \"followsCount\" FROM profile_agg WHERE did = $1",
+            &[&did],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(follows, 3);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_refresh_that_falls_short_is_tried_again_within_the_hour() {
+    let pool = pool("refresh_short_test").await;
+    let did = "did:plc:wintermute-refresh-short";
+    forget(&pool, did).await;
+    execute(
+        &pool,
+        "CREATE TABLE refresh_short_test.follow (LIKE public.follow INCLUDING ALL); \
+         CREATE TABLE refresh_short_test.pin (uri varchar REFERENCES refresh_short_test.follow (uri))",
+    )
+    .await;
+    register_spaces(&pool, &[(did, true)]).await;
+    let mut repo = TestRepo::create(did, &[]).await;
+    repo.write(vec![RecordWriteOp::Create(follow("a", "did:plc:a"))])
+        .await;
+    let mut server = mockito::Server::new_async().await;
+    serve(&mut server, did, 200, repo.car().await).await;
+    let refreshed = async || {
+        execute(
+            &pool,
+            &format!("DELETE FROM wintermute.audience_refresh WHERE did = '{did}'"),
+        )
+        .await;
+        // SAFETY: serial test; nothing else reads the environment meanwhile.
+        unsafe { std::env::set_var("PLC_URL", server.url()) };
+        let refreshed = refresh_due(&pool, &http()).await;
+        unsafe { std::env::remove_var("PLC_URL") };
+        assert_eq!(refreshed.unwrap(), 1);
+        scheduled(&pool, did).await.unwrap().1
+    };
+    let soon = |hours: f64| (0.5..=1.0).contains(&hours);
+    let requested = async || {
+        super::requests(&pool.get().await.unwrap())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(requested, _)| requested == did)
+            .map(|(_, rollback)| rollback)
+    };
+
+    // A write that fails.
+    execute(
+        &pool,
+        &format!("INSERT INTO wintermute.reconcile_fence (did, workflow_id) VALUES ('{did}', 'w')"),
+    )
+    .await;
+    assert!(soon(refreshed().await));
+    execute(
+        &pool,
+        &format!("DELETE FROM wintermute.reconcile_fence WHERE did = '{did}'"),
+    )
+    .await;
+
+    // A record that should be gone and is not.
+    index_old_follow(&pool, did, "gone", "did:plc:gone").await;
+    let pin = format!("INSERT INTO pin VALUES ('at://{did}/{FOLLOW}/gone')");
+    execute(&pool, &pin).await;
+    assert!(soon(refreshed().await));
+    assert_eq!(followed(&pool, did).await.len(), 2);
+    execute(&pool, "DELETE FROM pin").await;
+
+    // A repository older than what is indexed is left as it is.
+    let progress = |rev: &str| {
+        format!("UPDATE wintermute.did_progress SET max_rev = '{rev}' WHERE did = '{did}'")
+    };
+    execute(&pool, &progress("zzz")).await;
+    for _ in 0..2 {
+        assert!(soon(refreshed().await));
+        let expected = Rollback {
+            export_rev: repo.rev(),
+            known_rev: "zzz".to_owned(),
+        };
+        assert_eq!(requested().await, Some(expected));
+    }
+    assert_eq!(followed(&pool, did).await.len(), 2);
+
+    execute(&pool, &progress("3a")).await;
+    assert!((23.0..=24.0).contains(&refreshed().await));
+    assert_eq!(requested().await, None);
+    assert_eq!(followed(&pool, did).await, ["did:plc:a"]);
 }
 
 #[tokio::test]
@@ -366,11 +591,23 @@ async fn authors_and_owners_of_blocked_lists_are_refreshed_once_a_day() {
 #[serial(shutdown_flag)]
 async fn the_refresh_runs_until_shutdown() {
     let pool = pool("refresh_run_test").await;
-    let running = tokio::spawn(run(pool));
+    let did = "did:unresolvable:wintermute";
+    forget(&pool, did).await;
+    register_spaces(&pool, &[(did, true)]).await;
+    let running = tokio::spawn(run(pool.clone()));
+    let unreachable = "postgresql://postgres@127.0.0.1:1/none";
+    let failing =
+        crate::config::create_pg_pool(unreachable, crate::config::pg_pool_config(1)).unwrap();
+    let failing = tokio::spawn(run(failing));
+    while scheduled(&pool, did).await.is_none() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!running.is_finished());
+    assert!(!running.is_finished() && !failing.is_finished());
     SHUTDOWN.store(true, Ordering::Relaxed);
-    let stopped = running.await;
+    let stopped = tokio::join!(running, failing);
     SHUTDOWN.store(false, Ordering::Relaxed);
-    stopped.unwrap();
+    stopped.0.unwrap();
+    stopped.1.unwrap();
+    forget(&pool, did).await;
 }

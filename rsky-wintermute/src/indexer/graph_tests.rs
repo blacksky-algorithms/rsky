@@ -58,6 +58,7 @@ impl Author {
             ("profile_agg", "did"),
             ("wintermute.graph_revision", "uri"),
             ("wintermute.graph_export", "did"),
+            ("wintermute.graph_duplicate", "uri"),
             ("wintermute.did_progress", "did"),
             ("wintermute.did_generation", "did"),
         ] {
@@ -242,6 +243,67 @@ impl Author {
             .await
             .unwrap()
             .map(|row| row.get(0))
+    }
+
+    /// The rkey and CID of every duplicate remembered.
+    async fn duplicates(&self) -> Vec<(String, String)> {
+        self.client
+            .query(
+                "SELECT split_part(uri, '/', 5), cid FROM wintermute.graph_duplicate \
+                 WHERE creator = $1 ORDER BY uri",
+                &[&self.did],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect()
+    }
+
+    /// Checks which record is indexed for each target and which are only
+    /// remembered, and that a follow is counted once however many say it.
+    async fn assert_relationships(
+        &self,
+        collection: &str,
+        indexed: &[(&str, &str)],
+        duplicates: &[&str],
+    ) {
+        let context = format!(
+            "{collection} {:?} skip={}",
+            self.path, self.skip_boilerplate
+        );
+        for (rkey, target) in indexed {
+            let (_, points_at) = self.expected(collection, target, "");
+            let row = self.row(collection, rkey).await;
+            assert_eq!(row.map(|row| row.1), Some(points_at), "{context} {rkey}");
+        }
+        let remembered: Vec<String> = self
+            .duplicates()
+            .await
+            .into_iter()
+            .map(|(rkey, _)| rkey)
+            .collect();
+        assert_eq!(remembered, duplicates, "{context}");
+        for rkey in duplicates {
+            assert_eq!(self.row(collection, rkey).await, None, "{context} {rkey}");
+        }
+        if collection == graph::FOLLOW.collection && self.path != Path::BulkLoad {
+            let follows = i64::try_from(indexed.len()).unwrap();
+            assert_eq!(
+                self.counts(&self.did).await,
+                Some((follows, 0)),
+                "{context}"
+            );
+            for target in ["a", "b"] {
+                let followers = indexed.iter().filter(|(_, held)| *held == target).count();
+                let counted = self.counts(&self.target(target)).await;
+                assert_eq!(
+                    counted.map_or(0, |counts| counts.1),
+                    i64::try_from(followers).unwrap(),
+                    "{context} {target}"
+                );
+            }
+        }
     }
 
     /// `(followsCount, followersCount)`, or `None` without a row.
@@ -552,7 +614,28 @@ async fn a_lost_count_row_is_not_created_negative() {
 }
 
 #[tokio::test]
-async fn an_edit_onto_a_subject_another_record_holds_drops_the_row() {
+async fn an_old_export_does_not_undo_a_delete_and_recreate() {
+    everywhere("recreated", async |author, collection| {
+        for job in [
+            author.job(Create, collection, "r", "a", "3a"),
+            author.job(Delete, collection, "r", "a", "3b"),
+            author.job(Create, collection, "r", "c", "3d"),
+        ] {
+            author.apply(vec![job]).await;
+        }
+        assert_eq!(author.remembered(collection).await.as_deref(), Some("3d"));
+        author
+            .apply(vec![author.export(collection, "a", "cid-a-3a", "3c")])
+            .await;
+        author
+            .assert_holds(collection, Some(("c", "cid-c-3d")))
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_edit_onto_a_subject_another_record_holds_waits_its_turn() {
     everywhere("taken", async |author, collection| {
         author
             .apply(vec![
@@ -561,15 +644,263 @@ async fn an_edit_onto_a_subject_another_record_holds_drops_the_row() {
             ])
             .await;
         author
+            .assert_relationships(collection, &[("other", "b"), ("r", "a")], &[])
+            .await;
+        author
             .apply(vec![author.job(Update, collection, "r", "b", "3b")])
             .await;
-        assert_eq!(author.row(collection, "r").await, None);
-        assert!(author.row(collection, "other").await.is_some());
-        if collection == graph::FOLLOW.collection && author.path != Path::BulkLoad {
-            assert_eq!(author.counts(&author.did).await, Some((1, 0)));
-            assert_eq!(author.counts(&author.target("a")).await, Some((0, 0)));
-            assert_eq!(author.counts(&author.target("b")).await, Some((0, 1)));
+        author
+            .assert_relationships(collection, &[("other", "b")], &["r"])
+            .await;
+        author
+            .apply(vec![author.job(Delete, collection, "other", "b", "3c")])
+            .await;
+        author
+            .assert_relationships(collection, &[("r", "b")], &[])
+            .await;
+        author
+            .assert_holds(collection, Some(("b", "cid-b-3b")))
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_second_record_takes_over_when_the_first_is_edited_away() {
+    everywhere("second", async |author, collection| {
+        author
+            .apply(vec![author.job(Create, collection, "r", "a", "3a")])
+            .await;
+        // Two at once, and delivered twice.
+        for _ in 0..2 {
+            author
+                .apply(vec![
+                    author.job(Create, collection, "s", "a", "3b"),
+                    author.job(Create, collection, "t", "a", "3b"),
+                ])
+                .await;
+            author
+                .assert_relationships(collection, &[("r", "a")], &["s", "t"])
+                .await;
         }
+        author
+            .apply(vec![author.job(Update, collection, "r", "b", "3c")])
+            .await;
+        author
+            .assert_relationships(collection, &[("r", "b"), ("s", "a")], &["t"])
+            .await;
+        author
+            .apply(vec![
+                author.job(Delete, collection, "r", "b", "3d"),
+                author.job(Delete, collection, "s", "a", "3d"),
+            ])
+            .await;
+        author
+            .assert_relationships(collection, &[("t", "a")], &[])
+            .await;
+        author
+            .apply(vec![author.job(Delete, collection, "t", "a", "3e")])
+            .await;
+        author.assert_relationships(collection, &[], &[]).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_remembered_duplicate_follows_its_own_edits_and_delete() {
+    everywhere("spare", async |author, collection| {
+        for rkey in ["r", "s", "t"] {
+            author
+                .apply(vec![author.job(Create, collection, rkey, "a", "3a")])
+                .await;
+        }
+        author
+            .assert_relationships(collection, &[("r", "a")], &["s", "t"])
+            .await;
+        author
+            .apply(vec![author.job(Delete, collection, "t", "a", "3b")])
+            .await;
+        author
+            .assert_relationships(collection, &[("r", "a")], &["s"])
+            .await;
+
+        author
+            .apply(vec![author.job(Update, collection, "s", "a", "3c")])
+            .await;
+        assert_eq!(
+            author.duplicates().await,
+            [("s".to_owned(), "cid-a-3c".to_owned())]
+        );
+        // Older than the edit it carries.
+        author
+            .apply(vec![author.job(Delete, collection, "s", "a", "3b")])
+            .await;
+        author
+            .assert_relationships(collection, &[("r", "a")], &["s"])
+            .await;
+
+        author
+            .apply(vec![author.job(Update, collection, "s", "b", "3d")])
+            .await;
+        author
+            .assert_relationships(collection, &[("r", "a"), ("s", "b")], &[])
+            .await;
+        author
+            .apply(vec![author.job(Delete, collection, "r", "a", "3e")])
+            .await;
+        author
+            .assert_relationships(collection, &[("s", "b")], &[])
+            .await;
+    })
+    .await;
+}
+
+/// The same person can be followed and blocked, or in two lists, at once.
+#[tokio::test]
+async fn a_duplicate_takes_over_only_its_own_relationship() {
+    let pool = pool();
+    let author = Author::new(&pool, "apart", Path::Batch, true).await;
+    let (follow, block) = (graph::FOLLOW.collection, graph::BLOCK.collection);
+    for collection in [follow, block] {
+        for rkey in ["r", "s"] {
+            author
+                .apply(vec![author.job(Create, collection, rkey, "a", "3a")])
+                .await;
+        }
+    }
+    author
+        .apply(vec![author.job(Delete, follow, "r", "a", "3b")])
+        .await;
+    assert!(author.row(follow, "s").await.is_some());
+    assert_eq!(author.row(block, "s").await, None);
+    assert_eq!(author.duplicates().await.len(), 1);
+
+    let item = graph::LIST_ITEM.collection;
+    let in_list = |rkey, list: &str| {
+        let mut job = author.job(Create, item, rkey, "b", "3a");
+        job.record.as_mut().unwrap()["list"] = json!(format!("at://{}/l/{list}", author.did));
+        job
+    };
+    for (rkey, list) in [("r", "one"), ("s", "two"), ("t", "two")] {
+        author.apply(vec![in_list(rkey, list)]).await;
+    }
+    author
+        .apply(vec![author.job(Delete, item, "r", "b", "3b")])
+        .await;
+    assert_eq!(author.row(item, "t").await, None);
+    author
+        .apply(vec![author.job(Delete, item, "s", "b", "3b")])
+        .await;
+    assert!(author.row(item, "t").await.is_some());
+}
+
+#[tokio::test]
+async fn a_takedown_stays_with_its_record() {
+    let pool = pool();
+    let author = Author::new(&pool, "spare-takedown", Path::Batch, true).await;
+    let follow = graph::FOLLOW.collection;
+    let taken_down = async || -> Vec<(String, Option<String>)> {
+        author
+            .client
+            .query(
+                "SELECT split_part(uri, '/', 5), \"takedownRef\" FROM follow \
+                 WHERE creator = $1 ORDER BY uri COLLATE \"C\"",
+                &[&author.did],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect()
+    };
+    author
+        .apply(vec![
+            author.job(Create, follow, "r", "a", "3a"),
+            author.job(Create, follow, "s", "b", "3a"),
+        ])
+        .await;
+    author
+        .client
+        .execute(
+            "UPDATE follow SET \"takedownRef\" = 'ref' WHERE uri = $1",
+            &[&author.uri(follow, "r")],
+        )
+        .await
+        .unwrap();
+    for rev in ["3b", "3c"] {
+        author
+            .apply(vec![author.job(Update, follow, "r", "b", rev)])
+            .await;
+        assert_eq!(taken_down().await, [("s".to_owned(), None)]);
+    }
+    author
+        .apply(vec![author.job(Delete, follow, "s", "b", "3d")])
+        .await;
+    let held = [("r".to_owned(), Some("ref".to_owned()))];
+    assert_eq!(taken_down().await, held);
+
+    // Of two that could take over, the one that was not taken down does.
+    author
+        .apply(vec![author.job(Create, follow, "s", "c", "3e")])
+        .await;
+    author
+        .apply(vec![author.job(Update, follow, "r", "c", "3e")])
+        .await;
+    author
+        .apply(vec![author.job(Create, follow, "t", "c", "3e")])
+        .await;
+    author
+        .apply(vec![author.job(Delete, follow, "s", "c", "3f")])
+        .await;
+    assert_eq!(taken_down().await, [("t".to_owned(), None)]);
+    // Written again where nothing is in its way, it is still taken down.
+    author
+        .apply(vec![author.job(Update, follow, "r", "a", "3g")])
+        .await;
+    let both = [held[0].clone(), ("t".to_owned(), None)];
+    assert_eq!(taken_down().await, both);
+}
+
+#[tokio::test]
+async fn a_remembered_duplicate_is_not_missing_and_is_pruned() {
+    everywhere("pruned", async |author, collection| {
+        let skip = author.skip_boilerplate;
+        for rkey in ["r", "s", "t"] {
+            let mut job = author.job(Create, collection, rkey, "a", "3a");
+            job.indexed_at = OLD.to_owned();
+            author.apply(vec![job]).await;
+        }
+        let listed = |rkeys: &[&str]| -> Vec<(String, String)> {
+            rkeys
+                .iter()
+                .map(|rkey| (author.uri(collection, rkey), "cid-a-3a".to_owned()))
+                .collect()
+        };
+        let diff = async |rkeys: &[&str]| {
+            let repo = listed(rkeys);
+            Indexed::load(
+                &author.pool,
+                &author.did,
+                repo.iter().map(|(uri, _)| uri.as_str()),
+            )
+            .await
+            .unwrap()
+            .diff(&repo, NEW, skip)
+        };
+        let everything = diff(&["r", "s", "t"]).await;
+        assert!(everything.write.is_empty() && everything.delete.is_empty());
+
+        let absent = diff(&["t"]).await.delete;
+        assert_eq!(
+            absent,
+            [author.uri(collection, "r"), author.uri(collection, "s")]
+        );
+        let pruned = prune(&author.pool, &author.did, &absent, "3b", NEW, skip)
+            .await
+            .unwrap();
+        assert_eq!((pruned.absent, pruned.remaining), (2, 0));
+        assert!(author.row(collection, "t").await.is_some());
+        assert!(author.duplicates().await.is_empty());
     })
     .await;
 }
@@ -759,6 +1090,20 @@ async fn a_failed_write_leaves_nothing_behind() {
     author.assert_holds(follow, Some(("a", "cid-a-3a"))).await;
     assert_eq!(author.remembered(follow).await, None);
     assert_eq!(author.counts(&author.did).await, Some((1, 0)));
+
+    // Deletes of other records in the batch fail first.
+    author
+        .client
+        .batch_execute("CREATE TABLE graph_failed_test.record (uri varchar)")
+        .await
+        .unwrap();
+    let gone = [
+        author.job(Delete, "app.bsky.feed.post", "p", "a", "3b"),
+        author.job(Delete, follow, "r", "a", "3b"),
+    ];
+    let results = author.try_apply(gone.to_vec(), GateMode::Normal).await;
+    assert!(results.iter().all(Result::is_err));
+    assert!(author.row(follow, "r").await.is_some());
 
     let client = pool.get().await.unwrap();
     client

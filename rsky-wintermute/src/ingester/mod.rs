@@ -295,7 +295,7 @@ impl IngesterManager {
         };
         let start_cursor = resolve_start_cursor(saved, *crate::config::FIREHOSE_INITIAL_CURSOR);
 
-        let url = match subscribe_url(hostname) {
+        let url = match subscribe_url(hostname, SUBSCRIBE_REPOS) {
             Ok(mut u) => {
                 append_cursor_param(&mut u, start_cursor);
                 u
@@ -1316,9 +1316,11 @@ pub fn relay_http_endpoint(hostname: &str) -> (&'static str, &str) {
     (scheme, host.trim_end_matches('/'))
 }
 
-/// The firehose endpoint of a relay host, over the websocket form of the
+const SUBSCRIBE_REPOS: &str = "com.atproto.sync.subscribeRepos";
+
+/// The endpoint of a host's event stream, over the websocket form of the
 /// scheme [`relay_http_endpoint`] chose.
-fn subscribe_url(hostname: &str) -> Result<url::Url, url::ParseError> {
+pub(crate) fn subscribe_url(hostname: &str, method: &str) -> Result<url::Url, url::ParseError> {
     let (scheme, host) = match relay_http_endpoint(hostname) {
         ("http", host) => ("ws", host),
         (_, host) => ("wss", host),
@@ -1326,14 +1328,12 @@ fn subscribe_url(hostname: &str) -> Result<url::Url, url::ParseError> {
     if host.is_empty() {
         return Err(url::ParseError::EmptyHost);
     }
-    url::Url::parse(&format!(
-        "{scheme}://{host}/xrpc/com.atproto.sync.subscribeRepos"
-    ))
+    url::Url::parse(&format!("{scheme}://{host}/xrpc/{method}"))
 }
 
 #[cfg(test)]
 mod cursor_tests {
-    use super::{append_cursor_param, resolve_start_cursor, subscribe_url};
+    use super::{SUBSCRIBE_REPOS, append_cursor_param, resolve_start_cursor, subscribe_url};
 
     #[test]
     fn relay_hosts_keep_an_explicit_scheme() {
@@ -1359,9 +1359,10 @@ mod cursor_tests {
                 "ws://127.0.0.1:9000/xrpc/com.atproto.sync.subscribeRepos",
             ),
         ] {
-            assert_eq!(subscribe_url(given).unwrap().as_str(), expected, "{given}");
+            let url = subscribe_url(given, SUBSCRIBE_REPOS).unwrap();
+            assert_eq!(url.as_str(), expected, "{given}");
         }
-        assert!(subscribe_url("ws://").is_err());
+        assert!(subscribe_url("ws://", SUBSCRIBE_REPOS).is_err());
         assert_eq!(
             super::relay_http_endpoint("ws://127.0.0.1:9000/"),
             ("http", "127.0.0.1:9000")

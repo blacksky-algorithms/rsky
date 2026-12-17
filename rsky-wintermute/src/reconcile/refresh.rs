@@ -5,8 +5,11 @@
 //! author blocks, is compared with their repository when first seen and once
 //! a day after that, one at a time. A deployment without the
 //! `audience_space` table has nothing to refresh.
+//!
+//! A repository older than what is indexed is left to a reconciliation,
+//! which alone can tell a reset from a host that is behind.
 
-use super::direct::{Options, index_repo};
+use super::direct::{Options, Rollback, index_repo};
 use crate::SHUTDOWN;
 use crate::types::WintermuteError;
 use deadpool_postgres::Pool;
@@ -79,30 +82,50 @@ async fn schedule(pool: &Pool, due: &Due, hours: i32) -> Result<(), WintermuteEr
     Ok(())
 }
 
+/// Hands an actor whose repository went back to a reconciliation, or takes
+/// the request back when it did not.
+async fn record_rollback(
+    pool: &Pool,
+    did: &str,
+    rollback: Option<&Rollback>,
+) -> Result<(), WintermuteError> {
+    let client = pool.get().await?;
+    let Some(rollback) = rollback else {
+        return super::withdraw_request(&client, did).await;
+    };
+    tracing::error!("{did} needs a reconciliation: {rollback:?}");
+    super::request(&client, did, rollback).await
+}
+
 /// Refreshes everyone in one look at who is due, and returns how many.
 pub(crate) async fn refresh_due(pool: &Pool, http: &SafeClient) -> Result<usize, WintermuteError> {
     let options = Options {
         prune: true,
         missing_only: true,
+        current_only: true,
     };
     let due = due(pool).await?;
     for actor in &due {
-        let hours = match index_repo(pool, http, &actor.did, options).await {
+        let (outcome, hours) = match index_repo(pool, http, &actor.did, options).await {
             Ok(report) => {
                 tracing::info!("audience refresh of {}: {report:?}", actor.did);
-                crate::metrics::AUDIENCE_REFRESH_TOTAL
-                    .with_label_values(&["ok"])
-                    .inc();
-                REFRESH_HOURS
+                record_rollback(pool, &actor.did, report.rollback.as_ref()).await?;
+                if report.rollback.is_some() {
+                    ("rolled_back", RETRY_HOURS)
+                } else if report.complete() {
+                    ("ok", REFRESH_HOURS)
+                } else {
+                    ("incomplete", RETRY_HOURS)
+                }
             }
             Err(e) => {
                 tracing::warn!("audience refresh of {} failed: {e}", actor.did);
-                crate::metrics::AUDIENCE_REFRESH_TOTAL
-                    .with_label_values(&["failed"])
-                    .inc();
-                RETRY_HOURS
+                ("failed", RETRY_HOURS)
             }
         };
+        crate::metrics::AUDIENCE_REFRESH_TOTAL
+            .with_label_values(&[outcome])
+            .inc();
         schedule(pool, actor, hours).await?;
     }
     Ok(due.len())
@@ -119,11 +142,8 @@ async fn shutdown_requested() {
 pub async fn run(pool: Pool) {
     let refresh = async {
         loop {
-            let refreshed = match crate::outbound::client() {
-                Ok(http) => refresh_due(&pool, &http).await,
-                Err(e) => Err(e),
-            };
-            match refreshed {
+            let refreshed = async { refresh_due(&pool, &crate::outbound::client()?).await };
+            match refreshed.await {
                 Ok(0) => {}
                 Ok(_) => continue,
                 Err(e) => tracing::error!("audience refresh failed: {e}"),

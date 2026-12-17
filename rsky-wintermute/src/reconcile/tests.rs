@@ -72,6 +72,11 @@ async fn reset_actor(pool: &Pool, did: &str) {
         "DELETE FROM wintermute.reconcile_fence WHERE did = $1",
         "DELETE FROM wintermute.reconcile_boundary WHERE did = $1",
         "DELETE FROM wintermute.reconcile_journal WHERE did = $1",
+        "DELETE FROM wintermute.reconcile_request WHERE did = $1",
+        "DELETE FROM wintermute.graph_export WHERE did = $1",
+        "DELETE FROM wintermute.graph_revision WHERE strpos(uri, $1) > 0",
+        "DELETE FROM wintermute.graph_duplicate WHERE creator = $1",
+        "DELETE FROM list_block WHERE creator = $1",
     ] {
         client.execute(statement, &[&did]).await.unwrap();
     }
@@ -144,6 +149,23 @@ impl TestRepo {
 
     pub(super) async fn car(&self) -> Vec<u8> {
         let blocks: BlockMap = self.storage.read().await.blocks.read().await.clone();
+        rsky_repo::car::blocks_to_car_file(Some(&self.repo.cid), blocks)
+            .await
+            .unwrap()
+    }
+
+    /// An export that lacks every block containing `text`.
+    pub(super) async fn car_without(&self, text: &str) -> Vec<u8> {
+        let mut blocks: BlockMap = self.storage.read().await.blocks.read().await.clone();
+        for entry in blocks.entries().unwrap() {
+            if entry
+                .bytes
+                .windows(text.len())
+                .any(|found| found == text.as_bytes())
+            {
+                blocks.delete(entry.cid).unwrap();
+            }
+        }
         rsky_repo::car::blocks_to_car_file(Some(&self.repo.cid), blocks)
             .await
             .unwrap()
@@ -729,6 +751,97 @@ async fn newer_downstream_needs_reset_to_repo() {
         .get(0);
     assert_eq!(step, "done");
     drop(pds);
+    reset_actor(&pool, did).await;
+}
+
+/// Once a reset is confirmed, the boundary and the generation refuse what
+/// is older; a revision kept from before must not refuse what comes next.
+#[tokio::test]
+async fn a_confirmed_reset_lets_later_graph_events_apply() {
+    let pool = pool().await;
+    let did = "did:plc:wintermute-graph-reset";
+    reset_actor(&pool, did).await;
+    let repo = TestRepo::create(did, &[]).await;
+    let next = |rev: &str| rsky_common::tid::TID::next_str(Some(rev.to_owned())).unwrap();
+    let after_reset = next(&repo.rev());
+    let before_reset = next(&after_reset);
+    let uri = format!("at://{did}/app.bsky.graph.listblock/r");
+    let write = |rev: &str, generation| IndexJob {
+        record: Some(json!({"subject": "at://did:plc:owner/app.bsky.graph.list/l"})),
+        ..job(&uri, "bafy", rev, WriteAction::Update, generation)
+    };
+    IndexerManager::process_job(&pool, &write(&before_reset, None), false)
+        .await
+        .unwrap();
+    let client = pool.get().await.unwrap();
+    // Indexed before progress was kept, so the boundary is lower.
+    client
+        .execute(
+            "DELETE FROM wintermute.did_progress WHERE did = $1",
+            &[&did],
+        )
+        .await
+        .unwrap();
+    let other = format!("at://{did}x/app.bsky.graph.listblock/r");
+    client
+        .execute(
+            "INSERT INTO wintermute.graph_revision (uri, rev) VALUES ($1, 'zzz')",
+            &[&other],
+        )
+        .await
+        .unwrap();
+    let rollback = super::direct::Rollback {
+        export_rev: repo.rev(),
+        known_rev: before_reset.clone(),
+    };
+    super::request(&client, did, &rollback).await.unwrap();
+
+    // Until a reset is confirmed, the kept revision refuses.
+    IndexerManager::process_job(&pool, &write(&after_reset, None), false)
+        .await
+        .unwrap();
+    assert_eq!(stored_revs(&pool, did).await[0].2, before_reset);
+
+    let pds = MockPds::serving(
+        did,
+        repo.car().await,
+        &frontier(did, &repo.root(), &repo.rev(), true),
+    )
+    .await;
+    client
+        .execute(
+            "DELETE FROM wintermute.did_progress WHERE did = $1",
+            &[&did],
+        )
+        .await
+        .unwrap();
+    let reset = ReconcileOptions {
+        reset_to_repo: true,
+        ..options(did)
+    };
+    let report = reconcile(&pool, &pds.client, &reset).await.unwrap();
+    assert_eq!(report.branch, Some(Branch::Ordinary));
+    assert_eq!(report.phantoms_deleted, 1);
+    assert!(stored_revs(&pool, did).await.is_empty());
+    let requests = super::requests(&client).await.unwrap();
+    assert!(requests.iter().all(|(requested, _)| requested != did));
+
+    // Work from before the reset is still refused.
+    let stale = IndexerManager::process_job(&pool, &write(&before_reset, None), false).await;
+    assert!(stale.is_err());
+    IndexerManager::process_job(&pool, &write(&after_reset, report.generation), false)
+        .await
+        .unwrap();
+    assert_eq!(stored_revs(&pool, did).await[0].2, after_reset);
+    let kept: i64 = client
+        .query_one(
+            "SELECT count(*) FROM wintermute.graph_revision WHERE uri = $1",
+            &[&other],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(kept, 1);
     reset_actor(&pool, did).await;
 }
 

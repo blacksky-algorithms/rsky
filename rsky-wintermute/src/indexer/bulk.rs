@@ -1373,6 +1373,17 @@ mod tests {
 
     // A table truncated but not declared fails on a fresh connection, not in review.
     #[test]
+    fn json_that_does_not_survive_the_removal_of_nuls_is_refused() {
+        let nul = serde_json::json!({"text": "a\0b"});
+        assert_eq!(
+            super::storable_json(&nul, "uri").unwrap(),
+            r#"{"text":"ab"}"#
+        );
+        let escaped = serde_json::json!({"text": "\\u0000"});
+        super::storable_json(&escaped, "uri").unwrap_err();
+    }
+
+    #[test]
     fn every_truncated_staging_table_is_declared() {
         // Split so the needle never appears verbatim in this file and match itself.
         let needle = concat!("TRUNCATE", " _bulk_");

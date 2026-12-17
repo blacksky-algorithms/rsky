@@ -67,6 +67,7 @@ async fn process_did(pool: &deadpool_postgres::Pool, did: &str, args: &Args) -> 
     let options = Options {
         prune: args.prune,
         missing_only: args.missing_only,
+        current_only: false,
     };
     let report = index_repo(pool, &outbound::client()?, did, options).await?;
     println!("  Found {} records", report.records);

@@ -199,7 +199,7 @@ Prometheus metrics are exposed at `http://localhost:9090/metrics`:
 - `ingester_firehose_live_length` - Current firehose_live queue size
 - `ingester_firehose_backfill_length` - Current firehose_backfill queue size
 - `ingester_label_live_length` - Current label_live queue size
-- `audience_refresh_total` - Repositories compared for limited audiences, by outcome
+- `audience_refresh_total` - Repositories compared for limited audiences, by outcome (`ok`, `incomplete`, `rolled_back`, `failed`)
 - `ingester_websocket_connections` - Active WebSocket connections
 - `ingester_errors_total` - Ingestion errors by type
 - `indexer_records_processed_total` - Total records processed
@@ -219,7 +219,7 @@ Prometheus metrics are exposed at `http://localhost:9090/metrics`:
 
 ### Cursor Management
 
-Firehose and label cursors are stored in the PostgreSQL `sub_state` table. On restart, wintermute resumes from the last saved cursor position. The firehose cursor is saved every 5 seconds. A label cursor is saved in the same transaction as the labels before it, which are applied in order: a label that cannot be written stops its stream, which reconnects and tries again.
+Firehose and label cursors are stored in the PostgreSQL `sub_state` table. On restart, wintermute resumes from the last saved cursor position. The firehose cursor is saved every 5 seconds. A label cursor is saved in the same transaction as the labels before it, which are applied in order: a label that cannot be written stops its stream, which reconnects and tries again. The cursor is locked while a batch is stored and labels already stored are skipped, so several instances can follow one labeler.
 
 ### Edited and deleted follows, blocks and lists
 
@@ -228,13 +228,27 @@ follower counts move only when a row does. `wintermute.graph_revision` keeps
 the revision of the last edit or delete of each address for good, and
 `wintermute.graph_export` the newest repository export applied for each
 actor, so that nothing older is applied: not a create that arrives after its
-delete, and not an old export.
+delete, and not an old export. A plain create is not remembered, so one whose
+address was deleted and created again can be mistaken if an event in between
+was missed.
+
+The appview holds one row for each relationship, such as one person following
+another. A second record for the same relationship waits in
+`wintermute.graph_duplicate` and takes the row's place when the first is
+deleted or edited away; counts do not move while either remains. Duplicates
+turned away before this table existed are found only when their author is
+indexed again.
 
 Where the appview has an `audience_space` table, every author in it, and
 every owner of a list such an author blocks, is compared with their
 repository when first seen and daily after that, as by
 `direct_index --missing-only --prune`. `wintermute.audience_refresh` holds
-when each is next due. Without that table nothing runs.
+when each is next due: a day after a complete comparison, an hour after one
+that failed, left a record unwritten, or met an export older than what is
+indexed. Such an export is not applied; the account is added to
+`wintermute.reconcile_request` for an operator to reconcile, and removed when
+its host catches up or the reconciliation completes. Without the
+`audience_space` table nothing runs.
 
 ### Backpressure
 
@@ -276,8 +290,10 @@ revision the run ends in the recovery branch: the application fence is
 released so the PDS's recovery commit can be applied, and
 `--verify-recovery` checks that `did_progress.last_commit_cid` names it
 before the PDS mutation fence is released. Otherwise the fence is
-released at once. The `indexer_admission_total{outcome}` metric counts
-gate outcomes.
+released at once. A run with a complete history also clears the actor's
+remembered graph revisions, which the boundary replaces.
+`reindex_did --requested` lists the actors waiting for a reconciliation. The
+`indexer_admission_total{outcome}` metric counts gate outcomes.
 
 ### Recovery
 

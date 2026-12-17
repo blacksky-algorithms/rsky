@@ -28,7 +28,7 @@ struct Outcome {
 }
 
 impl Outcome {
-    fn of(events: &[LabelEvent]) -> Self {
+    fn of(events: &[&LabelEvent]) -> Self {
         let mut outcome = Self::default();
         for label in events.iter().flat_map(|event| &event.labels) {
             outcome.apply(label);
@@ -65,19 +65,67 @@ impl Outcome {
     }
 }
 
-/// Applies label events in order, all or none. The cursor is saved with them,
-/// so that a stream resumed from it repeats whatever was not stored.
+/// One subscriber's place in a label stream whose cursor others may move.
+#[derive(Debug)]
+pub struct Position<'a> {
+    pub service: &'a str,
+    /// Sequence of the last event received on this connection, or the cursor
+    /// it was opened with.
+    pub received: i64,
+}
+
+impl Position<'_> {
+    /// The events nobody has stored yet, given the stream's cursor.
+    ///
+    /// A sequence lower than the one before it means that the service started
+    /// its numbering over, which another subscriber has already stored if the
+    /// cursor is below what was received here.
+    fn unstored<'e>(&self, events: &'e [LabelEvent], mut cursor: i64) -> Vec<&'e LabelEvent> {
+        let mut received = self.received;
+        let mut unstored = Vec::with_capacity(events.len());
+        for event in events {
+            let restarted = event.seq < received && received <= cursor;
+            if restarted || event.seq > cursor {
+                cursor = event.seq;
+                unstored.push(event);
+            }
+            received = event.seq;
+        }
+        unstored
+    }
+}
+
+/// Applies label events in order, all or none.
+///
+/// The cursor is saved with them, so that a stream resumed from it repeats
+/// whatever was not stored, and is locked first, so that of two subscribers
+/// to one stream neither stores what the other already has.
 pub async fn store(
     pool: &Pool,
     events: &[LabelEvent],
-    cursor_key: Option<&str>,
+    position: Option<&mut Position<'_>>,
 ) -> Result<(), WintermuteError> {
-    let Some(last) = events.last() else {
+    if events.is_empty() {
         return Ok(());
-    };
-    let Outcome { negated, labels } = Outcome::of(events);
+    }
     let mut client = pool.get().await?;
     let txn = client.transaction().await?;
+    let unstored = match &position {
+        Some(position) => {
+            let cursor = txn
+                .query_one(
+                    "INSERT INTO sub_state (service, cursor) VALUES ($1, -1) \
+                     ON CONFLICT (service) DO UPDATE SET cursor = sub_state.cursor \
+                     RETURNING cursor",
+                    &[&position.service],
+                )
+                .await?
+                .get(0);
+            position.unstored(events, cursor)
+        }
+        None => events.iter().collect(),
+    };
+    let Outcome { negated, labels } = Outcome::of(&unstored);
     if !negated.is_empty() {
         let statement = txn
             .prepare_cached(
@@ -117,16 +165,18 @@ pub async fn store(
         )
         .await?;
     }
-    if let Some(service) = cursor_key {
+    if let Some((position, last)) = position.as_ref().zip(unstored.last()) {
         txn.execute(
-            "INSERT INTO sub_state (service, cursor) VALUES ($1, $2) \
-             ON CONFLICT (service) DO UPDATE SET cursor = EXCLUDED.cursor",
-            &[&service, &last.seq],
+            "UPDATE sub_state SET cursor = $2 WHERE service = $1",
+            &[&position.service, &last.seq],
         )
         .await?;
     }
     txn.commit().await?;
-    metrics::INDEXER_RECORDS_PROCESSED_TOTAL.inc_by(events.len() as u64);
-    tracing::debug!("stored {} label events to seq {}", events.len(), last.seq);
+    if let Some((position, last)) = position.zip(events.last()) {
+        position.received = last.seq;
+    }
+    metrics::INDEXER_RECORDS_PROCESSED_TOTAL.inc_by(unstored.len() as u64);
+    tracing::debug!("stored {} of {} label events", unstored.len(), events.len());
     Ok(())
 }

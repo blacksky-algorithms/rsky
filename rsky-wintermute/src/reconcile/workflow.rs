@@ -7,7 +7,7 @@
 
 use super::frontier::{Frontier, FrontierClient};
 use super::{GateMode, progress_of};
-use crate::indexer::IndexerManager;
+use crate::indexer::{IndexerManager, graph};
 use crate::types::{IndexJob, WintermuteError, WriteAction, path_uri};
 use deadpool_postgres::{Client, Pool};
 use lexicon_cid::Cid;
@@ -671,6 +671,9 @@ async fn reconcile_fenced(
             "the persisted boundary changed during reconciliation".into(),
         ));
     }
+    if history_complete {
+        graph::forget_revisions(client, did).await?;
+    }
     let evidence = serde_json::to_value(&report)
         .map_err(|e| WintermuteError::Serialization(format!("report json: {e}")))?;
     let step = match branch {
@@ -678,6 +681,7 @@ async fn reconcile_fenced(
         Branch::Recovery => "awaiting-recovery",
     };
     journal_step(client, did, step, Some(branch), None, None, Some(&evidence)).await?;
+    super::withdraw_request(client, did).await?;
     Ok(report)
 }
 

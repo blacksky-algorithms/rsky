@@ -2137,10 +2137,10 @@ impl IndexerManager {
         for p in &graph_deletes {
             by_table.entry(p.collection.as_str()).or_default().push(p);
         }
-        for (collection, group) in by_table {
-            let Some(table) = graph::graph_table(collection) else {
-                continue;
-            };
+        let by_table = by_table
+            .into_iter()
+            .filter_map(|(collection, group)| Some((graph::graph_table(collection)?, group)));
+        for (table, group) in by_table {
             let deletes: Vec<graph::GraphDelete> = group
                 .iter()
                 .map(|p| graph::GraphDelete {
@@ -2156,7 +2156,7 @@ impl IndexerManager {
             let failure = graph::delete(&mut client, table, &deletes, mode)
                 .await
                 .err()
-                .map(|e| format!("batch delete for {collection} failed: {e}"));
+                .map(|e| format!("batch delete for {} failed: {e}", table.collection));
             if let Some(err_msg) = &failure {
                 tracing::error!("{err_msg}");
             }
@@ -2169,12 +2169,10 @@ impl IndexerManager {
         }
 
         // Per-batch, same as the timing line above: DEBUG, not INFO.
-        tracing::debug!(
-            "batch deletes: total={}ms, n={}, applied={}",
-            start.elapsed().as_millis(),
-            parsed.len() + graph_deletes.len(),
-            applied.len() + graph_deletes.len()
-        );
+        let total_ms = start.elapsed().as_millis();
+        let count = parsed.len() + graph_deletes.len();
+        let applied = applied.len() + graph_deletes.len();
+        tracing::debug!("batch deletes: total={total_ms}ms, n={count}, applied={applied}");
 
         (results, false)
     }
@@ -3080,13 +3078,10 @@ impl IndexerManager {
         Option<WintermuteError>,
     )> {
         let mut outcomes = Vec::new();
-        for jobs in batches {
-            let Some(table) = jobs
-                .first()
-                .and_then(|pj| graph::graph_table(&pj.collection))
-            else {
-                continue;
-            };
+        let batches = batches
+            .iter()
+            .filter_map(|jobs| Some((jobs, graph::graph_table(&jobs.first()?.collection)?)));
+        for (jobs, table) in batches {
             let start = std::time::Instant::now();
             let written = Self::write_graph_batch(pool, table, jobs, mode, skip_boilerplate).await;
             outcomes.push((

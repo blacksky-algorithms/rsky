@@ -58,10 +58,34 @@ CREATE TABLE IF NOT EXISTS wintermute.reconcile_journal (
     report jsonb,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS wintermute.reconcile_request (
+    did text PRIMARY KEY,
+    export_rev text NOT NULL,
+    known_rev text NOT NULL,
+    requested_at timestamptz NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS wintermute.graph_revision (
-    uri text PRIMARY KEY,
+    uri text COLLATE \"C\" PRIMARY KEY,
     rev text NOT NULL
 );
+CREATE TABLE IF NOT EXISTS wintermute.graph_duplicate (
+    uri text COLLATE \"C\" PRIMARY KEY,
+    cid text NOT NULL,
+    creator text NOT NULL,
+    subject text NOT NULL,
+    list text,
+    via text,
+    via_cid text,
+    created_at text NOT NULL,
+    indexed_at text NOT NULL,
+    takedown_ref text
+);
+DO $$ BEGIN
+    IF to_regclass('wintermute.graph_duplicate_relationship') IS NULL THEN
+        CREATE INDEX graph_duplicate_relationship
+            ON wintermute.graph_duplicate (subject, (COALESCE(list, creator)));
+    END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS wintermute.graph_export (
     did text PRIMARY KEY,
     rev text NOT NULL
@@ -250,6 +274,54 @@ impl Gate {
             .await?;
         Ok(())
     }
+}
+
+/// Asks an operator to reconcile an actor, until it is done or withdrawn.
+pub async fn request(
+    client: &Client,
+    did: &str,
+    rollback: &direct::Rollback,
+) -> Result<(), WintermuteError> {
+    client
+        .execute(
+            "INSERT INTO wintermute.reconcile_request (did, export_rev, known_rev) \
+             VALUES ($1, $2, $3) ON CONFLICT (did) DO UPDATE SET \
+               export_rev = EXCLUDED.export_rev, known_rev = EXCLUDED.known_rev",
+            &[&did, &rollback.export_rev, &rollback.known_rev],
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn withdraw_request(client: &Client, did: &str) -> Result<(), WintermuteError> {
+    client
+        .execute(
+            "DELETE FROM wintermute.reconcile_request WHERE did = $1",
+            &[&did],
+        )
+        .await?;
+    Ok(())
+}
+
+/// The actors to reconcile, longest waiting first.
+pub async fn requests(client: &Client) -> Result<Vec<(String, direct::Rollback)>, WintermuteError> {
+    let rows = client
+        .query(
+            "SELECT did, export_rev, known_rev FROM wintermute.reconcile_request \
+             ORDER BY requested_at, did",
+            &[],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let rollback = direct::Rollback {
+                export_rev: row.get(1),
+                known_rev: row.get(2),
+            };
+            (row.get(0), rollback)
+        })
+        .collect())
 }
 
 /// Raises the actor's progress lower bound to `max_rev`.

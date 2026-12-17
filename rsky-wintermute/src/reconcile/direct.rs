@@ -2,10 +2,10 @@
 
 use super::prune::{self, Diff, Indexed, Pruned};
 use super::workflow::Export;
-use super::{Provenance, Source, current_generation};
+use super::{Provenance, Source, current_generation, progress_of};
 use crate::config::{RECORD_SKIP_BOILERPLATE, ingest_collection_allowed};
 use crate::indexer::IndexerManager;
-use crate::types::{IndexJob, WintermuteError, WriteAction, checked_path_uri};
+use crate::types::{IndexJob, WintermuteError, WriteAction, path_uri};
 use deadpool_postgres::Pool;
 use rsky_identity::safe_fetch::{Redirects, SafeClient};
 
@@ -19,10 +19,36 @@ pub struct Options {
     pub prune: bool,
     /// Index only records missing from a table they belong in, or changed.
     pub missing_only: bool,
+    /// Do nothing with an export older than what is indexed.
+    pub current_only: bool,
+}
+
+/// What was known of an actor before their export was requested.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Known {
+    pub generation: Option<i64>,
+    /// The newest revision applied.
+    pub rev: Option<String>,
+    /// A time no record of the export was indexed before.
+    pub cutoff: String,
+}
+
+impl Known {
+    async fn read(pool: &Pool, did: &str) -> Result<Self, WintermuteError> {
+        let cutoff =
+            timestamp(chrono::Utc::now() - chrono::Duration::seconds(PRUNE_MARGIN_SECONDS));
+        let generation = current_generation(pool, did).await?;
+        let progress = progress_of(&pool.get().await?, did).await?;
+        Ok(Self {
+            generation,
+            rev: progress.map(|progress| progress.max_rev),
+            cutoff,
+        })
+    }
 }
 
 /// What indexing a repository did.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
     pub records: usize,
     pub indexed: usize,
@@ -34,6 +60,23 @@ pub struct Report {
     pub pruned: Option<Pruned>,
     /// The export is older than what is indexed, so nothing was pruned.
     pub behind: bool,
+    pub rollback: Option<Rollback>,
+}
+
+impl Report {
+    /// Whether what is indexed now matches the export.
+    #[must_use]
+    pub fn complete(&self) -> bool {
+        !self.behind && self.failed == 0 && self.pruned.is_none_or(|pruned| pruned.remaining == 0)
+    }
+}
+
+/// The revisions that show a host to serve a repository older than one
+/// already indexed, so that only a reconciliation can tell which is right.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rollback {
+    pub export_rev: String,
+    pub known_rev: String,
 }
 
 fn timestamp(at: chrono::DateTime<chrono::Utc>) -> String {
@@ -47,13 +90,11 @@ pub async fn index_repo(
     did: &str,
     options: Options,
 ) -> Result<Report, WintermuteError> {
-    let cutoff = timestamp(chrono::Utc::now() - chrono::Duration::seconds(PRUNE_MARGIN_SECONDS));
-    // Read before the export, as whatever supersedes it would be.
-    let generation = current_generation(pool, did).await?;
+    let known = Known::read(pool, did).await?;
     let host = crate::backfiller::resolve_pds(did).await?;
     let car = fetch_export(http, &host, did).await?;
     tracing::debug!("fetched {} bytes for {did} from {host}", car.len());
-    index_export(pool, did, &car, generation, &cutoff, options).await
+    index_export(pool, did, &car, &known, options).await
 }
 
 async fn fetch_export(
@@ -75,69 +116,74 @@ async fn fetch_export(
     Ok(response.bytes().await?.to_vec())
 }
 
-/// Indexes an export requested after `cutoff`.
+/// Indexes an export requested after `known` was read.
 pub(crate) async fn index_export(
     pool: &Pool,
     did: &str,
     car: &[u8],
-    generation: Option<i64>,
-    cutoff: &str,
+    known: &Known,
     options: Options,
 ) -> Result<Report, WintermuteError> {
     let skip_boilerplate = *RECORD_SKIP_BOILERPLATE;
     let export = Export::open(car, did).await?;
-    let entries: Vec<(Option<String>, _)> = export
+    let entries: Vec<(String, _)> = export
         .entries
         .iter()
-        .map(|entry| {
-            let uri = checked_path_uri(did, &entry.key);
-            (uri.map(|uri| uri.to_string()), entry.value)
-        })
+        .map(|entry| (path_uri(did, &entry.key).to_string(), entry.value))
         .collect();
     let mut report = Report {
         records: entries.len(),
+        // Compared with what was known beforehand, because an export is also
+        // older than whatever arrived while it was on its way.
+        rollback: known
+            .rev
+            .as_ref()
+            .filter(|rev| **rev > export.rev)
+            .map(|rev| Rollback {
+                export_rev: export.rev.clone(),
+                known_rev: rev.clone(),
+            }),
         ..Report::default()
     };
+    if options.prune || options.current_only {
+        report.behind = prune::export_is_behind(pool, did, &export.rev).await?;
+        if report.behind && options.current_only {
+            return Ok(report);
+        }
+    }
 
     // One read of what is indexed, compared with the repository, decides
     // both what to delete and what to leave alone.
     let diff = if options.prune || options.missing_only {
         let listed: Vec<(String, String)> = entries
             .iter()
-            .filter_map(|(uri, cid)| Some((uri.clone()?, cid.to_string())))
+            .map(|(uri, cid)| (uri.clone(), cid.to_string()))
             .collect();
         Indexed::load(pool, did, listed.iter().map(|(uri, _)| uri.as_str()))
             .await?
-            .diff(&listed, cutoff, skip_boilerplate)
+            .diff(&listed, &known.cutoff, skip_boilerplate)
     } else {
         Diff::default()
     };
 
     // Pruning comes first: a stale row can hold the unique key of a record
     // the repository re-created, which only indexes once the row is gone.
-    if options.prune {
-        report.behind = prune::export_is_behind(pool, did, &export.rev).await?;
-        if !report.behind {
-            report.pruned = Some(
-                prune::prune(
-                    pool,
-                    did,
-                    &diff.delete,
-                    &export.rev,
-                    cutoff,
-                    skip_boilerplate,
-                )
-                .await?,
-            );
-        }
+    if options.prune && !report.behind {
+        report.pruned = Some(
+            prune::prune(
+                pool,
+                did,
+                &diff.delete,
+                &export.rev,
+                &known.cutoff,
+                skip_boilerplate,
+            )
+            .await?,
+        );
     }
 
     let indexed_at = timestamp(chrono::Utc::now());
     for (uri, cid) in entries {
-        let Some(uri) = uri else {
-            report.skipped += 1;
-            continue;
-        };
         let collection = crate::indexer::tables::uri_collection(&uri).unwrap_or_default();
         if !ingest_collection_allowed(&collection) {
             report.skipped += 1;
@@ -163,7 +209,7 @@ pub(crate) async fn index_export(
             indexed_at: indexed_at.clone(),
             rev: export.rev.clone(),
             provenance: Some(Provenance {
-                generation,
+                generation: known.generation,
                 source: Source::Direct,
             }),
         };
@@ -178,24 +224,37 @@ pub(crate) async fn index_export(
     Ok(report)
 }
 
-/// Counts the actor's posts, follows and followers afresh.
+/// Corrects the actor's counts of posts, follows and followers.
+///
+/// The correction is added rather than the count stored, so that a follow
+/// counted meanwhile keeps its effect without anyone waiting for the count.
 pub async fn recount_profile(pool: &Pool, did: &str) -> Result<(), WintermuteError> {
     let client = pool.get().await?;
-    for (column, counted) in [
-        ("postsCount", "post WHERE creator"),
-        ("followsCount", "follow WHERE creator"),
-        ("followersCount", "follow WHERE \"subjectDid\""),
-    ] {
-        client
-            .execute(
-                &format!(
-                    "INSERT INTO profile_agg (did, \"{column}\") \
-                     SELECT $1::varchar, COUNT(*) FROM {counted} = $1::varchar \
-                     ON CONFLICT (did) DO UPDATE SET \"{column}\" = EXCLUDED.\"{column}\""
-                ),
-                &[&did],
-            )
-            .await?;
-    }
+    let row = client
+        .query_one(
+            "SELECT (SELECT count(*) FROM post WHERE creator = a.did) \
+                      - COALESCE(p.\"postsCount\", 0), \
+                    (SELECT count(*) FROM follow WHERE creator = a.did) \
+                      - COALESCE(p.\"followsCount\", 0), \
+                    (SELECT count(*) FROM follow WHERE \"subjectDid\" = a.did) \
+                      - COALESCE(p.\"followersCount\", 0) \
+             FROM (SELECT $1::varchar AS did) a LEFT JOIN profile_agg p ON p.did = a.did",
+            &[&did],
+        )
+        .await?;
+    let [posts, follows, followers]: [i64; 3] = [row.get(0), row.get(1), row.get(2)];
+    client
+        .execute(
+            "INSERT INTO profile_agg AS p (did, \"postsCount\", \"followsCount\", \"followersCount\") \
+             VALUES ($1, $2, $3, $4) ON CONFLICT (did) DO UPDATE SET \
+               \"postsCount\" = \
+                 GREATEST(COALESCE(p.\"postsCount\", 0) + EXCLUDED.\"postsCount\", 0), \
+               \"followsCount\" = \
+                 GREATEST(COALESCE(p.\"followsCount\", 0) + EXCLUDED.\"followsCount\", 0), \
+               \"followersCount\" = \
+                 GREATEST(COALESCE(p.\"followersCount\", 0) + EXCLUDED.\"followersCount\", 0)",
+            &[&did, &posts, &follows, &followers],
+        )
+        .await?;
     Ok(())
 }

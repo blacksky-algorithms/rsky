@@ -57,7 +57,7 @@ pub struct Diff {
 #[derive(Debug, Default)]
 pub struct Indexed {
     stored: HashMap<String, Stored>,
-    /// Rows in the collections' own tables.
+    /// Rows in the collections' own tables, or remembered as duplicates of one.
     typed: HashMap<String, Stored>,
     /// Rows kept outside the repository, which no export can speak for.
     held: HashSet<String>,
@@ -91,6 +91,10 @@ impl Indexed {
                  FROM {table} t WHERE creator = $1"
             );
         }
+        sql.push_str(
+            " UNION ALL SELECT uri, cid, indexed_at, true, false FROM wintermute.graph_duplicate \
+             WHERE uri >= 'at://' || $1 || '/' AND uri < 'at://' || $1 || '0'",
+        );
         let client = pool.get().await?;
         let mut indexed = Self::default();
         for row in client.query(&sql, &[&did]).await? {
@@ -197,7 +201,10 @@ async fn still_indexed(pool: &Pool, uris: &[String]) -> Result<usize, Wintermute
         .collect();
     tables.sort_unstable();
     tables.dedup();
-    let mut sql = String::from("SELECT uri FROM record WHERE uri = ANY($1)");
+    let mut sql = String::from(
+        "SELECT uri FROM record WHERE uri = ANY($1) \
+         UNION SELECT uri FROM wintermute.graph_duplicate WHERE uri = ANY($1)",
+    );
     for table in tables {
         let _ = write!(sql, " UNION SELECT uri FROM {table} WHERE uri = ANY($1)");
     }

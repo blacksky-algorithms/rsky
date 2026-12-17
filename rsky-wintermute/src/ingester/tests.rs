@@ -609,8 +609,11 @@ mod ingester_tests {
         messages: Vec<Result<Message, tokio_tungstenite::tungstenite::Error>>,
     ) -> Result<(), crate::types::WintermuteError> {
         let mut messages = futures::stream::iter(messages);
-        crate::ingester::labels::store_stream(pool, "labeler", "labels:labeler", &mut messages)
-            .await
+        let mut position = crate::indexer::labels::Position {
+            service: "labels:labeler",
+            received: stored_labels(pool).await.1.unwrap_or(0),
+        };
+        crate::ingester::labels::store_stream(pool, "labeler", &mut position, &mut messages).await
     }
 
     /// The labels that apply, and the saved cursor.
@@ -2073,6 +2076,84 @@ mod ingester_tests {
             assert_eq!(seqs, expected);
             assert_eq!(saved_cursor(&pool, &hostname).await, Some(600));
             forget_cursor(&pool, &hostname).await;
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(shutdown_flag)]
+        async fn a_label_stream_is_opened_at_its_cursor_and_stored_as_it_comes() {
+            let pool = test_pool().await;
+            let (storage, _dir) = setup_test_storage();
+            let (stored, mut more) = tokio::sync::mpsc::channel::<()>(1);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let service = format!("labels:{host}");
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut asked = String::new();
+                let mut ws = tokio_tungstenite::accept_hdr_async(
+                    tcp,
+                    |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     response| {
+                        asked = request.uri().to_string();
+                        Ok(response)
+                    },
+                )
+                .await
+                .unwrap();
+                for seq in [8, 9] {
+                    let message = super::create_label_message(seq, vec![]);
+                    ws.send(Message::Binary(message)).await.unwrap();
+                    more.recv().await.unwrap();
+                }
+                ws.close(None).await.unwrap();
+                while ws.next().await.is_some() {}
+                asked
+            });
+            crate::ingester::set_cursor_in_postgres(&pool, &service, 7)
+                .await
+                .unwrap();
+
+            let cursor = || async { get_cursor_from_postgres(&pool, &service).await.unwrap() };
+            let follow = async {
+                for seq in [8, 9] {
+                    eventually(|| async { cursor().await == Some(seq) }).await;
+                    stored.send(()).await.unwrap();
+                }
+            };
+            let (streamed, ()) = tokio::join!(
+                crate::ingester::labels::connect_and_stream(&storage, &host, &pool),
+                follow
+            );
+            streamed.unwrap();
+            let asked = server.await.unwrap();
+            assert_eq!(asked, "/xrpc/com.atproto.label.subscribeLabels?cursor=7");
+            pool.get()
+                .await
+                .unwrap()
+                .execute("DELETE FROM sub_state WHERE service = $1", &[&service])
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(shutdown_flag)]
+        async fn a_label_subscriber_stops_at_shutdown() {
+            let (storage, _dir) = setup_test_storage();
+            test_pool().await;
+            let (host, server) = serve(|mut ws| async move {
+                crate::SHUTDOWN.store(true, Ordering::Relaxed);
+                ws.close(None).await.unwrap();
+                while ws.next().await.is_some() {}
+            })
+            .await;
+            let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+                "postgresql://postgres:postgres@localhost:5432/bsky_test".to_owned()
+            });
+            let subscribed =
+                crate::ingester::labels::subscribe_labels(Arc::new(storage), host, url).await;
+            crate::SHUTDOWN.store(false, Ordering::Relaxed);
+            subscribed.unwrap();
+            server.await.unwrap();
         }
 
         #[tokio::test]

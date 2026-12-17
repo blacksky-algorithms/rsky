@@ -114,7 +114,11 @@ mod indexer_tests {
         ];
 
         // Deletes are remembered, and would refuse the next run's creates.
-        for (table, column) in [("graph_revision", "uri"), ("graph_export", "did")] {
+        for (table, column) in [
+            ("graph_revision", "uri"),
+            ("graph_duplicate", "uri"),
+            ("graph_export", "did"),
+        ] {
             let query = format!("DELETE FROM wintermute.{table} WHERE strpos({column}, $1) > 0");
             client.execute(&query, &[&did]).await.unwrap();
         }
@@ -4299,7 +4303,7 @@ mod indexer_tests {
     }
 
     #[tokio::test]
-    async fn pruning_first_lets_a_recreated_follow_index() {
+    async fn a_recreated_follow_takes_over_when_the_stale_one_is_pruned() {
         use serde_json::json;
 
         let pool = setup_test_pool();
@@ -4326,18 +4330,26 @@ mod indexer_tests {
             .await
             .unwrap();
 
-        // Indexed behind the stale row, the re-created follow is not stored.
+        // Indexed behind the stale row, the re-created follow is remembered.
         IndexerManager::process_job(&pool, &recreated, true)
             .await
             .unwrap();
-        assert_eq!(prune_indexed(&pool, did).await, vec![stale.uri.clone()]);
+        let client = pool.get().await.unwrap();
+        let follows = async || -> Vec<String> {
+            client
+                .query("SELECT uri FROM follow WHERE creator = $1", &[&did])
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.get(0))
+                .collect()
+        };
+        assert_eq!(follows().await, vec![stale.uri.clone()]);
+        assert_eq!(prune_indexed(&pool, did).await.len(), 2);
 
         let present = std::collections::HashSet::from([recreated.uri.clone()]);
         prune_run(&pool, did, &present, "3b").await;
-        IndexerManager::process_job(&pool, &recreated, true)
-            .await
-            .unwrap();
-        assert_eq!(prune_indexed(&pool, did).await, vec![recreated.uri]);
+        assert_eq!(follows().await, vec![recreated.uri]);
         prune_reset(&pool, did).await;
     }
 
@@ -4442,7 +4454,7 @@ mod indexer_tests {
     }
 
     #[tokio::test]
-    async fn a_recreated_list_item_behind_a_stale_row_is_written() {
+    async fn a_recreated_list_item_takes_over_when_the_stale_one_is_pruned() {
         use serde_json::json;
 
         let pool = setup_test_pool();
@@ -4474,22 +4486,21 @@ mod indexer_tests {
             IndexerManager::process_job(&pool, job, true).await.unwrap();
         }
 
-        // The re-created item's record row exists; its list_item row lost to
-        // the stale row's unique key.
+        // The re-created item is remembered behind the stale row.
         let repo = vec![(recreated.uri.clone(), recreated.cid.clone())];
         let diff = prune_diff(&pool, did, &repo, PRUNE_CUTOFF).await;
         assert_eq!(diff.delete, [stale.uri.clone()]);
-        assert_eq!(
-            diff.write,
-            std::collections::HashSet::from([recreated.uri.clone()])
-        );
+        assert!(diff.write.is_empty());
 
         crate::reconcile::prune::prune(&pool, did, &diff.delete, "3b", PRUNE_CUTOFF, true)
             .await
             .unwrap();
-        IndexerManager::process_job(&pool, &recreated, true)
+        let indexed: String = client
+            .query_one("SELECT uri FROM list_item WHERE creator = $1", &[&did])
             .await
-            .unwrap();
+            .unwrap()
+            .get(0);
+        assert_eq!(indexed, recreated.uri);
         let settled = prune_diff(&pool, did, &repo, PRUNE_CUTOFF).await;
         assert!(settled.write.is_empty() && settled.delete.is_empty());
         client

@@ -1,5 +1,6 @@
-use super::{INTAKE_BATCH_MAX, StreamEnd, drain_ready};
+use super::{INTAKE_BATCH_MAX, StreamEnd, drain_ready, subscribe_url};
 use crate::config::DB_POOL_SIZE;
+use crate::indexer::labels::{Position, store};
 use crate::types::{Label, LabelEvent, WintermuteError};
 use crate::{SHUTDOWN, metrics, storage::Storage};
 use deadpool_postgres::{Config, ManagerConfig, Pool, RecyclingMethod, Runtime};
@@ -62,7 +63,7 @@ pub async fn subscribe_labels(
     Ok(())
 }
 
-async fn connect_and_stream(
+pub(crate) async fn connect_and_stream(
     _storage: &Storage,
     labeler_host: &str,
     pool: &Pool,
@@ -72,15 +73,8 @@ async fn connect_and_stream(
     // Get cursor from postgres sub_state table
     let cursor = get_cursor_from_postgres(pool, &cursor_key).await?;
 
-    let clean_hostname = labeler_host
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/');
-
-    let mut url = url::Url::parse(&format!(
-        "wss://{clean_hostname}/xrpc/com.atproto.label.subscribeLabels"
-    ))
-    .map_err(|e| WintermuteError::Other(format!("invalid url: {e}")))?;
+    let mut url = subscribe_url(labeler_host, "com.atproto.label.subscribeLabels")
+        .map_err(|e| WintermuteError::Other(format!("invalid url: {e}")))?;
 
     // Always pass cursor - if 0, starts from beginning (replays all historical labels)
     url.query_pairs_mut()
@@ -112,7 +106,11 @@ async fn connect_and_stream(
         }
     });
 
-    let streamed = store_stream(pool, labeler_host, &cursor_key, &mut read).await;
+    let mut position = Position {
+        service: &cursor_key,
+        received: cursor,
+    };
+    let streamed = store_stream(pool, labeler_host, &mut position, &mut read).await;
     ping_task.abort();
     metrics::INGESTER_WEBSOCKET_CONNECTIONS
         .with_label_values(&["labels"])
@@ -125,7 +123,7 @@ async fn connect_and_stream(
 pub(crate) async fn store_stream<S, E>(
     pool: &Pool,
     labeler_host: &str,
-    cursor_key: &str,
+    position: &mut Position<'_>,
     read: &mut S,
 ) -> Result<(), WintermuteError>
 where
@@ -142,7 +140,7 @@ where
             .iter()
             .filter_map(|data| parse_or_skip(data, labeler_host))
             .collect();
-        crate::indexer::labels::store(pool, &events, Some(cursor_key))
+        store(pool, &events, Some(position))
             .await
             .inspect_err(|_| {
                 metrics::INGESTER_ERRORS_TOTAL

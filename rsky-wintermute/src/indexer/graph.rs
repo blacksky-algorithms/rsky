@@ -2,11 +2,19 @@
 //!
 //! An edit replaces its row, and nothing older than the last edit or delete
 //! of an address is applied. `wintermute.graph_revision` keeps that revision
-//! for every address edited or deleted; a record only ever created has none.
+//! for every address edited or deleted.
+//!
+//! Limit: a record only ever created has no revision, so where an address is
+//! deleted and created again, a missed or late event can leave the wrong one.
+//!
+//! One record is indexed per relationship. Others that say the same are kept
+//! in `wintermute.graph_duplicate`, and one takes over when the indexed
+//! record is deleted or edited to say something else.
 
 use crate::types::WintermuteError;
 use deadpool_postgres::{Client, Transaction};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use tokio_postgres::Row;
 
 const GRAPH_LOCK_CLASS: i32 = 2;
 
@@ -15,6 +23,8 @@ const GRAPH_LOCK_CLASS: i32 = 2;
 pub struct GraphTable {
     pub collection: &'static str,
     name: &'static str,
+    /// The column that is unique together with the subject.
+    holder: &'static str,
     subject: &'static str,
     /// Columns only this table has, each with the write it is filled from.
     extra: &'static [(&'static str, &'static str)],
@@ -25,6 +35,7 @@ pub struct GraphTable {
 pub const FOLLOW: GraphTable = GraphTable {
     collection: "app.bsky.graph.follow",
     name: "follow",
+    holder: "creator",
     subject: "\"subjectDid\"",
     extra: &[("via", "via"), ("\"viaCid\"", "via_cid")],
     counted: true,
@@ -33,6 +44,7 @@ pub const FOLLOW: GraphTable = GraphTable {
 pub const BLOCK: GraphTable = GraphTable {
     collection: "app.bsky.graph.block",
     name: "actor_block",
+    holder: "creator",
     subject: "\"subjectDid\"",
     extra: &[],
     counted: false,
@@ -41,6 +53,7 @@ pub const BLOCK: GraphTable = GraphTable {
 pub const LIST_ITEM: GraphTable = GraphTable {
     collection: "app.bsky.graph.listitem",
     name: "list_item",
+    holder: "\"listUri\"",
     subject: "\"subjectDid\"",
     extra: &[("\"listUri\"", "list")],
     counted: false,
@@ -49,10 +62,31 @@ pub const LIST_ITEM: GraphTable = GraphTable {
 pub const LIST_BLOCK: GraphTable = GraphTable {
     collection: "app.bsky.graph.listblock",
     name: "list_block",
+    holder: "creator",
     subject: "\"subjectUri\"",
     extra: &[],
     counted: false,
 };
+
+impl GraphTable {
+    /// An insert of the rows of `source`, less any whose relationship another
+    /// record holds.
+    fn insert_from(&self, source: &str) -> String {
+        let mut columns = String::new();
+        let mut values = String::new();
+        for (column, value) in self.extra {
+            columns = format!("{columns}, {column}");
+            values = format!("{values}, s.{value}");
+        }
+        format!(
+            "INSERT INTO {name} (uri, cid, creator, {subject}, \"createdAt\", \"indexedAt\"{columns}) \
+             SELECT s.uri, s.cid, s.creator, s.subject, s.created_at, s.indexed_at{values} \
+             FROM {source} ON CONFLICT DO NOTHING",
+            name = self.name,
+            subject = self.subject,
+        )
+    }
+}
 
 /// The graph table `collection` is indexed into, if it is a graph collection.
 #[must_use]
@@ -81,6 +115,23 @@ pub struct GraphWrite {
     pub exported: bool,
     /// The record's JSON where the `record` table also holds it.
     pub json: Option<String>,
+}
+
+/// What a table has one row for: whom or what the subject is pointed at by,
+/// which is a list for its items and the author for the rest.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Relationship {
+    holder: String,
+    subject: String,
+}
+
+impl GraphWrite {
+    fn relationship(&self) -> Relationship {
+        Relationship {
+            holder: self.list.as_ref().unwrap_or(&self.creator).clone(),
+            subject: self.subject.clone(),
+        }
+    }
 }
 
 /// One deleted graph record.
@@ -113,6 +164,8 @@ pub struct Written {
 #[derive(Debug, Default)]
 struct Stored {
     cid: Option<String>,
+    /// Another record is indexed for the same relationship.
+    duplicate: bool,
     /// Revision of the last edit or delete.
     remembered: Option<String>,
     /// Revision of the row in the `record` table.
@@ -138,6 +191,7 @@ impl Stored {
         }
         match &self.cid {
             None => Decision::Insert,
+            Some(cid) if *cid == write.cid && self.duplicate => Decision::Insert,
             Some(cid) if *cid == write.cid => Decision::Keep,
             // The row has no revision of its own, but no row is newer than
             // the newest export unless an edit was remembered for it.
@@ -199,9 +253,10 @@ async fn stored(
     let recorded = writes.iter().any(|write| write.json.is_some());
     let statement = txn
         .prepare_cached(&format!(
-            "SELECT t.cid, g.rev, {recorded_rev}, e.rev \
+            "SELECT COALESCE(t.cid, d.cid), d.uri IS NOT NULL, g.rev, {recorded_rev}, e.rev \
              FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS s(uri, creator, position) \
              LEFT JOIN {name} t ON t.uri = s.uri \
+             LEFT JOIN wintermute.graph_duplicate d ON d.uri = s.uri \
              LEFT JOIN wintermute.graph_revision g ON g.uri = s.uri \
              LEFT JOIN wintermute.graph_export e ON e.did = s.creator {recorded_join} \
              ORDER BY s.position",
@@ -222,9 +277,10 @@ async fn stored(
         .into_iter()
         .map(|row| Stored {
             cid: row.get(0),
-            remembered: row.get(1),
-            recorded: row.get(2),
-            exported: row.get(3),
+            duplicate: row.get(1),
+            remembered: row.get(2),
+            recorded: row.get(3),
+            exported: row.get(4),
         })
         .collect())
 }
@@ -234,9 +290,9 @@ async fn stored(
 struct Counts(BTreeMap<String, (i64, i64)>);
 
 impl Counts {
-    fn follow(&mut self, creator: &str, subject: &str, by: i64) {
-        self.0.entry(creator.to_owned()).or_default().0 += by;
-        self.0.entry(subject.to_owned()).or_default().1 += by;
+    fn follow(&mut self, follow: &Relationship, by: i64) {
+        self.0.entry(follow.holder.clone()).or_default().0 += by;
+        self.0.entry(follow.subject.clone()).or_default().1 += by;
     }
 
     async fn apply(mut self, txn: &Transaction<'_>) -> Result<(), WintermuteError> {
@@ -268,31 +324,46 @@ impl Counts {
     }
 }
 
-/// Removes the rows about to be replaced, and returns the subject and the
-/// takedown of each.
+/// Takedowns by the address of the record taken down.
+type Takedowns = BTreeMap<String, String>;
+
+/// Removes the rows about to be replaced, and returns the relationship each
+/// was indexed for.
 async fn take_replaced(
     txn: &Transaction<'_>,
     table: &GraphTable,
     uris: &[String],
-) -> Result<BTreeMap<String, (String, Option<String>)>, WintermuteError> {
+    takedowns: &mut Takedowns,
+) -> Result<Vec<Relationship>, WintermuteError> {
     if uris.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(Vec::new());
     }
     // Read through jsonb because not every schema has the column.
     let statement = txn
         .prepare_cached(&format!(
             "DELETE FROM {name} t WHERE t.uri = ANY($1) \
-             RETURNING t.uri, t.{subject}, to_jsonb(t) ->> 'takedownRef'",
+             RETURNING t.uri, to_jsonb(t) ->> 'takedownRef', t.{holder}, t.{subject}",
             name = table.name,
+            holder = table.holder,
             subject = table.subject,
         ))
         .await?;
-    Ok(txn
-        .query(&statement, &[&uris])
-        .await?
-        .into_iter()
-        .map(|row| (row.get(0), (row.get(1), row.get(2))))
+    let rows = txn.query(&statement, &[&uris]).await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            takedowns.extend(row.get::<_, Option<String>>(1).map(|by| (row.get(0), by)));
+            relationship_at(row, 2)
+        })
         .collect())
+}
+
+/// The relationship in the columns from `first` on.
+fn relationship_at(row: &Row, first: usize) -> Relationship {
+    Relationship {
+        holder: row.get(first),
+        subject: row.get(first + 1),
+    }
 }
 
 async fn insert(
@@ -303,25 +374,14 @@ async fn insert(
     if writes.is_empty() {
         return Ok(HashSet::new());
     }
-    let mut columns = String::new();
-    let mut values = String::new();
-    for (column, value) in table.extra {
-        columns = format!("{columns}, {column}");
-        values = format!("{values}, s.{value}");
-    }
-    // Untargeted, because a second record for the same subject is turned
-    // away by the other unique key.
     let statement = txn
         .prepare_cached(&format!(
-            "INSERT INTO {name} (uri, cid, creator, {subject}, \"createdAt\", \"indexedAt\"{columns}) \
-             SELECT s.uri, s.cid, s.creator, s.subject, s.created_at, s.indexed_at{values} \
-             FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], \
-                         $7::text[], $8::text[], $9::text[]) \
-               AS s(uri, cid, creator, subject, created_at, indexed_at, list, via, via_cid) \
-             ON CONFLICT DO NOTHING \
-             RETURNING uri",
-            name = table.name,
-            subject = table.subject,
+            "{} RETURNING uri",
+            table.insert_from(
+                "unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], \
+                        $7::text[], $8::text[], $9::text[]) \
+                   AS s(uri, cid, creator, subject, created_at, indexed_at, list, via, via_cid)"
+            )
         ))
         .await?;
     Ok(txn
@@ -345,21 +405,118 @@ async fn insert(
         .collect())
 }
 
+/// Forgets duplicates that are about to be written again.
+async fn take_duplicates(
+    txn: &Transaction<'_>,
+    uris: &[&str],
+    takedowns: &mut Takedowns,
+) -> Result<(), WintermuteError> {
+    if uris.is_empty() {
+        return Ok(());
+    }
+    let statement = txn
+        .prepare_cached(
+            "DELETE FROM wintermute.graph_duplicate WHERE uri = ANY($1) \
+             RETURNING uri, takedown_ref",
+        )
+        .await?;
+    for row in txn.query(&statement, &[&uris]).await? {
+        takedowns.extend(row.get::<_, Option<String>>(1).map(|by| (row.get(0), by)));
+    }
+    Ok(())
+}
+
+/// Remembers records whose relationship another record is indexed for.
+async fn keep_duplicates(
+    txn: &Transaction<'_>,
+    writes: &[&GraphWrite],
+    takedowns: &Takedowns,
+) -> Result<(), WintermuteError> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let statement = txn
+        .prepare_cached(
+            "INSERT INTO wintermute.graph_duplicate \
+               (uri, cid, creator, subject, created_at, indexed_at, list, via, via_cid, takedown_ref) \
+             SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], \
+                                  $6::text[], $7::text[], $8::text[], $9::text[], $10::text[])",
+        )
+        .await?;
+    txn.execute(
+        &statement,
+        &[
+            &column(writes, |write| write.uri.clone()),
+            &column(writes, |write| write.cid.clone()),
+            &column(writes, |write| write.creator.clone()),
+            &column(writes, |write| write.subject.clone()),
+            &column(writes, |write| write.created_at.clone()),
+            &column(writes, |write| write.indexed_at.clone()),
+            &column(writes, |write| write.list.clone()),
+            &column(writes, |write| write.via.clone()),
+            &column(writes, |write| write.via_cid.clone()),
+            &column(writes, |write| takedowns.get(&write.uri).cloned()),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Indexes a remembered duplicate for each relationship that lost its record,
+/// and returns the relationships that had one.
+async fn promote(
+    txn: &Transaction<'_>,
+    table: &GraphTable,
+    vacated: &BTreeSet<Relationship>,
+) -> Result<Vec<Relationship>, WintermuteError> {
+    if vacated.is_empty() {
+        return Ok(Vec::new());
+    }
+    let holders: Vec<&str> = vacated.iter().map(|gone| gone.holder.as_str()).collect();
+    let subjects: Vec<&str> = vacated.iter().map(|gone| gone.subject.as_str()).collect();
+    let statement = txn
+        .prepare_cached(&format!(
+            "WITH next AS ( \
+                 SELECT DISTINCT ON (v.holder, v.subject) d.* \
+                 FROM unnest($1::text[], $2::text[]) AS v(holder, subject) \
+                 JOIN wintermute.graph_duplicate d \
+                   ON d.subject = v.subject AND COALESCE(d.list, d.creator) = v.holder \
+                 WHERE split_part(d.uri, '/', 4) = $3 \
+                 ORDER BY v.holder, v.subject, d.takedown_ref IS NOT NULL, d.uri \
+             ), promoted AS ( \
+                 {insert} RETURNING uri, {holder} AS holder, {subject} AS subject \
+             ) \
+             DELETE FROM wintermute.graph_duplicate d USING promoted p WHERE d.uri = p.uri \
+             RETURNING p.uri, d.takedown_ref, p.holder, p.subject",
+            insert = table.insert_from("next s"),
+            holder = table.holder,
+            subject = table.subject,
+        ))
+        .await?;
+    let rows = txn
+        .query(&statement, &[&holders, &subjects, &table.collection])
+        .await?;
+    let takedowns: Takedowns = rows
+        .iter()
+        .filter_map(|row| Some((row.get(0), row.get::<_, Option<String>>(1)?)))
+        .collect();
+    restore_takedowns(txn, table, &takedowns).await?;
+    Ok(rows.iter().map(|row| relationship_at(row, 2)).collect())
+}
+
 async fn restore_takedowns(
     txn: &Transaction<'_>,
     table: &GraphTable,
-    replaced: &BTreeMap<String, (String, Option<String>)>,
+    takedowns: &Takedowns,
 ) -> Result<(), WintermuteError> {
-    for (uri, (_, takedown)) in replaced {
-        if let Some(takedown) = takedown {
-            let statement = txn
-                .prepare_cached(&format!(
-                    "UPDATE {} SET \"takedownRef\" = $2 WHERE uri = $1",
-                    table.name
-                ))
-                .await?;
-            txn.execute(&statement, &[uri, takedown]).await?;
-        }
+    for (uri, takedown) in takedowns {
+        let statement = txn
+            .prepare_cached(&format!(
+                "UPDATE {} SET \"takedownRef\" = $2 WHERE uri = $1",
+                table.name
+            ))
+            .await?;
+        txn.execute(&statement, &[uri, takedown]).await?;
     }
     Ok(())
 }
@@ -460,6 +617,7 @@ pub async fn write(
     let mut applied: Vec<&GraphWrite> = Vec::with_capacity(writes.len());
     let mut fresh: Vec<&GraphWrite> = Vec::with_capacity(writes.len());
     let mut replaced: Vec<String> = Vec::new();
+    let mut duplicates: Vec<&str> = Vec::new();
     let mut remembered: Vec<&GraphWrite> = Vec::new();
     let mut exports: BTreeMap<&str, &str> = BTreeMap::new();
     for (write, stored) in writes.iter().zip(stored(&txn, table, &writes).await?) {
@@ -472,7 +630,9 @@ pub async fn write(
         if decision != Decision::Keep {
             fresh.push(write);
         }
-        if decision == Decision::Replace {
+        if stored.duplicate {
+            duplicates.push(&write.uri);
+        } else if decision == Decision::Replace {
             replaced.push(write.uri.clone());
         }
         if write.edited || decision == Decision::Replace || stored.remembered.is_some() {
@@ -484,22 +644,33 @@ pub async fn write(
         }
     }
 
-    let replaced = take_replaced(&txn, table, &replaced).await?;
+    let mut takedowns = Takedowns::new();
+    let replaced = take_replaced(&txn, table, &replaced, &mut takedowns).await?;
+    take_duplicates(&txn, &duplicates, &mut takedowns).await?;
     written.changed = insert(&txn, table, &fresh).await?;
-    restore_takedowns(&txn, table, &replaced).await?;
+    let (indexed, duplicates): (Vec<&GraphWrite>, Vec<&GraphWrite>) = fresh
+        .into_iter()
+        .partition(|write| written.changed.contains(&write.uri));
+    keep_duplicates(&txn, &duplicates, &takedowns).await?;
+    takedowns.retain(|uri, _| written.changed.contains(uri));
+    restore_takedowns(&txn, table, &takedowns).await?;
     record(&txn, &applied).await?;
     remember(&txn, &remembered).await?;
     note_exports(&txn, &exports).await?;
 
+    let indexed: Vec<Relationship> = indexed.iter().map(|write| write.relationship()).collect();
+    let mut vacated: BTreeSet<Relationship> = replaced.iter().cloned().collect();
+    for relationship in &indexed {
+        vacated.remove(relationship);
+    }
+    let promoted = promote(&txn, table, &vacated).await?;
     if table.counted && mode.count {
         let mut counts = Counts::default();
-        for write in fresh {
-            if let Some((subject, _)) = replaced.get(&write.uri) {
-                counts.follow(&write.creator, subject, -1);
-            }
-            if written.changed.contains(&write.uri) {
-                counts.follow(&write.creator, &write.subject, 1);
-            }
+        for follow in &replaced {
+            counts.follow(follow, -1);
+        }
+        for follow in indexed.iter().chain(&promoted) {
+            counts.follow(follow, 1);
         }
         counts.apply(&txn).await?;
     }
@@ -534,28 +705,61 @@ pub async fn delete(
                  ORDER BY d.uri \
                  ON CONFLICT (uri) DO UPDATE SET rev = GREATEST(g.rev, EXCLUDED.rev) \
                    WHERE $3 OR g.rev <= EXCLUDED.rev \
-                 RETURNING uri \
+                 RETURNING uri COLLATE \"default\" AS uri \
              ), unrecorded AS ( \
                  DELETE FROM record r USING remembered m WHERE r.uri = m.uri \
              ), unduplicated AS ( \
                  DELETE FROM duplicate_record r USING remembered m WHERE r.uri = m.uri \
+             ), forgotten AS ( \
+                 DELETE FROM wintermute.graph_duplicate d USING remembered m WHERE d.uri = m.uri \
              ) \
              DELETE FROM {name} t USING remembered m WHERE t.uri = m.uri \
-             RETURNING t.creator, t.{subject}",
+             RETURNING t.{holder}, t.{subject}, EXISTS \
+               (SELECT 1 FROM wintermute.graph_duplicate d \
+                WHERE d.subject = t.{subject} AND COALESCE(d.list, d.creator) = t.{holder})",
             name = table.name,
+            holder = table.holder,
             subject = table.subject,
         ))
         .await?;
     let uris: Vec<&str> = deletes.iter().map(|gone| gone.uri.as_str()).collect();
     let revs: Vec<&str> = deletes.iter().map(|gone| gone.rev.as_str()).collect();
     let gone = txn.query(&statement, &[&uris, &revs, &mode.force]).await?;
+    let vacated: BTreeSet<Relationship> = gone
+        .iter()
+        .filter(|row| row.get(2))
+        .map(|row| relationship_at(row, 0))
+        .collect();
+    let promoted = promote(&txn, table, &vacated).await?;
     if table.counted && mode.count {
         let mut counts = Counts::default();
         for row in &gone {
-            counts.follow(row.get(0), row.get(1), -1);
+            counts.follow(&relationship_at(row, 0), -1);
+        }
+        for follow in &promoted {
+            counts.follow(follow, 1);
         }
         counts.apply(&txn).await?;
     }
     txn.commit().await?;
+    Ok(())
+}
+
+/// Forgets every revision kept for an author. Only a finished reconciliation
+/// may: its boundary and generation refuse whatever they were kept to refuse.
+pub async fn forget_revisions(client: &Client, did: &str) -> Result<(), WintermuteError> {
+    client
+        .execute(
+            "DELETE FROM wintermute.graph_revision \
+             WHERE uri >= 'at://' || $1 || '/' AND uri < 'at://' || $1 || '0'",
+            &[&did],
+        )
+        .await?;
+    client
+        .execute(
+            "DELETE FROM wintermute.graph_export WHERE did = $1",
+            &[&did],
+        )
+        .await?;
     Ok(())
 }
