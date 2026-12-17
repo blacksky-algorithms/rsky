@@ -1200,7 +1200,22 @@ async fn record_write_and_read_flow() {
         body["uri"],
         format!("{}/{AUTHOR_DID}/{COLLECTION}/3kfirst", s.space)
     );
-    let first_commit_hash = body["commit"]["hash"].as_str().unwrap().to_string();
+    // The write methods answer only what their lexicons declare, so the
+    // commit comes from `getLatestCommit`, whose lexicon does declare one.
+    let (status, head) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{head}");
+    let first_commit_hash = head["commit"]["hash"]["$bytes"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let first_cid = body["cid"].as_str().unwrap().to_string();
 
     // member reads through the space credential
@@ -1286,8 +1301,22 @@ async fn record_write_and_read_flow() {
         json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3ksecond"}),
     )
     .await;
-    assert_eq!(status, Status::Ok);
-    assert_eq!(body["commit"]["hash"].as_str().unwrap(), first_commit_hash);
+    assert_eq!(status, Status::Ok, "{body}");
+    // Deleting the second record restores the tree to its first-write shape.
+    let (status, head) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{head}");
+    assert_eq!(
+        head["commit"]["hash"]["$bytes"].as_str().unwrap(),
+        first_commit_hash
+    );
     // the terminal listRepoOps page carries a verifiable commit
     let (status, body) = get_json(
         &s.client,
@@ -1552,7 +1581,7 @@ async fn star_export_carries_the_commit_and_records() {
     let s = setup().await;
     let credential = mint_credential(&s).await;
     create_post(&s, "3ksecond", "more").await;
-    let last = create_post(&s, "3kfirst", "hello space").await;
+    create_post(&s, "3kfirst", "hello space").await;
 
     let path = format!(
         "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
@@ -1587,16 +1616,32 @@ async fn star_export_carries_the_commit_and_records() {
     assert_eq!(meta.get("ver"), Some(&Drisl::Int(1)));
     assert_eq!(meta.get("repo"), Some(&Drisl::Str(AUTHOR_DID.to_string())));
     assert_eq!(meta.get("space"), Some(&Drisl::Str(s.space.clone())));
+    let (status, head) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{head}");
     assert_eq!(
         meta.get("rev"),
         Some(&Drisl::Str(
-            last["commit"]["rev"].as_str().unwrap().to_string()
+            head["commit"]["rev"].as_str().unwrap().to_string()
         ))
     );
     assert_eq!(
         meta.get("data"),
         Some(&Drisl::Bytes(
-            hex::decode(last["commit"]["hash"].as_str().unwrap()).unwrap()
+            {
+                use base64::engine::general_purpose::STANDARD_NO_PAD;
+                use base64::Engine;
+                STANDARD_NO_PAD
+                    .decode(head["commit"]["hash"]["$bytes"].as_str().unwrap())
+                    .unwrap()
+            }
         ))
     );
 
@@ -6737,12 +6782,33 @@ async fn deleting_a_space_record_twice_is_no_error() {
         let (client, token) = (&s.client, &s.author_token);
         async move { post_json(client, "/xrpc/com.atproto.space.deleteRecord", token, body).await }
     };
+    let head_rev = || async {
+        let (status, body) = get_json(
+            &s.client,
+            &format!(
+                "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={AUTHOR_DID}",
+                s.space
+            ),
+            &s.author_token,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        body["commit"]["rev"].as_str().unwrap().to_string()
+    };
+    let before = head_rev().await;
     let (status, first) = delete(None).await;
     assert_eq!(status, Status::Ok, "{first}");
-    assert!(first["commit"]["rev"].is_string(), "{first}");
+    // `deleteRecord` answers the empty object its lexicon declares, so the
+    // commit it made is read from `getLatestCommit`.
+    let after_first = head_rev().await;
+    assert_ne!(after_first, before, "the first delete made no commit");
     let (status, second) = delete(None).await;
     assert_eq!(status, Status::Ok, "{second}");
-    assert!(second.get("commit").is_none_or(Value::is_null), "{second}");
+    assert_eq!(
+        head_rev().await,
+        after_first,
+        "deleting an absent record moved the head"
+    );
     let swap = "bafyreidfayvfuwqa7qlnopdjiqrxzs6blmoeu4rujcjtnci5beludirz2a";
     let (status, body) = delete(Some(swap)).await;
     assert_ne!(status, Status::Ok, "{body}");
@@ -9122,4 +9188,76 @@ async fn get_record_and_get_blob_name_what_is_missing_in_an_empty_space() {
     .await;
     assert_eq!(status, Status::BadRequest, "{body}");
     assert_eq!(body["error"], "BlobNotFound", "{body}");
+}
+
+/// Every space write method answers the properties its lexicon declares.
+///
+/// `applyWrites` was caught carrying an undeclared `commit` by Comail's
+/// certification, at a stage that ran only after the write had already
+/// succeeded (ISSUE_DRAFTS #33). A sweep of the other space outputs against
+/// their lexicons found `createRecord`, `putRecord` and `deleteRecord`
+/// carrying the same field. None of their lexicons declare it -- ours are
+/// byte-identical to the reference's -- and the reference answers
+/// `{uri, cid, validationStatus?}` and `{}` respectively.
+///
+/// `validationStatus` is declared but not required, so omitting it is fine.
+#[tokio::test]
+async fn space_write_methods_answer_only_their_declared_properties() {
+    let s = setup().await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": beta, "repo": AUTHOR_DID, "collection": COLLECTION,
+               "rkey": "3kdeclared1", "record": {"text": "create"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert!(
+        body.get("commit").is_none(),
+        "createRecord answered an undeclared commit: {body}"
+    );
+    for key in body.as_object().expect("object").keys() {
+        assert!(
+            ["uri", "cid", "validationStatus"].contains(&key.as_str()),
+            "createRecord answered an undeclared `{key}`: {body}"
+        );
+    }
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.putRecord",
+        &s.author_token,
+        json!({"space": beta, "repo": AUTHOR_DID, "collection": COLLECTION,
+               "rkey": "3kdeclared2", "record": {"text": "put"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert!(
+        body.get("commit").is_none(),
+        "putRecord answered an undeclared commit: {body}"
+    );
+    for key in body.as_object().expect("object").keys() {
+        assert!(
+            ["uri", "cid", "validationStatus"].contains(&key.as_str()),
+            "putRecord answered an undeclared `{key}`: {body}"
+        );
+    }
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteRecord",
+        &s.author_token,
+        json!({"space": beta, "repo": AUTHOR_DID, "collection": COLLECTION,
+               "rkey": "3kdeclared2"}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        body.as_object().map(|o| o.len()),
+        Some(0),
+        "deleteRecord's lexicon declares an empty output object: {body}"
+    );
 }

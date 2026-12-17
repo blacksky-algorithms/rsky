@@ -520,6 +520,12 @@ pub struct CreateRecordInput {
 pub struct CreateRecordOutput {
     pub uri: String,
     pub cid: String,
+    /// The commit the write landed in. This method's lexicon declares no
+    /// `commit`, in the reference or in our byte-identical copy, and the
+    /// reference answers without one. The field stays so another host's
+    /// answer still parses, and is never written: a strict client refuses a
+    /// body carrying a property its lexicon does not declare. See
+    /// `ApplyWritesOutput::commit`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<CommitMeta>,
 }
@@ -542,6 +548,12 @@ pub struct PutRecordInput {
 pub struct PutRecordOutput {
     pub uri: String,
     pub cid: String,
+    /// The commit the write landed in. This method's lexicon declares no
+    /// `commit`, in the reference or in our byte-identical copy, and the
+    /// reference answers without one. The field stays so another host's
+    /// answer still parses, and is never written: a strict client refuses a
+    /// body carrying a property its lexicon does not declare. See
+    /// `ApplyWritesOutput::commit`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<CommitMeta>,
 }
@@ -559,6 +571,12 @@ pub struct DeleteRecordInput {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteRecordOutput {
+    /// The commit the write landed in. This method's lexicon declares no
+    /// `commit`, in the reference or in our byte-identical copy, and the
+    /// reference answers without one. The field stays so another host's
+    /// answer still parses, and is never written: a strict client refuses a
+    /// body carrying a property its lexicon does not declare. See
+    /// `ApplyWritesOutput::commit`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<CommitMeta>,
 }

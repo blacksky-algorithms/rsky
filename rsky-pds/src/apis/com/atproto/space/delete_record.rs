@@ -3,7 +3,7 @@ use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::publish::reject_managed_collections;
 use crate::apis::com::atproto::space::{
-    commit_meta, commit_space_writes, open_to_write, parse_space_uri, require_repo_matches_subject,
+    commit_space_writes, open_to_write, parse_space_uri, require_repo_matches_subject,
     space_error,
 };
 use crate::apis::ApiError;
@@ -70,8 +70,10 @@ pub async fn space_delete_record(
         rkey,
         swap_cid: swap_record,
     };
-    let commit = commit_space_writes(store, write_notices, &space_id, vec![write]).await?;
+    commit_space_writes(store, write_notices, &space_id, vec![write]).await?;
     Ok(Json(DeleteRecordOutput {
-        commit: Some(commit_meta(&commit)),
+        // This method's lexicon declares an empty output object, and the
+        // reference answers `body: {}`.
+        commit: None,
     }))
 }
