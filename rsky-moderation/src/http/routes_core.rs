@@ -1,12 +1,11 @@
-use crate::host::{public_handlers, space_handlers};
 use crate::http::typed_router::TypedRouter;
 use crate::http::{ApiError, AppState};
-use axum::extract::{Extension, Query, State};
+use axum::extract::{Extension, Query, RawQuery, State};
 use axum::routing::{get, post};
 use axum::Json;
 use rsky_moderation_core::command::{
-    AuxCommand, CreateReportCmd, EmitEventCmd, GetConfigCmd, GetEventCmd, GetRecordCmd, GetRepoCmd,
-    QueryEventsCmd, QueryStatusesCmd,
+    AuxCommand, CreateReportCmd, EmitEventCmd, GetEventCmd, GetRecordCmd, GetRecordsCmd,
+    GetRepoCmd, GetReposCmd, QueryEventsCmd, QueryStatusesCmd,
 };
 use rsky_moderation_core::{ActionKind, Did, ModError, ModSubject, VerifiedCaller};
 use serde_json::{json, Value};
@@ -83,6 +82,51 @@ fn parse_subject_value(subject: &Value) -> Result<ModSubject, ModError> {
     ))
 }
 
+fn extract_repeated_query_param(raw_query: Option<&str>, key: &str) -> Vec<String> {
+    let Some(qs) = raw_query else {
+        return Vec::new();
+    };
+    qs.split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .filter(|(k, _)| *k == key)
+        .map(|(_, v)| {
+            // Decode percent-encoded URI characters minimally without pulling extra crates.
+            percent_decode(v)
+        })
+        .collect()
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 async fn create_report(
     State(state): State<AppState>,
     Extension(caller): Extension<VerifiedCaller>,
@@ -102,24 +146,13 @@ async fn create_report(
         .cloned()
         .ok_or_else(|| ModError::InvalidRequest("missing subject".to_owned()))?;
     let subject = parse_subject_value(&raw_subject)?;
-    let is_space = subject.is_space();
     let cmd = CreateReportCmd {
         reason_type,
         reason,
         subject,
         raw_subject,
     };
-    let out = if is_space {
-        state
-            .host
-            .execute(&caller, cmd, space_handlers::do_space_create_report)
-            .await?
-    } else {
-        state
-            .host
-            .execute(&caller, cmd, public_handlers::do_create_report)
-            .await?
-    };
+    let out = state.host.create_report(&caller, cmd).await?;
     let val = serde_json::to_value(out).map_err(|e| ModError::Internal(e.to_string()))?;
     Ok(Json(val))
 }
@@ -153,7 +186,6 @@ async fn emit_event(
                 .collect()
         })
         .unwrap_or_default();
-    let is_space = subject.is_space();
     let cmd = EmitEventCmd {
         event,
         subject,
@@ -161,17 +193,7 @@ async fn emit_event(
         created_by,
         subject_blob_cids,
     };
-    let out = if is_space {
-        state
-            .host
-            .execute(&caller, cmd, space_handlers::do_space_emit_event)
-            .await?
-    } else {
-        state
-            .host
-            .execute(&caller, cmd, public_handlers::do_emit_event)
-            .await?
-    };
+    let out = state.host.emit_event(&caller, cmd).await?;
     Ok(Json(out))
 }
 
@@ -180,19 +202,16 @@ async fn query_statuses(
     Extension(caller): Extension<VerifiedCaller>,
     Query(params): Query<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = state
+    let out = state
         .host
-        .authorize_read(&caller, ActionKind::QueryStatuses)
+        .query_statuses(
+            &caller,
+            QueryStatusesCmd {
+                params,
+                include_spaces: false,
+            },
+        )
         .await?;
-    let out = public_handlers::do_query_statuses(
-        &state.host,
-        scope,
-        QueryStatusesCmd {
-            params,
-            include_spaces: false,
-        },
-    )
-    .await?;
     Ok(Json(out))
 }
 
@@ -201,19 +220,16 @@ async fn query_events(
     Extension(caller): Extension<VerifiedCaller>,
     Query(params): Query<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = state
+    let out = state
         .host
-        .authorize_read(&caller, ActionKind::QueryEvents)
+        .query_events(
+            &caller,
+            QueryEventsCmd {
+                params,
+                include_spaces: false,
+            },
+        )
         .await?;
-    let out = public_handlers::do_query_events(
-        &state.host,
-        scope,
-        QueryEventsCmd {
-            params,
-            include_spaces: false,
-        },
-    )
-    .await?;
     Ok(Json(out))
 }
 
@@ -227,10 +243,7 @@ async fn get_event(
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<i64>().ok())
         .ok_or_else(|| ModError::InvalidRequest("missing or invalid id".to_owned()))?;
-    let out = state
-        .host
-        .execute(&caller, GetEventCmd { id }, public_handlers::do_get_event)
-        .await?;
+    let out = state.host.get_event(&caller, GetEventCmd { id }).await?;
     Ok(Json(out))
 }
 
@@ -246,26 +259,26 @@ async fn get_repo(
     let cmd = GetRepoCmd {
         did: Did::parse(did)?,
     };
-    let out = state
-        .host
-        .execute(&caller, cmd, public_handlers::do_get_repo)
-        .await?;
+    let out = state.host.get_repo(&caller, cmd).await?;
     Ok(Json(out))
 }
 
 async fn get_repos(
     State(state): State<AppState>,
     Extension(caller): Extension<VerifiedCaller>,
-    Query(params): Query<Value>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
-    let cmd = AuxCommand {
-        action: ActionKind::GetRepo,
-        payload: params,
-    };
-    let out = state
-        .host
-        .execute(&caller, cmd, crate::host::aux_handlers::do_aux_command)
-        .await?;
+    let raw_dids = extract_repeated_query_param(raw.as_deref(), "dids");
+    if raw_dids.is_empty() {
+        return Err(ApiError(ModError::InvalidRequest(
+            "missing dids".to_owned(),
+        )));
+    }
+    let mut dids = Vec::with_capacity(raw_dids.len());
+    for raw_did in raw_dids {
+        dids.push(Did::parse(raw_did)?);
+    }
+    let out = state.host.get_repos(&caller, GetReposCmd { dids }).await?;
     Ok(Json(out))
 }
 
@@ -285,11 +298,7 @@ async fn get_record(
     let subject = ModSubject::parse_record_uri(uri, cid)?;
     let out = state
         .host
-        .execute(
-            &caller,
-            GetRecordCmd { subject },
-            public_handlers::do_get_record,
-        )
+        .get_record(&caller, GetRecordCmd { subject })
         .await?;
     Ok(Json(out))
 }
@@ -297,15 +306,21 @@ async fn get_record(
 async fn get_records(
     State(state): State<AppState>,
     Extension(caller): Extension<VerifiedCaller>,
-    Query(params): Query<Value>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
-    let cmd = AuxCommand {
-        action: ActionKind::GetRecord,
-        payload: params,
-    };
+    let raw_uris = extract_repeated_query_param(raw.as_deref(), "uris");
+    if raw_uris.is_empty() {
+        return Err(ApiError(ModError::InvalidRequest(
+            "missing uris".to_owned(),
+        )));
+    }
+    let mut subjects = Vec::with_capacity(raw_uris.len());
+    for uri in raw_uris {
+        subjects.push(ModSubject::parse_record_uri(&uri, None)?);
+    }
     let out = state
         .host
-        .execute(&caller, cmd, crate::host::aux_handlers::do_aux_command)
+        .get_records(&caller, GetRecordsCmd { subjects })
         .await?;
     Ok(Json(out))
 }
@@ -315,14 +330,8 @@ async fn search_repos(
     Extension(caller): Extension<VerifiedCaller>,
     Query(params): Query<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let cmd = AuxCommand {
-        action: ActionKind::SearchRepos,
-        payload: params,
-    };
-    let out = state
-        .host
-        .execute(&caller, cmd, crate::host::aux_handlers::do_aux_command)
-        .await?;
+    let cmd = AuxCommand::new(ActionKind::SearchRepos, params)?;
+    let out = state.host.execute_aux(&caller, cmd).await?;
     Ok(Json(out))
 }
 
@@ -330,10 +339,7 @@ async fn get_config(
     State(state): State<AppState>,
     Extension(caller): Extension<VerifiedCaller>,
 ) -> Result<Json<Value>, ApiError> {
-    let out = state
-        .host
-        .execute(&caller, GetConfigCmd, public_handlers::do_get_config)
-        .await?;
+    let out = state.host.get_config(&caller).await?;
     Ok(Json(out))
 }
 
@@ -342,14 +348,8 @@ async fn team_read(
     Extension(caller): Extension<VerifiedCaller>,
     Query(params): Query<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let cmd = AuxCommand {
-        action: ActionKind::TeamRead,
-        payload: params,
-    };
-    let out = state
-        .host
-        .execute(&caller, cmd, crate::host::aux_handlers::do_aux_command)
-        .await?;
+    let cmd = AuxCommand::new(ActionKind::TeamRead, params)?;
+    let out = state.host.execute_aux(&caller, cmd).await?;
     Ok(Json(out))
 }
 
@@ -358,14 +358,8 @@ async fn team_write(
     Extension(caller): Extension<VerifiedCaller>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let cmd = AuxCommand {
-        action: ActionKind::TeamWrite,
-        payload,
-    };
-    let out = state
-        .host
-        .execute(&caller, cmd, crate::host::aux_handlers::do_aux_command)
-        .await?;
+    let cmd = AuxCommand::new(ActionKind::TeamWrite, payload)?;
+    let out = state.host.execute_aux(&caller, cmd).await?;
     Ok(Json(out))
 }
 
@@ -374,13 +368,7 @@ async fn appview_proxy(
     Extension(caller): Extension<VerifiedCaller>,
     Query(params): Query<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let cmd = AuxCommand {
-        action: ActionKind::AppViewProxy,
-        payload: params,
-    };
-    let out = state
-        .host
-        .execute(&caller, cmd, crate::host::aux_handlers::do_aux_command)
-        .await?;
+    let cmd = AuxCommand::new(ActionKind::AppViewProxy, params)?;
+    let out = state.host.execute_aux(&caller, cmd).await?;
     Ok(Json(out))
 }

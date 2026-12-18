@@ -1,4 +1,3 @@
-use crate::host::aux_handlers;
 use crate::http::typed_router::TypedRouter;
 use crate::http::{ApiError, AppState};
 use axum::extract::{Extension, Query, State};
@@ -65,14 +64,8 @@ async fn run_aux(
     action: ActionKind,
     payload: Value,
 ) -> Result<Json<Value>, ApiError> {
-    let out = state
-        .host
-        .execute(
-            &caller,
-            AuxCommand { action, payload },
-            aux_handlers::do_aux_command,
-        )
-        .await?;
+    let cmd = AuxCommand::new(action, payload)?;
+    let out = state.host.execute_aux(&caller, cmd).await?;
     Ok(Json(out))
 }
 

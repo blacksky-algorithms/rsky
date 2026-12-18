@@ -1,11 +1,34 @@
 use rsky_moderation_core::{Did, ModError};
 use std::collections::BTreeSet;
+use std::fmt;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ServiceTokens {
     pub acorn_web_token: Option<String>,
     pub appview_peer_mod_token: Option<String>,
     pub legacy_basic_admin_password: Option<String>,
+}
+
+impl fmt::Debug for ServiceTokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServiceTokens")
+            .field(
+                "acorn_web_token",
+                &self.acorn_web_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "appview_peer_mod_token",
+                &self.appview_peer_mod_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "legacy_basic_admin_password",
+                &self
+                    .legacy_basic_admin_password
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -37,7 +60,7 @@ impl Default for DaemonConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TenantConfig {
     pub labeler_did: Did,
     pub public_url: String,
@@ -51,29 +74,53 @@ pub struct TenantConfig {
     pub daemons: DaemonConfig,
 }
 
+impl fmt::Debug for TenantConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TenantConfig")
+            .field("labeler_did", &self.labeler_did)
+            .field("public_url", &self.public_url)
+            .field("appview_url", &self.appview_url)
+            .field("appview_did", &self.appview_did)
+            .field("pds_url", &self.pds_url)
+            .field("pds_did", &self.pds_did)
+            .field(
+                "signing_key_hex",
+                &self.signing_key_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("service_tokens", &self.service_tokens)
+            .field("peer_mod_policy", &self.peer_mod_policy)
+            .field("daemons", &self.daemons)
+            .finish()
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "config.rs is the single sanctioned location to read process environment variables"
+)]
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
 impl TenantConfig {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config.rs is the single sanctioned location to read process environment variables"
-    )]
     pub fn from_env() -> Result<Self, ModError> {
-        let did_str = std::env::var("OZONE_SERVER_DID")
-            .map_err(|_| ModError::InvalidRequest("OZONE_SERVER_DID is required".to_owned()))?;
+        let did_str = non_empty_env("OZONE_SERVER_DID")
+            .ok_or_else(|| ModError::InvalidRequest("OZONE_SERVER_DID is required".to_owned()))?;
         let labeler_did = Did::parse(did_str)?;
-        let public_url = std::env::var("OZONE_PUBLIC_URL")
-            .unwrap_or_else(|_| "http://localhost:3000".to_owned());
+        let public_url =
+            non_empty_env("OZONE_PUBLIC_URL").unwrap_or_else(|| "http://localhost:3000".to_owned());
         Ok(Self {
             labeler_did,
             public_url,
-            appview_url: std::env::var("OZONE_APPVIEW_URL").ok(),
-            appview_did: std::env::var("OZONE_APPVIEW_DID").ok(),
-            pds_url: std::env::var("OZONE_PDS_URL").ok(),
-            pds_did: std::env::var("OZONE_PDS_DID").ok(),
-            signing_key_hex: std::env::var("OZONE_SIGNING_KEY_HEX").ok(),
+            appview_url: non_empty_env("OZONE_APPVIEW_URL"),
+            appview_did: non_empty_env("OZONE_APPVIEW_DID"),
+            pds_url: non_empty_env("OZONE_PDS_URL"),
+            pds_did: non_empty_env("OZONE_PDS_DID"),
+            signing_key_hex: non_empty_env("OZONE_SIGNING_KEY_HEX"),
             service_tokens: ServiceTokens {
-                acorn_web_token: std::env::var("RSKY_MOD_ACORN_WEB_TOKEN").ok(),
-                appview_peer_mod_token: std::env::var("RSKY_MOD_APPVIEW_PEER_MOD_TOKEN").ok(),
-                legacy_basic_admin_password: std::env::var("OZONE_ADMIN_PASSWORD").ok(),
+                acorn_web_token: non_empty_env("RSKY_MOD_ACORN_WEB_TOKEN"),
+                appview_peer_mod_token: non_empty_env("RSKY_MOD_APPVIEW_PEER_MOD_TOKEN"),
+                legacy_basic_admin_password: non_empty_env("OZONE_ADMIN_PASSWORD"),
             },
             peer_mod_policy: PeerModPolicy::default(),
             daemons: DaemonConfig::default(),

@@ -3,15 +3,18 @@ use axum::http::HeaderMap;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use rsky_moderation_core::{DelegatedServiceKind, Did, ModError, Nsid, VerifiedCaller};
-use rsky_oauth::service_jwt::verify_service_jwt;
+use rsky_oauth::service_jwt::verify_service_jwt_with_audiences;
 use subtle::ConstantTimeEq;
 
 pub const HEADER_MOD_SERVICE_TOKEN: &str = "x-mod-service-token";
 pub const HEADER_MODERATOR_DID: &str = "x-moderator-did";
 pub const HEADER_PEER_MOD_DID: &str = "x-peer-mod-did";
 
-fn ct_eq(a: &str, b: &str) -> bool {
-    a.as_bytes().ct_eq(b.as_bytes()).into()
+fn ct_eq_non_empty(configured: &str, candidate: &str) -> bool {
+    if configured.is_empty() || candidate.is_empty() {
+        return false;
+    }
+    configured.as_bytes().ct_eq(candidate.as_bytes()).into()
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -23,11 +26,11 @@ fn is_configured_service_token(state: &AppState, candidate: &str) -> bool {
     let matches_acorn = tokens
         .acorn_web_token
         .as_deref()
-        .is_some_and(|t| ct_eq(t, candidate));
+        .is_some_and(|t| ct_eq_non_empty(t, candidate));
     let matches_peer = tokens
         .appview_peer_mod_token
         .as_deref()
-        .is_some_and(|t| ct_eq(t, candidate));
+        .is_some_and(|t| ct_eq_non_empty(t, candidate));
     matches_acorn || matches_peer
 }
 
@@ -61,7 +64,7 @@ pub async fn extract_mod_command_caller(
         if tokens
             .acorn_web_token
             .as_deref()
-            .is_some_and(|t| ct_eq(t, svc_token))
+            .is_some_and(|t| ct_eq_non_empty(t, svc_token))
         {
             let acting_raw = header_str(headers, HEADER_MODERATOR_DID).ok_or_else(|| {
                 ModError::AuthRequired("missing X-Moderator-Did header".to_owned())
@@ -77,7 +80,7 @@ pub async fn extract_mod_command_caller(
         if tokens
             .appview_peer_mod_token
             .as_deref()
-            .is_some_and(|t| ct_eq(t, svc_token))
+            .is_some_and(|t| ct_eq_non_empty(t, svc_token))
         {
             let acting_raw = header_str(headers, HEADER_PEER_MOD_DID).ok_or_else(|| {
                 ModError::AuthRequired("missing X-Peer-Mod-Did header".to_owned())
@@ -105,16 +108,17 @@ pub async fn extract_mod_command_caller(
             .service_tokens
             .legacy_basic_admin_password
             .as_deref()
+            .filter(|p| !p.is_empty())
             .ok_or_else(|| ModError::AuthRequired("basic admin auth is disabled".to_owned()))?;
         let decoded = STANDARD
             .decode(basic_b64)
             .map_err(|_| ModError::AuthRequired("malformed Basic auth header".to_owned()))?;
         let decoded_str = String::from_utf8(decoded)
             .map_err(|_| ModError::AuthRequired("malformed Basic auth encoding".to_owned()))?;
-        let (_user, pass) = decoded_str
+        let (user, pass) = decoded_str
             .split_once(':')
             .ok_or_else(|| ModError::AuthRequired("malformed Basic auth credentials".to_owned()))?;
-        if ct_eq(pass, expected_pw) {
+        if user == "admin" && ct_eq_non_empty(expected_pw, pass) {
             return Ok(VerifiedCaller::LegacyBasicAdmin);
         }
         return Err(ModError::AuthRequired(
@@ -147,25 +151,19 @@ async fn verify_bearer_service_jwt(
     expected_lxm: Option<&str>,
 ) -> Result<VerifiedCaller, ModError> {
     let labeler_did = state.host.tenant().labeler_did.as_str();
+    let labeler_service_aud = format!("{labeler_did}#atproto_labeler");
+    let allowed_auds = [labeler_did, labeler_service_aud.as_str()];
     let now_secs = state.host.clock().now_unix_secs();
 
-    let payload = verify_service_jwt(
+    let payload = verify_service_jwt_with_audiences(
         jwt,
-        None,
+        Some(&allowed_auds),
         expected_lxm,
         now_secs,
         state.key_resolver.as_ref(),
     )
     .await
     .map_err(|e| ModError::AuthRequired(e.to_string()))?;
-
-    let aud_matches =
-        payload.aud == labeler_did || payload.aud == format!("{labeler_did}#atproto_labeler");
-    if !aud_matches {
-        return Err(ModError::AuthRequired(
-            "jwt audience does not match labeler DID".to_owned(),
-        ));
-    }
 
     let iss_did_part = payload
         .iss

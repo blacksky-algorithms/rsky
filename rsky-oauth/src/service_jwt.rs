@@ -79,13 +79,14 @@ pub fn create_service_jwt<F, E>(
 ) -> Result<String, E>
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+    E: From<ServiceJwtError>,
 {
     let header = ServiceJwtHeader {
         typ: Some("JWT".to_owned()),
         alg: alg.to_owned(),
     };
-    let header_json = serde_json::to_vec(&header).unwrap_or_default();
-    let payload_json = serde_json::to_vec(payload).unwrap_or_default();
+    let header_json = serde_json::to_vec(&header).map_err(|_| E::from(ServiceJwtError::BadJwt))?;
+    let payload_json = serde_json::to_vec(payload).map_err(|_| E::from(ServiceJwtError::BadJwt))?;
     let signing_input = format!(
         "{}.{}",
         URL_SAFE_NO_PAD.encode(header_json),
@@ -98,6 +99,30 @@ where
 pub async fn verify_service_jwt(
     jwt_str: &str,
     expected_aud: Option<&str>,
+    expected_lxm: Option<&str>,
+    now_secs: i64,
+    resolver: &dyn SigningKeyResolver,
+) -> Result<ServiceJwtPayload, ServiceJwtError> {
+    match expected_aud {
+        Some(aud) => {
+            verify_service_jwt_with_audiences(
+                jwt_str,
+                Some(&[aud]),
+                expected_lxm,
+                now_secs,
+                resolver,
+            )
+            .await
+        }
+        None => {
+            verify_service_jwt_with_audiences(jwt_str, None, expected_lxm, now_secs, resolver).await
+        }
+    }
+}
+
+pub async fn verify_service_jwt_with_audiences(
+    jwt_str: &str,
+    allowed_auds: Option<&[&str]>,
     expected_lxm: Option<&str>,
     now_secs: i64,
     resolver: &dyn SigningKeyResolver,
@@ -131,8 +156,8 @@ pub async fn verify_service_jwt(
         return Err(ServiceJwtError::JwtExpired);
     }
 
-    if let Some(aud) = expected_aud {
-        if payload.aud != aud {
+    if let Some(auds) = allowed_auds {
+        if !auds.contains(&payload.aud.as_str()) {
             return Err(ServiceJwtError::BadJwtAudience);
         }
     }

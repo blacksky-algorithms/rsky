@@ -42,11 +42,11 @@ impl OzoneHost {
         self.clock.as_ref()
     }
 
-    pub fn storage(&self) -> &ModerationStorage {
+    pub(crate) fn storage(&self) -> &ModerationStorage {
         &self.storage
     }
 
-    pub async fn execute<'a, C, F, Fut>(
+    pub(crate) async fn execute<'a, C, F, Fut>(
         &'a self,
         caller: &VerifiedCaller,
         cmd: C,
@@ -130,8 +130,18 @@ impl OzoneHost {
     pub async fn emit_event(
         &self,
         caller: &VerifiedCaller,
-        cmd: rsky_moderation_core::command::EmitEventCmd,
+        mut cmd: rsky_moderation_core::command::EmitEventCmd,
     ) -> Result<serde_json::Value, ModError> {
+        // Bind created_by to the authenticated actor for non-LegacyBasicAdmin callers.
+        match caller {
+            VerifiedCaller::ServiceAuth { did, .. } => {
+                cmd.created_by = did.clone();
+            }
+            VerifiedCaller::DelegatedService { acting_did, .. } => {
+                cmd.created_by = acting_did.clone();
+            }
+            VerifiedCaller::LegacyBasicAdmin | VerifiedCaller::Public => {}
+        }
         if cmd.touches_spaces() {
             self.execute(caller, cmd, space_handlers::do_space_emit_event)
                 .await
@@ -179,12 +189,30 @@ impl OzoneHost {
             .await
     }
 
+    pub async fn get_repos(
+        &self,
+        caller: &VerifiedCaller,
+        cmd: rsky_moderation_core::command::GetReposCmd,
+    ) -> Result<serde_json::Value, ModError> {
+        self.execute(caller, cmd, public_handlers::do_get_repos)
+            .await
+    }
+
     pub async fn get_record(
         &self,
         caller: &VerifiedCaller,
         cmd: rsky_moderation_core::command::GetRecordCmd,
     ) -> Result<serde_json::Value, ModError> {
         self.execute(caller, cmd, public_handlers::do_get_record)
+            .await
+    }
+
+    pub async fn get_records(
+        &self,
+        caller: &VerifiedCaller,
+        cmd: rsky_moderation_core::command::GetRecordsCmd,
+    ) -> Result<serde_json::Value, ModError> {
+        self.execute(caller, cmd, public_handlers::do_get_records)
             .await
     }
 

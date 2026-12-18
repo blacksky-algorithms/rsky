@@ -38,7 +38,23 @@ const PEER_TOKEN: &str = "appview-peer-mod-test-secret-token";
 const ADMIN_PASS: &str = "legacy-admin-secret-pass";
 const TEST_SK_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
-struct StaticKeyResolver(String);
+struct StaticKeyResolver {
+    did_key: String,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl StaticKeyResolver {
+    fn new(did_key: String) -> Self {
+        Self {
+            did_key,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
 
 #[async_trait]
 impl SigningKeyResolver for StaticKeyResolver {
@@ -47,7 +63,8 @@ impl SigningKeyResolver for StaticKeyResolver {
         _iss: &str,
         _force_refresh: bool,
     ) -> Result<String, ServiceJwtError> {
-        Ok(self.0.clone())
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.did_key.clone())
     }
 }
 
@@ -126,7 +143,9 @@ fn make_jwt(iss: &str, aud: &str, lxm: &str) -> String {
         jti: Some("test-jti".to_owned()),
     };
     create_service_jwt(&payload, SECP256K1_JWT_ALG, |msg| {
-        rsky_common::sign::sign_sha256_bytes(msg, &sk).map(|sig| sig.to_vec())
+        rsky_common::sign::sign_sha256_bytes(msg, &sk)
+            .map(|sig| sig.to_vec())
+            .map_err(|_| ServiceJwtError::BadJwtSignature)
     })
     .expect("jwt")
 }
@@ -148,7 +167,7 @@ async fn f1_deny_all_ablation_blocks_all_protected_routes_with_403_and_invocatio
     ));
     let app = build_router(AppState {
         host,
-        key_resolver: Arc::new(StaticKeyResolver(test_did_key())),
+        key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
     })
     .expect("router");
 
@@ -249,7 +268,7 @@ async fn f1_legacy_basic_admin_is_hard_blocked_from_spaces_even_under_allow_all(
 
     let app = build_router(AppState {
         host,
-        key_resolver: Arc::new(StaticKeyResolver(test_did_key())),
+        key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
     })
     .expect("router");
 
@@ -298,7 +317,7 @@ async fn f1_edge_authn_rejects_bad_aud_bearer_service_token_and_missing_did_head
     ));
     let app = build_router(AppState {
         host,
-        key_resolver: Arc::new(StaticKeyResolver(test_did_key())),
+        key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
     })
     .expect("router");
 
@@ -348,4 +367,123 @@ async fn f1_edge_authn_rejects_bad_aud_bearer_service_token_and_missing_did_head
         .expect("req");
     let resp = app.clone().oneshot(req).await.expect("resp");
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn f1_gate0_regressions_get_records_space_ban_empty_secrets_debug_redaction_and_aud_precheck()
+{
+    let resolver = Arc::new(StaticKeyResolver::new(test_did_key()));
+    let host = Arc::new(OzoneHost::new(
+        test_tenant(),
+        Arc::new(AllowEverythingAuthorizer),
+        test_clock(),
+        ModerationStorage::InMemoryStub,
+    ));
+    let app = build_router(AppState {
+        host,
+        key_resolver: resolver.clone(),
+    })
+    .expect("router");
+
+    // P0-1: LegacyBasicAdmin calling getRecords with a space URI MUST get 403
+    let basic = STANDARD.encode(format!("admin:{ADMIN_PASS}"));
+    let req = Request::builder()
+        .method("GET")
+        .uri("/xrpc/tools.ozone.moderation.getRecords?uris=at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c")
+        .header("authorization", format!("Basic {basic}"))
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // P1-1: AtUri::parse rejects at:space/... URIs
+    assert!(rsky_moderation_core::AtUri::parse(
+        "at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c"
+    )
+    .is_err());
+
+    // P1-3a: Basic auth with non-'admin' username rejected with 401
+    let bad_user_basic = STANDARD.encode(format!("notadmin:{ADMIN_PASS}"));
+    let req = Request::builder()
+        .method("GET")
+        .uri("/xrpc/tools.ozone.server.getConfig")
+        .header("authorization", format!("Basic {bad_user_basic}"))
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // P1-6: Wrong jwt.aud rejects with 401 BEFORE calling SigningKeyResolver
+    let bad_aud_jwt = make_jwt(
+        REPORTER_DID,
+        "did:plc:wronglabeler1111111111111",
+        "com.atproto.moderation.createReport",
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri("/xrpc/com.atproto.moderation.createReport")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {bad_aud_jwt}"))
+        .body(Body::from("{}"))
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        resolver.call_count(),
+        0,
+        "wrong jwt.aud must fail before DID/key resolution"
+    );
+
+    // P1-3b: Empty configured secrets MUST NOT authenticate empty headers
+    let mut empty_tenant = test_tenant();
+    empty_tenant.service_tokens = ServiceTokens {
+        acorn_web_token: Some(String::new()),
+        appview_peer_mod_token: Some(String::new()),
+        legacy_basic_admin_password: Some(String::new()),
+    };
+    let empty_host = Arc::new(OzoneHost::new(
+        empty_tenant,
+        Arc::new(AllowEverythingAuthorizer),
+        test_clock(),
+        ModerationStorage::InMemoryStub,
+    ));
+    let empty_app = build_router(AppState {
+        host: empty_host,
+        key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
+    })
+    .expect("router");
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/xrpc/tools.ozone.server.getConfig")
+        .header(HEADER_MOD_SERVICE_TOKEN, "")
+        .header(HEADER_MODERATOR_DID, MOD_DID)
+        .body(Body::empty())
+        .expect("req");
+    let resp = empty_app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let empty_basic = STANDARD.encode("admin:");
+    let req = Request::builder()
+        .method("GET")
+        .uri("/xrpc/tools.ozone.server.getConfig")
+        .header("authorization", format!("Basic {empty_basic}"))
+        .body(Body::empty())
+        .expect("req");
+    let resp = empty_app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // P1-4: Debug output redacts all secrets
+    let dbg_tenant = format!("{:?}", test_tenant());
+    assert!(!dbg_tenant.contains(ACORN_TOKEN));
+    assert!(!dbg_tenant.contains(PEER_TOKEN));
+    assert!(!dbg_tenant.contains(ADMIN_PASS));
+    assert!(!dbg_tenant.contains(TEST_SK_HEX));
+
+    let bff = rsky_moderation::space_remote::bff_client::BffLabelerClient {
+        bff_base_url: "http://bff.internal".to_owned(),
+        managed_api_token: "super-secret-bff-token".to_owned(),
+    };
+    let dbg_bff = format!("{bff:?}");
+    assert!(!dbg_bff.contains("super-secret-bff-token"));
 }

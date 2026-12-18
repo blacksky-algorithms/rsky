@@ -28,8 +28,8 @@ for FORBIDDEN in tokio tokio-postgres rusqlite axum reqwest rsky-repo rsky-crypt
 done
 
 echo "=== [verify-fast] anti-cheat static checks ==="
-if grep -rn "#\[allow(clippy::" rsky-moderation-core/src rsky-moderation/src; then
-  echo "ERROR: #[allow(clippy::...)] is forbidden in rsky-moderation* src/"
+if grep -rnE "#!?\[.*allow\(clippy::" rsky-moderation-core/src rsky-moderation/src; then
+  echo "ERROR: allow(clippy::...) is forbidden in rsky-moderation* src/"
   exit 1
 fi
 if grep -rn "cfg!(test)" rsky-moderation-core/src rsky-moderation/src; then

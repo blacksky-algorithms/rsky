@@ -109,4 +109,29 @@ fn f4_label_cbor_and_low_s_sig_byte_parity_with_atproto_ozone_0_10_9() {
     let err_frame =
         encode_error_frame("FutureCursor", Some("Cursor is in the future")).expect("err frame");
     assert_eq!(to_hex(&err_frame), GOLDEN_CASE4_FRAME);
+
+    // Case 5: High-S malleable signature must be rejected by verify_dag_cbor
+    // secp256k1 order n = FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+    let n: [u8; 32] = [
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFE, 0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36,
+        0x41, 0x41,
+    ];
+    let mut high_s_sig = sig1;
+    let mut borrow: u16 = 0;
+    for i in (0..32).rev() {
+        let ni = u16::from(n[i]);
+        let si = u16::from(sig1[32 + i]) + borrow;
+        if ni >= si {
+            high_s_sig[32 + i] = (ni - si) as u8;
+            borrow = 0;
+        } else {
+            high_s_sig[32 + i] = (256 + ni - si) as u8;
+            borrow = 1;
+        }
+    }
+    assert!(
+        !verify_dag_cbor(&label1, &high_s_sig, &pk).expect("verify high-s"),
+        "verify_dag_cbor must reject high-S malleable signatures"
+    );
 }

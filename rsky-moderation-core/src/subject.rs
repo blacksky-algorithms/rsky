@@ -124,6 +124,11 @@ impl AtUri {
         let s = input.into();
         let parsed = SyntaxAtUri::new(s.clone(), None)
             .map_err(|e| ModError::InvalidRequest(format!("invalid AT-URI: {e}")))?;
+        if parsed.is_space {
+            return Err(ModError::InvalidRequest(
+                "space URI must be parsed via ModSubject::parse_record_uri or SpaceRef".to_owned(),
+            ));
+        }
         Ok(Self(parsed.to_string()))
     }
 
@@ -212,10 +217,11 @@ impl ModSubject {
     }
 
     pub fn is_space(&self) -> bool {
-        matches!(
-            self,
-            Self::SpaceRecord { .. } | Self::SpaceMember { .. } | Self::Space(_)
-        )
+        match self {
+            Self::Account(_) => false,
+            Self::PublicRecord { uri, .. } => uri.is_space(),
+            Self::SpaceRecord { .. } | Self::SpaceMember { .. } | Self::Space(_) => true,
+        }
     }
 
     pub fn canonical_key(&self) -> String {

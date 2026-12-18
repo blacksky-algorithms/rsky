@@ -19,7 +19,7 @@ impl<C> Authorized<C> {
         (self.cmd, self.grant)
     }
 
-    pub fn grant(&self) -> &GrantSpec {
+    pub(crate) fn _grant(&self) -> &GrantSpec {
         &self.grant
     }
 }

@@ -4,11 +4,21 @@ use crate::space_remote::{
 };
 use async_trait::async_trait;
 use rsky_moderation_core::{Did, SpaceRef};
+use std::fmt;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BffLabelerClient {
     pub bff_base_url: String,
     pub managed_api_token: String,
+}
+
+impl fmt::Debug for BffLabelerClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BffLabelerClient")
+            .field("bff_base_url", &self.bff_base_url)
+            .field("managed_api_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[async_trait]

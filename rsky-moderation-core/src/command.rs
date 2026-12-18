@@ -159,6 +159,27 @@ impl ModCommand for GetRepoCmd {
 }
 
 #[derive(Debug, Clone)]
+pub struct GetReposCmd {
+    pub dids: Vec<Did>,
+}
+
+impl ModCommand for GetReposCmd {
+    type Output = Value;
+
+    fn action_kind(&self) -> ActionKind {
+        ActionKind::GetRepo
+    }
+
+    fn target_subject(&self) -> Option<&ModSubject> {
+        None
+    }
+
+    fn touches_spaces(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct GetRecordCmd {
     pub subject: ModSubject,
 }
@@ -176,6 +197,27 @@ impl ModCommand for GetRecordCmd {
 
     fn touches_spaces(&self) -> bool {
         self.subject.is_space()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GetRecordsCmd {
+    pub subjects: Vec<ModSubject>,
+}
+
+impl ModCommand for GetRecordsCmd {
+    type Output = Value;
+
+    fn action_kind(&self) -> ActionKind {
+        ActionKind::GetRecord
+    }
+
+    fn target_subject(&self) -> Option<&ModSubject> {
+        self.subjects.first()
+    }
+
+    fn touches_spaces(&self) -> bool {
+        self.subjects.iter().any(ModSubject::is_space)
     }
 }
 
@@ -200,8 +242,36 @@ impl ModCommand for GetConfigCmd {
 
 #[derive(Debug, Clone)]
 pub struct AuxCommand {
-    pub action: ActionKind,
-    pub payload: Value,
+    action: ActionKind,
+    payload: Value,
+}
+
+impl AuxCommand {
+    pub fn new(action: ActionKind, payload: Value) -> Result<Self, crate::error::ModError> {
+        match action {
+            ActionKind::SearchRepos
+            | ActionKind::TeamRead
+            | ActionKind::TeamWrite
+            | ActionKind::AppViewProxy
+            | ActionKind::SafelinkRead
+            | ActionKind::SafelinkWrite
+            | ActionKind::InboxRead
+            | ActionKind::InboxWrite
+            | ActionKind::CommunicationRead
+            | ActionKind::CommunicationWrite
+            | ActionKind::VerificationRead
+            | ActionKind::VerificationWrite
+            | ActionKind::SettingRead
+            | ActionKind::SetRead => Ok(Self { action, payload }),
+            _ => Err(crate::error::ModError::InvalidRequest(
+                "subject-scoped action must use a typed ModCommand, not AuxCommand".to_owned(),
+            )),
+        }
+    }
+
+    pub fn payload(&self) -> &Value {
+        &self.payload
+    }
 }
 
 impl ModCommand for AuxCommand {

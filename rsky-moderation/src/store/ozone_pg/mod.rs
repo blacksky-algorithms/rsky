@@ -31,7 +31,7 @@ impl OzonePgStore {
         Self { pool }
     }
 
-    pub fn pool(&self) -> &Pool {
+    pub(crate) fn _pool(&self) -> &Pool {
         &self.pool
     }
 
