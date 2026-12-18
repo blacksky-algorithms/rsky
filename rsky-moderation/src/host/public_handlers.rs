@@ -1366,6 +1366,9 @@ mod pg_bridge {
             "priorityScore",
             "status",
             "timestamp",
+            "subjectLine",
+            "content",
+            "isDelivered",
         ] {
             if let Some(v) = event.get(key) {
                 meta.insert(key.to_owned(), v.clone());
@@ -1402,6 +1405,8 @@ mod pg_bridge {
                 .map(|v| Value::String(v.to_owned()))
                 .collect();
             ev.insert("createLabelVals".to_owned(), Value::Array(vals));
+        } else if row.action == "tools.ozone.moderation.defs#modEventLabel" {
+            ev.insert("createLabelVals".to_owned(), Value::Array(Vec::new()));
         }
         if let Some(s) = &row.negate_label_vals {
             let vals: Vec<Value> = s
@@ -1409,9 +1414,35 @@ mod pg_bridge {
                 .map(|v| Value::String(v.to_owned()))
                 .collect();
             ev.insert("negateLabelVals".to_owned(), Value::Array(vals));
+        } else if row.action == "tools.ozone.moderation.defs#modEventLabel" {
+            ev.insert("negateLabelVals".to_owned(), Value::Array(Vec::new()));
         }
         if let Some(rt) = row.meta.as_ref().and_then(|m| m.get("reportType")) {
             ev.insert("reportType".to_owned(), rt.clone());
+        }
+        if row.action == "tools.ozone.moderation.defs#modEventReport" {
+            let muted = row
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("isReporterMuted"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            ev.insert("isReporterMuted".to_owned(), Value::Bool(muted));
+        }
+        if row.action == "tools.ozone.moderation.defs#modEventEmail" {
+            if let Some(sl) = row.meta.as_ref().and_then(|m| m.get("subjectLine")) {
+                ev.insert("subjectLine".to_owned(), sl.clone());
+            }
+            if let Some(c) = row.meta.as_ref().and_then(|m| m.get("content")) {
+                ev.insert("content".to_owned(), c.clone());
+            }
+            let delivered = row
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("isDelivered"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            ev.insert("isDelivered".to_owned(), Value::Bool(delivered));
         }
         if let Some(sticky) = row.meta.as_ref().and_then(|m| m.get("sticky")) {
             ev.insert("sticky".to_owned(), sticky.clone());
@@ -1534,6 +1565,15 @@ mod pg_bridge {
         }
         if let Some(v) = &row.tags {
             obj.insert("tags".to_owned(), v.clone());
+        }
+        if !row.age_assurance_state.is_empty() {
+            obj.insert(
+                "ageAssuranceState".to_owned(),
+                Value::String(row.age_assurance_state.clone()),
+            );
+        }
+        if let Some(v) = &row.age_assurance_updated_by {
+            obj.insert("ageAssuranceUpdatedBy".to_owned(), Value::String(v.clone()));
         }
         Value::Object(obj)
     }

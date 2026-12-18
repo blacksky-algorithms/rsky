@@ -5,6 +5,7 @@ pub mod daemons;
 pub mod host;
 #[cfg(feature = "http")]
 pub mod http;
+pub mod phase3_report;
 pub mod sequencer;
 pub mod space_remote;
 pub mod store;
