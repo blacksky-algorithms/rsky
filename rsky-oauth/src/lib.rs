@@ -23,6 +23,7 @@ pub mod jwk;
 pub mod jwt;
 pub mod provider;
 pub mod request;
+pub mod service_jwt;
 pub mod store;
 pub mod token;
 pub mod types;

@@ -170,6 +170,7 @@ pub mod env;
 pub mod explicit_slurs;
 pub mod ipld;
 pub mod sign;
+pub mod stream;
 pub mod tid;
 pub mod time;
 
