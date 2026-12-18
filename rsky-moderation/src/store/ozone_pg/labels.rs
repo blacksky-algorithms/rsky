@@ -384,7 +384,7 @@ pub async fn query_labels_with_options<C: GenericClient>(
     Ok((out, next_cursor))
 }
 
-async fn ensure_label_sig<C: GenericClient>(
+pub(crate) async fn ensure_label_sig<C: GenericClient>(
     client: &C,
     label: &mut SignedLabelRow,
     signing_key_hex: &str,

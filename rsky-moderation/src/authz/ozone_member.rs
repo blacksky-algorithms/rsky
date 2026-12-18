@@ -180,13 +180,6 @@ pub struct OzoneMemberAuthorizer {
     source: MemberSource,
 }
 
-/// Store-less authorizer: legacy basic admin only, every service-auth staff action denied.
-/// Kept as a value so existing `Arc::new(OzoneMemberAuthorizer)` call sites still compile.
-#[allow(non_upper_case_globals)]
-pub const OzoneMemberAuthorizer: OzoneMemberAuthorizer = OzoneMemberAuthorizer {
-    source: MemberSource::None,
-};
-
 impl fmt::Debug for OzoneMemberAuthorizer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let source = match &self.source {
@@ -540,7 +533,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_member_callers() -> TestResult {
-        let a = OzoneMemberAuthorizer;
+        let a = OzoneMemberAuthorizer::new();
         let t = tenant()?;
         assert_eq!(
             a.authorize_command(

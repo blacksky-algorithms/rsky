@@ -274,17 +274,56 @@ async fn oracle_f5_account_takedown_lifecycle_parity() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // Verify repo_push_event was enqueued in Postgres
+    // Verify repo_push_event was enqueued in Postgres with BSKY-SUSPEND-<id> ref
     let pg = pool.get().await.expect("pg");
-    let push_count: i64 = pg
+    let push_row = pg
+        .query_one(
+            r#"SELECT "eventType", "takedownRef" FROM public.repo_push_event WHERE "subjectDid" = $1"#,
+            &[&SUBJECT_DID],
+        )
+        .await
+        .expect("repo_push_event row");
+    let event_type: String = push_row.get(0);
+    let takedown_ref: Option<String> = push_row.get(1);
+    assert_eq!(event_type, "pds_takedown");
+    assert!(
+        takedown_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with("BSKY-SUSPEND-")),
+        "expected BSKY-SUSPEND-<id>, got {takedown_ref:?}"
+    );
+
+    // P0-1 regression: record takedown MUST NOT enqueue account-wide repo_push_event!
+    let rec_did = "did:plc:synthrecsubject00000000001";
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(json!({
+            "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "rec td" },
+            "subject": {
+                "$type": "com.atproto.repo.strongRef",
+                "uri": format!("at://{rec_did}/app.bsky.feed.post/3k2yihcrp6f2c"),
+                "cid": "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+            },
+            "createdBy": LABELER_DID
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rec_push_count: i64 = pg
         .query_one(
             r#"SELECT count(*) FROM public.repo_push_event WHERE "subjectDid" = $1"#,
-            &[&SUBJECT_DID],
+            &[&rec_did],
         )
         .await
         .expect("count")
         .get(0);
-    assert!(push_count >= 1, "takedown must enqueue repo_push_event");
+    assert_eq!(
+        rec_push_count, 0,
+        "record takedown must NEVER enqueue account-wide repo_push_event"
+    );
 
     // Reverse takedown
     let (st, _) = send_json(

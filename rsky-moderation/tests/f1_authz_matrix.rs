@@ -82,6 +82,16 @@ impl ModerationAuthorizer for AllowEverythingAuthorizer {
         Ok(AuthzDecision::Allow(GrantSpec::default()))
     }
 
+    async fn authorize_emit_event_detail(
+        &self,
+        _caller: &VerifiedCaller,
+        _tenant: &TenantConfig,
+        _event_type: &str,
+        _subject: Option<&ModSubject>,
+    ) -> Result<AuthzDecision, ModError> {
+        Ok(AuthzDecision::Allow(GrantSpec::default()))
+    }
+
     async fn read_scope(
         &self,
         _caller: &VerifiedCaller,
@@ -197,7 +207,7 @@ async fn f1_deny_all_ablation_blocks_all_protected_routes_with_403_and_invocatio
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(deny.call_count() >= 1);
 
-    // 2. DelegatedService AcornWeb emitEvent
+    // 2. DelegatedService ModeratorApp emitEvent
     let before = deny.call_count();
     let req = Request::builder()
         .method("POST")
@@ -221,7 +231,7 @@ async fn f1_deny_all_ablation_blocks_all_protected_routes_with_403_and_invocatio
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(deny.call_count() > before);
 
-    // 3. DelegatedService AcornWeb queryStatuses
+    // 3. DelegatedService ModeratorApp queryStatuses
     let before = deny.call_count();
     let req = Request::builder()
         .method("GET")
@@ -347,7 +357,7 @@ async fn f1_edge_authn_rejects_bad_aud_bearer_service_token_and_missing_did_head
     let resp = app.clone().oneshot(req).await.expect("resp");
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-    // 3. Missing X-Moderator-Did with AcornWeb token -> 401
+    // 3. Missing X-Moderator-Did with ModeratorApp token -> 401
     let req = Request::builder()
         .method("GET")
         .uri("/xrpc/tools.ozone.moderation.queryStatuses")

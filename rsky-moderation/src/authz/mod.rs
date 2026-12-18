@@ -74,12 +74,9 @@ pub trait ModerationAuthorizer: Send + Sync {
         &self,
         caller: &VerifiedCaller,
         tenant: &TenantConfig,
-        _event_type: &str,
+        event_type: &str,
         subject: Option<&ModSubject>,
-    ) -> Result<AuthzDecision, ModError> {
-        self.authorize_command(caller, tenant, ActionKind::EmitEvent, subject)
-            .await
-    }
+    ) -> Result<AuthzDecision, ModError>;
 
     async fn read_scope(
         &self,

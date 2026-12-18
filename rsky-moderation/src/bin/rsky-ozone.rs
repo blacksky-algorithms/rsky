@@ -34,7 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tenant = TenantConfig::from_env()?;
     let host = Arc::new(OzoneHost::new(
         tenant,
-        Arc::new(OzoneMemberAuthorizer),
+        Arc::new(OzoneMemberAuthorizer::new()),
         Arc::new(SystemClock),
         ModerationStorage::InMemoryStub,
     ));

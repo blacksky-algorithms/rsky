@@ -699,7 +699,9 @@ pub struct RepoPushWrite {
 pub struct EventSideEffects {
     pub status: Option<SubjectStatusUpsert>,
     pub labels: Vec<PublicLabelOp>,
+    pub negate_active_takedown_labels: Option<(String, String, String)>,
     pub repo_push: Vec<RepoPushWrite>,
+    pub reset_repo_push_did: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1428,7 +1430,24 @@ impl OzonePgStore {
             Some(upsert) => Some(upsert_subject_status_in_tx(&tx, upsert).await?),
             None => current,
         };
-        let labels = if effects.labels.is_empty() {
+        let mut label_ops = effects.labels;
+        if let Some((uri, cid, cts)) = effects.negate_active_takedown_labels {
+            if self.label_signer.is_some() {
+                let target_vals = vec!["!takedown".to_owned(), "!suspend".to_owned()];
+                let active = labels::active_label_vals_for_uri(&*tx, &uri, &target_vals).await?;
+                for val in active {
+                    label_ops.push(PublicLabelOp {
+                        uri: uri.clone(),
+                        cid: cid.clone(),
+                        val,
+                        neg: true,
+                        cts: cts.clone(),
+                        exp: None,
+                    });
+                }
+            }
+        }
+        let labels = if label_ops.is_empty() {
             Vec::new()
         } else {
             let signer = self.label_signer.as_ref().ok_or_else(|| {
@@ -1439,7 +1458,7 @@ impl OzonePgStore {
                 &signer.src,
                 &signer.signing_key_hex,
                 signer.signing_key_id,
-                &effects.labels,
+                &label_ops,
             )
             .await?
         };
@@ -1454,6 +1473,10 @@ impl OzonePgStore {
                 )
                 .await?,
             );
+        }
+        if let Some(did) = effects.reset_repo_push_did.as_deref() {
+            let push_types = vec!["pds_takedown".to_owned(), "appview_takedown".to_owned()];
+            let _ = reset_repo_push_events_in_tx(&tx, did, &push_types).await?;
         }
 
         tx.commit().await.map_err(pg_err)?;
@@ -2015,6 +2038,7 @@ mod pg_tests {
                             subject_did: did.clone(),
                             takedown_ref: Some(format!("BSKY-TAKEDOWN-{}", ev.id)),
                         }],
+                        ..Default::default()
                     })
                 },
             )

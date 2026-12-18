@@ -49,9 +49,15 @@ pub(crate) async fn do_create_report(
         }
         #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone, .. } => {
+            let reporter_status = ozone.get_repo_status(&reported_by).await?;
+            let is_reporter_muted = reporter_status
+                .as_ref()
+                .and_then(|s| s.mute_reporting_until.as_deref())
+                .is_some_and(|until| until > created_at.as_str());
             let mut event = json!({
                 "$type": "tools.ozone.moderation.defs#modEventReport",
                 "reportType": cmd.reason_type,
+                "isReporterMuted": is_reporter_muted,
             });
             if let Some(reason) = &cmd.reason {
                 if let Some(obj) = event.as_object_mut() {
@@ -118,11 +124,12 @@ pub(crate) fn enforce_label_allowlist(event: &Value, grant: &GrantSpec) -> Resul
 }
 
 pub(crate) fn event_type(event: &Value) -> Result<&str, ModError> {
-    event
+    let raw = event
         .get("$type")
         .and_then(Value::as_str)
-        .filter(|t| t.starts_with("tools.ozone.moderation.defs#modEvent"))
-        .ok_or_else(|| ModError::InvalidRequest("unsupported event $type".to_owned()))
+        .ok_or_else(|| ModError::InvalidRequest("unsupported event $type".to_owned()))?;
+    rsky_moderation_core::ozone_sm::OzoneEventType::parse(raw)?;
+    Ok(raw)
 }
 
 pub(crate) async fn do_emit_event(
@@ -879,6 +886,11 @@ mod pg_bridge {
             StatusField::Tags(tags_val),
             StatusField::PriorityScore(rec.priority_score),
             StatusField::HostingStatus(rec.hosting_status.clone()),
+            StatusField::HostingDeletedAt(rec.hosting_deleted_at.clone()),
+            StatusField::HostingUpdatedAt(rec.hosting_updated_at.clone()),
+            StatusField::HostingCreatedAt(rec.hosting_created_at.clone()),
+            StatusField::HostingDeactivatedAt(rec.hosting_deactivated_at.clone()),
+            StatusField::HostingReactivatedAt(rec.hosting_reactivated_at.clone()),
             StatusField::AgeAssuranceState(rec.age_assurance_state.clone()),
             StatusField::AgeAssuranceUpdatedBy(rec.age_assurance_updated_by.clone()),
         ];
@@ -932,7 +944,15 @@ mod pg_bridge {
         let duration_in_hours = event
             .get("durationInHours")
             .and_then(Value::as_i64)
+            .filter(|v| *v > 0)
             .and_then(|v| i32::try_from(v).ok());
+        let expires_at = match duration_in_hours {
+            Some(hrs) => Some(rsky_moderation_core::ozone_sm::add_hours_iso_ms(
+                now_iso,
+                i64::from(hrs),
+            )?),
+            None => None,
+        };
         let create_label_vals = join_str_array(event, "createLabelVals");
         let negate_label_vals = join_str_array(event, "negateLabelVals");
         let added_tags = event.get("add").cloned();
@@ -950,7 +970,7 @@ mod pg_bridge {
         };
 
         let new_event = NewModEvent {
-            action,
+            action: action.clone(),
             subject_type: subject_type.to_owned(),
             subject_did: subject_did.to_owned(),
             subject_uri: subject_uri.map(ToOwned::to_owned),
@@ -963,7 +983,7 @@ mod pg_bridge {
             created_at: now_iso.to_owned(),
             created_by: created_by.to_owned(),
             duration_in_hours,
-            expires_at: None,
+            expires_at,
             create_label_vals,
             negate_label_vals,
             added_tags,
@@ -976,17 +996,26 @@ mod pg_bridge {
             strike_expires_at: None,
         };
 
-        let event_clone = event.clone();
+        let mut event_clone = event.clone();
+        // Strip client-supplied isReporterMuted on non-report events; reports set it server-side.
+        if action != "tools.ozone.moderation.defs#modEventReport" {
+            if let Some(obj) = event_clone.as_object_mut() {
+                obj.remove("isReporterMuted");
+            }
+        }
         let did_owned = subject_did.to_owned();
         let path_owned = record_path.to_owned();
+        let uri_owned = subject_uri.map(ToOwned::to_owned);
         let cid_owned = subject_cid.map(ToOwned::to_owned);
+        let blob_cids_owned: Vec<String> = subject_blob_cids.to_vec();
         let actor_owned = created_by.to_owned();
         let now_owned = now_iso.to_owned();
+        let is_reverse_takedown = action == "tools.ozone.moderation.defs#modEventReverseTakedown";
 
         ozone
             .insert_event_and_update_status_tx(&new_event, move |ev_row, current_row| {
                 let current_sm = current_row.map(row_to_sm_record);
-                let transition = compute_transition(
+                let mut transition = compute_transition(
                     current_sm.as_ref(),
                     &did_owned,
                     &path_owned,
@@ -995,6 +1024,25 @@ mod pg_bridge {
                     &actor_owned,
                     &now_owned,
                 )?;
+                if !transition.auto_added_tags.is_empty() {
+                    let tags = transition.next_status.tags.get_or_insert_with(Vec::new);
+                    for t in &transition.auto_added_tags {
+                        if !tags.contains(t) {
+                            tags.push(t.clone());
+                        }
+                    }
+                }
+                if !blob_cids_owned.is_empty() {
+                    let blobs = transition
+                        .next_status
+                        .blob_cids
+                        .get_or_insert_with(Vec::new);
+                    for c in &blob_cids_owned {
+                        if !blobs.contains(c) {
+                            blobs.push(c.clone());
+                        }
+                    }
+                }
                 let status = if transition.persist_status {
                     Some(sm_record_to_upsert(
                         &transition.next_status,
@@ -1005,23 +1053,57 @@ mod pg_bridge {
                     None
                 };
                 let mut repo_push = Vec::new();
-                if let Some(op) = transition.repo_push_op {
-                    let (et, tref) = match op {
-                        RepoPushOp::Takedown { .. } => {
-                            ("pds_takedown".to_owned(), Some(now_owned.clone()))
+                let mut reset_repo_push_did = None;
+                // Account-only repo_push_event: NEVER enqueue account takedown for record subjects!
+                if uri_owned.is_none() {
+                    if let Some(op) = transition.repo_push_op {
+                        match op {
+                            RepoPushOp::Takedown {
+                                is_suspend,
+                                target_services,
+                                ..
+                            } => {
+                                let kind = if is_suspend { "SUSPEND" } else { "TAKEDOWN" };
+                                let tref = format!("BSKY-{kind}-{}", ev_row.id);
+                                let services: Vec<&str> = if target_services.is_empty() {
+                                    vec!["pds"]
+                                } else {
+                                    target_services.iter().map(String::as_str).collect()
+                                };
+                                for svc in services {
+                                    let event_type = match svc {
+                                        "appview" => "appview_takedown",
+                                        _ => "pds_takedown",
+                                    };
+                                    repo_push.push(RepoPushWrite {
+                                        event_type: event_type.to_owned(),
+                                        subject_did: ev_row.subject_did.clone(),
+                                        takedown_ref: Some(tref.clone()),
+                                    });
+                                }
+                            }
+                            RepoPushOp::ReverseTakedown { .. } => {
+                                reset_repo_push_did = Some(ev_row.subject_did.clone());
+                            }
                         }
-                        RepoPushOp::ReverseTakedown { .. } => ("pds_takedown".to_owned(), None),
-                    };
-                    repo_push.push(RepoPushWrite {
-                        event_type: et,
-                        subject_did: ev_row.subject_did.clone(),
-                        takedown_ref: tref,
-                    });
+                    }
                 }
+                let (labels, negate_active_takedown_labels) = if is_reverse_takedown {
+                    let target_uri = uri_owned.clone().unwrap_or_else(|| did_owned.clone());
+                    let target_cid = cid_owned.clone().unwrap_or_default();
+                    (
+                        Vec::new(),
+                        Some((target_uri, target_cid, now_owned.clone())),
+                    )
+                } else {
+                    (transition.public_labels, None)
+                };
                 Ok(EventSideEffects {
                     status,
-                    labels: transition.public_labels,
+                    labels,
+                    negate_active_takedown_labels,
                     repo_push,
+                    reset_repo_push_did,
                 })
             })
             .await
@@ -1041,12 +1123,24 @@ mod pg_bridge {
         let mut meta = Map::new();
         for key in [
             "reportType",
-            "policies",
             "acknowledgeAccountSubjects",
             "isReporterMuted",
+            "sticky",
+            "priorityScore",
+            "status",
+            "timestamp",
         ] {
             if let Some(v) = event.get(key) {
                 meta.insert(key.to_owned(), v.clone());
+            }
+        }
+        // Upstream TS views.ts expects comma-joined strings for policies and targetServices.
+        for csv_key in ["policies", "targetServices"] {
+            if let Some(arr) = event.get(csv_key).and_then(Value::as_array) {
+                let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                if !joined.is_empty() {
+                    meta.insert(csv_key.to_owned(), Value::String(joined.join(",")));
+                }
             }
         }
         if meta.is_empty() {
@@ -1279,8 +1373,8 @@ mod pg_bridge {
             }
         };
         let sort_field = match str_opt(params, "sortField").as_deref() {
-            None | Some("lastReviewedAt") => StatusSortField::LastReviewedAt,
-            Some("lastReportedAt") => StatusSortField::LastReportedAt,
+            None | Some("lastReportedAt") => StatusSortField::LastReportedAt,
+            Some("lastReviewedAt") => StatusSortField::LastReviewedAt,
             Some("reportedRecordsCount") => StatusSortField::ReportedRecordsCount,
             Some("takendownRecordsCount") => StatusSortField::TakendownRecordsCount,
             Some("priorityScore") => StatusSortField::PriorityScore,

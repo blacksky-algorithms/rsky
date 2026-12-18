@@ -52,9 +52,15 @@ pub fn register_core_routes(mut router: TypedRouter) -> Result<TypedRouter, ModE
         )
         .mod_command("/xrpc/tools.ozone.server.getConfig", get(get_config))
         .mod_command("/xrpc/tools.ozone.team.listMembers", get(team_read))
-        .mod_command("/xrpc/tools.ozone.team.addMember", post(team_write))
-        .mod_command("/xrpc/tools.ozone.team.updateMember", post(team_write))
-        .mod_command("/xrpc/tools.ozone.team.deleteMember", post(team_write))
+        .mod_command("/xrpc/tools.ozone.team.addMember", post(team_add_member))
+        .mod_command(
+            "/xrpc/tools.ozone.team.updateMember",
+            post(team_update_member),
+        )
+        .mod_command(
+            "/xrpc/tools.ozone.team.deleteMember",
+            post(team_delete_member),
+        )
         .mod_command("/xrpc/app.bsky.actor.getProfiles", get(appview_proxy))
         .mod_command("/xrpc/app.bsky.feed.getAuthorFeed", get(appview_proxy));
 
@@ -570,14 +576,42 @@ async fn team_read(
     Ok(Json(out))
 }
 
-async fn team_write(
+async fn team_write_op(
+    state: AppState,
+    caller: VerifiedCaller,
+    op: &'static str,
+    mut payload: Value,
+) -> Result<Json<Value>, ApiError> {
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("_op".to_owned(), Value::String(op.to_owned()));
+    }
+    let cmd = AuxCommand::new(ActionKind::TeamWrite, payload)?;
+    let out = state.host.execute_aux(&caller, cmd).await?;
+    Ok(Json(out))
+}
+
+async fn team_add_member(
     State(state): State<AppState>,
     Extension(caller): Extension<VerifiedCaller>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let cmd = AuxCommand::new(ActionKind::TeamWrite, payload)?;
-    let out = state.host.execute_aux(&caller, cmd).await?;
-    Ok(Json(out))
+    team_write_op(state, caller, "add", payload).await
+}
+
+async fn team_update_member(
+    State(state): State<AppState>,
+    Extension(caller): Extension<VerifiedCaller>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    team_write_op(state, caller, "update", payload).await
+}
+
+async fn team_delete_member(
+    State(state): State<AppState>,
+    Extension(caller): Extension<VerifiedCaller>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    team_write_op(state, caller, "delete", payload).await
 }
 
 async fn appview_proxy(

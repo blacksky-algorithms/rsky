@@ -37,6 +37,19 @@ impl ModerationAuthorizer for DenyAllAuthorizer {
         )))
     }
 
+    async fn authorize_emit_event_detail(
+        &self,
+        _caller: &VerifiedCaller,
+        _tenant: &TenantConfig,
+        _event_type: &str,
+        _subject: Option<&ModSubject>,
+    ) -> Result<AuthzDecision, ModError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(AuthzDecision::Deny(DenyReason::PolicyDenied(
+            "denied by DenyAllAuthorizer".to_owned(),
+        )))
+    }
+
     async fn read_scope(
         &self,
         _caller: &VerifiedCaller,

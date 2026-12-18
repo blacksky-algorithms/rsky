@@ -489,7 +489,7 @@ mod pg {
 
     const SQL_CURRENT_SEQ: &str = "SELECT max(id)::bigint FROM public.label";
     const SQL_LABELS_AFTER: &str = r#"
-SELECT id::bigint AS id, src, uri, cid, val, neg, cts, exp, sig
+SELECT id::bigint AS id, src, uri, cid, val, neg, cts, exp, sig, "signingKeyId"
 FROM public.label
 WHERE id > $1::bigint
 ORDER BY id ASC
@@ -498,11 +498,17 @@ LIMIT $2::bigint
 
     pub struct PgLabelSource {
         pool: Pool,
+        signer: Option<crate::store::ozone_pg::LabelSigner>,
     }
 
     impl PgLabelSource {
         pub fn new(pool: Pool) -> Self {
-            Self { pool }
+            Self { pool, signer: None }
+        }
+
+        pub fn with_signer(mut self, signer: crate::store::ozone_pg::LabelSigner) -> Self {
+            self.signer = Some(signer);
+            self
         }
 
         async fn client(&self) -> Result<deadpool_postgres::Object, ModError> {
@@ -553,7 +559,39 @@ LIMIT $2::bigint
                 .query(SQL_LABELS_AFTER, &[&cursor, &limit])
                 .await
                 .map_err(|e| ModError::Internal(format!("label range query failed: {e}")))?;
-            rows.iter().map(label_from_row).collect()
+            let mut out = Vec::with_capacity(rows.len());
+            for row in &rows {
+                if let Some(signer) = self.signer.as_ref() {
+                    let mut signed_row =
+                        crate::store::ozone_pg::labels::SignedLabelRow::from_row(row)?;
+                    crate::store::ozone_pg::labels::ensure_label_sig(
+                        &**client,
+                        &mut signed_row,
+                        &signer.signing_key_hex,
+                        Some(signer.signing_key_id),
+                    )
+                    .await?;
+                    out.push(SequencedLabel {
+                        seq: signed_row.id,
+                        ver: 1,
+                        src: signed_row.src,
+                        uri: signed_row.uri,
+                        cid: if signed_row.cid.is_empty() {
+                            None
+                        } else {
+                            Some(signed_row.cid)
+                        },
+                        val: signed_row.val,
+                        neg: if signed_row.neg { Some(true) } else { None },
+                        cts: signed_row.cts,
+                        exp: signed_row.exp,
+                        sig: signed_row.sig,
+                    });
+                } else {
+                    out.push(label_from_row(row)?);
+                }
+            }
+            Ok(out)
         }
     }
 

@@ -20,6 +20,16 @@ impl ModerationAuthorizer for CompositeAuthorizer {
         Err(ModError::NotImplemented("CompositeAuthorizer"))
     }
 
+    async fn authorize_emit_event_detail(
+        &self,
+        _caller: &VerifiedCaller,
+        _tenant: &TenantConfig,
+        _event_type: &str,
+        _subject: Option<&ModSubject>,
+    ) -> Result<AuthzDecision, ModError> {
+        Err(ModError::NotImplemented("CompositeAuthorizer"))
+    }
+
     async fn read_scope(
         &self,
         _caller: &VerifiedCaller,
