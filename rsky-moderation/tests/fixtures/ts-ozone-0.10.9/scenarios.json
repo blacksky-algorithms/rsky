@@ -1,0 +1,312 @@
+{
+  "at_space_rejected_400": [
+    400,
+    {
+      "error": "InvalidRequest",
+      "message": "Invalid at-uri (got \"at:space/did:plc:synthlabeler000000000001/app.bsky.feed.post/skey1/did:plc:synthsubject000000000001/app.bsky.feed.post/3k2yihcrp6f2c\") at $.subject.uri"
+    }
+  ],
+  "communication_list_templates": [
+    200,
+    {
+      "communicationTemplates": []
+    }
+  ],
+  "emit_escalate": [
+    200,
+    {
+      "createdAt": "2026-12-18T05:17:20.920Z",
+      "createdBy": "did:plc:synthlabeler000000000001",
+      "event": {
+        "$type": "tools.ozone.moderation.defs#modEventEscalate",
+        "comment": "synthetic escalate"
+      },
+      "id": 3,
+      "subject": {
+        "$type": "com.atproto.admin.defs#repoRef",
+        "did": "did:plc:synthsubject000000000001"
+      },
+      "subjectBlobCids": []
+    }
+  ],
+  "emit_label_apply": [
+    200,
+    {
+      "createdAt": "2026-12-18T05:17:20.892Z",
+      "createdBy": "did:plc:synthlabeler000000000001",
+      "event": {
+        "$type": "tools.ozone.moderation.defs#modEventLabel",
+        "comment": "synthetic label apply",
+        "createLabelVals": [
+          "spam"
+        ],
+        "negateLabelVals": []
+      },
+      "id": 1,
+      "subject": {
+        "$type": "com.atproto.admin.defs#repoRef",
+        "did": "did:plc:synthsubject000000000001"
+      },
+      "subjectBlobCids": []
+    }
+  ],
+  "emit_label_negate": [
+    200,
+    {
+      "createdAt": "2026-12-18T05:17:20.912Z",
+      "createdBy": "did:plc:synthlabeler000000000001",
+      "event": {
+        "$type": "tools.ozone.moderation.defs#modEventLabel",
+        "comment": "synthetic label negate",
+        "createLabelVals": [],
+        "negateLabelVals": [
+          "spam"
+        ]
+      },
+      "id": 2,
+      "subject": {
+        "$type": "com.atproto.admin.defs#repoRef",
+        "did": "did:plc:synthsubject000000000001"
+      },
+      "subjectBlobCids": []
+    }
+  ],
+  "emit_reverse_takedown": [
+    200,
+    {
+      "createdAt": "2026-12-18T05:17:20.930Z",
+      "createdBy": "did:plc:synthlabeler000000000001",
+      "event": {
+        "$type": "tools.ozone.moderation.defs#modEventReverseTakedown",
+        "comment": "synthetic reverse"
+      },
+      "id": 5,
+      "subject": {
+        "$type": "com.atproto.admin.defs#repoRef",
+        "did": "did:plc:synthsubject000000000001"
+      },
+      "subjectBlobCids": []
+    }
+  ],
+  "emit_takedown": [
+    200,
+    {
+      "createdAt": "2026-12-18T05:17:20.924Z",
+      "createdBy": "did:plc:synthlabeler000000000001",
+      "event": {
+        "$type": "tools.ozone.moderation.defs#modEventTakedown",
+        "comment": "synthetic takedown",
+        "durationInHours": 24
+      },
+      "id": 4,
+      "subject": {
+        "$type": "com.atproto.admin.defs#repoRef",
+        "did": "did:plc:synthsubject000000000001"
+      },
+      "subjectBlobCids": []
+    }
+  ],
+  "health": [
+    200,
+    {
+      "version": "0.10.9"
+    }
+  ],
+  "ozone_mailer_query_count": 0,
+  "query_events": [
+    200,
+    {
+      "cursor": "1797571040892::1",
+      "events": [
+        {
+          "createdAt": "2026-12-18T05:17:20.930Z",
+          "createdBy": "did:plc:synthlabeler000000000001",
+          "event": {
+            "$type": "tools.ozone.moderation.defs#modEventReverseTakedown",
+            "comment": "synthetic reverse"
+          },
+          "id": 5,
+          "subject": {
+            "$type": "com.atproto.admin.defs#repoRef",
+            "did": "did:plc:synthsubject000000000001"
+          },
+          "subjectBlobCids": []
+        },
+        {
+          "createdAt": "2026-12-18T05:17:20.924Z",
+          "createdBy": "did:plc:synthlabeler000000000001",
+          "event": {
+            "$type": "tools.ozone.moderation.defs#modEventTakedown",
+            "comment": "synthetic takedown",
+            "durationInHours": 24
+          },
+          "id": 4,
+          "subject": {
+            "$type": "com.atproto.admin.defs#repoRef",
+            "did": "did:plc:synthsubject000000000001"
+          },
+          "subjectBlobCids": []
+        },
+        {
+          "createdAt": "2026-12-18T05:17:20.920Z",
+          "createdBy": "did:plc:synthlabeler000000000001",
+          "event": {
+            "$type": "tools.ozone.moderation.defs#modEventEscalate",
+            "comment": "synthetic escalate"
+          },
+          "id": 3,
+          "subject": {
+            "$type": "com.atproto.admin.defs#repoRef",
+            "did": "did:plc:synthsubject000000000001"
+          },
+          "subjectBlobCids": []
+        },
+        {
+          "createdAt": "2026-12-18T05:17:20.912Z",
+          "createdBy": "did:plc:synthlabeler000000000001",
+          "event": {
+            "$type": "tools.ozone.moderation.defs#modEventLabel",
+            "comment": "synthetic label negate",
+            "createLabelVals": [],
+            "negateLabelVals": [
+              "spam"
+            ]
+          },
+          "id": 2,
+          "subject": {
+            "$type": "com.atproto.admin.defs#repoRef",
+            "did": "did:plc:synthsubject000000000001"
+          },
+          "subjectBlobCids": []
+        },
+        {
+          "createdAt": "2026-12-18T05:17:20.892Z",
+          "createdBy": "did:plc:synthlabeler000000000001",
+          "event": {
+            "$type": "tools.ozone.moderation.defs#modEventLabel",
+            "comment": "synthetic label apply",
+            "createLabelVals": [
+              "spam"
+            ],
+            "negateLabelVals": []
+          },
+          "id": 1,
+          "subject": {
+            "$type": "com.atproto.admin.defs#repoRef",
+            "did": "did:plc:synthsubject000000000001"
+          },
+          "subjectBlobCids": []
+        }
+      ]
+    }
+  ],
+  "query_labels_after_apply": [
+    200,
+    {
+      "cursor": "1",
+      "labels": [
+        {
+          "cts": "2026-12-18T05:17:20.905Z",
+          "sig": {
+            "$bytes": "eigiqIIvT0uyeaI4zF7gp6dets/Ceq/LTFCQmgTXT/IujtGZPZHkPIBLcvoBEPv7shOpPb+apsYeP8yunSelPw"
+          },
+          "src": "did:plc:synthlabeler000000000001",
+          "uri": "did:plc:synthsubject000000000001",
+          "val": "spam",
+          "ver": 1
+        }
+      ]
+    }
+  ],
+  "query_labels_after_negate": [
+    200,
+    {
+      "cursor": "2",
+      "labels": [
+        {
+          "cts": "2026-12-18T05:17:20.915Z",
+          "neg": true,
+          "sig": {
+            "$bytes": "YWlTU4Zmivp+WaEnU4YonASJ4gNcC/CVXozNNqj55rwLoPdMQsIzAN1V7rQx+gfF4EUI7J1XLoKjYzqT55a+kA"
+          },
+          "src": "did:plc:synthlabeler000000000001",
+          "uri": "did:plc:synthsubject000000000001",
+          "val": "spam",
+          "ver": 1
+        }
+      ]
+    }
+  ],
+  "query_labels_wildcard_err": [
+    400,
+    {
+      "error": "InvalidRequest",
+      "message": "Support for wildcard label queries is temporarily disabled"
+    }
+  ],
+  "query_statuses": [
+    200,
+    {
+      "cursor": "::1",
+      "subjectStatuses": [
+        {
+          "accountStats": {
+            "$type": "tools.ozone.moderation.defs#accountStats"
+          },
+          "ageAssuranceState": "unknown",
+          "createdAt": "2026-12-18T05:17:20.894Z",
+          "hosting": {
+            "$type": "tools.ozone.moderation.defs#accountHosting",
+            "status": "unknown"
+          },
+          "id": 1,
+          "lastReviewedAt": "2026-12-18T05:17:20.930Z",
+          "lastReviewedBy": "did:plc:synthlabeler000000000001",
+          "priorityScore": 0,
+          "recordsStats": {
+            "$type": "tools.ozone.moderation.defs#recordsStats"
+          },
+          "reviewState": "tools.ozone.moderation.defs#reviewClosed",
+          "subject": {
+            "$type": "com.atproto.admin.defs#repoRef",
+            "did": "did:plc:synthsubject000000000001"
+          },
+          "subjectBlobCids": [],
+          "subjectRepoHandle": "handle.invalid",
+          "tags": [],
+          "takendown": false,
+          "updatedAt": "2026-12-18T05:17:20.931Z"
+        }
+      ]
+    }
+  ],
+  "safelink_auth_empty": [
+    200,
+    {
+      "events": []
+    }
+  ],
+  "safelink_unauth": [
+    401,
+    {
+      "error": "MissingJwt",
+      "message": "missing jwt"
+    }
+  ],
+  "team_list_members": [
+    200,
+    {
+      "cursor": "2026-12-18T05:17:20.580Z",
+      "members": [
+        {
+          "createdAt": "2026-12-18T05:17:20.580Z",
+          "did": "did:plc:synthlabeler000000000001",
+          "disabled": false,
+          "lastUpdatedBy": "did:plc:synthlabeler000000000001",
+          "role": "tools.ozone.team.defs#roleAdmin",
+          "updatedAt": "2026-12-18T05:17:20.580Z"
+        }
+      ]
+    }
+  ]
+}
