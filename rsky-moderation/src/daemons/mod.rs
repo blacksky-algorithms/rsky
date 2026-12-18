@@ -519,6 +519,17 @@ mod runner {
             .await
         }
 
+        fn configured_push_event_types(&self) -> Vec<&'static str> {
+            let mut types = Vec::with_capacity(2);
+            if self.pds.is_some() {
+                types.push("pds_takedown");
+            }
+            if self.appview.is_some() {
+                types.push("appview_takedown");
+            }
+            types
+        }
+
         async fn push_all_events(&self) -> Result<PushReport, ModError> {
             let repo = self.push_repo_events().await?;
             let blob = self.push_blob_events().await?;
@@ -531,13 +542,18 @@ mod runner {
 
         async fn push_repo_events(&self) -> Result<PushReport, ModError> {
             let mut report = PushReport::default();
+            let event_types = self.configured_push_event_types();
+            if event_types.is_empty() {
+                return Ok(report);
+            }
             let retry_before =
                 self.host.clock().now() - chrono::Duration::seconds(RETRY_INTERVAL_SECS);
             // EventPusher is serialized by LEADER_LOCK_EVENT_PUSHER, so we never hold an open
             // Postgres transaction or pool connection across outbound HTTP calls.
             let pending = {
                 let client = self.ozone.client().await?;
-                sql::claim_pending_repo_push_events(&**client, 0, retry_before, 50).await?
+                sql::claim_pending_repo_push_events(&**client, 0, retry_before, 50, &event_types)
+                    .await?
             };
             for evt in pending {
                 let target = match evt.event_type.as_str() {
@@ -554,9 +570,17 @@ mod runner {
                 {
                     Ok(()) => {
                         let client = self.ozone.client().await?;
-                        sql::mark_repo_push_confirmed(&**client, evt.id, self.host.clock().now())
-                            .await?;
-                        report.confirmed += 1;
+                        if sql::mark_repo_push_confirmed(
+                            &**client,
+                            evt.id,
+                            evt.takedown_ref.as_deref(),
+                            evt.attempts,
+                            self.host.clock().now(),
+                        )
+                        .await?
+                        {
+                            report.confirmed += 1;
+                        }
                     }
                     Err(ModError::Unavailable(_)) => {
                         report.deferred += 1;
@@ -565,9 +589,17 @@ mod runner {
                     Err(e) => {
                         tracing::warn!(id = evt.id, error = %e, "failed to push out event");
                         let client = self.ozone.client().await?;
-                        sql::mark_repo_push_failed(&**client, evt.id, self.host.clock().now())
-                            .await?;
-                        report.failed += 1;
+                        if sql::mark_repo_push_failed(
+                            &**client,
+                            evt.id,
+                            evt.takedown_ref.as_deref(),
+                            evt.attempts,
+                            self.host.clock().now(),
+                        )
+                        .await?
+                        {
+                            report.failed += 1;
+                        }
                     }
                 }
             }
@@ -576,11 +608,16 @@ mod runner {
 
         async fn push_blob_events(&self) -> Result<PushReport, ModError> {
             let mut report = PushReport::default();
+            let event_types = self.configured_push_event_types();
+            if event_types.is_empty() {
+                return Ok(report);
+            }
             let retry_before =
                 self.host.clock().now() - chrono::Duration::seconds(RETRY_INTERVAL_SECS);
             let pending = {
                 let client = self.ozone.client().await?;
-                sql::claim_pending_blob_push_events(&**client, 0, retry_before, 50).await?
+                sql::claim_pending_blob_push_events(&**client, 0, retry_before, 50, &event_types)
+                    .await?
             };
             for evt in pending {
                 let target = match evt.event_type.as_str() {
@@ -601,9 +638,17 @@ mod runner {
                 {
                     Ok(()) => {
                         let client = self.ozone.client().await?;
-                        sql::mark_blob_push_confirmed(&**client, evt.id, self.host.clock().now())
-                            .await?;
-                        report.confirmed += 1;
+                        if sql::mark_blob_push_confirmed(
+                            &**client,
+                            evt.id,
+                            evt.takedown_ref.as_deref(),
+                            evt.attempts,
+                            self.host.clock().now(),
+                        )
+                        .await?
+                        {
+                            report.confirmed += 1;
+                        }
                     }
                     Err(ModError::Unavailable(_)) => {
                         report.deferred += 1;
@@ -612,9 +657,17 @@ mod runner {
                     Err(e) => {
                         tracing::warn!(id = evt.id, error = %e, "failed to push out blob event");
                         let client = self.ozone.client().await?;
-                        sql::mark_blob_push_failed(&**client, evt.id, self.host.clock().now())
-                            .await?;
-                        report.failed += 1;
+                        if sql::mark_blob_push_failed(
+                            &**client,
+                            evt.id,
+                            evt.takedown_ref.as_deref(),
+                            evt.attempts,
+                            self.host.clock().now(),
+                        )
+                        .await?
+                        {
+                            report.failed += 1;
+                        }
                     }
                 }
             }
@@ -1712,6 +1765,125 @@ VALUES ('tools.ozone.moderation.defs#modEventTakedown', 'com.atproto.admin.defs#
             );
 
             server.abort();
+            Ok(())
+        }
+
+        #[tokio::test]
+        #[ignore = "requires-postgres"]
+        async fn pg_blob_push_mid_flight_reversal_is_not_clobbered_by_stale_confirm() -> TestResult
+        {
+            struct MidFlightReversingPush {
+                pool: Pool,
+                did: String,
+                cid: String,
+                reversed_once: std::sync::atomic::AtomicBool,
+                seen_refs: Mutex<Vec<Option<String>>>,
+            }
+
+            #[async_trait]
+            impl PdsPushClient for MidFlightReversingPush {
+                async fn update_subject_status(
+                    &self,
+                    _did: &str,
+                    _takedown_ref: Option<&str>,
+                ) -> Result<(), ModError> {
+                    Ok(())
+                }
+
+                async fn update_blob_status(
+                    &self,
+                    did: &str,
+                    cid: &str,
+                    takedown_ref: Option<&str>,
+                ) -> Result<(), ModError> {
+                    if did != self.did || cid != self.cid {
+                        return Ok(());
+                    }
+                    if let Ok(mut g) = self.seen_refs.lock() {
+                        g.push(takedown_ref.map(ToOwned::to_owned));
+                    }
+                    // Simulate a moderator reversal committing while the takedown HTTP call is in flight.
+                    if takedown_ref.is_some() && !self.reversed_once.swap(true, Ordering::SeqCst) {
+                        let client = self
+                            .pool
+                            .get()
+                            .await
+                            .map_err(|e| ModError::Internal(e.to_string()))?;
+                        client
+                            .execute(
+                                r#"UPDATE public.blob_push_event
+SET "takedownRef" = NULL, "confirmedAt" = NULL, attempts = 0, "lastAttempted" = NULL
+WHERE "subjectDid" = $1 AND "subjectBlobCid" = $2 AND "eventType" = 'pds_takedown'"#,
+                                &[&self.did, &self.cid],
+                            )
+                            .await
+                            .map_err(|e| ModError::Internal(e.to_string()))?;
+                    }
+                    Ok(())
+                }
+            }
+
+            let _guard = PUSHER_TEST_LOCK.lock().await;
+            let pool = pool()?;
+            let clock = Arc::new(FakeClock::new(t0()?));
+            let did = uniq("midrev");
+            let cid = "bafkreimidflight000000000000000000000000000000000000000000001";
+
+            let client = pool.get().await?;
+            // Also insert an unconfigured appview_takedown row before ours to verify it never starves pds_takedown.
+            client
+                .execute(
+                    r#"INSERT INTO public.blob_push_event ("eventType", "subjectDid", "subjectBlobCid", "takedownRef")
+VALUES ('appview_takedown', $1, $2, 'BSKY-TAKEDOWN-999'),
+       ('pds_takedown', $1, $2, 'BSKY-TAKEDOWN-100')"#,
+                    &[&did, &cid],
+                )
+                .await?;
+
+            let push = Arc::new(MidFlightReversingPush {
+                pool: pool.clone(),
+                did: did.clone(),
+                cid: cid.to_owned(),
+                reversed_once: std::sync::atomic::AtomicBool::new(false),
+                seen_refs: Mutex::new(Vec::new()),
+            });
+            let runner =
+                DaemonRunner::new(DaemonConfig::default(), host(&pool, clock.clone()).await?)?
+                    .with_pds_push(push.clone());
+
+            // First cycle: takedown HTTP returns 200, but reversal landed mid-flight -> CAS must NOT confirm!
+            runner.run_event_pusher_once().await?;
+            let row1 = client
+                .query_one(
+                    r#"SELECT "takedownRef", "confirmedAt" IS NOT NULL FROM public.blob_push_event
+WHERE "subjectDid" = $1 AND "subjectBlobCid" = $2 AND "eventType" = 'pds_takedown'"#,
+                    &[&did, &cid],
+                )
+                .await?;
+            assert_eq!(row1.get::<_, Option<String>>(0), None);
+            assert!(
+                !row1.get::<_, bool>(1),
+                "stale takedown confirm must not clobber mid-flight reversal"
+            );
+
+            // Second cycle: delivers the reversal (None) and confirms it.
+            runner.run_event_pusher_once().await?;
+            let row2 = client
+                .query_one(
+                    r#"SELECT "takedownRef", "confirmedAt" IS NOT NULL FROM public.blob_push_event
+WHERE "subjectDid" = $1 AND "subjectBlobCid" = $2 AND "eventType" = 'pds_takedown'"#,
+                    &[&did, &cid],
+                )
+                .await?;
+            assert_eq!(row2.get::<_, Option<String>>(0), None);
+            assert!(row2.get::<_, bool>(1), "reversal must now be confirmed");
+
+            let seen = push
+                .seen_refs
+                .lock()
+                .map_err(|_| ModError::Internal("poisoned".to_owned()))?
+                .clone();
+            assert_eq!(seen, vec![Some("BSKY-TAKEDOWN-100".to_owned()), None]);
             Ok(())
         }
     }

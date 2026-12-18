@@ -40,6 +40,7 @@ WHERE "confirmedAt" IS NULL
   AND attempts < $1
   AND ("lastAttempted" IS NULL OR "lastAttempted" <= $2)
   AND id > $3
+  AND "eventType" = ANY($5)
 ORDER BY id ASC
 LIMIT $4
 "#;
@@ -51,6 +52,7 @@ WHERE "confirmedAt" IS NULL
   AND attempts < $1
   AND ("lastAttempted" IS NULL OR "lastAttempted" <= $2)
   AND id > $3
+  AND "eventType" = ANY($5)
 ORDER BY id ASC
 LIMIT $4
 "#;
@@ -107,11 +109,21 @@ pub async fn claim_pending_repo_push_events<C: GenericClient>(
     after_id: i32,
     retry_before: DateTime<Utc>,
     limit: i64,
+    event_types: &[&str],
 ) -> Result<Vec<RepoPushEventRow>, ModError> {
+    if event_types.is_empty() {
+        return Ok(Vec::new());
+    }
     client
         .query(
             SQL_CLAIM_PENDING_REPO_PUSH_EVENTS,
-            &[&PUSH_MAX_ATTEMPTS, &retry_before, &after_id, &limit],
+            &[
+                &PUSH_MAX_ATTEMPTS,
+                &retry_before,
+                &after_id,
+                &limit,
+                &event_types,
+            ],
         )
         .await
         .map_err(pg_err)?
@@ -123,31 +135,45 @@ pub async fn claim_pending_repo_push_events<C: GenericClient>(
 pub async fn mark_repo_push_confirmed<C: GenericClient>(
     client: &C,
     id: i32,
+    expected_takedown_ref: Option<&str>,
+    expected_attempts: i32,
     now: DateTime<Utc>,
-) -> Result<(), ModError> {
-    client
+) -> Result<bool, ModError> {
+    let n = client
         .execute(
-            r#"UPDATE public.repo_push_event SET "confirmedAt" = $2 WHERE id = $1"#,
-            &[&id, &now],
+            r#"UPDATE public.repo_push_event
+SET "confirmedAt" = $2
+WHERE id = $1
+  AND "confirmedAt" IS NULL
+  AND "takedownRef" IS NOT DISTINCT FROM $3
+  AND attempts = $4"#,
+            &[&id, &now, &expected_takedown_ref, &expected_attempts],
         )
         .await
         .map_err(pg_err)?;
-    Ok(())
+    Ok(n > 0)
 }
 
 pub async fn mark_repo_push_failed<C: GenericClient>(
     client: &C,
     id: i32,
+    expected_takedown_ref: Option<&str>,
+    expected_attempts: i32,
     now: DateTime<Utc>,
-) -> Result<(), ModError> {
-    client
+) -> Result<bool, ModError> {
+    let n = client
         .execute(
-            r#"UPDATE public.repo_push_event SET attempts = attempts + 1, "lastAttempted" = $2 WHERE id = $1"#,
-            &[&id, &now],
+            r#"UPDATE public.repo_push_event
+SET attempts = attempts + 1, "lastAttempted" = $2
+WHERE id = $1
+  AND "confirmedAt" IS NULL
+  AND "takedownRef" IS NOT DISTINCT FROM $3
+  AND attempts = $4"#,
+            &[&id, &now, &expected_takedown_ref, &expected_attempts],
         )
         .await
         .map_err(pg_err)?;
-    Ok(())
+    Ok(n > 0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,11 +208,21 @@ pub async fn claim_pending_blob_push_events<C: GenericClient>(
     after_id: i32,
     retry_before: DateTime<Utc>,
     limit: i64,
+    event_types: &[&str],
 ) -> Result<Vec<BlobPushEventRow>, ModError> {
+    if event_types.is_empty() {
+        return Ok(Vec::new());
+    }
     client
         .query(
             SQL_CLAIM_PENDING_BLOB_PUSH_EVENTS,
-            &[&PUSH_MAX_ATTEMPTS, &retry_before, &after_id, &limit],
+            &[
+                &PUSH_MAX_ATTEMPTS,
+                &retry_before,
+                &after_id,
+                &limit,
+                &event_types,
+            ],
         )
         .await
         .map_err(pg_err)?
@@ -198,31 +234,45 @@ pub async fn claim_pending_blob_push_events<C: GenericClient>(
 pub async fn mark_blob_push_confirmed<C: GenericClient>(
     client: &C,
     id: i32,
+    expected_takedown_ref: Option<&str>,
+    expected_attempts: i32,
     now: DateTime<Utc>,
-) -> Result<(), ModError> {
-    client
+) -> Result<bool, ModError> {
+    let n = client
         .execute(
-            r#"UPDATE public.blob_push_event SET "confirmedAt" = $2 WHERE id = $1"#,
-            &[&id, &now],
+            r#"UPDATE public.blob_push_event
+SET "confirmedAt" = $2
+WHERE id = $1
+  AND "confirmedAt" IS NULL
+  AND "takedownRef" IS NOT DISTINCT FROM $3
+  AND attempts = $4"#,
+            &[&id, &now, &expected_takedown_ref, &expected_attempts],
         )
         .await
         .map_err(pg_err)?;
-    Ok(())
+    Ok(n > 0)
 }
 
 pub async fn mark_blob_push_failed<C: GenericClient>(
     client: &C,
     id: i32,
+    expected_takedown_ref: Option<&str>,
+    expected_attempts: i32,
     now: DateTime<Utc>,
-) -> Result<(), ModError> {
-    client
+) -> Result<bool, ModError> {
+    let n = client
         .execute(
-            r#"UPDATE public.blob_push_event SET attempts = attempts + 1, "lastAttempted" = $2 WHERE id = $1"#,
-            &[&id, &now],
+            r#"UPDATE public.blob_push_event
+SET attempts = attempts + 1, "lastAttempted" = $2
+WHERE id = $1
+  AND "confirmedAt" IS NULL
+  AND "takedownRef" IS NOT DISTINCT FROM $3
+  AND attempts = $4"#,
+            &[&id, &now, &expected_takedown_ref, &expected_attempts],
         )
         .await
         .map_err(pg_err)?;
-    Ok(())
+    Ok(n > 0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
