@@ -662,6 +662,7 @@ pub struct EventSideEffects {
     pub negate_active_takedown_labels: Option<(String, String, String)>,
     pub repo_push: Vec<RepoPushWrite>,
     pub reset_repo_push_did: Option<String>,
+    pub acknowledge_account_subjects: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1440,6 +1441,13 @@ impl OzonePgStore {
             let push_types = vec!["pds_takedown".to_owned(), "appview_takedown".to_owned()];
             let _ = reset_repo_push_events_in_tx(&tx, did, &push_types).await?;
         }
+        if event.strike_count.is_some() {
+            update_subject_strike_count_in_tx(&tx, &event_row.subject_did, &event_row.created_at)
+                .await?;
+        }
+        if effects.acknowledge_account_subjects {
+            resolve_subjects_for_account_in_tx(&tx, &event_row).await?;
+        }
 
         tx.commit().await.map_err(pg_err)?;
         Ok(EventCommit {
@@ -1449,7 +1457,177 @@ impl OzonePgStore {
             repo_push_event_ids,
         })
     }
+}
 
+async fn update_subject_strike_count_in_tx(
+    tx: &Transaction<'_>,
+    subject_did: &str,
+    now_iso: &str,
+) -> Result<(), ModError> {
+    tx.execute(
+        r#"INSERT INTO public.account_strike (did, "activeStrikeCount", "totalStrikeCount", "firstStrikeAt", "lastStrikeAt")
+SELECT e."subjectDid",
+       COALESCE(sum(e."strikeCount") FILTER (WHERE e."strikeExpiresAt" IS NULL OR e."strikeExpiresAt" > $2), 0)::int,
+       COALESCE(sum(e."strikeCount"), 0)::int,
+       min(e."createdAt"),
+       max(e."createdAt")
+FROM public.moderation_event e
+WHERE e."subjectDid" = $1 AND e."strikeCount" IS NOT NULL
+GROUP BY e."subjectDid"
+ON CONFLICT (did) DO UPDATE SET
+    "activeStrikeCount" = EXCLUDED."activeStrikeCount",
+    "totalStrikeCount" = EXCLUDED."totalStrikeCount",
+    "firstStrikeAt" = EXCLUDED."firstStrikeAt",
+    "lastStrikeAt" = EXCLUDED."lastStrikeAt""#,
+        &[&subject_did, &now_iso],
+    )
+    .await
+    .map_err(pg_err)?;
+    Ok(())
+}
+
+async fn resolve_subjects_for_account_in_tx(
+    tx: &Transaction<'_>,
+    account_event: &ModEventRow,
+) -> Result<(), ModError> {
+    let sql = format!(
+        r#"SELECT {}
+FROM public.moderation_subject_status mss
+WHERE did = $1
+  AND ("recordPath" != '' OR "convoId" != '')
+  AND "reviewState" IN (
+    'tools.ozone.moderation.defs#reviewEscalated',
+    'tools.ozone.moderation.defs#reviewOpen'
+  )
+ORDER BY id ASC
+FOR UPDATE"#,
+        status_select(false)
+    );
+    let children = query_typed(
+        tx,
+        &sql,
+        &[&account_event.subject_did],
+        SubjectStatusRow::from_row,
+    )
+    .await?;
+    if children.is_empty() {
+        return Ok(());
+    }
+
+    let mut account_event_info = format!("Account Event ID: {}", account_event.id);
+    if let Some(c) = account_event.comment.as_deref().filter(|s| !s.is_empty()) {
+        account_event_info.push_str(" | Account Event Comment: ");
+        account_event_info.push_str(c);
+    }
+
+    for child in children {
+        let (subject_type, subject_uri, subject_cid, subject_convo_id, subject_blob_cids) =
+            if !child.record_path.is_empty() {
+                (
+                    "com.atproto.repo.strongRef".to_owned(),
+                    Some(format!("at://{}/{}", child.did, child.record_path)),
+                    child.record_cid.clone(),
+                    None,
+                    child.blob_cids.clone(),
+                )
+            } else {
+                (
+                    "chat.bsky.convo.defs#convoRef".to_owned(),
+                    None,
+                    None,
+                    Some(child.convo_id.clone()),
+                    None,
+                )
+            };
+
+        if child.appealed == Some(true) {
+            let appeal_ev = NewModEvent {
+                action: "tools.ozone.moderation.defs#modEventResolveAppeal".to_owned(),
+                subject_type: subject_type.clone(),
+                subject_did: child.did.clone(),
+                subject_uri: subject_uri.clone(),
+                subject_cid: subject_cid.clone(),
+                subject_blob_cids: subject_blob_cids.clone(),
+                subject_message_id: None,
+                subject_convo_id: subject_convo_id.clone(),
+                comment: Some(format!(
+                    "[AUTO_RESOLVE_ON_ACCOUNT_ACTION]: Automatically resolving all appealed content due to account level action | {account_event_info}"
+                )),
+                meta: None,
+                created_at: account_event.created_at.clone(),
+                created_by: account_event.created_by.clone(),
+                duration_in_hours: None,
+                expires_at: None,
+                create_label_vals: None,
+                negate_label_vals: None,
+                added_tags: None,
+                removed_tags: None,
+                legacy_ref_id: None,
+                mod_tool: None,
+                external_id: None,
+                severity_level: None,
+                strike_count: None,
+                strike_expires_at: None,
+            };
+            insert_moderation_event_in_tx(tx, &appeal_ev).await?;
+        }
+
+        let ack_ev = NewModEvent {
+            action: "tools.ozone.moderation.defs#modEventAcknowledge".to_owned(),
+            subject_type,
+            subject_did: child.did.clone(),
+            subject_uri,
+            subject_cid,
+            subject_blob_cids,
+            subject_message_id: None,
+            subject_convo_id,
+            comment: Some(format!(
+                "[AUTO_RESOLVE_ON_ACCOUNT_ACTION]: Automatically resolving all reported content due to account level action | {account_event_info}"
+            )),
+            meta: None,
+            created_at: account_event.created_at.clone(),
+            created_by: account_event.created_by.clone(),
+            duration_in_hours: None,
+            expires_at: None,
+            create_label_vals: None,
+            negate_label_vals: None,
+            added_tags: None,
+            removed_tags: None,
+            legacy_ref_id: None,
+            mod_tool: None,
+            external_id: None,
+            severity_level: None,
+            strike_count: None,
+            strike_expires_at: None,
+        };
+        insert_moderation_event_in_tx(tx, &ack_ev).await?;
+
+        let mut fields = vec![
+            StatusField::ReviewState("tools.ozone.moderation.defs#reviewClosed".to_owned()),
+            StatusField::LastReviewedAt(Some(account_event.created_at.clone())),
+            StatusField::LastReviewedBy(Some(account_event.created_by.clone())),
+        ];
+        if child.appealed == Some(true) {
+            fields.push(StatusField::Appealed(Some(false)));
+        }
+        upsert_subject_status_in_tx(
+            tx,
+            SubjectStatusUpsert {
+                did: child.did,
+                record_path: child.record_path,
+                convo_id: child.convo_id,
+                id: Some(child.id),
+                now: account_event.created_at.clone(),
+                insert: fields.clone(),
+                update: fields,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+impl OzonePgStore {
     pub async fn get_event(&self, id: i32) -> Result<Option<ModEventRow>, ModError> {
         self.get_event_by_id(id).await
     }
@@ -2311,6 +2489,7 @@ mod pg_tests {
                         negate_active_takedown_labels: None,
                         repo_push: Vec::new(),
                         reset_repo_push_did: None,
+                        acknowledge_account_subjects: false,
                     })
                 })
                 .await
@@ -2344,6 +2523,200 @@ mod pg_tests {
             takedown_labels.len(),
             1,
             "must not emit duplicate !takedown label"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_acknowledge_account_subjects_and_strikes_and_chat_message() -> TestResult {
+        let s = store().await?;
+        let did = format!("did:plc:ackacct{}", std::process::id());
+        let now = "2026-12-18T12:00:00.000Z";
+        let post_uri = format!("at://{did}/app.bsky.feed.post/3k2yihcrp6f2c");
+
+        let child_event = NewModEvent {
+            action: "tools.ozone.moderation.defs#modEventReport".to_owned(),
+            subject_type: "com.atproto.repo.strongRef".to_owned(),
+            subject_did: did.clone(),
+            subject_uri: Some(post_uri.clone()),
+            subject_cid: Some("bafyreichildcid".to_owned()),
+            subject_blob_cids: None,
+            subject_message_id: None,
+            subject_convo_id: None,
+            comment: Some("child appeal".to_owned()),
+            meta: Some(
+                serde_json::json!({ "reportType": "com.atproto.moderation.defs#reasonAppeal" }),
+            ),
+            created_at: now.to_owned(),
+            created_by: did.clone(),
+            duration_in_hours: None,
+            expires_at: None,
+            create_label_vals: None,
+            negate_label_vals: None,
+            added_tags: None,
+            removed_tags: None,
+            legacy_ref_id: None,
+            mod_tool: None,
+            external_id: None,
+            severity_level: None,
+            strike_count: None,
+            strike_expires_at: None,
+        };
+        let child_fields = vec![
+            StatusField::RecordCid(Some("bafyreichildcid".to_owned())),
+            StatusField::ReviewState("tools.ozone.moderation.defs#reviewEscalated".to_owned()),
+            StatusField::Appealed(Some(true)),
+        ];
+        s.insert_event_and_update_status_tx(&child_event, |_, _| {
+            Ok(EventSideEffects {
+                status: Some(SubjectStatusUpsert {
+                    did: did.clone(),
+                    record_path: "app.bsky.feed.post/3k2yihcrp6f2c".to_owned(),
+                    convo_id: String::new(),
+                    id: None,
+                    now: now.to_owned(),
+                    insert: child_fields.clone(),
+                    update: child_fields,
+                }),
+                ..Default::default()
+            })
+        })
+        .await?;
+
+        let msg_event = NewModEvent {
+            action: "tools.ozone.moderation.defs#modEventReport".to_owned(),
+            subject_type: "chat.bsky.convo.defs#messageRef".to_owned(),
+            subject_did: did.clone(),
+            subject_uri: None,
+            subject_cid: None,
+            subject_blob_cids: None,
+            subject_message_id: Some("msg-123".to_owned()),
+            subject_convo_id: Some("convo-456".to_owned()),
+            comment: Some("chat report".to_owned()),
+            meta: Some(serde_json::json!({
+                "convoId": "convo-456",
+                "reportType": "com.atproto.moderation.defs#reasonSpam"
+            })),
+            created_at: now.to_owned(),
+            created_by: "did:plc:reporter".to_owned(),
+            duration_in_hours: None,
+            expires_at: None,
+            create_label_vals: None,
+            negate_label_vals: None,
+            added_tags: None,
+            removed_tags: None,
+            legacy_ref_id: None,
+            mod_tool: None,
+            external_id: None,
+            severity_level: None,
+            strike_count: None,
+            strike_expires_at: None,
+        };
+        let msg_fields = vec![StatusField::ReviewState(
+            "tools.ozone.moderation.defs#reviewOpen".to_owned(),
+        )];
+        let msg_commit = s
+            .insert_event_and_update_status_tx(&msg_event, |_, _| {
+                Ok(EventSideEffects {
+                    status: Some(SubjectStatusUpsert {
+                        did: did.clone(),
+                        record_path: String::new(),
+                        convo_id: "convo-456".to_owned(),
+                        id: None,
+                        now: now.to_owned(),
+                        insert: msg_fields.clone(),
+                        update: msg_fields,
+                    }),
+                    ..Default::default()
+                })
+            })
+            .await?;
+        assert_eq!(
+            msg_commit.event.subject_message_id.as_deref(),
+            Some("msg-123")
+        );
+        assert_eq!(
+            msg_commit.event.subject_convo_id.as_deref(),
+            Some("convo-456")
+        );
+
+        let acct_event = NewModEvent {
+            action: "tools.ozone.moderation.defs#modEventTakedown".to_owned(),
+            subject_type: "com.atproto.admin.defs#repoRef".to_owned(),
+            subject_did: did.clone(),
+            subject_uri: None,
+            subject_cid: None,
+            subject_blob_cids: None,
+            subject_message_id: None,
+            subject_convo_id: None,
+            comment: Some("account takedown".to_owned()),
+            meta: Some(serde_json::json!({ "acknowledgeAccountSubjects": true })),
+            created_at: now.to_owned(),
+            created_by: "did:plc:mod".to_owned(),
+            duration_in_hours: None,
+            expires_at: None,
+            create_label_vals: None,
+            negate_label_vals: None,
+            added_tags: None,
+            removed_tags: None,
+            legacy_ref_id: None,
+            mod_tool: None,
+            external_id: None,
+            severity_level: Some("sev-2".to_owned()),
+            strike_count: Some(2),
+            strike_expires_at: Some("2027-06-01T00:00:00.000Z".to_owned()),
+        };
+        let acct_fields = vec![
+            StatusField::ReviewState("tools.ozone.moderation.defs#reviewClosed".to_owned()),
+            StatusField::Takendown(true),
+        ];
+        s.insert_event_and_update_status_tx(&acct_event, |_, _| {
+            Ok(EventSideEffects {
+                status: Some(SubjectStatusUpsert {
+                    did: did.clone(),
+                    record_path: String::new(),
+                    convo_id: String::new(),
+                    id: None,
+                    now: now.to_owned(),
+                    insert: acct_fields.clone(),
+                    update: acct_fields,
+                }),
+                acknowledge_account_subjects: true,
+                ..Default::default()
+            })
+        })
+        .await?;
+
+        let child_st = s
+            .get_subject_status(&did, "app.bsky.feed.post/3k2yihcrp6f2c", "")
+            .await?
+            .ok_or("missing child status")?;
+        assert_eq!(
+            child_st.review_state,
+            "tools.ozone.moderation.defs#reviewClosed"
+        );
+        assert_eq!(child_st.appealed, Some(false));
+
+        let convo_st = s
+            .get_subject_status(&did, "", "convo-456")
+            .await?
+            .ok_or("missing convo status")?;
+        assert_eq!(
+            convo_st.review_state,
+            "tools.ozone.moderation.defs#reviewClosed"
+        );
+
+        let client = s.client().await?;
+        let strike_row = client
+            .query_one(
+                r#"SELECT "activeStrikeCount", "totalStrikeCount" FROM public.account_strike WHERE did = $1"#,
+                &[&did],
+            )
+            .await?;
+        assert_eq!(
+            (strike_row.get::<_, i32>(0), strike_row.get::<_, i32>(1)),
+            (2, 2)
         );
         Ok(())
     }

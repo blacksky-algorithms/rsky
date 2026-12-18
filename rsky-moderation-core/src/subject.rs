@@ -183,6 +183,11 @@ pub enum ModSubject {
         uri: AtUri,
         cid: Option<String>,
     },
+    ChatMessage {
+        did: Did,
+        convo_id: String,
+        message_id: String,
+    },
     SpaceRecord {
         space: SpaceRef,
         author: Did,
@@ -256,7 +261,7 @@ impl ModSubject {
 
     pub fn is_space(&self) -> bool {
         match self {
-            Self::Account(_) | Self::PublicRecord { .. } => false,
+            Self::Account(_) | Self::PublicRecord { .. } | Self::ChatMessage { .. } => false,
             Self::SpaceRecord { .. } | Self::SpaceMember { .. } | Self::Space(_) => true,
         }
     }
@@ -265,6 +270,11 @@ impl ModSubject {
         match self {
             Self::Account(did) => did.to_string(),
             Self::PublicRecord { uri, .. } => uri.to_string(),
+            Self::ChatMessage {
+                did,
+                convo_id,
+                message_id,
+            } => format!("chat:{did}/{convo_id}/{message_id}"),
             Self::SpaceRecord {
                 space,
                 author,

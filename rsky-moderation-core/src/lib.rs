@@ -6,6 +6,7 @@ pub mod ozone_sm;
 pub mod plan;
 pub mod space_sm;
 pub mod subject;
+pub mod views;
 
 pub use auth::{
     enforce_label_allowlist, ActionKind, AuthzDecision, DelegatedServiceKind, DenyReason,

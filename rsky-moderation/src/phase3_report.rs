@@ -429,11 +429,19 @@ pub struct TwinReplayAccumulator {
     pub sampled_subjects: u64,
     pub events_replayed: u64,
     pub events_skipped_unsupported: u64,
+    pub skipped_by_action: BTreeMap<&'static str, u64>,
     pub http_diffs: BTreeMap<ReplayHttpDiffKey, u64>,
     pub db_diffs: BTreeMap<ReplayDbDiffKey, u64>,
 }
 
 impl TwinReplayAccumulator {
+    pub fn record_skipped(&mut self, raw_action: &str) {
+        self.events_skipped_unsupported += 1;
+        *self
+            .skipped_by_action
+            .entry(sanitize_action_name(raw_action))
+            .or_insert(0) += 1;
+    }
     pub fn record_http_diff(
         &mut self,
         raw_action: &str,
@@ -477,6 +485,7 @@ impl TwinReplayAccumulator {
             sampled_subjects: self.sampled_subjects,
             events_replayed: self.events_replayed,
             events_skipped_unsupported: self.events_skipped_unsupported,
+            skipped_by_action: self.skipped_by_action.clone(),
             http_status_diffs: self
                 .http_diffs
                 .iter()
@@ -511,6 +520,7 @@ pub struct TwinReplayReport {
     pub sampled_subjects: u64,
     pub events_replayed: u64,
     pub events_skipped_unsupported: u64,
+    pub skipped_by_action: BTreeMap<&'static str, u64>,
     pub http_status_diffs: Vec<ReplayHttpDiffBucket>,
     pub db_table_diffs: Vec<ReplayDbDiffBucket>,
 }
@@ -837,8 +847,9 @@ mod tests {
         cbor.record_failure(CborFailureReason::InvalidSignature, true, false);
         cbor.record_failure(CborFailureReason::DecodeError, false, true);
 
-        // 3. Feed canary PII through Twin Replay HTTP & DB diff paths.
+        // 3. Feed canary PII through Twin Replay HTTP, skipped, & DB diff paths.
         let mut replay = TwinReplayAccumulator::default();
+        replay.record_skipped("did:plc:canarysecret123#CANARY_COMMENT_SECRET");
         replay.record_http_diff(
             "did:plc:canarysecret123#CANARY_COMMENT_SECRET",
             200,

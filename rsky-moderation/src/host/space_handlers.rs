@@ -107,7 +107,9 @@ mod pg {
             ModSubject::SpaceRecord { space, .. }
             | ModSubject::SpaceMember { space, .. }
             | ModSubject::Space(space) => Some(space.to_string()),
-            ModSubject::Account(_) | ModSubject::PublicRecord { .. } => None,
+            ModSubject::Account(_)
+            | ModSubject::PublicRecord { .. }
+            | ModSubject::ChatMessage { .. } => None,
         }
     }
 

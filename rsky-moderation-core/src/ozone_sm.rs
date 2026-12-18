@@ -333,6 +333,7 @@ pub struct EventTransition {
     pub expires_at: Option<String>,
     pub comment: Option<String>,
     pub duration_in_hours: Option<i32>,
+    pub acknowledge_account_subjects: bool,
 }
 
 pub fn add_hours_iso_ms(now_iso: &str, hours: i64) -> Result<String, ModError> {
@@ -506,6 +507,12 @@ pub fn compute_transition(
         });
     }
 
+    let acknowledge_account_subjects = matches!(kind, E::Takedown | E::Acknowledge)
+        && event
+            .get("acknowledgeAccountSubjects")
+            .and_then(Value::as_bool)
+            == Some(true);
+
     let mut transition = EventTransition {
         event_type: kind,
         next_status: SubjectStatusRecord::new_row(subject_did, record_path, record_cid, now_iso),
@@ -517,6 +524,7 @@ pub fn compute_transition(
         expires_at,
         comment,
         duration_in_hours,
+        acknowledge_account_subjects,
     };
     let next = &mut transition.next_status;
     if let Some(c) = current {

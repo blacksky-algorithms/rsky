@@ -297,6 +297,30 @@ impl QueryParams {
 }
 
 fn parse_subject_value(subject: &Value) -> Result<ModSubject, ModError> {
+    if subject.get("$type").and_then(Value::as_str) == Some("chat.bsky.convo.defs#messageRef")
+        || subject.get("messageId").is_some()
+    {
+        let did_raw = subject
+            .get("did")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ModError::InvalidRequest("messageRef missing did".to_owned()))?;
+        let message_id = subject
+            .get("messageId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ModError::InvalidRequest("messageRef missing messageId".to_owned()))?
+            .to_owned();
+        let convo_id = subject
+            .get("convoId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        return Ok(ModSubject::ChatMessage {
+            did: Did::parse(did_raw)?,
+            convo_id,
+            message_id,
+        });
+    }
     if let Some(uri) = subject.get("uri").and_then(Value::as_str) {
         let cid = subject
             .get("cid")
@@ -308,7 +332,7 @@ fn parse_subject_value(subject: &Value) -> Result<ModSubject, ModError> {
         return Ok(ModSubject::Account(Did::parse(did)?));
     }
     Err(ModError::InvalidRequest(
-        "subject must contain uri or did".to_owned(),
+        "subject must contain uri, messageId, or did".to_owned(),
     ))
 }
 

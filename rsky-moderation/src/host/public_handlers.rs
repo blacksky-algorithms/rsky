@@ -57,17 +57,12 @@ pub(crate) async fn do_create_report(
                     obj.insert("comment".to_owned(), Value::String(reason.clone()));
                 }
             }
-            let (subject_did, record_path, subject_uri, subject_cid, subject_type) =
-                split_public_subject(&cmd.subject)?;
+            let parts = split_public_subject(&cmd.subject)?;
             let commit = commit_public_event(
                 ozone,
                 PublicEventInput {
                     event: &event,
-                    subject_type: &subject_type,
-                    subject_did: &subject_did,
-                    record_path: &record_path,
-                    subject_uri: subject_uri.as_deref(),
-                    subject_cid: subject_cid.as_deref(),
+                    subject: &parts,
                     subject_blob_cids: &[],
                     created_by: &reported_by,
                     now_iso: &created_at,
@@ -113,8 +108,7 @@ pub(crate) async fn do_emit_event(
         #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone } => {
             let mut cmd = cmd;
-            let (subject_did, record_path, subject_uri, subject_cid, subject_type) =
-                split_public_subject(&cmd.subject)?;
+            let parts = split_public_subject(&cmd.subject)?;
             if ev_type == crate::daemons::MOD_EVENT_EMAIL {
                 let subject_line = cmd
                     .event
@@ -129,7 +123,7 @@ pub(crate) async fn do_emit_event(
                 if let Some(sender) = host.email_sender() {
                     crate::daemons::dispatch_mod_event_email(
                         sender,
-                        Some(&subject_did),
+                        Some(&parts.subject_did),
                         &mut cmd.event,
                     )
                     .await?;
@@ -139,11 +133,7 @@ pub(crate) async fn do_emit_event(
                 ozone,
                 PublicEventInput {
                     event: &cmd.event,
-                    subject_type: &subject_type,
-                    subject_did: &subject_did,
-                    record_path: &record_path,
-                    subject_uri: subject_uri.as_deref(),
-                    subject_cid: subject_cid.as_deref(),
+                    subject: &parts,
                     subject_blob_cids: &cmd.subject_blob_cids,
                     created_by: cmd.created_by.as_str(),
                     now_iso: &now_iso,
@@ -609,21 +599,23 @@ pub(crate) async fn do_get_record(
         }
         #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone } => {
-            let (did, record_path, uri, cid, _) = split_public_subject(&cmd.subject)?;
-            let status = ozone.get_subject_status(&did, &record_path, "").await?;
+            let parts = split_public_subject(&cmd.subject)?;
+            let status = ozone
+                .get_subject_status(&parts.subject_did, &parts.record_path, &parts.convo_id)
+                .await?;
             let mut mod_obj = Map::new();
             if let Some(st) = status.as_ref() {
                 mod_obj.insert("subjectStatus".to_owned(), format_status_view(st));
             }
             Ok(json!({
-                "uri": uri.unwrap_or_default(),
-                "cid": cid.or_else(|| status.as_ref().and_then(|s| s.record_cid.clone())).unwrap_or_default(),
+                "uri": parts.subject_uri.unwrap_or_default(),
+                "cid": parts.subject_cid.or_else(|| status.as_ref().and_then(|s| s.record_cid.clone())).unwrap_or_default(),
                 "value": {},
                 "blobCids": [],
                 "indexedAt": status.as_ref().map_or_else(|| host.clock().now_iso_ms(), |s| s.created_at.clone()),
                 "moderation": Value::Object(mod_obj),
                 "repo": {
-                    "did": did,
+                    "did": parts.subject_did,
                     "handle": "handle.invalid",
                     "relatedRecords": [],
                     "indexedAt": host.clock().now_iso_ms(),
@@ -646,22 +638,24 @@ pub(crate) async fn do_get_records(
         ModerationStorage::Postgres { ozone } => {
             let mut records = Vec::with_capacity(cmd.subjects.len());
             for subject in &cmd.subjects {
-                let (did, record_path, uri, cid, _) = split_public_subject(subject)?;
-                let status = ozone.get_subject_status(&did, &record_path, "").await?;
+                let parts = split_public_subject(subject)?;
+                let status = ozone
+                    .get_subject_status(&parts.subject_did, &parts.record_path, &parts.convo_id)
+                    .await?;
                 let mut mod_obj = Map::new();
                 if let Some(st) = status.as_ref() {
                     mod_obj.insert("subjectStatus".to_owned(), format_status_view(st));
                 }
                 records.push(json!({
                     "$type": "tools.ozone.moderation.defs#recordViewDetail",
-                    "uri": uri.unwrap_or_default(),
-                    "cid": cid.or_else(|| status.as_ref().and_then(|s| s.record_cid.clone())).unwrap_or_default(),
+                    "uri": parts.subject_uri.unwrap_or_default(),
+                    "cid": parts.subject_cid.or_else(|| status.as_ref().and_then(|s| s.record_cid.clone())).unwrap_or_default(),
                     "value": {},
                     "blobCids": [],
                     "indexedAt": status.as_ref().map_or_else(|| host.clock().now_iso_ms(), |s| s.created_at.clone()),
                     "moderation": Value::Object(mod_obj),
                     "repo": {
-                        "did": did,
+                        "did": parts.subject_did,
                         "handle": "handle.invalid",
                         "relatedRecords": [],
                         "indexedAt": host.clock().now_iso_ms(),
@@ -996,35 +990,66 @@ mod pg_bridge {
         compute_transition, RepoPushOp, ReviewState, SubjectStatusRecord,
     };
     use rsky_moderation_core::{ModError, ModSubject};
-    use serde_json::{json, Map, Value};
+    use serde_json::{Map, Value};
 
-    pub(super) type SplitPublicSubject = (String, String, Option<String>, Option<String>, String);
+    pub(super) struct PublicSubjectParts {
+        pub subject_type: String,
+        pub subject_did: String,
+        pub record_path: String,
+        pub convo_id: String,
+        pub subject_uri: Option<String>,
+        pub subject_cid: Option<String>,
+        pub subject_message_id: Option<String>,
+        pub subject_convo_id: Option<String>,
+    }
 
     pub(super) fn split_public_subject(
         subject: &ModSubject,
-    ) -> Result<SplitPublicSubject, ModError> {
+    ) -> Result<PublicSubjectParts, ModError> {
         match subject {
-            ModSubject::Account(did) => Ok((
-                did.to_string(),
-                String::new(),
-                None,
-                None,
-                "com.atproto.admin.defs#repoRef".to_owned(),
-            )),
+            ModSubject::Account(did) => Ok(PublicSubjectParts {
+                subject_type: "com.atproto.admin.defs#repoRef".to_owned(),
+                subject_did: did.to_string(),
+                record_path: String::new(),
+                convo_id: String::new(),
+                subject_uri: None,
+                subject_cid: None,
+                subject_message_id: None,
+                subject_convo_id: None,
+            }),
             ModSubject::PublicRecord { uri, cid } => {
                 let (did, collection, rkey) = uri.parts();
                 if collection.is_empty() || rkey.is_empty() {
                     return Err(ModError::InvalidRequest("missing record path".to_owned()));
                 }
-                Ok((
-                    did.to_owned(),
-                    format!("{collection}/{rkey}"),
-                    Some(uri.as_str().to_owned()),
-                    cid.clone(),
-                    "com.atproto.repo.strongRef".to_owned(),
-                ))
+                Ok(PublicSubjectParts {
+                    subject_type: "com.atproto.repo.strongRef".to_owned(),
+                    subject_did: did.to_owned(),
+                    record_path: format!("{collection}/{rkey}"),
+                    convo_id: String::new(),
+                    subject_uri: Some(uri.as_str().to_owned()),
+                    subject_cid: cid.clone(),
+                    subject_message_id: None,
+                    subject_convo_id: None,
+                })
             }
-            _ => Err(ModError::InvalidRequest(
+            ModSubject::ChatMessage {
+                did,
+                convo_id,
+                message_id,
+            } => Ok(PublicSubjectParts {
+                subject_type: "chat.bsky.convo.defs#messageRef".to_owned(),
+                subject_did: did.to_string(),
+                record_path: String::new(),
+                convo_id: convo_id.clone(),
+                subject_uri: None,
+                subject_cid: None,
+                subject_message_id: Some(message_id.clone()),
+                subject_convo_id: Some(convo_id.clone()),
+            }),
+            ModSubject::SpaceRecord { .. }
+            | ModSubject::SpaceMember { .. }
+            | ModSubject::Space(_) => Err(ModError::InvalidRequest(
                 "space subject cannot use public Ozone store".to_owned(),
             )),
         }
@@ -1118,7 +1143,7 @@ mod pg_bridge {
         SubjectStatusUpsert {
             did: rec.did.clone(),
             record_path: rec.record_path.clone(),
-            convo_id: String::new(),
+            convo_id: rec.convo_id.clone(),
             id: existing_id,
             now: now_iso.to_owned(),
             insert: fields.clone(),
@@ -1128,11 +1153,7 @@ mod pg_bridge {
 
     pub(super) struct PublicEventInput<'a> {
         pub event: &'a Value,
-        pub subject_type: &'a str,
-        pub subject_did: &'a str,
-        pub record_path: &'a str,
-        pub subject_uri: Option<&'a str>,
-        pub subject_cid: Option<&'a str>,
+        pub subject: &'a PublicSubjectParts,
         pub subject_blob_cids: &'a [String],
         pub created_by: &'a str,
         pub now_iso: &'a str,
@@ -1146,17 +1167,21 @@ mod pg_bridge {
     ) -> Result<EventCommit, ModError> {
         let PublicEventInput {
             event,
-            subject_type,
-            subject_did,
-            record_path,
-            subject_uri,
-            subject_cid,
+            subject,
             subject_blob_cids,
             created_by,
             now_iso,
             has_pds,
             has_appview,
         } = input;
+        let subject_type = subject.subject_type.as_str();
+        let subject_did = subject.subject_did.as_str();
+        let record_path = subject.record_path.as_str();
+        let convo_id = subject.convo_id.as_str();
+        let subject_uri = subject.subject_uri.as_deref();
+        let subject_cid = subject.subject_cid.as_deref();
+        let subject_message_id = subject.subject_message_id.as_deref();
+        let subject_convo_id = subject.subject_convo_id.as_deref();
         let action = event
             .get("$type")
             .and_then(Value::as_str)
@@ -1182,7 +1207,49 @@ mod pg_bridge {
         let negate_label_vals = join_str_array(event, "negateLabelVals");
         let added_tags = event.get("add").cloned();
         let removed_tags = event.get("remove").cloned();
-        let meta = extract_event_meta(event);
+        let mut meta = extract_event_meta(event);
+        if let Some(cid_str) = subject_convo_id.filter(|s| !s.is_empty()) {
+            let m = meta.get_or_insert_with(|| Value::Object(Map::new()));
+            if let Some(obj) = m.as_object_mut() {
+                obj.insert("convoId".to_owned(), Value::String(cid_str.to_owned()));
+            }
+        }
+        let supports_strikes = matches!(
+            action.as_str(),
+            "tools.ozone.moderation.defs#modEventTakedown"
+                | "tools.ozone.moderation.defs#modEventEmail"
+                | "tools.ozone.moderation.defs#modEventReverseTakedown"
+        );
+        let severity_level = if supports_strikes {
+            event
+                .get("severityLevel")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        };
+        let strike_count = if supports_strikes {
+            event
+                .get("strikeCount")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+        } else {
+            None
+        };
+        let strike_expires_at = if matches!(
+            action.as_str(),
+            "tools.ozone.moderation.defs#modEventTakedown"
+                | "tools.ozone.moderation.defs#modEventEmail"
+        ) {
+            event
+                .get("strikeExpiresAt")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        };
         let blob_json = if subject_blob_cids.is_empty() {
             None
         } else {
@@ -1201,8 +1268,8 @@ mod pg_bridge {
             subject_uri: subject_uri.map(ToOwned::to_owned),
             subject_cid: subject_cid.map(ToOwned::to_owned),
             subject_blob_cids: blob_json,
-            subject_message_id: None,
-            subject_convo_id: None,
+            subject_message_id: subject_message_id.map(ToOwned::to_owned),
+            subject_convo_id: subject_convo_id.map(ToOwned::to_owned),
             comment,
             meta,
             created_at: now_iso.to_owned(),
@@ -1216,9 +1283,9 @@ mod pg_bridge {
             legacy_ref_id: None,
             mod_tool: None,
             external_id: None,
-            severity_level: None,
-            strike_count: None,
-            strike_expires_at: None,
+            severity_level,
+            strike_count,
+            strike_expires_at,
         };
 
         let mut event_clone = event.clone();
@@ -1230,7 +1297,9 @@ mod pg_bridge {
         }
         let did_owned = subject_did.to_owned();
         let path_owned = record_path.to_owned();
+        let convo_owned = convo_id.to_owned();
         let uri_owned = subject_uri.map(ToOwned::to_owned);
+        let msg_id_owned = subject_message_id.map(ToOwned::to_owned);
         let cid_owned = subject_cid.map(ToOwned::to_owned);
         let blob_cids_owned: Vec<String> = subject_blob_cids.to_vec();
         let actor_owned = created_by.to_owned();
@@ -1249,6 +1318,9 @@ mod pg_bridge {
                     &actor_owned,
                     &now_owned,
                 )?;
+                if !convo_owned.is_empty() {
+                    transition.next_status.convo_id = convo_owned.clone();
+                }
                 if !transition.auto_added_tags.is_empty() {
                     let tags = transition.next_status.tags.get_or_insert_with(Vec::new);
                     for t in &transition.auto_added_tags {
@@ -1279,8 +1351,9 @@ mod pg_bridge {
                 };
                 let mut repo_push = Vec::new();
                 let mut reset_repo_push_did = None;
-                // Account-only repo_push_event: NEVER enqueue account takedown for record subjects!
-                if uri_owned.is_none() {
+                let is_account_subject = uri_owned.is_none() && msg_id_owned.is_none();
+                // Account-only repo_push_event: NEVER enqueue account takedown for record/message subjects!
+                if is_account_subject {
                     if let Some(op) = transition.repo_push_op {
                         match op {
                             RepoPushOp::Takedown {
@@ -1341,6 +1414,8 @@ mod pg_bridge {
                     negate_active_takedown_labels,
                     repo_push,
                     reset_repo_push_did,
+                    acknowledge_account_subjects: is_account_subject
+                        && transition.acknowledge_account_subjects,
                 })
             })
             .await
@@ -1390,192 +1465,295 @@ mod pg_bridge {
         }
     }
 
-    pub(super) fn format_event_view(row: &ModEventRow) -> Value {
-        let mut ev = Map::new();
-        ev.insert("$type".to_owned(), Value::String(row.action.clone()));
-        if let Some(c) = &row.comment {
-            ev.insert("comment".to_owned(), Value::String(c.clone()));
+    fn meta_str(meta: Option<&Value>, key: &str) -> Option<String> {
+        meta.and_then(|m| m.get(key))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    }
+
+    fn meta_bool(meta: Option<&Value>, key: &str) -> Option<bool> {
+        meta.and_then(|m| m.get(key)).and_then(Value::as_bool)
+    }
+
+    fn meta_csv(meta: Option<&Value>, key: &str) -> Option<Vec<String>> {
+        let raw = meta.and_then(|m| m.get(key)).and_then(Value::as_str)?;
+        if raw.is_empty() {
+            return None;
         }
-        if let Some(d) = row.duration_in_hours {
-            ev.insert("durationInHours".to_owned(), json!(d));
-        }
-        if let Some(s) = &row.create_label_vals {
-            let vals: Vec<Value> = s
-                .split_whitespace()
-                .map(|v| Value::String(v.to_owned()))
-                .collect();
-            ev.insert("createLabelVals".to_owned(), Value::Array(vals));
-        } else if row.action == "tools.ozone.moderation.defs#modEventLabel" {
-            ev.insert("createLabelVals".to_owned(), Value::Array(Vec::new()));
-        }
-        if let Some(s) = &row.negate_label_vals {
-            let vals: Vec<Value> = s
-                .split_whitespace()
-                .map(|v| Value::String(v.to_owned()))
-                .collect();
-            ev.insert("negateLabelVals".to_owned(), Value::Array(vals));
-        } else if row.action == "tools.ozone.moderation.defs#modEventLabel" {
-            ev.insert("negateLabelVals".to_owned(), Value::Array(Vec::new()));
-        }
-        if let Some(rt) = row.meta.as_ref().and_then(|m| m.get("reportType")) {
-            ev.insert("reportType".to_owned(), rt.clone());
-        }
-        if row.action == "tools.ozone.moderation.defs#modEventReport" {
-            let muted = row
-                .meta
-                .as_ref()
-                .and_then(|m| m.get("isReporterMuted"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            ev.insert("isReporterMuted".to_owned(), Value::Bool(muted));
-        }
-        if row.action == "tools.ozone.moderation.defs#modEventEmail" {
-            if let Some(sl) = row.meta.as_ref().and_then(|m| m.get("subjectLine")) {
-                ev.insert("subjectLine".to_owned(), sl.clone());
-            }
-            if let Some(c) = row.meta.as_ref().and_then(|m| m.get("content")) {
-                ev.insert("content".to_owned(), c.clone());
-            }
-            let delivered = row
-                .meta
-                .as_ref()
-                .and_then(|m| m.get("isDelivered"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            ev.insert("isDelivered".to_owned(), Value::Bool(delivered));
-        }
-        if let Some(sticky) = row.meta.as_ref().and_then(|m| m.get("sticky")) {
-            ev.insert("sticky".to_owned(), sticky.clone());
-        }
-        if row.action == "tools.ozone.moderation.defs#modEventTag" {
-            ev.insert(
-                "add".to_owned(),
-                row.added_tags
-                    .clone()
-                    .unwrap_or_else(|| Value::Array(Vec::new())),
-            );
-            ev.insert(
-                "remove".to_owned(),
-                row.removed_tags
-                    .clone()
-                    .unwrap_or_else(|| Value::Array(Vec::new())),
-            );
-        }
-        let subject = if let Some(uri) = &row.subject_uri {
-            let mut s = Map::new();
-            s.insert(
-                "$type".to_owned(),
-                Value::String("com.atproto.repo.strongRef".to_owned()),
-            );
-            s.insert("uri".to_owned(), Value::String(uri.clone()));
-            if let Some(cid) = &row.subject_cid {
-                s.insert("cid".to_owned(), Value::String(cid.clone()));
-            }
-            Value::Object(s)
-        } else {
-            json!({
-                "$type": "com.atproto.admin.defs#repoRef",
-                "did": row.subject_did,
+        Some(raw.split(',').map(ToOwned::to_owned).collect())
+    }
+
+    fn split_ws(raw: Option<&str>) -> Option<Vec<String>> {
+        let s = raw.filter(|v| !v.is_empty())?;
+        let vals: Vec<String> = s.split_whitespace().map(ToOwned::to_owned).collect();
+        (!vals.is_empty()).then_some(vals)
+    }
+
+    fn json_str_vec(val: Option<&Value>) -> Vec<String> {
+        val.and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
             })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn format_event_view(row: &ModEventRow) -> Value {
+        use rsky_moderation_core::views::{ModEventDetail, ModEventView, ModSubjectView};
+
+        let meta = row.meta.as_ref();
+        let comment = row.comment.clone();
+        let ack_acct =
+            (meta_bool(meta, "acknowledgeAccountSubjects") == Some(true)).then_some(true);
+        let detail = match row.action.as_str() {
+            "tools.ozone.moderation.defs#modEventTakedown" => ModEventDetail::Takedown {
+                comment,
+                duration_in_hours: row.duration_in_hours,
+                acknowledge_account_subjects: ack_acct,
+                policies: meta_csv(meta, "policies"),
+                target_services: meta_csv(meta, "targetServices"),
+                severity_level: row.severity_level.clone(),
+                strike_count: row.strike_count,
+                strike_expires_at: row.strike_expires_at.clone(),
+                create_label_vals: split_ws(row.create_label_vals.as_deref()),
+                negate_label_vals: split_ws(row.negate_label_vals.as_deref()),
+            },
+            "tools.ozone.moderation.defs#modEventReverseTakedown" => {
+                ModEventDetail::ReverseTakedown {
+                    comment,
+                    policies: meta_csv(meta, "policies"),
+                    severity_level: row.severity_level.clone(),
+                    strike_count: row.strike_count,
+                }
+            }
+            "tools.ozone.moderation.defs#modEventAcknowledge" => ModEventDetail::Acknowledge {
+                comment,
+                acknowledge_account_subjects: ack_acct,
+                create_label_vals: split_ws(row.create_label_vals.as_deref()),
+                negate_label_vals: split_ws(row.negate_label_vals.as_deref()),
+            },
+            "tools.ozone.moderation.defs#modEventEscalate" => ModEventDetail::Escalate {
+                comment,
+                create_label_vals: split_ws(row.create_label_vals.as_deref()),
+                negate_label_vals: split_ws(row.negate_label_vals.as_deref()),
+            },
+            "tools.ozone.moderation.defs#modEventComment" => ModEventDetail::Comment {
+                comment,
+                sticky: (meta_bool(meta, "sticky") == Some(true)).then_some(true),
+            },
+            "tools.ozone.moderation.defs#modEventLabel" => ModEventDetail::Label {
+                comment,
+                duration_in_hours: row.duration_in_hours,
+                create_label_vals: split_ws(row.create_label_vals.as_deref()).unwrap_or_default(),
+                negate_label_vals: split_ws(row.negate_label_vals.as_deref()).unwrap_or_default(),
+            },
+            "tools.ozone.moderation.defs#modEventReport" => ModEventDetail::Report {
+                comment,
+                is_reporter_muted: meta_bool(meta, "isReporterMuted").unwrap_or(false),
+                report_type: meta_str(meta, "reportType"),
+            },
+            "tools.ozone.moderation.defs#modEventMute" => ModEventDetail::Mute {
+                comment,
+                duration_in_hours: row.duration_in_hours,
+            },
+            "tools.ozone.moderation.defs#modEventUnmute" => ModEventDetail::Unmute { comment },
+            "tools.ozone.moderation.defs#modEventMuteReporter" => ModEventDetail::MuteReporter {
+                comment,
+                duration_in_hours: row.duration_in_hours,
+            },
+            "tools.ozone.moderation.defs#modEventUnmuteReporter" => {
+                ModEventDetail::UnmuteReporter { comment }
+            }
+            "tools.ozone.moderation.defs#modEventEmail" => ModEventDetail::Email {
+                comment,
+                subject_line: meta_str(meta, "subjectLine"),
+                content: meta_str(meta, "content"),
+                is_delivered: meta_bool(meta, "isDelivered"),
+                policies: meta_csv(meta, "policies"),
+                severity_level: row.severity_level.clone(),
+                strike_count: row.strike_count,
+                strike_expires_at: row.strike_expires_at.clone(),
+            },
+            "tools.ozone.moderation.defs#modEventResolveAppeal" => {
+                ModEventDetail::ResolveAppeal { comment }
+            }
+            "tools.ozone.moderation.defs#modEventDivert" => ModEventDetail::Divert { comment },
+            "tools.ozone.moderation.defs#modEventTag" => ModEventDetail::Tag {
+                comment,
+                add: json_str_vec(row.added_tags.as_ref()),
+                remove: json_str_vec(row.removed_tags.as_ref()),
+            },
+            "tools.ozone.moderation.defs#modEventPriorityScore" => ModEventDetail::PriorityScore {
+                comment,
+                score: meta
+                    .and_then(|m| m.get("priorityScore"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            },
+            "tools.ozone.moderation.defs#accountEvent" => ModEventDetail::Account {
+                comment,
+                active: meta_bool(meta, "active").unwrap_or(false),
+                timestamp: meta_str(meta, "timestamp"),
+                status: meta_str(meta, "status"),
+            },
+            "tools.ozone.moderation.defs#identityEvent" => ModEventDetail::Identity {
+                comment,
+                timestamp: meta_str(meta, "timestamp"),
+                handle: meta_str(meta, "handle"),
+                pds_host: meta_str(meta, "pdsHost"),
+                tombstone: meta_bool(meta, "tombstone").unwrap_or(false),
+            },
+            "tools.ozone.moderation.defs#recordEvent" => ModEventDetail::Record {
+                comment,
+                op: meta_str(meta, "op"),
+                cid: meta_str(meta, "cid"),
+                timestamp: meta_str(meta, "timestamp"),
+            },
+            "tools.ozone.moderation.defs#ageAssuranceEvent" => ModEventDetail::AgeAssurance {
+                comment,
+                status: meta_str(meta, "status"),
+                access: meta_str(meta, "access"),
+                created_at: meta_str(meta, "createdAt"),
+                attempt_id: meta_str(meta, "attemptId"),
+                init_ip: meta_str(meta, "initIp"),
+                init_ua: meta_str(meta, "initUa"),
+                complete_ip: meta_str(meta, "completeIp"),
+                complete_ua: meta_str(meta, "completeUa"),
+            },
+            "tools.ozone.moderation.defs#ageAssuranceOverrideEvent" => {
+                ModEventDetail::AgeAssuranceOverride {
+                    comment,
+                    status: meta_str(meta, "status"),
+                    access: meta_str(meta, "access"),
+                }
+            }
+            "tools.ozone.moderation.defs#ageAssurancePurgeEvent" => {
+                ModEventDetail::AgeAssurancePurge { comment }
+            }
+            "tools.ozone.moderation.defs#revokeAccountCredentialsEvent" => {
+                ModEventDetail::RevokeAccountCredentials { comment }
+            }
+            "tools.ozone.moderation.defs#scheduleTakedownEvent" => {
+                ModEventDetail::ScheduleTakedown {
+                    comment,
+                    execute_at: meta_str(meta, "executeAt"),
+                    execute_after: meta_str(meta, "executeAfter"),
+                    execute_until: meta_str(meta, "executeUntil"),
+                }
+            }
+            "tools.ozone.moderation.defs#cancelScheduledTakedownEvent" => {
+                ModEventDetail::CancelScheduledTakedown { comment }
+            }
+            _ => ModEventDetail::Comment {
+                comment,
+                sticky: None,
+            },
         };
-        let blob_cids = row
-            .subject_blob_cids
-            .clone()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        json!({
-            "id": row.id,
-            "event": Value::Object(ev),
-            "subject": subject,
-            "subjectBlobCids": blob_cids,
-            "createdBy": row.created_by,
-            "createdAt": row.created_at,
-        })
+
+        let subject = if row.subject_type == "com.atproto.repo.strongRef" {
+            if let Some(uri) = &row.subject_uri {
+                ModSubjectView::StrongRef {
+                    uri: uri.clone(),
+                    cid: row.subject_cid.clone(),
+                }
+            } else {
+                ModSubjectView::RepoRef {
+                    did: row.subject_did.clone(),
+                }
+            }
+        } else if row.subject_type == "chat.bsky.convo.defs#messageRef" {
+            if let Some(message_id) = &row.subject_message_id {
+                let convo_id = meta_str(meta, "convoId")
+                    .or_else(|| row.subject_convo_id.clone())
+                    .unwrap_or_default();
+                ModSubjectView::MessageRef {
+                    did: row.subject_did.clone(),
+                    convo_id,
+                    message_id: message_id.clone(),
+                }
+            } else {
+                ModSubjectView::RepoRef {
+                    did: row.subject_did.clone(),
+                }
+            }
+        } else if row.subject_type == "chat.bsky.convo.defs#convoRef" {
+            if let Some(convo_id) = &row.subject_convo_id {
+                ModSubjectView::ConvoRef {
+                    did: row.subject_did.clone(),
+                    convo_id: convo_id.clone(),
+                }
+            } else {
+                ModSubjectView::RepoRef {
+                    did: row.subject_did.clone(),
+                }
+            }
+        } else {
+            ModSubjectView::RepoRef {
+                did: row.subject_did.clone(),
+            }
+        };
+
+        let view = ModEventView {
+            id: row.id,
+            event: detail,
+            subject,
+            subject_blob_cids: json_str_vec(row.subject_blob_cids.as_ref()),
+            created_by: row.created_by.clone(),
+            created_at: row.created_at.clone(),
+        };
+        serde_json::to_value(view).unwrap_or(Value::Null)
     }
 
     pub(super) fn format_status_view(row: &SubjectStatusRow) -> Value {
-        let subject = if row.record_path.is_empty() {
-            json!({
-                "$type": "com.atproto.admin.defs#repoRef",
-                "did": row.did,
-            })
-        } else {
-            let mut s = Map::new();
-            s.insert(
-                "$type".to_owned(),
-                Value::String("com.atproto.repo.strongRef".to_owned()),
-            );
-            s.insert(
-                "uri".to_owned(),
-                Value::String(format!("at://{}/{}", row.did, row.record_path)),
-            );
-            if let Some(cid) = &row.record_cid {
-                s.insert("cid".to_owned(), Value::String(cid.clone()));
+        use rsky_moderation_core::views::{ModSubjectView, SubjectStatusView};
+
+        let subject = if !row.record_path.is_empty() {
+            ModSubjectView::StrongRef {
+                uri: format!("at://{}/{}", row.did, row.record_path),
+                cid: row.record_cid.clone(),
             }
-            Value::Object(s)
+        } else if !row.convo_id.is_empty() {
+            ModSubjectView::ConvoRef {
+                did: row.did.clone(),
+                convo_id: row.convo_id.clone(),
+            }
+        } else {
+            ModSubjectView::RepoRef {
+                did: row.did.clone(),
+            }
         };
-        let mut obj = Map::new();
-        obj.insert("id".to_owned(), json!(row.id));
-        obj.insert("subject".to_owned(), subject);
-        obj.insert(
-            "subjectBlobCids".to_owned(),
-            row.blob_cids
-                .clone()
-                .unwrap_or_else(|| Value::Array(Vec::new())),
-        );
-        obj.insert(
-            "reviewState".to_owned(),
-            Value::String(row.review_state.clone()),
-        );
-        obj.insert("takendown".to_owned(), Value::Bool(row.takendown));
-        obj.insert(
-            "createdAt".to_owned(),
-            Value::String(row.created_at.clone()),
-        );
-        obj.insert(
-            "updatedAt".to_owned(),
-            Value::String(row.updated_at.clone()),
-        );
-        obj.insert("priorityScore".to_owned(), json!(row.priority_score));
-        if let Some(v) = &row.comment {
-            obj.insert("comment".to_owned(), Value::String(v.clone()));
-        }
-        if let Some(v) = &row.mute_until {
-            obj.insert("muteUntil".to_owned(), Value::String(v.clone()));
-        }
-        if let Some(v) = &row.mute_reporting_until {
-            obj.insert("muteReportingUntil".to_owned(), Value::String(v.clone()));
-        }
-        if let Some(v) = &row.last_reviewed_at {
-            obj.insert("lastReviewedAt".to_owned(), Value::String(v.clone()));
-        }
-        if let Some(v) = &row.last_reviewed_by {
-            obj.insert("lastReviewedBy".to_owned(), Value::String(v.clone()));
-        }
-        if let Some(v) = &row.last_reported_at {
-            obj.insert("lastReportedAt".to_owned(), Value::String(v.clone()));
-        }
-        if let Some(v) = &row.last_appealed_at {
-            obj.insert("lastAppealedAt".to_owned(), Value::String(v.clone()));
-        }
-        if let Some(v) = &row.suspend_until {
-            obj.insert("suspendUntil".to_owned(), Value::String(v.clone()));
-        }
-        if let Some(v) = row.appealed {
-            obj.insert("appealed".to_owned(), Value::Bool(v));
-        }
-        if let Some(v) = &row.tags {
-            obj.insert("tags".to_owned(), v.clone());
-        }
-        if !row.age_assurance_state.is_empty() {
-            obj.insert(
-                "ageAssuranceState".to_owned(),
-                Value::String(row.age_assurance_state.clone()),
-            );
-        }
-        if let Some(v) = &row.age_assurance_updated_by {
-            obj.insert("ageAssuranceUpdatedBy".to_owned(), Value::String(v.clone()));
-        }
-        Value::Object(obj)
+        let tags: Option<Vec<String>> = row.tags.as_ref().and_then(Value::as_array).map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        });
+        let view = SubjectStatusView {
+            id: row.id,
+            subject,
+            subject_blob_cids: json_str_vec(row.blob_cids.as_ref()),
+            review_state: row.review_state.clone(),
+            takendown: row.takendown,
+            created_at: row.created_at.clone(),
+            updated_at: row.updated_at.clone(),
+            priority_score: row.priority_score,
+            comment: row.comment.clone(),
+            mute_until: row.mute_until.clone(),
+            mute_reporting_until: row.mute_reporting_until.clone(),
+            last_reviewed_at: row.last_reviewed_at.clone(),
+            last_reviewed_by: row.last_reviewed_by.clone(),
+            last_reported_at: row.last_reported_at.clone(),
+            last_appealed_at: row.last_appealed_at.clone(),
+            suspend_until: row.suspend_until.clone(),
+            appealed: row.appealed,
+            tags,
+            age_assurance_state: (!row.age_assurance_state.is_empty())
+                .then(|| row.age_assurance_state.clone()),
+            age_assurance_updated_by: row.age_assurance_updated_by.clone(),
+        };
+        serde_json::to_value(view).unwrap_or(Value::Null)
     }
 
     fn str_opt(v: &Value, k: &str) -> Option<String> {

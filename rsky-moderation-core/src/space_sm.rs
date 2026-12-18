@@ -186,7 +186,9 @@ fn subject_parts(subject: &ModSubject) -> Result<SubjectParts, ModError> {
             label_uri: space.to_string(),
             member_did: None,
         }),
-        ModSubject::Account(_) | ModSubject::PublicRecord { .. } => Err(ModError::InvalidRequest(
+        ModSubject::Account(_)
+        | ModSubject::PublicRecord { .. }
+        | ModSubject::ChatMessage { .. } => Err(ModError::InvalidRequest(
             "space moderation requires a space subject".to_owned(),
         )),
     }
