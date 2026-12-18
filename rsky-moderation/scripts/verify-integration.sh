@@ -42,8 +42,12 @@ fi
 echo "=== [verify-integration] loading schema/rsky_mod/0001_init.sql ==="
 docker exec -i "$CONTAINER_NAME" psql -U postgres -d ozone_test -v ON_ERROR_STOP=1 < rsky-moderation/schema/rsky_mod/0001_init.sql >/dev/null
 
+echo "=== [verify-integration] building rsky-space-host and rsky-pds for real space wire E2E ==="
+rustup run 1.86 cargo build -p rsky-space-host -p rsky-pds
+
 echo "=== [verify-integration] running Postgres integration & PREPARE tests ==="
 rustup run 1.86 cargo test -p rsky-moderation --features cli --lib pg_tests -- --ignored --nocapture
 rustup run 1.86 cargo test -p rsky-moderation --features cli --test f3_spaces_isolation -- --ignored --skip red_ --nocapture
+rustup run 1.86 cargo test -p rsky-moderation --features cli --test f7_space_wire_e2e -- --ignored --nocapture
 
 echo "=== [verify-integration] PASS ==="

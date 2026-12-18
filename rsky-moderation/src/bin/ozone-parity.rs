@@ -4,7 +4,7 @@ use futures::StreamExt;
 use rsky_common::stream::{decode_frame, DecodedFrame};
 use rsky_identity::safe_fetch::{NetworkPolicy, SafeClient};
 use rsky_moderation::clock::{Clock, SystemClock};
-use rsky_moderation::phase3_report::{
+use rsky_moderation::parity_report::{
     compare_json_redacted, CborFailureReason, CborSweepAccumulator, CheckStatus,
     CutoverRehearsalReport, MismatchKind, RedactedReport, SweepAccumulator, TwinReplayAccumulator,
     ValueShape,
@@ -34,7 +34,7 @@ const PINNED_OZONE_IMAGE: &str =
     "ghcr.io/bluesky-social/ozone@sha256:4d88c2f12c0e48125411d1647c30a19a4211f89ee0e44f102cabb990829b3fc4";
 const POSTGRES_IMAGE: &str = "postgres:16";
 const CADDY_IMAGE: &str = "caddy:2";
-const TEST_ADMIN_PASS: &str = "phase3-ephemeral-admin-pass";
+const TEST_ADMIN_PASS: &str = "parity-ephemeral-admin-pass";
 const TEST_SIGNING_KEY_HEX: &str =
     "1111111111111111111111111111111111111111111111111111111111111111";
 const DEFAULT_LABELER_DID: &str = "did:plc:d2mkddsbmnrgr3domzg5qexf";
@@ -89,7 +89,7 @@ fn parse_args() -> Result<CliArgs, BoxErr> {
                 let mut err = std::io::stderr();
                 let _ = writeln!(
                     err,
-                    "Usage: phase3-parity --dump <pg_custom.dump> [--replay-max-subjects 500] [--skip-cutover] [--rsky-ozone-bin <path>]"
+                    "Usage: ozone-parity --dump <pg_custom.dump> [--replay-max-subjects 500] [--skip-cutover] [--rsky-ozone-bin <path>]"
                 );
                 std::process::exit(0);
             }
@@ -269,8 +269,8 @@ impl EphemeralEnv {
     fn start(debug_unsafe: bool) -> Result<Self, BoxErr> {
         let clock = SystemClock;
         let suffix = format!("{}-{}", std::process::id(), clock.now_unix_secs());
-        let network = format!("rsky-p3-net-{suffix}");
-        let pg_container = format!("rsky-p3-pg-{suffix}");
+        let network = format!("rsky-parity-net-{suffix}");
+        let pg_container = format!("rsky-parity-pg-{suffix}");
         let pg_port = free_local_port()?;
 
         let mut env = Self {
@@ -490,7 +490,7 @@ impl EphemeralEnv {
         labeler_did: &str,
         upstream_port: u16,
     ) -> Result<(String, String, u16), BoxErr> {
-        let name = format!("rsky-p3-ts-{tag}-{}", self.suffix);
+        let name = format!("rsky-parity-ts-{tag}-{}", self.suffix);
         let port = free_local_port()?;
         let pg_docker_url = self.pg_docker_url(db_name);
         let upstream_docker_url = format!("http://host.docker.internal:{upstream_port}");
@@ -614,7 +614,7 @@ impl EphemeralEnv {
     }
 
     fn start_caddy(&mut self) -> Result<(String, u16, u16), BoxErr> {
-        let name = format!("rsky-p3-caddy-{}", self.suffix);
+        let name = format!("rsky-parity-caddy-{}", self.suffix);
         let proxy_port = free_local_port()?;
         let admin_port = free_local_port()?;
         run_docker(&[
@@ -734,7 +734,7 @@ async fn configure_caddy_upstream(
         "apps": {
             "http": {
                 "servers": {
-                    "phase3": {
+                    "parity": {
                         "listen": [":8080"],
                         "routes": [{
                             "handle": [{
@@ -838,7 +838,7 @@ async fn run_check_3a_sweep(
 
 fn progress_tick(msg: &str) {
     let mut err = std::io::stderr();
-    let _ = writeln!(err, "[phase3] {msg}");
+    let _ = writeln!(err, "[ozone-parity] {msg}");
 }
 
 async fn sweep_paginated_endpoint(
@@ -1931,12 +1931,12 @@ async fn run_check_3d_cutover(
         &json!({
             "event": {
                 "$type": "tools.ozone.moderation.defs#modEventLabel",
-                "createLabelVals": ["phase3-cutover-canary"],
+                "createLabelVals": ["parity-cutover-canary"],
                 "negateLabelVals": []
             },
             "subject": {
                 "$type": "com.atproto.admin.defs#repoRef",
-                "did": "did:plc:phase3cutover000000000001"
+                "did": "did:plc:paritycutover000000000001"
             },
             "createdBy": labeler_did
         }),
@@ -1970,11 +1970,11 @@ async fn run_check_3d_cutover(
     let space = SpaceRef {
         space_did: labeler_did.to_owned(),
         space_type: "app.bsky.feed.post".to_owned(),
-        skey: "phase3cutover".to_owned(),
+        skey: "paritycutover".to_owned(),
     };
     let space_subject = ModSubject::SpaceRecord {
         space,
-        author: Did::parse("did:plc:phase3cutover000000000001")?,
+        author: Did::parse("did:plc:paritycutover000000000001")?,
         collection: Nsid::parse("app.bsky.feed.post")?,
         rkey: RecordKey::parse("3k2yihcrp6f2c")?,
         cid: None,
@@ -1987,7 +1987,7 @@ async fn run_check_3d_cutover(
             cur,
             &labeler_owned,
             &subj_clone,
-            &json!({ "$type": EVT_COMMENT, "comment": "phase3 cutover check" }),
+            &json!({ "$type": EVT_COMMENT, "comment": "parity cutover check" }),
             &labeler_owned,
             &now_iso,
         )
@@ -2024,7 +2024,7 @@ async fn run_check_3d_cutover(
             },
             "subject": {
                 "$type": "com.atproto.admin.defs#repoRef",
-                "did": "did:plc:phase3cutover000000000001"
+                "did": "did:plc:paritycutover000000000001"
             },
             "createdBy": labeler_did
         }),

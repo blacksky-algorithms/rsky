@@ -64,8 +64,8 @@ ON CONFLICT (tenant_did, space_uri, subject_key, val) DO UPDATE SET
 
 pub const SQL_INSERT_SPACE_OUTBOX: &str = r#"
 INSERT INTO rsky_mod.space_label_outbox
-    (tenant_did, space_uri, subject_key, val, rkey, op, payload_json, status)
-VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending')
+    (tenant_did, space_uri, subject_key, val, rkey, op, payload_json, status, next_attempt_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8)
 "#;
 
 pub const SQL_UPSERT_SPACE_BAN: &str = r#"
@@ -668,6 +668,9 @@ pub async fn apply_space_plan(
         )
         .await
         .map_err(pg_err)?;
+        let next_attempt_at = chrono::DateTime::parse_from_rfc3339(&ev.created_at)
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .map_err(|e| ModError::Internal(format!("invalid event created_at timestamp: {e}")))?;
         tx.execute(
             SQL_INSERT_SPACE_OUTBOX,
             &[
@@ -678,6 +681,7 @@ pub async fn apply_space_plan(
                 &item.rkey,
                 &item.op,
                 &item.payload_json,
+                &next_attempt_at,
             ],
         )
         .await

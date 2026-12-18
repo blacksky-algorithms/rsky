@@ -712,7 +712,7 @@ async fn oracle_f5_safelink_inbox_communication_and_mailer_parity() {
             "pattern": "domain",
             "action": "block",
             "reason": "spam",
-            "comment": "phase2 parity",
+            "comment": "twin db parity",
             "createdBy": LABELER_DID
         })),
     )

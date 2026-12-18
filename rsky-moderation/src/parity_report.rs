@@ -593,7 +593,7 @@ impl RedactedReport {
         let _ = fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                "=== Phase 3 Blind-Box Redacted Report (overall={}) ===\n",
+                "=== Ozone Parity Blind-Box Redacted Report (overall={}) ===\n",
                 if self.overall_pass { "PASS" } else { "FAIL" }
             ),
         );
@@ -777,7 +777,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn phase3_redactor_never_leaks_pii_canaries() {
+    fn parity_redactor_never_leaks_pii_canaries() {
         let canaries = [
             "did:plc:canarysecret123",
             "at://did:plc:canarysecret123/app.bsky.feed.post/xyz",

@@ -40,6 +40,10 @@ if grep -rniE '(acorn|blacksky|openfga|\bbff\b)' rsky-moderation-core rsky-moder
   echo "ERROR: internal/downstream identifier found in open-source rsky-moderation* crate!"
   exit 1
 fi
+if grep -rniE --exclude='verify-fast.sh' '(phase[-_ ]?[0-9]|rsky-p3|\bp3[-_])' rsky-moderation-core rsky-moderation; then
+  echo "ERROR: internal plan phase identifier found in open-source rsky-moderation* crate!"
+  exit 1
+fi
 PROTO_HITS="$(
   while IFS= read -r -d '' f; do
     awk '

@@ -17,7 +17,7 @@ postgres = [
 ]
 http = ["dep:axum", "dep:tower", "dep:tower-http", "dep:url"]
 cli = ["postgres", "http", "dep:tracing-subscriber"]
-phase3 = [
+parity-harness = [
     "cli",
     "dep:futures",
     "dep:reqwest",
@@ -32,9 +32,9 @@ path = "src/bin/rsky-ozone.rs"
 required-features = ["cli"]
 
 [[bin]]
-name = "phase3-parity"
-path = "src/bin/phase3-parity.rs"
-required-features = ["phase3"]
+name = "ozone-parity"
+path = "src/bin/ozone-parity.rs"
+required-features = ["parity-harness"]
 
 [dependencies]
 anyhow = "1"
