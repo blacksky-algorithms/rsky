@@ -1393,4 +1393,118 @@ async fn oracle_f5_twin_db_mutation_diff() {
         let rsky_cnt: i64 = rsky_c.query_one(&q, &[]).await.expect("rsky cnt").get(0);
         assert_eq!(rsky_cnt, ts_cnt, "{table} row count mismatch");
     }
+
+    // 8. Server-side isReporterMuted parity on emitEvent(modEventReport):
+    //    (a) Client-supplied isReporterMuted=true for an UNMUTED reporter is ignored by both TS & rsky
+    //        and opens reviewOpen status.
+    //    (b) DB-muted reporter_did sets isReporterMuted=true on both TS & rsky and does NOT open reviewOpen.
+    let spoofed_subj = "did:plc:twinunmutedsubj0000000001";
+    let spoofed_body = json!({
+        "event": {
+            "$type": "tools.ozone.moderation.defs#modEventReport",
+            "reportType": "com.atproto.moderation.defs#reasonSpam",
+            "isReporterMuted": true,
+            "comment": "spoofed muted flag from unmuted reporter"
+        },
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": spoofed_subj },
+        "createdBy": LABELER_DID
+    });
+    let ts_spoof: Value = client
+        .post(format!(
+            "{}/xrpc/tools.ozone.moderation.emitEvent",
+            harness.ozone_url
+        ))
+        .header("authorization", &auth)
+        .json(&spoofed_body)
+        .send()
+        .await
+        .expect("ts spoof emit")
+        .json()
+        .await
+        .expect("ts spoof json");
+    let (st, rsky_spoof) = send_json(
+        &app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(spoofed_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ts_spoof["event"]["isReporterMuted"], json!(false));
+    assert_eq!(rsky_spoof["event"]["isReporterMuted"], json!(false));
+    let ts_spoof_state: String = ts_c
+        .query_one(
+            r#"SELECT "reviewState" FROM public.moderation_subject_status WHERE did = $1 AND "recordPath" = ''"#,
+            &[&spoofed_subj],
+        )
+        .await
+        .expect("ts spoof status")
+        .get(0);
+    let rsky_spoof_state: String = rsky_c
+        .query_one(
+            r#"SELECT "reviewState" FROM public.moderation_subject_status WHERE did = $1 AND "recordPath" = ''"#,
+            &[&spoofed_subj],
+        )
+        .await
+        .expect("rsky spoof status")
+        .get(0);
+    assert_eq!(ts_spoof_state, "tools.ozone.moderation.defs#reviewOpen");
+    assert_eq!(rsky_spoof_state, "tools.ozone.moderation.defs#reviewOpen");
+
+    let muted_subj = "did:plc:twinmutedsubj000000000001";
+    let muted_body = json!({
+        "event": {
+            "$type": "tools.ozone.moderation.defs#modEventReport",
+            "reportType": "com.atproto.moderation.defs#reasonSpam",
+            "comment": "report from DB-muted reporter"
+        },
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": muted_subj },
+        "createdBy": reporter_did
+    });
+    let ts_muted: Value = client
+        .post(format!(
+            "{}/xrpc/tools.ozone.moderation.emitEvent",
+            harness.ozone_url
+        ))
+        .header("authorization", &auth)
+        .json(&muted_body)
+        .send()
+        .await
+        .expect("ts muted emit")
+        .json()
+        .await
+        .expect("ts muted json");
+    let (st, rsky_muted) = send_json(
+        &app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(muted_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ts_muted["event"]["isReporterMuted"], json!(true));
+    assert_eq!(rsky_muted["event"]["isReporterMuted"], json!(true));
+    let ts_muted_state: Option<String> = ts_c
+        .query_opt(
+            r#"SELECT "reviewState" FROM public.moderation_subject_status WHERE did = $1 AND "recordPath" = ''"#,
+            &[&muted_subj],
+        )
+        .await
+        .expect("ts muted status")
+        .map(|r| r.get(0));
+    let rsky_muted_state: Option<String> = rsky_c
+        .query_opt(
+            r#"SELECT "reviewState" FROM public.moderation_subject_status WHERE did = $1 AND "recordPath" = ''"#,
+            &[&muted_subj],
+        )
+        .await
+        .expect("rsky muted status")
+        .map(|r| r.get(0));
+    assert_ne!(
+        ts_muted_state.as_deref(),
+        Some("tools.ozone.moderation.defs#reviewOpen")
+    );
+    assert_eq!(rsky_muted_state, None);
 }

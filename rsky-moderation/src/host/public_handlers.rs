@@ -42,15 +42,9 @@ pub(crate) async fn do_create_report(
         }
         #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone } => {
-            let reporter_status = ozone.get_repo_status(&reported_by).await?;
-            let is_reporter_muted = reporter_status
-                .as_ref()
-                .and_then(|s| s.mute_reporting_until.as_deref())
-                .is_some_and(|until| until > created_at.as_str());
             let mut event = json!({
                 "$type": "tools.ozone.moderation.defs#modEventReport",
                 "reportType": cmd.reason_type,
-                "isReporterMuted": is_reporter_muted,
             });
             if let Some(reason) = &cmd.reason {
                 if let Some(obj) = event.as_object_mut() {
@@ -1261,6 +1255,42 @@ mod pg_bridge {
             ))
         };
 
+        let mut event_clone = event.clone();
+        if let Some(obj) = event_clone.as_object_mut() {
+            obj.remove("isReporterMuted");
+            obj.remove("isSubjectMuted");
+        }
+        let mut meta = meta;
+        if action == "tools.ozone.moderation.defs#modEventReport" {
+            let is_reporter_muted = ozone
+                .get_repo_status(created_by)
+                .await?
+                .as_ref()
+                .and_then(|s| s.mute_reporting_until.as_deref())
+                .is_some_and(|until| until > now_iso);
+            let is_subject_muted = ozone
+                .get_repo_status(subject_did)
+                .await?
+                .as_ref()
+                .and_then(|s| s.mute_until.as_deref())
+                .is_some_and(|until| until > now_iso);
+            if is_reporter_muted {
+                if let Some(obj) = event_clone.as_object_mut() {
+                    obj.insert("isReporterMuted".to_owned(), Value::Bool(true));
+                }
+                let m = meta.get_or_insert_with(|| Value::Object(Map::new()));
+                if let Some(obj) = m.as_object_mut() {
+                    obj.insert("isReporterMuted".to_owned(), Value::Bool(true));
+                }
+            }
+            if is_subject_muted {
+                let m = meta.get_or_insert_with(|| Value::Object(Map::new()));
+                if let Some(obj) = m.as_object_mut() {
+                    obj.insert("isSubjectMuted".to_owned(), Value::Bool(true));
+                }
+            }
+        }
+
         let new_event = NewModEvent {
             action: action.clone(),
             subject_type: subject_type.to_owned(),
@@ -1288,13 +1318,6 @@ mod pg_bridge {
             strike_expires_at,
         };
 
-        let mut event_clone = event.clone();
-        // Strip client-supplied isReporterMuted on non-report events; reports set it server-side.
-        if action != "tools.ozone.moderation.defs#modEventReport" {
-            if let Some(obj) = event_clone.as_object_mut() {
-                obj.remove("isReporterMuted");
-            }
-        }
         let did_owned = subject_did.to_owned();
         let path_owned = record_path.to_owned();
         let convo_owned = convo_id.to_owned();
@@ -1478,7 +1501,6 @@ mod pg_bridge {
         for key in [
             "reportType",
             "acknowledgeAccountSubjects",
-            "isReporterMuted",
             "sticky",
             "priorityScore",
             "status",
