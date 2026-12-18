@@ -1,20 +1,1007 @@
-use crate::config::DaemonConfig;
+use crate::clock::Clock;
+use async_trait::async_trait;
+use rsky_identity::safe_fetch::{FetchError, SafeClient};
 use rsky_moderation_core::ModError;
+use rsky_oauth::service_jwt::{create_service_jwt, ServiceJwtError, ServiceJwtPayload};
+use serde_json::{json, Value};
+use std::fmt;
+use std::sync::Arc;
 
-pub struct DaemonRunner {
-    config: DaemonConfig,
+pub const LEADER_LOCK_EVENT_PUSHER: i64 = 7_239_501;
+pub const LEADER_LOCK_EVENT_REVERSER: i64 = 7_239_502;
+pub const LEADER_LOCK_STRIKE_EXPIRY: i64 = 7_239_503;
+pub const LEADER_LOCK_MV_REFRESHER: i64 = 7_239_504;
+pub const LEADER_LOCK_QUEUE_ROUTER: i64 = 7_239_505;
+
+pub const LXM_UPDATE_SUBJECT_STATUS: &str = "com.atproto.admin.updateSubjectStatus";
+pub const LXM_SEND_EMAIL: &str = "com.atproto.admin.sendEmail";
+pub const MOD_EVENT_EMAIL: &str = "tools.ozone.moderation.defs#modEventEmail";
+const SERVICE_JWT_TTL_SECS: i64 = 60;
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+#[async_trait]
+pub trait PdsPushClient: Send + Sync {
+    /// `Err(ModError::Unavailable)` means "rate limited, retry later without counting an attempt".
+    async fn update_subject_status(
+        &self,
+        did: &str,
+        takedown_ref: Option<&str>,
+    ) -> Result<(), ModError>;
 }
 
-impl DaemonRunner {
-    pub fn new(config: DaemonConfig) -> Self {
-        Self { config }
+#[async_trait]
+pub trait EmailSender: Send + Sync {
+    async fn send_email(
+        &self,
+        recipient_did: &str,
+        subject: &str,
+        content: &str,
+    ) -> Result<(), ModError>;
+}
+
+pub fn update_subject_status_body(did: &str, takedown_ref: Option<&str>) -> Value {
+    let mut takedown = serde_json::Map::new();
+    takedown.insert("applied".to_owned(), Value::Bool(takedown_ref.is_some()));
+    if let Some(r) = takedown_ref {
+        takedown.insert("ref".to_owned(), Value::String(r.to_owned()));
+    }
+    json!({
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did },
+        "takedown": Value::Object(takedown),
+    })
+}
+
+pub fn send_email_body(
+    recipient_did: &str,
+    subject: &str,
+    content: &str,
+    sender_did: &str,
+) -> Value {
+    json!({
+        "subject": subject,
+        "content": content,
+        "recipientDid": recipient_did,
+        "senderDid": sender_did,
+    })
+}
+
+/// Maps an `updateSubjectStatus` response the way upstream's event pusher does: an account the
+/// service no longer has counts as delivered, and 429 defers without spending an attempt.
+pub fn classify_push_response(status: u16, body: &Value) -> Result<(), ModError> {
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    let error = body
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let message = body
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if status == 400
+        && (error == "NotFound"
+            || (error == "InvalidRequest" && message == "Could not find account"))
+    {
+        return Ok(());
+    }
+    if status == 429 {
+        return Err(ModError::Unavailable("rate limited".to_owned()));
+    }
+    Err(ModError::Internal(format!(
+        "subject status push failed with {status}: {error} {message}"
+    )))
+}
+
+/// Sends a `modEventEmail` before the event's transaction and records the outcome on the event,
+/// so a delivery failure is logged rather than failing the whole event.
+pub async fn dispatch_mod_event_email(
+    sender: &dyn EmailSender,
+    subject_did: Option<&str>,
+    event: &mut Value,
+) -> Result<(), ModError> {
+    if event.get("$type").and_then(Value::as_str) != Some(MOD_EVENT_EMAIL) {
+        return Ok(());
+    }
+    let Some(content) = event
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        return Ok(());
+    };
+    let did = subject_did.ok_or_else(|| {
+        ModError::InvalidRequest("Email can only be sent to a repo subject".to_owned())
+    })?;
+    let subject_line = event
+        .get("subjectLine")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let delivered = match sender.send_email(did, &subject_line, &content).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to send mod event email");
+            false
+        }
+    };
+    if let Some(obj) = event.as_object_mut() {
+        obj.insert("isDelivered".to_owned(), Value::Bool(delivered));
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub struct XrpcServiceTarget {
+    pub url: String,
+    pub did: String,
+}
+
+#[derive(Clone)]
+struct ServiceCaller {
+    client: SafeClient,
+    target: XrpcServiceTarget,
+    issuer_did: String,
+    signing_key_hex: String,
+    clock: Arc<dyn Clock>,
+}
+
+impl fmt::Debug for ServiceCaller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServiceCaller")
+            .field("url", &self.target.url)
+            .field("did", &self.target.did)
+            .field("issuer_did", &self.issuer_did)
+            .field("signing_key_hex", &"[REDACTED]")
+            .finish()
+    }
+}
+
+fn fetch_err(e: FetchError) -> ModError {
+    ModError::Internal(format!("service request failed: {e}"))
+}
+
+impl ServiceCaller {
+    fn service_jwt(&self, lxm: &str) -> Result<String, ModError> {
+        let key = rsky_common::sign::secret_key_from_hex(&self.signing_key_hex)
+            .map_err(|_| ModError::Internal("invalid labeler signing key".to_owned()))?;
+        let now = self.clock.now_unix_secs();
+        let payload = ServiceJwtPayload {
+            iss: self.issuer_did.clone(),
+            aud: self.target.did.clone(),
+            exp: now + SERVICE_JWT_TTL_SECS,
+            iat: Some(now),
+            lxm: Some(lxm.to_owned()),
+            jti: None,
+        };
+        create_service_jwt(&payload, "ES256K", |bytes| {
+            rsky_common::sign::sign_sha256_bytes(bytes, &key)
+                .map(|s| s.to_vec())
+                .map_err(|_| ServiceJwtError::BadJwt)
+        })
+        .map_err(|e| ModError::Internal(format!("service jwt signing failed: {e}")))
     }
 
-    pub fn config(&self) -> &DaemonConfig {
-        &self.config
+    async fn post(&self, lxm: &str, body: &Value) -> Result<(u16, Value), ModError> {
+        let url = format!("{}/xrpc/{lxm}", self.target.url.trim_end_matches('/'));
+        let url = self.client.checked(&url).map_err(fetch_err)?;
+        let bytes = serde_json::to_vec(body).map_err(|e| ModError::Internal(e.to_string()))?;
+        let req = self
+            .client
+            .transport()
+            .post(url)
+            .header(
+                "authorization",
+                format!("Bearer {}", self.service_jwt(lxm)?),
+            )
+            .header("content-type", "application/json")
+            .body(bytes)
+            .build()
+            .map_err(|e| fetch_err(FetchError::from(e)))?;
+        let resp = self.client.send(req).await.map_err(fetch_err)?;
+        let (status, raw) = SafeClient::read_bounded(resp, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(fetch_err)?;
+        let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+        Ok((status.as_u16(), parsed))
+    }
+}
+
+/// Pushes takedown state to a PDS or AppView with a labeler-signed service JWT.
+#[derive(Debug, Clone)]
+pub struct SafePdsPushClient {
+    caller: ServiceCaller,
+}
+
+impl SafePdsPushClient {
+    pub fn new(
+        client: SafeClient,
+        target: XrpcServiceTarget,
+        issuer_did: String,
+        signing_key_hex: String,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            caller: ServiceCaller {
+                client,
+                target,
+                issuer_did,
+                signing_key_hex,
+                clock,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl PdsPushClient for SafePdsPushClient {
+    async fn update_subject_status(
+        &self,
+        did: &str,
+        takedown_ref: Option<&str>,
+    ) -> Result<(), ModError> {
+        let (status, body) = self
+            .caller
+            .post(
+                LXM_UPDATE_SUBJECT_STATUS,
+                &update_subject_status_body(did, takedown_ref),
+            )
+            .await?;
+        classify_push_response(status, &body)
+    }
+}
+
+/// Delivers moderator email through a configured PDS's `com.atproto.admin.sendEmail`.
+#[derive(Debug, Clone)]
+pub struct PdsEmailSender {
+    caller: ServiceCaller,
+}
+
+impl PdsEmailSender {
+    pub fn new(
+        client: SafeClient,
+        target: XrpcServiceTarget,
+        issuer_did: String,
+        signing_key_hex: String,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            caller: ServiceCaller {
+                client,
+                target,
+                issuer_did,
+                signing_key_hex,
+                clock,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl EmailSender for PdsEmailSender {
+    async fn send_email(
+        &self,
+        recipient_did: &str,
+        subject: &str,
+        content: &str,
+    ) -> Result<(), ModError> {
+        let body = send_email_body(recipient_did, subject, content, &self.caller.issuer_did);
+        let (status, resp) = self.caller.post(LXM_SEND_EMAIL, &body).await?;
+        if !(200..300).contains(&status) {
+            return Err(ModError::Unavailable(format!(
+                "sendEmail failed with {status}"
+            )));
+        }
+        if resp.get("sent").and_then(Value::as_bool) != Some(true) {
+            return Err(ModError::InvalidRequest(
+                "Email was accepted but not sent".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonRun<T> {
+    Skipped,
+    Ran(T),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PushReport {
+    pub confirmed: usize,
+    pub failed: usize,
+    pub deferred: usize,
+}
+
+#[cfg(feature = "postgres")]
+pub use runner::DaemonRunner;
+
+#[cfg(feature = "postgres")]
+mod runner {
+    use super::{DaemonRun, PdsPushClient, PushReport};
+    use super::{
+        LEADER_LOCK_EVENT_PUSHER, LEADER_LOCK_EVENT_REVERSER, LEADER_LOCK_MV_REFRESHER,
+        LEADER_LOCK_QUEUE_ROUTER, LEADER_LOCK_STRIKE_EXPIRY,
+    };
+    use crate::config::DaemonConfig;
+    use crate::host::OzoneHost;
+    use crate::store::ozone_pg::daemons as sql;
+    use crate::store::ozone_pg::{pg_err, OzonePgStore};
+    use crate::store::ModerationStorage;
+    use rsky_moderation_core::command::EmitEventCmd;
+    use rsky_moderation_core::{Did, ModError, ModSubject, VerifiedCaller};
+    use serde_json::{json, Value};
+    use std::future::Future;
+    use std::sync::Arc;
+
+    const RETRY_INTERVAL_SECS: i64 = 30;
+    const REVERSAL_BATCH: i64 = 500;
+    const QUEUE_ROUTER_BATCH: i64 = 100;
+    const REVERSAL_COMMENT: &str = "[SCHEDULED_REVERSAL] Reverting action as originally scheduled";
+    const TAG_REVERSAL_COMMENT: &str =
+        "[SCHEDULED_REVERSAL] Reverting temporary tags as originally scheduled";
+
+    pub struct DaemonRunner {
+        config: DaemonConfig,
+        host: Arc<OzoneHost>,
+        ozone: Arc<OzonePgStore>,
+        pds: Option<Arc<dyn PdsPushClient>>,
+        appview: Option<Arc<dyn PdsPushClient>>,
     }
 
-    pub async fn run_once(&self) -> Result<(), ModError> {
-        Err(ModError::NotImplemented("DaemonRunner::run_once"))
+    impl DaemonRunner {
+        pub fn new(config: DaemonConfig, host: Arc<OzoneHost>) -> Result<Self, ModError> {
+            let ozone = match host.storage() {
+                ModerationStorage::Postgres { ozone, .. } => ozone.clone(),
+                ModerationStorage::InMemoryStub => {
+                    return Err(ModError::Unavailable(
+                        "daemons require postgres storage".to_owned(),
+                    ))
+                }
+            };
+            Ok(Self {
+                config,
+                host,
+                ozone,
+                pds: None,
+                appview: None,
+            })
+        }
+
+        pub fn with_pds_push(mut self, client: Arc<dyn PdsPushClient>) -> Self {
+            self.pds = Some(client);
+            self
+        }
+
+        pub fn with_appview_push(mut self, client: Arc<dyn PdsPushClient>) -> Self {
+            self.appview = Some(client);
+            self
+        }
+
+        pub fn config(&self) -> &DaemonConfig {
+            &self.config
+        }
+
+        async fn as_leader<T, F>(&self, lock_key: i64, work: F) -> Result<DaemonRun<T>, ModError>
+        where
+            F: Future<Output = Result<T, ModError>>,
+        {
+            let guard = self.ozone.client().await?;
+            if !sql::try_acquire_leader_lock(&**guard, lock_key).await? {
+                return Ok(DaemonRun::Skipped);
+            }
+            let result = work.await;
+            if !matches!(sql::release_leader_lock(&**guard, lock_key).await, Ok(true)) {
+                // Closing the session is the only guaranteed way to drop a session-level lock.
+                drop(deadpool_postgres::Object::take(guard));
+            }
+            result.map(DaemonRun::Ran)
+        }
+
+        pub async fn run_once(&self) -> Result<(), ModError> {
+            self.run_event_pusher_once().await?;
+            self.run_event_reverser_once().await?;
+            self.run_strike_expiry_once().await?;
+            self.run_queue_router_once().await?;
+            self.run_mv_refresher_once().await?;
+            Ok(())
+        }
+
+        pub async fn run_event_pusher_once(&self) -> Result<DaemonRun<PushReport>, ModError> {
+            self.as_leader(LEADER_LOCK_EVENT_PUSHER, self.push_repo_events())
+                .await
+        }
+
+        pub async fn run_event_reverser_once(&self) -> Result<DaemonRun<usize>, ModError> {
+            self.as_leader(LEADER_LOCK_EVENT_REVERSER, self.reverse_due_actions())
+                .await
+        }
+
+        pub async fn run_strike_expiry_once(&self) -> Result<DaemonRun<u64>, ModError> {
+            self.as_leader(LEADER_LOCK_STRIKE_EXPIRY, async {
+                let now = self.host.clock().now_iso_ms();
+                let mut client = self.ozone.client().await?;
+                let tx = client.transaction().await.map_err(pg_err)?;
+                let n = sql::expire_strikes(&*tx, &now).await?;
+                tx.commit().await.map_err(pg_err)?;
+                Ok(n)
+            })
+            .await
+        }
+
+        pub async fn run_mv_refresher_once(&self) -> Result<DaemonRun<usize>, ModError> {
+            self.as_leader(LEADER_LOCK_MV_REFRESHER, async {
+                let client = self.ozone.client().await?;
+                sql::refresh_stats_materialized_views(&**client).await
+            })
+            .await
+        }
+
+        pub async fn run_queue_router_once(&self) -> Result<DaemonRun<u64>, ModError> {
+            self.as_leader(LEADER_LOCK_QUEUE_ROUTER, async {
+                let now = self.host.clock().now_iso_ms();
+                let mut client = self.ozone.client().await?;
+                let tx = client.transaction().await.map_err(pg_err)?;
+                let n = sql::advance_queue_router_cursor(&*tx, &now, QUEUE_ROUTER_BATCH).await?;
+                tx.commit().await.map_err(pg_err)?;
+                Ok(n)
+            })
+            .await
+        }
+
+        async fn push_repo_events(&self) -> Result<PushReport, ModError> {
+            let mut report = PushReport::default();
+            let retry_before =
+                self.host.clock().now() - chrono::Duration::seconds(RETRY_INTERVAL_SECS);
+            let mut client = self.ozone.client().await?;
+            let mut after = 0;
+            loop {
+                let tx = client.transaction().await.map_err(pg_err)?;
+                let Some(evt) = sql::claim_pending_repo_push_events(&*tx, after, retry_before, 1)
+                    .await?
+                    .into_iter()
+                    .next()
+                else {
+                    break;
+                };
+                after = evt.id;
+                let target = match evt.event_type.as_str() {
+                    "pds_takedown" => self.pds.as_ref(),
+                    "appview_takedown" => self.appview.as_ref(),
+                    _ => None,
+                };
+                let Some(target) = target else {
+                    continue;
+                };
+                match target
+                    .update_subject_status(&evt.subject_did, evt.takedown_ref.as_deref())
+                    .await
+                {
+                    Ok(()) => {
+                        sql::mark_repo_push_confirmed(&*tx, evt.id, self.host.clock().now())
+                            .await?;
+                        report.confirmed += 1;
+                    }
+                    Err(ModError::Unavailable(_)) => {
+                        report.deferred += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(id = evt.id, error = %e, "failed to push out event");
+                        sql::mark_repo_push_failed(&*tx, evt.id, self.host.clock().now()).await?;
+                        report.failed += 1;
+                    }
+                }
+                tx.commit().await.map_err(pg_err)?;
+            }
+            Ok(report)
+        }
+
+        fn subject_for(subject: &sql::ExpiredSubject) -> Result<(ModSubject, Value), ModError> {
+            if subject.record_path.is_empty() {
+                let did = Did::parse(subject.did.clone())?;
+                let raw = json!({"$type": "com.atproto.admin.defs#repoRef", "did": subject.did});
+                return Ok((ModSubject::Account(did), raw));
+            }
+            let uri = format!("at://{}/{}", subject.did, subject.record_path);
+            let cid = subject.record_cid.clone().unwrap_or_default();
+            let raw = json!({"$type": "com.atproto.repo.strongRef", "uri": uri, "cid": cid});
+            Ok((ModSubject::parse_record_uri(&uri, Some(cid))?, raw))
+        }
+
+        async fn emit_reversal(
+            &self,
+            subject: &sql::ExpiredSubject,
+            created_by: Option<&str>,
+            event: Value,
+        ) -> Result<(), ModError> {
+            let (subject, raw_subject) = Self::subject_for(subject)?;
+            let created_by = created_by
+                .and_then(|d| Did::parse(d.to_owned()).ok())
+                .unwrap_or_else(|| self.host.tenant().labeler_did.clone());
+            self.host
+                .emit_event(
+                    &VerifiedCaller::LegacyBasicAdmin,
+                    EmitEventCmd {
+                        event,
+                        subject,
+                        raw_subject,
+                        created_by,
+                        subject_blob_cids: Vec::new(),
+                    },
+                )
+                .await
+                .map(|_| ())
+        }
+
+        async fn reverse_due_actions(&self) -> Result<usize, ModError> {
+            let now = self.host.clock().now_iso_ms();
+            let (suspensions, mutes, tags) = {
+                let client = self.ozone.client().await?;
+                (
+                    sql::find_expired_suspensions(&**client, &now, REVERSAL_BATCH).await?,
+                    sql::find_expired_mutes(&**client, &now, REVERSAL_BATCH).await?,
+                    sql::find_expired_tags(&**client, &now, REVERSAL_BATCH).await?,
+                )
+            };
+            let mut reverted = 0;
+            let mut record = |r: Result<(), ModError>, what: &str, did: &str| match r {
+                Ok(()) => reverted += 1,
+                Err(e) => tracing::error!(%did, error = %e, "scheduled {what} reversal failed"),
+            };
+            for s in &suspensions {
+                let event = json!({
+                    "$type": "tools.ozone.moderation.defs#modEventReverseTakedown",
+                    "comment": REVERSAL_COMMENT,
+                });
+                let r = self
+                    .emit_reversal(s, s.last_reviewed_by.as_deref(), event)
+                    .await;
+                record(r, "suspension", &s.did);
+            }
+            for m in &mutes {
+                let event = json!({
+                    "$type": "tools.ozone.moderation.defs#modEventUnmute",
+                    "comment": REVERSAL_COMMENT,
+                });
+                let r = self
+                    .emit_reversal(m, m.last_reviewed_by.as_deref(), event)
+                    .await;
+                record(r, "mute", &m.did);
+            }
+            for g in &tags {
+                let r = async {
+                    if !g.tags_to_remove.is_empty() {
+                        let subject = sql::ExpiredSubject {
+                            did: g.did.clone(),
+                            record_path: g.record_path.clone(),
+                            record_cid: None,
+                            last_reviewed_by: None,
+                        };
+                        let event = json!({
+                            "$type": "tools.ozone.moderation.defs#modEventTag",
+                            "add": [],
+                            "remove": g.tags_to_remove,
+                            "comment": TAG_REVERSAL_COMMENT,
+                        });
+                        self.emit_reversal(&subject, Some(&g.created_by), event)
+                            .await?;
+                    }
+                    let client = self.ozone.client().await?;
+                    sql::delete_expiring_tags(&**client, &g.ids)
+                        .await
+                        .map(|_| ())
+                }
+                .await;
+                record(r, "tag", &g.did);
+            }
+            Ok(reverted)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    #[test]
+    fn push_body_matches_update_subject_status_input() {
+        assert_eq!(
+            update_subject_status_body("did:plc:a", Some("BSKY-TAKEDOWN-1")),
+            json!({
+                "subject": {"$type": "com.atproto.admin.defs#repoRef", "did": "did:plc:a"},
+                "takedown": {"applied": true, "ref": "BSKY-TAKEDOWN-1"},
+            })
+        );
+        assert_eq!(
+            update_subject_status_body("did:plc:a", None)["takedown"],
+            json!({"applied": false})
+        );
+    }
+
+    #[test]
+    fn push_response_classification_matches_upstream() {
+        assert!(classify_push_response(200, &Value::Null).is_ok());
+        assert!(classify_push_response(400, &json!({"error": "NotFound"})).is_ok());
+        assert!(classify_push_response(
+            400,
+            &json!({"error": "InvalidRequest", "message": "Could not find account"})
+        )
+        .is_ok());
+        assert!(matches!(
+            classify_push_response(400, &json!({"error": "InvalidRequest", "message": "x"})),
+            Err(ModError::Internal(_))
+        ));
+        assert!(matches!(
+            classify_push_response(429, &Value::Null),
+            Err(ModError::Unavailable(_))
+        ));
+        assert!(matches!(
+            classify_push_response(500, &Value::Null),
+            Err(ModError::Internal(_))
+        ));
+    }
+
+    #[derive(Default)]
+    struct RecordingMailer {
+        calls: Mutex<Vec<Value>>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl EmailSender for RecordingMailer {
+        async fn send_email(
+            &self,
+            recipient_did: &str,
+            subject: &str,
+            content: &str,
+        ) -> Result<(), ModError> {
+            if let Ok(mut c) = self.calls.lock() {
+                c.push(send_email_body(
+                    recipient_did,
+                    subject,
+                    content,
+                    "did:plc:labeler",
+                ));
+            }
+            if self.fail {
+                Err(ModError::Unavailable("down".to_owned()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mailer_sends_exactly_one_request_per_email_event() -> Result<(), ModError> {
+        let mailer = RecordingMailer::default();
+        let mut event = json!({"$type": MOD_EVENT_EMAIL, "subjectLine": "Hi", "content": "Body"});
+        dispatch_mod_event_email(&mailer, Some("did:plc:a"), &mut event).await?;
+        let calls = mailer.calls.lock().map(|c| c.clone()).unwrap_or_default();
+        assert_eq!(
+            calls,
+            vec![
+                json!({"subject": "Hi", "content": "Body", "recipientDid": "did:plc:a", "senderDid": "did:plc:labeler"})
+            ]
+        );
+        assert_eq!(event["isDelivered"], json!(true));
+
+        let mut takedown = json!({"$type": "tools.ozone.moderation.defs#modEventTakedown"});
+        dispatch_mod_event_email(&mailer, Some("did:plc:a"), &mut takedown).await?;
+        let mut empty = json!({"$type": MOD_EVENT_EMAIL, "subjectLine": "Hi", "content": ""});
+        dispatch_mod_event_email(&mailer, Some("did:plc:a"), &mut empty).await?;
+        assert_eq!(mailer.calls.lock().map(|c| c.len()).unwrap_or_default(), 1);
+        assert!(takedown.get("isDelivered").is_none());
+
+        assert!(matches!(
+            dispatch_mod_event_email(&mailer, None, &mut event).await,
+            Err(ModError::InvalidRequest(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mailer_failure_marks_event_undelivered() -> Result<(), ModError> {
+        let mailer = RecordingMailer {
+            fail: true,
+            ..Default::default()
+        };
+        let mut event = json!({"$type": MOD_EVENT_EMAIL, "subjectLine": "Hi", "content": "Body"});
+        dispatch_mod_event_email(&mailer, Some("did:plc:a"), &mut event).await?;
+        assert_eq!(event["isDelivered"], json!(false));
+        Ok(())
+    }
+
+    pub(super) struct ScriptedPush {
+        pub(super) did: String,
+        pub(super) script: Mutex<Vec<Result<(), ModError>>>,
+        pub(super) calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl PdsPushClient for ScriptedPush {
+        async fn update_subject_status(
+            &self,
+            did: &str,
+            _takedown_ref: Option<&str>,
+        ) -> Result<(), ModError> {
+            if did != self.did {
+                return Err(ModError::Unavailable("not this test's subject".to_owned()));
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.script
+                .lock()
+                .map_err(|_| ModError::Internal("poisoned".to_owned()))?
+                .pop()
+                .unwrap_or(Ok(()))
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    mod pg_tests {
+        use super::super::*;
+        use super::ScriptedPush;
+        use crate::authz::ozone_member::OzoneMemberAuthorizer;
+        use crate::clock::FakeClock;
+        use crate::config::{DaemonConfig, PeerModPolicy, ServiceTokens, TenantConfig};
+        use crate::host::OzoneHost;
+        use crate::store::ozone_pg::daemons as sql;
+        use crate::store::ozone_pg::{LabelSigner, OzonePgStore};
+        use crate::store::space_pg::PgSpaceModStore;
+        use crate::store::ModerationStorage;
+        use chrono::{DateTime, Utc};
+        use deadpool_postgres::{Config, Pool, Runtime};
+        use rsky_moderation_core::command::EmitEventCmd;
+        use rsky_moderation_core::{Did, ModSubject, VerifiedCaller};
+        use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use tokio_postgres::NoTls;
+
+        type TestResult = Result<(), Box<dyn std::error::Error>>;
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        const LABELER: &str = "did:plc:daemonlabeler";
+        const SIGNING_KEY_HEX: &str =
+            "2222222222222222222222222222222222222222222222222222222222222222";
+
+        fn uniq(prefix: &str) -> String {
+            let n = SEQ.fetch_add(1, Ordering::SeqCst);
+            format!("did:plc:{prefix}{n:0>4}x{}", std::process::id())
+        }
+
+        fn t0() -> Result<DateTime<Utc>, Box<dyn std::error::Error>> {
+            Ok(DateTime::parse_from_rfc3339("2001-01-01T00:00:00Z")?.with_timezone(&Utc))
+        }
+
+        fn pool() -> Result<Pool, Box<dyn std::error::Error>> {
+            let mut cfg = Config::new();
+            cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
+            Ok(cfg.create_pool(Some(Runtime::Tokio1), NoTls)?)
+        }
+
+        async fn host(
+            pool: &Pool,
+            clock: Arc<FakeClock>,
+        ) -> Result<Arc<OzoneHost>, Box<dyn std::error::Error>> {
+            let raw = OzonePgStore::new(pool.clone());
+            let signing_key_id = raw.ensure_signing_key("did:key:daemon-test-signer").await?;
+            let ozone = Arc::new(raw.with_label_signer(LabelSigner {
+                src: LABELER.to_owned(),
+                signing_key_hex: SIGNING_KEY_HEX.to_owned(),
+                signing_key_id,
+            }));
+            let tenant = TenantConfig {
+                labeler_did: Did::parse(LABELER)?,
+                public_url: "http://127.0.0.1:0".to_owned(),
+                appview_url: None,
+                appview_did: None,
+                pds_url: None,
+                pds_did: None,
+                signing_key_hex: None,
+                service_tokens: ServiceTokens::default(),
+                peer_mod_policy: PeerModPolicy::default(),
+                daemons: DaemonConfig::default(),
+            };
+            Ok(Arc::new(OzoneHost::new(
+                tenant,
+                Arc::new(OzoneMemberAuthorizer::with_store(ozone.clone())),
+                clock,
+                ModerationStorage::Postgres {
+                    ozone,
+                    spaces: Arc::new(PgSpaceModStore::new(pool.clone())),
+                },
+            )))
+        }
+
+        #[tokio::test]
+        #[ignore = "requires-postgres"]
+        async fn pg_leader_lock_excludes_second_session() -> TestResult {
+            let pool = pool()?;
+            let runner = DaemonRunner::new(
+                DaemonConfig::default(),
+                host(&pool, Arc::new(FakeClock::new(t0()?))).await?,
+            )?;
+            let a = pool.get().await?;
+            let b = pool.get().await?;
+            assert!(sql::try_acquire_leader_lock(&**a, LEADER_LOCK_QUEUE_ROUTER).await?);
+            assert!(!sql::try_acquire_leader_lock(&**b, LEADER_LOCK_QUEUE_ROUTER).await?);
+            assert_eq!(runner.run_queue_router_once().await?, DaemonRun::Skipped);
+            assert!(sql::release_leader_lock(&**a, LEADER_LOCK_QUEUE_ROUTER).await?);
+            assert!(matches!(
+                runner.run_queue_router_once().await?,
+                DaemonRun::Ran(_)
+            ));
+            assert!(sql::try_acquire_leader_lock(&**b, LEADER_LOCK_QUEUE_ROUTER).await?);
+            assert!(sql::release_leader_lock(&**b, LEADER_LOCK_QUEUE_ROUTER).await?);
+            Ok(())
+        }
+
+        #[tokio::test]
+        #[ignore = "requires-postgres"]
+        async fn pg_event_pusher_retries_500_then_delivers_once() -> TestResult {
+            let pool = pool()?;
+            let clock = Arc::new(FakeClock::new(t0()?));
+            let did = uniq("push");
+            let push = Arc::new(ScriptedPush {
+                did: did.clone(),
+                script: Mutex::new(vec![Ok(()), Err(ModError::Internal("500".to_owned()))]),
+                calls: AtomicUsize::new(0),
+            });
+            let runner = Arc::new(
+                DaemonRunner::new(DaemonConfig::default(), host(&pool, clock.clone()).await?)?
+                    .with_pds_push(push.clone()),
+            );
+            let client = pool.get().await?;
+            client
+                .execute(
+                    r#"INSERT INTO public.repo_push_event ("eventType", "subjectDid", "takedownRef") VALUES ('pds_takedown', $1, 'ref-1')"#,
+                    &[&did],
+                )
+                .await?;
+            let (c, d) = (&client, &did);
+            let state = || async move {
+                let row = c
+                    .query_one(
+                        r#"SELECT attempts, "confirmedAt" IS NOT NULL AS confirmed FROM public.repo_push_event WHERE "subjectDid" = $1"#,
+                        &[d],
+                    )
+                    .await?;
+                Ok::<_, tokio_postgres::Error>((row.get::<_, i32>(0), row.get::<_, bool>(1)))
+            };
+
+            runner.run_event_pusher_once().await?;
+            assert_eq!(state().await?, (1, false));
+            clock.advance(chrono::Duration::seconds(10));
+            runner.run_event_pusher_once().await?;
+            assert_eq!(
+                push.calls.load(Ordering::SeqCst),
+                1,
+                "backoff window must hold"
+            );
+
+            clock.advance(chrono::Duration::seconds(31));
+            let (r1, r2) = tokio::join!(
+                runner.run_event_pusher_once(),
+                runner.run_event_pusher_once()
+            );
+            r1?;
+            r2?;
+            assert_eq!(state().await?, (1, true));
+            runner.run_event_pusher_once().await?;
+            assert_eq!(
+                push.calls.load(Ordering::SeqCst),
+                2,
+                "delivered exactly once"
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        #[ignore = "requires-postgres"]
+        async fn pg_event_reverser_lifts_expired_suspension_and_mute() -> TestResult {
+            let pool = pool()?;
+            let clock = Arc::new(FakeClock::new(t0()?));
+            let h = host(&pool, clock.clone()).await?;
+            let runner = DaemonRunner::new(DaemonConfig::default(), h.clone())?;
+            let did = uniq("rev");
+            let emit = |event: Value| {
+                let h = h.clone();
+                let did = did.clone();
+                async move {
+                    h.emit_event(
+                        &VerifiedCaller::LegacyBasicAdmin,
+                        EmitEventCmd {
+                            event,
+                            subject: ModSubject::Account(Did::parse(did.clone())?),
+                            raw_subject: json!({"$type": "com.atproto.admin.defs#repoRef", "did": did}),
+                            created_by: Did::parse("did:plc:revmod")?,
+                            subject_blob_cids: Vec::new(),
+                        },
+                    )
+                    .await
+                }
+            };
+            emit(json!({"$type": "tools.ozone.moderation.defs#modEventTakedown", "durationInHours": 1})).await?;
+            emit(
+                json!({"$type": "tools.ozone.moderation.defs#modEventMute", "durationInHours": 1}),
+            )
+            .await?;
+            let client = pool.get().await?;
+            let (c, d) = (&client, &did);
+            let status = || async move {
+                let row = c
+                    .query_one(
+                        r#"SELECT takendown, "suspendUntil", "muteUntil" FROM public.moderation_subject_status WHERE did = $1 AND "recordPath" = ''"#,
+                        &[d],
+                    )
+                    .await?;
+                Ok::<_, tokio_postgres::Error>((
+                    row.get::<_, bool>(0),
+                    row.get::<_, Option<String>>(1),
+                    row.get::<_, Option<String>>(2),
+                ))
+            };
+            let (takendown, suspend, mute) = status().await?;
+            assert!(takendown && suspend.is_some() && mute.is_some());
+
+            assert_eq!(runner.run_event_reverser_once().await?, DaemonRun::Ran(0));
+            clock.advance(chrono::Duration::hours(2));
+            assert_eq!(runner.run_event_reverser_once().await?, DaemonRun::Ran(2));
+            let (takendown, suspend, mute) = status().await?;
+            assert!(!takendown);
+            assert!(suspend.is_none());
+            assert!(mute.is_none());
+            assert_eq!(runner.run_event_reverser_once().await?, DaemonRun::Ran(0));
+            Ok(())
+        }
+
+        #[tokio::test]
+        #[ignore = "requires-postgres"]
+        async fn pg_strike_expiry_recounts_and_advances_cursor() -> TestResult {
+            let pool = pool()?;
+            let clock = Arc::new(FakeClock::new(t0()?));
+            let runner =
+                DaemonRunner::new(DaemonConfig::default(), host(&pool, clock.clone()).await?)?;
+            let did = uniq("strike");
+            let client = pool.get().await?;
+            for (count, expires) in [(2, Some("2000-06-01T00:00:00.000Z")), (1, None)] {
+                client
+                    .execute(
+                        r#"INSERT INTO public.moderation_event (action, "subjectType", "subjectDid", "createdAt", "createdBy", "strikeCount", "strikeExpiresAt")
+VALUES ('tools.ozone.moderation.defs#modEventTakedown', 'com.atproto.admin.defs#repoRef', $1, '2000-01-01T00:00:00.000Z', 'did:plc:mod', $2, $3)"#,
+                        &[&did, &count, &expires],
+                    )
+                    .await?;
+            }
+            assert!(matches!(runner.run_strike_expiry_once().await?, DaemonRun::Ran(n) if n >= 1));
+            let row = client
+                .query_one(
+                    r#"SELECT "activeStrikeCount", "totalStrikeCount" FROM public.account_strike WHERE did = $1"#,
+                    &[&did],
+                )
+                .await?;
+            assert_eq!((row.get::<_, i32>(0), row.get::<_, i32>(1)), (1, 3));
+            assert_eq!(
+                sql::get_job_cursor(&**client, sql::STRIKE_EXPIRY_JOB).await?,
+                Some(clock.now_iso_ms())
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        #[ignore = "requires-postgres"]
+        async fn pg_mv_refresher_refreshes_all_stats_views() -> TestResult {
+            let pool = pool()?;
+            let runner = DaemonRunner::new(
+                DaemonConfig::default(),
+                host(&pool, Arc::new(FakeClock::new(t0()?))).await?,
+            )?;
+            assert_eq!(runner.run_mv_refresher_once().await?, DaemonRun::Ran(4));
+            assert_eq!(runner.run_mv_refresher_once().await?, DaemonRun::Ran(4));
+            Ok(())
+        }
     }
 }
