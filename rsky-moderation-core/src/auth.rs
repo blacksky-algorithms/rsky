@@ -91,11 +91,51 @@ pub struct ReadDecision {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpaceReadFilter {
+    /// Public Ozone only — zero space rows (always forced for LegacyBasicAdmin).
     None,
+    /// Full-labeler T&S moderator — sees all spaces reported to this tenant_did.
+    AllForTenant,
+    /// Scoped community/group moderator — sees only specific spaces/authorities.
     Allow {
         allowed_authority_types: Vec<(Did, String)>,
         allowed_space_uris: Vec<String>,
     },
+}
+
+impl SpaceReadFilter {
+    /// Merges two space read filters, preserving `AllForTenant` if either side grants it.
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::AllForTenant, _) | (_, Self::AllForTenant) => Self::AllForTenant,
+            (Self::None, rhs) => rhs,
+            (lhs, Self::None) => lhs,
+            (
+                Self::Allow {
+                    mut allowed_authority_types,
+                    mut allowed_space_uris,
+                },
+                Self::Allow {
+                    allowed_authority_types: rhs_auth,
+                    allowed_space_uris: rhs_uris,
+                },
+            ) => {
+                for entry in rhs_auth {
+                    if !allowed_authority_types.contains(&entry) {
+                        allowed_authority_types.push(entry);
+                    }
+                }
+                for uri in rhs_uris {
+                    if !allowed_space_uris.contains(&uri) {
+                        allowed_space_uris.push(uri);
+                    }
+                }
+                Self::Allow {
+                    allowed_authority_types,
+                    allowed_space_uris,
+                }
+            }
+        }
+    }
 }
 
 pub fn enforce_label_allowlist(
@@ -117,4 +157,55 @@ pub fn enforce_label_allowlist(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn space_read_filter_merge_rules() -> Result<(), crate::error::ModError> {
+        let auth = (Did::parse("did:plc:auth1")?, "app.example.space".to_owned());
+        let allow_a = SpaceReadFilter::Allow {
+            allowed_authority_types: vec![auth.clone()],
+            allowed_space_uris: vec!["at:space/did:plc:auth1/app.example.space/main".to_owned()],
+        };
+        let allow_b = SpaceReadFilter::Allow {
+            allowed_authority_types: vec![auth],
+            allowed_space_uris: vec!["at:space/did:plc:auth2/app.example.space/main".to_owned()],
+        };
+
+        assert_eq!(
+            SpaceReadFilter::AllForTenant.merge(allow_a.clone()),
+            SpaceReadFilter::AllForTenant
+        );
+        assert_eq!(
+            allow_a.clone().merge(SpaceReadFilter::AllForTenant),
+            SpaceReadFilter::AllForTenant
+        );
+        assert_eq!(
+            SpaceReadFilter::None.merge(SpaceReadFilter::AllForTenant),
+            SpaceReadFilter::AllForTenant
+        );
+        assert_eq!(
+            SpaceReadFilter::AllForTenant.merge(SpaceReadFilter::None),
+            SpaceReadFilter::AllForTenant
+        );
+
+        let merged = allow_a.merge(allow_b);
+        assert_eq!(
+            merged,
+            SpaceReadFilter::Allow {
+                allowed_authority_types: vec![(
+                    Did::parse("did:plc:auth1")?,
+                    "app.example.space".to_owned()
+                )],
+                allowed_space_uris: vec![
+                    "at:space/did:plc:auth1/app.example.space/main".to_owned(),
+                    "at:space/did:plc:auth2/app.example.space/main".to_owned(),
+                ],
+            }
+        );
+        Ok(())
+    }
 }

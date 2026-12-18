@@ -1536,3 +1536,194 @@ async fn pg_f3_outbox_fifo_and_idempotency() {
     assert_eq!(metrics.revoked_by_space_total.load(Ordering::Relaxed), 1);
     assert_eq!(metrics.failed_permanent_total.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+#[ignore = "requires-postgres"]
+async fn pg_f3_all_for_tenant_isolation_and_basic_admin_ban() {
+    let pool = test_pool();
+    let p = pid();
+    let tenant_a = did(&format!("did:plc:afttenanta{p}"));
+    let tenant_b = did(&format!("did:plc:afttenantb{p}"));
+    let admin = did(&format!("did:plc:aftadmin{p}"));
+    let reporter = did(&format!("did:plc:aftrep{p}"));
+
+    let fx_a = fixture(
+        &pool,
+        &tenant_a,
+        &admin,
+        SpaceReadFilter::AllForTenant,
+        PeerModPolicy::default(),
+    )
+    .await;
+    let fx_b = fixture(
+        &pool,
+        &tenant_b,
+        &admin,
+        SpaceReadFilter::AllForTenant,
+        PeerModPolicy::default(),
+    )
+    .await;
+
+    struct AllowAllReporters;
+    #[async_trait]
+    impl ReporterAccessChecker for AllowAllReporters {
+        async fn can_report(
+            &self,
+            _reporter: &Did,
+            _subject: &ModSubject,
+            _is_appeal: bool,
+        ) -> Result<bool, ModError> {
+            Ok(true)
+        }
+    }
+    let gate = Arc::new(SpaceReportGate::new(Arc::new(AllowAllReporters), None));
+    let host_a = fx_a.host.with_space_report_gate(Arc::clone(&gate));
+    let host_b = fx_b.host.with_space_report_gate(gate);
+
+    // Two distinct user-owned spaces with different space_dids and space_types on tenant_a,
+    // plus one space on tenant_b.
+    let user_space_1 = space_ref(
+        &format!("did:plc:aftuser1{p}"),
+        "app.example.closefriends",
+        "main",
+    );
+    let user_space_2 = space_ref(
+        &format!("did:plc:aftuser2{p}"),
+        "app.example.mutuals",
+        "group1",
+    );
+    let other_tenant_space = space_ref(
+        &format!("did:plc:aftuser3{p}"),
+        "app.example.closefriends",
+        "main",
+    );
+
+    let (sub_a1, raw_a1) = space_record(&user_space_1, &format!("did:plc:aftauth1{p}"), "3kaft1");
+    let (sub_a2, raw_a2) = space_record(&user_space_2, &format!("did:plc:aftauth2{p}"), "3kaft2");
+    let (sub_b1, raw_b1) = space_record(
+        &other_tenant_space,
+        &format!("did:plc:aftauth3{p}"),
+        "3kaft3",
+    );
+
+    let rep_caller = VerifiedCaller::ServiceAuth {
+        did: reporter.clone(),
+        lxm: Nsid::parse("com.atproto.moderation.createReport").expect("nsid"),
+    };
+    for (host, sub, raw) in [
+        (&host_a, &sub_a1, &raw_a1),
+        (&host_a, &sub_a2, &raw_a2),
+        (&host_b, &sub_b1, &raw_b1),
+    ] {
+        host.create_report(
+            &rep_caller,
+            CreateReportCmd {
+                subject: sub.clone(),
+                raw_subject: raw.clone(),
+                reason_type: "com.atproto.moderation.defs#reasonSpam".to_owned(),
+                reason: Some("all-for-tenant report".to_owned()),
+            },
+        )
+        .await
+        .expect("create space report");
+    }
+
+    // Grab the negated event ID for tenant_b's report to verify cross-tenant anti-oracle 404.
+    let pg = pool.get().await.expect("pg");
+    let b_event_id: i64 = pg
+        .query_one(
+            "SELECT id FROM rsky_mod.space_moderation_event WHERE tenant_did = $1 AND subject_key = $2 ORDER BY id DESC LIMIT 1",
+            &[&tenant_b.as_str(), &sub_b1.canonical_key()],
+        )
+        .await
+        .expect("b event id")
+        .get(0);
+
+    // 1. Moderator with AllForTenant on tenant_a sees BOTH user_space_1 and user_space_2,
+    //    and ZERO rows from tenant_b.
+    let mod_caller = VerifiedCaller::DelegatedService {
+        service: DelegatedServiceKind::ModeratorApp,
+        acting_did: admin.clone(),
+    };
+    let statuses = host_a
+        .query_statuses(
+            &mod_caller,
+            QueryStatusesCmd {
+                params: json!({"limit": 50}),
+            },
+        )
+        .await
+        .expect("query_statuses");
+    let status_uris: Vec<&str> = statuses["subjectStatuses"]
+        .as_array()
+        .expect("subjectStatuses")
+        .iter()
+        .filter_map(|s| s.pointer("/subject/uri").and_then(Value::as_str))
+        .collect();
+    assert!(
+        status_uris.contains(&sub_a1.canonical_key().as_str()),
+        "AllForTenant must see user_space_1: {status_uris:?}"
+    );
+    assert!(
+        status_uris.contains(&sub_a2.canonical_key().as_str()),
+        "AllForTenant must see user_space_2: {status_uris:?}"
+    );
+    assert!(
+        !status_uris.contains(&sub_b1.canonical_key().as_str()),
+        "AllForTenant must NEVER see tenant_b rows: {status_uris:?}"
+    );
+
+    let events = host_a
+        .query_events(
+            &mod_caller,
+            QueryEventsCmd {
+                params: json!({"limit": 50}),
+            },
+        )
+        .await
+        .expect("query_events");
+    let event_uris: Vec<&str> = events["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter_map(|e| e.pointer("/subject/uri").and_then(Value::as_str))
+        .collect();
+    assert!(event_uris.contains(&sub_a1.canonical_key().as_str()));
+    assert!(event_uris.contains(&sub_a2.canonical_key().as_str()));
+    assert!(!event_uris.contains(&sub_b1.canonical_key().as_str()));
+
+    assert!(
+        b_event_id < 0,
+        "space event IDs must be negative, got {b_event_id}"
+    );
+    let cross_tenant_get = host_a
+        .get_event(&mod_caller, GetEventCmd { id: b_event_id })
+        .await;
+    assert!(
+        matches!(cross_tenant_get, Err(ModError::NotFound { .. })),
+        "cross-tenant getEvent must return NotFound (anti-oracle), got {cross_tenant_get:?}"
+    );
+
+    // 2. LegacyBasicAdmin is still hardcoded-denied SpaceReadFilter::None even when the
+    //    underlying authorizer grants AllForTenant.
+    let basic_statuses = host_a
+        .query_statuses(
+            &VerifiedCaller::LegacyBasicAdmin,
+            QueryStatusesCmd {
+                params: json!({"limit": 50}),
+            },
+        )
+        .await
+        .expect("basic query_statuses");
+    let basic_uris: Vec<&str> = basic_statuses["subjectStatuses"]
+        .as_array()
+        .expect("subjectStatuses")
+        .iter()
+        .filter_map(|s| s.pointer("/subject/uri").and_then(Value::as_str))
+        .collect();
+    assert!(
+        !basic_uris.contains(&sub_a1.canonical_key().as_str())
+            && !basic_uris.contains(&sub_a2.canonical_key().as_str()),
+        "LegacyBasicAdmin must never see space rows even under AllForTenant: {basic_uris:?}"
+    );
+}

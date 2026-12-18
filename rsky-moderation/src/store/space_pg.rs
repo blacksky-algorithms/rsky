@@ -284,42 +284,47 @@ impl Params {
 /// Builds the tenant + space predicate. `None` means the scope grants no
 /// space rows at all and the query must not run.
 fn scope_predicate(scope: &ReadScope, params: &mut Params) -> Option<String> {
-    let SpaceReadFilter::Allow {
-        allowed_authority_types,
-        allowed_space_uris,
-    } = scope.space_access()
-    else {
-        return None;
-    };
-    if allowed_authority_types.is_empty() && allowed_space_uris.is_empty() {
-        return None;
+    match scope.space_access() {
+        SpaceReadFilter::None => None,
+        SpaceReadFilter::AllForTenant => {
+            let tenant = params.bind(scope.tenant_did().to_string());
+            Some(format!("s.tenant_did = {tenant}"))
+        }
+        SpaceReadFilter::Allow {
+            allowed_authority_types,
+            allowed_space_uris,
+        } => {
+            if allowed_authority_types.is_empty() && allowed_space_uris.is_empty() {
+                return None;
+            }
+            let tenant = params.bind(scope.tenant_did().to_string());
+            let mut ors: Vec<String> = Vec::new();
+            if !allowed_authority_types.is_empty() {
+                let dids: Vec<String> = allowed_authority_types
+                    .iter()
+                    .map(|(d, _)| d.to_string())
+                    .collect();
+                let types: Vec<String> = allowed_authority_types
+                    .iter()
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                let d = params.bind(dids);
+                let t = params.bind(types);
+                ors.push(format!(
+                    "EXISTS (SELECT 1 FROM unnest({d}::text[], {t}::text[]) AS g(space_did, space_type) \
+                     WHERE g.space_did = s.space_did AND g.space_type = s.space_type)"
+                ));
+            }
+            if !allowed_space_uris.is_empty() {
+                let u = params.bind(allowed_space_uris.clone());
+                ors.push(format!("s.space_uri = ANY({u}::text[])"));
+            }
+            Some(format!(
+                "s.tenant_did = {tenant} AND ({})",
+                ors.join(" OR ")
+            ))
+        }
     }
-    let tenant = params.bind(scope.tenant_did().to_string());
-    let mut ors: Vec<String> = Vec::new();
-    if !allowed_authority_types.is_empty() {
-        let dids: Vec<String> = allowed_authority_types
-            .iter()
-            .map(|(d, _)| d.to_string())
-            .collect();
-        let types: Vec<String> = allowed_authority_types
-            .iter()
-            .map(|(_, t)| t.clone())
-            .collect();
-        let d = params.bind(dids);
-        let t = params.bind(types);
-        ors.push(format!(
-            "EXISTS (SELECT 1 FROM unnest({d}::text[], {t}::text[]) AS g(space_did, space_type) \
-             WHERE g.space_did = s.space_did AND g.space_type = s.space_type)"
-        ));
-    }
-    if !allowed_space_uris.is_empty() {
-        let u = params.bind(allowed_space_uris.clone());
-        ors.push(format!("s.space_uri = ANY({u}::text[])"));
-    }
-    Some(format!(
-        "s.tenant_did = {tenant} AND ({})",
-        ors.join(" OR ")
-    ))
 }
 
 fn cursor_predicate(column: &str, cursor: &SpaceCursor, params: &mut Params) -> String {

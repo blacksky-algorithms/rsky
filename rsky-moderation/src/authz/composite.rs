@@ -162,7 +162,7 @@ impl ModerationAuthorizer for CompositeAuthorizer {
                     .public_authorizer
                     .read_scope(caller, tenant, action)
                     .await?;
-                let space_access = match self.delegated_authorizer.as_ref() {
+                let delegated_space_access = match self.delegated_authorizer.as_ref() {
                     Some(delegated) => {
                         delegated
                             .read_scope(caller, tenant, action)
@@ -174,7 +174,7 @@ impl ModerationAuthorizer for CompositeAuthorizer {
                 };
                 Ok(ReadDecision {
                     can_read_public: public_decision.can_read_public,
-                    space_access,
+                    space_access: public_decision.space_access.merge(delegated_space_access),
                 })
             }
             VerifiedCaller::DelegatedService {
@@ -366,6 +366,63 @@ mod tests {
                 allowed_space_uris: vec![uri],
             }
         );
+        let basic = authz
+            .read_scope(
+                &VerifiedCaller::LegacyBasicAdmin,
+                &t,
+                ActionKind::QueryStatuses,
+            )
+            .await
+            .expect("basic read_scope");
+        assert_eq!(basic.space_access, SpaceReadFilter::None);
+    }
+
+    #[tokio::test]
+    async fn all_for_tenant_merges_for_service_auth_but_never_for_legacy_basic_admin() {
+        struct AllForTenantAuthz;
+        #[async_trait]
+        impl ModerationAuthorizer for AllForTenantAuthz {
+            async fn authorize_command(
+                &self,
+                _caller: &VerifiedCaller,
+                _tenant: &TenantView,
+                _action: ActionKind,
+                _subject: Option<&ModSubject>,
+                _event_type: Option<&str>,
+            ) -> Result<AuthzDecision, ModError> {
+                Ok(AuthzDecision::Allow(GrantSpec::default()))
+            }
+
+            async fn read_scope(
+                &self,
+                _caller: &VerifiedCaller,
+                _tenant: &TenantView,
+                _action: ActionKind,
+            ) -> Result<ReadDecision, ModError> {
+                Ok(ReadDecision {
+                    can_read_public: true,
+                    space_access: SpaceReadFilter::AllForTenant,
+                })
+            }
+        }
+
+        let authz = CompositeAuthorizer::new(
+            Arc::new(AllForTenantAuthz),
+            Some(Arc::new(AllForTenantAuthz)),
+            PeerModPolicy::default(),
+        );
+        let t = tenant();
+        let svc = VerifiedCaller::ServiceAuth {
+            did: Did::parse("did:plc:ewvi7nxzyoun6zhxrhs64oiz").expect("did"),
+            lxm: Nsid::parse("tools.ozone.moderation.queryStatuses").expect("nsid"),
+        };
+        let dec = authz
+            .read_scope(&svc, &t, ActionKind::QueryStatuses)
+            .await
+            .expect("service auth read_scope");
+        assert!(dec.can_read_public);
+        assert_eq!(dec.space_access, SpaceReadFilter::AllForTenant);
+
         let basic = authz
             .read_scope(
                 &VerifiedCaller::LegacyBasicAdmin,
