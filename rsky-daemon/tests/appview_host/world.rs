@@ -43,8 +43,6 @@ pub struct Services {
     pub vouched: Vec<Value>,
     pub vouching_fails: bool,
     pub vouches_nothing: bool,
-    /// What the second host says of accounts. It knows no others.
-    pub statuses: HashMap<String, Value>,
 }
 
 type Shared = (Arc<Mutex<Services>>, Arc<MockClock>);
@@ -105,19 +103,6 @@ async fn vouch(
     .into_response()
 }
 
-async fn status(
-    State((services, _)): State<Shared>,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    match services.lock().unwrap().statuses.get(&query["did"]) {
-        Some(status) => Json(status).into_response(),
-        None => {
-            let error = json!({ "error": "RepoNotFound", "message": "no such repo" });
-            (StatusCode::BAD_REQUEST, Json(error)).into_response()
-        }
-    }
-}
-
 pub fn did_document(did: &str, pds: &str, keys: &[(&str, String)]) -> Value {
     let methods = keys.iter().map(|(id, key)| {
         json!({
@@ -170,7 +155,6 @@ impl World {
             .route("/plc/:did", get(document))
             .route(&format!("/appview/xrpc/{LIST_SPACES}"), get(list))
             .route("/app/internal/client-attestation", post(vouch))
-            .route("/second/xrpc/com.atproto.sync.getRepoStatus", get(status))
             .with_state((services.clone(), clock.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -193,11 +177,6 @@ impl World {
 
     pub fn list(&self, spaces: &[&str]) {
         self.services().pages = HashMap::from([(String::new(), page(spaces, None))]);
-    }
-
-    /// A host that also knows which accounts are deleted.
-    pub fn second_host(&self) -> String {
-        format!("{}/second", self.url)
     }
 
     /// The space is deleted and made anew, with nobody in it.

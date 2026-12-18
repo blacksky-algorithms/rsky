@@ -9,17 +9,13 @@ use url::Url;
 
 const GET_REPO_STATUS: &str = "com.atproto.sync.getRepoStatus";
 
-pub(crate) fn status_url(host: &Url, did: &Did) -> Result<Url, DaemonError> {
+fn status_url(host: &Url, did: &Did) -> Result<Url, DaemonError> {
     let mut url = xrpc_url(host, GET_REPO_STATUS)?;
     url.query_pairs_mut().append_pair("did", did.as_str());
     Ok(url)
 }
 
-pub(crate) fn read_status(
-    did: &Did,
-    status: u16,
-    body: &[u8],
-) -> Result<GetRepoStatusOutput, DaemonError> {
+fn read_status(did: &Did, status: u16, body: &[u8]) -> Result<GetRepoStatusOutput, DaemonError> {
     if status != 200 {
         let (error, message) = parse_xrpc_error(body);
         let error = error.as_deref();

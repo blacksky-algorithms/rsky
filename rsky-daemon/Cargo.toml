@@ -1,6 +1,6 @@
 [package]
 name = "rsky-daemon"
-version = "1.4.0"
+version = "1.5.0"
 authors = ["Rudy Fraser <him@rudyfraser.com>"]
 description = "Syncer of AT Protocol permissioned spaces, as a library and a service"
 edition = "2021"

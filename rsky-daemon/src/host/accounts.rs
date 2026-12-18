@@ -2,11 +2,10 @@
 //! to serve a repo is about one space, so each account's host is asked about it
 //! now and again, and at once after such a refusal.
 
-use crate::client::account::{read_status, status_at_pds, status_url};
+use crate::client::account::status_at_pds;
 use crate::error::DaemonError;
 use crate::host::db::{self, Wake};
 use crate::host::outbox::HOUR_SECS;
-use crate::host::source::failed;
 use crate::host::store::{forget_author, forget_owner, recall_owner, OWNED};
 use crate::host::stream::log::{Log, ACTIVE, DELETED, INACTIVE};
 use crate::host::{lock, rows, Host};
@@ -16,7 +15,6 @@ use rsky_lexicon::com::atproto::sync::GetRepoStatusOutput;
 use rusqlite::params;
 use std::sync::Arc;
 use tokio::task::JoinSet;
-use url::Url;
 
 const AT_ONCE: usize = 16;
 
@@ -154,37 +152,14 @@ impl Host {
         Ok(())
     }
 
-    /// What the account's present host says. That it is deleted, or that there
-    /// is no such account, counts only if the second host says it is deleted:
-    /// a host that has lost its accounts answers the same.
+    /// What the account's present host says. It is the one that knows, so an
+    /// account it does not have is deleted.
     async fn account_state(&self, did: &Did) -> Result<String, DaemonError> {
         let pds_url = self.resolver.current_pds(did).await?;
-        let http = &self.resources.safe_http;
-        let said = status_at_pds(http, &pds_url, did).await.map(state_of);
-        match &said {
-            Err(DaemonError::RepoNotFound) => {}
-            Ok(state) if state == DELETED => {}
-            _ => return said,
+        match status_at_pds(&self.resources.safe_http, &pds_url, did).await {
+            Err(DaemonError::RepoNotFound) => Ok(DELETED.into()),
+            said => said.map(state_of),
         }
-        let Some(second) = &self.config.account_status_host else {
-            tracing::warn!(did = did.as_str(), pds = %pds_url, "an account is gone, and no host is set that could confirm it");
-            return Err(DaemonError::RepoNotFound);
-        };
-        let confirmed = self.status_at_second_host(did, second).await?;
-        if confirmed == DELETED {
-            return Ok(confirmed);
-        }
-        Err(DaemonError::Identity(format!(
-            "its host no longer has the account, which is {confirmed} elsewhere"
-        )))
-    }
-
-    /// The host is a setting, so unlike a PDS it may be on a private network.
-    async fn status_at_second_host(&self, did: &Did, host: &Url) -> Result<String, DaemonError> {
-        let request = self.http.get(status_url(host, did)?);
-        let answer = request.send().await.map_err(failed)?;
-        let status = answer.status().as_u16();
-        read_status(did, status, &answer.bytes().await.map_err(failed)?).map(state_of)
     }
 }
 

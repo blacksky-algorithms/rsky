@@ -21,9 +21,9 @@ What is held can be served as `network.bsky.jetstream.spaces.subscribeEvents`.
   network. The database keeps the stream from the first time this is set, also
   while it is not served.
 - `DAEMON_STREAM_SUBSCRIBER_DIDS`: DIDs that may subscribe.
-- `DAEMON_ACCOUNT_CHECK_HOURS`: how often accounts are checked.
-- `DAEMON_ACCOUNT_STATUS_HOST`: host that must also say that an account is
-  deleted before its records are.
+- `DAEMON_ACCOUNT_CHECK_HOURS`: how often each account's host is asked whether
+  it still has the account. One it no longer has is deleted, and its records
+  with it.
 
 A daemon that keeps the stream also keeps what an account's move leaves behind:
 records that the new host of a writer lacks, or writers that the new host of a

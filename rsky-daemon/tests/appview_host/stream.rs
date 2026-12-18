@@ -44,8 +44,7 @@ struct Served {
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 async fn serve(world: &World) -> Served {
-    let second = world.second_host();
-    serve_with(world, &["--account-status-host", &second]).await
+    serve_with(world, &[]).await
 }
 
 async fn serve_with(world: &World, more: &[&str]) -> Served {
@@ -232,13 +231,10 @@ fn deleted(did: &str) -> Value {
 
 fn delete_account(world: &World, did: &str) {
     say(world, did, Some(Value::Null));
-    let statuses = &mut world.services().statuses;
-    statuses.insert(did.into(), deleted(did));
 }
 
 fn restore_account(world: &World, did: &str) {
     say(world, did, None);
-    world.services().statuses.remove(did);
 }
 
 /// Have every account checked that is due a day later.
@@ -790,7 +786,7 @@ async fn a_reader_that_compares_the_archive_id_notices_a_new_database() {
 }
 
 #[tokio::test]
-async fn an_account_is_deleted_only_if_two_hosts_say_so() {
+async fn an_account_is_deleted_when_the_host_it_is_at_says_so() {
     let world = World::new().await;
     world.post(ALICE, 1, "a", "text");
     world.post(BOB, 2, "b", "text");
@@ -800,43 +796,6 @@ async fn an_account_is_deleted_only_if_two_hosts_say_so() {
     assert_eq!(host.check_accounts().await.unwrap(), 0);
     let inactive =
         |did: &str, status: &str| json!({ "did": did, "active": false, "status": status });
-    let gone = [Value::Null, deleted(BOB)];
-
-    // Its host no longer has the account, and the second host does not say
-    // that it is deleted.
-    let second = world.second_host();
-    let nowhere = "http://127.0.0.1:1".to_string();
-    for (second, answer) in [
-        (None, Some(deleted(BOB))),
-        (Some(&nowhere), Some(deleted(BOB))),
-        (Some(&second), None),
-        (Some(&second), Some(deleted(ALICE))),
-        (Some(&second), Some(json!({ "did": BOB, "active": false }))),
-        (Some(&second), Some(json!({ "did": BOB, "active": true }))),
-        (Some(&second), Some(inactive(BOB, "deactivated"))),
-        (Some(&second), Some(inactive(BOB, "takendown"))),
-        (Some(&second), Some(json!("deleted"))),
-    ] {
-        let setting = second.map(|url| ["--account-status-host", url.as_str()]);
-        let more = setting.as_ref().map_or(&[][..], |setting| &setting[..]);
-        let Served { host, .. } = serve_with(&world, more).await;
-        world.services().statuses.clear();
-        if let Some(answer) = &answer {
-            let statuses = &mut world.services().statuses;
-            statuses.insert(BOB.into(), answer.clone());
-        }
-        for said in &gone {
-            say(&world, BOB, Some(said.clone()));
-            world.advance(86_400);
-            assert_eq!(host.check_accounts().await.unwrap(), 2);
-            assert_eq!(world.count(RECORDS), 2, "{second:?} says {answer:?}");
-            assert_eq!(told(&world), "");
-            // It is asked again soon.
-            assert_eq!(host.check_accounts().await.unwrap(), 0);
-            world.advance(3600);
-            assert_eq!(host.check_accounts().await.unwrap(), 1);
-        }
-    }
 
     // Only the host it is at now is asked, and it has the account.
     delete_account(&world, BOB);
@@ -860,6 +819,16 @@ async fn an_account_is_deleted_only_if_two_hosts_say_so() {
     assert_eq!((world.count(RECORDS), told(&world)), (2, "active".into()));
 
     delete_account(&world, BOB);
+    check_accounts(&world, host).await;
+    assert_eq!((world.count(RECORDS), told(&world)), (1, "deleted".into()));
+
+    // It may also say so in as many words.
+    restore_account(&world, BOB);
+    check_accounts(&world, host).await;
+    catch_up(host).await;
+    let back = (2, "deleted, active".into());
+    assert_eq!((world.count(RECORDS), told(&world)), back);
+    say(&world, BOB, Some(deleted(BOB)));
     check_accounts(&world, host).await;
     assert_eq!((world.count(RECORDS), told(&world)), (1, "deleted".into()));
 }
@@ -1081,28 +1050,34 @@ async fn a_repo_is_emptied_if_its_host_has_the_account() {
 }
 
 #[tokio::test]
-async fn a_host_that_has_lost_everything_empties_no_repo() {
+async fn an_account_its_host_has_lost_is_back_when_the_host_has_it_again() {
     for has_operations in [true, false] {
         let world = World::new().await;
         let Served { host, .. } = serve(&world).await;
         lose_repo(&world, &host, has_operations).await;
         say(&world, BOB, Some(Value::Null));
-        for _ in 0..3 {
-            catch_up(&host).await;
-            // The account is doubted, and no second host confirms its end.
-            assert_eq!(host.check_accounts().await.unwrap(), 1);
-            assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
-            world.advance(6 * 3600);
-        }
+        // Its host is the one that knows, and it says there is no such account.
+        catch_up(&host).await;
+        assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
+        assert_eq!(host.check_accounts().await.unwrap(), 1);
+        assert_eq!((world.count(RECORDS), told(&world)), (0, "deleted".into()));
 
         // Its data is restored.
         say(&world, BOB, None);
         world.fault(|faults| faults.writer_errors.clear());
         world.post(BOB, 3, "d", "text");
         catch_up(&host).await;
-        assert_eq!((world.count(RECORDS), told(&world)), (3, String::new()));
+        assert_eq!(
+            world.count(RECORDS),
+            0,
+            "not before its host is asked again"
+        );
+        check_accounts(&world, &host).await;
+        catch_up(&host).await;
+        let back = (3, "deleted, active".into());
+        assert_eq!((world.count(RECORDS), told(&world)), back);
 
-        // Now the account has ended, and the second host says so too.
+        // Now the account has ended.
         world.post(BOB, 4, "e", "text");
         world.pds.state.write().unwrap().repos.remove(BOB);
         delete_account(&world, BOB);
@@ -1301,13 +1276,7 @@ async fn what_the_host_a_writer_moved_to_lacks_is_kept() {
 #[tokio::test]
 async fn a_notice_of_an_emptied_repo_leaves_what_an_earlier_host_had() {
     let world = World::new().await;
-    let second = world.second_host();
-    let more = [
-        "--notify-secret",
-        "secret",
-        "--account-status-host",
-        &second,
-    ];
+    let more = ["--notify-secret", "secret"];
     let (host, url) = world.reachable_host(&[&STREAM[..], &more].concat()).await;
     world.post(BOB, 1, "b", "text");
     catch_up(&host).await;
@@ -1352,9 +1321,7 @@ async fn what_the_host_a_space_moved_to_does_not_list_is_kept() {
     let world = World::new().await;
     world.post(ALICE, 1, "a", "text");
     world.post(BOB, 2, "b", "text");
-    let second = world.second_host();
-    let more = ["--account-status-host", second.as_str()];
-    let host = open(&world, &more, true).await;
+    let host = open(&world, &[], true).await;
     catch_up(&host).await;
     assert_eq!(records(&world).0, "a b");
 
@@ -1365,7 +1332,7 @@ async fn what_the_host_a_space_moved_to_does_not_list_is_kept() {
     let repo = world.write(ALICE, 3, |repo, _| repo.clone());
     new_host.add_writer(ALICE, repo, &rev(3));
     world.move_account(ALICE, &new_host);
-    let host = open(&world, &more, true).await;
+    let host = open(&world, &[], true).await;
     for hours in [0, 6, 6] {
         world.advance(300 + hours * 3600);
         catch_up(&host).await;
@@ -1597,8 +1564,7 @@ async fn open(world: &World, more: &[&str], is_served: bool) -> Arc<Host> {
 async fn accounts_are_asked_about_also_while_the_stream_is_not_served() {
     for has_operations in [true, false] {
         let world = World::new().await;
-        let second = world.second_host();
-        let host = open(&world, &["--account-status-host", &second], false).await;
+        let host = open(&world, &[], false).await;
         lose_repo(&world, &host, has_operations).await;
         say(&world, BOB, Some(Value::Null));
         catch_up(&host).await;

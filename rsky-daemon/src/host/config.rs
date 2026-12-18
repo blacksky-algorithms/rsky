@@ -158,11 +158,6 @@ pub struct HostConfig {
     #[arg(long, env = "DAEMON_ACCOUNT_CHECK_HOURS", default_value_t = 24)]
     pub account_check_hours: i64,
 
-    /// Host that must also say that an account is deleted before its records
-    /// are. Without one, the records of such accounts are kept.
-    #[arg(long, env = "DAEMON_ACCOUNT_STATUS_HOST")]
-    pub account_status_host: Option<Url>,
-
     /// How long a space may be missing from the list before its copy is
     /// deleted. An appview source keeps it.
     #[arg(long, env = "DAEMON_ABSENT_GRACE_SECS", default_value_t = 259_200)]
