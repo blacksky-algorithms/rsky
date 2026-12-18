@@ -1,5 +1,6 @@
-//! The account events of a relay. There the host of an account says when it
-//! is deactivated, taken down, deleted or active again, as for public repos.
+//! The account and identity events of a relay. There the host of an account
+//! says when it is deactivated, taken down, deleted or active again, and when
+//! its DID document has changed, as for public repos.
 
 use crate::client::xrpc_url;
 use crate::error::DaemonError;
@@ -7,7 +8,7 @@ use crate::host::accounts::state_of;
 use crate::host::Host;
 use crate::store::sqlite::db_err;
 use futures_util::StreamExt;
-use rsky_lexicon::com::atproto::sync::SubscribeReposAccount;
+use rsky_lexicon::com::atproto::sync::{SubscribeReposAccount, SubscribeReposIdentity};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use std::io::Cursor;
@@ -19,6 +20,10 @@ use url::Url;
 
 const SUBSCRIBE_REPOS: &str = "com.atproto.sync.subscribeRepos";
 const ACCOUNT: &str = "#account";
+const IDENTITY: &str = "#identity";
+const INFO: &str = "#info";
+const OUTDATED_CURSOR: &str = "OutdatedCursor";
+const FUTURE_CURSOR: &str = "FutureCursor";
 const RECONNECT_WAIT: Duration = Duration::from_secs(5);
 /// A relay that sends nothing for this long is taken to be gone.
 pub const SILENCE: Duration = Duration::from_secs(120);
@@ -29,12 +34,22 @@ struct Header {
     t: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct Info {
+    name: String,
+}
+
 /// What a frame of a relay holds, as far as it is of use here.
 #[derive(Debug)]
 pub enum Heard {
     Account(SubscribeReposAccount),
+    /// The DID whose document has changed.
+    Identity(String),
+    /// The relay no longer has what follows the cursor, and goes on from the
+    /// oldest that it has.
+    Behind,
     /// The relay sends no more on this connection.
-    Refused(String),
+    Refused(serde_json::Value),
     Other,
 }
 
@@ -56,13 +71,27 @@ pub fn read_frame(frame: &[u8]) -> Result<Heard, DaemonError> {
     if header.op == -1 {
         let refusal: serde_json::Value =
             serde_ipld_dagcbor::from_reader(&mut reader).unwrap_or_default();
-        return Ok(Heard::Refused(refusal.to_string()));
+        return Ok(Heard::Refused(refusal));
     }
-    if header.t.as_deref() != Some(ACCOUNT) {
-        return Ok(Heard::Other);
-    }
-    let account = serde_ipld_dagcbor::from_reader(&mut reader).map_err(unreadable)?;
-    Ok(Heard::Account(account))
+    Ok(match header.t.as_deref() {
+        Some(ACCOUNT) => {
+            Heard::Account(serde_ipld_dagcbor::from_reader(&mut reader).map_err(unreadable)?)
+        }
+        Some(IDENTITY) => {
+            let identity: SubscribeReposIdentity =
+                serde_ipld_dagcbor::from_reader(&mut reader).map_err(unreadable)?;
+            Heard::Identity(identity.did)
+        }
+        Some(INFO) => {
+            let info: Info = serde_ipld_dagcbor::from_reader(&mut reader).map_err(unreadable)?;
+            if info.name == OUTDATED_CURSOR {
+                Heard::Behind
+            } else {
+                Heard::Other
+            }
+        }
+        _ => Heard::Other,
+    })
 }
 
 /// Where the number of the last event heard from `relay` is kept.
@@ -108,6 +137,22 @@ impl Host {
         Ok(is_held)
     }
 
+    /// Have the host of every account asked, as what a relay said of some may
+    /// not have been heard.
+    async fn ask_all(&self, relay: &Url, reason: &str) -> Result<(), DaemonError> {
+        let count = self
+            .db
+            .write(|tx| {
+                tx.execute("UPDATE accounts SET ask_at = 0", [])
+                    .map_err(db_err)
+            })
+            .await?;
+        tracing::warn!(%relay, reason, count, "a relay was not heard throughout, so every account is asked about");
+        self.metrics.relay_gap();
+        self.doubted.notify_one();
+        Ok(())
+    }
+
     /// Hear a relay until it closes the connection, from where it was last
     /// heard.
     pub async fn listen(&self, relay: &Url, silence: Duration) -> Result<(), DaemonError> {
@@ -139,6 +184,10 @@ impl Host {
             .map_err(unheard)?;
         tracing::info!(%relay, cursor, "hearing a relay");
         self.metrics.relay_connected(true);
+        if cursor.is_none() {
+            self.ask_all(relay, "there is no place to go on from")
+                .await?;
+        }
         loop {
             let message = match tokio::time::timeout(silence, socket.next()).await {
                 Ok(Some(message)) => message.map_err(unheard)?,
@@ -150,15 +199,22 @@ impl Host {
             };
             match read_frame(&frame) {
                 Ok(Heard::Account(account)) => drop(self.hear(relay, account).await?),
+                Ok(Heard::Identity(did)) => {
+                    self.resolver.forget(&did).await?;
+                    self.metrics.relay_identity();
+                }
+                Ok(Heard::Behind) => self.ask_all(relay, "its cursor is outdated").await?,
                 Ok(Heard::Other) => {}
                 Ok(Heard::Refused(refusal)) => {
-                    // A cursor it does not know is of no use the next time.
-                    self.db
-                        .write(move |tx| {
-                            tx.execute("DELETE FROM meta WHERE key = ?1", [key])
-                                .map_err(db_err)
-                        })
-                        .await?;
+                    // A cursor ahead of the relay is of no use the next time.
+                    if refusal["error"] == FUTURE_CURSOR {
+                        self.db
+                            .write(move |tx| {
+                                tx.execute("DELETE FROM meta WHERE key = ?1", [key])
+                                    .map_err(db_err)
+                            })
+                            .await?;
+                    }
                     return Err(unheard(refusal));
                 }
                 Err(error) => tracing::warn!(%relay, %error, "skipped a frame"),

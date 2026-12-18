@@ -20,6 +20,8 @@ pub struct HostMetrics {
     pub(crate) stream: IntGaugeVec,
     blobs: IntCounterVec,
     relay_accounts: IntCounterVec,
+    relay_identities: IntCounterVec,
+    relay_gaps: IntCounterVec,
     relay: IntGaugeVec,
 }
 
@@ -90,6 +92,16 @@ impl Default for HostMetrics {
                 "Account events heard on the relay",
                 &["held"],
             ),
+            relay_identities: counters(
+                "daemon_relay_identity_events_total",
+                "Identity events heard on the relay",
+                &[],
+            ),
+            relay_gaps: counters(
+                "daemon_relay_gaps_total",
+                "Times every account was to be asked about as the relay was not heard throughout",
+                &[],
+            ),
             relay: gauges("daemon_relay", "State of the relay connection", &["value"]),
             registry,
         }
@@ -129,6 +141,14 @@ impl HostMetrics {
         let held = if is_held { "yes" } else { "no" };
         self.relay_accounts.with_label_values(&[held]).inc();
         self.relay.with_label_values(&["seq"]).set(seq);
+    }
+
+    pub(crate) fn relay_identity(&self) {
+        self.relay_identities.with_label_values(&[]).inc();
+    }
+
+    pub(crate) fn relay_gap(&self) {
+        self.relay_gaps.with_label_values(&[]).inc();
     }
 
     pub(crate) fn relay_connected(&self, is_connected: bool) {

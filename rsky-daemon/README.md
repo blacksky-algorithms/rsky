@@ -21,13 +21,16 @@ What is held can be served as `network.bsky.jetstream.spaces.subscribeEvents`.
   network. The database keeps the stream from the first time this is set, also
   while it is not served.
 - `DAEMON_STREAM_SUBSCRIBER_DIDS`: DIDs that may subscribe.
-- `DAEMON_RELAY_URL`: the relay whose account events are heard, which a daemon
-  that serves the stream needs. An account's host says there when the account
-  is deactivated, taken down, deleted or active again, and is then asked
-  itself. An account is deleted, and its records with it, when a relay says so
-  and its host does not answer that it is active. A host that merely lacks an
-  account it said nothing of on the relay may have lost it, so its records are
-  kept.
+- `DAEMON_RELAY_URL`: the relay whose account and identity events are heard,
+  which a daemon that serves the stream needs. An account's host says there
+  when the account is deactivated, taken down, deleted or active again, and is
+  then asked itself. An account is deleted, and its records with it, when a
+  relay says so and its host answers the same or has no such account. While
+  its host cannot be asked, it is kept and asked about again every hour. A host
+  that merely lacks an account it said nothing of on the relay may have lost
+  it, so its records are kept. An identity event has the account's DID
+  document resolved anew. When the relay cannot be heard from where it was
+  left, the host of every account is asked once.
 
 A daemon that keeps the stream also keeps what an account's move leaves behind:
 records that the new host of a writer lacks, or writers that the new host of a

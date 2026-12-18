@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rsky_identity::did::atproto_data::{get_did_key_from_multibase, VerificationMaterial};
 use rsky_identity::did::did_resolver::DidResolver;
 use rsky_identity::safe_fetch::NetworkPolicy;
-use rsky_identity::types::{DidDocument, DidResolverOpts, MemoryCache};
+use rsky_identity::types::{DidCache, DidDocument, DidResolverOpts, MemoryCache};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -38,6 +38,7 @@ pub trait IdentityResolver: Send + Sync {
 /// with a 1-hour stale-endpoint grace window across transient DNS/PLC outages.
 pub struct RskyIdentityResolver {
     inner: DidResolver,
+    documents: Arc<MemoryCache>,
     clock: Arc<dyn Clock>,
     last_good: RwLock<HashMap<String, (ResolvedIdentity, DateTime<Utc>)>>,
 }
@@ -54,15 +55,16 @@ impl RskyIdentityResolver {
         policy: NetworkPolicy,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        let cache = Arc::new(MemoryCache::new(None, None));
+        let documents = Arc::new(MemoryCache::new(None, None));
         let inner = DidResolver::new(DidResolverOpts {
             timeout: Some(Duration::from_secs(5)),
             plc_url,
-            did_cache: cache,
+            did_cache: documents.clone(),
         })
         .with_network(policy);
         Self {
             inner,
+            documents,
             clock,
             last_good: RwLock::new(HashMap::new()),
         }
@@ -78,16 +80,24 @@ impl RskyIdentityResolver {
             .ok_or_else(|| DaemonError::Identity(format!("{} has no #atproto key", did.as_str())))
     }
 
-    /// The PDS of `did` as of now, whatever was resolved before.
-    pub async fn current_pds(&self, did: &Did) -> Result<Url, DaemonError> {
+    /// The PDS of `did` as of now, whatever was resolved before. None if
+    /// its directory has no such DID.
+    pub async fn current_pds(&self, did: &Did) -> Result<Option<Url>, DaemonError> {
         let found = self
             .inner
             .resolve(did.as_str().to_string(), Some(true))
             .await
             .map_err(|error| DaemonError::Identity(error.to_string()))?;
-        let document =
-            found.ok_or_else(|| DaemonError::Identity(format!("{} is not found", did.as_str())))?;
-        Ok(Self::extract_identity(&document)?.pds_url)
+        let Some(document) = found else {
+            return Ok(None);
+        };
+        Ok(Some(Self::extract_identity(&document)?.pds_url))
+    }
+
+    /// Have `did` resolved anew the next time, as its document has changed.
+    pub async fn forget(&self, did: &str) -> Result<(), DaemonError> {
+        let cleared = self.documents.clear_entry(did.to_string()).await;
+        cleared.map_err(|error| DaemonError::Identity(error.to_string()))
     }
 
     pub(crate) fn extract_identity(doc: &DidDocument) -> Result<ResolvedIdentity, DaemonError> {

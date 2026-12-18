@@ -846,6 +846,15 @@ async fn an_account_is_deleted_when_its_host_says_so_on_the_relay() {
     assert_eq!(host.check_accounts().await.unwrap(), 0);
     assert_eq!((world.count(RECORDS), told(&world)), (2, String::new()));
 
+    // One that its directory has lost is left as it is, as one its host has.
+    let lost = world.services().documents.remove(BOB).unwrap();
+    world.database().execute_batch(&ask_now).unwrap();
+    assert_eq!(host.check_accounts().await.unwrap(), 1);
+    world.advance(3600);
+    assert_eq!(host.check_accounts().await.unwrap(), 0);
+    assert_eq!((world.count(RECORDS), told(&world)), (2, String::new()));
+    world.services().documents.insert(BOB.into(), lost);
+
     // A relay also passes on what a former host says. The one it is at now is
     // asked, and that has the account.
     delete_account(&world, BOB);
@@ -879,6 +888,48 @@ async fn an_account_is_deleted_when_its_host_says_so_on_the_relay() {
     );
     say(&world, BOB, None);
     check_accounts(&world, host).await;
+
+    // That it is deleted does not stand so: its host is asked until it says.
+    let asked_again = || {
+        let next = world.clock.now().timestamp() + 3600;
+        let held = format!("did = '{BOB}' AND heard = 'deleted' AND ask_at = {next}");
+        world.count(&format!("SELECT COUNT(*) FROM accounts WHERE {held}"))
+    };
+    let here = world.services().documents[BOB].clone();
+    let mut nowhere = here.clone();
+    nowhere["service"] = json!([]);
+    for cannot_say in ["its host", "its document"] {
+        match cannot_say {
+            "its host" => answer(&world, BOB, Some(json!(500))),
+            _ => drop(
+                world
+                    .services()
+                    .documents
+                    .insert(BOB.into(), nowhere.clone()),
+            ),
+        }
+        world.tell(BOB, false, Some("deleted"));
+        for _ in 0..2 {
+            check_accounts(&world, host).await;
+            let kept = (2, "active".into());
+            assert_eq!((world.count(RECORDS), told(&world)), kept, "{cannot_say}");
+            assert_eq!(asked_again(), 1, "{cannot_say}");
+            world.advance(3600);
+        }
+        answer(&world, BOB, None);
+        world.services().documents.insert(BOB.into(), here.clone());
+        check_accounts(&world, host).await;
+        assert_eq!(asked_again(), 0, "{cannot_say}");
+    }
+    // What else was said stands also where the host is not found.
+    world.services().documents.insert(BOB.into(), nowhere);
+    world.tell(BOB, false, Some("suspended"));
+    check_accounts(&world, host).await;
+    assert_eq!(told(&world), "suspended");
+    world.services().documents.insert(BOB.into(), here);
+    say(&world, BOB, None);
+    check_accounts(&world, host).await;
+    assert_eq!((world.count(RECORDS), told(&world)), (2, "active".into()));
 
     delete_account(&world, BOB);
     check_accounts(&world, host).await;
@@ -1899,11 +1950,18 @@ async fn a_relay_is_heard_from_where_it_was_left() {
     ];
     frames.extend(world.said().iter().map(account_frame));
     let other = json!({ "seq": 9, "did": BOB, "time": "2027-01-15T08:00:00.000Z", "active": true });
-    frames.push(frame(&json!({ "op": 1, "t": "#identity" }), &other));
+    for kind in ["#identity", "#commit"] {
+        frames.push(frame(&json!({ "op": 1, "t": kind }), &other));
+    }
+    for unreadable in ["#identity", "#info"] {
+        frames.push(frame(&json!({ "op": 1, "t": unreadable }), &json!({})));
+    }
     world.services().relayed = frames;
     host.listen(&relay, SILENCE).await.unwrap();
     assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
-    assert_eq!(host.check_accounts().await.unwrap(), 1);
+    // With Bob the owner of the space is asked about, as this relay was not
+    // heard before.
+    assert_eq!(host.check_accounts().await.unwrap(), 2);
     assert_eq!((world.count(RECORDS), told(&world)), (0, "deleted".into()));
 
     // The next time it is asked for what came after.
@@ -1916,13 +1974,74 @@ async fn a_relay_is_heard_from_where_it_was_left() {
         "daemon_relay{value=\"connected\"} 1",
         "daemon_relay_account_events_total{held=\"yes\"} 1",
         "daemon_relay_account_events_total{held=\"no\"} 1",
+        "daemon_relay_identity_events_total 1",
+        "daemon_relay_gaps_total 1",
     ] {
         assert!(metrics.contains(measured), "{measured} in {metrics}");
     }
 }
 
+/// How many accounts are to be asked about now, and how many there are.
+fn to_be_asked(world: &World) -> (i64, i64) {
+    let count = |of: &str| world.count(&format!("SELECT COUNT(*) FROM accounts {of}"));
+    (count("WHERE ask_at = 0"), count(""))
+}
+
 #[tokio::test]
-async fn a_relay_that_does_not_know_the_cursor_is_heard_from_now_on() {
+async fn a_relay_not_heard_throughout_has_every_account_asked_about() {
+    let world = World::new().await;
+    world.post(ALICE, 1, "a", "text");
+    world.post(BOB, 2, "b", "text");
+    let Served { host, .. } = serve(&world).await;
+    catch_up(&host).await;
+    let relay = world.relay();
+    assert_eq!(to_be_asked(&world), (0, 2));
+    let inactive = json!({ "did": BOB, "active": false, "status": "deactivated" });
+    let info = |name: &str| {
+        let body = json!({ "name": name, "message": "of the relay" });
+        frame(&json!({ "op": 1, "t": "#info" }), &body)
+    };
+
+    // Bob's account was deactivated before the relay was first heard.
+    answer(&world, BOB, Some(inactive));
+    host.listen(&relay, SILENCE).await.unwrap();
+    assert_eq!(to_be_asked(&world), (2, 2));
+    assert_eq!(host.check_accounts().await.unwrap(), 2);
+    let asked = (to_be_asked(&world), told(&world));
+    assert_eq!(asked, ((0, 2), "deactivated".into()));
+
+    // He is back by the time the relay has no more of what came after the
+    // cursor. Whatever else it lets know is of no account.
+    world.tell(ALICE, true, None);
+    world.services().relayed = world.said().iter().map(account_frame).collect();
+    host.listen(&relay, SILENCE).await.unwrap();
+    while host.check_accounts().await.unwrap() > 0 {}
+    answer(&world, BOB, None);
+    world.services().relayed = vec![info("SomethingElse")];
+    host.listen(&relay, SILENCE).await.unwrap();
+    assert_eq!(to_be_asked(&world), (0, 2));
+    world.services().relayed = vec![info("OutdatedCursor")];
+    host.listen(&relay, SILENCE).await.unwrap();
+    assert_eq!(to_be_asked(&world), (2, 2));
+    while host.check_accounts().await.unwrap() > 0 {}
+    assert_eq!((world.count(RECORDS), told(&world)), (2, "active".into()));
+    let metrics = metrics(&host).await;
+    // Twice it was heard with no cursor, and once it was behind the cursor.
+    assert!(metrics.contains("daemon_relay_gaps_total 3"), "{metrics}");
+
+    // What was said of an account whose host could not be asked stands then.
+    answer(&world, BOB, Some(json!(500)));
+    world.tell(BOB, false, Some("deleted"));
+    check_accounts(&world, &host).await;
+    world.services().relayed = vec![info("OutdatedCursor")];
+    host.listen(&relay, SILENCE).await.unwrap();
+    answer(&world, BOB, Some(Value::Null));
+    while host.check_accounts().await.unwrap() > 0 {}
+    assert_eq!((world.count(RECORDS), told(&world)), (1, "deleted".into()));
+}
+
+#[tokio::test]
+async fn a_relay_behind_the_cursor_is_heard_from_now_on() {
     let world = World::new().await;
     world.post(BOB, 1, "b", "text");
     let Served { host, .. } = serve(&world).await;
@@ -1931,14 +2050,53 @@ async fn a_relay_that_does_not_know_the_cursor_is_heard_from_now_on() {
     world.tell(BOB, true, None);
     world.services().relayed = world.said().iter().map(account_frame).collect();
     host.listen(&relay, SILENCE).await.unwrap();
+    while host.check_accounts().await.unwrap() > 0 {}
 
-    let refusal = json!({ "error": "FutureCursor", "message": "cursor in the future" });
-    world.services().relayed = vec![frame(&json!({ "op": -1 }), &refusal)];
-    let error = host.listen(&relay, SILENCE).await.unwrap_err();
-    assert!(error.to_string().contains("FutureCursor"), "{error}");
+    // Another refusal leaves the cursor as it is.
+    for refused in ["ConsumerTooSlow", "FutureCursor"] {
+        let refusal = json!({ "error": refused, "message": "of the relay" });
+        world.services().relayed = vec![frame(&json!({ "op": -1 }), &refusal)];
+        let error = host.listen(&relay, SILENCE).await.unwrap_err();
+        assert!(error.to_string().contains(refused), "{error}");
+        assert_eq!(to_be_asked(&world).0, 0);
+    }
     host.listen(&relay, SILENCE).await.unwrap();
     let cursors = world.services().relay_cursors.clone();
-    assert_eq!(cursors, [None, Some("1".to_string()), None]);
+    let known = Some("1".to_string());
+    assert_eq!(cursors, [None, known.clone(), known, None]);
+    // What it said in between was not heard.
+    let (asked, all) = to_be_asked(&world);
+    assert_eq!(asked, all);
+}
+
+#[tokio::test]
+async fn an_account_whose_identity_changed_is_resolved_anew() {
+    for is_told in [false, true] {
+        let world = World::new().await;
+        let Served { host, .. } = serve(&world).await;
+        world.post(BOB, 1, "b", "text");
+        catch_up(&host).await;
+
+        // Bob moves. His former host goes on serving what it had.
+        let former = world.pds.state.read().unwrap().repos[BOB].clone();
+        let new_host = MockPds::start(BOB, ALICE, space(), world.clock.clone()).await;
+        world.move_account(BOB, &new_host);
+        if is_told {
+            let identity = json!({ "seq": 3, "did": BOB, "time": "2027-01-15T08:00:00.000Z" });
+            let told = frame(&json!({ "op": 1, "t": "#identity" }), &identity);
+            world.services().relayed = vec![told];
+            host.listen(&world.relay(), SILENCE).await.unwrap();
+        }
+        world.post(BOB, 2, "c", "text");
+        let of_bob =
+            |pds: &MockPds, repo| pds.state.write().unwrap().repos.insert(BOB.into(), repo);
+        let moved = of_bob(&world.pds, former).unwrap();
+        of_bob(&new_host, moved);
+        world.advance(300);
+        catch_up(&host).await;
+        let held = if is_told { "b c" } else { "b" };
+        assert_eq!(records(&world).0, held);
+    }
 }
 
 #[tokio::test]
@@ -2017,8 +2175,13 @@ async fn a_relay_of_the_network_is_heard() {
         "it goes on for as long as it is heard"
     );
     let metrics = metrics(&host).await;
-    let heard = "daemon_relay_account_events_total{held=\"no\"} ";
-    assert!(metrics.contains(heard), "{metrics}");
+    for heard in [
+        "daemon_relay_account_events_total{held=\"no\"} ",
+        "daemon_relay_identity_events_total ",
+        "daemon_relay_gaps_total 1",
+    ] {
+        assert!(metrics.contains(heard), "{heard} in {metrics}");
+    }
     assert!(!metrics.contains("daemon_relay{value=\"seq\"} 0"));
     let cursor = "SELECT value FROM meta WHERE key LIKE 'relay:%'";
     assert!(world.count(cursor) > 0);

@@ -2,7 +2,7 @@
 //! account's host says on a relay when that changes, as it does for public
 //! repos, and is then asked itself: a relay also passes on what a former host
 //! says. It is asked as well after it refuses to serve a repo, which is about
-//! one space only.
+//! one space only, and after a relay could not be heard from where it was left.
 
 use crate::client::account::status_at_pds;
 use crate::error::DaemonError;
@@ -162,30 +162,35 @@ impl Host {
         Ok(())
     }
 
-    /// What the account's present host says of it. Where it does not say,
-    /// what a relay said stands. An account that it does not have is deleted
-    /// only if a relay said so, as the host may have lost it.
+    /// What the account's present host says of it. Where it has no such
+    /// account, or its directory no such DID, what a relay said stands, and
+    /// nothing changes if no relay said anything: the host may have lost it.
+    /// Where it cannot be asked, what a relay said stands unless that is that
+    /// the account is deleted, which no failure may bring about.
     async fn account_state(
         &self,
         did: &Did,
         heard: Option<String>,
     ) -> Result<Option<String>, DaemonError> {
         let said = match self.resolver.current_pds(did).await {
-            Ok(pds_url) => status_at_pds(&self.resources.safe_http, &pds_url, did).await,
+            Ok(Some(pds_url)) => status_at_pds(&self.resources.safe_http, &pds_url, did).await,
+            Ok(None) => Err(DaemonError::RepoNotFound),
             Err(error) => Err(error),
         };
         let did = did.as_str();
         match (said, heard) {
             (Ok(answer), _) => Ok(Some(state_of(answer.active, &answer.status))),
             (Err(DaemonError::RepoNotFound), None) => {
-                tracing::warn!(did, "a host lacks an account that no relay said is deleted");
+                tracing::warn!(did, "an account that no relay said is deleted is not found");
                 Ok(None)
             }
-            (Err(error), None) => Err(error),
-            (Err(error), Some(heard)) => {
+            (Err(error), Some(heard))
+                if heard != DELETED || matches!(error, DaemonError::RepoNotFound) =>
+            {
                 tracing::info!(did, %error, heard, "what a relay said of an account stands");
                 Ok(Some(heard))
             }
+            (Err(error), _) => Err(error),
         }
     }
 }
