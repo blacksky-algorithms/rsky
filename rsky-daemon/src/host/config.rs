@@ -119,6 +119,14 @@ pub struct HostConfig {
     #[arg(long, env = "DAEMON_REFRESH_ISSUER_DID")]
     pub refresh_issuer: Option<String>,
 
+    /// The only service that may ask for a blob of a space.
+    #[arg(long, env = "DAEMON_BLOB_ISSUER_DID")]
+    pub blob_issuer: Option<String>,
+
+    /// How many blobs are passed on at once. More are told to try again.
+    #[arg(long, env = "DAEMON_BLOBS_AT_ONCE", default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..))]
+    pub blobs_at_once: u16,
+
     #[arg(long, env = "DAEMON_PLC_URL")]
     pub plc_url: Option<String>,
 

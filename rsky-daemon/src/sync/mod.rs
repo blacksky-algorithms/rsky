@@ -316,6 +316,17 @@ impl<S: SpaceStore> SpaceSyncer<S> {
 
     /// Fetch and CIDv1-raw-SHA256-verify a single blob from a writer's repo host.
     pub async fn fetch_blob(&self, repo: &Did, cid: &Cid) -> Result<Bytes, DaemonError> {
+        let id = self.resources.resolver.resolve(repo, false).await?;
+        self.fetch_blob_from(&id.pds_url, repo, cid).await
+    }
+
+    /// As [`Self::fetch_blob`], from a host the caller has resolved.
+    pub async fn fetch_blob_from(
+        &self,
+        host: &Url,
+        repo: &Did,
+        cid: &Cid,
+    ) -> Result<Bytes, DaemonError> {
         let _permit = self
             .resources
             .blob_transfer_limiter
@@ -323,11 +334,10 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             .await
             .map_err(|_| DaemonError::Store("blob limiter closed".into()))?;
         let cred = self.ensure_credential().await?;
-        let id = self.resources.resolver.resolve(repo, false).await?;
         let client = HttpRepoHost::new(&self.resources.safe_http);
         client
             .get_blob(
-                &id.pds_url,
+                host,
                 &self.config.space,
                 repo,
                 cid,

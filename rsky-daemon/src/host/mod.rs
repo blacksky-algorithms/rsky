@@ -24,10 +24,12 @@ use crate::host::outbox::{Projector, HOUR_SECS};
 use crate::host::source::{Binding, SpaceSource, Stage, Tools, ACTIVE, DELETING, REGISTERED};
 use crate::host::store::SpaceHandle;
 use crate::host::stream::log::{self, Cause, Log, DELETED};
-use crate::identity::RskyIdentityResolver;
+use crate::identity::{IdentityResolver, RskyIdentityResolver};
 use crate::store::sqlite::db_err;
 use crate::sync::{SpaceSyncer, SweepReport, SyncerResources, DEFAULT_MAX_BLOB_BYTES};
-use crate::types::{Clock, NotifyConfig, SpaceSyncerConfig};
+use crate::types::{Clock, Did, NotifyConfig, SpaceSyncerConfig};
+use bytes::Bytes;
+use lexicon_cid::Cid;
 use rsky_identity::safe_fetch::{NetworkPolicy, SafeClient};
 use rsky_space::SpaceId;
 use rusqlite::{params, OptionalExtension};
@@ -35,7 +37,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -48,6 +50,8 @@ const LEASE_SECS: i64 = 900;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_WAIT: Duration = Duration::from_secs(1);
 const ACCOUNTS_WAIT: Duration = Duration::from_secs(60);
+/// One slow host then cannot hold all the room there is.
+const BLOBS_PER_HOST: usize = 2;
 
 const STATIC: i64 = 1;
 const LISTED: i64 = 2;
@@ -70,12 +74,23 @@ pub struct Host {
     keeps_stream: bool,
     /// The syncers of the spaces in use, with their credentials.
     live: Mutex<HashMap<i64, Arc<Syncer>>>,
+    /// Room for the blobs being passed on, each kept until it is sent.
+    blob_room: Arc<Semaphore>,
+    /// How many blobs each host is being asked for.
+    blob_turns: Mutex<HashMap<String, usize>>,
     running: Mutex<HashSet<i64>>,
     /// Whether the spaces were listed since the start.
     listed: AtomicBool,
     due: Notify,
     rediscover: Arc<Notify>,
     written: Arc<Notify>,
+}
+
+/// What became of a request for a blob.
+pub(crate) enum Blob {
+    Found(Bytes),
+    Missing,
+    Busy,
 }
 
 /// A space taken up to be synced.
@@ -97,6 +112,44 @@ struct Running<'a>(&'a Mutex<HashSet<i64>>, i64);
 impl Drop for Running<'_> {
     fn drop(&mut self) {
         lock(self.0).remove(&self.1);
+    }
+}
+
+/// One of the few blobs a host is asked for at once.
+struct Turn<'a>(&'a Mutex<HashMap<String, usize>>, String);
+
+impl<'a> Turn<'a> {
+    fn take(turns: &'a Mutex<HashMap<String, usize>>, host: String) -> Option<Self> {
+        let mut taken = lock(turns);
+        if taken.get(&host) == Some(&BLOBS_PER_HOST) {
+            return None;
+        }
+        *taken.entry(host.clone()).or_default() += 1;
+        Some(Self(turns, host))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut taken = lock(self.0);
+        let left = taken.get(&self.1).map_or(0, |held| held - 1);
+        if left == 0 {
+            taken.remove(&self.1);
+        } else {
+            taken.insert(self.1.clone(), left);
+        }
+    }
+}
+
+/// A blob and the room it takes, which is given back once it is sent.
+struct Kept {
+    blob: Bytes,
+    _room: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for Kept {
+    fn as_ref(&self) -> &[u8] {
+        &self.blob
     }
 }
 
@@ -123,7 +176,8 @@ impl Host {
         ));
         let resources = SyncerResources {
             recovery_limiter: Arc::new(Semaphore::new(2)),
-            blob_transfer_limiter: Arc::new(Semaphore::new(1)),
+            // No more are let in than there is room for, so none waits here.
+            blob_transfer_limiter: Arc::new(Semaphore::new(config.blobs_at_once.into())),
             safe_http: SafeClient::new(policy, HTTP_TIMEOUT)?,
             resolver: resolver.clone(),
             metrics: metrics.clone(),
@@ -213,6 +267,7 @@ impl Host {
                 None => identity.notify_secret(),
             },
             listed: AtomicBool::new(config.spaces_url.is_none()),
+            blob_room: Arc::new(Semaphore::new(config.blobs_at_once.into())),
             config,
             db,
             clock,
@@ -225,6 +280,7 @@ impl Host {
             destinations,
             keeps_stream,
             live: Mutex::default(),
+            blob_turns: Mutex::default(),
             running: Mutex::default(),
             due: Notify::new(),
             rediscover,
@@ -531,22 +587,74 @@ impl Host {
             // It may have been made anew since, so all its writers are listed.
             lock(&self.live).remove(&job.id);
         }
-        let syncer = self.syncer(&job);
+        let syncer = self.syncer(job.id, &job.space, job.generation, job.life);
         let outcome = bring_up_to_date(&syncer, job.wake).await;
         if let Err(error) = self.finish(&job, &syncer, outcome).await {
             tracing::error!(space = %job.space.space_ref(), %error, "could not note a sync");
         }
     }
 
-    fn syncer(&self, job: &Job) -> Arc<Syncer> {
+    /// A blob of a writer in a space in use, from the host that keeps it.
+    /// Nothing of it is stored here.
+    pub(crate) async fn blob(
+        &self,
+        space: &SpaceId,
+        repo: &Did,
+        cid: &Cid,
+    ) -> Result<Blob, DaemonError> {
+        let Ok(room) = self.blob_room.clone().try_acquire_owned() else {
+            return Ok(Blob::Busy);
+        };
+        let Some((id, generation, life)) = self.in_use(space).await? else {
+            return Ok(Blob::Missing);
+        };
+        let host = self.resolver.resolve(repo, false).await?.pds_url;
+        let Some(_turn) = Turn::take(&self.blob_turns, host.authority().to_string()) else {
+            return Ok(Blob::Busy);
+        };
+        let syncer = self.syncer(id, space, generation, life);
+        match syncer.fetch_blob_from(&host, repo, cid).await {
+            Ok(blob) => Ok(Blob::Found(Bytes::from_owner(Kept { blob, _room: room }))),
+            Err(DaemonError::BlobNotFound(_) | DaemonError::RepoNotFound) => Ok(Blob::Missing),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The id, generation and life of a space that is being synced.
+    async fn in_use(&self, space: &SpaceId) -> Result<Option<(i64, i64, i64)>, DaemonError> {
+        let (space, time) = (space.space_ref(), self.clock.now());
+        self.db
+            .read(move |tx| {
+                let found: Option<(i64, i64)> = tx
+                    .query_row(
+                        "SELECT id, generation FROM spaces WHERE space = ?1
+                         AND status = 'wanted' AND absent_since IS NULL AND sources != 0",
+                        [space],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                let Some((id, generation)) = found else {
+                    return Ok(None);
+                };
+                let life = match Log::of(tx, time)? {
+                    Some(log) => log.life(id)?,
+                    None => 0,
+                };
+                Ok(Some((id, generation, life)))
+            })
+            .await
+    }
+
+    fn syncer(&self, id: i64, space: &SpaceId, generation: i64, life: i64) -> Arc<Syncer> {
         let mut live = lock(&self.live);
-        if let Some(syncer) = live.get(&job.id) {
+        if let Some(syncer) = live.get(&id) {
             let store = syncer.store();
-            if (store.generation, store.life) == (job.generation, job.life) {
+            if (store.generation, store.life) == (generation, life) {
                 return syncer.clone();
             }
         }
-        let mut config = SpaceSyncerConfig::new(job.space.clone());
+        let mut config = SpaceSyncerConfig::new(space.clone());
         config.clock = self.clock.clone();
         if self.keeps_stream {
             config.confirms_empty = true;
@@ -558,14 +666,14 @@ impl Host {
             .clone()
             .map(|endpoint| NotifyConfig {
                 endpoint,
-                token: self.notify_token(&job.space),
+                token: self.notify_token(space),
             });
         let handle = SpaceHandle {
             db: self.db.clone(),
-            id: job.id,
-            generation: job.generation,
-            life: job.life,
-            space: job.space.clone(),
+            id,
+            generation,
+            life,
+            space: space.clone(),
             projectors: self.projectors(),
             written: self.written.clone(),
             clock: self.clock.clone(),
@@ -574,10 +682,10 @@ impl Host {
         let syncer = Arc::new(SpaceSyncer::new(
             config,
             Arc::new(handle),
-            self.source.auth_provider(job.generation),
+            self.source.auth_provider(generation),
             self.resources.clone(),
         ));
-        live.insert(job.id, syncer.clone());
+        live.insert(id, syncer.clone());
         syncer
     }
 
@@ -815,4 +923,29 @@ fn take_binding(
         return Ok(());
     }
     db::wake(tx, id, Wake::Sweep, now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_is_given_two_turns_and_is_forgotten_once_they_end() {
+        let turns = Mutex::default();
+        let take = |host: &str| Turn::take(&turns, host.to_string());
+        let (first, second) = (take("slow.test"), take("slow.test"));
+        assert!(first.is_some() && second.is_some());
+        assert!(take("slow.test").is_none());
+        let other = take("other.test");
+        assert!(other.is_some());
+        assert_eq!(lock(&turns).len(), 2);
+
+        drop(first);
+        assert_eq!(lock(&turns).get("slow.test"), Some(&1));
+        let again = take("slow.test");
+        assert!(again.is_some());
+        assert!(take("slow.test").is_none());
+        drop((second, again, other));
+        assert!(lock(&turns).is_empty());
+    }
 }

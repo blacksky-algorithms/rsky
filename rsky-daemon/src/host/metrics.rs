@@ -18,6 +18,7 @@ pub struct HostMetrics {
     pub(crate) outbox: IntGaugeVec,
     streamed: IntCounterVec,
     pub(crate) stream: IntGaugeVec,
+    blobs: IntCounterVec,
 }
 
 impl Default for HostMetrics {
@@ -81,6 +82,7 @@ impl Default for HostMetrics {
                 &[],
             ),
             stream: gauges("daemon_stream", "State of the stream", &["value"]),
+            blobs: counters("daemon_blobs_total", "Blobs asked for", &["result"]),
             registry,
         }
     }
@@ -113,6 +115,10 @@ impl HostMetrics {
 
     pub(crate) fn streamed(&self, messages: u64) {
         self.streamed.with_label_values(&[]).inc_by(messages);
+    }
+
+    pub(crate) fn blob(&self, result: &str) {
+        self.blobs.with_label_values(&[result]).inc();
     }
 
     pub(crate) fn render(&self) -> String {

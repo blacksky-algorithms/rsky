@@ -402,7 +402,7 @@ impl MockPds {
             )
             .route("/xrpc/com.atproto.space.getRepo", get(hold_get_repo))
             .route("/xrpc/com.atproto.space.listBlobs", get(handle_list_blobs))
-            .route("/xrpc/com.atproto.space.getBlob", get(handle_get_blob))
+            .route("/xrpc/com.atproto.space.getBlob", get(hold_get_blob))
             .route(
                 "/xrpc/com.atproto.sync.getRepoStatus",
                 get(hold_repo_status),
@@ -960,6 +960,17 @@ async fn handle_get_blob(
         out[0] ^= 0xff;
     }
     (StatusCode::OK, out).into_response()
+}
+
+async fn hold_get_blob(
+    State(state): State<Arc<RwLock<MockPdsState>>>,
+    headers: HeaderMap,
+    Query(params): Query<GetBlobParams>,
+) -> Response {
+    let repo = format!("blob of {}", params.repo);
+    let answer = handle_get_blob(State(state.clone()), headers, Query(params)).await;
+    hold(&state, &repo).await;
+    answer
 }
 
 pub fn build_syncer(
