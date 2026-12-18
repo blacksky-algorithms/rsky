@@ -19,6 +19,8 @@ pub struct HostMetrics {
     streamed: IntCounterVec,
     pub(crate) stream: IntGaugeVec,
     blobs: IntCounterVec,
+    relay_accounts: IntCounterVec,
+    relay: IntGaugeVec,
 }
 
 impl Default for HostMetrics {
@@ -83,6 +85,12 @@ impl Default for HostMetrics {
             ),
             stream: gauges("daemon_stream", "State of the stream", &["value"]),
             blobs: counters("daemon_blobs_total", "Blobs asked for", &["result"]),
+            relay_accounts: counters(
+                "daemon_relay_account_events_total",
+                "Account events heard on the relay",
+                &["held"],
+            ),
+            relay: gauges("daemon_relay", "State of the relay connection", &["value"]),
             registry,
         }
     }
@@ -115,6 +123,17 @@ impl HostMetrics {
 
     pub(crate) fn streamed(&self, messages: u64) {
         self.streamed.with_label_values(&[]).inc_by(messages);
+    }
+
+    pub(crate) fn relay_account(&self, is_held: bool, seq: i64) {
+        let held = if is_held { "yes" } else { "no" };
+        self.relay_accounts.with_label_values(&[held]).inc();
+        self.relay.with_label_values(&["seq"]).set(seq);
+    }
+
+    pub(crate) fn relay_connected(&self, is_connected: bool) {
+        let connected = i64::from(is_connected);
+        self.relay.with_label_values(&["connected"]).set(connected);
     }
 
     pub(crate) fn blob(&self, result: &str) {

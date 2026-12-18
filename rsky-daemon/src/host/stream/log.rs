@@ -31,9 +31,12 @@ CREATE TABLE accounts (
     status TEXT NOT NULL DEFAULT 'active',
     -- How often the account has ceased to be active.
     epoch INTEGER NOT NULL DEFAULT 0,
-    checked_at INTEGER NOT NULL
+    -- What a relay said of it since its host was last asked.
+    heard TEXT,
+    -- When its host is to be asked about it, if there is reason to.
+    ask_at INTEGER
 ) WITHOUT ROWID;
-CREATE INDEX accounts_checked ON accounts (checked_at);
+CREATE INDEX accounts_asked ON accounts (ask_at) WHERE ask_at IS NOT NULL;
 CREATE INDEX repo_heads_repo ON repo_heads (repo);
 -- How often the space has ended. It may be opened anew, at the same address.
 ALTER TABLE spaces ADD COLUMN life INTEGER NOT NULL DEFAULT 0;
@@ -121,7 +124,7 @@ impl<'a> Log<'a> {
             )
             .map_err(db_err)?;
         tx.execute(
-            "INSERT INTO accounts (did, checked_at) SELECT DISTINCT repo, 0 FROM repo_heads",
+            "INSERT INTO accounts (did, ask_at) SELECT DISTINCT repo, 0 FROM repo_heads",
             [],
         )
         .map_err(db_err)?;
@@ -284,23 +287,23 @@ impl<'a> Log<'a> {
         self.append("spaceDeleted", &of, None, Some(cause.name()))
     }
 
-    /// Note an author whose account is to be checked from time to time.
+    /// Note an author, of whose account a relay may tell.
     pub fn author(&self, did: &str) -> Result<(), DaemonError> {
         self.tx
             .execute(
-                "INSERT INTO accounts (did, checked_at) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
-                params![did, self.now.timestamp()],
+                "INSERT INTO accounts (did) VALUES (?1) ON CONFLICT DO NOTHING",
+                [did],
             )
             .map_err(db_err)?;
         Ok(())
     }
 
-    /// Have an author's account checked at once.
+    /// Have the host of an author's account asked about it.
     pub fn doubt(&self, did: &str) -> Result<(), DaemonError> {
         self.tx
             .execute(
-                "INSERT INTO accounts (did, checked_at) VALUES (?1, 0)
-                 ON CONFLICT (did) DO UPDATE SET checked_at = 0",
+                "INSERT INTO accounts (did, ask_at) VALUES (?1, 0)
+                 ON CONFLICT (did) DO UPDATE SET ask_at = 0",
                 [did],
             )
             .map_err(db_err)?;

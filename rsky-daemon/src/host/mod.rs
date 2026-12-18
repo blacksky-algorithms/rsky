@@ -8,6 +8,7 @@ pub mod identity;
 pub mod import;
 pub mod metrics;
 pub mod outbox;
+pub mod relay;
 pub mod server;
 pub mod source;
 pub mod store;
@@ -82,6 +83,8 @@ pub struct Host {
     /// Whether the spaces were listed since the start.
     listed: AtomicBool,
     due: Notify,
+    /// A relay told of an account that is held.
+    doubted: Notify,
     rediscover: Arc<Notify>,
     written: Arc<Notify>,
 }
@@ -220,6 +223,10 @@ impl Host {
                 let message = "the stream has an address but no subscribers";
                 return Err(DaemonError::Identity(message.into()));
             }
+            if config.relay_url.is_none() {
+                let message = "the stream has an address but no relay to hear of accounts on";
+                return Err(DaemonError::Identity(message.into()));
+            }
         }
 
         let db = Db::open(&config.db_path)?;
@@ -283,6 +290,7 @@ impl Host {
             blob_turns: Mutex::default(),
             running: Mutex::default(),
             due: Notify::new(),
+            doubted: Notify::new(),
             rediscover,
             written: Arc::new(Notify::new()),
         }))
@@ -316,6 +324,13 @@ impl Host {
         if self.keeps_stream {
             let (host, stopped) = (self.clone(), stop.clone());
             loops.spawn(async move { host.keep_checking_accounts(stopped).await });
+            match self.config.relay_url.clone() {
+                Some(relay) => {
+                    let (host, stopped) = (self.clone(), stop.clone());
+                    loops.spawn(async move { host.keep_hearing(relay, stopped).await });
+                }
+                None => tracing::warn!("no relay is named, so no account is known to be deleted"),
+            }
         }
         for destination in &self.destinations {
             let (host, to, stopped) = (self.clone(), destination.clone(), stop.clone());
@@ -375,6 +390,7 @@ impl Host {
             };
             tokio::select! {
                 () = stop.cancelled() => {}
+                () = self.doubted.notified() => {}
                 () = tokio::time::sleep(wait) => {}
             }
         }

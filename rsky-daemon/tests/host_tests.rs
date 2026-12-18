@@ -1419,7 +1419,8 @@ async fn the_program_serves_until_it_is_told_to_stop() {
             program
                 .env("DAEMON_METRICS_PORT", metrics_port.to_string())
                 .env("DAEMON_STREAM_BIND", format!("127.0.0.1:{stream_port}"))
-                .env("DAEMON_STREAM_SUBSCRIBER_DIDS", "did:web:indexer.test");
+                .env("DAEMON_STREAM_SUBSCRIBER_DIDS", "did:web:indexer.test")
+                .env("DAEMON_RELAY_URL", "http://127.0.0.1:1");
             let status = "xrpc/network.bsky.jetstream.spaces.getStatus";
             urls.push((format!("http://127.0.0.1:{stream_port}/{status}"), 401));
             urls.push((format!("http://127.0.0.1:{metrics_port}/metrics"), 200));

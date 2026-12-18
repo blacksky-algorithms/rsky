@@ -373,6 +373,7 @@ mod tests {
         arguments.extend(["--signing-key", &key, "--db-path", path.to_str().unwrap()]);
         arguments.extend(["--stream-bind", "127.0.0.1:0"]);
         arguments.extend(["--stream-subscribers", "did:web:indexer.test"]);
+        arguments.extend(["--relay-url", "https://relay.test"]);
         let config = HostConfig::parse_from(arguments);
         let host = Host::open(config, Arc::new(SystemClock)).await.unwrap();
         let stop = CancellationToken::new();

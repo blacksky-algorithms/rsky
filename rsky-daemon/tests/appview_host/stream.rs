@@ -1,9 +1,11 @@
 use crate::lexicon::{assert_frame, assert_output};
 use crate::world::{
-    catch_up, did_document, rev, space, World, ALICE, BOB, DAEMON, POST, SPACE_TYPE,
+    account_frame, catch_up, did_document, frame, rev, space, RelayEnd, World, ALICE, BOB, DAEMON,
+    POST, SPACE_TYPE,
 };
 use futures_util::{SinkExt, StreamExt};
 use rsky_daemon::host::identity::ServiceIdentity;
+use rsky_daemon::host::relay::SILENCE;
 use rsky_daemon::host::stream::{log, GET_STATUS, SUBSCRIBE};
 use rsky_daemon::host::Host;
 use rsky_daemon::test_support::{Gate, MockPds};
@@ -19,6 +21,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error, Message};
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 const INDEXER: &str = "did:plc:indexer00000000000000001";
 const LIKE: &str = "app.bsky.feed.like";
@@ -217,12 +220,32 @@ fn held(world: &World) -> Vec<(String, String, String, String)> {
     rows.unwrap().collect::<Result<_, _>>().unwrap()
 }
 
-fn say(world: &World, did: &str, status: Option<Value>) {
+/// What the host of an account answers about it from now on, without a word
+/// on the relay.
+fn answer(world: &World, did: &str, status: Option<Value>) {
     let statuses = &mut world.pds.state.write().unwrap().account_statuses;
     match status {
         Some(status) => statuses.insert(did.into(), status),
         None => statuses.remove(did),
     };
+}
+
+/// The state of an account changes: its host says so on the relay, and
+/// answers the same.
+fn say(world: &World, did: &str, status: Option<Value>) {
+    match &status {
+        None => world.tell(did, true, None),
+        Some(Value::Null) => world.tell(did, false, Some("deleted")),
+        Some(said) => world.tell(did, false, said["status"].as_str()),
+    }
+    answer(world, did, status);
+}
+
+/// Have the host hear what was said on the relay since.
+async fn hear(world: &World, host: &Host) {
+    for account in world.said() {
+        host.hear(&world.relay(), account).await.unwrap();
+    }
 }
 
 fn deleted(did: &str) -> Value {
@@ -237,9 +260,9 @@ fn restore_account(world: &World, did: &str) {
     say(world, did, None);
 }
 
-/// Have every account checked that is due a day later.
+/// Have the relay heard, and the hosts asked that are to be.
 async fn check_accounts(world: &World, host: &Arc<Host>) {
-    world.advance(86_400);
+    hear(world, host).await;
     while host.check_accounts().await.unwrap() > 0 {}
 }
 
@@ -299,7 +322,7 @@ async fn step(world: &World, host: &Arc<Host>, number: usize) {
         _ => drop(world.post(ALICE, 30, "e", "last")),
     }
     catch_up(host).await;
-    while host.check_accounts().await.unwrap() > 0 {}
+    check_accounts(world, host).await;
     // An account that has come back is synced now.
     catch_up(host).await;
 }
@@ -570,15 +593,16 @@ async fn a_subscriber_gets_what_it_asks_for() {
     let served = serve(&world).await;
     catch_up(&served.host).await;
     say(&world, BOB, Some(json!({ "did": BOB, "active": false })));
-    while served.host.check_accounts().await.unwrap() > 0 {}
+    check_accounts(&world, &served.host).await;
     world.advance(90_000);
-    assert_eq!(served.host.check_accounts().await.unwrap(), 2);
+    assert_eq!(served.host.check_accounts().await.unwrap(), 0);
     world.fault(|faults| faults.space_deleted = true);
     catch_up(&served.host).await;
     world.fault(|faults| faults.space_deleted = false);
     world.advance(3600);
     catch_up(&served.host).await;
     say(&world, BOB, None);
+    hear(&world, &served.host).await;
     assert_eq!(served.host.check_accounts().await.unwrap(), 1);
 
     let kinds = |messages: &[Value]| -> Vec<String> {
@@ -675,6 +699,11 @@ async fn only_a_known_service_may_subscribe() {
         assert!(matches!(opened.err(), Some(DaemonError::Identity(_))));
     }
     let config = world.config(&["--stream-bind", "127.0.0.1:0"]);
+    let opened = Host::open(config, world.clock.clone()).await;
+    assert!(matches!(opened.err(), Some(DaemonError::Identity(_))));
+    // Nor without a relay, on which it would hear of accounts.
+    let mut config = world.config(&STREAM);
+    config.relay_url = None;
     let opened = Host::open(config, world.clock.clone()).await;
     assert!(matches!(opened.err(), Some(DaemonError::Identity(_))));
 }
@@ -786,30 +815,48 @@ async fn a_reader_that_compares_the_archive_id_notices_a_new_database() {
 }
 
 #[tokio::test]
-async fn an_account_is_deleted_when_the_host_it_is_at_says_so() {
+async fn an_account_is_deleted_when_its_host_says_so_on_the_relay() {
     let world = World::new().await;
     world.post(ALICE, 1, "a", "text");
     world.post(BOB, 2, "b", "text");
     let served = serve(&world).await;
     catch_up(&served.host).await;
     let host = &served.host;
-    assert_eq!(host.check_accounts().await.unwrap(), 0);
     let inactive =
         |did: &str, status: &str| json!({ "did": did, "active": false, "status": status });
 
-    // Only the host it is at now is asked, and it has the account.
+    // No host is asked about an account without a reason.
+    world.advance(30 * 86_400);
+    assert_eq!(host.check_accounts().await.unwrap(), 0);
+    let asked = world.pds.state.read().unwrap().status_requests.clone();
+    assert_eq!(asked, [] as [&str; 0]);
+
+    // A host that is to be asked and cannot say is asked again an hour later.
+    answer(&world, BOB, Some(json!(500)));
+    let ask_now = format!("UPDATE accounts SET ask_at = 0 WHERE did = '{BOB}'");
+    world.database().execute_batch(&ask_now).unwrap();
+    for _ in 0..2 {
+        assert_eq!(host.check_accounts().await.unwrap(), 1);
+        assert_eq!(host.check_accounts().await.unwrap(), 0);
+        world.advance(3600);
+    }
+    answer(&world, BOB, None);
+    assert_eq!(host.check_accounts().await.unwrap(), 1);
+    world.advance(3600);
+    assert_eq!(host.check_accounts().await.unwrap(), 0);
+    assert_eq!((world.count(RECORDS), told(&world)), (2, String::new()));
+
+    // A relay also passes on what a former host says. The one it is at now is
+    // asked, and that has the account.
     delete_account(&world, BOB);
     let elsewhere = World::new().await;
     let there = elsewhere.services().documents[BOB].clone();
     let here = world.services().documents.insert(BOB.into(), there);
     check_accounts(&world, host).await;
     assert_eq!((world.count(RECORDS), told(&world)), (2, String::new()));
-
-    // The directory does not know it.
-    world.services().documents.remove(BOB);
-    check_accounts(&world, host).await;
-    assert_eq!((world.count(RECORDS), told(&world)), (2, String::new()));
     world.services().documents.insert(BOB.into(), here.unwrap());
+    restore_account(&world, BOB);
+    check_accounts(&world, host).await;
 
     say(&world, BOB, Some(inactive(BOB, "deactivated")));
     check_accounts(&world, host).await;
@@ -818,11 +865,26 @@ async fn an_account_is_deleted_when_the_host_it_is_at_says_so() {
     check_accounts(&world, host).await;
     assert_eq!((world.count(RECORDS), told(&world)), (2, "active".into()));
 
+    // What its host answers counts for more than what was said on the relay.
+    world.tell(BOB, false, Some("deactivated"));
+    check_accounts(&world, host).await;
+    assert_eq!(told(&world), "active");
+    // Where the host does not answer, what was said stands.
+    answer(&world, BOB, Some(json!(500)));
+    world.tell(BOB, false, Some("takendown"));
+    check_accounts(&world, host).await;
+    assert_eq!(
+        (world.count(RECORDS), told(&world)),
+        (2, "takendown".into())
+    );
+    say(&world, BOB, None);
+    check_accounts(&world, host).await;
+
     delete_account(&world, BOB);
     check_accounts(&world, host).await;
     assert_eq!((world.count(RECORDS), told(&world)), (1, "deleted".into()));
 
-    // It may also say so in as many words.
+    // Its host may also answer so in as many words.
     restore_account(&world, BOB);
     check_accounts(&world, host).await;
     catch_up(host).await;
@@ -831,6 +893,13 @@ async fn an_account_is_deleted_when_the_host_it_is_at_says_so() {
     say(&world, BOB, Some(deleted(BOB)));
     check_accounts(&world, host).await;
     assert_eq!((world.count(RECORDS), told(&world)), (1, "deleted".into()));
+
+    // It is deleted as well if the directory no longer knows it.
+    world.services().documents.remove(ALICE);
+    world.tell(ALICE, false, Some("deleted"));
+    check_accounts(&world, host).await;
+    assert_eq!(world.count(RECORDS), 0);
+    assert_eq!(told(&world), "deleted, deleted, spaceDeleted");
 }
 
 #[tokio::test]
@@ -911,12 +980,10 @@ async fn what_was_fetched_before_an_owner_left_is_not_stored_once_they_are_back(
         };
         gate.reached.notified().await;
         delete_account(&world, ALICE);
-        while host.check_accounts().await.unwrap() > 0 {}
+        check_accounts(&world, &host).await;
         assert_eq!(world.count(RECORDS), 0);
         restore_account(&world, ALICE);
-        let ask_now = "UPDATE accounts SET checked_at = 0";
-        world.database().execute_batch(ask_now).unwrap();
-        while host.check_accounts().await.unwrap() > 0 {}
+        check_accounts(&world, &host).await;
         // The space is opened again, and Bob is no longer in it.
         world.recreate_space();
         host.discover().await.unwrap();
@@ -959,7 +1026,7 @@ async fn what_was_fetched_before_an_account_ceased_is_not_stored() {
             let said = json!({ "did": BOB, "active": false, "status": status });
             say(&world, BOB, Some(said));
         }
-        while host.check_accounts().await.unwrap() > 0 {}
+        check_accounts(&world, &host).await;
         let held = i64::from(status != "deleted");
         assert_eq!((world.count(RECORDS), told(&world)), (held, status.into()));
         gates(&[]);
@@ -978,8 +1045,7 @@ async fn what_was_fetched_before_an_account_ceased_is_not_stored() {
 
         // Once it is back, its spaces are synced without a wait.
         restore_account(&world, BOB);
-        let ask_now = "UPDATE accounts SET checked_at = 0";
-        world.database().execute_batch(ask_now).unwrap();
+        hear(&world, &host).await;
         assert_eq!(host.sync_due().await.unwrap(), 0);
         while host.check_accounts().await.unwrap() > 0 {}
         assert_eq!(host.sync_due().await.unwrap(), 1);
@@ -995,6 +1061,8 @@ async fn a_doubt_raised_during_a_check_leads_to_another() {
     let Served { host, .. } = serve(&world).await;
     catch_up(&host).await;
     world.advance(86_400);
+    let ask_now = "UPDATE accounts SET ask_at = 0";
+    world.database().execute_batch(ask_now).unwrap();
     let gate = Arc::new(Gate::default());
     let name = format!("status of {BOB}");
     let state = world.pds.state.clone();
@@ -1050,41 +1118,39 @@ async fn a_repo_is_emptied_if_its_host_has_the_account() {
 }
 
 #[tokio::test]
-async fn an_account_its_host_has_lost_is_back_when_the_host_has_it_again() {
+async fn an_account_its_host_has_lost_is_kept() {
     for has_operations in [true, false] {
         let world = World::new().await;
         let Served { host, .. } = serve(&world).await;
         lose_repo(&world, &host, has_operations).await;
-        say(&world, BOB, Some(Value::Null));
-        // Its host is the one that knows, and it says there is no such account.
-        catch_up(&host).await;
-        assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
-        assert_eq!(host.check_accounts().await.unwrap(), 1);
-        assert_eq!((world.count(RECORDS), told(&world)), (0, "deleted".into()));
+        // What a former host once said on the relay is no longer of account.
+        world.tell(BOB, false, Some("deleted"));
+        check_accounts(&world, &host).await;
+        answer(&world, BOB, Some(Value::Null));
+        // Its host says there is no such account, and said nothing on the
+        // relay, as one that deletes an account does.
+        for _ in 0..2 {
+            catch_up(&host).await;
+            assert_eq!(host.check_accounts().await.unwrap(), 1);
+            assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
+            assert_eq!(host.check_accounts().await.unwrap(), 0);
+            world.advance(86_400);
+        }
 
         // Its data is restored.
-        say(&world, BOB, None);
+        answer(&world, BOB, None);
         world.fault(|faults| faults.writer_errors.clear());
         world.post(BOB, 3, "d", "text");
         catch_up(&host).await;
-        assert_eq!(
-            world.count(RECORDS),
-            0,
-            "not before its host is asked again"
-        );
-        check_accounts(&world, &host).await;
-        catch_up(&host).await;
-        let back = (3, "deleted, active".into());
-        assert_eq!((world.count(RECORDS), told(&world)), back);
+        assert_eq!((world.count(RECORDS), told(&world)), (3, String::new()));
 
         // Now the account has ended.
-        world.post(BOB, 4, "e", "text");
         world.pds.state.write().unwrap().repos.remove(BOB);
         delete_account(&world, BOB);
         world.advance(300);
         catch_up(&host).await;
         assert_eq!(world.count(RECORDS), 3);
-        assert_eq!(host.check_accounts().await.unwrap(), 1);
+        check_accounts(&world, &host).await;
         assert_eq!((world.count(RECORDS), told(&world)), (0, "deleted".into()));
     }
 }
@@ -1455,7 +1521,7 @@ async fn an_account_that_cannot_be_checked_holds_up_no_other() {
     world.post(BOB, 1, "b", "text");
     let Served { host, .. } = serve(&world).await;
     catch_up(&host).await;
-    let unknown = "INSERT INTO accounts (did, checked_at) VALUES ('nobody', 0)";
+    let unknown = "INSERT INTO accounts (did, ask_at) VALUES ('nobody', 0)";
     world.database().execute_batch(unknown).unwrap();
     world.pds.state.write().unwrap().repos.remove(BOB);
     delete_account(&world, BOB);
@@ -1479,6 +1545,7 @@ async fn an_account_is_left_as_it_is_while_no_stream_is_kept() {
     check_accounts(&world, &host).await;
     assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
     keep(log::STREAM_VERSION);
+    world.advance(3600);
     check_accounts(&world, &host).await;
     assert_eq!((world.count(RECORDS), told(&world)), (0, "deleted".into()));
 }
@@ -1500,7 +1567,7 @@ async fn a_daemon_syncs_though_its_accounts_cannot_be_checked() {
         stop.cancel();
         running.await.unwrap();
         // From now on the list of accounts cannot be read.
-        let unreadable = "INSERT OR IGNORE INTO accounts (did, checked_at) VALUES (x'ff', 0)";
+        let unreadable = "INSERT OR IGNORE INTO accounts (did, ask_at) VALUES (x'ff', 0)";
         world.database().execute_batch(unreadable).unwrap();
     }
 }
@@ -1528,15 +1595,15 @@ async fn a_repo_is_kept_while_its_host_cannot_say_why_it_is_gone() {
     let Served { host, .. } = serve(&world).await;
     lose_repo(&world, &host, true).await;
     let other = json!({ "did": ALICE, "active": true });
-    for answer in [json!(500), json!(429), json!("active"), other] {
-        say(&world, BOB, Some(answer));
+    for unclear in [json!(500), json!(429), json!("active"), other] {
+        answer(&world, BOB, Some(unclear));
         assert_eq!(catch_up(&host).await, 1, "it is asked again soon");
         assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
         world.advance(300);
     }
     for status in ["deactivated", "takendown"] {
         let said = json!({ "did": BOB, "active": false, "status": status });
-        say(&world, BOB, Some(said));
+        answer(&world, BOB, Some(said));
         world.advance(6 * 3600);
         assert_eq!(catch_up(&host).await, 1);
         assert_eq!(host.check_accounts().await.unwrap(), 1);
@@ -1544,7 +1611,7 @@ async fn a_repo_is_kept_while_its_host_cannot_say_why_it_is_gone() {
     }
 
     // The account active again, its host can tell.
-    say(&world, BOB, None);
+    answer(&world, BOB, None);
     world.advance(6 * 3600);
     catch_up(&host).await;
     assert_eq!(world.count(RECORDS), 0);
@@ -1561,17 +1628,19 @@ async fn open(world: &World, more: &[&str], is_served: bool) -> Arc<Host> {
 }
 
 #[tokio::test]
-async fn accounts_are_asked_about_also_while_the_stream_is_not_served() {
+async fn a_relay_is_heard_also_while_the_stream_is_not_served() {
     for has_operations in [true, false] {
         let world = World::new().await;
         let host = open(&world, &[], false).await;
         lose_repo(&world, &host, has_operations).await;
-        say(&world, BOB, Some(Value::Null));
+        answer(&world, BOB, Some(Value::Null));
         catch_up(&host).await;
         assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
 
-        // Nothing but a check asks about Alice, who has written nothing.
+        // Nothing but the relay has Alice asked about, who has written nothing.
         world.advance(86_400);
+        world.tell(ALICE, false, Some("deactivated"));
+        world.services().relayed = world.said().iter().map(account_frame).collect();
         let gate = Arc::new(Gate::default());
         let held_back = (format!("status of {ALICE}"), gate.clone());
         world.pds.state.write().unwrap().gates = [held_back].into();
@@ -1757,7 +1826,7 @@ async fn a_refused_repo_has_its_account_checked_at_once() {
         host.sync_due().await.unwrap();
         assert_eq!(told(&world), "");
         let status = json!({ "did": BOB, "active": false, "status": "takendown" });
-        say(&world, BOB, Some(status));
+        answer(&world, BOB, Some(status));
         assert_eq!(host.check_accounts().await.unwrap(), 1);
         assert_eq!(told(&world), "takendown");
 
@@ -1767,7 +1836,7 @@ async fn a_refused_repo_has_its_account_checked_at_once() {
         world.advance(300);
         catch_up(&host).await;
         assert_eq!(told(&world), "takendown");
-        say(&world, BOB, None);
+        answer(&world, BOB, None);
         assert_eq!(host.check_accounts().await.unwrap(), 1);
         assert_eq!(told(&world), "active");
     }
@@ -1779,7 +1848,7 @@ async fn the_host_checks_accounts_while_it_runs() {
     world.post(ALICE, 1, "a", "text");
     let before = world.host(&[]).await;
     catch_up(&before).await;
-    say(
+    answer(
         &world,
         ALICE,
         Some(json!({ "did": ALICE, "active": false })),
@@ -1798,6 +1867,161 @@ async fn the_host_checks_accounts_while_it_runs() {
     assert_eq!(message["account"], account);
     stop.cancel();
     running.await.unwrap();
+}
+
+async fn metrics(host: &Arc<Host>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/metrics", listener.local_addr().unwrap());
+    let router = host.router();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    reqwest::get(url).await.unwrap().text().await.unwrap()
+}
+
+#[tokio::test]
+async fn a_relay_is_heard_from_where_it_was_left() {
+    let world = World::new().await;
+    world.post(BOB, 1, "b", "text");
+    let Served { host, .. } = serve(&world).await;
+    catch_up(&host).await;
+    let relay = world.relay();
+
+    // Of all that a relay sends, only what is said of an account that is held
+    // has a host asked.
+    world.tell("did:plc:carol00000000000000000001", false, Some("deleted"));
+    delete_account(&world, BOB);
+    let mut frames = vec![
+        frame(&json!({ "op": 1, "t": "#commit" }), &json!({ "seq": 1 })),
+        frame(
+            &json!({ "op": 1, "t": "#account" }),
+            &json!({ "seq": "two" }),
+        ),
+        b"not a frame".to_vec(),
+    ];
+    frames.extend(world.said().iter().map(account_frame));
+    let other = json!({ "seq": 9, "did": BOB, "time": "2027-01-15T08:00:00.000Z", "active": true });
+    frames.push(frame(&json!({ "op": 1, "t": "#identity" }), &other));
+    world.services().relayed = frames;
+    host.listen(&relay, SILENCE).await.unwrap();
+    assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
+    assert_eq!(host.check_accounts().await.unwrap(), 1);
+    assert_eq!((world.count(RECORDS), told(&world)), (0, "deleted".into()));
+
+    // The next time it is asked for what came after.
+    host.listen(&relay, SILENCE).await.unwrap();
+    let cursors = world.services().relay_cursors.clone();
+    assert_eq!(cursors, [None, Some("2".to_string())]);
+    let metrics = metrics(&host).await;
+    for measured in [
+        "daemon_relay{value=\"seq\"} 2",
+        "daemon_relay{value=\"connected\"} 1",
+        "daemon_relay_account_events_total{held=\"yes\"} 1",
+        "daemon_relay_account_events_total{held=\"no\"} 1",
+    ] {
+        assert!(metrics.contains(measured), "{measured} in {metrics}");
+    }
+}
+
+#[tokio::test]
+async fn a_relay_that_does_not_know_the_cursor_is_heard_from_now_on() {
+    let world = World::new().await;
+    world.post(BOB, 1, "b", "text");
+    let Served { host, .. } = serve(&world).await;
+    catch_up(&host).await;
+    let relay = world.relay();
+    world.tell(BOB, true, None);
+    world.services().relayed = world.said().iter().map(account_frame).collect();
+    host.listen(&relay, SILENCE).await.unwrap();
+
+    let refusal = json!({ "error": "FutureCursor", "message": "cursor in the future" });
+    world.services().relayed = vec![frame(&json!({ "op": -1 }), &refusal)];
+    let error = host.listen(&relay, SILENCE).await.unwrap_err();
+    assert!(error.to_string().contains("FutureCursor"), "{error}");
+    host.listen(&relay, SILENCE).await.unwrap();
+    let cursors = world.services().relay_cursors.clone();
+    assert_eq!(cursors, [None, Some("1".to_string()), None]);
+}
+
+#[tokio::test]
+async fn a_relay_that_cannot_be_heard_is_an_error() {
+    let world = World::new().await;
+    let Served { host, .. } = serve(&world).await;
+    // It ends the connection without a word, or sends nothing for too long.
+    world.services().relay_ends = [RelayEnd::Drops, RelayEnd::Stays].into();
+    for silence in [SILENCE, Duration::from_millis(50)] {
+        host.listen(&world.relay(), silence).await.unwrap_err();
+    }
+    for nowhere in ["http://127.0.0.1:1", "relay://relay.test"] {
+        let nowhere = Url::parse(nowhere).unwrap();
+        host.listen(&nowhere, SILENCE).await.unwrap_err();
+    }
+}
+
+#[tokio::test]
+async fn a_relay_that_ends_is_heard_again() {
+    let world = World::new().await;
+    let Served { host, .. } = serve(&world).await;
+    world.services().relay_ends = [RelayEnd::Drops].into();
+    let stop = CancellationToken::new();
+    let running = {
+        let (host, stop) = (host.clone(), stop.clone());
+        tokio::spawn(async move { host.run(stop).await })
+    };
+    let heard_thrice = async {
+        while world.services().relay_cursors.len() < 3 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(30), heard_thrice);
+    waited.await.unwrap();
+    stop.cancel();
+    running.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_daemon_without_a_relay_keeps_its_stream() {
+    let world = World::new().await;
+    world.post(ALICE, 1, "a", "text");
+    let served = serve(&world).await;
+    served.stop.cancel();
+    let mut config = world.config(&[]);
+    config.relay_url = None;
+    let host = Host::open(config, world.clock.clone()).await.unwrap();
+    let stop = CancellationToken::new();
+    let running = {
+        let (host, stop) = (host.clone(), stop.clone());
+        tokio::spawn(async move { host.run(stop).await })
+    };
+    let synced = async {
+        while world.count(RECORDS) < 1 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(30), synced);
+    waited.await.unwrap();
+    stop.cancel();
+    running.await.unwrap();
+    assert_eq!(world.services().relay_cursors.len(), 0);
+}
+
+/// `RELAY_URL` is a relay of the network, whose account events are read for
+/// half a minute.
+#[tokio::test]
+#[ignore = "needs a relay of the network"]
+async fn a_relay_of_the_network_is_heard() {
+    let relay = Url::parse(&std::env::var("RELAY_URL").unwrap()).unwrap();
+    let world = World::new().await;
+    let Served { host, .. } = serve(&world).await;
+    let listening = tokio::time::timeout(Duration::from_secs(30), host.listen(&relay, SILENCE));
+    assert!(
+        listening.await.is_err(),
+        "it goes on for as long as it is heard"
+    );
+    let metrics = metrics(&host).await;
+    let heard = "daemon_relay_account_events_total{held=\"no\"} ";
+    assert!(metrics.contains(heard), "{metrics}");
+    assert!(!metrics.contains("daemon_relay{value=\"seq\"} 0"));
+    let cursor = "SELECT value FROM meta WHERE key LIKE 'relay:%'";
+    assert!(world.count(cursor) > 0);
 }
 
 /// `JETSTREAM_READER` is a program on the Go client of Jetstream that takes an

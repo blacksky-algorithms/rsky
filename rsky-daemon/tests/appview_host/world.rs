@@ -1,3 +1,4 @@
+use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -11,9 +12,12 @@ use rsky_daemon::host::source::LIST_SPACES;
 use rsky_daemon::host::Host;
 use rsky_daemon::test_support::{FaultConfig, MockClock, MockPds, RepoData};
 use rsky_daemon::{Clock, SpaceId};
+use rsky_lexicon::com::atproto::sync::SubscribeReposAccount;
+use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
+use url::Url;
 
 pub const ALICE: &str = "did:plc:alice0000000000000000001";
 pub const BOB: &str = "did:plc:bob000000000000000000001";
@@ -43,6 +47,30 @@ pub struct Services {
     pub vouched: Vec<Value>,
     pub vouching_fails: bool,
     pub vouches_nothing: bool,
+    /// The frames the relay sends to the next that subscribes.
+    pub relayed: Vec<Vec<u8>>,
+    /// The cursor each subscriber of the relay gave.
+    pub relay_cursors: Vec<Option<String>>,
+    /// How the relay ends its next connections, which it closes otherwise.
+    pub relay_ends: VecDeque<RelayEnd>,
+}
+
+#[derive(Clone, Copy)]
+pub enum RelayEnd {
+    /// Without a word.
+    Drops,
+    Stays,
+}
+
+/// A frame as a relay sends it.
+pub fn frame(header: &Value, body: &impl Serialize) -> Vec<u8> {
+    let mut frame = serde_ipld_dagcbor::to_vec(header).unwrap();
+    frame.extend(serde_ipld_dagcbor::to_vec(body).unwrap());
+    frame
+}
+
+pub fn account_frame(account: &SubscribeReposAccount) -> Vec<u8> {
+    frame(&json!({ "op": 1, "t": "#account" }), account)
 }
 
 type Shared = (Arc<Mutex<Services>>, Arc<MockClock>);
@@ -103,6 +131,29 @@ async fn vouch(
     .into_response()
 }
 
+async fn relay(
+    State((services, _)): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let (frames, end) = {
+        let mut services = services.lock().unwrap();
+        services.relay_cursors.push(query.get("cursor").cloned());
+        let frames = std::mem::take(&mut services.relayed);
+        (frames, services.relay_ends.pop_front())
+    };
+    upgrade.on_upgrade(move |mut socket| async move {
+        for frame in frames {
+            socket.send(Message::Binary(frame)).await.unwrap();
+        }
+        match end {
+            Some(RelayEnd::Stays) => std::future::pending().await,
+            Some(RelayEnd::Drops) => {}
+            None => drop(socket.close().await),
+        }
+    })
+}
+
 pub fn did_document(did: &str, pds: &str, keys: &[(&str, String)]) -> Value {
     let methods = keys.iter().map(|(id, key)| {
         json!({
@@ -130,6 +181,9 @@ pub struct World {
     services: Arc<Mutex<Services>>,
     url: String,
     repos: Mutex<HashMap<String, RepoData>>,
+    /// What hosts said of accounts on the relay that no daemon has heard yet,
+    /// and how many events there were.
+    said: Mutex<(i64, Vec<SubscribeReposAccount>)>,
 }
 
 impl World {
@@ -155,6 +209,7 @@ impl World {
             .route("/plc/:did", get(document))
             .route(&format!("/appview/xrpc/{LIST_SPACES}"), get(list))
             .route("/app/internal/client-attestation", post(vouch))
+            .route("/relay/xrpc/com.atproto.sync.subscribeRepos", get(relay))
             .with_state((services.clone(), clock.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -166,6 +221,7 @@ impl World {
             services,
             url,
             repos: Mutex::new(repos),
+            said: Mutex::default(),
         };
         world.list(&[&space().space_ref()]);
         world
@@ -173,6 +229,29 @@ impl World {
 
     pub fn services(&self) -> MutexGuard<'_, Services> {
         self.services.lock().unwrap()
+    }
+
+    pub fn relay(&self) -> Url {
+        Url::parse(&format!("{}/relay", self.url)).unwrap()
+    }
+
+    /// A host says on the relay how an account is.
+    pub fn tell(&self, did: &str, is_active: bool, reason: Option<&str>) {
+        let mut said = self.said.lock().unwrap();
+        said.0 += 1;
+        let account = SubscribeReposAccount {
+            seq: said.0,
+            did: did.into(),
+            time: self.clock.now(),
+            active: is_active,
+            status: reason.map(|reason| serde_json::from_value(json!(reason)).unwrap()),
+        };
+        said.1.push(account);
+    }
+
+    /// What was said on the relay since this was last asked.
+    pub fn said(&self) -> Vec<SubscribeReposAccount> {
+        std::mem::take(&mut self.said.lock().unwrap().1)
     }
 
     pub fn list(&self, spaces: &[&str]) {
@@ -191,6 +270,7 @@ impl World {
         let path = |part: &str| format!("{}/{part}", self.url);
         let database = self.dir.path().join("daemon.sqlite");
         let (plc, appview, app) = (path("plc"), path("appview"), path("app"));
+        let relay = path("relay");
         let arguments = [
             "rsky-daemon",
             "--space-source",
@@ -210,6 +290,8 @@ impl World {
             &appview,
             "--auth-url",
             &app,
+            "--relay-url",
+            &relay,
             "--db-path",
             database.to_str().unwrap(),
         ];

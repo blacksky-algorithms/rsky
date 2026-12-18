@@ -153,10 +153,10 @@ pub struct HostConfig {
     #[arg(long, env = "DAEMON_STREAM_SUBSCRIBER_DIDS", value_delimiter = ',')]
     pub stream_subscribers: Vec<String>,
 
-    /// How often to ask whether an author's account still exists, for the
-    /// stream.
-    #[arg(long, env = "DAEMON_ACCOUNT_CHECK_HOURS", default_value_t = 24)]
-    pub account_check_hours: i64,
+    /// The relay on which the hosts of accounts say when one is deactivated,
+    /// taken down or deleted, for the stream.
+    #[arg(long, env = "DAEMON_RELAY_URL")]
+    pub relay_url: Option<Url>,
 
     /// How long a space may be missing from the list before its copy is
     /// deleted. An appview source keeps it.

@@ -1,6 +1,8 @@
-//! Whether the accounts whose records or spaces are held still exist. A refusal
-//! to serve a repo is about one space, so each account's host is asked about it
-//! now and again, and at once after such a refusal.
+//! Whether the accounts whose records or spaces are held still exist. An
+//! account's host says on a relay when that changes, as it does for public
+//! repos, and is then asked itself: a relay also passes on what a former host
+//! says. It is asked as well after it refuses to serve a repo, which is about
+//! one space only.
 
 use crate::client::account::status_at_pds;
 use crate::error::DaemonError;
@@ -11,34 +13,34 @@ use crate::host::stream::log::{Log, ACTIVE, DELETED, INACTIVE};
 use crate::host::{lock, rows, Host};
 use crate::store::sqlite::db_err;
 use crate::types::Did;
-use rsky_lexicon::com::atproto::sync::GetRepoStatusOutput;
 use rusqlite::params;
+use serde::Serialize;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
 const AT_ONCE: usize = 16;
 
 impl Host {
-    /// Check the accounts that are due, some at a time. Returns how many.
+    /// Ask about the accounts there is reason to ask about, some at a time.
+    /// Returns how many.
     pub async fn check_accounts(self: &Arc<Self>) -> Result<usize, DaemonError> {
-        let interval = self.config.account_check_hours * HOUR_SECS;
-        let before = self.now() - interval;
-        // When it was last checked, as noted until this check has succeeded.
-        let pending = before + HOUR_SECS.min(interval);
-        let due: Vec<String> = self
+        let now = self.now();
+        // When it is asked about again, unless this check succeeds.
+        let pending = now + HOUR_SECS;
+        let due: Vec<(String, Option<String>)> = self
             .db
             .write(move |tx| {
-                let due: Vec<String> = rows(
+                let due: Vec<(String, Option<String>)> = rows(
                     tx,
                     &format!(
-                        "SELECT did FROM accounts WHERE checked_at <= {before}
-                         ORDER BY checked_at LIMIT {AT_ONCE}"
+                        "SELECT did, heard FROM accounts WHERE ask_at <= {now}
+                         ORDER BY ask_at LIMIT {AT_ONCE}"
                     ),
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
-                for did in &due {
+                for (did, _) in &due {
                     tx.execute(
-                        "UPDATE accounts SET checked_at = ?2 WHERE did = ?1",
+                        "UPDATE accounts SET ask_at = ?2 WHERE did = ?1",
                         params![did, pending],
                     )
                     .map_err(db_err)?;
@@ -48,10 +50,10 @@ impl Host {
             .await?;
         let count = due.len();
         let mut checks = JoinSet::new();
-        for did in due {
+        for (did, heard) in due {
             let host = self.clone();
             checks.spawn(async move {
-                if let Err(error) = host.check_account(&did, pending).await {
+                if let Err(error) = host.check_account(&did, heard, pending).await {
                     tracing::error!(did, %error, "could not note the state of an account");
                 }
             });
@@ -60,11 +62,16 @@ impl Host {
         Ok(count)
     }
 
-    async fn check_account(&self, did: &str, pending: i64) -> Result<(), DaemonError> {
-        let state = match self.account_state(&Did::parse(did)?).await {
+    async fn check_account(
+        &self,
+        did: &str,
+        heard: Option<String>,
+        pending: i64,
+    ) -> Result<(), DaemonError> {
+        let state = match self.account_state(&Did::parse(did)?, heard).await {
             Ok(state) => state,
             Err(error) => {
-                tracing::warn!(did, %error, "could not check an account, so it stays as it was");
+                tracing::warn!(did, %error, "could not ask about an account, so it stays as it was");
                 return Ok(());
             }
         };
@@ -76,11 +83,12 @@ impl Host {
         Ok(())
     }
 
-    /// Returns whether the account has come back.
+    /// Note the state of an account, if any was learnt. Returns whether the
+    /// account has come back.
     async fn note_account(
         &self,
         did: &str,
-        state: String,
+        state: Option<String>,
         pending: i64,
     ) -> Result<bool, DaemonError> {
         let (did, now) = (did.to_string(), self.clock.now());
@@ -91,6 +99,7 @@ impl Host {
                     return Ok(false);
                 };
                 let before = log.standing(&did)?.0;
+                let state = state.unwrap_or_else(|| before.clone());
                 let has_changed = log.account(&did, &state)?;
                 if has_changed {
                     tracing::info!(did, before, state, "an account changed");
@@ -102,10 +111,11 @@ impl Host {
                 } else if has_changed && before == DELETED {
                     recall_owner(tx, &did, now.timestamp())?;
                 }
-                // Left alone if there was reason for another check meanwhile.
+                // Left alone if there was reason to ask again meanwhile.
                 tx.execute(
-                    "UPDATE accounts SET checked_at = ?2 WHERE did = ?1 AND checked_at = ?3",
-                    params![did, now.timestamp(), pending],
+                    "UPDATE accounts SET ask_at = NULL, heard = NULL
+                     WHERE did = ?1 AND ask_at = ?2",
+                    params![did, pending],
                 )
                 .map_err(db_err)?;
                 tx.execute(
@@ -152,21 +162,39 @@ impl Host {
         Ok(())
     }
 
-    /// What the account's present host says. It is the one that knows, so an
-    /// account it does not have is deleted.
-    async fn account_state(&self, did: &Did) -> Result<String, DaemonError> {
-        let pds_url = self.resolver.current_pds(did).await?;
-        match status_at_pds(&self.resources.safe_http, &pds_url, did).await {
-            Err(DaemonError::RepoNotFound) => Ok(DELETED.into()),
-            said => said.map(state_of),
+    /// What the account's present host says of it. Where it does not say,
+    /// what a relay said stands. An account that it does not have is deleted
+    /// only if a relay said so, as the host may have lost it.
+    async fn account_state(
+        &self,
+        did: &Did,
+        heard: Option<String>,
+    ) -> Result<Option<String>, DaemonError> {
+        let said = match self.resolver.current_pds(did).await {
+            Ok(pds_url) => status_at_pds(&self.resources.safe_http, &pds_url, did).await,
+            Err(error) => Err(error),
+        };
+        let did = did.as_str();
+        match (said, heard) {
+            (Ok(answer), _) => Ok(Some(state_of(answer.active, &answer.status))),
+            (Err(DaemonError::RepoNotFound), None) => {
+                tracing::warn!(did, "a host lacks an account that no relay said is deleted");
+                Ok(None)
+            }
+            (Err(error), None) => Err(error),
+            (Err(error), Some(heard)) => {
+                tracing::info!(did, %error, heard, "what a relay said of an account stands");
+                Ok(Some(heard))
+            }
         }
     }
 }
 
-fn state_of(answer: GetRepoStatusOutput) -> String {
-    if answer.active {
+/// The state of an account as its host or a relay gives it.
+pub(crate) fn state_of(is_active: bool, reason: &impl Serialize) -> String {
+    if is_active {
         return ACTIVE.into();
     }
-    let reason = serde_json::to_value(&answer.status).unwrap_or_default();
+    let reason = serde_json::to_value(reason).unwrap_or_default();
     reason.as_str().unwrap_or(INACTIVE).to_string()
 }
