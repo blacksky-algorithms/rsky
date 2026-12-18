@@ -9,6 +9,8 @@ members = [
   "rsky-jetstream-subscriber",
   "rsky-labeler",
   "rsky-lexicon",
+  "rsky-moderation",
+  "rsky-moderation-core",
   "rsky-oauth",
   "rsky-oauth-client",
   "rsky-pds",

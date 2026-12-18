@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
+
+echo "=== [verify-fast] rustfmt check ==="
+rustup run 1.86 cargo fmt --check -p rsky-moderation-core -p rsky-moderation
+
+echo "=== [verify-fast] clippy feature matrix (Rust 1.86) ==="
+rustup run 1.86 cargo clippy --no-deps -p rsky-moderation-core --all-targets -- -D warnings
+rustup run 1.86 cargo clippy --no-deps -p rsky-moderation --no-default-features -- -D warnings
+rustup run 1.86 cargo clippy --no-deps -p rsky-moderation --features postgres -- -D warnings
+rustup run 1.86 cargo clippy --no-deps -p rsky-moderation --features http -- -D warnings
+rustup run 1.86 cargo clippy --no-deps -p rsky-moderation --features cli -- -D warnings
+
+echo "=== [verify-fast] cargo-deny (rsky-moderation* graph) ==="
+cargo deny --manifest-path rsky-moderation/Cargo.toml --config rsky-moderation/deny.toml check bans --hide-inclusion-graph
+cargo deny --manifest-path rsky-moderation-core/Cargo.toml --config rsky-moderation/deny.toml check bans --hide-inclusion-graph
+
+echo "=== [verify-fast] L2 crate isolation check (cargo tree) ==="
+TREE="$(rustup run 1.86 cargo tree -p rsky-moderation-core --prefix none)"
+for FORBIDDEN in tokio tokio-postgres rusqlite axum reqwest rsky-repo rsky-crypto rsky-oauth rsky-space rsky-identity; do
+  if echo "$TREE" | grep -qE "^${FORBIDDEN} v"; then
+    echo "ERROR: forbidden dependency '${FORBIDDEN}' found in rsky-moderation-core!"
+    exit 1
+  fi
+done
+
+echo "=== [verify-fast] anti-cheat static checks ==="
+if grep -rn "#\[allow(clippy::" rsky-moderation-core/src rsky-moderation/src; then
+  echo "ERROR: #[allow(clippy::...)] is forbidden in rsky-moderation* src/"
+  exit 1
+fi
+if grep -rn "cfg!(test)" rsky-moderation-core/src rsky-moderation/src; then
+  echo "ERROR: cfg!(test) runtime branching is forbidden in rsky-moderation* src/"
+  exit 1
+fi
+
+echo "=== [verify-fast] L2 unit tests + F1 + F2 + F4 ==="
+rustup run 1.86 cargo test -p rsky-moderation-core
+rustup run 1.86 cargo test -p rsky-moderation --features cli --lib
+rustup run 1.86 cargo test -p rsky-moderation --features cli --test f1_authz_matrix --test f2_route_allowlist --test f4_label_cbor_parity
+
+echo "=== [verify-fast] PASS ==="

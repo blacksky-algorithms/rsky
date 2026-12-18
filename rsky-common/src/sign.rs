@@ -28,7 +28,14 @@ pub fn sign_dag_cbor<T: Serialize>(
     key: &SecretKey,
 ) -> std::result::Result<[u8; 64], SignError> {
     let unsigned_bytes = canonical_dag_cbor_encode(obj)?;
-    let hash = Sha256::digest(&unsigned_bytes);
+    sign_sha256_bytes(&unsigned_bytes, key)
+}
+
+pub fn sign_sha256_bytes(
+    bytes: &[u8],
+    key: &SecretKey,
+) -> std::result::Result<[u8; 64], SignError> {
+    let hash = Sha256::digest(bytes);
     let message =
         Message::from_digest_slice(hash.as_ref()).map_err(|_| SignError::InvalidDigest)?;
     let mut sig = key.sign_ecdsa(message);

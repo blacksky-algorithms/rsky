@@ -1,0 +1,19 @@
+allow-expect-in-tests = true
+allow-unwrap-in-tests = true
+
+disallowed-methods = [
+    { path = "chrono::Utc::now", reason = "Inject a Clock instead of calling Utc::now directly" },
+    { path = "std::time::SystemTime::now", reason = "Inject a Clock instead of calling SystemTime::now directly" },
+    { path = "reqwest::Client::new", reason = "Use rsky-identity::SafeClient instead of raw reqwest::Client" },
+    { path = "reqwest::Client::builder", reason = "Use rsky-identity::SafeClient instead of raw reqwest::Client" },
+    { path = "reqwest::get", reason = "Use rsky-identity::SafeClient instead of raw reqwest::get" },
+    { path = "std::env::var", reason = "Read environment variables only inside config.rs" },
+    { path = "std::env::var_os", reason = "Read environment variables only inside config.rs" },
+    { path = "tokio::sync::mpsc::unbounded_channel", reason = "Use bounded mpsc::channel for backpressure safety" },
+    { path = "axum::Router::route", reason = "Register routes only through TypedRouter" },
+    { path = "axum::Router::route_service", reason = "Register routes only through TypedRouter" },
+    { path = "axum::Router::nest", reason = "Register routes only through TypedRouter" },
+    { path = "axum::Router::nest_service", reason = "Register routes only through TypedRouter" },
+    { path = "axum::Router::merge", reason = "Register routes only through TypedRouter" },
+    { path = "axum::Router::fallback", reason = "Register routes only through TypedRouter" },
+]

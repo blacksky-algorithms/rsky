@@ -1,0 +1,208 @@
+pub(crate) mod aux_handlers;
+pub(crate) mod public_handlers;
+pub(crate) mod space_handlers;
+
+use crate::authz::{mint_authorized, mint_read_scope, Authorized, ModerationAuthorizer, ReadScope};
+use crate::clock::Clock;
+use crate::config::TenantConfig;
+use crate::store::ModerationStorage;
+use rsky_moderation_core::{
+    ActionKind, AuthzDecision, ModCommand, ModError, SpaceReadFilter, VerifiedCaller,
+};
+use std::future::Future;
+use std::sync::Arc;
+
+pub struct OzoneHost {
+    tenant: TenantConfig,
+    authorizer: Arc<dyn ModerationAuthorizer>,
+    clock: Arc<dyn Clock>,
+    storage: ModerationStorage,
+}
+
+impl OzoneHost {
+    pub fn new(
+        tenant: TenantConfig,
+        authorizer: Arc<dyn ModerationAuthorizer>,
+        clock: Arc<dyn Clock>,
+        storage: ModerationStorage,
+    ) -> Self {
+        Self {
+            tenant,
+            authorizer,
+            clock,
+            storage,
+        }
+    }
+
+    pub fn tenant(&self) -> &TenantConfig {
+        &self.tenant
+    }
+
+    pub fn clock(&self) -> &dyn Clock {
+        self.clock.as_ref()
+    }
+
+    pub fn storage(&self) -> &ModerationStorage {
+        &self.storage
+    }
+
+    pub async fn execute<'a, C, F, Fut>(
+        &'a self,
+        caller: &VerifiedCaller,
+        cmd: C,
+        handler: F,
+    ) -> Result<C::Output, ModError>
+    where
+        C: ModCommand,
+        F: FnOnce(&'a Self, Authorized<C>) -> Fut,
+        Fut: Future<Output = Result<C::Output, ModError>> + 'a,
+    {
+        // Hardcoded non-overridable guard: LegacyBasicAdmin can NEVER touch spaces.
+        if matches!(caller, VerifiedCaller::LegacyBasicAdmin) && cmd.touches_spaces() {
+            return Err(ModError::Forbidden(
+                "basic admin cannot access spaces".to_owned(),
+            ));
+        }
+
+        let decision = self
+            .authorizer
+            .authorize_command(
+                caller,
+                &self.tenant,
+                cmd.action_kind(),
+                cmd.target_subject(),
+            )
+            .await?;
+
+        match decision {
+            AuthzDecision::Allow(grant) => {
+                let authorized = mint_authorized(cmd, grant);
+                handler(self, authorized).await
+            }
+            AuthzDecision::Deny(reason) => Err(ModError::Forbidden(reason.message())),
+        }
+    }
+
+    pub async fn authorize_read(
+        &self,
+        caller: &VerifiedCaller,
+        action: ActionKind,
+    ) -> Result<ReadScope, ModError> {
+        let decision = self
+            .authorizer
+            .read_scope(caller, &self.tenant, action)
+            .await?;
+
+        // Hardcoded non-overridable guard: LegacyBasicAdmin never receives space read access.
+        let space_access = if matches!(caller, VerifiedCaller::LegacyBasicAdmin) {
+            SpaceReadFilter::None
+        } else {
+            decision.space_access
+        };
+
+        if !decision.can_read_public && matches!(space_access, SpaceReadFilter::None) {
+            return Err(ModError::Forbidden(
+                "caller has no read scope for this action".to_owned(),
+            ));
+        }
+
+        Ok(mint_read_scope(
+            self.tenant.labeler_did.clone(),
+            decision.can_read_public,
+            space_access,
+        ))
+    }
+
+    pub async fn create_report(
+        &self,
+        caller: &VerifiedCaller,
+        cmd: rsky_moderation_core::command::CreateReportCmd,
+    ) -> Result<rsky_moderation_core::command::CreateReportOutput, ModError> {
+        if cmd.touches_spaces() {
+            self.execute(caller, cmd, space_handlers::do_space_create_report)
+                .await
+        } else {
+            self.execute(caller, cmd, public_handlers::do_create_report)
+                .await
+        }
+    }
+
+    pub async fn emit_event(
+        &self,
+        caller: &VerifiedCaller,
+        cmd: rsky_moderation_core::command::EmitEventCmd,
+    ) -> Result<serde_json::Value, ModError> {
+        if cmd.touches_spaces() {
+            self.execute(caller, cmd, space_handlers::do_space_emit_event)
+                .await
+        } else {
+            self.execute(caller, cmd, public_handlers::do_emit_event)
+                .await
+        }
+    }
+
+    pub async fn query_statuses(
+        &self,
+        caller: &VerifiedCaller,
+        cmd: rsky_moderation_core::command::QueryStatusesCmd,
+    ) -> Result<serde_json::Value, ModError> {
+        let scope = self
+            .authorize_read(caller, ActionKind::QueryStatuses)
+            .await?;
+        public_handlers::do_query_statuses(self, scope, cmd).await
+    }
+
+    pub async fn query_events(
+        &self,
+        caller: &VerifiedCaller,
+        cmd: rsky_moderation_core::command::QueryEventsCmd,
+    ) -> Result<serde_json::Value, ModError> {
+        let scope = self.authorize_read(caller, ActionKind::QueryEvents).await?;
+        public_handlers::do_query_events(self, scope, cmd).await
+    }
+
+    pub async fn get_event(
+        &self,
+        caller: &VerifiedCaller,
+        cmd: rsky_moderation_core::command::GetEventCmd,
+    ) -> Result<serde_json::Value, ModError> {
+        self.execute(caller, cmd, public_handlers::do_get_event)
+            .await
+    }
+
+    pub async fn get_repo(
+        &self,
+        caller: &VerifiedCaller,
+        cmd: rsky_moderation_core::command::GetRepoCmd,
+    ) -> Result<serde_json::Value, ModError> {
+        self.execute(caller, cmd, public_handlers::do_get_repo)
+            .await
+    }
+
+    pub async fn get_record(
+        &self,
+        caller: &VerifiedCaller,
+        cmd: rsky_moderation_core::command::GetRecordCmd,
+    ) -> Result<serde_json::Value, ModError> {
+        self.execute(caller, cmd, public_handlers::do_get_record)
+            .await
+    }
+
+    pub async fn get_config(&self, caller: &VerifiedCaller) -> Result<serde_json::Value, ModError> {
+        self.execute(
+            caller,
+            rsky_moderation_core::command::GetConfigCmd,
+            public_handlers::do_get_config,
+        )
+        .await
+    }
+
+    pub async fn execute_aux(
+        &self,
+        caller: &VerifiedCaller,
+        cmd: rsky_moderation_core::command::AuxCommand,
+    ) -> Result<serde_json::Value, ModError> {
+        self.execute(caller, cmd, aux_handlers::do_aux_command)
+            .await
+    }
+}
