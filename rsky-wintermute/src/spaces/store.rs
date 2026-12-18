@@ -17,6 +17,7 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 
 const LOCK_CLASS: i32 = 4;
+const TURN_LOCK_CLASS: i32 = 5;
 /// The most records one statement removes, so that no statement runs long.
 const PURGE_ROWS: i64 = 5000;
 
@@ -333,6 +334,7 @@ impl Stream {
 
     async fn purge_some(&mut self) -> Result<i64, WintermuteError> {
         let txn = self.client.transaction().await?;
+        take_turn(&txn).await?;
         // The new archive resends these records, so their notifications stay and nobody is notified twice.
         let gone = purge(&txn, "source = $1", &[&self.source], false).await?;
         txn.commit().await?;
@@ -376,6 +378,7 @@ impl Stream {
 
     async fn store_run(&mut self, events: &[Event]) -> Result<(), WintermuteError> {
         let mut txn = self.client.transaction().await?;
+        take_turn(&txn).await?;
         let mut cursor = stored(&txn, &self.source).await?;
         for event in events {
             let Some(seq) = event.seq.filter(|seq| *seq > cursor) else {
@@ -407,6 +410,7 @@ impl Stream {
             unless_stopping()?;
             let some = async {
                 let txn = self.client.transaction().await?;
+                take_turn(&txn).await?;
                 if seq <= stored(&txn, &source).await? {
                     return Ok::<_, WintermuteError>(0);
                 }
@@ -442,6 +446,15 @@ impl Change {
             _ => None,
         }
     }
+}
+
+/// Makes the transactions of all syncers run one at a time, because one syncer's record can reply to or remove another's.
+async fn take_turn(txn: &Transaction<'_>) -> Result<(), WintermuteError> {
+    let statement = txn
+        .prepare_cached("SELECT pg_advisory_xact_lock($1, 0)")
+        .await?;
+    txn.execute(&statement, &[&TURN_LOCK_CLASS]).await?;
+    Ok(())
 }
 
 /// Reads the cursor of `source` and locks its row until the transaction ends.

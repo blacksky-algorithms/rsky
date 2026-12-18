@@ -2075,6 +2075,70 @@ async fn a_record_another_syncer_takes_while_it_is_removed_stays() {
     assert!(w.row("space_like", &like).await.is_some());
 }
 
+/// An open transaction that holds the turn lock, as another syncer's store would.
+async fn storing(w: &World) -> deadpool_postgres::Object {
+    let storing = w.pool.get().await.unwrap();
+    let begin = "BEGIN; SELECT pg_advisory_xact_lock(5, 0)";
+    storing.batch_execute(begin).await.unwrap();
+    storing
+}
+
+/// Commits the transaction from `storing` once another session is blocked on it.
+async fn end(storing: deadpool_postgres::Object) {
+    let waiting = "SELECT count(*) FROM pg_stat_activity \
+                   WHERE pg_backend_pid() = ANY (pg_blocking_pids(pid))";
+    let awaited = async {
+        while storing
+            .query_one(waiting, &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let awaited = tokio::time::timeout(Duration::from_secs(10), awaited);
+    awaited.await.expect("a syncer waits for another to end");
+    storing.batch_execute("COMMIT").await.unwrap();
+}
+
+#[tokio::test]
+async fn syncers_store_in_turn() {
+    let w = world("turns").await;
+    let limits = Limits::default();
+    let mut stream = w.stream().await;
+    let post = commit(
+        1,
+        &w.space,
+        &w.owner,
+        "app.bsky.feed.post/p1",
+        Some(post("a")),
+    );
+    let gone = scope(2, &w.space, "spaceDeleted", None);
+
+    // Storing a record and storing a removal both wait for the turn lock.
+    for (sent, kept) in [(post.clone(), 1), (gone, 0)] {
+        let other = storing(&w).await;
+        let sent = events(&[sent]);
+        let stored =
+            tokio::spawn(async move { stream.store(&sent, &limits).await.map(|()| stream) });
+        end(other).await;
+        stream = stored.await.unwrap().unwrap();
+        assert_eq!(w.count().await, kept);
+    }
+
+    // Removing a previous archive's records waits for the turn lock too.
+    stream.adopt("two", &limits).await.unwrap();
+    stream.store(&events(&[post]), &limits).await.unwrap();
+    let other = storing(&w).await;
+    let adopted =
+        tokio::spawn(async move { stream.adopt("three", &limits).await.map(|()| stream) });
+    end(other).await;
+    drop(adopted.await.unwrap().unwrap());
+    assert_eq!(w.count().await, 0);
+}
+
 #[tokio::test]
 async fn one_subscriber_stores_a_stream_at_a_time() {
     let w = world("claimed").await;

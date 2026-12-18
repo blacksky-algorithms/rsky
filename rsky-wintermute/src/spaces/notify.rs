@@ -84,7 +84,7 @@ fn named(record: &Record, quoted: Option<&str>) -> Vec<Told> {
         .collect()
 }
 
-/// Deletes notifications for other versions of the record and keeps those for this CID, so that a replayed record notifies no one twice.
+/// Deletes notifications for other versions of the record and keeps those for this CID, so that a replayed record notifies no one twice; a syncer that resends an older version does notify again.
 pub async fn forget(txn: &Transaction<'_>, record: &Record) -> Result<(), WintermuteError> {
     let statement = txn
         .prepare_cached("DELETE FROM notification WHERE \"recordUri\" = $1 AND \"recordCid\" <> $2")
