@@ -8,7 +8,6 @@ use anyhow::{bail, Result};
 use lazy_static::lazy_static;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, USER_AGENT};
 use reqwest::{RequestBuilder, Response};
-use rocket::data::ToByteUnit;
 use rocket::http::{Method, Status};
 use rocket::request::{FromRequest, Outcome, Request};
 use rocket::{Data, State};
@@ -141,6 +140,18 @@ impl<'r> FromRequest<'r> for ProxyRequest<'r> {
     }
 }
 
+impl ProxyRequest<'_> {
+    /// A header of the incoming request, by name. HTTP header names are
+    /// case-insensitive and `headers` is keyed by the name as it was sent,
+    /// so matching one exactly would depend on the client's spelling.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(sent, _)| sent.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
 pub async fn pipethrough(
     req: &ProxyRequest<'_>,
     requester: Option<String>,
@@ -178,6 +189,11 @@ pub async fn pipethrough_procedure<T: serde::Serialize>(
     parse_proxy_res(res).await
 }
 
+/// The largest proxied request body this server relays. Unchanged from when
+/// the body was buffered as a string; a body past it is refused outright
+/// rather than forwarded short.
+const MAX_PROXY_BODY: rocket::data::ByteUnit = rocket::data::ByteUnit::Megabyte(50);
+
 #[tracing::instrument(skip_all)]
 pub async fn pipethrough_procedure_post(
     req: &ProxyRequest<'_>,
@@ -194,32 +210,29 @@ pub async fn pipethrough_procedure_post(
     let headers = format_headers(req, aud, nsid, requester)
         .await
         .map_err(|error| pipethrough_error(&error))?;
-    let encoded_body: Option<JsonValue>;
-    match body {
-        None => encoded_body = None,
+    // A lexicon procedure's `input` is optional, and when it is present its
+    // encoding is whatever the schema says, so the body is forwarded as the
+    // bytes it arrived as. Reading it to a string and parsing it as JSON, as
+    // this once did, refused every bodyless and every non-JSON procedure, and
+    // re-encoded the ones it accepted. The reference PDS pipes the stream
+    // through untouched.
+    let encoded_body: Option<Vec<u8>> = match body {
+        None => None,
         Some(body) => {
-            let res = match body.open(50.megabytes()).into_string().await {
-                Ok(res1) => {
-                    tracing::info!(res1.value);
-                    res1.value
-                }
-                Err(error) => {
-                    tracing::error!("{error}");
-                    return Err(ApiError::RuntimeError);
-                }
-            };
-            match serde_json::from_str(res.as_str()) {
-                Ok(res) => {
-                    encoded_body = Some(res);
-                }
-                Err(error) => {
-                    tracing::error!("{error}");
-                    return Err(ApiError::RuntimeError);
-                }
+            let read = body
+                .open(MAX_PROXY_BODY)
+                .into_bytes()
+                .await
+                .map_err(anyhow::Error::from)?;
+            // `into_bytes` caps rather than fails, so a body over the limit
+            // would otherwise be forwarded truncated.
+            if !read.is_complete() {
+                return Err(ApiError::PayloadTooLarge);
             }
+            Some(read.into_inner())
         }
     };
-    let req_init = format_req_init_with_value(req, url, headers, encoded_body)?;
+    let req_init = format_req_init(req, url, headers, encoded_body)?;
     let res = make_request(req_init)
         .await
         .map_err(|error| pipethrough_error(&error))?;
@@ -269,9 +282,12 @@ fn configured_audience(aud: Option<String>, path: &str) -> Result<String, ApiErr
 // Request setup/formatting
 // -------------------
 
-const REQ_HEADERS_TO_FORWARD: [&str; 4] = [
+const REQ_HEADERS_TO_FORWARD: [&str; 5] = [
     "accept-language",
     "content-type",
+    // the body is relayed as it arrived, so the upstream has to be told how
+    // it is encoded, as the reference PDS does
+    "content-encoding",
     "atproto-accept-labelers",
     "x-bsky-topics",
 ];
@@ -340,8 +356,7 @@ pub async fn format_headers(
     };
     // forward select headers to upstream services
     for header in REQ_HEADERS_TO_FORWARD {
-        let val = req.headers.get(header);
-        if let Some(val) = val {
+        if let Some(val) = req.header(header) {
             headers.insert(header, HeaderValue::from_str(val)?);
         }
     }
@@ -373,19 +388,6 @@ pub fn format_req_init(
         (Method::Post, Some(body)) => request.body(body),
         _ => request,
     })
-}
-
-pub fn format_req_init_with_value(
-    req: &ProxyRequest,
-    url: Url,
-    headers: HeaderMap,
-    body: Option<JsonValue>,
-) -> Result<RequestBuilder> {
-    let request = proxy_request(req.method, url, headers)?;
-    match (req.method, body) {
-        (Method::Post, Some(body)) => Ok(request.json(&body)),
-        _ => Ok(request),
-    }
 }
 
 /// Service endpoints already resolved from `atproto-proxy` headers. The
@@ -420,8 +422,7 @@ fn remember_proxy_target(header: &str, service_url: &str) {
 }
 
 pub async fn parse_proxy_header(req: &ProxyRequest<'_>) -> Result<Option<ProxyHeader>> {
-    let headers = &req.headers;
-    let proxy_to: Option<&String> = headers.get("atproto-proxy");
+    let proxy_to: Option<&str> = req.header("atproto-proxy");
     match proxy_to {
         None => Ok(None),
         Some(proxy_to) => {
