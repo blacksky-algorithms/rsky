@@ -7448,6 +7448,18 @@ fn declared_output(group: &str, name: &str) -> (Vec<String>, Vec<String>) {
     (props, required)
 }
 
+/// The error names a lexicon's main def declares.
+fn declared_errors(group: &str, name: &str) -> Vec<String> {
+    vendored_lexicon(group, name)["defs"]["main"]["errors"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| e["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// `getSpace` answers the alpha's extra fields to an alpha caller and the
 /// lexicon's own shape to a beta one.
 ///
@@ -9432,4 +9444,165 @@ async fn a_space_deleted_after_a_write_reads_as_not_found() {
             "{method} answered an undeclared error for a deleted space: {body}"
         );
     }
+}
+
+/// Every name a refusal carries is declared by its lexicon.
+///
+/// The sibling of `responses_carry_the_keys_their_lexicons_declare`, for the
+/// other half of the wire. A client that decodes strictly reads an error body
+/// against the schema too, and a name the schema does not list is as
+/// unreadable as an undeclared property.
+///
+/// This is a round trip for the same reason that one is: the name a route
+/// finally sends is chosen deep in shared mappers (`space_error`,
+/// `space_read_error`, `deleted_as_not_found`) and no grep of a handler shows
+/// it. Only a real request does.
+///
+/// It is also the check that was missing. #391 shipped `SpaceDeleted` from
+/// seven read methods that do not declare it, then replaced it with
+/// `SpaceNotFound`, which they do declare but which the reference reserves
+/// for a missing host account. Both passed every other test in this file.
+#[tokio::test]
+async fn refusals_carry_the_names_their_lexicons_declare() {
+    let s = setup().await;
+
+    // A space deleted after it was written to: its repo row survives as a
+    // tombstone.
+    let written = "conformwritten";
+    let written_uri = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/{written}");
+    for body in [json!({"spaceType": SPACE_TYPE, "skey": written,
+               "policy": {"$type": "com.atproto.memberspace.policy"}})]
+    {
+        let (status, body) = post_json(
+            &s.client,
+            "/xrpc/com.atproto.space.createSpace",
+            &s.author_token,
+            body,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+    }
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": written_uri, "repo": AUTHOR_DID, "collection": COLLECTION,
+               "rkey": "3kconform", "record": {"text": "x"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    // A space deleted before any write: it never had a repo row to flag.
+    let unwritten = "conformunwritten";
+    let unwritten_uri = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/{unwritten}");
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": unwritten,
+               "policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    for space in [&written_uri, &unwritten_uri] {
+        let (status, body) = post_json(
+            &s.client,
+            "/xrpc/com.atproto.space.deleteSpace",
+            &s.author_token,
+            json!({"space": space}),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+    }
+
+    // A space that was never created at all.
+    let absent = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/conformabsent");
+
+    let reads: Vec<(&str, Box<dyn Fn(&str) -> String>)> = vec![
+        (
+            "listRecords",
+            Box::new(|space: &str| {
+                format!("/xrpc/com.atproto.space.listRecords?space={space}&repo={AUTHOR_DID}")
+            }),
+        ),
+        (
+            "listBlobs",
+            Box::new(|space: &str| {
+                format!("/xrpc/com.atproto.space.listBlobs?space={space}&repo={AUTHOR_DID}")
+            }),
+        ),
+        (
+            "getRecord",
+            Box::new(|space: &str| {
+                format!(
+                    "/xrpc/com.atproto.space.getRecord?space={space}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kconform"
+                )
+            }),
+        ),
+        (
+            "getBlob",
+            Box::new(|space: &str| {
+                format!(
+                    "/xrpc/com.atproto.space.getBlob?space={space}&repo={AUTHOR_DID}&cid=bafkreiabcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqr"
+                )
+            }),
+        ),
+        (
+            "getRepo",
+            Box::new(|space: &str| {
+                format!("/xrpc/com.atproto.space.getRepo?space={space}&repo={AUTHOR_DID}")
+            }),
+        ),
+        (
+            "getLatestCommit",
+            Box::new(|space: &str| {
+                format!("/xrpc/com.atproto.space.getLatestCommit?space={space}&repo={AUTHOR_DID}")
+            }),
+        ),
+        (
+            "listRepoOps",
+            Box::new(|space: &str| {
+                format!("/xrpc/com.atproto.space.listRepoOps?space={space}&repo={AUTHOR_DID}")
+            }),
+        ),
+    ];
+
+    let mut refusals = 0usize;
+    for (method, path_of) in &reads {
+        let declared = declared_errors("space", method);
+        assert!(
+            !declared.is_empty(),
+            "{method}'s lexicon declares no errors at all, so this check is vacuous"
+        );
+        for (case, space) in [
+            ("deleted after a write", &written_uri),
+            ("deleted before any write", &unwritten_uri),
+            ("never created", &absent),
+        ] {
+            let (status, body) = get_json(&s.client, &path_of(space), &s.author_token).await;
+            if status == Status::Ok {
+                // Not every case is a refusal, and that is the reference's
+                // shape rather than an omission: its `listRecords` asserts the
+                // caller's access and then lists the space's rows, with no
+                // check that the space was ever created, so an unknown space
+                // is an empty one. Only the names it does send are this
+                // test's business.
+                continue;
+            }
+            let name = body["error"].as_str().unwrap_or_default().to_string();
+            assert!(
+                declared.contains(&name),
+                "{method} ({case}) answered `{name}`, which com.atproto.space.{method} \
+                 does not declare. Declared: {declared:?}. Body: {body}"
+            );
+            refusals += 1;
+        }
+    }
+    // Both deleted cases refuse on all seven reads. Pinned so the sweep cannot
+    // quietly empty itself out if a read stops refusing.
+    assert!(
+        refusals >= 14,
+        "only {refusals} refusals were seen; the deleted cases should refuse on all seven reads"
+    );
 }
