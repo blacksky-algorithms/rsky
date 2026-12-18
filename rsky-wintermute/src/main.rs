@@ -18,6 +18,7 @@ use rsky_wintermute::indexer::IndexerManager;
 use rsky_wintermute::ingester::IngesterManager;
 use rsky_wintermute::metrics;
 use rsky_wintermute::shutdown;
+use rsky_wintermute::spaces::SpaceStreamManager;
 use rsky_wintermute::storage::Storage;
 
 #[global_allocator]
@@ -34,6 +35,23 @@ pub struct Args {
 
     #[clap(long, env = "LABELER_HOSTS", value_delimiter = ',', default_value = "")]
     labeler_hosts: Vec<String>,
+
+    /// Syncers whose space streams to follow, each written `did@host`.
+    #[clap(
+        long,
+        env = "SPACE_STREAM_HOSTS",
+        value_delimiter = ',',
+        default_value = ""
+    )]
+    space_stream_hosts: Vec<String>,
+
+    /// The DID that subscribes to those streams.
+    #[clap(long, env = "SPACE_STREAM_DID")]
+    space_stream_did: Option<String>,
+
+    /// The k256 signing key of that DID, in hex.
+    #[clap(long, env = "SPACE_STREAM_SIGNING_KEY", hide_env_values = true)]
+    space_stream_signing_key: Option<String>,
 
     #[clap(long, env = "DATABASE_URL")]
     database_url: String,
@@ -90,12 +108,18 @@ fn main() -> Result<()> {
     )?;
     let backfiller = BackfillerManager::new(Arc::clone(&storage))?.with_generations(generations);
     let indexer = IndexerManager::new(Arc::clone(&storage), &args.database_url)?;
+    let spaces = SpaceStreamManager::new(
+        &args.space_stream_hosts,
+        args.space_stream_did.as_deref(),
+        args.space_stream_signing_key.as_deref(),
+        &args.database_url,
+    )?;
 
     let metrics_port = args.metrics_port;
     let deadline_storage = Arc::clone(&storage);
 
     thread::scope(move |s| {
-        let handles = vec![
+        let mut handles = vec![
             thread::Builder::new()
                 .name("wintermute-ingester".into())
                 .spawn_scoped(s, move || ingester.run())?,
@@ -119,6 +143,11 @@ fn main() -> Result<()> {
                     },
                 )?,
         ];
+        let spaces = spaces.map(|spaces| {
+            let thread = thread::Builder::new().name("wintermute-spaces".into());
+            thread.spawn_scoped(s, move || spaces.run())
+        });
+        handles.extend(spaces.transpose()?);
 
         let mut signals = SignalsInfo::<WithOrigin>::new(TERM_SIGNALS)
             .map_err(|e| color_eyre::eyre::eyre!("failed to init signals: {e}"))?;

@@ -8820,7 +8820,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-wintermute"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -8835,6 +8835,7 @@ dependencies = [
  "fjall",
  "futures",
  "heed",
+ "hex",
  "http-body-util",
  "hyper 1.7.0",
  "hyper-util",

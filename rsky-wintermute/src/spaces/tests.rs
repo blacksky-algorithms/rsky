@@ -1,0 +1,1856 @@
+//! Space streams against a live Postgres (`DATABASE_URL`).
+
+#[path = "../../tests/common/syncer.rs"]
+mod syncer;
+
+use super::message::{self, Change, Event};
+use super::source::{GET_STATUS, Identity, MAX_MESSAGE_BYTES, SUBSCRIBE, Source};
+use super::store::Stream;
+use super::{SpaceStreamManager, connect_and_stream, follow, store_stream};
+use crate::indexer::labels::Limits;
+use crate::metrics::SPACE_STREAM_ERRORS_TOTAL;
+use crate::types::WintermuteError;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use deadpool_postgres::Pool;
+use futures::StreamExt as _;
+use secp256k1::{Secp256k1, SecretKey, ecdsa::Signature};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use syncer::{Script, Syncer, header};
+use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
+
+const KEY: &str = "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+const SUBSCRIBER: &str = "did:web:wintermute.test";
+const AUDIENCE: &str = "community.blacksky.audience";
+const COMMIT: &str = "network.bsky.jetstream.subscribeEvents#commit";
+const SCOPE: &str = "network.bsky.jetstream.subscribeEvents#scope";
+const TABLES: [&str; 5] = [
+    "space_record",
+    "space_post",
+    "space_like",
+    "space_repost",
+    "space_label",
+];
+
+fn database_url() -> String {
+    std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgresql://postgres:postgres@localhost:5432/bsky_test".to_owned())
+}
+
+/// The syncer, space and accounts of one test, named so that no other test shares them.
+struct World {
+    pool: Pool,
+    name: &'static str,
+    source: String,
+    owner: String,
+    space: String,
+}
+
+impl World {
+    fn did(&self, who: &str) -> String {
+        format!("did:plc:{}0{who}", self.name)
+    }
+
+    fn space_of(&self, owner: &str, kind: &str) -> String {
+        format!("at:space/{}/{kind}/main", self.did(owner))
+    }
+
+    /// The address of a record of `who` in the owner's space.
+    fn uri(&self, who: &str, path: &str) -> String {
+        format!("{}/{}/{path}", self.space, self.did(who))
+    }
+
+    async fn clear(&self) {
+        let client = self.pool.get().await.unwrap();
+        let spaces = format!("at:space/did:plc:{}0%", self.name);
+        for table in TABLES {
+            let clear = format!("DELETE FROM {table} WHERE \"spaceUri\" LIKE $1");
+            client.execute(&clear, &[&spaces]).await.unwrap();
+        }
+        let dids = format!("did:plc:{}0%", self.name);
+        client
+            .execute("DELETE FROM record WHERE did LIKE $1", &[&dids])
+            .await
+            .unwrap();
+        let sources = format!("did:web:{}.%", self.name);
+        client
+            .execute(
+                "DELETE FROM wintermute.space_source WHERE source LIKE $1",
+                &[&sources],
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Every row stored of the test's spaces, as text.
+    async fn rows(&self) -> Vec<String> {
+        let client = self.pool.get().await.unwrap();
+        let spaces = format!("at:space/did:plc:{}0%", self.name);
+        let mut rows = Vec::new();
+        for table in TABLES {
+            let read = format!(
+                "SELECT to_jsonb(t)::text FROM {table} t WHERE \"spaceUri\" LIKE $1 ORDER BY uri"
+            );
+            for row in client.query(&read, &[&spaces]).await.unwrap() {
+                rows.push(format!("{table} {}", row.get::<_, String>(0)));
+            }
+        }
+        rows
+    }
+
+    /// The row of `table` at `uri`.
+    async fn row(&self, table: &str, uri: &str) -> Option<Value> {
+        let read = format!("SELECT to_jsonb(t) FROM {table} t WHERE uri = $1");
+        let client = self.pool.get().await.unwrap();
+        let row = client.query_opt(&read, &[&uri]).await.unwrap();
+        row.map(|row| row.get(0))
+    }
+
+    /// How many records are stored of the test's spaces.
+    async fn count(&self) -> i64 {
+        let spaces = format!("at:space/did:plc:{}0%", self.name);
+        let client = self.pool.get().await.unwrap();
+        let count = client
+            .query_one(
+                "SELECT count(*) FROM space_record WHERE \"spaceUri\" LIKE $1",
+                &[&spaces],
+            )
+            .await
+            .unwrap();
+        count.get(0)
+    }
+
+    /// The archive and cursor saved for `source`.
+    async fn noted(&self, source: &str) -> (Option<String>, i64) {
+        let client = self.pool.get().await.unwrap();
+        let row = client
+            .query_one(
+                "SELECT archive, cursor FROM wintermute.space_source WHERE source = $1",
+                &[&source],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1))
+    }
+
+    /// Stores `count` records of `who` in `space` as coming from `source`.
+    async fn seed(&self, source: &str, space: &str, who: &str, count: i32) {
+        let client = self.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO space_record (uri, cid, \"spaceUri\", did, collection, rkey, rev, \
+                   json, source, \"indexedAt\") \
+                 SELECT $1 || '/' || $2 || '/com.example.thing/' || $3 || n, 'c', $1, $2, \
+                   'com.example.thing', $3 || n, 'v', '{}', $3, 't' \
+                 FROM generate_series(1, $4) n",
+                &[&space, &self.did(who), &source, &count],
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Claims the stream of `source`, waiting for any earlier holder to release it.
+    async fn claimed(&self, source: &str) -> Stream {
+        let limits = Limits::default();
+        let claim = async {
+            loop {
+                if let Some(stream) = Stream::claim(&self.pool, source, &limits).await.unwrap() {
+                    return stream;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), claim)
+            .await
+            .unwrap()
+    }
+
+    /// The test syncer's stream after it adopts the archive `one`.
+    async fn stream(&self) -> Stream {
+        let mut stream = self.claimed(&self.source).await;
+        stream.adopt("one", &Limits::default()).await.unwrap();
+        stream
+    }
+}
+
+async fn world_at(name: &'static str, url: &str) -> World {
+    drop(tracing_subscriber::fmt().with_env_filter("info").try_init());
+    let pool = crate::config::create_pg_pool(url, crate::config::pg_pool_config(4)).unwrap();
+    let owner = format!("did:plc:{name}0owner");
+    let world = World {
+        pool,
+        name,
+        source: format!("did:web:{name}.syncer.test"),
+        space: format!("at:space/{owner}/{AUDIENCE}/mutuals"),
+        owner,
+    };
+    world.clear().await;
+    world
+}
+
+async fn world(name: &'static str) -> World {
+    world_at(name, &database_url()).await
+}
+
+/// The time of message `seq`, as a syncer writes it.
+fn sent(seq: i64) -> String {
+    format!("2026-12-17T00:{:02}:{:02}.000000Z", seq / 60, seq % 60)
+}
+
+/// The same time in the format wintermute stores.
+fn at(seq: i64) -> String {
+    format!("2026-12-17T00:{:02}:{:02}.000Z", seq / 60, seq % 60)
+}
+
+fn frame(payload: &Value) -> String {
+    json!({ "$type": "message", "payload": payload }).to_string()
+}
+
+/// A commit frame for `did`'s record at `path` in `space`: an update when `record` is given, a delete when it is not.
+fn commit(seq: i64, space: &str, did: &str, path: &str, record: Option<Value>) -> String {
+    let (collection, rkey) = path.split_once('/').unwrap();
+    let mut payload = json!({
+        "$type": COMMIT, "seq": seq, "time": sent(seq), "did": did, "space": space,
+        "operation": "delete", "collection": collection, "rkey": rkey,
+        "rev": format!("rev{seq}"),
+    });
+    if let Some(record) = record {
+        payload["operation"] = json!(if seq % 2 == 0 { "update" } else { "create" });
+        payload["record"] = record;
+        payload["cid"] = json!(format!("cid{seq}"));
+    }
+    frame(&payload)
+}
+
+fn scope(seq: i64, space: &str, operation: &str, did: Option<&str>) -> String {
+    frame(&json!({
+        "$type": SCOPE, "seq": seq, "time": sent(seq), "space": space,
+        "operation": operation, "did": did, "cause": "test",
+    }))
+}
+
+fn account(seq: i64, did: &str, active: bool, status: &str) -> String {
+    frame(&json!({
+        "$type": "network.bsky.jetstream.subscribeEvents#account", "seq": seq,
+        "time": sent(seq), "did": did,
+        "account": { "seq": seq, "did": did, "time": sent(seq), "active": active, "status": status },
+    }))
+}
+
+/// `frame` with the field of its payload at `pointer` set to `value`.
+fn with(frame: &str, pointer: &str, value: Value) -> String {
+    let mut frame: Value = serde_json::from_str(frame).unwrap();
+    *frame.pointer_mut(pointer).unwrap() = value;
+    frame.to_string()
+}
+
+fn events(frames: &[String]) -> Vec<Event> {
+    frames
+        .iter()
+        .map(|frame| message::parse(frame).unwrap())
+        .collect()
+}
+
+fn post(text: &str) -> Value {
+    json!({ "$type": "app.bsky.feed.post", "text": text, "createdAt": "2026-12-16T10:00:00Z" })
+}
+
+fn reply(root: &str, parent: &str) -> Value {
+    json!({
+        "$type": "app.bsky.feed.post", "text": "reply", "createdAt": "2026-12-16T10:05:00Z",
+        "reply": { "root": { "uri": root, "cid": "cidroot" }, "parent": { "uri": parent, "cid": "cidparent" } },
+    })
+}
+
+fn about(kind: &str, subject: &str) -> Value {
+    json!({
+        "$type": format!("app.bsky.feed.{kind}"), "createdAt": "2026-12-16T10:10:00Z",
+        "subject": { "uri": subject, "cid": "cidsubject" },
+    })
+}
+
+fn gate(kind: &str, post: &str) -> Value {
+    json!({ "$type": format!("app.bsky.feed.{kind}"), "post": post, "createdAt": "2026-12-16T10:00:00Z" })
+}
+
+fn quote(uri: &str) -> Value {
+    json!({
+        "$type": "app.bsky.feed.post", "text": "quote", "createdAt": "2026-12-16T10:00:00Z",
+        "embed": { "$type": "app.bsky.embed.record", "record": { "uri": uri, "cid": "cidquoted" } },
+    })
+}
+
+/// The claims of a token, which must be signed by the subscriber.
+fn claims(token: &str) -> Value {
+    let parts: Vec<&str> = token.split('.').collect();
+    assert_eq!(parts.len(), 3);
+    let decode = |part: &str| URL_SAFE_NO_PAD.decode(part).unwrap();
+    let signed = Sha256::digest(format!("{}.{}", parts[0], parts[1]));
+    let signed = secp256k1::Message::from_digest(signed.into());
+    let signature = Signature::from_compact(&decode(parts[2])).unwrap();
+    let secp = Secp256k1::new();
+    let key = SecretKey::from_slice(&hex::decode(KEY).unwrap()).unwrap();
+    secp.verify_ecdsa(&signed, &signature, &key.public_key(&secp))
+        .unwrap();
+    let header: Value = serde_json::from_slice(&decode(parts[0])).unwrap();
+    assert_eq!(header, json!({ "typ": "JWT", "alg": "ES256K" }));
+    serde_json::from_slice(&decode(parts[1])).unwrap()
+}
+
+fn errors(kind: &str) -> u64 {
+    SPACE_STREAM_ERRORS_TOTAL.with_label_values(&[kind]).get()
+}
+
+fn message_of(result: Result<(), WintermuteError>) -> String {
+    result.unwrap_err().to_string()
+}
+
+#[test]
+fn a_token_is_signed_for_one_call_of_one_syncer() {
+    let identity = Identity::new(SUBSCRIBER, &format!(" {KEY}\n")).unwrap();
+    let first = identity.token("did:web:syncer.test", SUBSCRIBE, 1000);
+    let claimed = claims(&first);
+    assert_eq!(claimed["iss"], SUBSCRIBER);
+    assert_eq!(claimed["aud"], "did:web:syncer.test");
+    assert_eq!(claimed["lxm"], SUBSCRIBE);
+    assert_eq!(claimed["iat"], 1000);
+    assert_eq!(claimed["exp"], 1060);
+    assert_eq!(claimed["jti"].as_str().unwrap().len(), 32);
+    let second = claims(&identity.token("did:web:syncer.test", GET_STATUS, 1000));
+    assert_eq!(second["lxm"], GET_STATUS);
+    assert_ne!(second["jti"], claimed["jti"]);
+}
+
+#[test]
+fn an_identity_is_a_did_and_a_key() {
+    for (did, key) in [
+        ("wintermute.test", KEY),
+        (SUBSCRIBER, "not hex"),
+        (SUBSCRIBER, "00"),
+        (SUBSCRIBER, &"00".repeat(32)),
+    ] {
+        assert!(Identity::new(did, key).is_err(), "{did} {key}");
+    }
+}
+
+#[test]
+fn a_source_is_written_as_a_did_at_a_host() {
+    let source = Source::parse(" did:web:syncer.test@syncer.example ").unwrap();
+    assert_eq!(source.did, "did:web:syncer.test");
+    assert_eq!(
+        source.status_url().as_str(),
+        "https://syncer.example/xrpc/network.bsky.jetstream.spaces.getStatus?limit=1"
+    );
+    assert_eq!(
+        source.subscribe_url(7).as_str(),
+        "wss://syncer.example/xrpc/network.bsky.jetstream.spaces.subscribeEvents?cursor=7&maxMessageSizeBytes=4194304"
+    );
+    for (host, stream) in [
+        ("http://127.0.0.1:7000/", "ws://127.0.0.1:7000"),
+        ("ws://10.1.2.3", "ws://10.1.2.3"),
+        ("http://[::1]:7000", "ws://[::1]:7000"),
+        ("https://8.8.8.8", "wss://8.8.8.8"),
+    ] {
+        let source = Source::parse(&format!("did:plc:syncer@{host}")).unwrap();
+        let limit = format!("maxMessageSizeBytes={MAX_MESSAGE_BYTES}");
+        let expected = format!("{stream}/xrpc/{SUBSCRIBE}?cursor=1&{limit}");
+        assert_eq!(source.subscribe_url(1).as_str(), expected);
+    }
+    for refused in [
+        "syncer.example",
+        "syncer@syncer.example",
+        "did:web:syncer.test@",
+        "did:web:syncer.test@not a host",
+        "did:web:syncer.test@user@syncer.example",
+        "did:web:syncer.test@syncer.example?x=1",
+        "did:web:syncer.test@syncer.example#x",
+        "did:web:syncer.test@http://syncer.example",
+        "did:web:syncer.test@http://8.8.8.8",
+        "did:web:syncer.test@ws://[2001:4860:4860::8888]",
+    ] {
+        assert!(Source::parse(refused).is_err(), "{refused}");
+    }
+}
+
+#[test]
+fn messages_are_read_as_what_they_change() {
+    let space = format!("at:space/did:plc:owner/{AUDIENCE}/mutuals");
+    let put = commit(
+        3,
+        &space,
+        "did:plc:bob",
+        "app.bsky.feed.post/r1",
+        Some(post("hi")),
+    );
+    let Change::Put(record) = message::parse(&put).unwrap().change else {
+        panic!("not a put");
+    };
+    assert_eq!(
+        record.at.uri,
+        format!("{space}/did:plc:bob/app.bsky.feed.post/r1")
+    );
+    assert_eq!(record.at.space.to_string(), space);
+    assert_eq!(
+        (record.at.did.as_str(), record.at.rkey.as_str()),
+        ("did:plc:bob", "r1")
+    );
+    assert_eq!(record.at.collection, "app.bsky.feed.post");
+    assert_eq!((record.cid.as_str(), record.rev.as_str()), ("cid3", "rev3"));
+    assert_eq!(record.time, at(3));
+    assert_eq!(record.value, post("hi"));
+
+    let cleaned = with(
+        &with(&put, "/payload/cid", json!("c\0id")),
+        "/payload/rev",
+        json!("r\0ev"),
+    );
+    let Change::Put(record) = message::parse(&cleaned).unwrap().change else {
+        panic!("not a put");
+    };
+    assert_eq!((record.cid.as_str(), record.rev.as_str()), ("cid", "rev"));
+    let untimed = with(&put, "/payload/time", json!("yesterday"));
+    let Change::Put(record) = message::parse(&untimed).unwrap().change else {
+        panic!("not a put");
+    };
+    assert!(chrono::DateTime::parse_from_rfc3339(&record.time).is_ok());
+    assert!(record.time.ends_with('Z') && record.time.len() == 24);
+
+    let delete = commit(4, &space, "did:plc:bob", "app.bsky.feed.post/r1", None);
+    let Change::Delete(gone) = message::parse(&delete).unwrap().change else {
+        panic!("not a delete");
+    };
+    assert_eq!(gone, record.at);
+
+    let removed = Change::RepoRemoved {
+        space: space.clone(),
+        did: "did:plc:bob".to_owned(),
+    };
+    let sync = frame(&json!({ "$type": "x#sync", "seq": 9, "did": "did:plc:bob", "space": space }));
+    let changes = [
+        (
+            scope(5, &space, "repoRemoved", Some("did:plc:bob")),
+            Some(5),
+            removed.clone(),
+        ),
+        (sync, Some(9), removed),
+        (
+            scope(6, &space, "spaceDeleted", None),
+            Some(6),
+            Change::SpaceDeleted {
+                space: space.clone(),
+            },
+        ),
+        (
+            account(7, "did:plc:bob", false, "deleted"),
+            Some(7),
+            Change::AccountDeleted {
+                did: "did:plc:bob".to_owned(),
+            },
+        ),
+        (
+            account(8, "did:plc:bob", false, "deactivated"),
+            Some(8),
+            Change::Nothing,
+        ),
+        (
+            account(8, "did:plc:bob", true, ""),
+            Some(8),
+            Change::Nothing,
+        ),
+        (
+            frame(&json!({ "$type": "x#sync", "seq": 9, "did": "did:plc:bob" })),
+            Some(9),
+            Change::Nothing,
+        ),
+        (
+            frame(&json!({ "$type": "x#identity", "seq": 10, "did": "did:plc:bob" })),
+            Some(10),
+            Change::Nothing,
+        ),
+        (
+            frame(&json!({ "$type": "x#info", "name": "OutdatedCursor", "message": "old" })),
+            None,
+            Change::Nothing,
+        ),
+    ];
+    for (frame, seq, change) in changes {
+        assert_eq!(
+            message::parse(&frame).unwrap(),
+            Event { seq, change },
+            "{frame}"
+        );
+    }
+
+    let before = errors("not_understood");
+    let long = format!("app.bsky.feed.post/{}", "r".repeat(500));
+    let longer = format!("at:space/did:plc:owner/{AUDIENCE}/{}", "s".repeat(500));
+    let skipped = [
+        (with(&put, "/payload/did", json!("bob")), Some(3)),
+        (with(&put, "/payload/did", Value::Null), Some(3)),
+        (
+            with(&put, "/payload/space", json!("at://did:plc:owner")),
+            Some(3),
+        ),
+        (
+            with(
+                &put,
+                "/payload/space",
+                json!(format!("{space}/did:plc:bob")),
+            ),
+            Some(3),
+        ),
+        (with(&put, "/payload/space", Value::Null), Some(3)),
+        (with(&put, "/payload/collection", json!("posts")), Some(3)),
+        (with(&put, "/payload/rkey", json!("a/b")), Some(3)),
+        (with(&put, "/payload/operation", json!("replace")), Some(3)),
+        (with(&put, "/payload/record", Value::Null), Some(3)),
+        (with(&put, "/payload/cid", Value::Null), Some(3)),
+        (with(&put, "/payload/cid", json!(7)), Some(3)),
+        (
+            commit(3, &longer, "did:plc:bob", &long, Some(post("hi"))),
+            Some(3),
+        ),
+        (scope(5, &space, "repoRemoved", None), Some(5)),
+        (scope(5, &space, "repoRemoved", Some("bob")), Some(5)),
+        (scope(5, "nowhere", "spaceDeleted", None), Some(5)),
+        (scope(5, &space, "renamed", None), Some(5)),
+        (
+            frame(&json!({ "$type": "x#sync", "seq": 9, "did": "bob", "space": space })),
+            Some(9),
+        ),
+        (
+            frame(
+                &json!({ "$type": "x#sync", "seq": 9, "did": "did:plc:bob", "space": "nowhere" }),
+            ),
+            Some(9),
+        ),
+        (account(7, "bob", false, "deleted"), Some(7)),
+        (
+            with(
+                &account(7, "did:plc:bob", false, "deleted"),
+                "/payload/did",
+                Value::Null,
+            ),
+            Some(7),
+        ),
+        (frame(&json!({ "$type": "x#other", "seq": 11 })), Some(11)),
+        (frame(&json!({ "seq": 12 })), Some(12)),
+        (frame(&json!([1])), None),
+        (json!({ "$type": "message" }).to_string(), None),
+        ("not json".to_owned(), None),
+        ("{}".to_owned(), None),
+    ];
+    let count = u64::try_from(skipped.len()).unwrap();
+    for (frame, seq) in skipped {
+        let nothing = Event {
+            seq,
+            change: Change::Nothing,
+        };
+        assert_eq!(message::parse(&frame).unwrap(), nothing, "{frame}");
+    }
+    assert!(errors("not_understood") >= before + count);
+}
+
+#[test]
+fn an_error_ends_the_stream() {
+    let error = json!({ "$type": "error", "error": "FutureCursor", "message": "ahead" });
+    let ended = message::parse(&error.to_string()).unwrap_err().to_string();
+    assert!(ended.contains("FutureCursor: ahead"), "{ended}");
+}
+
+#[tokio::test]
+async fn records_are_stored_as_what_they_are() {
+    let w = world("stored").await;
+    let mut stream = w.stream().await;
+    let (alice, bob, moderator) = (w.owner.clone(), w.did("bob"), w.did("mod"));
+    let root = w.uri("owner", "app.bsky.feed.post/p1");
+    let label = json!({
+        "$type": "com.atproto.label.record", "uri": root, "cid": "cid1", "val": "spam",
+        "cts": "2026-12-16T12:00:00+01:00", "exp": "2027-01-01T01:00:00.5+01:00",
+    });
+    let unlabelled = json!({
+        "$type": "com.atproto.label.record", "uri": root, "val": "rude", "cts": "then",
+    });
+    let apps = json!({ "$type": "community.blacksky.audience.apps", "mode": "except" });
+    let frames = [
+        commit(
+            1,
+            &w.space,
+            &alice,
+            "app.bsky.feed.post/p1",
+            Some(post("hi")),
+        ),
+        commit(
+            2,
+            &w.space,
+            &bob,
+            "app.bsky.feed.post/r1",
+            Some(reply(&root, &root)),
+        ),
+        commit(
+            3,
+            &w.space,
+            &bob,
+            "app.bsky.feed.like/l1",
+            Some(about("like", &root)),
+        ),
+        commit(
+            4,
+            &w.space,
+            &bob,
+            "app.bsky.feed.repost/s1",
+            Some(about("repost", &root)),
+        ),
+        commit(
+            5,
+            &w.space,
+            &moderator,
+            "com.atproto.label.record/b1",
+            Some(label),
+        ),
+        commit(
+            6,
+            &w.space,
+            &moderator,
+            "com.atproto.label.record/b2",
+            Some(unlabelled),
+        ),
+        commit(
+            7,
+            &w.space,
+            &alice,
+            "community.blacksky.audience.apps/self",
+            Some(apps.clone()),
+        ),
+    ];
+    stream
+        .store(&events(&frames), &Limits::default())
+        .await
+        .unwrap();
+
+    assert_eq!(stream.cursor(), 7);
+    assert_eq!(w.noted(&w.source).await, (Some("one".to_owned()), 7));
+    assert_eq!(w.count().await, 7);
+    let stored = w.row("space_post", &root).await.unwrap();
+    let expected = json!({
+        "uri": root, "cid": "cid1", "spaceUri": w.space, "creator": alice,
+        "replyRoot": null, "replyRootCid": null, "replyParent": null, "replyParentCid": null,
+        "quoteUri": null, "quoteCid": null, "invalidReplyRoot": null, "violatesThreadGate": null,
+        "violatesEmbeddingRules": null, "hasThreadGate": false, "hasPostGate": false,
+        "createdAt": "2026-12-16T10:00:00.000Z", "indexedAt": at(1),
+        "sortAt": "2026-12-16T10:00:00.000Z",
+    });
+    assert_eq!(stored, expected);
+    let answer = w.uri("bob", "app.bsky.feed.post/r1");
+    let stored = w.row("space_post", &answer).await.unwrap();
+    assert_eq!(stored["replyRoot"], root);
+    assert_eq!(stored["replyRootCid"], "cidroot");
+    assert_eq!(stored["replyParent"], root);
+    assert_eq!(stored["replyParentCid"], "cidparent");
+    assert_eq!(stored["creator"], bob);
+    for (table, path, seq) in [
+        ("space_like", "app.bsky.feed.like/l1", 3),
+        ("space_repost", "app.bsky.feed.repost/s1", 4),
+    ] {
+        let uri = w.uri("bob", path);
+        let expected = json!({
+            "uri": uri, "cid": format!("cid{seq}"), "spaceUri": w.space, "creator": bob,
+            "subject": root, "subjectCid": "cidsubject",
+            "createdAt": "2026-12-16T10:10:00.000Z", "indexedAt": at(seq),
+            "sortAt": "2026-12-16T10:10:00.000Z",
+        });
+        assert_eq!(w.row(table, &uri).await.unwrap(), expected);
+    }
+    let uri = w.uri("mod", "com.atproto.label.record/b1");
+    let expected = json!({
+        "uri": uri, "spaceUri": w.space, "src": moderator, "subject": root, "subjectCid": "cid1",
+        "val": "spam", "cts": "2026-12-16T11:00:00.000Z", "exp": "2027-01-01T00:00:00.500Z",
+        "indexedAt": at(5),
+    });
+    assert_eq!(w.row("space_label", &uri).await.unwrap(), expected);
+    let uri = w.uri("mod", "com.atproto.label.record/b2");
+    let stored = w.row("space_label", &uri).await.unwrap();
+    assert_eq!(
+        (&stored["subjectCid"], &stored["exp"]),
+        (&Value::Null, &Value::Null)
+    );
+    assert_eq!(stored["cts"], at(6));
+    let uri = w.uri("owner", "community.blacksky.audience.apps/self");
+    let stored = w.row("space_record", &uri).await.unwrap();
+    let json: Value = serde_json::from_str(stored["json"].as_str().unwrap()).unwrap();
+    assert_eq!(json, apps);
+    let expected = json!({
+        "uri": uri, "cid": "cid7", "spaceUri": w.space, "did": alice,
+        "collection": "community.blacksky.audience.apps", "rkey": "self", "rev": "rev7",
+        "json": stored["json"], "source": w.source, "indexedAt": at(7),
+    });
+    assert_eq!(stored, expected);
+}
+
+#[tokio::test]
+async fn an_update_replaces_a_record_and_a_delete_removes_it() {
+    let w = world("changed").await;
+    let mut stream = w.stream().await;
+    let limits = Limits::default();
+    let (alice, bob) = (w.owner.clone(), w.did("bob"));
+    let root = w.uri("owner", "app.bsky.feed.post/p1");
+    let like = w.uri("bob", "app.bsky.feed.like/l1");
+    let other = w.uri("owner", "app.bsky.feed.post/p2");
+    let frames = [
+        commit(
+            1,
+            &w.space,
+            &alice,
+            "app.bsky.feed.post/p1",
+            Some(post("first")),
+        ),
+        commit(
+            3,
+            &w.space,
+            &bob,
+            "app.bsky.feed.like/l1",
+            Some(about("like", &root)),
+        ),
+        commit(
+            4,
+            &w.space,
+            &alice,
+            "app.bsky.feed.post/p1",
+            Some(reply(&root, &root)),
+        ),
+        commit(
+            6,
+            &w.space,
+            &bob,
+            "app.bsky.feed.like/l1",
+            Some(about("like", &other)),
+        ),
+    ];
+    stream.store(&events(&frames), &limits).await.unwrap();
+    let stored = w.row("space_post", &root).await.unwrap();
+    assert_eq!(
+        (&stored["cid"], &stored["replyRoot"]),
+        (&json!("cid4"), &json!(root))
+    );
+    assert_eq!(stored["indexedAt"], at(4));
+    assert_eq!(stored["createdAt"], "2026-12-16T10:05:00.000Z");
+    let record = w.row("space_record", &root).await.unwrap();
+    assert_eq!(
+        (&record["cid"], &record["rev"]),
+        (&json!("cid4"), &json!("rev4"))
+    );
+    assert_eq!(record["indexedAt"], at(4));
+    let stored = w.row("space_like", &like).await.unwrap();
+    assert_eq!(
+        (&stored["cid"], &stored["subject"]),
+        (&json!("cid6"), &json!(other))
+    );
+    assert_eq!(w.count().await, 2);
+
+    // A removal from another syncer leaves this syncer's records in place.
+    let elsewhere = format!("did:web:{}.other.test", w.name);
+    let mut second = w.claimed(&elsewhere).await;
+    second.adopt("one", &limits).await.unwrap();
+    let gone = [commit(1, &w.space, &bob, "app.bsky.feed.like/l1", None)];
+    second.store(&events(&gone), &limits).await.unwrap();
+    assert_eq!(second.cursor(), 1);
+    assert_eq!(w.count().await, 2);
+
+    let gone = [
+        commit(7, &w.space, &bob, "app.bsky.feed.like/l1", None),
+        commit(8, &w.space, &alice, "app.bsky.feed.post/p1", None),
+        commit(9, &w.space, &alice, "app.bsky.feed.post/never", None),
+    ];
+    stream.store(&events(&gone), &limits).await.unwrap();
+    assert_eq!(w.rows().await, Vec::<String>::new());
+    assert_eq!(stream.cursor(), 9);
+
+    // Replaying messages at or before the cursor stores nothing.
+    stream.store(&events(&frames), &limits).await.unwrap();
+    assert_eq!(w.rows().await, Vec::<String>::new());
+    assert_eq!(w.noted(&w.source).await.1, 9);
+}
+
+#[tokio::test]
+async fn what_a_space_does_not_allow_is_not_kept() {
+    let w = world("allowed").await;
+    let mut stream = w.stream().await;
+    let limits = Limits::default();
+    let (alice, bob) = (w.owner.clone(), w.did("bob"));
+    let root = w.uri("owner", "app.bsky.feed.post/p1");
+    let group = w.space_of("owner", "com.example.group");
+    let outside = format!("{group}/{alice}/app.bsky.feed.post/p1");
+    let public = format!("at://{alice}/app.bsky.feed.post/p1");
+    let label = |uri: &str, val: &str| json!({ "$type": "com.atproto.label.record", "uri": uri, "val": val });
+    let own = w.uri("bob", "app.bsky.feed.post/r1");
+    // A URI in the space that is longer than `MAX_URI_BYTES`.
+    let far = format!("did:web:{}test", "a.".repeat(600));
+    let far = format!("{}/{far}/app.bsky.feed.post/p1", w.space);
+    let kept = [
+        ("app.bsky.feed.post/r1", reply(&root, &root)),
+        ("app.bsky.feed.like/l1", about("like", &root)),
+        ("app.bsky.feed.repost/s1", about("repost", &root)),
+        ("com.atproto.label.record/b1", label(&root, "spam")),
+        ("app.bsky.feed.threadgate/r1", gate("threadgate", &own)),
+        ("app.bsky.feed.postgate/r1", gate("postgate", &own)),
+    ];
+    let mut frames = vec![commit(
+        1,
+        &w.space,
+        &alice,
+        "app.bsky.feed.post/p1",
+        Some(post("hi")),
+    )];
+    let mut seq = 1;
+    for (path, record) in &kept {
+        seq += 2;
+        frames.push(commit(seq, &w.space, &bob, path, Some(record.clone())));
+    }
+    stream.store(&events(&frames), &limits).await.unwrap();
+    assert_eq!(w.count().await, 7);
+    assert_eq!(w.rows().await.len(), 12);
+
+    // Only the owner may write a top-level post in an audience space; other space types accept one from anyone.
+    let before = errors("invalid");
+    seq += 2;
+    let top = [
+        commit(
+            seq,
+            &w.space,
+            &bob,
+            "app.bsky.feed.post/top",
+            Some(post("mine")),
+        ),
+        commit(
+            seq + 1,
+            &group,
+            &bob,
+            "app.bsky.feed.post/top",
+            Some(post("mine")),
+        ),
+    ];
+    stream.store(&events(&top), &limits).await.unwrap();
+    assert_eq!(
+        w.row("space_record", &w.uri("bob", "app.bsky.feed.post/top"))
+            .await,
+        None
+    );
+    let grouped = format!("{group}/{bob}/app.bsky.feed.post/top");
+    assert!(w.row("space_post", &grouped).await.is_some());
+    assert_eq!(w.count().await, 8);
+
+    let unkept = [
+        ("app.bsky.feed.post/r1", reply(&outside, &root)),
+        ("app.bsky.feed.post/r1", reply(&root, &public)),
+        (
+            "app.bsky.feed.post/r1",
+            json!({ "reply": { "root": { "uri": root } } }),
+        ),
+        ("app.bsky.feed.post/r1", json!({ "reply": "above" })),
+        ("app.bsky.feed.like/l1", about("like", &outside)),
+        ("app.bsky.feed.like/l1", about("like", &public)),
+        ("app.bsky.feed.like/l1", about("like", &far)),
+        (
+            "app.bsky.feed.like/l1",
+            json!({ "subject": { "uri": root } }),
+        ),
+        ("app.bsky.feed.like/l1", json!({ "subject": root })),
+        (
+            "app.bsky.feed.repost/s1",
+            about("repost", &format!("{root}/more")),
+        ),
+        ("app.bsky.feed.repost/s1", about("repost", &w.space)),
+        ("com.atproto.label.record/b1", label(&public, "spam")),
+        ("com.atproto.label.record/b1", label(&root, "")),
+        ("com.atproto.label.record/b1", label(&root, "\0")),
+        (
+            "com.atproto.label.record/b1",
+            label(&root, &"x".repeat(129)),
+        ),
+        ("com.atproto.label.record/b1", json!({ "val": "spam" })),
+        (
+            "com.atproto.label.record/b1",
+            json!({ "uri": root, "val": "spam", "exp": "never" }),
+        ),
+        (
+            "com.atproto.label.record/b1",
+            json!({ "uri": root, "val": "spam", "exp": 5 }),
+        ),
+        ("app.bsky.feed.threadgate/r1", gate("threadgate", &root)),
+        ("app.bsky.feed.threadgate/r1", json!({})),
+        (
+            "app.bsky.feed.postgate/r1",
+            gate("postgate", &w.uri("bob", "app.bsky.feed.post/r2")),
+        ),
+    ];
+    let cases = u64::try_from(unkept.len()).unwrap();
+    for (path, record) in unkept {
+        // Each record is stored in its valid form first, then updated to the invalid form.
+        seq += 2;
+        let (_, valid) = kept.iter().find(|(kept, _)| *kept == path).unwrap();
+        let valid = commit(seq, &w.space, &bob, path, Some(valid.clone()));
+        stream.store(&events(&[valid]), &limits).await.unwrap();
+        let uri = w.uri("bob", path);
+        assert!(w.row("space_record", &uri).await.is_some(), "{path}");
+        let invalid = commit(seq + 1, &w.space, &bob, path, Some(record.clone()));
+        stream.store(&events(&[invalid]), &limits).await.unwrap();
+        for table in TABLES {
+            assert_eq!(w.row(table, &uri).await, None, "{table} {path} {record}");
+        }
+    }
+    assert!(errors("invalid") > before + cases);
+    assert_eq!(w.count().await, 2);
+    assert_eq!(w.rows().await.len(), 4);
+    assert!(w.row("space_post", &root).await.is_some());
+}
+
+/// The `hasThreadGate` and `hasPostGate` flags of the post at `uri`.
+async fn gates(w: &World, uri: &str) -> (bool, bool) {
+    let stored = w.row("space_post", uri).await.unwrap();
+    (
+        stored["hasThreadGate"] == true,
+        stored["hasPostGate"] == true,
+    )
+}
+
+#[tokio::test]
+#[serial_test::serial(shutdown_flag)]
+async fn a_gate_marks_its_post_whichever_comes_first() {
+    let w = world("gated").await;
+    let mut stream = w.stream().await;
+    let limits = Limits::default();
+    let alice = w.owner.clone();
+    let root = w.uri("owner", "app.bsky.feed.post/p1");
+    let threadgate = Some(gate("threadgate", &root));
+    let postgate = Some(gate("postgate", &root));
+    let step = |seq, path: &str, record| [commit(seq, &w.space, &alice, path, record)];
+
+    let first = step(1, "app.bsky.feed.threadgate/p1", threadgate.clone());
+    stream.store(&events(&first), &limits).await.unwrap();
+    assert_eq!(w.row("space_post", &root).await, None);
+    let then = step(2, "app.bsky.feed.post/p1", Some(post("gated")));
+    stream.store(&events(&then), &limits).await.unwrap();
+    assert_eq!(gates(&w, &root).await, (true, false));
+    let then = step(3, "app.bsky.feed.postgate/p1", postgate.clone());
+    stream.store(&events(&then), &limits).await.unwrap();
+    assert_eq!(gates(&w, &root).await, (true, true));
+    let then = step(4, "app.bsky.feed.threadgate/p1", None);
+    stream.store(&events(&then), &limits).await.unwrap();
+    assert_eq!(gates(&w, &root).await, (false, true));
+    let then = step(5, "app.bsky.feed.post/p1", Some(post("edited")));
+    stream.store(&events(&then), &limits).await.unwrap();
+    assert_eq!(gates(&w, &root).await, (false, true));
+    // A gate edited to name another post is invalid, so the flag on this post clears.
+    let other = Some(gate("postgate", &w.uri("owner", "app.bsky.feed.post/p2")));
+    let then = step(6, "app.bsky.feed.postgate/p1", other);
+    stream.store(&events(&then), &limits).await.unwrap();
+    assert_eq!(gates(&w, &root).await, (false, false));
+    let both = [
+        commit(
+            7,
+            &w.space,
+            &alice,
+            "app.bsky.feed.threadgate/p1",
+            threadgate,
+        ),
+        commit(9, &w.space, &alice, "app.bsky.feed.postgate/p1", postgate),
+    ];
+    stream.store(&events(&both), &limits).await.unwrap();
+    assert_eq!(gates(&w, &root).await, (true, true));
+
+    // Removing the author's repo removes the post together with its gates.
+    let all = [scope(10, &w.space, "repoRemoved", Some(&alice))];
+    stream.store(&events(&all), &limits).await.unwrap();
+    assert_eq!(w.rows().await, Vec::<String>::new());
+    assert_eq!(stream.cursor(), 10);
+}
+
+#[tokio::test]
+async fn a_quote_is_marked_by_what_it_quotes() {
+    let w = world("quoted").await;
+    let mut stream = w.stream().await;
+    let alice = w.owner.clone();
+    let client = w.pool.get().await.unwrap();
+    let closed = json!({ "embeddingRules": [{ "$type": "app.bsky.feed.postgate#disableRule" }] });
+    let open = json!({ "embeddingRules": [] });
+    for (who, json) in [
+        ("dana", closed.to_string()),
+        ("erin", open.to_string()),
+        ("frank", "not json".to_owned()),
+        ("owner", closed.to_string()),
+    ] {
+        let did = w.did(who);
+        let uri = format!("at://{did}/app.bsky.feed.postgate/q1");
+        client
+            .execute(
+                "INSERT INTO record (uri, cid, did, json, \"indexedAt\")                  VALUES ($1, 'c', $2, $3, 't')",
+                &[&uri, &did, &json],
+            )
+            .await
+            .unwrap();
+    }
+    let public = |who: &str| format!("at://{}/app.bsky.feed.post/q1", w.did(who));
+    let private = w.uri("bob", "app.bsky.feed.post/r1");
+    let with_media = json!({
+        "$type": "app.bsky.feed.post", "text": "quote", "createdAt": "2026-12-16T10:00:00Z",
+        "embed": {
+            "$type": "app.bsky.embed.recordWithMedia",
+            "record": { "record": { "uri": private } },
+        },
+    });
+    let images = json!({ "embed": { "$type": "app.bsky.embed.images", "images": [] } });
+    let long = format!("at:space/{}", "x".repeat(1100));
+    let cases = [
+        (quote(&public("dana")), Some(public("dana")), Some(true)),
+        (quote(&public("erin")), Some(public("erin")), Some(false)),
+        (quote(&public("frank")), Some(public("frank")), Some(false)),
+        (quote(&public("gail")), Some(public("gail")), Some(false)),
+        (quote(&public("owner")), Some(public("owner")), Some(false)),
+        (with_media, Some(private), Some(true)),
+        (quote(&long), None, Some(true)),
+        (quote("at:space/a\0b"), None, Some(true)),
+        (
+            quote(&format!("at://{alice}/app.bsky.graph.list/q1")),
+            None,
+            None,
+        ),
+        (quote("at://dana.test/app.bsky.feed.post/q1"), None, None),
+        (quote(&format!("{}#part", public("erin"))), None, None),
+        (quote(&format!("{}/", public("erin"))), None, None),
+        (quote(public("erin").trim_end_matches("q1")), None, None),
+        (quote(&format!("{}?of=1", public("erin"))), None, None),
+        (quote("nowhere"), None, None),
+        (images, None, None),
+        (
+            json!({ "embed": { "$type": "app.bsky.embed.record" } }),
+            None,
+            None,
+        ),
+        (
+            json!({ "embed": { "$type": "app.bsky.embed.record", "record": {} } }),
+            None,
+            None,
+        ),
+    ];
+    let mut frames = Vec::new();
+    for (seq, (record, _, _)) in (1..).zip(&cases) {
+        let path = format!("app.bsky.feed.post/q{seq}");
+        frames.push(commit(seq, &w.space, &alice, &path, Some(record.clone())));
+    }
+    stream
+        .store(&events(&frames), &Limits::default())
+        .await
+        .unwrap();
+    for (seq, (record, quoted, violates)) in (1..).zip(cases) {
+        let uri = w.uri("owner", &format!("app.bsky.feed.post/q{seq}"));
+        let stored = w.row("space_post", &uri).await.unwrap();
+        assert_eq!(stored["quoteUri"], json!(quoted), "{record}");
+        assert_eq!(
+            stored["violatesEmbeddingRules"],
+            json!(violates),
+            "{record}"
+        );
+        let cid = quoted.filter(|_| seq != 6).map(|_| "cidquoted");
+        assert_eq!(stored["quoteCid"], json!(cid), "{record}");
+    }
+}
+
+/// The stored result is the same for every way of splitting a stream into batches, so replaying a stream from its start is safe.
+#[tokio::test]
+#[serial_test::serial(shutdown_flag)]
+async fn a_stream_ends_the_same_however_it_is_divided() {
+    let w = world("divided").await;
+    let (alice, bob, carol) = (w.owner.clone(), w.did("bob"), w.did("carol"));
+    let root = w.uri("owner", "app.bsky.feed.post/p1");
+    let answer = w.uri("bob", "app.bsky.feed.post/r1");
+    let theirs = w.space_of("bob", AUDIENCE);
+    let info = frame(&json!({ "$type": "x#info", "name": "note", "message": "hello" }));
+    let frames = [
+        commit(
+            1,
+            &w.space,
+            &bob,
+            "app.bsky.feed.like/l1",
+            Some(about("like", &root)),
+        ),
+        commit(
+            2,
+            &w.space,
+            &alice,
+            "app.bsky.feed.threadgate/p1",
+            Some(gate("threadgate", &root)),
+        ),
+        commit(
+            3,
+            &w.space,
+            &alice,
+            "app.bsky.feed.post/p1",
+            Some(post("hi")),
+        ),
+        info,
+        commit(
+            5,
+            &w.space,
+            &bob,
+            "app.bsky.feed.post/r1",
+            Some(reply(&root, &root)),
+        ),
+        commit(
+            6,
+            &w.space,
+            &carol,
+            "app.bsky.feed.post/r2",
+            Some(reply(&root, &answer)),
+        ),
+        commit(
+            7,
+            &theirs,
+            &bob,
+            "app.bsky.feed.post/p1",
+            Some(post("mine")),
+        ),
+        commit(
+            8,
+            &theirs,
+            &carol,
+            "app.bsky.feed.repost/s1",
+            Some(about(
+                "repost",
+                &format!("{theirs}/{bob}/app.bsky.feed.post/p1"),
+            )),
+        ),
+        commit(
+            9,
+            &w.space,
+            &alice,
+            "app.bsky.feed.post/p1",
+            Some(post("edited")),
+        ),
+        "not json".to_owned(),
+        scope(11, &w.space, "repoRemoved", Some(&carol)),
+        commit(12, &w.space, &bob, "app.bsky.feed.like/l1", None),
+        commit(
+            13,
+            &w.space,
+            &carol,
+            "app.bsky.feed.like/l2",
+            Some(about("like", &root)),
+        ),
+        account(14, &bob, false, "takendown"),
+        account(15, &carol, false, "deleted"),
+        commit(
+            17,
+            &w.space,
+            &alice,
+            "app.bsky.feed.post/p2",
+            Some(quote(&answer)),
+        ),
+        scope(18, &theirs, "spaceDeleted", None),
+        commit(
+            19,
+            &theirs,
+            &bob,
+            "app.bsky.feed.post/p2",
+            Some(post("again")),
+        ),
+    ];
+    let frames = events(&frames);
+    let limits = Limits::default();
+    let mut ends = Vec::new();
+    for size in 1..=frames.len() {
+        w.clear().await;
+        let mut stream = w.stream().await;
+        for run in frames.chunks(size) {
+            stream.store(run, &limits).await.unwrap();
+        }
+        assert_eq!(stream.cursor(), 19, "{size} at a time");
+        assert_eq!(w.noted(&w.source).await.1, 19, "{size} at a time");
+        ends.push(w.rows().await);
+        drop(stream);
+    }
+    assert_eq!(ends[0].len(), 9);
+    for (size, end) in (1..).zip(&ends) {
+        assert_eq!(end, &ends[0], "{size} at a time");
+    }
+    for kept in [
+        root,
+        answer,
+        w.uri("owner", "app.bsky.feed.post/p2"),
+        w.uri("owner", "app.bsky.feed.threadgate/p1"),
+        format!("{theirs}/{bob}/app.bsky.feed.post/p2"),
+    ] {
+        assert!(w.row("space_record", &kept).await.is_some(), "{kept}");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(shutdown_flag)]
+async fn a_removal_takes_only_what_it_names() {
+    let w = world("removed").await;
+    let mut stream = w.stream().await;
+    let limits = Limits::default();
+    let (bob, carol) = (w.did("bob"), w.did("carol"));
+    let theirs = w.space_of("bob", AUDIENCE);
+    let elsewhere = format!("did:web:{}.other.test", w.name);
+    w.seed(&w.source, &w.space, "owner", 2).await;
+    w.seed(&w.source, &w.space, "bob", 3).await;
+    w.seed(&w.source, &w.space, "carol", 4).await;
+    w.seed(&w.source, &theirs, "bob", 5).await;
+    w.seed(&w.source, &theirs, "carol", 6).await;
+    w.seed(&elsewhere, &w.space, "bob", 7).await;
+    w.seed(&elsewhere, &theirs, "bob", 8).await;
+    assert_eq!(w.count().await, 35);
+
+    let unnumbered = with(
+        &scope(0, &w.space, "spaceDeleted", None),
+        "/payload/seq",
+        Value::Null,
+    );
+    stream.store(&events(&[unnumbered]), &limits).await.unwrap();
+    assert_eq!((w.count().await, stream.cursor()), (35, 0));
+    let steps = [
+        (scope(2, &w.space, "repoRemoved", Some(&bob)), 32),
+        (
+            frame(&json!({ "$type": "x#sync", "seq": 3, "did": carol, "space": w.space })),
+            28,
+        ),
+        (account(4, &bob, false, "deleted"), 23),
+        (scope(3, &theirs, "spaceDeleted", None), 23),
+        (scope(5, &theirs, "spaceDeleted", None), 17),
+        (scope(6, &w.space, "spaceDeleted", None), 15),
+    ];
+    for (step, left) in steps {
+        stream
+            .store(&events(&[step.clone()]), &limits)
+            .await
+            .unwrap();
+        assert_eq!(w.count().await, left, "{step}");
+    }
+    assert_eq!(stream.cursor(), 6);
+    assert_eq!(w.noted(&w.source).await.1, 6);
+
+    // More records than one statement removes, so the removal takes two batches.
+    w.seed(&w.source, &w.space, "owner", 5001).await;
+    w.seed(&w.source, &theirs, "owner", 1).await;
+    let large = [
+        scope(7, &w.space, "spaceDeleted", None),
+        commit(
+            8,
+            &theirs,
+            &bob,
+            "app.bsky.feed.post/p1",
+            Some(post("after")),
+        ),
+    ];
+    stream.store(&events(&large), &limits).await.unwrap();
+    assert_eq!(w.count().await, 17);
+    assert_eq!(w.noted(&w.source).await.1, 8);
+}
+
+#[tokio::test]
+#[serial_test::serial(shutdown_flag)]
+async fn another_archive_starts_the_stream_over() {
+    let w = world("archived").await;
+    let limits = Limits::default();
+    let root = w.uri("owner", "app.bsky.feed.post/p1");
+    let elsewhere = format!("did:web:{}.other.test", w.name);
+    let frames = [
+        commit(
+            1,
+            &w.space,
+            &w.owner,
+            "app.bsky.feed.post/p1",
+            Some(post("hi")),
+        ),
+        commit(
+            3,
+            &w.space,
+            &w.did("bob"),
+            "app.bsky.feed.like/l1",
+            Some(about("like", &root)),
+        ),
+    ];
+    let mut stream = w.stream().await;
+    assert_eq!(stream.cursor(), 0);
+    stream.store(&events(&frames), &limits).await.unwrap();
+    drop(stream);
+
+    // With the same archive, the stream resumes at the saved cursor.
+    let mut stream = w.stream().await;
+    assert_eq!(stream.cursor(), 3);
+    assert_eq!(w.rows().await.len(), 4);
+
+    w.seed(&w.source, &w.space, "bob", 5001).await;
+    w.seed(&elsewhere, &w.space, "bob", 2).await;
+    stream.adopt("two", &limits).await.unwrap();
+    assert_eq!(stream.cursor(), 0);
+    assert_eq!(w.noted(&w.source).await, (Some("two".to_owned()), 0));
+    assert_eq!(w.rows().await.len(), 2);
+    assert_eq!(w.count().await, 2);
+
+    // The new archive's messages are stored starting from `seq` 1.
+    stream.store(&events(&frames[..1]), &limits).await.unwrap();
+    assert_eq!((stream.cursor(), w.count().await), (1, 3));
+    drop(stream);
+
+    // A removal that was interrupted by a restart finishes before anything new is stored.
+    w.pool
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE wintermute.space_source SET archive = NULL WHERE source = $1",
+            &[&w.source],
+        )
+        .await
+        .unwrap();
+    let mut stream = w.claimed(&w.source).await;
+    crate::SHUTDOWN.store(true, Ordering::Relaxed);
+    let stopped = stream.adopt("two", &limits).await;
+    crate::SHUTDOWN.store(false, Ordering::Relaxed);
+    assert!(message_of(stopped).contains("shutting down"));
+    assert_eq!(w.noted(&w.source).await, (None, 0));
+    assert_eq!(w.count().await, 3);
+    stream.adopt("two", &limits).await.unwrap();
+    assert_eq!(w.noted(&w.source).await, (Some("two".to_owned()), 0));
+    assert_eq!(w.count().await, 2);
+}
+
+#[tokio::test]
+async fn a_record_another_syncer_takes_while_it_is_removed_stays() {
+    let w = world("taken").await;
+    let mut stream = w.stream().await;
+    let limits = Limits::default();
+    let root = w.uri("owner", "app.bsky.feed.post/p1");
+    let like = w.uri("bob", "app.bsky.feed.like/l1");
+    let path = "app.bsky.feed.like/l1";
+    let liked = commit(1, &w.space, &w.did("bob"), path, Some(about("like", &root)));
+    stream.store(&events(&[liked]), &limits).await.unwrap();
+
+    // The other syncer's transaction has written the record but has not committed.
+    let other = format!("did:web:{}.other.test", w.name);
+    let taking = w.pool.get().await.unwrap();
+    let take = format!("BEGIN; UPDATE space_record SET source = '{other}' WHERE uri = '{like}'");
+    taking.batch_execute(&take).await.unwrap();
+    let unliked = events(&[commit(2, &w.space, &w.did("bob"), path, None)]);
+    let removing = tokio::spawn(async move {
+        let stored = stream.store(&unliked, &limits).await;
+        stored.map(|()| stream.cursor()).map_err(|e| e.to_string())
+    });
+    let waiting = "SELECT count(*) FROM pg_stat_activity \
+                   WHERE pg_backend_pid() = ANY (pg_blocking_pids(pid))";
+    while taking
+        .query_one(waiting, &[])
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+        == 0
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    taking.batch_execute("COMMIT").await.unwrap();
+
+    assert_eq!(removing.await.unwrap(), Ok(2));
+    let kept = w.row("space_record", &like).await.unwrap();
+    assert_eq!(kept["source"], other);
+    assert!(w.row("space_like", &like).await.is_some());
+}
+
+#[tokio::test]
+async fn one_subscriber_stores_a_stream_at_a_time() {
+    let w = world("claimed").await;
+    let limits = Limits::default();
+    let mut first = w.claimed(&w.source).await;
+    assert!(
+        Stream::claim(&w.pool, &w.source, &limits)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let other = format!("did:web:{}.other.test", w.name);
+    assert!(
+        Stream::claim(&w.pool, &other, &limits)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // `keep` runs no statement on a connection that was used within `quiet`.
+    first.keep(Duration::from_secs(3600)).await.unwrap();
+    first.keep(Duration::ZERO).await.unwrap();
+    drop(first);
+    drop(w.claimed(&w.source).await);
+}
+
+/// A world with its own schema of space tables, where a check constraint rejects the CID `broken`.
+async fn strict(name: &'static str) -> World {
+    let schema = format!("spaces_{name}");
+    let w = world(name).await;
+    let tables: Vec<String> = TABLES
+        .iter()
+        .chain(&["record"])
+        .map(|table| format!("CREATE TABLE {schema}.{table} (LIKE public.{table} INCLUDING ALL);"))
+        .collect();
+    let ddl = format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}; {} \
+         ALTER TABLE {schema}.space_record ADD CONSTRAINT storable CHECK (cid <> 'broken');",
+        tables.concat()
+    );
+    w.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute(&ddl)
+        .await
+        .unwrap();
+    let url = database_url();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{separator}options=-csearch_path%3D{schema}");
+    world_at(name, &url).await
+}
+
+#[tokio::test]
+#[serial_test::serial(shutdown_flag)]
+async fn a_record_that_cannot_be_stored_is_removed_and_a_failure_stops_the_stream() {
+    let w = strict("refused").await;
+    let mut stream = w.stream().await;
+    let limits = Limits::default();
+    let bob = w.did("bob");
+    let root = w.uri("owner", "app.bsky.feed.post/p1");
+    let like = w.uri("bob", "app.bsky.feed.like/l1");
+    let liked = |seq| {
+        commit(
+            seq,
+            &w.space,
+            &bob,
+            "app.bsky.feed.like/l1",
+            Some(about("like", &root)),
+        )
+    };
+    let frames = [
+        liked(1),
+        with(&liked(3), "/payload/cid", json!("broken")),
+        commit(
+            5,
+            &w.space,
+            &bob,
+            "app.bsky.feed.repost/s1",
+            Some(about("repost", &root)),
+        ),
+    ];
+    stream.store(&events(&frames[..1]), &limits).await.unwrap();
+    assert!(w.row("space_like", &like).await.is_some());
+    let before = errors("refused");
+    stream.store(&events(&frames[1..]), &limits).await.unwrap();
+    assert!(errors("refused") > before);
+    assert_eq!(w.row("space_like", &like).await, None);
+    assert_eq!(w.row("space_record", &like).await, None);
+    assert!(
+        w.row("space_repost", &w.uri("bob", "app.bsky.feed.repost/s1"))
+            .await
+            .is_some()
+    );
+    assert_eq!((stream.cursor(), w.noted(&w.source).await.1), (5, 5));
+
+    // With `space_like` missing, the like fails as a whole: no row is stored and the cursor stays.
+    let client = w.pool.get().await.unwrap();
+    client.batch_execute("DROP TABLE space_like").await.unwrap();
+    let after = [
+        commit(
+            7,
+            &w.space,
+            &bob,
+            "app.bsky.feed.repost/s2",
+            Some(about("repost", &root)),
+        ),
+        liked(9),
+    ];
+    let failed = stream.store(&events(&after), &limits).await;
+    assert!(
+        matches!(failed, Err(WintermuteError::Postgres(_))),
+        "{failed:?}"
+    );
+    assert_eq!((stream.cursor(), w.noted(&w.source).await.1), (5, 5));
+    assert_eq!(
+        w.row("space_repost", &w.uri("bob", "app.bsky.feed.repost/s2"))
+            .await,
+        None
+    );
+
+    let before = errors("store");
+    let mut frames =
+        futures::stream::iter(after.map(|frame| Ok::<_, SocketError>(Message::Text(frame))));
+    let failed = store_stream("refused", &mut stream, &mut frames, &limits).await;
+    assert!(
+        matches!(failed, Err(WintermuteError::Postgres(_))),
+        "{failed:?}"
+    );
+    assert!(errors("store") > before);
+    client
+        .batch_execute("DROP SCHEMA spaces_refused CASCADE")
+        .await
+        .unwrap();
+}
+
+#[test]
+#[serial_test::serial(shutdown_flag)]
+fn a_manager_follows_the_syncers_it_is_told_of() {
+    let url = database_url();
+    let host = "did:web:syncer.test@http://127.0.0.1:9".to_owned();
+    let none = SpaceStreamManager::new(&[], Some(SUBSCRIBER), Some(KEY), &url);
+    assert!(none.unwrap().is_none());
+    let none = SpaceStreamManager::new(&[String::new(), " ".to_owned()], None, None, &url);
+    assert!(none.unwrap().is_none());
+    for (hosts, did, key) in [
+        (vec![host.clone()], None, Some(KEY)),
+        (vec![host.clone()], Some(SUBSCRIBER), None),
+        (vec![host.clone()], Some(SUBSCRIBER), Some("00")),
+        (
+            vec![host.clone(), "syncer.test".to_owned()],
+            Some(SUBSCRIBER),
+            Some(KEY),
+        ),
+    ] {
+        assert!(SpaceStreamManager::new(&hosts, did, key, &url).is_err());
+    }
+    let hosts = [host, String::new()];
+    let manager = SpaceStreamManager::new(&hosts, Some(SUBSCRIBER), Some(KEY), &url);
+    let manager = manager.unwrap().unwrap();
+    crate::SHUTDOWN.store(true, Ordering::Relaxed);
+    let ran = manager.run();
+    crate::SHUTDOWN.store(false, Ordering::Relaxed);
+    ran.unwrap();
+}
+
+fn text(frames: &[String]) -> Vec<Result<Message, SocketError>> {
+    frames.iter().cloned().map(Message::Text).map(Ok).collect()
+}
+
+#[tokio::test]
+#[serial_test::serial(shutdown_flag)]
+async fn a_stream_is_stored_as_it_comes_until_it_ends() {
+    let w = world("streamed").await;
+    let mut stream = w.stream().await;
+    let limits = Limits::default();
+    let liked = |seq: i64| {
+        let path = format!("app.bsky.feed.like/l{seq}");
+        let subject = w.uri("owner", "app.bsky.feed.post/p1");
+        commit(
+            seq,
+            &w.space,
+            &w.did("bob"),
+            &path,
+            Some(about("like", &subject)),
+        )
+    };
+
+    let mut frames = text(&[liked(1), liked(2)]);
+    frames.insert(1, Ok(Message::Ping(vec![])));
+    frames.insert(2, Ok(Message::Binary(vec![1])));
+    frames.push(Ok(Message::Close(None)));
+    frames.extend(text(&[liked(3)]));
+    let mut frames = futures::stream::iter(frames);
+    store_stream("streamed", &mut stream, &mut frames, &limits)
+        .await
+        .unwrap();
+    assert_eq!((stream.cursor(), w.count().await), (2, 2));
+
+    // More messages than fit in one batch.
+    let many: Vec<String> = (3..=600).map(liked).collect();
+    let mut frames = futures::stream::iter(text(&many));
+    store_stream("streamed", &mut stream, &mut frames, &limits)
+        .await
+        .unwrap();
+    assert_eq!((stream.cursor(), w.count().await), (600, 600));
+
+    // Messages before an error frame are stored, and the error frame ends the stream.
+    let error = json!({ "$type": "error", "error": "ConsumerTooSlow", "message": "slow" });
+    let mut frames = futures::stream::iter(text(&[liked(601), error.to_string(), liked(602)]));
+    let ended = store_stream("streamed", &mut stream, &mut frames, &limits).await;
+    assert!(message_of(ended).contains("ConsumerTooSlow"));
+    assert_eq!(stream.cursor(), 601);
+    let mut frames = text(&[liked(602)]);
+    frames.push(Err(SocketError::ConnectionClosed));
+    let mut frames = futures::stream::iter(frames);
+    let ended = store_stream("streamed", &mut stream, &mut frames, &limits).await;
+    assert!(
+        matches!(ended, Err(WintermuteError::WebSocket(_))),
+        "{ended:?}"
+    );
+    assert_eq!(stream.cursor(), 602);
+
+    // A silent stream ends with an error, unless wintermute is shutting down.
+    let quiet = Limits {
+        silence: Duration::from_millis(300),
+        idle: Duration::from_millis(40),
+        ..Limits::default()
+    };
+    let mut nothing = futures::stream::pending::<Result<Message, SocketError>>();
+    let ended = store_stream("streamed", &mut stream, &mut nothing, &quiet).await;
+    assert!(message_of(ended).contains("nothing heard"));
+    crate::SHUTDOWN.store(true, Ordering::Relaxed);
+    let ended = store_stream("streamed", &mut stream, &mut nothing, &quiet).await;
+    crate::SHUTDOWN.store(false, Ordering::Relaxed);
+    ended.unwrap();
+
+    // A shutdown during a long removal leaves the rest for the next start and counts no failure.
+    let failures = || {
+        SPACE_STREAM_ERRORS_TOTAL
+            .with_label_values(&["store"])
+            .get()
+    };
+    let before = failures();
+    let deleted = [scope(603, &w.space, "spaceDeleted", None)];
+    let stopping = futures::stream::iter(text(&deleted));
+    let mut stopping = stopping.inspect(|_| crate::SHUTDOWN.store(true, Ordering::Relaxed));
+    let ended = store_stream("streamed", &mut stream, &mut stopping, &limits).await;
+    crate::SHUTDOWN.store(false, Ordering::Relaxed);
+    ended.unwrap();
+    assert_eq!((stream.cursor(), w.count().await), (602, 602));
+    assert_eq!(failures(), before);
+    let mut frames = futures::stream::iter(text(&deleted));
+    store_stream("streamed", &mut stream, &mut frames, &limits)
+        .await
+        .unwrap();
+    assert_eq!((stream.cursor(), w.count().await), (603, 0));
+}
+
+fn identity() -> Identity {
+    Identity::new(SUBSCRIBER, KEY).unwrap()
+}
+
+fn source(w: &World, syncer: &Syncer) -> Source {
+    Source::parse(&format!("{}@{}", w.source, syncer.host)).unwrap()
+}
+
+/// The claims of the token a request was made with.
+fn asked_as(head: &str) -> Value {
+    let authorization = header(head, "authorization").unwrap();
+    claims(authorization.strip_prefix("Bearer ").unwrap())
+}
+
+#[tokio::test]
+#[serial_test::serial(shutdown_flag)]
+async fn a_syncer_is_asked_for_its_stream_from_where_it_was_left() {
+    let w = world("followed").await;
+    let limits = Limits::default();
+    let root = w.uri("owner", "app.bsky.feed.post/p1");
+    let liked = |seq: i64| {
+        let path = format!("app.bsky.feed.like/l{seq}");
+        commit(
+            seq,
+            &w.space,
+            &w.did("bob"),
+            &path,
+            Some(about("like", &root)),
+        )
+    };
+
+    let syncer = Syncer::start(Script::of("one", vec![liked(1), liked(2)])).await;
+    let from = source(&w, &syncer);
+    let before = chrono::Utc::now().timestamp();
+    connect_and_stream(&from, &identity(), &w.pool, &limits)
+        .await
+        .unwrap();
+    let after = chrono::Utc::now().timestamp();
+    assert_eq!(
+        (w.count().await, w.noted(&w.source).await),
+        (2, (Some("one".to_owned()), 2))
+    );
+    // `getStatus` is requested before connecting and again once connected.
+    let asked = syncer.asked();
+    assert_eq!(asked.len(), 3);
+    assert!(asked[2].starts_with(&format!("GET /xrpc/{GET_STATUS}?")));
+    assert!(asked[0].starts_with(&format!("GET /xrpc/{GET_STATUS}?limit=1 HTTP/1.1\r\n")));
+    let token = asked_as(&asked[0]);
+    assert_eq!(
+        (&token["iss"], &token["aud"]),
+        (&json!(SUBSCRIBER), &json!(w.source))
+    );
+    assert_eq!(token["lxm"], GET_STATUS);
+    let first = format!("GET /xrpc/{SUBSCRIBE}?cursor=1&maxMessageSizeBytes=4194304 HTTP/1.1\r\n");
+    assert!(asked[1].starts_with(&first));
+    assert_eq!(
+        header(&asked[1], "sec-websocket-protocol").unwrap(),
+        "xrpc.v1.json"
+    );
+    let token = asked_as(&asked[1]);
+    assert_eq!(
+        (&token["iss"], &token["aud"]),
+        (&json!(SUBSCRIBER), &json!(w.source))
+    );
+    assert_eq!(token["lxm"], SUBSCRIBE);
+    let issued = token["iat"].as_i64().unwrap();
+    assert!((before..=after).contains(&issued));
+    assert_eq!(token["exp"].as_i64().unwrap(), issued + 60);
+
+    // The syncer resends the message the cursor names, and it is not stored twice.
+    let syncer = Syncer::start(Script::of("one", vec![liked(2), liked(3)])).await;
+    let from = source(&w, &syncer);
+    connect_and_stream(&from, &identity(), &w.pool, &limits)
+        .await
+        .unwrap();
+    assert_eq!((w.count().await, w.noted(&w.source).await.1), (3, 3));
+    assert!(syncer.asked()[1].starts_with(&format!("GET /xrpc/{SUBSCRIBE}?cursor=2&")));
+
+    // A new archive is read from its start, and the records of the previous archive are removed.
+    let syncer = Syncer::start(Script::of("two", vec![liked(1)])).await;
+    let from = source(&w, &syncer);
+    connect_and_stream(&from, &identity(), &w.pool, &limits)
+        .await
+        .unwrap();
+    assert_eq!(
+        (w.count().await, w.noted(&w.source).await),
+        (1, (Some("two".to_owned()), 1))
+    );
+    assert!(syncer.asked()[1].starts_with(&format!("GET /xrpc/{SUBSCRIBE}?cursor=1&")));
+
+    // A syncer whose archive changes during the connection is not read; the next connection reads it from its start.
+    let script = Script {
+        moved: Some("three".to_owned()),
+        ..Script::of("two", vec![liked(2), liked(3)])
+    };
+    let syncer = Syncer::start(script).await;
+    let from = source(&w, &syncer);
+    let moved = connect_and_stream(&from, &identity(), &w.pool, &limits).await;
+    assert!(message_of(moved).contains("began to serve another archive"));
+    assert_eq!(
+        (w.count().await, w.noted(&w.source).await),
+        (1, (Some("two".to_owned()), 1))
+    );
+    let syncer = Syncer::start(Script::of("three", vec![liked(5)])).await;
+    let from = source(&w, &syncer);
+    connect_and_stream(&from, &identity(), &w.pool, &limits)
+        .await
+        .unwrap();
+    assert_eq!(
+        (w.count().await, w.noted(&w.source).await),
+        (1, (Some("three".to_owned()), 5))
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(shutdown_flag)]
+async fn a_syncer_that_does_not_answer_as_one_is_not_followed() {
+    let w = world("unanswered").await;
+    let limits = Limits {
+        claim_again: Duration::from_millis(10),
+        ..Limits::default()
+    };
+    w.seed(&w.source, &w.space, "bob", 2).await;
+    let known = (200, "{\"archiveId\":\"one\"}".to_owned());
+    let broken = (500, "{\"error\":\"Broken\"}".to_owned());
+    let cases = [
+        (
+            broken,
+            Some(vec![]),
+            false,
+            "500 Internal Server Error {\"error\":\"Broken\"}",
+        ),
+        (
+            (401, "no".to_owned()),
+            Some(vec![]),
+            false,
+            "names no archive: 401 Unauthorized no",
+        ),
+        (
+            (200, "{}".to_owned()),
+            Some(vec![]),
+            false,
+            "names no archive: 200 OK {}",
+        ),
+        (
+            (200, "{\"archiveId\":\"\"}".to_owned()),
+            Some(vec![]),
+            false,
+            "names no archive",
+        ),
+        (
+            known.clone(),
+            None,
+            false,
+            "stream refused: 401 Unauthorized",
+        ),
+        (known, Some(vec![]), true, "websocket error"),
+    ];
+    for (status, frames, hangs_up, why) in cases {
+        let script = Script {
+            status,
+            frames,
+            closes: true,
+            hangs_up,
+            moved: None,
+        };
+        let syncer = Syncer::start(script).await;
+        let from = source(&w, &syncer);
+        let failed = connect_and_stream(&from, &identity(), &w.pool, &limits).await;
+        let failed = message_of(failed);
+        assert!(failed.contains(why), "{failed}");
+    }
+    // Nothing is removed when the syncer does not report an archive.
+    assert_eq!(w.count().await, 2);
+
+    // While another subscriber holds the stream, the syncer gets no request.
+    let syncer = Syncer::start(Script::of("one", vec![])).await;
+    let from = source(&w, &syncer);
+    let holder = w.claimed(&w.source).await;
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::SHUTDOWN.store(true, Ordering::Relaxed);
+    };
+    let identity = identity();
+    let wait = connect_and_stream(&from, &identity, &w.pool, &limits);
+    let (waited, ()) = tokio::join!(wait, stop);
+    crate::SHUTDOWN.store(false, Ordering::Relaxed);
+    waited.unwrap();
+    assert_eq!(syncer.asked(), Vec::<String>::new());
+    drop(holder);
+}
+
+async fn eventually<F: FnMut() -> bool>(mut reached: F) {
+    for _ in 0..1000 {
+        if reached() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("not reached within 10s");
+}
+
+#[tokio::test]
+#[serial_test::serial(shutdown_flag)]
+async fn a_syncer_is_followed_from_one_connection_to_the_next() {
+    let w = world("again").await;
+    let limits = Limits {
+        reconnect: Duration::from_millis(20),
+        ..Limits::default()
+    };
+    let root = w.uri("owner", "app.bsky.feed.post/p1");
+    let like = commit(
+        1,
+        &w.space,
+        &w.did("bob"),
+        "app.bsky.feed.like/l1",
+        Some(about("like", &root)),
+    );
+    let syncer = Syncer::start(Script::of("one", vec![like])).await;
+    let from = source(&w, &syncer);
+    let gone = format!("did:web:{}.gone.test@http://127.0.0.1:9", w.name);
+    let gone = Source::parse(&gone).unwrap();
+    let identity = identity();
+    let before = errors("connection");
+    let stop = async {
+        // Two attempts, each one `getStatus` request and one stream request.
+        eventually(|| syncer.asked().len() >= 4 && errors("connection") > before).await;
+        crate::SHUTDOWN.store(true, Ordering::Relaxed);
+    };
+    tokio::join!(
+        follow(&from, &identity, &w.pool, &limits),
+        follow(&gone, &identity, &w.pool, &limits),
+        stop
+    );
+    crate::SHUTDOWN.store(false, Ordering::Relaxed);
+    assert_eq!((w.count().await, w.noted(&w.source).await.1), (1, 1));
+}
