@@ -33,7 +33,8 @@
     clippy::missing_errors_doc,
     clippy::missing_panics_doc,
     clippy::missing_safety_doc,
-    clippy::multiple_crate_versions
+    clippy::multiple_crate_versions,
+    clippy::redundant_feature_names
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 

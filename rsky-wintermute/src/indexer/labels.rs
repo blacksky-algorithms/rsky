@@ -4,16 +4,72 @@ use crate::metrics;
 use crate::types::{Label, LabelEvent, WintermuteError};
 use deadpool_postgres::{ClientWrapper, Object, Pool, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// An index entry can be no longer than this, which no real label comes near.
 const MAX_KEY_BYTES: usize = 2600;
 
 const STREAM_LOCK_CLASS: i32 = 3;
 
-/// Ends the session of a subscriber whose machine is gone within a minute
-/// instead of hours, so that another can take over.
-const KEEPALIVES: &str = "SET tcp_keepalives_idle = 30; \
-    SET tcp_keepalives_interval = 10; SET tcp_keepalives_count = 3";
+/// How long a subscriber may hold a label stream without making progress.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// To reach the service, up to the end of the websocket handshake.
+    pub connect: Duration,
+    /// Without a message from the service, or an answer to a ping.
+    pub silence: Duration,
+    /// Without a query, after which the database ends the session and with
+    /// it the claim.
+    pub idle: Duration,
+    /// For one statement.
+    pub statement: Duration,
+    /// Between attempts to claim a stream another subscriber has.
+    pub claim_again: Duration,
+    /// Between the end of one connection and the next.
+    pub reconnect: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(15),
+            silence: Duration::from_secs(60),
+            idle: Duration::from_secs(60),
+            statement: Duration::from_secs(30),
+            claim_again: Duration::from_secs(2),
+            reconnect: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Changes settings of one session only, and returns those that the server
+/// is too old to have.
+pub(super) async fn configure(
+    client: &ClientWrapper,
+    settings: &[(&'static str, String)],
+) -> Result<Vec<&'static str>, WintermuteError> {
+    let (names, values): (Vec<&str>, Vec<&str>) = settings
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .unzip();
+    let known: Vec<String> = client
+        .query(
+            "SELECT s.name, set_config(s.name, v.value, false) \
+             FROM unnest($1::text[], $2::text[]) AS v(name, value) \
+             JOIN pg_settings s ON s.name = v.name",
+            &[&names, &values],
+        )
+        .await?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    Ok(settings
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| !known.iter().any(|known| known == name))
+        .collect())
+}
 
 /// `(src, uri, cid, val)`.
 type Key = (String, String, String, String);
@@ -97,18 +153,42 @@ fn unstored(events: &[LabelEvent], mut received: i64, mut cursor: i64) -> Vec<&L
 /// service may start its numbering over. The right is a lock held by the
 /// connection that stores the labels, so losing one loses the other.
 pub struct Stream {
-    client: ClientWrapper,
+    pub(super) client: ClientWrapper,
     service: String,
     received: i64,
+    /// When the session was last known not to be idle.
+    used: Instant,
 }
 
 impl Stream {
     /// Claims the stream `service`, unless another subscriber has it.
     ///
     /// The connection leaves the pool, because only closing it is sure to end
-    /// the claim, and it is closed here if the stream is taken.
-    pub async fn claim(pool: &Pool, service: &str) -> Result<Option<Self>, WintermuteError> {
+    /// the claim, and it is closed here if the stream is taken. The database
+    /// closes it too, if the subscriber leaves it idle beyond `limits`: one
+    /// that stopped and then goes on finds that it can store nothing.
+    pub async fn claim(
+        pool: &Pool,
+        service: &str,
+        limits: &Limits,
+    ) -> Result<Option<Self>, WintermuteError> {
         let client = Object::take(pool.get().await?);
+        let idle = limits.idle.as_millis().to_string();
+        let unknown = configure(
+            &client,
+            &[
+                ("tcp_keepalives_idle", "30".to_owned()),
+                ("tcp_keepalives_interval", "10".to_owned()),
+                ("tcp_keepalives_count", "3".to_owned()),
+                (
+                    "statement_timeout",
+                    limits.statement.as_millis().to_string(),
+                ),
+                ("idle_in_transaction_session_timeout", idle.clone()),
+                ("idle_session_timeout", idle),
+            ],
+        )
+        .await?;
         let claimed: bool = client
             .query_one(
                 "SELECT pg_try_advisory_lock($1, hashtext($2))",
@@ -119,7 +199,12 @@ impl Stream {
         if !claimed {
             return Ok(None);
         }
-        client.batch_execute(KEEPALIVES).await?;
+        if !unknown.is_empty() {
+            tracing::warn!(
+                "the database does not support {unknown:?}: should this subscriber to \
+                 {service} stop responding, no other can take over until it is ended"
+            );
+        }
         let cursor = client
             .query_opt(
                 "SELECT cursor FROM sub_state WHERE service = $1",
@@ -130,7 +215,50 @@ impl Stream {
             client,
             service: service.to_owned(),
             received: cursor.map_or(0, |row| row.get(0)),
+            used: Instant::now(),
         }))
+    }
+
+    /// Takes over the cursor saved under another name for the same service.
+    ///
+    /// Of two cursors the lower is kept. Either could be the outdated one,
+    /// and resuming too early only repeats labels, in order, where resuming
+    /// too late would miss some.
+    pub async fn adopt_cursor(&mut self, former: &str) -> Result<(), WintermuteError> {
+        if former == self.service {
+            return Ok(());
+        }
+        let adopted = self
+            .client
+            .query_opt(
+                "WITH former AS (DELETE FROM sub_state WHERE service = $2 RETURNING cursor) \
+                 INSERT INTO sub_state (service, cursor) SELECT $1::text, cursor FROM former \
+                 ON CONFLICT (service) DO UPDATE \
+                   SET cursor = LEAST(sub_state.cursor, EXCLUDED.cursor) \
+                 RETURNING cursor",
+                &[&self.service, &former],
+            )
+            .await?;
+        self.used = Instant::now();
+        if let Some(row) = adopted {
+            self.received = row.get(0);
+            tracing::info!(
+                "cursor {} of {former} is now kept as {}",
+                self.received,
+                self.service
+            );
+        }
+        Ok(())
+    }
+
+    /// Uses the session if it has not been for `quiet`, so that it is not
+    /// ended as idle.
+    pub async fn keep(&mut self, quiet: Duration) -> Result<(), WintermuteError> {
+        if self.used.elapsed() >= quiet {
+            self.client.batch_execute("SELECT 1").await?;
+            self.used = Instant::now();
+        }
+        Ok(())
     }
 
     /// The last sequence received, from which the stream is to be resumed.
@@ -168,6 +296,7 @@ impl Stream {
             .await?;
         }
         txn.commit().await?;
+        self.used = Instant::now();
         self.received = last.seq;
         metrics::INDEXER_RECORDS_PROCESSED_TOTAL.inc_by(unstored.len() as u64);
         tracing::debug!("stored {} of {} label events", unstored.len(), events.len());
