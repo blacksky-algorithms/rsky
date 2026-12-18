@@ -259,15 +259,29 @@ pub(crate) fn deleted_as_not_found(error: ApiError) -> ApiError {
 /// `getRepo`, `listRepoOps`, `getLatestCommit`, `listRecords`, `listBlobs`,
 /// `getRecord` and `getBlob` each declare `SpaceNotFound` and `RepoNotFound`
 /// and no deleted-specific name, so a strict client refuses `SpaceDeleted`
-/// from any of them. The reference cannot answer one here either: its
-/// `deleteSpace` drops the `space_repo` row outright
-/// (`packages/pds/src/actor-store/space/transactor.ts`), so a read of a
-/// deleted space lands on not-found whether or not it had been written to.
+/// from any of them.
 ///
-/// `authorizeSpaceSync` is the one space method whose lexicon does declare
-/// `SpaceDeleted`, and it keeps [`space_error`].
+/// The name is `RepoNotFound`, which is what the reference answers: its
+/// `deleteSpace` drops the `space_repo` row outright
+/// (`packages/pds/src/actor-store/space/transactor.ts`), and a read that then
+/// finds no repo state throws `RepoNotFound` (`getLatestCommit.ts`,
+/// `listRepoOps.ts`, `getRepo.ts`). The reference keeps `SpaceNotFound` for a
+/// space whose *host account* is missing (`util.ts`), which is not this case.
+///
+/// The distinction reaches rsky-daemon, which reads a writer's repo through
+/// four of these methods: `from_repo_host_xrpc` maps `RepoNotFound` to
+/// `WriterEmpty`, which lets a sync carry on, and `SpaceNotFound` to
+/// `PermanentPark`, which stops it for good. Only the space authority may
+/// retire a space, and it says so through `authorizeSpaceSync` — the one
+/// space method whose lexicon does declare `SpaceDeleted`, and which keeps
+/// [`space_error`] unchanged.
 pub fn space_read_error(error: anyhow::Error) -> ApiError {
-    deleted_as_not_found(space_error(error))
+    match space_error(error) {
+        ApiError::BadRequest(name, message) if name == "SpaceDeleted" => {
+            ApiError::BadRequest("RepoNotFound".to_string(), message)
+        }
+        other => other,
+    }
 }
 
 /// Apply writes to the caller's repo in a space, then tell the space's host
@@ -472,15 +486,16 @@ mod tests {
         ));
     }
 
-    /// The read methods declare `SpaceNotFound` and not `SpaceDeleted`, so a
-    /// deleted space has to reach them under the declared name. Everything
-    /// else [`space_error`] produces is passed straight through, including
-    /// the `SpaceDeleted` that `authorizeSpaceSync` still answers.
+    /// The read methods do not declare `SpaceDeleted`, so a deleted space has
+    /// to reach them under a declared name, and `RepoNotFound` is the one the
+    /// reference answers once `deleteSpace` has dropped the repo row.
+    /// Everything else [`space_error`] produces is passed straight through,
+    /// including the `SpaceDeleted` that `authorizeSpaceSync` still answers.
     #[test]
-    fn a_deleted_space_reads_as_not_found() {
+    fn a_deleted_space_reads_as_a_missing_repo() {
         assert!(matches!(
             space_read_error(SpaceStoreError::SpaceDeleted("at:space/x/y/z".into()).into()),
-            ApiError::BadRequest(name, _) if name == "SpaceNotFound"
+            ApiError::BadRequest(name, _) if name == "RepoNotFound"
         ));
         assert!(matches!(
             space_error(SpaceStoreError::SpaceDeleted("at:space/x/y/z".into()).into()),

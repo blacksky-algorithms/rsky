@@ -9285,10 +9285,11 @@ async fn space_write_methods_answer_only_their_declared_properties() {
 /// while a deleted space that *had* been written to answered `SpaceDeleted`.
 /// Same space state, two different answers.
 ///
-/// Both now answer `SpaceNotFound`, which these lexicons declare and
+/// Both now answer `RepoNotFound`, which these lexicons declare and
 /// `SpaceDeleted` is not among them. The reference reaches the same place by
-/// dropping the `space_repo` row in `deleteSpace`, so a read of a deleted
-/// space is simply a read of a space that is not there.
+/// dropping the `space_repo` row in `deleteSpace`: a read of a deleted space
+/// is a read of a space whose repo is not there. This is also what `main`
+/// answered for this half, before the `space_def` check took over.
 ///
 /// Found by `anarres-llm` reviewing #391.
 #[tokio::test]
@@ -9341,7 +9342,7 @@ async fn a_space_deleted_before_its_first_write_is_still_refused() {
         let (status, body) = get_json(&s.client, &path, &s.author_token).await;
         assert_eq!(status, Status::BadRequest, "{method}: {body}");
         assert_eq!(
-            body["error"], "SpaceNotFound",
+            body["error"], "RepoNotFound",
             "{method} did not refuse a deleted space: {body}"
         );
     }
@@ -9355,7 +9356,7 @@ async fn a_space_deleted_before_its_first_write_is_still_refused() {
 /// same correction for `deleteSpace`: the reference reserves `SpaceDeleted`
 /// for authorization requests against a deleted space, not for reads.
 ///
-/// Both halves now answer the declared `SpaceNotFound`.
+/// Both halves now answer the declared `RepoNotFound`.
 ///
 /// Reads authenticated with a *space credential* are a separate path and
 /// still answer `SpaceDeleted` from the request guard
@@ -9427,7 +9428,7 @@ async fn a_space_deleted_after_a_write_reads_as_not_found() {
         let (status, body) = get_json(&s.client, &path, &s.author_token).await;
         assert_eq!(status, Status::BadRequest, "{method}: {body}");
         assert_eq!(
-            body["error"], "SpaceNotFound",
+            body["error"], "RepoNotFound",
             "{method} answered an undeclared error for a deleted space: {body}"
         );
     }
