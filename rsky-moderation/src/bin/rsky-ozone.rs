@@ -1,8 +1,7 @@
-use async_trait::async_trait;
 use rsky_common::sign::{public_key_from_secret, secret_key_from_hex};
 use rsky_crypto::constants::SECP256K1_JWT_ALG;
 use rsky_crypto::did::format_did_key;
-use rsky_identity::safe_fetch::{NetworkPolicy, Redirects, SafeClient};
+use rsky_identity::safe_fetch::{NetworkPolicy, SafeClient};
 use rsky_moderation::authz::ozone_member::OzoneMemberAuthorizer;
 use rsky_moderation::clock::{Clock, SystemClock};
 use rsky_moderation::config::{RuntimeConfig, TenantConfig};
@@ -11,7 +10,7 @@ use rsky_moderation::daemons::{
     XrpcServiceTarget,
 };
 use rsky_moderation::host::OzoneHost;
-use rsky_moderation::http::{build_router_with_sequencer, AppState};
+use rsky_moderation::http::{build_router_with_sequencer, AppState, IdResolverSigningKeyResolver};
 use rsky_moderation::sequencer::{
     run_postgres_listener_with_tls, LabelSequencer, PgLabelSource, SequencerConfig,
 };
@@ -19,197 +18,19 @@ use rsky_moderation::store::ozone_pg::{LabelSigner, OzonePgStore};
 use rsky_moderation::store::pg_tls::{create_pg_pool, parse_pg_config, PgTlsMode};
 use rsky_moderation::store::space_pg::PgSpaceModStore;
 use rsky_moderation::store::ModerationStorage;
-use rsky_moderation_core::Did;
-use rsky_oauth::service_jwt::{ServiceJwtError, SigningKeyResolver};
-use serde_json::Value;
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::{watch, RwLock};
+use std::time::Duration;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
-const MAX_DID_DOC_BYTES: usize = 512 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_DID_CACHE_ENTRIES: usize = 1024;
-const DID_CACHE_TTL: Duration = Duration::from_secs(600);
 
 fn network_policy(allow_loopback: bool) -> NetworkPolicy {
     if allow_loopback {
-        NetworkPolicy {
-            allow_loopback: true,
-            allow_private: true,
-            allow_http: true,
-        }
+        NetworkPolicy::PERMISSIVE
     } else {
         NetworkPolicy::PUBLIC
-    }
-}
-
-struct CachedKey {
-    did_key: String,
-    inserted_at: Instant,
-}
-
-struct HttpDidKeyResolver {
-    plc_url: String,
-    allow_loopback: bool,
-    client: SafeClient,
-    cache: RwLock<HashMap<String, CachedKey>>,
-}
-
-impl HttpDidKeyResolver {
-    fn new(plc_url: String, allow_loopback: bool) -> Result<Self, Box<dyn std::error::Error>> {
-        let client = SafeClient::new(network_policy(allow_loopback), HTTP_TIMEOUT)?;
-        Ok(Self {
-            plc_url: plc_url.trim_end_matches('/').to_owned(),
-            allow_loopback,
-            client,
-            cache: RwLock::new(HashMap::new()),
-        })
-    }
-
-    fn did_doc_url(&self, did: &str) -> Result<String, ServiceJwtError> {
-        Did::parse(did).map_err(|_| ServiceJwtError::BadJwtIss)?;
-        if let Some(suffix) = did.strip_prefix("did:plc:") {
-            let valid_plc = suffix.len() == 24
-                && suffix
-                    .bytes()
-                    .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'));
-            if !valid_plc {
-                return Err(ServiceJwtError::BadJwtIss);
-            }
-            return Ok(format!("{}/{did}", self.plc_url));
-        }
-        if let Some(rest) = did.strip_prefix("did:web:") {
-            if rest.is_empty()
-                || rest.contains('/')
-                || rest.contains('?')
-                || rest.contains('#')
-                || rest.contains('@')
-                || rest.contains("..")
-                || rest.chars().any(char::is_whitespace)
-            {
-                return Err(ServiceJwtError::BadJwtIss);
-            }
-            let mut segments = rest.split(':');
-            let raw_host = segments.next().ok_or(ServiceJwtError::BadJwtIss)?;
-            let host_port = raw_host.replace("%3A", ":").replace("%3a", ":");
-            let host_only = host_port.split(':').next().unwrap_or_default();
-            if host_only.is_empty()
-                || !host_only
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-            {
-                return Err(ServiceJwtError::BadJwtIss);
-            }
-            if let Some((_, port_str)) = host_port.split_once(':') {
-                if port_str.parse::<u16>().is_err() {
-                    return Err(ServiceJwtError::BadJwtIss);
-                }
-            }
-            let is_exact_loopback = host_only == "localhost" || host_only == "127.0.0.1";
-            let scheme = if self.allow_loopback && is_exact_loopback {
-                "http"
-            } else {
-                "https"
-            };
-            let path_parts: Vec<&str> = segments.collect();
-            if path_parts.is_empty() {
-                return Ok(format!("{scheme}://{host_port}/.well-known/did.json"));
-            }
-            for seg in &path_parts {
-                if seg.is_empty() || *seg == "." || *seg == ".." {
-                    return Err(ServiceJwtError::BadJwtIss);
-                }
-            }
-            return Ok(format!(
-                "{scheme}://{host_port}/{}/did.json",
-                path_parts.join("/")
-            ));
-        }
-        Err(ServiceJwtError::KeyResolution(format!(
-            "unsupported DID method: {did}"
-        )))
-    }
-}
-
-#[async_trait]
-impl SigningKeyResolver for HttpDidKeyResolver {
-    async fn resolve_signing_key(
-        &self,
-        iss: &str,
-        force_refresh: bool,
-    ) -> Result<String, ServiceJwtError> {
-        let now = Instant::now();
-        if !force_refresh {
-            if let Some(entry) = self.cache.read().await.get(iss) {
-                if now.duration_since(entry.inserted_at) < DID_CACHE_TTL {
-                    return Ok(entry.did_key.clone());
-                }
-            }
-        }
-        let url_str = self.did_doc_url(iss)?;
-        let parsed = url_str
-            .parse()
-            .map_err(|e| ServiceJwtError::KeyResolution(format!("invalid DID URL: {e}")))?;
-        let resp = self
-            .client
-            .get(parsed, Redirects::None)
-            .await
-            .map_err(|e| ServiceJwtError::KeyResolution(format!("DID fetch failed: {e}")))?;
-        let (status, body) = SafeClient::read_bounded(resp, MAX_DID_DOC_BYTES)
-            .await
-            .map_err(|e| ServiceJwtError::KeyResolution(format!("DID read failed: {e}")))?;
-        if !status.is_success() {
-            return Err(ServiceJwtError::KeyResolution(format!(
-                "DID doc returned status {status}"
-            )));
-        }
-        let doc: Value = serde_json::from_slice(&body)
-            .map_err(|e| ServiceJwtError::KeyResolution(format!("invalid DID doc JSON: {e}")))?;
-        let methods = doc
-            .get("verificationMethod")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                ServiceJwtError::KeyResolution("DID doc missing verificationMethod".to_owned())
-            })?;
-        let multibase = methods
-            .iter()
-            .find(|m| {
-                m.get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| id.ends_with("#atproto"))
-            })
-            .and_then(|m| m.get("publicKeyMultibase"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                ServiceJwtError::KeyResolution("DID doc missing #atproto key".to_owned())
-            })?;
-        let did_key = if multibase.starts_with("did:key:") {
-            multibase.to_owned()
-        } else {
-            format!("did:key:{multibase}")
-        };
-        let mut cache = self.cache.write().await;
-        cache.retain(|_, v| now.duration_since(v.inserted_at) < DID_CACHE_TTL);
-        if cache.len() >= MAX_DID_CACHE_ENTRIES {
-            if let Some(oldest_key) = cache
-                .iter()
-                .min_by_key(|(_, v)| v.inserted_at)
-                .map(|(k, _)| k.clone())
-            {
-                cache.remove(&oldest_key);
-            }
-        }
-        cache.insert(
-            iss.to_owned(),
-            CachedKey {
-                did_key: did_key.clone(),
-                inserted_at: now,
-            },
-        );
-        Ok(did_key)
     }
 }
 
@@ -371,10 +192,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let daemon_handles = spawn_daemons(Arc::new(daemon_runner), daemon_cfg, shutdown_rx.clone());
 
-    let key_resolver = Arc::new(HttpDidKeyResolver::new(
-        runtime.did_plc_url,
-        runtime.allow_loopback_http,
-    )?);
+    let key_resolver = Arc::new(IdResolverSigningKeyResolver::new(
+        Some(runtime.did_plc_url),
+        policy,
+    ));
     let app = build_router_with_sequencer(
         AppState {
             host: Arc::clone(&host),

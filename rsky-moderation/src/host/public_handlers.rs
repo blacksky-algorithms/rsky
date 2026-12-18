@@ -291,7 +291,7 @@ pub(crate) async fn do_query_statuses(
             let subject_is_space = filter
                 .subject
                 .as_deref()
-                .is_some_and(|s| s.starts_with("at:space/"));
+                .is_some_and(rsky_moderation_core::AtUri::is_space_uri);
             let public_rows = if scope.can_read_public() && !subject_is_space {
                 let mut pub_filter = filter.clone();
                 pub_filter.limit = limit.saturating_add(1);
@@ -451,7 +451,7 @@ pub(crate) async fn do_query_events(
             let subject_is_space = filter
                 .subject
                 .as_deref()
-                .is_some_and(|s| s.starts_with("at:space/"));
+                .is_some_and(rsky_moderation_core::AtUri::is_space_uri);
             let public_rows = if scope.can_read_public() && !subject_is_space {
                 let mut pub_filter = filter.clone();
                 pub_filter.limit = limit.saturating_add(1);
@@ -1055,17 +1055,14 @@ mod pg_bridge {
                 "com.atproto.admin.defs#repoRef".to_owned(),
             )),
             ModSubject::PublicRecord { uri, cid } => {
-                let raw = uri.as_str();
-                let rest = raw
-                    .strip_prefix("at://")
-                    .ok_or_else(|| ModError::InvalidRequest("invalid public AT-URI".to_owned()))?;
-                let (did, path) = rest
-                    .split_once('/')
-                    .ok_or_else(|| ModError::InvalidRequest("missing record path".to_owned()))?;
+                let (did, collection, rkey) = uri.parts()?;
+                if collection.is_empty() || rkey.is_empty() {
+                    return Err(ModError::InvalidRequest("missing record path".to_owned()));
+                }
                 Ok((
-                    did.to_owned(),
-                    path.to_owned(),
-                    Some(raw.to_owned()),
+                    did,
+                    format!("{collection}/{rkey}"),
+                    Some(uri.as_str().to_owned()),
                     cid.clone(),
                     "com.atproto.repo.strongRef".to_owned(),
                 ))

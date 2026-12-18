@@ -745,14 +745,13 @@ pub fn compute_transition(
 fn parse_subject(subject: &Value) -> Result<(String, String, Option<String>), ModError> {
     let invalid = || ModError::InvalidRequest("Invalid subject".to_owned());
     if let Some(uri) = str_field(subject, "uri") {
-        let rest = uri.strip_prefix("at://").ok_or_else(invalid)?;
-        let (did, path) = rest.split_once('/').ok_or_else(invalid)?;
-        let (collection, rkey) = path.split_once('/').ok_or_else(invalid)?;
+        let parsed = crate::AtUri::parse(uri).map_err(|_| invalid())?;
+        let (did, collection, rkey) = parsed.parts().map_err(|_| invalid())?;
         if did.is_empty() || collection.is_empty() || rkey.is_empty() || rkey.contains('/') {
             return Err(invalid());
         }
         let cid = str_field(subject, "cid").map(str::to_owned);
-        return Ok((did.to_owned(), path.to_owned(), cid));
+        return Ok((did, format!("{collection}/{rkey}"), cid));
     }
     let did = str_field(subject, "did").ok_or_else(invalid)?;
     Ok((did.to_owned(), String::new(), None))

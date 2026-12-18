@@ -40,6 +40,20 @@ if grep -rniE '(acorn|blacksky|openfga|\bbff\b)' rsky-moderation-core rsky-moder
   echo "ERROR: internal/downstream identifier found in open-source rsky-moderation* crate!"
   exit 1
 fi
+PROTO_HITS="$(
+  while IFS= read -r -d '' f; do
+    awk '
+      /^#\[cfg\(test\)\]/ { in_test = 1 }
+      !in_test { printf "%s:%d:%s\n", FILENAME, FNR, $0 }
+    ' "$f"
+  done < <(find rsky-moderation-core/src rsky-moderation/src -name '*.rs' -print0) \
+  | grep -E '(\.well-known/did\.json|verificationMethod|publicKeyMultibase|strip_prefix\("did:(plc|web):|starts_with\("at://|starts_with\("at:space/|strip_prefix\("at://)' || true
+)"
+if [ -n "$PROTO_HITS" ]; then
+  echo "ERROR: raw ATProto protocol-parsing fingerprint found in non-test src/ (use rsky-identity / rsky-syntax / rsky-moderation-core::types):"
+  echo "$PROTO_HITS"
+  exit 1
+fi
 
 echo "=== [verify-fast] L2 unit tests + F1 + F2 + F4 ==="
 rustup run 1.86 cargo test -p rsky-moderation-core

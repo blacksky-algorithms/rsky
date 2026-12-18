@@ -1,7 +1,10 @@
 pub mod auth_extract;
+pub mod did_resolver;
 pub mod routes_aux;
 pub mod routes_core;
 pub mod typed_router;
+
+pub use did_resolver::{BoundedDidCache, IdResolverSigningKeyResolver};
 
 use crate::host::OzoneHost;
 use axum::http::StatusCode;

@@ -126,10 +126,8 @@ fn check_access(access: Access, member: Option<&MemberRecord>) -> Result<RoleFla
 fn is_feed_generator(subject: Option<&ModSubject>) -> bool {
     match subject {
         Some(ModSubject::PublicRecord { uri, .. }) => uri
-            .as_str()
-            .strip_prefix("at://")
-            .and_then(|rest| rest.split('/').nth(1))
-            .is_some_and(|collection| collection == FEED_GENERATOR_COLLECTION),
+            .parts()
+            .is_ok_and(|(_, collection, _)| collection == FEED_GENERATOR_COLLECTION),
         _ => false,
     }
 }

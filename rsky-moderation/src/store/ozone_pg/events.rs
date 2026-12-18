@@ -420,16 +420,13 @@ pub fn status_identifier(
     subject: &str,
     convo_id: Option<&str>,
 ) -> Result<StatusIdentifier, ModError> {
-    if let Some(rest) = subject.strip_prefix("at://") {
-        let mut parts = rest.splitn(3, '/');
-        let did = parts.next().unwrap_or_default().to_owned();
-        let collection = parts.next().unwrap_or_default();
-        let rkey = parts.next().unwrap_or_default();
+    if let Ok(parsed) = rsky_moderation_core::AtUri::parse(subject) {
+        let (did, collection, rkey) = parsed.parts()?;
         if collection == CHAT_CONVO_COLLECTION {
             return Ok(StatusIdentifier {
                 did,
                 record_path: String::new(),
-                convo_id: rkey.to_owned(),
+                convo_id: rkey,
             });
         }
         return Ok(StatusIdentifier {
@@ -800,24 +797,19 @@ pub(crate) fn build_query_events(
     let mut w: Vec<String> = Vec::new();
 
     if let Some(subject) = f.subject.as_deref().filter(|s| !s.is_empty()) {
-        let at = subject.strip_prefix("at://").map(|rest| {
-            let mut parts = rest.splitn(3, '/');
-            (
-                parts.next().unwrap_or_default(),
-                parts.next().unwrap_or_default(),
-                parts.next().unwrap_or_default(),
-            )
-        });
-        let did = match at {
-            Some((did, _, _)) => did,
+        let at = rsky_moderation_core::AtUri::parse(subject)
+            .ok()
+            .and_then(|u| u.parts().ok());
+        let did = match &at {
+            Some((did, _, _)) => did.as_str(),
             None if Did::parse(subject).is_ok() => subject,
             None => return Ok(None),
         };
         w.push(format!(r#""subjectDid" = {}"#, p.bind(did.to_owned())));
         if !f.include_all_user_records {
-            match at {
+            match &at {
                 Some((_, collection, rkey)) if collection == CHAT_CONVO_COLLECTION => {
-                    w.push(format!(r#""subjectConvoId" = {}"#, p.bind(rkey.to_owned())));
+                    w.push(format!(r#""subjectConvoId" = {}"#, p.bind(rkey.clone())));
                 }
                 Some(_) => {
                     w.push(format!(r#""subjectUri" = {}"#, p.bind(subject.to_owned())));

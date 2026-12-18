@@ -122,7 +122,7 @@ pub struct AtUri(String);
 impl AtUri {
     pub fn parse(input: impl Into<String>) -> Result<Self, ModError> {
         let s = input.into();
-        let parsed = SyntaxAtUri::new(s.clone(), None)
+        let parsed = rsky_syntax::aturi_validation::ensure_valid_at_uri(s)
             .map_err(|e| ModError::InvalidRequest(format!("invalid AT-URI: {e}")))?;
         if parsed.is_space {
             return Err(ModError::InvalidRequest(
@@ -137,9 +137,24 @@ impl AtUri {
     }
 
     pub fn is_space(&self) -> bool {
-        SyntaxAtUri::new(self.0.clone(), None)
-            .map(|u| u.is_space)
-            .unwrap_or(false)
+        Self::is_space_uri(&self.0)
+    }
+
+    pub fn is_space_uri(input: &str) -> bool {
+        rsky_syntax::aturi::parse(input)
+            .ok()
+            .flatten()
+            .is_some_and(|u| u.is_space)
+    }
+
+    pub fn parts(&self) -> Result<(String, String, String), ModError> {
+        let parsed = SyntaxAtUri::new(self.0.clone(), None)
+            .map_err(|e| ModError::InvalidRequest(format!("invalid AT-URI: {e}")))?;
+        Ok((
+            parsed.get_hostname().to_owned(),
+            parsed.get_collection().to_owned(),
+            parsed.get_rkey().to_owned(),
+        ))
     }
 }
 

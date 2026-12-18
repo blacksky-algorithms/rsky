@@ -24,6 +24,7 @@ path = "src/bin/rsky-ozone.rs"
 required-features = ["cli"]
 
 [dependencies]
+anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "macros"], optional = true }
 base64 = "0.22"
