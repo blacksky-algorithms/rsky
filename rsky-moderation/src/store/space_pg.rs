@@ -239,6 +239,11 @@ pub struct SpaceStatusQuery {
     pub review_state: Option<String>,
     pub takendown: Option<bool>,
     pub appealed: Option<bool>,
+    pub include_muted: bool,
+    pub now_iso: Option<String>,
+    pub tags: Vec<String>,
+    pub exclude_tags: Vec<String>,
+    pub last_reviewed_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -248,6 +253,8 @@ pub struct SpaceEventQuery {
     pub subject_key: Option<String>,
     pub types: Vec<String>,
     pub created_by: Option<String>,
+    pub created_after: Option<String>,
+    pub created_before: Option<String>,
 }
 
 pub fn event_key(row: &SpaceEventRow) -> DescNullsLastKey {
@@ -381,6 +388,27 @@ pub async fn query_space_statuses_with<C: GenericClient>(
     if let Some(a) = filter.appealed {
         wheres.push(format!("s.appealed = {}", params.bind(a)));
     }
+    if !filter.include_muted {
+        if let Some(now) = &filter.now_iso {
+            let p = params.bind(now.clone());
+            wheres.push(format!("(s.mute_until IS NULL OR s.mute_until <= {p})"));
+        }
+    }
+    if !filter.tags.is_empty() {
+        wheres.push(format!(
+            "s.tags @> {}::text[]",
+            params.bind(filter.tags.clone())
+        ));
+    }
+    if !filter.exclude_tags.is_empty() {
+        wheres.push(format!(
+            "NOT (s.tags && {}::text[])",
+            params.bind(filter.exclude_tags.clone())
+        ));
+    }
+    if let Some(by) = &filter.last_reviewed_by {
+        wheres.push(format!("s.last_reviewed_by = {}", params.bind(by.clone())));
+    }
     let column = filter.sort.column();
     if let Some(c) = &filter.cursor {
         wheres.push(cursor_predicate(column, c, &mut params));
@@ -416,6 +444,18 @@ pub async fn query_space_events_with<C: GenericClient>(
         wheres.push(format!(
             "s.action = ANY({}::text[])",
             params.bind(filter.types.clone())
+        ));
+    }
+    if let Some(after) = &filter.created_after {
+        wheres.push(format!(
+            "s.created_at COLLATE \"C\" >= {}",
+            params.bind(after.clone())
+        ));
+    }
+    if let Some(before) = &filter.created_before {
+        wheres.push(format!(
+            "s.created_at COLLATE \"C\" <= {}",
+            params.bind(before.clone())
         ));
     }
     if let Some(c) = &filter.created_by {

@@ -782,10 +782,32 @@ async fn oracle_f6_real_rsky_ozone_binary_ws_consumer_too_slow_and_sigterm() {
         saw_consumer_too_slow,
         "slow WS subscriber must receive ConsumerTooSlow error frame from real rsky-ozone binary"
     );
-
     drop(slow_ws);
 
-    // 3. Send SIGTERM and assert clean exit (status 0) within 5 seconds.
+    // 3. Space fail-closed check against real binary: BasicAdmin AND unconfigured space subjects
+    // must be rejected with 403 Forbidden.
+    let space_resp = client
+        .post(format!("{base_url}/xrpc/tools.ozone.moderation.emitEvent"))
+        .header("authorization", &auth)
+        .json(&json!({
+            "event": { "$type": "tools.ozone.moderation.defs#modEventComment", "comment": "space" },
+            "subject": {
+                "$type": "com.atproto.repo.strongRef",
+                "uri": "at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c",
+                "cid": "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+            },
+            "createdBy": LABELER_DID
+        }))
+        .send()
+        .await
+        .expect("space emit");
+    assert_eq!(space_resp.status().as_u16(), 403);
+
+    // 4. Keep a live WS subscriber connected while sending SIGTERM to verify clean drain!
+    let (_drain_ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("drain ws connect");
+
     let pid = child.id().expect("child pid");
     let kill_status = std::process::Command::new("kill")
         .args(["-TERM", &pid.to_string()])

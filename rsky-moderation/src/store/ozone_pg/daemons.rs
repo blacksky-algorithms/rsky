@@ -396,7 +396,9 @@ pub async fn advance_queue_router_cursor<C: GenericClient>(
             r#"WITH batch AS (
     SELECT id, "createdBy", "subjectDid", "subjectUri", meta
     FROM public.moderation_event
-    WHERE action = $1 AND ($2::int IS NULL OR id > $2::int)
+    WHERE action = $1
+      AND ($2::int IS NULL OR id > $2::int)
+      AND xmin::text::bigint < txid_snapshot_xmin(txid_current_snapshot())
     ORDER BY id ASC
     LIMIT $3
 ), ins AS (

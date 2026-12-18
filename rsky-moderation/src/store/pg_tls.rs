@@ -1,8 +1,10 @@
-use deadpool_postgres::{Config, Pool, Runtime};
+use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 use rsky_moderation_core::ModError;
 use rustls::RootCertStore;
 use std::io::BufReader;
+use std::str::FromStr;
 use std::sync::Arc;
+use tokio_postgres::config::SslMode;
 use tokio_postgres::NoTls;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -40,6 +42,44 @@ impl PgTlsMode {
     }
 }
 
+pub fn strip_sslmode_param(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_owned();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|kv| {
+            !kv.is_empty()
+                && !kv
+                    .split_once('=')
+                    .is_some_and(|(k, _)| k.eq_ignore_ascii_case("sslmode"))
+        })
+        .collect();
+    if kept.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    }
+}
+
+pub fn parse_pg_config(
+    url: &str,
+    tls_mode: &PgTlsMode,
+) -> Result<tokio_postgres::Config, ModError> {
+    let cleaned = strip_sslmode_param(url);
+    let mut cfg = tokio_postgres::Config::from_str(&cleaned)
+        .map_err(|e| ModError::InvalidRequest(format!("invalid Postgres URL: {e}")))?;
+    match tls_mode {
+        PgTlsMode::Disable => {
+            cfg.ssl_mode(SslMode::Disable);
+        }
+        PgTlsMode::Require { .. } => {
+            cfg.ssl_mode(SslMode::Require);
+        }
+    }
+    Ok(cfg)
+}
+
 pub fn build_rustls_connector(ca_cert_pem: Option<&str>) -> Result<MakeRustlsConnect, ModError> {
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -65,15 +105,24 @@ pub fn build_rustls_connector(ca_cert_pem: Option<&str>) -> Result<MakeRustlsCon
 }
 
 pub fn create_pg_pool(url: &str, tls_mode: &PgTlsMode) -> Result<Pool, ModError> {
-    let mut cfg = Config::new();
-    cfg.url = Some(url.to_owned());
+    let pg_cfg = parse_pg_config(url, tls_mode)?;
+    let mgr_cfg = ManagerConfig {
+        recycling_method: RecyclingMethod::Fast,
+    };
     match tls_mode {
-        PgTlsMode::Disable => cfg
-            .create_pool(Some(Runtime::Tokio1), NoTls)
-            .map_err(|e| ModError::Unavailable(format!("postgres pool init failed: {e}"))),
+        PgTlsMode::Disable => {
+            let mgr = Manager::from_config(pg_cfg, NoTls, mgr_cfg);
+            Pool::builder(mgr)
+                .max_size(16)
+                .build()
+                .map_err(|e| ModError::Unavailable(format!("postgres pool init failed: {e}")))
+        }
         PgTlsMode::Require { ca_cert_pem } => {
             let connector = build_rustls_connector(ca_cert_pem.as_deref())?;
-            cfg.create_pool(Some(Runtime::Tokio1), connector)
+            let mgr = Manager::from_config(pg_cfg, connector, mgr_cfg);
+            Pool::builder(mgr)
+                .max_size(16)
+                .build()
                 .map_err(|e| ModError::Unavailable(format!("postgres TLS pool init failed: {e}")))
         }
     }
@@ -84,13 +133,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tls_mode_parses_env_and_url() {
+    fn tls_mode_parses_env_and_url_and_overrides_config() {
         assert_eq!(
             PgTlsMode::from_settings("postgres://localhost/db", None, None).ok(),
             Some(PgTlsMode::Disable)
         );
         assert_eq!(
-            PgTlsMode::from_settings("postgres://localhost/db?sslmode=require", None, None).ok(),
+            PgTlsMode::from_settings("postgres://localhost/db?sslmode=verify-full", None, None)
+                .ok(),
             Some(PgTlsMode::Require { ca_cert_pem: None })
         );
         assert_eq!(
@@ -102,6 +152,24 @@ mod tests {
             .ok(),
             Some(PgTlsMode::Disable)
         );
+        let cfg_req = parse_pg_config(
+            "postgres://u:p@localhost:5432/db?sslmode=disable&application_name=test",
+            &PgTlsMode::Require { ca_cert_pem: None },
+        )
+        .expect("parse require");
+        assert_eq!(cfg_req.get_ssl_mode(), SslMode::Require);
+        let cfg_vf = parse_pg_config(
+            "postgres://u:p@localhost:5432/db?sslmode=verify-full",
+            &PgTlsMode::Require { ca_cert_pem: None },
+        )
+        .expect("parse verify-full");
+        assert_eq!(cfg_vf.get_ssl_mode(), SslMode::Require);
+        let cfg_dis = parse_pg_config(
+            "postgres://u:p@localhost:5432/db?sslmode=require",
+            &PgTlsMode::Disable,
+        )
+        .expect("parse disable");
+        assert_eq!(cfg_dis.get_ssl_mode(), SslMode::Disable);
         assert!(build_rustls_connector(None).is_ok());
     }
 }

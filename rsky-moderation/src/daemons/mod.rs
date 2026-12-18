@@ -388,14 +388,27 @@ mod runner {
         where
             F: Future<Output = Result<T, ModError>>,
         {
-            let guard = self.ozone.client().await?;
-            if !sql::try_acquire_leader_lock(&**guard, lock_key).await? {
+            struct LeaderLockGuard(Option<deadpool_postgres::Object>);
+            impl Drop for LeaderLockGuard {
+                fn drop(&mut self) {
+                    if let Some(conn) = self.0.take() {
+                        // Evict & close the session on cancellation/panic so the session-level
+                        // advisory lock is never returned locked to the connection pool.
+                        drop(deadpool_postgres::Object::take(conn));
+                    }
+                }
+            }
+
+            let conn = self.ozone.client().await?;
+            if !sql::try_acquire_leader_lock(&**conn, lock_key).await? {
                 return Ok(DaemonRun::Skipped);
             }
+            let mut guard = LeaderLockGuard(Some(conn));
             let result = work.await;
-            if !matches!(sql::release_leader_lock(&**guard, lock_key).await, Ok(true)) {
-                // Closing the session is the only guaranteed way to drop a session-level lock.
-                drop(deadpool_postgres::Object::take(guard));
+            if let Some(conn) = guard.0.take() {
+                if !matches!(sql::release_leader_lock(&**conn, lock_key).await, Ok(true)) {
+                    drop(deadpool_postgres::Object::take(conn));
+                }
             }
             result.map(DaemonRun::Ran)
         }
@@ -455,18 +468,13 @@ mod runner {
             let mut report = PushReport::default();
             let retry_before =
                 self.host.clock().now() - chrono::Duration::seconds(RETRY_INTERVAL_SECS);
-            let mut client = self.ozone.client().await?;
-            let mut after = 0;
-            loop {
-                let tx = client.transaction().await.map_err(pg_err)?;
-                let Some(evt) = sql::claim_pending_repo_push_events(&*tx, after, retry_before, 1)
-                    .await?
-                    .into_iter()
-                    .next()
-                else {
-                    break;
-                };
-                after = evt.id;
+            // EventPusher is serialized by LEADER_LOCK_EVENT_PUSHER, so we never hold an open
+            // Postgres transaction or pool connection across outbound HTTP calls.
+            let pending = {
+                let client = self.ozone.client().await?;
+                sql::claim_pending_repo_push_events(&**client, 0, retry_before, 50).await?
+            };
+            for evt in pending {
                 let target = match evt.event_type.as_str() {
                     "pds_takedown" => self.pds.as_ref(),
                     "appview_takedown" => self.appview.as_ref(),
@@ -480,21 +488,23 @@ mod runner {
                     .await
                 {
                     Ok(()) => {
-                        sql::mark_repo_push_confirmed(&*tx, evt.id, self.host.clock().now())
+                        let client = self.ozone.client().await?;
+                        sql::mark_repo_push_confirmed(&**client, evt.id, self.host.clock().now())
                             .await?;
                         report.confirmed += 1;
                     }
                     Err(ModError::Unavailable(_)) => {
                         report.deferred += 1;
-                        continue;
+                        break;
                     }
                     Err(e) => {
                         tracing::warn!(id = evt.id, error = %e, "failed to push out event");
-                        sql::mark_repo_push_failed(&*tx, evt.id, self.host.clock().now()).await?;
+                        let client = self.ozone.client().await?;
+                        sql::mark_repo_push_failed(&**client, evt.id, self.host.clock().now())
+                            .await?;
                         report.failed += 1;
                     }
                 }
-                tx.commit().await.map_err(pg_err)?;
             }
             Ok(report)
         }
@@ -596,6 +606,107 @@ mod runner {
                 }
                 .await;
                 record(r, "tag", &g.did);
+            }
+            reverted += self.reverse_due_space_actions(&now).await?;
+            Ok(reverted)
+        }
+
+        async fn reverse_due_space_actions(&self, now: &str) -> Result<usize, ModError> {
+            use crate::store::space_pg::{apply_space_plan, load_space_status_for_update};
+            use rsky_moderation_core::space_sm::compute_space_transition;
+
+            let has_space_table: bool = {
+                let client = self.ozone.client().await?;
+                client
+                    .query_one(
+                        "SELECT to_regclass('rsky_mod.space_subject_status') IS NOT NULL",
+                        &[],
+                    )
+                    .await
+                    .map_err(pg_err)?
+                    .get(0)
+            };
+            if !has_space_table {
+                return Ok(0);
+            }
+            let tenant_did = self.host.tenant().labeler_did.to_string();
+            let due_rows = {
+                let client = self.ozone.client().await?;
+                client
+                    .query(
+                        r#"
+SELECT subject_key, subject_type, space_uri, author_did, record_cid,
+       (takendown AND suspend_until IS NOT NULL AND suspend_until COLLATE "C" <= $2) AS rev_suspend,
+       (mute_until IS NOT NULL AND mute_until COLLATE "C" <= $2) AS rev_mute
+FROM rsky_mod.space_subject_status
+WHERE tenant_did = $1
+  AND (
+    (takendown AND suspend_until IS NOT NULL AND suspend_until COLLATE "C" <= $2)
+    OR (mute_until IS NOT NULL AND mute_until COLLATE "C" <= $2)
+  )
+LIMIT $3
+"#,
+                        &[&tenant_did, &now, &REVERSAL_BATCH],
+                    )
+                    .await
+                    .map_err(pg_err)?
+            };
+            let mut reverted = 0;
+            for row in &due_rows {
+                let subject_key: String = row.try_get("subject_key").map_err(pg_err)?;
+                let subject_type: String = row.try_get("subject_type").map_err(pg_err)?;
+                let space_uri: String = row.try_get("space_uri").map_err(pg_err)?;
+                let author_did: String = row.try_get("author_did").map_err(pg_err)?;
+                let record_cid: Option<String> = row.try_get("record_cid").map_err(pg_err)?;
+                let rev_suspend: bool = row.try_get("rev_suspend").map_err(pg_err)?;
+                let rev_mute: bool = row.try_get("rev_mute").map_err(pg_err)?;
+
+                let subject = match subject_type.as_str() {
+                    "spaceRecord" => ModSubject::parse_record_uri(&subject_key, record_cid)?,
+                    "spaceMember" => ModSubject::SpaceMember {
+                        space: rsky_moderation_core::SpaceRef::parse(&space_uri)
+                            .map_err(|e| ModError::Internal(format!("invalid space_uri: {e}")))?,
+                        member: Did::parse(author_did)?,
+                    },
+                    _ => ModSubject::Space(
+                        rsky_moderation_core::SpaceRef::parse(&space_uri)
+                            .map_err(|e| ModError::Internal(format!("invalid space_uri: {e}")))?,
+                    ),
+                };
+                let mut actions: Vec<&str> = Vec::new();
+                if rev_suspend {
+                    actions.push("tools.ozone.moderation.defs#modEventReverseTakedown");
+                }
+                if rev_mute {
+                    actions.push("tools.ozone.moderation.defs#modEventUnmute");
+                }
+                for action in actions {
+                    let event = json!({
+                        "$type": action,
+                        "comment": REVERSAL_COMMENT,
+                    });
+                    let mut client = self.ozone.client().await?;
+                    let tx = client.transaction().await.map_err(pg_err)?;
+                    tx.execute(
+                        "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+                        &[&tenant_did, &subject_key],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                    let current =
+                        load_space_status_for_update(&*tx, &tenant_did, &subject_key).await?;
+                    let plan = compute_space_transition(
+                        current.as_ref(),
+                        &tenant_did,
+                        &subject,
+                        &event,
+                        &tenant_did,
+                        now,
+                    )?;
+                    apply_space_plan(&tx, &plan).await?;
+                    tx.commit().await.map_err(pg_err)?;
+                    reverted += 1;
+                }
             }
             Ok(reverted)
         }

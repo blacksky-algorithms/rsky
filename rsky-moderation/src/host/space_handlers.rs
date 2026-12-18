@@ -54,11 +54,12 @@ pub(crate) async fn do_space_create_report_gated(
         }
         #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone, .. } => {
-            let snapshot = match gate {
-                Some(g) => g.admit(&reporter, &cmd.subject, &cmd.reason_type).await?,
-                None => None,
+            let Some(gate) = gate else {
+                return Err(ModError::Unavailable(
+                    "space report gate is not configured".to_owned(),
+                ));
             };
-            pg::create_report(host, ozone, cmd, reporter, snapshot).await
+            pg::create_report(host, ozone, cmd, reporter, gate).await
         }
     }
 }
@@ -151,10 +152,18 @@ mod pg {
             Option<&rsky_moderation_core::space_sm::SpaceStatusRecord>,
         ) -> Result<SpaceWritePlan, ModError>,
     {
+        let subject_key = subject.canonical_key();
         let mut client = ozone.client().await?;
         let tx = client.transaction().await.map_err(tx_err)?;
-        let current =
-            load_space_status_for_update(&*tx, tenant_did, &subject.canonical_key()).await?;
+        // Serialize concurrent first-inserts for the same (tenant_did, subject_key) where
+        // SELECT ... FOR UPDATE would otherwise lock 0 rows and lose updates on UPSERT.
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+            &[&tenant_did, &subject_key],
+        )
+        .await
+        .map_err(tx_err)?;
+        let current = load_space_status_for_update(&*tx, tenant_did, &subject_key).await?;
         let plan = build(current.as_ref())?;
         let outcome = apply_space_plan(&tx, &plan).await?;
         tx.commit().await.map_err(tx_err)?;
@@ -166,7 +175,7 @@ mod pg {
         ozone: &OzonePgStore,
         cmd: CreateReportCmd,
         reporter: Did,
-        snapshot: Option<Value>,
+        gate: &crate::space_remote::SpaceReportGate,
     ) -> Result<CreateReportOutput, ModError> {
         let tenant_did = host.tenant().labeler_did.to_string();
         let now_iso = host.clock().now_iso_ms();
@@ -188,6 +197,9 @@ mod pg {
                 ));
             }
         }
+        let snapshot = gate
+            .admit(&reporter, &cmd.subject, &cmd.reason_type)
+            .await?;
         let mut event = json!({
             "$type": EVT_REPORT,
             "reportType": cmd.reason_type,

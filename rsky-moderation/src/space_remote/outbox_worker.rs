@@ -55,7 +55,7 @@ WHERE status = 'in_flight' AND updated_at < $2
 pub const SQL_SETTLE_OUTBOX_ITEM: &str = r#"
 UPDATE rsky_mod.space_label_outbox
 SET status = $2, next_attempt_at = $3, last_error = $4, updated_at = $5
-WHERE id = $1 AND status = 'in_flight'
+WHERE id = $1 AND status = 'in_flight' AND attempts = $6
 "#;
 
 #[derive(Debug, Default)]
@@ -252,7 +252,7 @@ impl SpaceLabelOutboxWorker {
         client
             .execute(
                 SQL_SETTLE_OUTBOX_ITEM,
-                &[&item.id, &status, &next, &err, &now],
+                &[&item.id, &status, &next, &err, &now, &item.attempts],
             )
             .await
             .map_err(pg_err)?;
@@ -261,46 +261,57 @@ impl SpaceLabelOutboxWorker {
 
     /// Claims and delivers one batch. Returns how many items were attempted.
     pub async fn drain_once(&self) -> Result<usize, ModError> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| ModError::Unavailable(format!("postgres pool error: {e}")))?;
-        let now = self.clock.now();
-        let lease = ChronoDuration::try_seconds(self.config.in_flight_lease_secs)
-            .unwrap_or(ChronoDuration::zero());
-        let lease_cutoff = now.checked_sub_signed(lease).unwrap_or(now);
-        client
-            .execute(
-                SQL_RECLAIM_STALE_IN_FLIGHT,
-                &[&now, &lease_cutoff, &self.config.tenant_dids],
-            )
-            .await
-            .map_err(pg_err)?;
-        let rows = client
-            .query(
-                SQL_CLAIM_HEAD_OF_LINE,
-                &[&now, &self.config.batch_size, &self.config.tenant_dids],
-            )
-            .await
-            .map_err(pg_err)?;
-        let mut claimed = rows
-            .iter()
-            .map(|r| {
-                Ok(Claimed {
-                    id: r.try_get("id").map_err(pg_err)?,
-                    tenant_did: r.try_get("tenant_did").map_err(pg_err)?,
-                    op: r.try_get("op").map_err(pg_err)?,
-                    payload: r.try_get("payload_json").map_err(pg_err)?,
-                    attempts: r.try_get("attempts").map_err(pg_err)?,
+        let mut claimed = {
+            let client = self
+                .pool
+                .get()
+                .await
+                .map_err(|e| ModError::Unavailable(format!("postgres pool error: {e}")))?;
+            let now = self.clock.now();
+            let lease = ChronoDuration::try_seconds(self.config.in_flight_lease_secs)
+                .unwrap_or(ChronoDuration::zero());
+            let lease_cutoff = now.checked_sub_signed(lease).unwrap_or(now);
+            client
+                .execute(
+                    SQL_RECLAIM_STALE_IN_FLIGHT,
+                    &[&now, &lease_cutoff, &self.config.tenant_dids],
+                )
+                .await
+                .map_err(pg_err)?;
+            let rows = client
+                .query(
+                    SQL_CLAIM_HEAD_OF_LINE,
+                    &[&now, &self.config.batch_size, &self.config.tenant_dids],
+                )
+                .await
+                .map_err(pg_err)?;
+            rows.iter()
+                .map(|r| {
+                    Ok(Claimed {
+                        id: r.try_get("id").map_err(pg_err)?,
+                        tenant_did: r.try_get("tenant_did").map_err(pg_err)?,
+                        op: r.try_get("op").map_err(pg_err)?,
+                        payload: r.try_get("payload_json").map_err(pg_err)?,
+                        attempts: r.try_get("attempts").map_err(pg_err)?,
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, ModError>>()?;
+                .collect::<Result<Vec<_>, ModError>>()?
+        };
         claimed.sort_by_key(|c| c.id);
         for item in &claimed {
             let outcome = self.deliver(item).await;
-            self.settle(&client, item, outcome, self.clock.now())
-                .await?;
+            let client = self
+                .pool
+                .get()
+                .await
+                .map_err(|e| ModError::Unavailable(format!("postgres pool error: {e}")))?;
+            if let Err(e) = self.settle(&client, item, outcome, self.clock.now()).await {
+                tracing::warn!(
+                    outbox_id = item.id,
+                    error = e.xrpc_error_name(),
+                    "failed to settle space outbox item"
+                );
+            }
         }
         Ok(claimed.len())
     }

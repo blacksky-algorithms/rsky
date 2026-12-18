@@ -490,15 +490,16 @@ async fn pg_f3_zero_public_leak_and_anti_oracle() {
     let reason_spam = "com.atproto.moderation.defs#reasonSpam";
     let reason_appeal = "com.atproto.moderation.defs#reasonAppeal";
 
-    let first = fx
+    // Without a configured SpaceReportGate, host.create_report MUST fail closed (Unavailable).
+    let unconfigured_err = fx
         .host
         .create_report(
             &service(&reporter),
             report(&rec, &rec_raw, reason_spam, &format!("report {canary}")),
         )
         .await
-        .expect("space report");
-    assert!(first.id < 0);
+        .expect_err("unconfigured space report gate must fail closed");
+    assert!(matches!(unconfigured_err, ModError::Unavailable(_)));
 
     let allow_gate = SpaceReportGate::new(
         Arc::new(FakeReporterAccess {
@@ -510,6 +511,16 @@ async fn pg_f3_zero_public_leak_and_anti_oracle() {
             snapshot: json!({"text": format!("snapshot {canary}")}),
         })),
     );
+    let first = create_gated_space_report(
+        &fx.host,
+        &service(&reporter),
+        report(&rec, &rec_raw, reason_spam, &format!("report {canary}")),
+        &allow_gate,
+    )
+    .await
+    .expect("space report");
+    assert!(first.id < 0);
+
     create_gated_space_report(
         &fx.host,
         &service(&reporter),
@@ -561,21 +572,22 @@ async fn pg_f3_zero_public_leak_and_anti_oracle() {
         .await
         .expect("ban lookup"));
     // Banned author keeps appeal standing on their own record.
-    fx.host
-        .create_report(
-            &service(&author),
-            report(&rec, &rec_raw, reason_appeal, &format!("appeal {canary}")),
-        )
-        .await
-        .expect("banned author appeal");
-    let denied = fx
-        .host
-        .create_report(
-            &service(&author),
-            report(&rec, &rec_raw, reason_spam, "spam"),
-        )
-        .await
-        .expect_err("banned member cannot file non-appeal report");
+    create_gated_space_report(
+        &fx.host,
+        &service(&author),
+        report(&rec, &rec_raw, reason_appeal, &format!("appeal {canary}")),
+        &allow_gate,
+    )
+    .await
+    .expect("banned author appeal");
+    let denied = create_gated_space_report(
+        &fx.host,
+        &service(&author),
+        report(&rec, &rec_raw, reason_spam, "spam"),
+        &allow_gate,
+    )
+    .await
+    .expect_err("banned member cannot file non-appeal report");
     assert_eq!(denied.http_status_code(), 403);
 
     // Positive control: canaries landed in rsky_mod.
@@ -598,7 +610,7 @@ async fn pg_f3_zero_public_leak_and_anti_oracle() {
         .await
         .expect("snapshot scan")
         .get(0);
-    assert_eq!(snapshots, 1);
+    assert_eq!(snapshots, 3);
     let sentinel_rows: i64 = client
         .query_one(
             "SELECT count(*) FROM public.label WHERE val = $1",

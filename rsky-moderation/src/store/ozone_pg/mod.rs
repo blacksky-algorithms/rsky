@@ -23,11 +23,21 @@ pub const REQUIRED_OZONE_TABLES: &[&str] = &[
     "safelink_event",
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LabelSigner {
     pub src: String,
     pub signing_key_hex: String,
     pub signing_key_id: i32,
+}
+
+impl std::fmt::Debug for LabelSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LabelSigner")
+            .field("src", &self.src)
+            .field("signing_key_hex", &"[REDACTED]")
+            .field("signing_key_id", &self.signing_key_id)
+            .finish()
+    }
 }
 
 pub struct OzonePgStore {

@@ -281,8 +281,11 @@ impl ModerationAuthorizer for OzoneMemberAuthorizer {
         caller: &VerifiedCaller,
         _tenant: &TenantConfig,
         action: ActionKind,
-        _subject: Option<&ModSubject>,
+        subject: Option<&ModSubject>,
     ) -> Result<AuthzDecision, ModError> {
+        if subject.is_some_and(ModSubject::is_space) {
+            return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
+        }
         if matches!(caller, VerifiedCaller::LegacyBasicAdmin) {
             return Ok(AuthzDecision::Allow(GrantSpec::default()));
         }
@@ -301,6 +304,9 @@ impl ModerationAuthorizer for OzoneMemberAuthorizer {
         event_type: &str,
         subject: Option<&ModSubject>,
     ) -> Result<AuthzDecision, ModError> {
+        if subject.is_some_and(ModSubject::is_space) {
+            return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
+        }
         self.authorize_emit_event(caller, event_type, subject).await
     }
 

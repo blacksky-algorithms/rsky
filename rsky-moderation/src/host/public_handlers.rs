@@ -139,18 +139,29 @@ pub(crate) async fn do_emit_event(
     authorized: Authorized<EmitEventCmd>,
 ) -> Result<Value, ModError> {
     let (cmd, grant) = authorized.into_parts();
-    event_type(&cmd.event)?;
+    let ev_type = event_type(&cmd.event)?.to_owned();
     enforce_label_allowlist(&cmd.event, &grant)?;
     let now_iso = host.clock().now_iso_ms();
     match host.storage() {
         ModerationStorage::InMemoryStub => {
-            let _ = now_iso;
+            let _ = (now_iso, ev_type, host.email_sender());
             Err(store_pending(host, "do_emit_event"))
         }
         #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone, .. } => {
+            let mut cmd = cmd;
             let (subject_did, record_path, subject_uri, subject_cid, subject_type) =
                 split_public_subject(&cmd.subject)?;
+            if ev_type == crate::daemons::MOD_EVENT_EMAIL {
+                if let Some(sender) = host.email_sender() {
+                    crate::daemons::dispatch_mod_event_email(
+                        sender,
+                        Some(&subject_did),
+                        &mut cmd.event,
+                    )
+                    .await?;
+                }
+            }
             let commit = commit_public_event(
                 ozone,
                 PublicEventInput {
@@ -244,14 +255,44 @@ pub(crate) async fn do_query_statuses(
 
             let space_sort = match filter.sort_field {
                 PgStatusSortField::LastReviewedAt => SpaceStatusSort::LastReviewedAt,
-                _ => SpaceStatusSort::LastReportedAt,
+                PgStatusSortField::LastReportedAt => SpaceStatusSort::LastReportedAt,
+                _ => {
+                    return Err(ModError::InvalidRequest(
+                        "sortField is not supported for space-scoped queries".to_owned(),
+                    ));
+                }
             };
+            if matches!(
+                filter.sort_direction,
+                crate::store::ozone_pg::events::SortDirection::Asc
+            ) {
+                return Err(ModError::InvalidRequest(
+                    "sortDirection=asc is not supported for space-scoped queries".to_owned(),
+                ));
+            }
+            if filter.only_muted
+                || !filter.ignore_subjects.is_empty()
+                || !filter.collections.is_empty()
+                || filter.reported_after.is_some()
+                || filter.reported_before.is_some()
+                || filter.reviewed_after.is_some()
+                || filter.reviewed_before.is_some()
+                || filter.min_priority_score.is_some()
+            {
+                return Err(ModError::InvalidRequest(
+                    "requested filter is not supported for space-scoped queries".to_owned(),
+                ));
+            }
             let space_cursor =
                 decode_status_cursor(filter.cursor.as_deref())?.map(|decoded| SpaceCursor {
                     primary: decoded.primary,
                     id: decoded.id,
                 });
-            let public_rows = if scope.can_read_public() {
+            let subject_is_space = filter
+                .subject
+                .as_deref()
+                .is_some_and(|s| s.starts_with("at:space/"));
+            let public_rows = if scope.can_read_public() && !subject_is_space {
                 let mut pub_filter = filter.clone();
                 pub_filter.limit = limit.saturating_add(1);
                 let (items, _) = ozone.query_statuses(&pub_filter).await?;
@@ -280,6 +321,11 @@ pub(crate) async fn do_query_statuses(
                 review_state: filter.review_state.clone(),
                 takendown: if filter.takendown { Some(true) } else { None },
                 appealed: filter.appealed,
+                include_muted: filter.include_muted,
+                now_iso: Some(filter.now_iso.clone()),
+                tags: filter.tags.clone(),
+                exclude_tags: filter.exclude_tags.clone(),
+                last_reviewed_by: filter.last_reviewed_by.clone(),
             };
             let space_rows: Vec<(DescNullsLastKey, Value)> =
                 do_space_query_statuses(host, &scope, &space_filter)
@@ -372,12 +418,41 @@ pub(crate) async fn do_query_events(
             };
             use rsky_moderation_core::space_sm::{merge_sorted_pages, DescNullsLastKey};
 
+            if matches!(
+                filter.sort_direction,
+                crate::store::ozone_pg::events::SortDirection::Asc
+            ) {
+                return Err(ModError::InvalidRequest(
+                    "sortDirection=asc is not supported for space-scoped queries".to_owned(),
+                ));
+            }
+            if !filter.collections.is_empty()
+                || filter.has_comment
+                || filter.comment.is_some()
+                || !filter.added_labels.is_empty()
+                || !filter.removed_labels.is_empty()
+                || !filter.added_tags.is_empty()
+                || !filter.removed_tags.is_empty()
+                || !filter.report_types.is_empty()
+                || !filter.policies.is_empty()
+                || !filter.mod_tool.is_empty()
+                || filter.batch_id.is_some()
+                || filter.age_assurance_state.is_some()
+            {
+                return Err(ModError::InvalidRequest(
+                    "requested filter is not supported for space-scoped queries".to_owned(),
+                ));
+            }
             let space_cursor =
                 decode_time_id_cursor(filter.cursor.as_deref())?.map(|decoded| SpaceCursor {
                     primary: Some(decoded.primary),
                     id: decoded.id,
                 });
-            let public_rows = if scope.can_read_public() {
+            let subject_is_space = filter
+                .subject
+                .as_deref()
+                .is_some_and(|s| s.starts_with("at:space/"));
+            let public_rows = if scope.can_read_public() && !subject_is_space {
                 let mut pub_filter = filter.clone();
                 pub_filter.limit = limit.saturating_add(1);
                 let (items, _) = ozone.query_events(&pub_filter).await?;
@@ -400,6 +475,8 @@ pub(crate) async fn do_query_events(
                 subject_key: filter.subject.clone(),
                 types: filter.types.clone(),
                 created_by: filter.created_by.clone(),
+                created_after: filter.created_after.clone(),
+                created_before: filter.created_before.clone(),
             };
             let space_rows: Vec<(DescNullsLastKey, Value)> =
                 do_space_query_events(host, &scope, &space_filter)

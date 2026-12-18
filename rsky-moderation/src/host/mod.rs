@@ -18,6 +18,7 @@ pub struct OzoneHost {
     clock: Arc<dyn Clock>,
     storage: ModerationStorage,
     space_report_gate: Option<Arc<crate::space_remote::SpaceReportGate>>,
+    email_sender: Option<Arc<dyn crate::daemons::EmailSender>>,
 }
 
 impl OzoneHost {
@@ -33,6 +34,7 @@ impl OzoneHost {
             clock,
             storage,
             space_report_gate: None,
+            email_sender: None,
         }
     }
 
@@ -44,8 +46,17 @@ impl OzoneHost {
         self
     }
 
+    pub fn with_email_sender(mut self, sender: Arc<dyn crate::daemons::EmailSender>) -> Self {
+        self.email_sender = Some(sender);
+        self
+    }
+
     pub(crate) fn space_report_gate(&self) -> Option<&crate::space_remote::SpaceReportGate> {
         self.space_report_gate.as_deref()
+    }
+
+    pub(crate) fn email_sender(&self) -> Option<&dyn crate::daemons::EmailSender> {
+        self.email_sender.as_deref()
     }
 
     pub fn tenant(&self) -> &TenantConfig {

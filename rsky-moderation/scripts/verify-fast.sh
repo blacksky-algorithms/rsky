@@ -36,7 +36,7 @@ if grep -rn "cfg!(test)" rsky-moderation-core/src rsky-moderation/src; then
   echo "ERROR: cfg!(test) runtime branching is forbidden in rsky-moderation* src/"
   exit 1
 fi
-if grep -rniE '\b(acorn|blacksky|openfga|bff)\b' rsky-moderation-core rsky-moderation/src rsky-moderation/tests rsky-moderation/schema; then
+if grep -rniE '(acorn|blacksky|openfga|\bbff\b)' rsky-moderation-core rsky-moderation/src rsky-moderation/tests rsky-moderation/schema; then
   echo "ERROR: internal/downstream identifier found in open-source rsky-moderation* crate!"
   exit 1
 fi

@@ -727,7 +727,7 @@ pub fn millis_to_iso(millis: &str) -> Result<String, ModError> {
         .ok_or_else(|| ModError::InvalidRequest("Malformed cursor".to_owned()))
 }
 
-fn split_cursor(cursor: &str, primary_required: bool) -> Result<(&str, i32), ModError> {
+fn split_cursor(cursor: &str, primary_required: bool) -> Result<(&str, i64), ModError> {
     let malformed = || ModError::InvalidRequest("Malformed cursor".to_owned());
     let mut parts = cursor.split("::");
     let primary = parts.next().ok_or_else(malformed)?;
@@ -735,7 +735,7 @@ fn split_cursor(cursor: &str, primary_required: bool) -> Result<(&str, i32), Mod
     if parts.next().is_some() || secondary.is_empty() || (primary_required && primary.is_empty()) {
         return Err(malformed());
     }
-    let id = secondary.parse::<i32>().map_err(|_| malformed())?;
+    let id = secondary.parse::<i64>().map_err(|_| malformed())?;
     Ok((primary, id))
 }
 
@@ -940,7 +940,7 @@ pub(crate) fn build_query_events(
         let (primary, id) = split_cursor(cursor, true)?;
         let created_at = millis_to_iso(primary)?;
         w.push(format!(
-            r#"("createdAt", id) {} ({}, {})"#,
+            r#"("createdAt", id::bigint) {} ({}, {})"#,
             f.sort_direction.cmp(),
             p.bind(created_at),
             p.bind(id)
@@ -1162,7 +1162,9 @@ pub(crate) fn build_query_statuses(
         let (raw_primary, id) = split_cursor(cursor, false)?;
         let id_p = p.bind(id);
         if raw_primary.is_empty() {
-            w.push(format!("({primary} IS NULL AND mss.id {cmp} {id_p})"));
+            w.push(format!(
+                "({primary} IS NULL AND mss.id::bigint {cmp} {id_p})"
+            ));
         } else {
             let primary_p = if f.sort_field.is_time() {
                 format!("{}::varchar", p.bind(millis_to_iso(raw_primary)?))
@@ -1173,7 +1175,7 @@ pub(crate) fn build_query_statuses(
                 format!("{}::bigint", p.bind(n))
             };
             w.push(format!(
-                "(({primary}, mss.id) {cmp} ({primary_p}, {id_p}) OR {primary} IS NULL)"
+                "(({primary}, mss.id::bigint) {cmp} ({primary_p}, {id_p}) OR {primary} IS NULL)"
             ));
         }
     }
@@ -1780,7 +1782,7 @@ mod tests {
         let (sql, params) = build_query_events(&f)?.ok_or("no sql")?;
         assert!(!sql.contains("OR 1=1"));
         assert!(sql.contains(r#""subjectUri" = $2"#));
-        assert!(sql.contains(r#"("createdAt", id) < ("#));
+        assert!(sql.contains(r#"("createdAt", id::bigint) < ("#));
         assert!(sql.contains(r#"ORDER BY "createdAt" DESC, id DESC"#));
         assert_eq!(params.refs().len(), 9);
 
