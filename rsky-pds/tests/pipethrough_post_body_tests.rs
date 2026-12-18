@@ -145,12 +145,11 @@ async fn a_proxied_procedure_with_no_body_is_forwarded() {
     assert_eq!(echo["bodyHex"], json!(""));
 }
 
-/// `content-type` is spelled in lower case, as hyper hands it to the server
-/// for a request off the wire. Rocket's local client keeps whatever case the
-/// test writes, and the proxy looks the header up by its lower-case name, so
-/// `ContentType::JPEG` here would be a header a real request never sends.
 /// An `input.encoding` other than `application/json` is valid, and image bytes
 /// are not valid UTF-8: reading the body into a `String` cannot work.
+///
+/// `ContentType::JPEG` spells the header `Content-Type`, so the forwarded
+/// value also pins that the proxy finds it whatever case it arrives in.
 #[tokio::test]
 async fn a_proxied_procedure_with_a_binary_body_is_forwarded_byte_for_byte() {
     let (_dir, client, token) = signed_in_client().await;
@@ -161,7 +160,7 @@ async fn a_proxied_procedure_with_a_binary_body_is_forwarded_byte_for_byte() {
     let response = client
         .post(PING)
         .header(Header::new("Authorization", format!("Bearer {token}")))
-        .header(Header::new("content-type", "image/jpeg"))
+        .header(ContentType::JPEG)
         .body(image.clone())
         .dispatch()
         .await;
@@ -178,7 +177,7 @@ async fn a_proxied_procedure_with_a_text_body_is_forwarded_unparsed() {
     let response = client
         .post(PING)
         .header(Header::new("Authorization", format!("Bearer {token}")))
-        .header(Header::new("content-type", "text/plain; charset=utf-8"))
+        .header(ContentType::Plain)
         .body("hello world")
         .dispatch()
         .await;
