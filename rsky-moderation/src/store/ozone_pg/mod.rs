@@ -5,6 +5,7 @@ pub mod labels;
 
 use deadpool_postgres::Pool;
 use rsky_moderation_core::{ModError, WritePlan};
+use tokio_postgres::types::ToSql;
 
 pub const REQUIRED_OZONE_TABLES: &[&str] = &[
     "moderation_event",
@@ -22,25 +23,55 @@ pub const REQUIRED_OZONE_TABLES: &[&str] = &[
     "safelink_event",
 ];
 
+#[derive(Debug, Clone)]
+pub struct LabelSigner {
+    pub src: String,
+    pub signing_key_hex: String,
+    pub signing_key_id: i32,
+}
+
 pub struct OzonePgStore {
     pool: Pool,
+    label_signer: Option<LabelSigner>,
+    label_query_wildcards_enabled: bool,
 }
 
 impl OzonePgStore {
     pub fn new(pool: Pool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            label_signer: None,
+            label_query_wildcards_enabled: false,
+        }
     }
 
-    pub(crate) fn _pool(&self) -> &Pool {
+    pub fn with_label_signer(mut self, signer: LabelSigner) -> Self {
+        self.label_signer = Some(signer);
+        self
+    }
+
+    pub fn with_label_query_wildcards(mut self, enabled: bool) -> Self {
+        self.label_query_wildcards_enabled = enabled;
+        self
+    }
+
+    pub fn label_signer(&self) -> Option<&LabelSigner> {
+        self.label_signer.as_ref()
+    }
+
+    pub(crate) fn pool(&self) -> &Pool {
         &self.pool
     }
 
-    pub async fn verify_schema_fingerprint(&self) -> Result<(), ModError> {
-        let client = self
-            .pool
+    pub(crate) async fn client(&self) -> Result<deadpool_postgres::Object, ModError> {
+        self.pool()
             .get()
             .await
-            .map_err(|e| ModError::Unavailable(format!("postgres pool error: {e}")))?;
+            .map_err(|e| ModError::Unavailable(format!("postgres pool error: {e}")))
+    }
+
+    pub async fn verify_schema_fingerprint(&self) -> Result<(), ModError> {
+        let client = self.client().await?;
 
         let rows = client
             .query(
@@ -63,7 +94,71 @@ impl OzonePgStore {
         Ok(())
     }
 
+    pub async fn ensure_signing_key(&self, signing_key_did: &str) -> Result<i32, ModError> {
+        let client = self.client().await?;
+        labels::ensure_signing_key(&**client, signing_key_did).await
+    }
+
+    pub async fn query_labels(
+        &self,
+        uri_patterns: &[String],
+        sources: &[String],
+        limit: i64,
+        cursor: Option<i64>,
+    ) -> Result<(Vec<labels::SignedLabelRow>, Option<String>), ModError> {
+        let client = self.client().await?;
+        let signer = self.label_signer.as_ref();
+        labels::query_labels_with_options(
+            &**client,
+            uri_patterns,
+            sources,
+            limit,
+            cursor,
+            signer.map(|s| s.signing_key_hex.as_str()),
+            signer.map(|s| s.signing_key_id),
+            self.label_query_wildcards_enabled,
+        )
+        .await
+    }
+
+    pub async fn fetch_labels_after_cursor(
+        &self,
+        cursor: i64,
+        limit: i64,
+    ) -> Result<Vec<labels::SignedLabelRow>, ModError> {
+        let client = self.client().await?;
+        labels::fetch_labels_after_cursor(&**client, cursor, limit).await
+    }
+
+    pub async fn latest_label_id(&self) -> Result<i64, ModError> {
+        let client = self.client().await?;
+        labels::latest_label_id(&**client).await
+    }
+
     pub async fn commit_public_plan(&self, _plan: &WritePlan) -> Result<(), ModError> {
         Err(ModError::NotImplemented("OzonePgStore::commit_public_plan"))
     }
+}
+
+#[derive(Default)]
+pub(crate) struct SqlParams {
+    values: Vec<Box<dyn ToSql + Sync + Send>>,
+}
+
+impl SqlParams {
+    pub(crate) fn bind<T: ToSql + Sync + Send + 'static>(&mut self, value: T) -> String {
+        self.values.push(Box::new(value));
+        format!("${}", self.values.len())
+    }
+
+    pub(crate) fn refs(&self) -> Vec<&(dyn ToSql + Sync)> {
+        self.values
+            .iter()
+            .map(|v| v.as_ref() as &(dyn ToSql + Sync))
+            .collect()
+    }
+}
+
+pub(crate) fn pg_err(e: tokio_postgres::Error) -> ModError {
+    ModError::Internal(format!("postgres error: {e}"))
 }
