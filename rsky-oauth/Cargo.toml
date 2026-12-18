@@ -15,6 +15,7 @@ hex = "0.4.3"
 hmac = "0.12"
 p256 = { version = "0.13.2", features = ["ecdsa"] }
 rsky-crypto = { workspace = true }
+rsky-syntax = { workspace = true }
 secp256k1 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

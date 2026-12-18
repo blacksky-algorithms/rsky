@@ -162,25 +162,40 @@ fn fetch_err(e: FetchError) -> ModError {
     ModError::Internal(format!("service request failed: {e}"))
 }
 
+pub(crate) fn sign_service_jwt(
+    signing_key_hex: &str,
+    issuer_did: &str,
+    audience_did: &str,
+    lxm: &str,
+    now_unix_secs: i64,
+) -> Result<String, ModError> {
+    let key = rsky_common::sign::secret_key_from_hex(signing_key_hex)
+        .map_err(|_| ModError::Internal("invalid labeler signing key".to_owned()))?;
+    let payload = ServiceJwtPayload {
+        iss: issuer_did.to_owned(),
+        aud: audience_did.to_owned(),
+        exp: now_unix_secs + SERVICE_JWT_TTL_SECS,
+        iat: Some(now_unix_secs),
+        lxm: Some(lxm.to_owned()),
+        jti: None,
+    };
+    create_service_jwt(&payload, "ES256K", |bytes| {
+        rsky_common::sign::sign_sha256_bytes(bytes, &key)
+            .map(|s| s.to_vec())
+            .map_err(|_| ServiceJwtError::BadJwt)
+    })
+    .map_err(|e| ModError::Internal(format!("service jwt signing failed: {e}")))
+}
+
 impl ServiceCaller {
     fn service_jwt(&self, lxm: &str) -> Result<String, ModError> {
-        let key = rsky_common::sign::secret_key_from_hex(&self.signing_key_hex)
-            .map_err(|_| ModError::Internal("invalid labeler signing key".to_owned()))?;
-        let now = self.clock.now_unix_secs();
-        let payload = ServiceJwtPayload {
-            iss: self.issuer_did.clone(),
-            aud: self.target.did.clone(),
-            exp: now + SERVICE_JWT_TTL_SECS,
-            iat: Some(now),
-            lxm: Some(lxm.to_owned()),
-            jti: None,
-        };
-        create_service_jwt(&payload, "ES256K", |bytes| {
-            rsky_common::sign::sign_sha256_bytes(bytes, &key)
-                .map(|s| s.to_vec())
-                .map_err(|_| ServiceJwtError::BadJwt)
-        })
-        .map_err(|e| ModError::Internal(format!("service jwt signing failed: {e}")))
+        sign_service_jwt(
+            &self.signing_key_hex,
+            &self.issuer_did,
+            &self.target.did,
+            lxm,
+            self.clock.now_unix_secs(),
+        )
     }
 
     async fn post(&self, lxm: &str, body: &Value) -> Result<(u16, Value), ModError> {
@@ -331,7 +346,7 @@ mod runner {
     use crate::store::ozone_pg::{pg_err, OzonePgStore};
     use crate::store::ModerationStorage;
     use rsky_moderation_core::command::EmitEventCmd;
-    use rsky_moderation_core::{Did, ModError, ModSubject, VerifiedCaller};
+    use rsky_moderation_core::{Did, ModError, ModSubject};
     use serde_json::{json, Value};
     use std::future::Future;
     use std::sync::Arc;
@@ -532,16 +547,13 @@ mod runner {
                 .and_then(|d| Did::parse(d.to_owned()).ok())
                 .unwrap_or_else(|| self.host.tenant().labeler_did.clone());
             self.host
-                .emit_event(
-                    &VerifiedCaller::LegacyBasicAdmin,
-                    EmitEventCmd {
-                        event,
-                        subject,
-                        raw_subject,
-                        created_by,
-                        subject_blob_cids: Vec::new(),
-                    },
-                )
+                .execute_system_emit_event(EmitEventCmd {
+                    event,
+                    subject,
+                    raw_subject,
+                    created_by,
+                    subject_blob_cids: Vec::new(),
+                })
                 .await
                 .map(|_| ())
         }
@@ -612,8 +624,8 @@ mod runner {
         }
 
         async fn reverse_due_space_actions(&self, now: &str) -> Result<usize, ModError> {
-            use crate::store::space_pg::{apply_space_plan, load_space_status_for_update};
-            use rsky_moderation_core::space_sm::compute_space_transition;
+            use crate::store::space_pg::commit_space_transition;
+            use rsky_moderation_core::space_sm::{compute_space_transition, SpaceSubjectType};
 
             let has_space_table: bool = {
                 let client = self.ozone.client().await?;
@@ -654,24 +666,33 @@ LIMIT $3
             let mut reverted = 0;
             for row in &due_rows {
                 let subject_key: String = row.try_get("subject_key").map_err(pg_err)?;
-                let subject_type: String = row.try_get("subject_type").map_err(pg_err)?;
+                let subject_type_raw: String = row.try_get("subject_type").map_err(pg_err)?;
                 let space_uri: String = row.try_get("space_uri").map_err(pg_err)?;
                 let author_did: String = row.try_get("author_did").map_err(pg_err)?;
                 let record_cid: Option<String> = row.try_get("record_cid").map_err(pg_err)?;
                 let rev_suspend: bool = row.try_get("rev_suspend").map_err(pg_err)?;
                 let rev_mute: bool = row.try_get("rev_mute").map_err(pg_err)?;
 
-                let subject = match subject_type.as_str() {
-                    "spaceRecord" => ModSubject::parse_record_uri(&subject_key, record_cid)?,
-                    "spaceMember" => ModSubject::SpaceMember {
-                        space: rsky_moderation_core::SpaceRef::parse(&space_uri)
-                            .map_err(|e| ModError::Internal(format!("invalid space_uri: {e}")))?,
-                        member: Did::parse(author_did)?,
-                    },
-                    _ => ModSubject::Space(
-                        rsky_moderation_core::SpaceRef::parse(&space_uri)
-                            .map_err(|e| ModError::Internal(format!("invalid space_uri: {e}")))?,
-                    ),
+                let subject_res =
+                    SpaceSubjectType::try_from_str(&subject_type_raw).and_then(|st| {
+                        ModSubject::from_space_row_parts(
+                            st,
+                            &space_uri,
+                            &subject_key,
+                            &author_did,
+                            record_cid,
+                        )
+                    });
+                let subject = match subject_res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::error!(
+                            subject_key = %subject_key,
+                            error = %e,
+                            "scheduled space reversal skipped invalid row"
+                        );
+                        continue;
+                    }
                 };
                 let mut actions: Vec<&str> = Vec::new();
                 if rev_suspend {
@@ -685,27 +706,32 @@ LIMIT $3
                         "$type": action,
                         "comment": REVERSAL_COMMENT,
                     });
-                    let mut client = self.ozone.client().await?;
-                    let tx = client.transaction().await.map_err(pg_err)?;
-                    tx.execute(
-                        "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
-                        &[&tenant_did, &subject_key],
-                    )
-                    .await
-                    .map_err(pg_err)?;
-                    let current =
-                        load_space_status_for_update(&*tx, &tenant_did, &subject_key).await?;
-                    let plan = compute_space_transition(
-                        current.as_ref(),
+                    let r = commit_space_transition(
+                        self.ozone.pool(),
                         &tenant_did,
                         &subject,
-                        &event,
-                        &tenant_did,
-                        now,
-                    )?;
-                    apply_space_plan(&tx, &plan).await?;
-                    tx.commit().await.map_err(pg_err)?;
-                    reverted += 1;
+                        None,
+                        |current| {
+                            compute_space_transition(
+                                current,
+                                &tenant_did,
+                                &subject,
+                                &event,
+                                &tenant_did,
+                                now,
+                            )
+                        },
+                    )
+                    .await;
+                    match r {
+                        Ok(_) => reverted += 1,
+                        Err(e) => tracing::error!(
+                            subject_key = %subject_key,
+                            action = action,
+                            error = %e,
+                            "scheduled space reversal failed"
+                        ),
+                    }
                 }
             }
             Ok(reverted)
@@ -958,7 +984,6 @@ mod tests {
         use crate::host::OzoneHost;
         use crate::store::ozone_pg::daemons as sql;
         use crate::store::ozone_pg::{LabelSigner, OzonePgStore};
-        use crate::store::space_pg::PgSpaceModStore;
         use crate::store::ModerationStorage;
         use chrono::{DateTime, Utc};
         use deadpool_postgres::{Config, Pool, Runtime};
@@ -1016,10 +1041,7 @@ mod tests {
                 tenant,
                 Arc::new(OzoneMemberAuthorizer::with_store(ozone.clone())),
                 clock,
-                ModerationStorage::Postgres {
-                    ozone,
-                    spaces: Arc::new(PgSpaceModStore::new(pool.clone())),
-                },
+                ModerationStorage::Postgres { ozone },
             )))
         }
 
@@ -1106,9 +1128,12 @@ mod tests {
             Ok(())
         }
 
+        static REVERSER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
         #[tokio::test]
         #[ignore = "requires-postgres"]
         async fn pg_event_reverser_lifts_expired_suspension_and_mute() -> TestResult {
+            let _guard = REVERSER_TEST_LOCK.lock().await;
             let pool = pool()?;
             let clock = Arc::new(FakeClock::new(t0()?));
             let h = host(&pool, clock.clone()).await?;
@@ -1208,6 +1233,96 @@ VALUES ('tools.ozone.moderation.defs#modEventTakedown', 'com.atproto.admin.defs#
             )?;
             assert_eq!(runner.run_mv_refresher_once().await?, DaemonRun::Ran(4));
             assert_eq!(runner.run_mv_refresher_once().await?, DaemonRun::Ran(4));
+            Ok(())
+        }
+
+        #[tokio::test]
+        #[ignore = "requires-postgres"]
+        async fn pg_event_reverser_reverses_expired_space_record_and_member() -> TestResult {
+            let _guard = REVERSER_TEST_LOCK.lock().await;
+            use crate::store::space_pg::{commit_space_transition, PgSpaceModStore};
+            use rsky_moderation_core::space_sm::{compute_space_transition, EVT_TAKEDOWN};
+            use rsky_moderation_core::{Nsid, RecordKey, SpaceRef};
+
+            let pool = pool()?;
+            let space_store = PgSpaceModStore::new(pool.clone());
+            space_store.run_migrations().await?;
+
+            let clock = Arc::new(FakeClock::new(t0()?));
+            let h = host(&pool, clock.clone()).await?;
+            let runner = DaemonRunner::new(DaemonConfig::default(), Arc::clone(&h))?;
+            let tenant_did = h.tenant().labeler_did.as_str().to_owned();
+            let now_iso = clock.now_iso_ms();
+
+            let space = SpaceRef {
+                space_did: uniq("spcrev"),
+                space_type: "app.bsky.feed.post".to_owned(),
+                skey: "rev1".to_owned(),
+            };
+            let author = Did::parse(uniq("spcmem"))?;
+            let rec_subject = ModSubject::SpaceRecord {
+                space: space.clone(),
+                author: author.clone(),
+                collection: Nsid::parse("app.bsky.feed.post")?,
+                rkey: RecordKey::parse("3k2yihcrp6f2c")?,
+                cid: None,
+            };
+            let mem_subject = ModSubject::SpaceMember {
+                space: space.clone(),
+                member: author.clone(),
+            };
+
+            let takedown = json!({
+                "$type": EVT_TAKEDOWN,
+                "durationInHours": 1,
+                "comment": "temp space takedown",
+            });
+            for subject in [&rec_subject, &mem_subject] {
+                let s = subject.clone();
+                let ev = takedown.clone();
+                let t_did = tenant_did.clone();
+                let n_iso = now_iso.clone();
+                commit_space_transition(&pool, &tenant_did, subject, None, move |current| {
+                    compute_space_transition(current, &t_did, &s, &ev, "did:plc:mod", &n_iso)
+                })
+                .await?;
+            }
+
+            assert!(
+                space_store
+                    .is_member_banned(&tenant_did, &space.to_string(), author.as_str(), &now_iso)
+                    .await?
+            );
+
+            clock.advance(chrono::Duration::hours(2));
+            let after_iso = clock.now_iso_ms();
+            assert!(
+                matches!(runner.run_event_reverser_once().await?, DaemonRun::Ran(n) if n >= 2),
+                "expected both SpaceRecord and SpaceMember takedowns to reverse"
+            );
+
+            let client = pool.get().await?;
+            for key in [rec_subject.canonical_key(), mem_subject.canonical_key()] {
+                let row = client
+                    .query_one(
+                        "SELECT takendown, suspend_until FROM rsky_mod.space_subject_status WHERE tenant_did = $1 AND subject_key = $2",
+                        &[&tenant_did, &key],
+                    )
+                    .await?;
+                assert!(
+                    !row.get::<_, bool>(0),
+                    "{key} should no longer be takendown"
+                );
+                assert!(
+                    row.get::<_, Option<String>>(1).is_none(),
+                    "{key} suspend_until should be cleared"
+                );
+            }
+            assert!(
+                !space_store
+                    .is_member_banned(&tenant_did, &space.to_string(), author.as_str(), &after_iso)
+                    .await?
+            );
             Ok(())
         }
     }

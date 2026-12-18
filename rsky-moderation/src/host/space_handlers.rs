@@ -3,7 +3,7 @@ use crate::host::OzoneHost;
 use crate::space_remote::SpaceReportGate;
 use crate::store::ModerationStorage;
 use rsky_moderation_core::command::{CreateReportCmd, CreateReportOutput, EmitEventCmd};
-use rsky_moderation_core::{GrantSpec, ModError};
+use rsky_moderation_core::{enforce_label_allowlist, ModError};
 use serde_json::Value;
 
 #[cfg(feature = "postgres")]
@@ -11,24 +11,6 @@ pub(crate) use pg::*;
 
 fn storage_unavailable(op: &str) -> ModError {
     ModError::Unavailable(format!("moderation storage is not configured for {op}"))
-}
-
-fn enforce_label_allowlist(event: &Value, grant: &GrantSpec) -> Result<(), ModError> {
-    let Some(allowed) = grant.allowed_label_vals.as_ref() else {
-        return Ok(());
-    };
-    for key in ["createLabelVals", "negateLabelVals"] {
-        let vals = event.get(key).and_then(Value::as_array);
-        for v in vals.into_iter().flatten() {
-            let s = v.as_str().unwrap_or_default();
-            if !allowed.contains(s) {
-                return Err(ModError::Forbidden(
-                    "label value not allowed by policy".to_owned(),
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(crate) async fn do_space_create_report_gated(
@@ -53,7 +35,7 @@ pub(crate) async fn do_space_create_report_gated(
             Err(storage_unavailable("do_space_create_report"))
         }
         #[cfg(feature = "postgres")]
-        ModerationStorage::Postgres { ozone, .. } => {
+        ModerationStorage::Postgres { ozone } => {
             let Some(gate) = gate else {
                 return Err(ModError::Unavailable(
                     "space report gate is not configured".to_owned(),
@@ -76,7 +58,7 @@ pub(crate) async fn do_space_emit_event(
             Err(storage_unavailable("do_space_emit_event"))
         }
         #[cfg(feature = "postgres")]
-        ModerationStorage::Postgres { ozone, .. } => pg::emit_event(host, ozone, cmd).await,
+        ModerationStorage::Postgres { ozone } => pg::emit_event(host, ozone, cmd).await,
     }
 }
 
@@ -108,21 +90,17 @@ mod pg {
     use crate::host::OzoneHost;
     use crate::store::ozone_pg::OzonePgStore;
     use crate::store::space_pg::{
-        apply_space_plan, get_space_event_with, is_member_banned_with,
-        load_space_status_for_update, query_space_events_with, query_space_statuses_with,
-        SpaceEventQuery, SpaceEventRow, SpaceStatusQuery, SpaceStatusRow,
+        commit_space_transition, get_space_event_with, is_member_banned_with,
+        query_space_events_with, query_space_statuses_with, SpaceEventQuery, SpaceEventRow,
+        SpaceStatusQuery, SpaceStatusRow,
     };
-    use crate::store::{ModerationStorage, SpaceCommitOutcome};
+    use crate::store::ModerationStorage;
     use rsky_moderation_core::command::{CreateReportCmd, CreateReportOutput, EmitEventCmd};
     use rsky_moderation_core::space_sm::{
         attach_report_snapshot, compute_space_transition, EVT_REPORT,
     };
-    use rsky_moderation_core::{Did, ModError, ModSubject, SpaceWritePlan};
+    use rsky_moderation_core::{Did, ModError, ModSubject};
     use serde_json::{json, Value};
-
-    fn tx_err(e: tokio_postgres::Error) -> ModError {
-        ModError::Internal(format!("postgres tx error: {e}"))
-    }
 
     fn space_of(subject: &ModSubject) -> Option<String> {
         match subject {
@@ -141,35 +119,6 @@ mod pg {
         }
     }
 
-    async fn commit<F>(
-        ozone: &OzonePgStore,
-        tenant_did: &str,
-        subject: &ModSubject,
-        build: F,
-    ) -> Result<SpaceCommitOutcome, ModError>
-    where
-        F: FnOnce(
-            Option<&rsky_moderation_core::space_sm::SpaceStatusRecord>,
-        ) -> Result<SpaceWritePlan, ModError>,
-    {
-        let subject_key = subject.canonical_key();
-        let mut client = ozone.client().await?;
-        let tx = client.transaction().await.map_err(tx_err)?;
-        // Serialize concurrent first-inserts for the same (tenant_did, subject_key) where
-        // SELECT ... FOR UPDATE would otherwise lock 0 rows and lose updates on UPSERT.
-        tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
-            &[&tenant_did, &subject_key],
-        )
-        .await
-        .map_err(tx_err)?;
-        let current = load_space_status_for_update(&*tx, tenant_did, &subject_key).await?;
-        let plan = build(current.as_ref())?;
-        let outcome = apply_space_plan(&tx, &plan).await?;
-        tx.commit().await.map_err(tx_err)?;
-        Ok(outcome)
-    }
-
     pub(super) async fn create_report(
         host: &OzoneHost,
         ozone: &OzonePgStore,
@@ -180,21 +129,25 @@ mod pg {
         let tenant_did = host.tenant().labeler_did.to_string();
         let now_iso = host.clock().now_iso_ms();
         let is_appeal = cmd.reason_type.ends_with("#reasonAppeal");
-        if let Some(space_uri) = space_of(&cmd.subject) {
-            let client = ozone.client().await?;
-            let banned = is_member_banned_with(
-                &**client,
-                &tenant_did,
-                &space_uri,
-                reporter.as_str(),
-                &now_iso,
-            )
-            .await?;
-            let own_appeal = is_appeal && author_of(&cmd.subject) == Some(&reporter);
-            if banned && !own_appeal {
-                return Err(ModError::Forbidden(
-                    "caller does not have access to this space".to_owned(),
-                ));
+        let own_appeal = is_appeal && author_of(&cmd.subject) == Some(&reporter);
+        let space_uri = space_of(&cmd.subject);
+        // Fast pre-check before record hydration so banned members never trigger an upstream fetch.
+        if !own_appeal {
+            if let Some(space_uri) = space_uri.as_deref() {
+                let client = ozone.client().await?;
+                if is_member_banned_with(
+                    &**client,
+                    &tenant_did,
+                    space_uri,
+                    reporter.as_str(),
+                    &now_iso,
+                )
+                .await?
+                {
+                    return Err(ModError::Forbidden(
+                        "caller does not have access to this space".to_owned(),
+                    ));
+                }
             }
         }
         let snapshot = gate
@@ -207,20 +160,34 @@ mod pg {
         if let (Some(reason), Some(obj)) = (&cmd.reason, event.as_object_mut()) {
             obj.insert("comment".to_owned(), Value::String(reason.clone()));
         }
-        let outcome = commit(ozone, &tenant_did, &cmd.subject, |current| {
-            let mut plan = compute_space_transition(
-                current,
-                &tenant_did,
-                &cmd.subject,
-                &event,
-                reporter.as_str(),
-                &now_iso,
-            )?;
-            if let Some(s) = snapshot {
-                attach_report_snapshot(&mut plan, s)?;
-            }
-            Ok(plan)
-        })
+        // Re-check ban atomically inside the write transaction after acquiring the advisory lock.
+        let ban_guard = if own_appeal {
+            None
+        } else {
+            space_uri
+                .as_deref()
+                .map(|su| (su, reporter.as_str(), now_iso.as_str()))
+        };
+        let outcome = commit_space_transition(
+            ozone.pool(),
+            &tenant_did,
+            &cmd.subject,
+            ban_guard,
+            |current| {
+                let mut plan = compute_space_transition(
+                    current,
+                    &tenant_did,
+                    &cmd.subject,
+                    &event,
+                    reporter.as_str(),
+                    &now_iso,
+                )?;
+                if let Some(s) = snapshot {
+                    attach_report_snapshot(&mut plan, s)?;
+                }
+                Ok(plan)
+            },
+        )
         .await?;
         let id = outcome
             .event_id
@@ -242,17 +209,18 @@ mod pg {
     ) -> Result<Value, ModError> {
         let tenant_did = host.tenant().labeler_did.to_string();
         let now_iso = host.clock().now_iso_ms();
-        let outcome = commit(ozone, &tenant_did, &cmd.subject, |current| {
-            compute_space_transition(
-                current,
-                &tenant_did,
-                &cmd.subject,
-                &cmd.event,
-                cmd.created_by.as_str(),
-                &now_iso,
-            )
-        })
-        .await?;
+        let outcome =
+            commit_space_transition(ozone.pool(), &tenant_did, &cmd.subject, None, |current| {
+                compute_space_transition(
+                    current,
+                    &tenant_did,
+                    &cmd.subject,
+                    &cmd.event,
+                    cmd.created_by.as_str(),
+                    &now_iso,
+                )
+            })
+            .await?;
         let id = outcome
             .event_id
             .ok_or_else(|| ModError::Internal("space event has no id".to_owned()))?;
@@ -268,7 +236,7 @@ mod pg {
 
     fn pg_store(host: &OzoneHost) -> Result<&OzonePgStore, ModError> {
         match host.storage() {
-            ModerationStorage::Postgres { ozone, .. } => Ok(ozone),
+            ModerationStorage::Postgres { ozone } => Ok(ozone),
             ModerationStorage::InMemoryStub => Err(ModError::Unavailable(
                 "moderation storage is not configured".to_owned(),
             )),

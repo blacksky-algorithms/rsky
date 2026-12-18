@@ -7,7 +7,6 @@ description = "Pure domain core for AT Protocol / Ozone and permissioned-space m
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["serde"] }
-rsky-lexicon = { workspace = true }
 rsky-syntax = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

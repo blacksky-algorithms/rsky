@@ -54,6 +54,18 @@ if [ -n "$PROTO_HITS" ]; then
   echo "$PROTO_HITS"
   exit 1
 fi
+if grep -rn "ModError::NotImplemented" rsky-moderation-core/src rsky-moderation/src; then
+  echo "ERROR: ModError::NotImplemented is forbidden in rsky-moderation* src/"
+  exit 1
+fi
+if grep -rn "Extension<" rsky-moderation/src/http/; then
+  echo "ERROR: untyped axum Extension<...> is forbidden in rsky-moderation/src/http/ (use AppState / Caller)"
+  exit 1
+fi
+if grep -rnE "(public\.member|FROM member)" rsky-moderation/src/host/; then
+  echo "ERROR: direct public.member queries are forbidden in rsky-moderation/src/host/ (route via ModerationAuthorizer)"
+  exit 1
+fi
 
 echo "=== [verify-fast] L2 unit tests + F1 + F2 + F4 ==="
 rustup run 1.86 cargo test -p rsky-moderation-core

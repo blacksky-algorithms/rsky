@@ -21,7 +21,6 @@ use rsky_moderation::sequencer::{
     run_postgres_listener, LabelSequencer, PgLabelSource, SequencerConfig,
 };
 use rsky_moderation::store::ozone_pg::{LabelSigner, OzonePgStore};
-use rsky_moderation::store::space_pg::PgSpaceModStore;
 use rsky_moderation::store::ModerationStorage;
 use rsky_moderation_core::Did;
 use rsky_oauth::service_jwt::{ServiceJwtError, SigningKeyResolver};
@@ -114,7 +113,6 @@ async fn start_rsky_server(
         signing_key_hex: SIGNING_KEY_HEX.to_owned(),
         signing_key_id,
     }));
-    let spaces = Arc::new(PgSpaceModStore::new(pool.clone()));
     let sequencer = Arc::new(
         LabelSequencer::new(seq_cfg, Arc::new(PgLabelSource::new(pool.clone())))
             .expect("sequencer"),
@@ -146,12 +144,13 @@ async fn start_rsky_server(
         tenant,
         Arc::new(OzoneMemberAuthorizer::with_store(ozone.clone())),
         Arc::new(SystemClock),
-        ModerationStorage::Postgres { ozone, spaces },
+        ModerationStorage::Postgres { ozone },
     ));
     let app = build_router_with_sequencer(
         AppState {
             host,
             key_resolver: Arc::new(DummyResolver),
+            sequencer: None,
         },
         Some(sequencer),
     )
@@ -459,7 +458,6 @@ async fn oracle_f6_event_pusher_retry_leader_lock_and_rollback() {
         signing_key_hex: SIGNING_KEY_HEX.to_owned(),
         signing_key_id,
     }));
-    let spaces = Arc::new(PgSpaceModStore::new(pool.clone()));
     let clock = Arc::new(FakeClock::new(
         Utc.timestamp_opt(1_800_000_000, 0).single().expect("ts"),
     ));
@@ -485,7 +483,6 @@ async fn oracle_f6_event_pusher_retry_leader_lock_and_rollback() {
         Arc::clone(&clock) as Arc<dyn rsky_moderation::clock::Clock>,
         ModerationStorage::Postgres {
             ozone: Arc::clone(&ozone),
-            spaces,
         },
     ));
 
@@ -666,6 +663,8 @@ async fn oracle_f6_real_rsky_ozone_binary_ws_consumer_too_slow_and_sigterm() {
         .env("OZONE_SIGNING_KEY_HEX", SIGNING_KEY_HEX)
         .env("OZONE_ADMIN_PASSWORD", ADMIN_PASS)
         .env("OZONE_DID_PLC_URL", upstreams.base_url())
+        .env("OZONE_APPVIEW_URL", upstreams.base_url())
+        .env("OZONE_APPVIEW_DID", "did:web:appview.test")
         .env("RSKY_MOD_ALLOW_LOOPBACK_HTTP", "1")
         .env("RSKY_MOD_ENABLE_DAEMONS", "1")
         .env("RSKY_MOD_SEQ_SUBSCRIBER_BUFFER", "2")
@@ -802,6 +801,34 @@ async fn oracle_f6_real_rsky_ozone_binary_ws_consumer_too_slow_and_sigterm() {
         .await
         .expect("space emit");
     assert_eq!(space_resp.status().as_u16(), 403);
+
+    // 3b. AppViewProxy is wired in the real binary (getProfiles & getAuthorFeed return 200, not 503).
+    let profiles_resp = client
+        .get(format!(
+            "{base_url}/xrpc/app.bsky.actor.getProfiles?actors=did:plc:synthbin0000000000000001"
+        ))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .expect("getProfiles");
+    assert_eq!(
+        profiles_resp.status().as_u16(),
+        200,
+        "AppViewProxy getProfiles must be wired in real rsky-ozone binary"
+    );
+    let feed_resp = client
+        .get(format!(
+            "{base_url}/xrpc/app.bsky.feed.getAuthorFeed?actor=did:plc:synthbin0000000000000001"
+        ))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .expect("getAuthorFeed");
+    assert_eq!(
+        feed_resp.status().as_u16(),
+        200,
+        "AppViewProxy getAuthorFeed must be wired in real rsky-ozone binary"
+    );
 
     // 4. Keep a live WS subscriber connected while sending SIGTERM to verify clean drain!
     let (_drain_ws, _) = tokio_tungstenite::connect_async(&ws_url)

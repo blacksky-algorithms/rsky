@@ -1,14 +1,13 @@
+use crate::http::auth_extract::Caller;
 use crate::http::routes_core::{ParamSpec, QueryParams};
 use crate::http::typed_router::TypedRouter;
 use crate::http::{ApiError, AppState};
-use axum::extract::{Extension, RawQuery, State};
+use axum::extract::{RawQuery, State};
 use axum::routing::{get, post, MethodRouter};
 use axum::Json;
-use rsky_moderation_core::command::AuxCommand;
-use rsky_moderation_core::{ActionKind, ModError, VerifiedCaller};
+use rsky_moderation_core::command::{AuxCommand, AuxOp};
+use rsky_moderation_core::{ModError, VerifiedCaller};
 use serde_json::Value;
-
-pub(crate) const OP_KEY: &str = "_op";
 
 const INBOX_SPEC: ParamSpec = ParamSpec {
     arrays: &["reasons"],
@@ -36,149 +35,114 @@ const SET_SPEC: ParamSpec = ParamSpec {
     booleans: &[],
 };
 
-pub const AUX_ROUTES: &[(&str, &str, ActionKind)] = &[
+pub const AUX_ROUTES: &[(&str, AuxOp)] = &[
     (
         "/xrpc/tools.ozone.safelink.queryEvents",
-        "safelink.queryEvents",
-        ActionKind::SafelinkRead,
+        AuxOp::SafelinkQueryEvents,
     ),
     (
         "/xrpc/tools.ozone.safelink.queryRules",
-        "safelink.queryRules",
-        ActionKind::SafelinkRead,
+        AuxOp::SafelinkQueryRules,
     ),
-    (
-        "/xrpc/tools.ozone.safelink.addRule",
-        "safelink.addRule",
-        ActionKind::SafelinkWrite,
-    ),
+    ("/xrpc/tools.ozone.safelink.addRule", AuxOp::SafelinkAddRule),
     (
         "/xrpc/tools.ozone.safelink.updateRule",
-        "safelink.updateRule",
-        ActionKind::SafelinkWrite,
+        AuxOp::SafelinkUpdateRule,
     ),
     (
         "/xrpc/tools.ozone.safelink.removeRule",
-        "safelink.removeRule",
-        ActionKind::SafelinkWrite,
+        AuxOp::SafelinkRemoveRule,
     ),
     (
         "/xrpc/tools.ozone.inbox.getUnreadCount",
-        "inbox.getUnreadCount",
-        ActionKind::InboxRead,
+        AuxOp::InboxGetUnreadCount,
     ),
     (
         "/xrpc/tools.ozone.inbox.listNotifications",
-        "inbox.listNotifications",
-        ActionKind::InboxRead,
+        AuxOp::InboxListNotifications,
     ),
     (
         "/xrpc/tools.ozone.inbox.updateSeen",
-        "inbox.updateSeen",
-        ActionKind::InboxWrite,
+        AuxOp::InboxMarkNotificationsSeen,
     ),
     (
         "/xrpc/tools.ozone.communication.listTemplates",
-        "communication.listTemplates",
-        ActionKind::CommunicationRead,
+        AuxOp::CommunicationListTemplates,
     ),
     (
         "/xrpc/tools.ozone.communication.createTemplate",
-        "communication.createTemplate",
-        ActionKind::CommunicationWrite,
+        AuxOp::CommunicationCreateTemplate,
     ),
     (
         "/xrpc/tools.ozone.communication.updateTemplate",
-        "communication.updateTemplate",
-        ActionKind::CommunicationWrite,
+        AuxOp::CommunicationUpdateTemplate,
     ),
     (
         "/xrpc/tools.ozone.communication.deleteTemplate",
-        "communication.deleteTemplate",
-        ActionKind::CommunicationWrite,
+        AuxOp::CommunicationDeleteTemplate,
     ),
     (
         "/xrpc/tools.ozone.verification.listVerifications",
-        "verification.listVerifications",
-        ActionKind::VerificationRead,
+        AuxOp::VerificationList,
     ),
     (
         "/xrpc/tools.ozone.verification.grantVerifications",
-        "verification.grantVerifications",
-        ActionKind::VerificationWrite,
+        AuxOp::VerificationGrant,
     ),
     (
         "/xrpc/tools.ozone.verification.revokeVerifications",
-        "verification.revokeVerifications",
-        ActionKind::VerificationWrite,
+        AuxOp::VerificationRevoke,
     ),
     (
         "/xrpc/tools.ozone.setting.listOptions",
-        "setting.listOptions",
-        ActionKind::SettingRead,
+        AuxOp::SettingListOptions,
     ),
-    (
-        "/xrpc/tools.ozone.set.querySets",
-        "set.querySets",
-        ActionKind::SetRead,
-    ),
+    ("/xrpc/tools.ozone.set.querySets", AuxOp::SetQuerySets),
 ];
 
-fn query_spec(op: &str) -> Option<&'static ParamSpec> {
+fn query_spec(op: AuxOp) -> Option<&'static ParamSpec> {
     match op {
-        "inbox.getUnreadCount" | "inbox.listNotifications" => Some(&INBOX_SPEC),
-        "communication.listTemplates" => Some(&NO_PARAMS_SPEC),
-        "verification.listVerifications" => Some(&VERIFICATIONS_SPEC),
-        "setting.listOptions" => Some(&SETTING_SPEC),
-        "set.querySets" => Some(&SET_SPEC),
+        AuxOp::InboxGetUnreadCount | AuxOp::InboxListNotifications => Some(&INBOX_SPEC),
+        AuxOp::CommunicationListTemplates => Some(&NO_PARAMS_SPEC),
+        AuxOp::VerificationList => Some(&VERIFICATIONS_SPEC),
+        AuxOp::SettingListOptions => Some(&SETTING_SPEC),
+        AuxOp::SetQuerySets => Some(&SET_SPEC),
         _ => None,
     }
 }
 
-pub(crate) fn tag_op(payload: Value, op: &'static str) -> Result<Value, ModError> {
-    let mut obj = match payload {
-        Value::Object(obj) => obj,
-        Value::Null => serde_json::Map::new(),
-        _ => {
-            return Err(ModError::InvalidRequest(
-                "request body must be a JSON object".to_owned(),
-            ))
-        }
-    };
-    obj.insert(OP_KEY.to_owned(), Value::String(op.to_owned()));
-    Ok(Value::Object(obj))
+fn ensure_object_payload(payload: Value) -> Result<Value, ModError> {
+    match payload {
+        Value::Object(obj) => Ok(Value::Object(obj)),
+        Value::Null => Ok(Value::Object(serde_json::Map::new())),
+        _ => Err(ModError::InvalidRequest(
+            "request body must be a JSON object".to_owned(),
+        )),
+    }
 }
 
-fn query_route(
-    action: ActionKind,
-    op: &'static str,
-    spec: &'static ParamSpec,
-) -> MethodRouter<AppState> {
+fn query_route(op: AuxOp, spec: &'static ParamSpec) -> MethodRouter<AppState> {
     get(
-        move |State(state): State<AppState>,
-              Extension(caller): Extension<VerifiedCaller>,
-              RawQuery(raw): RawQuery| async move {
+        move |State(state): State<AppState>, Caller(caller): Caller, RawQuery(raw): RawQuery| async move {
             let payload = QueryParams::parse(raw.as_deref()).to_json(spec)?;
-            run_aux(state, caller, action, op, payload).await
+            run_aux(state, caller, op, payload).await
         },
     )
 }
 
-fn procedure_route(action: ActionKind, op: &'static str) -> MethodRouter<AppState> {
+fn procedure_route(op: AuxOp) -> MethodRouter<AppState> {
     post(
-        move |State(state): State<AppState>,
-              Extension(caller): Extension<VerifiedCaller>,
-              Json(payload): Json<Value>| async move {
-            run_aux(state, caller, action, op, payload).await
+        move |State(state): State<AppState>, Caller(caller): Caller, Json(payload): Json<Value>| async move {
+            run_aux(state, caller, op, payload).await
         },
     )
 }
 
 pub fn register_aux_routes(mut router: TypedRouter) -> Result<TypedRouter, ModError> {
-    for &(path, op, action) in AUX_ROUTES {
+    for &(path, op) in AUX_ROUTES {
         let handler = match query_spec(op) {
-            Some(spec) => query_route(action, op, spec),
-            None => procedure_route(action, op),
+            Some(spec) => query_route(op, spec),
+            None => procedure_route(op),
         };
         router = router.mod_command(path, handler);
     }
@@ -188,11 +152,10 @@ pub fn register_aux_routes(mut router: TypedRouter) -> Result<TypedRouter, ModEr
 async fn run_aux(
     state: AppState,
     caller: VerifiedCaller,
-    action: ActionKind,
-    op: &'static str,
+    op: AuxOp,
     payload: Value,
 ) -> Result<Json<Value>, ApiError> {
-    let cmd = AuxCommand::new(action, tag_op(payload, op)?)?;
+    let cmd = AuxCommand::new(op, ensure_object_payload(payload)?);
     let out = state.host.execute_aux(&caller, cmd).await?;
     Ok(Json(out))
 }
@@ -203,48 +166,40 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn every_aux_route_has_a_unique_op_tag() {
-        let mut ops: Vec<&str> = AUX_ROUTES.iter().map(|(_, op, _)| *op).collect();
-        ops.sort_unstable();
+    fn every_aux_route_has_a_unique_op() {
+        let mut ops: Vec<AuxOp> = AUX_ROUTES.iter().map(|(_, op)| *op).collect();
+        let before = ops.len();
         ops.dedup();
-        assert_eq!(ops.len(), AUX_ROUTES.len());
-        for (path, op, _) in AUX_ROUTES {
-            assert!(path.ends_with(op), "{path} must end with {op}");
-        }
+        assert_eq!(ops.len(), before);
+        let unique: std::collections::HashSet<AuxOp> =
+            AUX_ROUTES.iter().map(|(_, op)| *op).collect();
+        assert_eq!(unique.len(), AUX_ROUTES.len());
     }
 
     #[test]
     fn queries_are_get_and_procedures_are_post() {
-        let queries: Vec<&str> = AUX_ROUTES
+        let queries: Vec<AuxOp> = AUX_ROUTES
             .iter()
-            .filter(|(_, op, _)| query_spec(op).is_some())
-            .map(|(_, op, _)| *op)
+            .filter(|(_, op)| query_spec(*op).is_some())
+            .map(|(_, op)| *op)
             .collect();
         assert_eq!(
             queries,
             [
-                "inbox.getUnreadCount",
-                "inbox.listNotifications",
-                "communication.listTemplates",
-                "verification.listVerifications",
-                "setting.listOptions",
-                "set.querySets",
+                AuxOp::InboxGetUnreadCount,
+                AuxOp::InboxListNotifications,
+                AuxOp::CommunicationListTemplates,
+                AuxOp::VerificationList,
+                AuxOp::SettingListOptions,
+                AuxOp::SetQuerySets,
             ]
         );
     }
 
     #[test]
-    fn tag_op_overrides_client_supplied_op() -> Result<(), ModError> {
-        let tagged = tag_op(
-            json!({"_op": "safelink.removeRule", "url": "x"}),
-            "safelink.addRule",
-        )?;
-        assert_eq!(tagged["_op"], json!("safelink.addRule"));
-        assert_eq!(
-            tag_op(Value::Null, "set.querySets")?["_op"],
-            json!("set.querySets")
-        );
-        assert!(tag_op(json!([1]), "set.querySets").is_err());
+    fn ensure_object_payload_rejects_non_objects() -> Result<(), ModError> {
+        assert_eq!(ensure_object_payload(Value::Null)?, json!({}));
+        assert!(ensure_object_payload(json!([1])).is_err());
         Ok(())
     }
 

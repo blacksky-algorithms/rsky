@@ -708,6 +708,9 @@ LIMIT $2::bigint
                 _ = shutdown.changed() => {}
                 _ = tokio::time::sleep(fallback) => {}
             }
+            if *shutdown.borrow() {
+                break;
+            }
             sequencer.poll_logged().await;
         }
         sequencer.shutdown();

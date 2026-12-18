@@ -38,6 +38,7 @@ pub enum ActionKind {
     SafelinkRead,
     SafelinkWrite,
     InboxRead,
+    InboxReadOther,
     InboxWrite,
     CommunicationRead,
     CommunicationWrite,
@@ -95,4 +96,25 @@ pub enum SpaceReadFilter {
         allowed_authority_types: Vec<(Did, String)>,
         allowed_space_uris: Vec<String>,
     },
+}
+
+pub fn enforce_label_allowlist(
+    event: &serde_json::Value,
+    grant: &GrantSpec,
+) -> Result<(), crate::error::ModError> {
+    let Some(allowed) = grant.allowed_label_vals.as_ref() else {
+        return Ok(());
+    };
+    for key in ["createLabelVals", "negateLabelVals"] {
+        if let Some(arr) = event.get(key).and_then(serde_json::Value::as_array) {
+            for val in arr.iter().filter_map(serde_json::Value::as_str) {
+                if !allowed.contains(val) {
+                    return Err(crate::error::ModError::Forbidden(format!(
+                        "label value not allowed by policy: {val}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }

@@ -223,14 +223,7 @@ fn is_did_or_service(value: &str) -> bool {
         }
         None => value,
     };
-    let mut segs = did_part.split(':');
-    matches!(
-        (segs.next(), segs.next(), segs.next()),
-        (Some("did"), Some(method), Some(id))
-            if !method.is_empty()
-                && method.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                && !id.is_empty()
-    )
+    rsky_syntax::did::ensure_valid_did(did_part).is_ok()
 }
 
 #[cfg(test)]

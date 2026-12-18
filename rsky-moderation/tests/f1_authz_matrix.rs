@@ -12,7 +12,9 @@ use rsky_crypto::did::format_did_key;
 use rsky_moderation::authz::deny_all::DenyAllAuthorizer;
 use rsky_moderation::authz::ModerationAuthorizer;
 use rsky_moderation::clock::FakeClock;
-use rsky_moderation::config::{DaemonConfig, PeerModPolicy, ServiceTokens, TenantConfig};
+use rsky_moderation::config::{
+    DaemonConfig, PeerModPolicy, ServiceTokens, TenantConfig, TenantView,
+};
 use rsky_moderation::host::OzoneHost;
 use rsky_moderation::http::auth_extract::{
     HEADER_MODERATOR_DID, HEADER_MOD_SERVICE_TOKEN, HEADER_PEER_MOD_DID,
@@ -75,19 +77,10 @@ impl ModerationAuthorizer for AllowEverythingAuthorizer {
     async fn authorize_command(
         &self,
         _caller: &VerifiedCaller,
-        _tenant: &TenantConfig,
+        _tenant: &TenantView,
         _action: ActionKind,
         _subject: Option<&ModSubject>,
-    ) -> Result<AuthzDecision, ModError> {
-        Ok(AuthzDecision::Allow(GrantSpec::default()))
-    }
-
-    async fn authorize_emit_event_detail(
-        &self,
-        _caller: &VerifiedCaller,
-        _tenant: &TenantConfig,
-        _event_type: &str,
-        _subject: Option<&ModSubject>,
+        _event_type: Option<&str>,
     ) -> Result<AuthzDecision, ModError> {
         Ok(AuthzDecision::Allow(GrantSpec::default()))
     }
@@ -95,7 +88,7 @@ impl ModerationAuthorizer for AllowEverythingAuthorizer {
     async fn read_scope(
         &self,
         _caller: &VerifiedCaller,
-        _tenant: &TenantConfig,
+        _tenant: &TenantView,
         _action: ActionKind,
     ) -> Result<ReadDecision, ModError> {
         Ok(ReadDecision {
@@ -178,6 +171,7 @@ async fn f1_deny_all_ablation_blocks_all_protected_routes_with_403_and_invocatio
     let app = build_router(AppState {
         host,
         key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
+        sequencer: None,
     })
     .expect("router");
 
@@ -279,6 +273,7 @@ async fn f1_legacy_basic_admin_is_hard_blocked_from_spaces_even_under_allow_all(
     let app = build_router(AppState {
         host,
         key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
+        sequencer: None,
     })
     .expect("router");
 
@@ -328,6 +323,7 @@ async fn f1_edge_authn_rejects_bad_aud_bearer_service_token_and_missing_did_head
     let app = build_router(AppState {
         host,
         key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
+        sequencer: None,
     })
     .expect("router");
 
@@ -392,6 +388,7 @@ async fn f1_gate0_regressions_get_records_space_ban_empty_secrets_debug_redactio
     let app = build_router(AppState {
         host,
         key_resolver: resolver.clone(),
+        sequencer: None,
     })
     .expect("router");
 
@@ -460,6 +457,7 @@ async fn f1_gate0_regressions_get_records_space_ban_empty_secrets_debug_redactio
     let empty_app = build_router(AppState {
         host: empty_host,
         key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
+        sequencer: None,
     })
     .expect("router");
 
@@ -489,4 +487,165 @@ async fn f1_gate0_regressions_get_records_space_ban_empty_secrets_debug_redactio
     assert!(!dbg_tenant.contains(PEER_TOKEN));
     assert!(!dbg_tenant.contains(ADMIN_PASS));
     assert!(!dbg_tenant.contains(TEST_SK_HEX));
+}
+
+struct DenySecondSubjectAuthorizer {
+    denied_uri: String,
+    seen: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl ModerationAuthorizer for DenySecondSubjectAuthorizer {
+    async fn authorize_command(
+        &self,
+        _caller: &VerifiedCaller,
+        _tenant: &TenantView,
+        _action: ActionKind,
+        subject: Option<&ModSubject>,
+        _event_type: Option<&str>,
+    ) -> Result<AuthzDecision, ModError> {
+        self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(ModSubject::PublicRecord { uri, .. }) = subject {
+            if uri.as_str() == self.denied_uri {
+                return Ok(AuthzDecision::Deny(
+                    rsky_moderation_core::DenyReason::PolicyDenied("denied second".to_owned()),
+                ));
+            }
+        }
+        Ok(AuthzDecision::Allow(GrantSpec::default()))
+    }
+
+    async fn read_scope(
+        &self,
+        _caller: &VerifiedCaller,
+        _tenant: &TenantView,
+        _action: ActionKind,
+    ) -> Result<ReadDecision, ModError> {
+        Ok(ReadDecision {
+            can_read_public: true,
+            space_access: SpaceReadFilter::None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn f1_batch_get_records_authorizes_every_subject() {
+    let allowed_uri = "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2a";
+    let denied_uri = "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2b";
+    let authz = Arc::new(DenySecondSubjectAuthorizer {
+        denied_uri: denied_uri.to_owned(),
+        seen: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let host = Arc::new(OzoneHost::new(
+        test_tenant(),
+        authz.clone(),
+        test_clock(),
+        ModerationStorage::InMemoryStub,
+    ));
+    let app = build_router(AppState {
+        host,
+        key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
+        sequencer: None,
+    })
+    .expect("router");
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/xrpc/tools.ozone.moderation.getRecords?uris={allowed_uri}&uris={denied_uri}"
+        ))
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
+        .header(HEADER_MODERATOR_DID, MOD_DID)
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        authz.seen.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "authorizer must be invoked for every subject in getRecords"
+    );
+}
+
+struct DenyCrossActorInboxAuthorizer {
+    saw_inbox_read_other: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl ModerationAuthorizer for DenyCrossActorInboxAuthorizer {
+    async fn authorize_command(
+        &self,
+        caller: &VerifiedCaller,
+        _tenant: &TenantView,
+        action: ActionKind,
+        _subject: Option<&ModSubject>,
+        _event_type: Option<&str>,
+    ) -> Result<AuthzDecision, ModError> {
+        if action == ActionKind::InboxReadOther {
+            self.saw_inbox_read_other
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return Ok(AuthzDecision::Deny(
+                rsky_moderation_core::DenyReason::PolicyDenied(
+                    "cross-actor inbox denied".to_owned(),
+                ),
+            ));
+        }
+        let actor_did = match caller {
+            VerifiedCaller::DelegatedService { acting_did, .. } => Some(acting_did.clone()),
+            VerifiedCaller::ServiceAuth { did, .. } => Some(did.clone()),
+            _ => None,
+        };
+        Ok(AuthzDecision::Allow(GrantSpec {
+            actor_did,
+            allowed_label_vals: None,
+        }))
+    }
+
+    async fn read_scope(
+        &self,
+        _caller: &VerifiedCaller,
+        _tenant: &TenantView,
+        _action: ActionKind,
+    ) -> Result<ReadDecision, ModError> {
+        Ok(ReadDecision {
+            can_read_public: true,
+            space_access: SpaceReadFilter::None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn f1_cross_actor_inbox_read_gated_by_authorizer() {
+    let authz = Arc::new(DenyCrossActorInboxAuthorizer {
+        saw_inbox_read_other: std::sync::atomic::AtomicBool::new(false),
+    });
+    let host = Arc::new(OzoneHost::new(
+        test_tenant(),
+        authz.clone(),
+        test_clock(),
+        ModerationStorage::InMemoryStub,
+    ));
+    let app = build_router(AppState {
+        host,
+        key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
+        sequencer: None,
+    })
+    .expect("router");
+    let other_did = "did:plc:otheruser1111111111111111";
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/xrpc/tools.ozone.inbox.getUnreadCount?did={other_did}"
+        ))
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
+        .header(HEADER_MODERATOR_DID, MOD_DID)
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(
+        authz
+            .saw_inbox_read_other
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "cross-actor inbox read must invoke ModerationAuthorizer with ActionKind::InboxReadOther"
+    );
 }

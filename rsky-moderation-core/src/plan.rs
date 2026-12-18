@@ -1,3 +1,4 @@
+use crate::space_sm::{SpaceBanOp, SpaceEventPlan, SpaceReportPlan, SpaceStatusRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -23,18 +24,10 @@ pub struct OutboxItem {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct WritePlan {
-    pub event: Option<Value>,
-    pub next_status: Option<Value>,
-    pub public_labels: Vec<PublicLabelOp>,
-    pub push_events: Vec<Value>,
-}
-
-#[derive(Debug, Clone, Default)]
 pub struct SpaceWritePlan {
-    pub event: Option<Value>,
-    pub next_status: Option<Value>,
-    pub report: Option<Value>,
+    pub event: Option<SpaceEventPlan>,
+    pub next_status: Option<SpaceStatusRecord>,
+    pub report: Option<SpaceReportPlan>,
     pub outbox_items: Vec<OutboxItem>,
-    pub ban_op: Option<Value>,
+    pub ban_op: Option<SpaceBanOp>,
 }

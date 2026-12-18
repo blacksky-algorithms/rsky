@@ -2,7 +2,7 @@ pub mod composite;
 pub mod deny_all;
 pub mod ozone_member;
 
-use crate::config::TenantConfig;
+use crate::config::TenantView;
 use async_trait::async_trait;
 use rsky_moderation_core::{
     ActionKind, AuthzDecision, Did, GrantSpec, ModError, ModSubject, ReadDecision, SpaceReadFilter,
@@ -17,10 +17,6 @@ pub struct Authorized<C> {
 impl<C> Authorized<C> {
     pub(crate) fn into_parts(self) -> (C, GrantSpec) {
         (self.cmd, self.grant)
-    }
-
-    pub(crate) fn _grant(&self) -> &GrantSpec {
-        &self.grant
     }
 }
 
@@ -65,23 +61,16 @@ pub trait ModerationAuthorizer: Send + Sync {
     async fn authorize_command(
         &self,
         caller: &VerifiedCaller,
-        tenant: &TenantConfig,
+        tenant: &TenantView,
         action: ActionKind,
         subject: Option<&ModSubject>,
-    ) -> Result<AuthzDecision, ModError>;
-
-    async fn authorize_emit_event_detail(
-        &self,
-        caller: &VerifiedCaller,
-        tenant: &TenantConfig,
-        event_type: &str,
-        subject: Option<&ModSubject>,
+        event_type: Option<&str>,
     ) -> Result<AuthzDecision, ModError>;
 
     async fn read_scope(
         &self,
         caller: &VerifiedCaller,
-        tenant: &TenantConfig,
+        tenant: &TenantView,
         action: ActionKind,
     ) -> Result<ReadDecision, ModError>;
 }

@@ -72,15 +72,7 @@ pub fn verify_dag_cbor_bytes(
 }
 
 pub fn secret_key_from_hex(hex_str: &str) -> std::result::Result<SecretKey, SignError> {
-    let trimmed = hex_str.trim();
-    if trimmed.len() != 64 || !trimmed.is_ascii() {
-        return Err(SignError::InvalidKey);
-    }
-    let mut bytes = [0u8; 32];
-    for i in 0..32 {
-        let pair = &trimmed[i * 2..i * 2 + 2];
-        bytes[i] = u8::from_str_radix(pair, 16).map_err(|_| SignError::InvalidKey)?;
-    }
+    let bytes = hex::decode(hex_str.trim()).map_err(|_| SignError::InvalidKey)?;
     SecretKey::from_slice(&bytes).map_err(|_| SignError::InvalidKey)
 }
 

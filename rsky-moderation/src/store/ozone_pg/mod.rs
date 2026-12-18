@@ -4,7 +4,7 @@ pub mod events;
 pub mod labels;
 
 use deadpool_postgres::Pool;
-use rsky_moderation_core::{ModError, WritePlan};
+use rsky_moderation_core::ModError;
 use tokio_postgres::types::ToSql;
 
 pub const REQUIRED_OZONE_TABLES: &[&str] = &[
@@ -37,6 +37,31 @@ impl std::fmt::Debug for LabelSigner {
             .field("signing_key_hex", &"[REDACTED]")
             .field("signing_key_id", &self.signing_key_id)
             .finish()
+    }
+}
+
+impl LabelSigner {
+    pub async fn provision(
+        store: &OzonePgStore,
+        tenant: &crate::config::TenantConfig,
+    ) -> Result<Option<Self>, ModError> {
+        let Some(signing_key_hex) = tenant.signing_key_hex.as_deref() else {
+            return Ok(None);
+        };
+        let sk = rsky_common::sign::secret_key_from_hex(signing_key_hex)
+            .map_err(|e| ModError::InvalidRequest(format!("invalid OZONE_SIGNING_KEY_HEX: {e}")))?;
+        let pk = rsky_common::sign::public_key_from_secret(&sk);
+        let did_key = rsky_crypto::did::format_did_key(
+            rsky_crypto::constants::SECP256K1_JWT_ALG.to_owned(),
+            pk.serialize_uncompressed().to_vec(),
+        )
+        .map_err(|e| ModError::Internal(format!("failed to format signing did:key: {e}")))?;
+        let signing_key_id = store.ensure_signing_key(&did_key).await?;
+        Ok(Some(Self {
+            src: tenant.labeler_did.to_string(),
+            signing_key_hex: signing_key_hex.to_owned(),
+            signing_key_id,
+        }))
     }
 }
 
@@ -143,10 +168,6 @@ impl OzonePgStore {
     pub async fn latest_label_id(&self) -> Result<i64, ModError> {
         let client = self.client().await?;
         labels::latest_label_id(&**client).await
-    }
-
-    pub async fn commit_public_plan(&self, _plan: &WritePlan) -> Result<(), ModError> {
-        Err(ModError::NotImplemented("OzonePgStore::commit_public_plan"))
     }
 }
 

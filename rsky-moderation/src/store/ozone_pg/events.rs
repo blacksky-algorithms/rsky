@@ -421,16 +421,16 @@ pub fn status_identifier(
     convo_id: Option<&str>,
 ) -> Result<StatusIdentifier, ModError> {
     if let Ok(parsed) = rsky_moderation_core::AtUri::parse(subject) {
-        let (did, collection, rkey) = parsed.parts()?;
+        let (did, collection, rkey) = parsed.parts();
         if collection == CHAT_CONVO_COLLECTION {
             return Ok(StatusIdentifier {
-                did,
+                did: did.to_owned(),
                 record_path: String::new(),
-                convo_id: rkey,
+                convo_id: rkey.to_owned(),
             });
         }
         return Ok(StatusIdentifier {
-            did,
+            did: did.to_owned(),
             record_path: format!("{collection}/{rkey}"),
             convo_id: String::new(),
         });
@@ -447,37 +447,37 @@ pub fn status_identifier(
     ))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SortDirection {
-    Asc,
-    #[default]
-    Desc,
+pub use rsky_moderation_core::cursor::{SortDirection, StatusSortField};
+
+fn sort_dir_sql(d: SortDirection) -> &'static str {
+    match d {
+        SortDirection::Asc => "ASC",
+        SortDirection::Desc => "DESC",
+    }
 }
 
-impl SortDirection {
-    pub fn parse(s: &str) -> Result<Self, ModError> {
-        match s {
-            "asc" => Ok(Self::Asc),
-            "desc" => Ok(Self::Desc),
-            _ => Err(ModError::InvalidRequest(format!(
-                "invalid sortDirection: {s}"
-            ))),
-        }
+fn sort_dir_cmp(d: SortDirection) -> &'static str {
+    match d {
+        SortDirection::Asc => ">",
+        SortDirection::Desc => "<",
     }
+}
 
-    fn sql(self) -> &'static str {
-        match self {
-            Self::Asc => "ASC",
-            Self::Desc => "DESC",
-        }
+fn status_sort_column(f: StatusSortField) -> &'static str {
+    match f {
+        StatusSortField::LastReportedAt => r#"mss."lastReportedAt""#,
+        StatusSortField::LastReviewedAt => r#"mss."lastReviewedAt""#,
+        StatusSortField::ReportedRecordsCount => r#"ares."reportedCount""#,
+        StatusSortField::TakendownRecordsCount => r#"arss."takendownCount""#,
+        StatusSortField::PriorityScore => r#"mss."priorityScore""#,
     }
+}
 
-    fn cmp(self) -> &'static str {
-        match self {
-            Self::Asc => ">",
-            Self::Desc => "<",
-        }
-    }
+fn status_sort_is_time(f: StatusSortField) -> bool {
+    matches!(
+        f,
+        StatusSortField::LastReportedAt | StatusSortField::LastReviewedAt
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -523,43 +523,6 @@ pub struct QueryEventsFilter {
     pub with_strike: Option<bool>,
     pub limit: i64,
     pub cursor: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum StatusSortField {
-    #[default]
-    LastReportedAt,
-    LastReviewedAt,
-    ReportedRecordsCount,
-    TakendownRecordsCount,
-    PriorityScore,
-}
-
-impl StatusSortField {
-    pub fn parse(s: &str) -> Result<Self, ModError> {
-        match s {
-            "lastReportedAt" => Ok(Self::LastReportedAt),
-            "lastReviewedAt" => Ok(Self::LastReviewedAt),
-            "reportedRecordsCount" => Ok(Self::ReportedRecordsCount),
-            "takendownRecordsCount" => Ok(Self::TakendownRecordsCount),
-            "priorityScore" => Ok(Self::PriorityScore),
-            _ => Err(ModError::InvalidRequest(format!("invalid sortField: {s}"))),
-        }
-    }
-
-    fn column(self) -> &'static str {
-        match self {
-            Self::LastReportedAt => r#"mss."lastReportedAt""#,
-            Self::LastReviewedAt => r#"mss."lastReviewedAt""#,
-            Self::ReportedRecordsCount => r#"ares."reportedCount""#,
-            Self::TakendownRecordsCount => r#"arss."takendownCount""#,
-            Self::PriorityScore => r#"mss."priorityScore""#,
-        }
-    }
-
-    fn is_time(self) -> bool {
-        matches!(self, Self::LastReportedAt | Self::LastReviewedAt)
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -710,18 +673,11 @@ pub struct EventCommit {
 }
 
 pub fn iso_to_millis(iso: &str) -> Result<i64, ModError> {
-    DateTime::parse_from_rfc3339(iso)
-        .map(|d| d.timestamp_millis())
-        .map_err(|e| ModError::Internal(format!("invalid stored timestamp {iso}: {e}")))
+    rsky_moderation_core::cursor::iso_to_epoch_ms(iso)
 }
 
 pub fn millis_to_iso(millis: &str) -> Result<String, ModError> {
-    millis
-        .parse::<i64>()
-        .ok()
-        .and_then(DateTime::<Utc>::from_timestamp_millis)
-        .map(|d| d.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
-        .ok_or_else(|| ModError::InvalidRequest("Malformed cursor".to_owned()))
+    rsky_moderation_core::cursor::js_epoch_ms_to_iso(millis)
 }
 
 fn split_cursor(cursor: &str, primary_required: bool) -> Result<(&str, i64), ModError> {
@@ -797,19 +753,18 @@ pub(crate) fn build_query_events(
     let mut w: Vec<String> = Vec::new();
 
     if let Some(subject) = f.subject.as_deref().filter(|s| !s.is_empty()) {
-        let at = rsky_moderation_core::AtUri::parse(subject)
-            .ok()
-            .and_then(|u| u.parts().ok());
-        let did = match &at {
-            Some((did, _, _)) => did.as_str(),
+        let parsed = rsky_moderation_core::AtUri::parse(subject).ok();
+        let at = parsed.as_ref().map(|u| u.parts());
+        let did = match at {
+            Some((did, _, _)) => did,
             None if Did::parse(subject).is_ok() => subject,
             None => return Ok(None),
         };
         w.push(format!(r#""subjectDid" = {}"#, p.bind(did.to_owned())));
         if !f.include_all_user_records {
-            match &at {
+            match at {
                 Some((_, collection, rkey)) if collection == CHAT_CONVO_COLLECTION => {
-                    w.push(format!(r#""subjectConvoId" = {}"#, p.bind(rkey.clone())));
+                    w.push(format!(r#""subjectConvoId" = {}"#, p.bind(rkey.to_owned())));
                 }
                 Some(_) => {
                     w.push(format!(r#""subjectUri" = {}"#, p.bind(subject.to_owned())));
@@ -933,13 +888,13 @@ pub(crate) fn build_query_events(
         let created_at = millis_to_iso(primary)?;
         w.push(format!(
             r#"("createdAt", id::bigint) {} ({}, {})"#,
-            f.sort_direction.cmp(),
+            sort_dir_cmp(f.sort_direction),
             p.bind(created_at),
             p.bind(id)
         ));
     }
 
-    let dir = f.sort_direction.sql();
+    let dir = sort_dir_sql(f.sort_direction);
     let where_sql = if w.is_empty() {
         String::new()
     } else {
@@ -1148,8 +1103,8 @@ pub(crate) fn build_query_statuses(
         ));
     }
 
-    let primary = f.sort_field.column();
-    let cmp = f.sort_direction.cmp();
+    let primary = status_sort_column(f.sort_field);
+    let cmp = sort_dir_cmp(f.sort_direction);
     if let Some(cursor) = f.cursor.as_deref().filter(|c| !c.is_empty()) {
         let (raw_primary, id) = split_cursor(cursor, false)?;
         let id_p = p.bind(id);
@@ -1158,7 +1113,7 @@ pub(crate) fn build_query_statuses(
                 "({primary} IS NULL AND mss.id::bigint {cmp} {id_p})"
             ));
         } else {
-            let primary_p = if f.sort_field.is_time() {
+            let primary_p = if status_sort_is_time(f.sort_field) {
                 format!("{}::varchar", p.bind(millis_to_iso(raw_primary)?))
             } else {
                 let n = raw_primary
@@ -1192,7 +1147,7 @@ pub(crate) fn build_query_statuses(
         from.push_str(r#" LEFT JOIN public.account_strike ast ON mss.did = ast.did"#);
     }
 
-    let dir = f.sort_direction.sql();
+    let dir = sort_dir_sql(f.sort_direction);
     let where_sql = if w.is_empty() {
         String::new()
     } else {
@@ -1203,7 +1158,7 @@ pub(crate) fn build_query_statuses(
         format!(
             "SELECT {}{} FROM {from} {where_sql} ORDER BY {primary} {dir} NULLS LAST, mss.id {dir} NULLS LAST LIMIT {limit}",
             status_select(f.include_stats),
-            if f.sort_field.is_time() {
+            if status_sort_is_time(f.sort_field) {
                 String::new()
             } else {
                 format!(r#", ({primary})::bigint AS "sortCount""#)
@@ -1408,12 +1363,22 @@ impl OzonePgStore {
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(pg_err)?;
 
-        let event_row = insert_moderation_event_in_tx(&tx, event).await?;
-        let subject = event_row
+        let subject = event
             .subject_uri
             .clone()
-            .unwrap_or_else(|| event_row.subject_did.clone());
-        let id = status_identifier(&subject, event_row.subject_convo_id.as_deref())?;
+            .unwrap_or_else(|| event.subject_did.clone());
+        let id = status_identifier(&subject, event.subject_convo_id.as_deref())?;
+        // Serialize concurrent first-inserts for the same subject where SELECT ... FOR UPDATE
+        // would otherwise lock 0 rows and permit double-takedown / lost-update races.
+        let lock_key = format!("{}:{}:{}", id.did, id.record_path, id.convo_id);
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('ozone_status'), hashtext($1))",
+            &[&lock_key],
+        )
+        .await
+        .map_err(pg_err)?;
+
+        let event_row = insert_moderation_event_in_tx(&tx, event).await?;
         let current =
             get_subject_status_for_update_in_tx(&tx, &id.did, &id.record_path, &id.convo_id)
                 .await?;
@@ -1427,7 +1392,10 @@ impl OzonePgStore {
         let mut label_ops = effects.labels;
         if let Some((uri, cid, cts)) = effects.negate_active_takedown_labels {
             if self.label_signer.is_some() {
-                let target_vals = vec!["!takedown".to_owned(), "!suspend".to_owned()];
+                let target_vals = vec![
+                    rsky_moderation_core::ozone_sm::TAKEDOWN_LABEL.to_owned(),
+                    rsky_moderation_core::ozone_sm::SUSPEND_LABEL.to_owned(),
+                ];
                 let active = labels::active_label_vals_for_uri(&*tx, &uri, &target_vals).await?;
                 for val in active {
                     label_ops.push(PublicLabelOp {
@@ -1561,7 +1529,7 @@ impl OzonePgStore {
         let rows = query_typed(&**client, &sql, &params.refs(), |row| {
             let status = SubjectStatusRow::from_row(row)?;
             let stats = include_stats.then(|| stats_from_row(row)).transpose()?;
-            let sort_count = if sort_field.is_time() {
+            let sort_count = if status_sort_is_time(sort_field) {
                 None
             } else {
                 get(row, "sortCount")?
@@ -2233,6 +2201,150 @@ mod pg_tests {
                 ..
             })
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_concurrent_first_takedown_is_serialized() -> TestResult {
+        use rsky_moderation_core::ozone_sm::{
+            compute_transition, ReviewState, SubjectStatusRecord,
+        };
+
+        let s = std::sync::Arc::new(store().await?);
+        let did = format!("did:plc:racetd{}", std::process::id());
+        let now = "2026-12-18T12:00:00.000Z";
+        let ev_json = serde_json::json!({
+            "$type": "tools.ozone.moderation.defs#modEventTakedown",
+            "comment": "concurrent first takedown",
+        });
+
+        let run_one = |store: std::sync::Arc<OzonePgStore>,
+                       did: String,
+                       ev_json: serde_json::Value| async move {
+            let new_event = NewModEvent {
+                action: "tools.ozone.moderation.defs#modEventTakedown".to_owned(),
+                subject_type: "com.atproto.admin.defs#repoRef".to_owned(),
+                subject_did: did.clone(),
+                subject_uri: None,
+                subject_cid: None,
+                subject_blob_cids: None,
+                subject_message_id: None,
+                subject_convo_id: None,
+                comment: Some("concurrent first takedown".to_owned()),
+                meta: None,
+                created_at: now.to_owned(),
+                created_by: "did:plc:mod".to_owned(),
+                duration_in_hours: None,
+                expires_at: None,
+                create_label_vals: None,
+                negate_label_vals: None,
+                added_tags: None,
+                removed_tags: None,
+                legacy_ref_id: None,
+                mod_tool: None,
+                external_id: None,
+                severity_level: None,
+                strike_count: None,
+                strike_expires_at: None,
+            };
+            store
+                .insert_event_and_update_status_tx(&new_event, move |_ev_row, current_row| {
+                    let current_sm = current_row.map(|r| SubjectStatusRecord {
+                        id: Some(i64::from(r.id)),
+                        did: r.did.clone(),
+                        record_path: r.record_path.clone(),
+                        convo_id: r.convo_id.clone(),
+                        record_cid: r.record_cid.clone(),
+                        blob_cids: None,
+                        review_state: ReviewState::parse(&r.review_state)
+                            .unwrap_or(ReviewState::ReviewNone),
+                        comment: r.comment.clone(),
+                        mute_until: r.mute_until.clone(),
+                        mute_reporting_until: r.mute_reporting_until.clone(),
+                        last_reviewed_at: r.last_reviewed_at.clone(),
+                        last_reviewed_by: r.last_reviewed_by.clone(),
+                        last_reported_at: r.last_reported_at.clone(),
+                        last_appealed_at: r.last_appealed_at.clone(),
+                        takendown: r.takendown,
+                        suspend_until: r.suspend_until.clone(),
+                        appealed: r.appealed,
+                        tags: None,
+                        priority_score: r.priority_score,
+                        hosting_status: r.hosting_status.clone(),
+                        hosting_created_at: r.hosting_created_at.clone(),
+                        hosting_updated_at: r.hosting_updated_at.clone(),
+                        hosting_deleted_at: r.hosting_deleted_at.clone(),
+                        hosting_deactivated_at: r.hosting_deactivated_at.clone(),
+                        hosting_reactivated_at: r.hosting_reactivated_at.clone(),
+                        age_assurance_state: r.age_assurance_state.clone(),
+                        age_assurance_updated_by: r.age_assurance_updated_by.clone(),
+                        created_at: r.created_at.clone(),
+                        updated_at: r.updated_at.clone(),
+                    });
+                    let transition = compute_transition(
+                        current_sm.as_ref(),
+                        &did,
+                        "",
+                        None,
+                        &ev_json,
+                        "did:plc:mod",
+                        now,
+                    )?;
+                    let fields = vec![
+                        StatusField::ReviewState(
+                            transition.next_status.review_state.as_str().to_owned(),
+                        ),
+                        StatusField::Takendown(transition.next_status.takendown),
+                    ];
+                    Ok(EventSideEffects {
+                        status: Some(SubjectStatusUpsert {
+                            did: did.clone(),
+                            record_path: String::new(),
+                            convo_id: String::new(),
+                            id: current_row.map(|r| r.id),
+                            now: now.to_owned(),
+                            insert: fields.clone(),
+                            update: fields,
+                        }),
+                        labels: transition.public_labels,
+                        negate_active_takedown_labels: None,
+                        repo_push: Vec::new(),
+                        reset_repo_push_did: None,
+                    })
+                })
+                .await
+        };
+
+        let (r1, r2) = tokio::join!(
+            run_one(s.clone(), did.clone(), ev_json.clone()),
+            run_one(s.clone(), did.clone(), ev_json.clone()),
+        );
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        let conflict_count = usize::from(matches!(r1, Err(ModError::Conflict { .. })))
+            + usize::from(matches!(r2, Err(ModError::Conflict { .. })));
+        assert_eq!(
+            ok_count, 1,
+            "exactly one concurrent first takedown must succeed: r1={r1:?} r2={r2:?}"
+        );
+        assert_eq!(
+            conflict_count, 1,
+            "second concurrent first takedown must conflict: r1={r1:?} r2={r2:?}"
+        );
+
+        let status = s
+            .get_repo_status(&did)
+            .await?
+            .ok_or("missing subject status")?;
+        assert!(status.takendown);
+
+        let (labels, _) = s.query_labels(&[did.clone()], &[], 10, None).await?;
+        let takedown_labels: Vec<_> = labels.iter().filter(|l| l.val == "!takedown").collect();
+        assert_eq!(
+            takedown_labels.len(),
+            1,
+            "must not emit duplicate !takedown label"
+        );
         Ok(())
     }
 }

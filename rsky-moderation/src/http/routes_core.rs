@@ -1,19 +1,20 @@
 pub use crate::host::public_handlers::AppViewProxy;
 use crate::host::public_handlers::{self, QueryLabelsParams};
+use crate::http::auth_extract::Caller;
 use crate::http::typed_router::TypedRouter;
 use crate::http::{ApiError, AppState};
 use crate::sequencer::{encode_stream_error_frame, LabelSequencer};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Extension, RawQuery, State};
+use axum::extract::{RawQuery, State};
 use axum::http::Uri;
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Json;
 use rsky_moderation_core::command::{
-    AuxCommand, CreateReportCmd, EmitEventCmd, GetEventCmd, GetRecordCmd, GetRecordsCmd,
+    AuxCommand, AuxOp, CreateReportCmd, EmitEventCmd, GetEventCmd, GetRecordCmd, GetRecordsCmd,
     GetRepoCmd, GetReposCmd, QueryEventsCmd, QueryStatusesCmd,
 };
-use rsky_moderation_core::{ActionKind, Did, ModError, ModSubject, VerifiedCaller};
+use rsky_moderation_core::{Did, ModError, ModSubject, VerifiedCaller};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
@@ -88,11 +89,11 @@ async fn query_labels(
 
 async fn subscribe_labels(
     ws: WebSocketUpgrade,
-    sequencer: Option<Extension<Arc<LabelSequencer>>>,
+    State(state): State<AppState>,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
     let cursor = QueryParams::parse(raw.as_deref()).int("cursor")?;
-    let Some(Extension(sequencer)) = sequencer else {
+    let Some(sequencer) = state.sequencer.clone() else {
         return Err(ApiError(ModError::Unavailable(
             "label sequencer is not running".to_owned(),
         )));
@@ -226,14 +227,8 @@ const LIST_MEMBERS_SPEC: ParamSpec = ParamSpec {
 
 impl QueryParams {
     pub(crate) fn parse(raw: Option<&str>) -> Self {
-        let pairs = raw
-            .unwrap_or_default()
-            .split('&')
-            .filter(|pair| !pair.is_empty())
-            .map(|pair| {
-                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                (percent_decode(k), percent_decode(v))
-            })
+        let pairs = url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
         Self { pairs }
     }
@@ -317,40 +312,9 @@ fn parse_subject_value(subject: &Value) -> Result<ModSubject, ModError> {
     ))
 }
 
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((h << 4) | l);
-                i += 3;
-                continue;
-            }
-        } else if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 async fn create_report(
     State(state): State<AppState>,
-    Extension(caller): Extension<VerifiedCaller>,
+    Caller(caller): Caller,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let reason_type = body
@@ -380,7 +344,7 @@ async fn create_report(
 
 async fn emit_event(
     State(state): State<AppState>,
-    Extension(caller): Extension<VerifiedCaller>,
+    Caller(caller): Caller,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let raw_subject = body
@@ -420,38 +384,26 @@ async fn emit_event(
 
 async fn query_statuses(
     State(state): State<AppState>,
-    Extension(caller): Extension<VerifiedCaller>,
+    Caller(caller): Caller,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
     let params = QueryParams::parse(raw.as_deref()).to_json(&QUERY_STATUSES_SPEC)?;
     let out = state
         .host
-        .query_statuses(
-            &caller,
-            QueryStatusesCmd {
-                params,
-                include_spaces: false,
-            },
-        )
+        .query_statuses(&caller, QueryStatusesCmd { params })
         .await?;
     Ok(Json(out))
 }
 
 async fn query_events(
     State(state): State<AppState>,
-    Extension(caller): Extension<VerifiedCaller>,
+    Caller(caller): Caller,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
     let params = QueryParams::parse(raw.as_deref()).to_json(&QUERY_EVENTS_SPEC)?;
     let out = state
         .host
-        .query_events(
-            &caller,
-            QueryEventsCmd {
-                params,
-                include_spaces: false,
-            },
-        )
+        .query_events(&caller, QueryEventsCmd { params })
         .await?;
     Ok(Json(out))
 }
@@ -464,7 +416,7 @@ fn required<'a>(q: &'a QueryParams, key: &str) -> Result<&'a str, ModError> {
 
 async fn get_event(
     State(state): State<AppState>,
-    Extension(caller): Extension<VerifiedCaller>,
+    Caller(caller): Caller,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
     let id = QueryParams::parse(raw.as_deref())
@@ -476,7 +428,7 @@ async fn get_event(
 
 async fn get_repo(
     State(state): State<AppState>,
-    Extension(caller): Extension<VerifiedCaller>,
+    Caller(caller): Caller,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
     let q = QueryParams::parse(raw.as_deref());
@@ -489,7 +441,7 @@ async fn get_repo(
 
 async fn get_repos(
     State(state): State<AppState>,
-    Extension(caller): Extension<VerifiedCaller>,
+    Caller(caller): Caller,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
     let raw_dids = QueryParams::parse(raw.as_deref()).all("dids");
@@ -508,7 +460,7 @@ async fn get_repos(
 
 async fn get_record(
     State(state): State<AppState>,
-    Extension(caller): Extension<VerifiedCaller>,
+    Caller(caller): Caller,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
     let q = QueryParams::parse(raw.as_deref());
@@ -526,7 +478,7 @@ async fn get_record(
 
 async fn get_records(
     State(state): State<AppState>,
-    Extension(caller): Extension<VerifiedCaller>,
+    Caller(caller): Caller,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
     let raw_uris = QueryParams::parse(raw.as_deref()).all("uris");
@@ -548,18 +500,18 @@ async fn get_records(
 
 async fn search_repos(
     State(state): State<AppState>,
-    Extension(caller): Extension<VerifiedCaller>,
+    Caller(caller): Caller,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
     let params = QueryParams::parse(raw.as_deref()).to_json(&SEARCH_REPOS_SPEC)?;
-    let cmd = AuxCommand::new(ActionKind::SearchRepos, params)?;
+    let cmd = AuxCommand::new(AuxOp::SearchRepos, params);
     let out = state.host.execute_aux(&caller, cmd).await?;
     Ok(Json(out))
 }
 
 async fn get_config(
     State(state): State<AppState>,
-    Extension(caller): Extension<VerifiedCaller>,
+    Caller(caller): Caller,
 ) -> Result<Json<Value>, ApiError> {
     let out = state.host.get_config(&caller).await?;
     Ok(Json(out))
@@ -567,11 +519,11 @@ async fn get_config(
 
 async fn team_read(
     State(state): State<AppState>,
-    Extension(caller): Extension<VerifiedCaller>,
+    Caller(caller): Caller,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
     let params = QueryParams::parse(raw.as_deref()).to_json(&LIST_MEMBERS_SPEC)?;
-    let cmd = AuxCommand::new(ActionKind::TeamRead, params)?;
+    let cmd = AuxCommand::new(AuxOp::TeamList, params);
     let out = state.host.execute_aux(&caller, cmd).await?;
     Ok(Json(out))
 }
@@ -579,72 +531,57 @@ async fn team_read(
 async fn team_write_op(
     state: AppState,
     caller: VerifiedCaller,
-    op: &'static str,
-    mut payload: Value,
+    op: AuxOp,
+    payload: Value,
 ) -> Result<Json<Value>, ApiError> {
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("_op".to_owned(), Value::String(op.to_owned()));
-    }
-    let cmd = AuxCommand::new(ActionKind::TeamWrite, payload)?;
+    let cmd = AuxCommand::new(op, payload);
     let out = state.host.execute_aux(&caller, cmd).await?;
     Ok(Json(out))
 }
 
 async fn team_add_member(
     State(state): State<AppState>,
-    Extension(caller): Extension<VerifiedCaller>,
+    Caller(caller): Caller,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    team_write_op(state, caller, "add", payload).await
+    team_write_op(state, caller, AuxOp::TeamAdd, payload).await
 }
 
 async fn team_update_member(
     State(state): State<AppState>,
-    Extension(caller): Extension<VerifiedCaller>,
+    Caller(caller): Caller,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    team_write_op(state, caller, "update", payload).await
+    team_write_op(state, caller, AuxOp::TeamUpdate, payload).await
 }
 
 async fn team_delete_member(
     State(state): State<AppState>,
-    Extension(caller): Extension<VerifiedCaller>,
+    Caller(caller): Caller,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    team_write_op(state, caller, "delete", payload).await
+    team_write_op(state, caller, AuxOp::TeamDelete, payload).await
 }
 
 async fn appview_proxy(
     State(state): State<AppState>,
-    Extension(caller): Extension<VerifiedCaller>,
-    proxy: Option<Extension<AppViewProxy>>,
+    Caller(caller): Caller,
     uri: Uri,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
-    let lxm = uri
-        .path()
-        .strip_prefix("/xrpc/")
-        .unwrap_or_default()
-        .to_owned();
-    let params = QueryParams::parse(raw.as_deref()).to_json(&ParamSpec {
-        arrays: &["actors"],
-        ..ParamSpec::default()
-    })?;
-    let cmd = AuxCommand::new(ActionKind::AppViewProxy, params)?;
-    let out = state
-        .host
-        .execute(&caller, cmd, |host, authorized| async move {
-            let _ = authorized;
-            let Some(Extension(proxy)) = proxy else {
-                return Err(ModError::Unavailable(
-                    "appview proxy is not configured".to_owned(),
-                ));
-            };
-            proxy
-                .get(host.tenant(), host.clock(), &lxm, raw.as_deref())
-                .await
-        })
-        .await?;
+    let op = match uri.path().strip_prefix("/xrpc/") {
+        Some("app.bsky.actor.getProfiles") => AuxOp::AppViewGetProfiles,
+        Some("app.bsky.feed.getAuthorFeed") => AuxOp::AppViewGetAuthorFeed,
+        other => {
+            return Err(ApiError(ModError::Forbidden(format!(
+                "{} is not proxied",
+                other.unwrap_or_default()
+            ))));
+        }
+    };
+    let payload = json!({ "rawQuery": raw });
+    let cmd = AuxCommand::new(op, payload);
+    let out = state.host.execute_aux(&caller, cmd).await?;
     Ok(Json(out))
 }
 

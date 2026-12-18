@@ -78,6 +78,7 @@ pub struct OutboxWorkerConfig {
     pub batch_size: i64,
     pub base_backoff_ms: i64,
     pub max_backoff_ms: i64,
+    pub max_attempts: i32,
     pub in_flight_lease_secs: i64,
     pub poll_interval: Duration,
     pub tenant_dids: Option<Vec<String>>,
@@ -89,6 +90,7 @@ impl Default for OutboxWorkerConfig {
             batch_size: 50,
             base_backoff_ms: 1_000,
             max_backoff_ms: 15 * 60 * 1_000,
+            max_attempts: 20,
             in_flight_lease_secs: 300,
             poll_interval: Duration::from_secs(5),
             tenant_dids: None,
@@ -220,11 +222,15 @@ impl SpaceLabelOutboxWorker {
                 self.metrics
                     .session_invalid_total
                     .fetch_add(1, Ordering::Relaxed);
-                (
-                    STATUS_PENDING,
-                    now + self.backoff(item.attempts),
-                    Some(LabelerCallError::SessionInvalid.to_string()),
-                )
+                let msg = LabelerCallError::SessionInvalid.to_string();
+                if item.attempts >= self.config.max_attempts {
+                    self.metrics
+                        .failed_permanent_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    (STATUS_FAILED_PERMANENT, now, Some(msg))
+                } else {
+                    (STATUS_PENDING, now + self.backoff(item.attempts), Some(msg))
+                }
             }
             Settle::Revoked => {
                 self.metrics
@@ -240,7 +246,14 @@ impl SpaceLabelOutboxWorker {
                 self.metrics
                     .transient_retry_total
                     .fetch_add(1, Ordering::Relaxed);
-                (STATUS_PENDING, now + self.backoff(item.attempts), Some(m))
+                if item.attempts >= self.config.max_attempts {
+                    self.metrics
+                        .failed_permanent_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    (STATUS_FAILED_PERMANENT, now, Some(m))
+                } else {
+                    (STATUS_PENDING, now + self.backoff(item.attempts), Some(m))
+                }
             }
             Settle::Permanent(m) => {
                 self.metrics
@@ -316,8 +329,11 @@ impl SpaceLabelOutboxWorker {
         Ok(claimed.len())
     }
 
-    pub async fn run(&self, shutdown: Arc<Notify>) {
+    pub async fn run(&self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         loop {
+            if *shutdown.borrow() {
+                return;
+            }
             let processed = match self.drain_once().await {
                 Ok(n) => n,
                 Err(e) => {
@@ -328,13 +344,20 @@ impl SpaceLabelOutboxWorker {
                     0
                 }
             };
+            if *shutdown.borrow() {
+                return;
+            }
             let wait = if processed > 0 {
                 Duration::ZERO
             } else {
                 self.config.poll_interval
             };
             tokio::select! {
-                () = shutdown.notified() => return,
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        return;
+                    }
+                }
                 () = self.wakeup.notified() => {}
                 () = tokio::time::sleep(wait) => {}
             }

@@ -7,8 +7,11 @@ pub trait ModCommand: Sized + Send + 'static {
     type Output: Send + 'static;
 
     fn action_kind(&self) -> ActionKind;
-    fn target_subject(&self) -> Option<&ModSubject>;
+    fn target_subjects(&self) -> &[ModSubject];
     fn touches_spaces(&self) -> bool;
+    fn event_type(&self) -> Option<&str> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,8 +41,8 @@ impl ModCommand for CreateReportCmd {
         ActionKind::CreateReport
     }
 
-    fn target_subject(&self) -> Option<&ModSubject> {
-        Some(&self.subject)
+    fn target_subjects(&self) -> &[ModSubject] {
+        std::slice::from_ref(&self.subject)
     }
 
     fn touches_spaces(&self) -> bool {
@@ -63,19 +66,22 @@ impl ModCommand for EmitEventCmd {
         ActionKind::EmitEvent
     }
 
-    fn target_subject(&self) -> Option<&ModSubject> {
-        Some(&self.subject)
+    fn target_subjects(&self) -> &[ModSubject] {
+        std::slice::from_ref(&self.subject)
     }
 
     fn touches_spaces(&self) -> bool {
         self.subject.is_space()
+    }
+
+    fn event_type(&self) -> Option<&str> {
+        self.event.get("$type").and_then(Value::as_str)
     }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct QueryStatusesCmd {
     pub params: Value,
-    pub include_spaces: bool,
 }
 
 impl ModCommand for QueryStatusesCmd {
@@ -85,19 +91,18 @@ impl ModCommand for QueryStatusesCmd {
         ActionKind::QueryStatuses
     }
 
-    fn target_subject(&self) -> Option<&ModSubject> {
-        None
+    fn target_subjects(&self) -> &[ModSubject] {
+        &[]
     }
 
     fn touches_spaces(&self) -> bool {
-        self.include_spaces
+        false
     }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct QueryEventsCmd {
     pub params: Value,
-    pub include_spaces: bool,
 }
 
 impl ModCommand for QueryEventsCmd {
@@ -107,12 +112,12 @@ impl ModCommand for QueryEventsCmd {
         ActionKind::QueryEvents
     }
 
-    fn target_subject(&self) -> Option<&ModSubject> {
-        None
+    fn target_subjects(&self) -> &[ModSubject] {
+        &[]
     }
 
     fn touches_spaces(&self) -> bool {
-        self.include_spaces
+        false
     }
 }
 
@@ -128,8 +133,8 @@ impl ModCommand for GetEventCmd {
         ActionKind::GetEvent
     }
 
-    fn target_subject(&self) -> Option<&ModSubject> {
-        None
+    fn target_subjects(&self) -> &[ModSubject] {
+        &[]
     }
 
     fn touches_spaces(&self) -> bool {
@@ -149,8 +154,8 @@ impl ModCommand for GetRepoCmd {
         ActionKind::GetRepo
     }
 
-    fn target_subject(&self) -> Option<&ModSubject> {
-        None
+    fn target_subjects(&self) -> &[ModSubject] {
+        &[]
     }
 
     fn touches_spaces(&self) -> bool {
@@ -170,8 +175,8 @@ impl ModCommand for GetReposCmd {
         ActionKind::GetRepo
     }
 
-    fn target_subject(&self) -> Option<&ModSubject> {
-        None
+    fn target_subjects(&self) -> &[ModSubject] {
+        &[]
     }
 
     fn touches_spaces(&self) -> bool {
@@ -191,8 +196,8 @@ impl ModCommand for GetRecordCmd {
         ActionKind::GetRecord
     }
 
-    fn target_subject(&self) -> Option<&ModSubject> {
-        Some(&self.subject)
+    fn target_subjects(&self) -> &[ModSubject] {
+        std::slice::from_ref(&self.subject)
     }
 
     fn touches_spaces(&self) -> bool {
@@ -212,8 +217,8 @@ impl ModCommand for GetRecordsCmd {
         ActionKind::GetRecord
     }
 
-    fn target_subject(&self) -> Option<&ModSubject> {
-        self.subjects.first()
+    fn target_subjects(&self) -> &[ModSubject] {
+        &self.subjects
     }
 
     fn touches_spaces(&self) -> bool {
@@ -231,8 +236,8 @@ impl ModCommand for GetConfigCmd {
         ActionKind::GetConfig
     }
 
-    fn target_subject(&self) -> Option<&ModSubject> {
-        None
+    fn target_subjects(&self) -> &[ModSubject] {
+        &[]
     }
 
     fn touches_spaces(&self) -> bool {
@@ -240,33 +245,99 @@ impl ModCommand for GetConfigCmd {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuxOp {
+    SearchRepos,
+    TeamList,
+    TeamAdd,
+    TeamUpdate,
+    TeamDelete,
+    AppViewGetProfiles,
+    AppViewGetAuthorFeed,
+    SafelinkQueryEvents,
+    SafelinkQueryRules,
+    SafelinkAddRule,
+    SafelinkUpdateRule,
+    SafelinkRemoveRule,
+    InboxListNotifications,
+    InboxGetUnreadCount,
+    InboxMarkNotificationsSeen,
+    CommunicationListTemplates,
+    CommunicationCreateTemplate,
+    CommunicationUpdateTemplate,
+    CommunicationDeleteTemplate,
+    VerificationList,
+    VerificationGrant,
+    VerificationRevoke,
+    SettingListOptions,
+    SetQuerySets,
+}
+
+impl AuxOp {
+    pub const ALL: &'static [Self] = &[
+        Self::SearchRepos,
+        Self::TeamList,
+        Self::TeamAdd,
+        Self::TeamUpdate,
+        Self::TeamDelete,
+        Self::AppViewGetProfiles,
+        Self::AppViewGetAuthorFeed,
+        Self::SafelinkQueryEvents,
+        Self::SafelinkQueryRules,
+        Self::SafelinkAddRule,
+        Self::SafelinkUpdateRule,
+        Self::SafelinkRemoveRule,
+        Self::InboxListNotifications,
+        Self::InboxGetUnreadCount,
+        Self::InboxMarkNotificationsSeen,
+        Self::CommunicationListTemplates,
+        Self::CommunicationCreateTemplate,
+        Self::CommunicationUpdateTemplate,
+        Self::CommunicationDeleteTemplate,
+        Self::VerificationList,
+        Self::VerificationGrant,
+        Self::VerificationRevoke,
+        Self::SettingListOptions,
+        Self::SetQuerySets,
+    ];
+
+    pub const fn action_kind(self) -> ActionKind {
+        match self {
+            Self::SearchRepos => ActionKind::SearchRepos,
+            Self::TeamList => ActionKind::TeamRead,
+            Self::TeamAdd | Self::TeamUpdate | Self::TeamDelete => ActionKind::TeamWrite,
+            Self::AppViewGetProfiles | Self::AppViewGetAuthorFeed => ActionKind::AppViewProxy,
+            Self::SafelinkQueryEvents | Self::SafelinkQueryRules => ActionKind::SafelinkRead,
+            Self::SafelinkAddRule | Self::SafelinkUpdateRule | Self::SafelinkRemoveRule => {
+                ActionKind::SafelinkWrite
+            }
+            Self::InboxListNotifications | Self::InboxGetUnreadCount => ActionKind::InboxRead,
+            Self::InboxMarkNotificationsSeen => ActionKind::InboxWrite,
+            Self::CommunicationListTemplates => ActionKind::CommunicationRead,
+            Self::CommunicationCreateTemplate
+            | Self::CommunicationUpdateTemplate
+            | Self::CommunicationDeleteTemplate => ActionKind::CommunicationWrite,
+            Self::VerificationList => ActionKind::VerificationRead,
+            Self::VerificationGrant | Self::VerificationRevoke => ActionKind::VerificationWrite,
+            Self::SettingListOptions => ActionKind::SettingRead,
+            Self::SetQuerySets => ActionKind::SetRead,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AuxCommand {
-    action: ActionKind,
-    payload: Value,
+    pub op: AuxOp,
+    pub payload: Value,
 }
 
 impl AuxCommand {
-    pub fn new(action: ActionKind, payload: Value) -> Result<Self, crate::error::ModError> {
-        match action {
-            ActionKind::SearchRepos
-            | ActionKind::TeamRead
-            | ActionKind::TeamWrite
-            | ActionKind::AppViewProxy
-            | ActionKind::SafelinkRead
-            | ActionKind::SafelinkWrite
-            | ActionKind::InboxRead
-            | ActionKind::InboxWrite
-            | ActionKind::CommunicationRead
-            | ActionKind::CommunicationWrite
-            | ActionKind::VerificationRead
-            | ActionKind::VerificationWrite
-            | ActionKind::SettingRead
-            | ActionKind::SetRead => Ok(Self { action, payload }),
-            _ => Err(crate::error::ModError::InvalidRequest(
-                "subject-scoped action must use a typed ModCommand, not AuxCommand".to_owned(),
-            )),
-        }
+    pub fn new(op: AuxOp, payload: Value) -> Self {
+        Self { op, payload }
+    }
+
+    pub fn op(&self) -> AuxOp {
+        self.op
     }
 
     pub fn payload(&self) -> &Value {
@@ -278,14 +349,29 @@ impl ModCommand for AuxCommand {
     type Output = Value;
 
     fn action_kind(&self) -> ActionKind {
-        self.action
+        self.op.action_kind()
     }
 
-    fn target_subject(&self) -> Option<&ModSubject> {
-        None
+    fn target_subjects(&self) -> &[ModSubject] {
+        &[]
     }
 
     fn touches_spaces(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aux_op_always_derives_matching_action_kind() {
+        for &op in AuxOp::ALL {
+            let cmd = AuxCommand::new(op, Value::Null);
+            assert_eq!(cmd.action_kind(), op.action_kind());
+            assert!(!cmd.touches_spaces());
+            assert!(cmd.target_subjects().is_empty());
+        }
     }
 }

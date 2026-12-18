@@ -32,6 +32,35 @@ pub const SUBJECT_TYPE_RECORD: &str = "record";
 pub const SUBJECT_TYPE_MEMBER: &str = "member";
 pub const SUBJECT_TYPE_SPACE: &str = "space";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpaceSubjectType {
+    Record,
+    Member,
+    Space,
+}
+
+impl SpaceSubjectType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Record => SUBJECT_TYPE_RECORD,
+            Self::Member => SUBJECT_TYPE_MEMBER,
+            Self::Space => SUBJECT_TYPE_SPACE,
+        }
+    }
+
+    pub fn try_from_str(raw: &str) -> Result<Self, ModError> {
+        match raw {
+            SUBJECT_TYPE_RECORD => Ok(Self::Record),
+            SUBJECT_TYPE_MEMBER => Ok(Self::Member),
+            SUBJECT_TYPE_SPACE => Ok(Self::Space),
+            other => Err(ModError::Internal(format!(
+                "unknown space subject_type: {other}"
+            ))),
+        }
+    }
+}
+
 const MAX_LABEL_VAL_LEN: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,14 +371,6 @@ fn label_outbox_item(
     }
 }
 
-fn to_value<T: Serialize>(v: &T) -> Result<Value, ModError> {
-    serde_json::to_value(v).map_err(|e| ModError::Internal(format!("plan encode failed: {e}")))
-}
-
-pub fn decode_plan_part<T: for<'de> Deserialize<'de>>(v: &Value) -> Result<T, ModError> {
-    T::deserialize(v).map_err(|e| ModError::Internal(format!("plan decode failed: {e}")))
-}
-
 pub fn compute_space_transition(
     current: Option<&SpaceStatusRecord>,
     tenant_did: &str,
@@ -562,11 +583,11 @@ pub fn compute_space_transition(
     };
 
     Ok(SpaceWritePlan {
-        event: Some(to_value(&event_plan)?),
-        next_status: Some(to_value(&status)?),
-        report: report.as_ref().map(to_value).transpose()?,
+        event: Some(event_plan),
+        next_status: Some(status),
+        report,
         outbox_items,
-        ban_op: ban_op.as_ref().map(to_value).transpose()?,
+        ban_op,
     })
 }
 
@@ -576,10 +597,7 @@ pub fn attach_report_snapshot(plan: &mut SpaceWritePlan, snapshot: Value) -> Res
             "plan has no report to attach a snapshot to".to_owned(),
         ));
     };
-    let obj = report
-        .as_object_mut()
-        .ok_or_else(|| ModError::Internal("report plan is not an object".to_owned()))?;
-    obj.insert("snapshot_json".to_owned(), snapshot);
+    report.snapshot_json = Some(snapshot);
     Ok(())
 }
 
@@ -677,7 +695,7 @@ mod tests {
     }
 
     fn status_of(plan: &SpaceWritePlan) -> SpaceStatusRecord {
-        decode_plan_part(plan.next_status.as_ref().expect("status")).expect("decode")
+        plan.next_status.clone().expect("status")
     }
 
     #[test]
@@ -756,7 +774,7 @@ mod tests {
         assert_eq!(p.outbox_items.len(), 1);
         assert_eq!(p.outbox_items[0].val, TAKEDOWN_LABEL_VAL);
         assert_eq!(p.outbox_items[0].op, OUTBOX_OP_CREATE);
-        let ban: SpaceBanOp = decode_plan_part(p.ban_op.as_ref().expect("ban")).expect("ban");
+        let ban = p.ban_op.clone().expect("ban");
         assert!(matches!(ban, SpaceBanOp::Ban { .. }));
 
         let r = compute_space_transition(
@@ -771,7 +789,7 @@ mod tests {
         assert!(!status_of(&r).takendown);
         assert_eq!(r.outbox_items[0].op, OUTBOX_OP_DELETE);
         assert_eq!(r.outbox_items[0].rkey, p.outbox_items[0].rkey);
-        let unban: SpaceBanOp = decode_plan_part(r.ban_op.as_ref().expect("ban")).expect("ban");
+        let unban = r.ban_op.clone().expect("ban");
         assert!(matches!(unban, SpaceBanOp::Unban { .. }));
     }
 

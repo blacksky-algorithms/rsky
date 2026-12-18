@@ -19,6 +19,7 @@ use std::sync::Arc;
 pub struct AppState {
     pub host: Arc<OzoneHost>,
     pub key_resolver: Arc<dyn SigningKeyResolver>,
+    pub sequencer: Option<Arc<crate::sequencer::LabelSequencer>>,
 }
 
 pub struct ApiError(pub ModError);
@@ -45,19 +46,16 @@ impl IntoResponse for ApiError {
 }
 
 pub fn build_router(state: AppState) -> Result<axum::Router, ModError> {
-    build_router_with_sequencer(state, None)
-}
-
-pub fn build_router_with_sequencer(
-    state: AppState,
-    sequencer: Option<Arc<crate::sequencer::LabelSequencer>>,
-) -> Result<axum::Router, ModError> {
     let mut router = typed_router::TypedRouter::new(state);
     router = routes_core::register_core_routes(router)?;
     router = routes_aux::register_aux_routes(router)?;
-    let mut axum_router = router.into_axum_router();
-    if let Some(seq) = sequencer {
-        axum_router = axum_router.layer(axum::Extension(seq));
-    }
-    Ok(axum_router)
+    Ok(router.into_axum_router())
+}
+
+pub fn build_router_with_sequencer(
+    mut state: AppState,
+    sequencer: Option<Arc<crate::sequencer::LabelSequencer>>,
+) -> Result<axum::Router, ModError> {
+    state.sequencer = sequencer;
+    build_router(state)
 }

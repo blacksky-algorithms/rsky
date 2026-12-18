@@ -1,10 +1,33 @@
-use crate::http::AppState;
+use crate::http::{ApiError, AppState};
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
 use axum::http::HeaderMap;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use rsky_moderation_core::{DelegatedServiceKind, Did, ModError, Nsid, VerifiedCaller};
 use rsky_oauth::service_jwt::verify_service_jwt_with_audiences;
 use subtle::ConstantTimeEq;
+
+/// Typed extractor for the caller injected by `TypedRouter` auth middleware.
+#[derive(Debug, Clone)]
+pub struct Caller(pub VerifiedCaller);
+
+impl<S: Send + Sync> FromRequestParts<S> for Caller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<VerifiedCaller>()
+            .cloned()
+            .map(Self)
+            .ok_or_else(|| {
+                ApiError(ModError::AuthRequired(
+                    "missing authenticated caller".to_owned(),
+                ))
+            })
+    }
+}
 
 pub const HEADER_MOD_SERVICE_TOKEN: &str = "x-mod-service-token";
 pub const HEADER_MODERATOR_DID: &str = "x-moderator-did";

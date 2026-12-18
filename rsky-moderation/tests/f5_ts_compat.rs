@@ -21,7 +21,6 @@ use rsky_moderation::host::OzoneHost;
 use rsky_moderation::http::{build_router, AppState};
 use rsky_moderation::store::ozone_pg::events::MemberRole;
 use rsky_moderation::store::ozone_pg::{LabelSigner, OzonePgStore};
-use rsky_moderation::store::space_pg::PgSpaceModStore;
 use rsky_moderation::store::ModerationStorage;
 use rsky_moderation_core::Did;
 use rsky_oauth::service_jwt::{
@@ -117,7 +116,6 @@ async fn build_rsky_app(
         signing_key_hex: SIGNING_KEY_HEX.to_owned(),
         signing_key_id,
     }));
-    let spaces = Arc::new(PgSpaceModStore::new(pool.clone()));
     let tenant = TenantConfig {
         labeler_did: Did::parse(LABELER_DID).expect("did"),
         public_url: "http://localhost:3000".to_owned(),
@@ -144,12 +142,12 @@ async fn build_rsky_app(
         clock,
         ModerationStorage::Postgres {
             ozone: ozone.clone(),
-            spaces,
         },
     ));
     let app = build_router(AppState {
         host,
         key_resolver: Arc::new(StaticResolver(test_did_key())),
+        sequencer: None,
     })
     .expect("router");
     (app, ozone, pool)

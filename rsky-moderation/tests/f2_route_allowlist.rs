@@ -54,6 +54,7 @@ fn test_state() -> AppState {
     AppState {
         host,
         key_resolver: Arc::new(DummyResolver),
+        sequencer: None,
     }
 }
 

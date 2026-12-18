@@ -1,5 +1,5 @@
 use crate::authz::ModerationAuthorizer;
-use crate::config::TenantConfig;
+use crate::config::TenantView;
 #[cfg(feature = "postgres")]
 use crate::store::ozone_pg::OzonePgStore;
 use async_trait::async_trait;
@@ -84,6 +84,7 @@ fn required_access(action: ActionKind) -> Access {
         | ActionKind::SafelinkWrite => Access::Moderator,
         ActionKind::VerificationWrite => Access::Verifier,
         ActionKind::EmitEvent
+        | ActionKind::InboxReadOther
         | ActionKind::QueryStatuses
         | ActionKind::QueryEvents
         | ActionKind::GetEvent
@@ -125,9 +126,7 @@ fn check_access(access: Access, member: Option<&MemberRecord>) -> Result<RoleFla
 
 fn is_feed_generator(subject: Option<&ModSubject>) -> bool {
     match subject {
-        Some(ModSubject::PublicRecord { uri, .. }) => uri
-            .parts()
-            .is_ok_and(|(_, collection, _)| collection == FEED_GENERATOR_COLLECTION),
+        Some(ModSubject::PublicRecord { uri, .. }) => uri.parts().1 == FEED_GENERATOR_COLLECTION,
         _ => false,
     }
 }
@@ -277,12 +276,18 @@ impl ModerationAuthorizer for OzoneMemberAuthorizer {
     async fn authorize_command(
         &self,
         caller: &VerifiedCaller,
-        _tenant: &TenantConfig,
+        _tenant: &TenantView,
         action: ActionKind,
         subject: Option<&ModSubject>,
+        event_type: Option<&str>,
     ) -> Result<AuthzDecision, ModError> {
         if subject.is_some_and(ModSubject::is_space) {
             return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
+        }
+        if action == ActionKind::EmitEvent {
+            if let Some(ev) = event_type {
+                return self.authorize_emit_event(caller, ev, subject).await;
+            }
         }
         if matches!(caller, VerifiedCaller::LegacyBasicAdmin) {
             return Ok(AuthzDecision::Allow(GrantSpec::default()));
@@ -295,23 +300,10 @@ impl ModerationAuthorizer for OzoneMemberAuthorizer {
         )
     }
 
-    async fn authorize_emit_event_detail(
-        &self,
-        caller: &VerifiedCaller,
-        _tenant: &TenantConfig,
-        event_type: &str,
-        subject: Option<&ModSubject>,
-    ) -> Result<AuthzDecision, ModError> {
-        if subject.is_some_and(ModSubject::is_space) {
-            return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
-        }
-        self.authorize_emit_event(caller, event_type, subject).await
-    }
-
     async fn read_scope(
         &self,
         caller: &VerifiedCaller,
-        _tenant: &TenantConfig,
+        _tenant: &TenantView,
         action: ActionKind,
     ) -> Result<ReadDecision, ModError> {
         let can_read_public = self
@@ -328,6 +320,7 @@ impl ModerationAuthorizer for OzoneMemberAuthorizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::TenantConfig;
     type TestResult = Result<(), Box<dyn std::error::Error>>;
     use crate::config::{DaemonConfig, PeerModPolicy, ServiceTokens};
     use rsky_moderation_core::{AtUri, Nsid};
@@ -418,7 +411,10 @@ mod tests {
             (ADMIN, ActionKind::VerificationWrite, true),
         ];
         for (who, action, expect) in cases {
-            let d = a.authorize_command(&svc(who)?, &t, *action, None).await?;
+            let tv = t.view();
+            let d = a
+                .authorize_command(&svc(who)?, &tv, *action, None, None)
+                .await?;
             assert_eq!(allowed(d.clone()), *expect, "{who} {action:?} -> {d:?}");
             if !expect {
                 assert!(matches!(
@@ -426,7 +422,7 @@ mod tests {
                     AuthzDecision::Deny(DenyReason::InsufficientRole(_))
                 ));
             }
-            let r = a.read_scope(&svc(who)?, &t, *action).await?;
+            let r = a.read_scope(&svc(who)?, &tv, *action).await?;
             assert_eq!(r.can_read_public, *expect);
             assert_eq!(r.space_access, SpaceReadFilter::None);
         }
@@ -437,8 +433,9 @@ mod tests {
     async fn grant_carries_actor_and_label_restriction() -> TestResult {
         let a = authz()?;
         let t = tenant()?;
+        let tv = t.view();
         match a
-            .authorize_command(&svc(TRIAGE)?, &t, ActionKind::EmitEvent, None)
+            .authorize_command(&svc(TRIAGE)?, &tv, ActionKind::EmitEvent, None, None)
             .await?
         {
             AuthzDecision::Allow(g) => {
@@ -448,7 +445,7 @@ mod tests {
             other => return Err(format!("{other:?}").into()),
         }
         match a
-            .authorize_command(&svc(MODERATOR)?, &t, ActionKind::EmitEvent, None)
+            .authorize_command(&svc(MODERATOR)?, &tv, ActionKind::EmitEvent, None, None)
             .await?
         {
             AuthzDecision::Allow(g) => assert_eq!(g.allowed_label_vals, None),
@@ -539,23 +536,31 @@ mod tests {
     async fn non_member_callers() -> TestResult {
         let a = OzoneMemberAuthorizer::new();
         let t = tenant()?;
+        let tv = t.view();
         assert_eq!(
             a.authorize_command(
                 &VerifiedCaller::LegacyBasicAdmin,
-                &t,
+                &tv,
                 ActionKind::TeamWrite,
+                None,
                 None
             )
             .await?,
             AuthzDecision::Allow(GrantSpec::default())
         );
         assert_eq!(
-            a.authorize_command(&VerifiedCaller::Public, &t, ActionKind::QueryEvents, None)
-                .await?,
+            a.authorize_command(
+                &VerifiedCaller::Public,
+                &tv,
+                ActionKind::QueryEvents,
+                None,
+                None
+            )
+            .await?,
             AuthzDecision::Deny(DenyReason::Unauthenticated)
         );
         assert!(!allowed(
-            a.authorize_command(&svc(ADMIN)?, &t, ActionKind::QueryEvents, None)
+            a.authorize_command(&svc(ADMIN)?, &tv, ActionKind::QueryEvents, None, None)
                 .await?
         ));
         let delegated = VerifiedCaller::DelegatedService {
@@ -563,14 +568,14 @@ mod tests {
             acting_did: did(ADMIN)?,
         };
         assert!(
-            !a.read_scope(&delegated, &t, ActionKind::QueryEvents)
+            !a.read_scope(&delegated, &tv, ActionKind::QueryEvents)
                 .await?
                 .can_read_public
         );
         assert!(
             a.read_scope(
                 &VerifiedCaller::LegacyBasicAdmin,
-                &t,
+                &tv,
                 ActionKind::QueryEvents
             )
             .await?

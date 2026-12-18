@@ -1,9 +1,10 @@
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Timeouts};
 use rsky_moderation_core::ModError;
 use rustls::RootCertStore;
 use std::io::BufReader;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::NoTls;
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -104,16 +105,29 @@ pub fn build_rustls_connector(ca_cert_pem: Option<&str>) -> Result<MakeRustlsCon
     Ok(MakeRustlsConnect::new(tls_config))
 }
 
+pub const DEFAULT_PG_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub fn default_pool_timeouts() -> Timeouts {
+    Timeouts {
+        wait: Some(DEFAULT_PG_POOL_WAIT_TIMEOUT),
+        create: Some(Duration::from_secs(10)),
+        recycle: Some(Duration::from_secs(5)),
+    }
+}
+
 pub fn create_pg_pool(url: &str, tls_mode: &PgTlsMode) -> Result<Pool, ModError> {
     let pg_cfg = parse_pg_config(url, tls_mode)?;
     let mgr_cfg = ManagerConfig {
         recycling_method: RecyclingMethod::Fast,
     };
+    let timeouts = default_pool_timeouts();
     match tls_mode {
         PgTlsMode::Disable => {
             let mgr = Manager::from_config(pg_cfg, NoTls, mgr_cfg);
             Pool::builder(mgr)
                 .max_size(16)
+                .timeouts(timeouts)
+                .runtime(deadpool_postgres::Runtime::Tokio1)
                 .build()
                 .map_err(|e| ModError::Unavailable(format!("postgres pool init failed: {e}")))
         }
@@ -122,6 +136,8 @@ pub fn create_pg_pool(url: &str, tls_mode: &PgTlsMode) -> Result<Pool, ModError>
             let mgr = Manager::from_config(pg_cfg, connector, mgr_cfg);
             Pool::builder(mgr)
                 .max_size(16)
+                .timeouts(timeouts)
+                .runtime(deadpool_postgres::Runtime::Tokio1)
                 .build()
                 .map_err(|e| ModError::Unavailable(format!("postgres TLS pool init failed: {e}")))
         }
@@ -171,5 +187,9 @@ mod tests {
         .expect("parse disable");
         assert_eq!(cfg_dis.get_ssl_mode(), SslMode::Disable);
         assert!(build_rustls_connector(None).is_ok());
+        assert!(default_pool_timeouts().wait.is_some());
+        let pool =
+            create_pg_pool("postgres://u:p@localhost:5432/db", &PgTlsMode::Disable).expect("pool");
+        assert!(pool.timeouts().wait.is_some());
     }
 }

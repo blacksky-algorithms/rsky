@@ -6,11 +6,15 @@ use crate::authz::{mint_authorized, mint_read_scope, Authorized, ModerationAutho
 use crate::clock::Clock;
 use crate::config::TenantConfig;
 use crate::store::ModerationStorage;
+use rsky_moderation_core::command::{AuxCommand, AuxOp, EmitEventCmd};
 use rsky_moderation_core::{
-    ActionKind, AuthzDecision, ModCommand, ModError, SpaceReadFilter, VerifiedCaller,
+    ActionKind, AuthzDecision, GrantSpec, ModCommand, ModError, SpaceReadFilter, VerifiedCaller,
 };
 use std::future::Future;
 use std::sync::Arc;
+
+#[cfg(feature = "http")]
+pub use public_handlers::AppViewProxy;
 
 pub struct OzoneHost {
     tenant: TenantConfig,
@@ -19,6 +23,8 @@ pub struct OzoneHost {
     storage: ModerationStorage,
     space_report_gate: Option<Arc<crate::space_remote::SpaceReportGate>>,
     email_sender: Option<Arc<dyn crate::daemons::EmailSender>>,
+    #[cfg(feature = "http")]
+    appview_proxy: Option<AppViewProxy>,
 }
 
 impl OzoneHost {
@@ -35,6 +41,8 @@ impl OzoneHost {
             storage,
             space_report_gate: None,
             email_sender: None,
+            #[cfg(feature = "http")]
+            appview_proxy: None,
         }
     }
 
@@ -51,12 +59,30 @@ impl OzoneHost {
         self
     }
 
+    #[cfg(feature = "http")]
+    pub fn with_appview_proxy(mut self, proxy: AppViewProxy) -> Self {
+        self.appview_proxy = Some(proxy);
+        self
+    }
+
+    #[cfg(feature = "postgres")]
+    pub fn with_spaces_runtime(mut self, runtime: &crate::space_remote::SpacesRuntime) -> Self {
+        self.authorizer = Arc::clone(&runtime.authorizer) as Arc<dyn ModerationAuthorizer>;
+        self.space_report_gate = Some(Arc::clone(&runtime.report_gate));
+        self
+    }
+
     pub(crate) fn space_report_gate(&self) -> Option<&crate::space_remote::SpaceReportGate> {
         self.space_report_gate.as_deref()
     }
 
     pub(crate) fn email_sender(&self) -> Option<&dyn crate::daemons::EmailSender> {
         self.email_sender.as_deref()
+    }
+
+    #[cfg(feature = "http")]
+    pub fn appview_proxy(&self) -> Option<&AppViewProxy> {
+        self.appview_proxy.as_ref()
     }
 
     pub fn tenant(&self) -> &TenantConfig {
@@ -89,23 +115,52 @@ impl OzoneHost {
             ));
         }
 
-        let decision = self
-            .authorizer
-            .authorize_command(
-                caller,
-                &self.tenant,
-                cmd.action_kind(),
-                cmd.target_subject(),
-            )
-            .await?;
-
-        match decision {
-            AuthzDecision::Allow(grant) => {
-                let authorized = mint_authorized(cmd, grant);
-                handler(self, authorized).await
+        let tenant_view = self.tenant.view();
+        let subjects = cmd.target_subjects();
+        let grant = if subjects.is_empty() {
+            match self
+                .authorizer
+                .authorize_command(
+                    caller,
+                    &tenant_view,
+                    cmd.action_kind(),
+                    None,
+                    cmd.event_type(),
+                )
+                .await?
+            {
+                AuthzDecision::Allow(g) => g,
+                AuthzDecision::Deny(reason) => return Err(ModError::Forbidden(reason.message())),
             }
-            AuthzDecision::Deny(reason) => Err(ModError::Forbidden(reason.message())),
-        }
+        } else {
+            let mut merged_grant: Option<GrantSpec> = None;
+            for subject in subjects {
+                match self
+                    .authorizer
+                    .authorize_command(
+                        caller,
+                        &tenant_view,
+                        cmd.action_kind(),
+                        Some(subject),
+                        cmd.event_type(),
+                    )
+                    .await?
+                {
+                    AuthzDecision::Allow(g) => {
+                        if merged_grant.is_none() {
+                            merged_grant = Some(g);
+                        }
+                    }
+                    AuthzDecision::Deny(reason) => {
+                        return Err(ModError::Forbidden(reason.message()));
+                    }
+                }
+            }
+            merged_grant.unwrap_or_default()
+        };
+
+        let authorized = mint_authorized(cmd, grant);
+        handler(self, authorized).await
     }
 
     pub async fn authorize_read(
@@ -113,9 +168,10 @@ impl OzoneHost {
         caller: &VerifiedCaller,
         action: ActionKind,
     ) -> Result<ReadScope, ModError> {
+        let tenant_view = self.tenant.view();
         let decision = self
             .authorizer
-            .read_scope(caller, &self.tenant, action)
+            .read_scope(caller, &tenant_view, action)
             .await?;
 
         // Hardcoded non-overridable guard: LegacyBasicAdmin never receives space read access.
@@ -157,14 +213,8 @@ impl OzoneHost {
     pub async fn emit_event(
         &self,
         caller: &VerifiedCaller,
-        mut cmd: rsky_moderation_core::command::EmitEventCmd,
+        mut cmd: EmitEventCmd,
     ) -> Result<serde_json::Value, ModError> {
-        // Hardcoded non-overridable guard: LegacyBasicAdmin can NEVER touch spaces.
-        if matches!(caller, VerifiedCaller::LegacyBasicAdmin) && cmd.touches_spaces() {
-            return Err(ModError::Forbidden(
-                "basic admin cannot access spaces".to_owned(),
-            ));
-        }
         // Bind created_by to the authenticated actor for non-LegacyBasicAdmin callers.
         match caller {
             VerifiedCaller::ServiceAuth { did, .. } => {
@@ -175,21 +225,29 @@ impl OzoneHost {
             }
             VerifiedCaller::LegacyBasicAdmin | VerifiedCaller::Public => {}
         }
-        let event_type = cmd
-            .event
-            .get("$type")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let decision = self
-            .authorizer
-            .authorize_emit_event_detail(caller, &self.tenant, event_type, cmd.target_subject())
-            .await?;
-        let grant = match decision {
-            AuthzDecision::Allow(g) => g,
-            AuthzDecision::Deny(reason) => return Err(ModError::Forbidden(reason.message())),
-        };
         let touches_spaces = cmd.touches_spaces();
-        let authorized = mint_authorized(cmd, grant);
+        if touches_spaces {
+            self.execute(caller, cmd, space_handlers::do_space_emit_event)
+                .await
+        } else {
+            self.execute(caller, cmd, public_handlers::do_emit_event)
+                .await
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) async fn execute_system_emit_event(
+        &self,
+        cmd: EmitEventCmd,
+    ) -> Result<serde_json::Value, ModError> {
+        let touches_spaces = cmd.touches_spaces();
+        let authorized = mint_authorized(
+            cmd,
+            GrantSpec {
+                actor_did: Some(self.tenant.labeler_did.clone()),
+                allowed_label_vals: None,
+            },
+        );
         if touches_spaces {
             space_handlers::do_space_emit_event(self, authorized).await
         } else {
@@ -283,8 +341,48 @@ impl OzoneHost {
     pub async fn execute_aux(
         &self,
         caller: &VerifiedCaller,
-        cmd: rsky_moderation_core::command::AuxCommand,
+        cmd: AuxCommand,
     ) -> Result<serde_json::Value, ModError> {
+        // Cross-actor inbox reads are authorized through ModerationAuthorizer (ActionKind::InboxReadOther)
+        // so external authorizers stay authoritative.
+        if matches!(
+            cmd.op(),
+            AuxOp::InboxGetUnreadCount | AuxOp::InboxListNotifications
+        ) {
+            if let Some(requested_did) = cmd
+                .payload()
+                .get("did")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let caller_did = match caller {
+                    VerifiedCaller::ServiceAuth { did, .. } => Some(did.as_str()),
+                    VerifiedCaller::DelegatedService { acting_did, .. } => {
+                        Some(acting_did.as_str())
+                    }
+                    VerifiedCaller::LegacyBasicAdmin | VerifiedCaller::Public => None,
+                };
+                if caller_did.is_some_and(|actor| actor != requested_did) {
+                    let tenant_view = self.tenant.view();
+                    match self
+                        .authorizer
+                        .authorize_command(
+                            caller,
+                            &tenant_view,
+                            ActionKind::InboxReadOther,
+                            None,
+                            None,
+                        )
+                        .await?
+                    {
+                        AuthzDecision::Allow(_) => {}
+                        AuthzDecision::Deny(reason) => {
+                            return Err(ModError::Forbidden(reason.message()));
+                        }
+                    }
+                }
+            }
+        }
         self.execute(caller, cmd, aux_handlers::do_aux_command)
             .await
     }

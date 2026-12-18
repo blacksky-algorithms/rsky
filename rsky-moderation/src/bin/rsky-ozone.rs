@@ -1,22 +1,17 @@
-use rsky_common::sign::{public_key_from_secret, secret_key_from_hex};
-use rsky_crypto::constants::SECP256K1_JWT_ALG;
-use rsky_crypto::did::format_did_key;
 use rsky_identity::safe_fetch::{NetworkPolicy, SafeClient};
 use rsky_moderation::authz::ozone_member::OzoneMemberAuthorizer;
 use rsky_moderation::clock::{Clock, SystemClock};
 use rsky_moderation::config::{RuntimeConfig, TenantConfig};
 use rsky_moderation::daemons::{
     spawn_daemons, DaemonRunner, EmailSender, PdsEmailSender, PdsPushClient, SafePdsPushClient,
-    XrpcServiceTarget,
 };
-use rsky_moderation::host::OzoneHost;
-use rsky_moderation::http::{build_router_with_sequencer, AppState, IdResolverSigningKeyResolver};
+use rsky_moderation::host::{AppViewProxy, OzoneHost};
+use rsky_moderation::http::{build_router, AppState, IdResolverSigningKeyResolver};
 use rsky_moderation::sequencer::{
     run_postgres_listener_with_tls, LabelSequencer, PgLabelSource, SequencerConfig,
 };
 use rsky_moderation::store::ozone_pg::{LabelSigner, OzonePgStore};
 use rsky_moderation::store::pg_tls::{create_pg_pool, parse_pg_config, PgTlsMode};
-use rsky_moderation::store::space_pg::PgSpaceModStore;
 use rsky_moderation::store::ModerationStorage;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -80,28 +75,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut ozone_store = OzonePgStore::new(pool.clone());
     ozone_store.verify_schema_fingerprint().await?;
 
-    let mut label_signer: Option<LabelSigner> = None;
-    if let Some(signing_key_hex) = tenant.signing_key_hex.as_deref() {
-        let sk = secret_key_from_hex(signing_key_hex)
-            .map_err(|e| format!("invalid OZONE_SIGNING_KEY_HEX: {e}"))?;
-        let pk = public_key_from_secret(&sk);
-        let did_key = format_did_key(
-            SECP256K1_JWT_ALG.to_owned(),
-            pk.serialize_uncompressed().to_vec(),
-        )
-        .map_err(|e| format!("failed to format signing did:key: {e}"))?;
-        let signing_key_id = ozone_store.ensure_signing_key(&did_key).await?;
-        let signer = LabelSigner {
-            src: tenant.labeler_did.to_string(),
-            signing_key_hex: signing_key_hex.to_owned(),
-            signing_key_id,
-        };
-        ozone_store = ozone_store.with_label_signer(signer.clone());
-        label_signer = Some(signer);
+    let label_signer = LabelSigner::provision(&ozone_store, &tenant).await?;
+    if let Some(signer) = label_signer.clone() {
+        ozone_store = ozone_store.with_label_signer(signer);
     }
 
     let ozone = Arc::new(ozone_store);
-    let spaces = Arc::new(PgSpaceModStore::new(pool.clone()));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let authorizer = Arc::new(OzoneMemberAuthorizer::with_store(Arc::clone(&ozone)));
     let daemon_cfg = tenant.daemons.clone();
@@ -113,20 +92,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&clock),
         ModerationStorage::Postgres {
             ozone: Arc::clone(&ozone),
-            spaces,
         },
     );
-    if let (Some(pds_url), Some(pds_did), Some(key_hex)) = (
-        tenant.pds_url.clone(),
-        tenant.pds_did.clone(),
-        tenant.signing_key_hex.clone(),
-    ) {
+    if tenant.appview_url.is_some() {
+        raw_host =
+            raw_host.with_appview_proxy(AppViewProxy::new(SafeClient::new(policy, HTTP_TIMEOUT)?));
+    }
+    if let (Some(pds_target), Some(key_hex)) = (tenant.pds_target(), tenant.signing_key_hex.clone())
+    {
         let mailer = PdsEmailSender::new(
             SafeClient::new(policy, HTTP_TIMEOUT)?,
-            XrpcServiceTarget {
-                url: pds_url,
-                did: pds_did,
-            },
+            pds_target,
             tenant.labeler_did.to_string(),
             key_hex,
             Arc::clone(&clock),
@@ -155,34 +131,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     let mut daemon_runner = DaemonRunner::new(daemon_cfg.clone(), Arc::clone(&host))?;
-    if let (Some(pds_url), Some(pds_did), Some(key_hex)) = (
-        tenant.pds_url.clone(),
-        tenant.pds_did.clone(),
-        tenant.signing_key_hex.clone(),
-    ) {
+    if let (Some(pds_target), Some(key_hex)) = (tenant.pds_target(), tenant.signing_key_hex.clone())
+    {
         let pds_client = SafePdsPushClient::new(
             SafeClient::new(policy, HTTP_TIMEOUT)?,
-            XrpcServiceTarget {
-                url: pds_url,
-                did: pds_did,
-            },
+            pds_target,
             tenant.labeler_did.to_string(),
             key_hex,
             Arc::clone(&clock),
         );
         daemon_runner = daemon_runner.with_pds_push(Arc::new(pds_client) as Arc<dyn PdsPushClient>);
     }
-    if let (Some(av_url), Some(av_did), Some(key_hex)) = (
-        tenant.appview_url.clone(),
-        tenant.appview_did.clone(),
-        tenant.signing_key_hex.clone(),
-    ) {
+    if let (Some(av_target), Some(key_hex)) =
+        (tenant.appview_target(), tenant.signing_key_hex.clone())
+    {
         let av_client = SafePdsPushClient::new(
             SafeClient::new(policy, HTTP_TIMEOUT)?,
-            XrpcServiceTarget {
-                url: av_url,
-                did: av_did,
-            },
+            av_target,
             tenant.labeler_did.to_string(),
             key_hex,
             Arc::clone(&clock),
@@ -196,13 +161,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(runtime.did_plc_url),
         policy,
     ));
-    let app = build_router_with_sequencer(
-        AppState {
-            host: Arc::clone(&host),
-            key_resolver,
-        },
-        Some(Arc::clone(&sequencer)),
-    )?;
+    let app = build_router(AppState {
+        host: Arc::clone(&host),
+        key_resolver,
+        sequencer: Some(Arc::clone(&sequencer)),
+    })?;
 
     let addr = SocketAddr::from(([0, 0, 0, 0], runtime.port));
     let listener = tokio::net::TcpListener::bind(addr).await?;

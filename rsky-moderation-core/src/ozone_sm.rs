@@ -1,8 +1,8 @@
 use crate::cursor::{epoch_ms_to_iso, iso_to_epoch_ms};
 use crate::error::ModError;
-use crate::plan::{PublicLabelOp, WritePlan};
+use crate::plan::PublicLabelOp;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 pub const TAKEDOWN_LABEL: &str = "!takedown";
 pub const SUSPEND_LABEL: &str = "!suspend";
@@ -742,92 +742,14 @@ pub fn compute_transition(
     Ok(transition)
 }
 
-fn parse_subject(subject: &Value) -> Result<(String, String, Option<String>), ModError> {
-    let invalid = || ModError::InvalidRequest("Invalid subject".to_owned());
-    if let Some(uri) = str_field(subject, "uri") {
-        let parsed = crate::AtUri::parse(uri).map_err(|_| invalid())?;
-        let (did, collection, rkey) = parsed.parts().map_err(|_| invalid())?;
-        if did.is_empty() || collection.is_empty() || rkey.is_empty() || rkey.contains('/') {
-            return Err(invalid());
-        }
-        let cid = str_field(subject, "cid").map(str::to_owned);
-        return Ok((did, format!("{collection}/{rkey}"), cid));
-    }
-    let did = str_field(subject, "did").ok_or_else(invalid)?;
-    Ok((did.to_owned(), String::new(), None))
-}
-
-fn to_json<T: Serialize>(value: &T) -> Result<Value, ModError> {
-    serde_json::to_value(value).map_err(|e| ModError::Internal(e.to_string()))
-}
-
-pub fn apply_public_event(
-    current_status: Option<&Value>,
-    event: &Value,
-    now_iso: &str,
-) -> Result<WritePlan, ModError> {
-    let current = current_status
-        .map(|v| serde_json::from_value::<SubjectStatusRecord>(v.clone()))
-        .transpose()
-        .map_err(|e| ModError::Internal(format!("invalid subject status: {e}")))?;
-    let mod_event = event
-        .get("event")
-        .ok_or_else(|| ModError::InvalidRequest("event is required".to_owned()))?;
-    let subject = event
-        .get("subject")
-        .ok_or_else(|| ModError::InvalidRequest("subject is required".to_owned()))?;
-    let created_by = str_field(event, "createdBy")
-        .ok_or_else(|| ModError::InvalidRequest("createdBy is required".to_owned()))?;
-    let (did, record_path, record_cid) = parse_subject(subject)?;
-    let blob_cids = str_list(event, "subjectBlobCids");
-
-    let mut t = compute_transition(
-        current.as_ref(),
-        &did,
-        &record_path,
-        record_cid.as_deref(),
-        mod_event,
-        created_by,
-        now_iso,
-    )?;
-    if !blob_cids.is_empty() && t.persist_status {
-        t.next_status.blob_cids = Some(blob_cids.clone());
-    }
-
-    let subject_uri = (!record_path.is_empty()).then(|| format!("at://{did}/{record_path}"));
-    let event_row = json!({
-        "action": t.event_type.as_str(),
-        "event": mod_event,
-        "subjectDid": did,
-        "subjectUri": subject_uri,
-        "subjectCid": record_cid,
-        "subjectBlobCids": blob_cids,
-        "createdBy": created_by,
-        "createdAt": now_iso,
-        "comment": t.comment,
-        "durationInHours": t.duration_in_hours,
-        "expiresAt": t.expires_at,
-        "autoAddedTags": t.auto_added_tags,
-    });
-
-    Ok(WritePlan {
-        event: Some(event_row),
-        next_status: t
-            .persist_status
-            .then(|| to_json(&t.next_status))
-            .transpose()?,
-        public_labels: t.public_labels,
-        push_events: t
-            .repo_push_op
-            .iter()
-            .map(to_json)
-            .collect::<Result<_, _>>()?,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn to_json<T: Serialize>(value: &T) -> Result<Value, ModError> {
+        serde_json::to_value(value).map_err(|e| ModError::Internal(e.to_string()))
+    }
 
     const NOW: &str = "2026-12-18T05:17:20.924Z";
     const DID: &str = "did:plc:synthsubject000000000001";
@@ -1460,7 +1382,7 @@ mod tests {
 
     #[test]
     fn oracle_sequence_matches_fixture_final_status() -> Result<(), ModError> {
-        let body = |e: Value| {
+        let _body = |e: Value| {
             json!({
                 "event": e,
                 "subject": {"$type": "com.atproto.admin.defs#repoRef", "did": DID},
@@ -1486,14 +1408,17 @@ mod tests {
                 json!({"comment": "synthetic reverse"}),
             ),
         ];
-        let mut cur: Option<Value> = None;
-        let mut last = WritePlan::default();
+        let mut cur: Option<SubjectStatusRecord> = None;
+        let mut last = None;
         for step in steps {
-            last = apply_public_event(cur.as_ref(), &body(step), NOW)?;
-            cur = last.next_status.clone();
+            let t = compute_transition(cur.as_ref(), DID, "", None, &step, MOD, NOW)?;
+            if t.persist_status {
+                cur = Some(t.next_status.clone());
+            }
+            last = Some(t);
         }
-        let s: SubjectStatusRecord = serde_json::from_value(cur.unwrap_or_default())
-            .map_err(|e| ModError::Internal(e.to_string()))?;
+        let s = cur.ok_or_else(|| ModError::Internal("missing status".to_owned()))?;
+        let last = last.ok_or_else(|| ModError::Internal("missing transition".to_owned()))?;
         assert_eq!(s.review_state, ReviewState::ReviewClosed);
         assert!(!s.takendown);
         assert_eq!(s.last_reviewed_by.as_deref(), Some(MOD));
@@ -1503,48 +1428,12 @@ mod tests {
         assert_eq!(s.hosting_status, "unknown");
         assert_eq!(last.public_labels[0].val, SUSPEND_LABEL);
         assert_eq!(
-            last.push_events,
-            vec![json!({"op": "reverseTakedown", "subjectDid": DID, "subjectUri": null})]
+            last.repo_push_op,
+            Some(RepoPushOp::ReverseTakedown {
+                subject_did: DID.to_owned(),
+                subject_uri: None,
+            })
         );
-        Ok(())
-    }
-
-    #[test]
-    fn apply_public_event_record_subject_and_blobs() -> Result<(), ModError> {
-        let body = json!({
-            "event": ev("modEventTakedown", json!({"comment": "x"})),
-            "subject": {"$type": "com.atproto.repo.strongRef", "uri": format!("at://{DID}/{POST}"), "cid": CID},
-            "createdBy": MOD,
-            "subjectBlobCids": ["bafkblob"],
-        });
-        let plan = apply_public_event(None, &body, NOW)?;
-        let status = plan.next_status.unwrap_or_default();
-        assert_eq!(status["recordPath"], json!(POST));
-        assert_eq!(status["recordCid"], json!(CID));
-        assert_eq!(status["blobCids"], json!(["bafkblob"]));
-        assert_eq!(
-            status["reviewState"],
-            json!(ReviewState::ReviewClosed.as_str())
-        );
-        let event = plan.event.unwrap_or_default();
-        assert_eq!(
-            event["action"],
-            json!("tools.ozone.moderation.defs#modEventTakedown")
-        );
-        assert_eq!(event["subjectUri"], json!(format!("at://{DID}/{POST}")));
-        assert_eq!(event["comment"], json!("x"));
-        assert_eq!(plan.push_events[0]["op"], json!("takedown"));
-        assert_eq!(plan.push_events[0]["isSuspend"], json!(false));
-
-        for bad in [
-            json!({"event": ev("modEventAcknowledge", json!({})), "subject": {"uri": "at://did:plc:x"}, "createdBy": MOD}),
-            json!({"event": ev("modEventAcknowledge", json!({})), "subject": {}, "createdBy": MOD}),
-            json!({"event": ev("modEventAcknowledge", json!({})), "subject": {"did": DID}}),
-            json!({"subject": {"did": DID}, "createdBy": MOD}),
-        ] {
-            assert!(apply_public_event(None, &bad, NOW).is_err(), "{bad}");
-        }
-        assert!(apply_public_event(Some(&json!({"bogus": 1})), &body, NOW).is_err());
         Ok(())
     }
 }

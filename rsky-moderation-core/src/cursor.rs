@@ -143,7 +143,7 @@ fn js_parse_int(input: &str) -> Option<i64> {
     Some(if negative { -magnitude } else { magnitude })
 }
 
-fn js_epoch_ms_to_iso(primary: &str) -> Result<String, ModError> {
+pub fn js_epoch_ms_to_iso(primary: &str) -> Result<String, ModError> {
     let ms = js_parse_int(primary)
         .filter(|ms| ms.abs() <= JS_MAX_EPOCH_MS)
         .ok_or_else(malformed)?;

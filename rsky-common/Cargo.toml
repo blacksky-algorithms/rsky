@@ -33,6 +33,7 @@ indexmap = { version = "1.9.3",features = ["serde-1"] }
 secp256k1 = {workspace = true}
 sha2 = {workspace = true}
 lexicon_cid = {workspace = true}
+hex = "0.4.3"
 
 [dev-dependencies]
 temp-env = { version = "0.3.6"}

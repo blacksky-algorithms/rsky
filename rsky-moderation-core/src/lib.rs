@@ -8,10 +8,11 @@ pub mod space_sm;
 pub mod subject;
 
 pub use auth::{
-    ActionKind, AuthzDecision, DelegatedServiceKind, DenyReason, GrantSpec, ReadDecision,
-    SpaceReadFilter, VerifiedCaller,
+    enforce_label_allowlist, ActionKind, AuthzDecision, DelegatedServiceKind, DenyReason,
+    GrantSpec, ReadDecision, SpaceReadFilter, VerifiedCaller,
 };
-pub use command::ModCommand;
+pub use command::{AuxOp, ModCommand};
 pub use error::ModError;
-pub use plan::{OutboxItem, PublicLabelOp, SpaceWritePlan, WritePlan};
+pub use plan::{OutboxItem, PublicLabelOp, SpaceWritePlan};
+pub use space_sm::SpaceSubjectType;
 pub use subject::{AtUri, Did, ModSubject, Nsid, RecordKey, SpaceRef};

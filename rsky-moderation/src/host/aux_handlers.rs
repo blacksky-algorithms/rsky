@@ -2,16 +2,11 @@ use crate::authz::Authorized;
 use crate::host::OzoneHost;
 #[cfg(feature = "postgres")]
 use crate::store::ModerationStorage;
-use rsky_moderation_core::command::AuxCommand;
+use rsky_moderation_core::command::{AuxCommand, AuxOp};
 use rsky_moderation_core::ModError;
-#[cfg(feature = "postgres")]
-use rsky_moderation_core::{ActionKind, ModCommand};
 #[cfg(feature = "postgres")]
 use serde_json::json;
 use serde_json::Value;
-
-#[cfg(feature = "postgres")]
-const OP_KEY: &str = "_op";
 
 #[cfg(feature = "postgres")]
 fn format_member_view(m: &crate::store::ozone_pg::events::MemberRow) -> Value {
@@ -39,11 +34,65 @@ pub(crate) async fn do_aux_command(
     authorized: Authorized<AuxCommand>,
 ) -> Result<Value, ModError> {
     let (cmd, grant) = authorized.into_parts();
+    match cmd.op() {
+        AuxOp::AppViewGetProfiles | AuxOp::AppViewGetAuthorFeed => {
+            #[cfg(feature = "http")]
+            {
+                let lxm = match cmd.op() {
+                    AuxOp::AppViewGetProfiles => "app.bsky.actor.getProfiles",
+                    _ => "app.bsky.feed.getAuthorFeed",
+                };
+                let proxy = host.appview_proxy().ok_or_else(|| {
+                    ModError::Unavailable("appview proxy is not configured".to_owned())
+                })?;
+                let raw_query = cmd.payload().get("rawQuery").and_then(Value::as_str);
+                return proxy.get(host.tenant(), host.clock(), lxm, raw_query).await;
+            }
+            #[cfg(not(feature = "http"))]
+            {
+                return Err(ModError::Unavailable(
+                    "http feature is required for appview proxy".to_owned(),
+                ));
+            }
+        }
+        _ => {}
+    }
+
     #[cfg(feature = "postgres")]
-    if let ModerationStorage::Postgres { ozone, .. } = host.storage() {
-        match cmd.action_kind() {
-            ActionKind::TeamRead => {
-                let p = cmd.payload();
+    if let ModerationStorage::Postgres { ozone } = host.storage() {
+        let p = cmd.payload();
+        match cmd.op() {
+            AuxOp::SearchRepos => {
+                let term = p
+                    .get("q")
+                    .or_else(|| p.get("term"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let dids: Vec<String> = match term {
+                    Some(t) if t.starts_with("did:") => vec![t.to_owned()],
+                    _ => Vec::new(),
+                };
+                let statuses = if dids.is_empty() {
+                    Vec::new()
+                } else {
+                    ozone.search_repos(&dids).await?
+                };
+                let repos: Vec<Value> = statuses
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "did": s.did,
+                            "handle": "handle.invalid",
+                            "relatedRecords": [],
+                            "indexedAt": s.created_at,
+                            "moderation": {},
+                        })
+                    })
+                    .collect();
+                return Ok(json!({ "repos": repos }));
+            }
+            AuxOp::TeamList => {
                 let limit = p.get("limit").and_then(Value::as_i64).unwrap_or(50);
                 if !(1..=100).contains(&limit) {
                     return Err(ModError::InvalidRequest(
@@ -84,9 +133,7 @@ pub(crate) async fn do_aux_command(
                 out.insert("members".to_owned(), Value::Array(members));
                 return Ok(Value::Object(out));
             }
-            ActionKind::TeamWrite => {
-                let p = cmd.payload();
-                let op = p.get("_op").and_then(Value::as_str).unwrap_or_default();
+            AuxOp::TeamAdd | AuxOp::TeamUpdate | AuxOp::TeamDelete => {
                 let did = p
                     .get("did")
                     .and_then(Value::as_str)
@@ -96,8 +143,8 @@ pub(crate) async fn do_aux_command(
                     ToString::to_string,
                 );
                 let now = host.clock().now();
-                match op {
-                    "add" => {
+                match cmd.op() {
+                    AuxOp::TeamAdd => {
                         let role_str = p
                             .get("role")
                             .and_then(Value::as_str)
@@ -109,7 +156,7 @@ pub(crate) async fn do_aux_command(
                         let member = ozone.add_member(did, role, &actor, now).await?;
                         return Ok(format_member_view(&member));
                     }
-                    "update" => {
+                    AuxOp::TeamUpdate => {
                         let role = match p.get("role").and_then(Value::as_str) {
                             Some(r) => Some(
                                 crate::store::ozone_pg::events::MemberRole::parse(r).ok_or_else(
@@ -132,35 +179,23 @@ pub(crate) async fn do_aux_command(
                             .await?;
                         return Ok(format_member_view(&member));
                     }
-                    "delete" => {
+                    AuxOp::TeamDelete => {
                         ozone.delete_member(did).await?;
                         return Ok(json!({}));
                     }
-                    _ => {
-                        return Err(ModError::InvalidRequest(
-                            "unsupported team write operation".to_owned(),
-                        ));
-                    }
+                    _ => unreachable!(),
                 }
             }
-            ActionKind::SafelinkRead
-            | ActionKind::SafelinkWrite
-            | ActionKind::InboxRead
-            | ActionKind::InboxWrite
-            | ActionKind::CommunicationRead
-            | ActionKind::CommunicationWrite
-            | ActionKind::VerificationRead
-            | ActionKind::VerificationWrite
-            | ActionKind::SettingRead
-            | ActionKind::SetRead => {
+            op => {
                 let actor = grant.actor_did.as_ref().map(ToString::to_string);
-                return ozone_aux::dispatch(host, ozone, cmd.payload(), actor.as_deref()).await;
+                return ozone_aux::dispatch(host, ozone, op, p, actor.as_deref()).await;
             }
-            _ => {}
         }
     }
     let _ = (host, cmd, grant);
-    Err(ModError::NotImplemented("do_aux_command"))
+    Err(ModError::Unavailable(
+        "moderation storage is not configured".to_owned(),
+    ))
 }
 
 #[cfg(feature = "postgres")]
@@ -172,8 +207,8 @@ mod ozone_aux {
         SafelinkEventQuery, SafelinkRuleQuery, SafelinkRuleRemove, SafelinkRuleWrite, SetQuery,
         SettingQuery, VerificationQuery, DEFAULT_SAFELINK_SOURCE,
     };
-    use crate::store::ozone_pg::events::MemberRole;
     use crate::store::ozone_pg::OzonePgStore;
+    use rsky_moderation_core::command::AuxOp;
     use rsky_moderation_core::ModError;
     use serde_json::{json, Map, Value};
 
@@ -271,29 +306,11 @@ mod ozone_aux {
         Ok(at.min(now).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
     }
 
-    async fn inbox_viewer(
-        ozone: &OzonePgStore,
-        actor: Option<&str>,
-        requested: Option<String>,
-    ) -> Result<String, ModError> {
+    fn inbox_viewer(actor: Option<&str>, requested: Option<String>) -> Result<String, ModError> {
+        // Cross-actor reads are already authorized by OzoneHost::execute_aux via ActionKind::InboxReadOther.
         match (actor, requested) {
             (Some(a), None) => Ok(a.to_owned()),
-            (Some(a), Some(r)) if r == a => Ok(r),
-            (Some(a), Some(r)) => {
-                let staff = ozone.get_member(a).await?.is_some_and(|m| {
-                    !m.disabled
-                        && matches!(
-                            m.parsed_role(),
-                            Some(MemberRole::Admin | MemberRole::Moderator | MemberRole::Triage)
-                        )
-                });
-                if staff {
-                    Ok(r)
-                } else {
-                    Err(ModError::Forbidden("Unauthorized".to_owned()))
-                }
-            }
-            (None, Some(r)) => Ok(r),
+            (_, Some(r)) => Ok(r),
             (None, None) => Err(bad("did is required")),
         }
     }
@@ -301,15 +318,12 @@ mod ozone_aux {
     pub(super) async fn dispatch(
         host: &OzoneHost,
         ozone: &OzonePgStore,
+        op: AuxOp,
         p: &Value,
         actor: Option<&str>,
     ) -> Result<Value, ModError> {
-        let op = p
-            .get(super::OP_KEY)
-            .and_then(Value::as_str)
-            .unwrap_or_default();
         match op {
-            "safelink.queryEvents" => {
+            AuxOp::SafelinkQueryEvents => {
                 let pattern = str_opt(p, "patternType");
                 if let Some(v) = &pattern {
                     validate_safelink_pattern(v)?;
@@ -330,7 +344,7 @@ mod ozone_aux {
                 );
                 Ok(with_cursor(out, cursor))
             }
-            "safelink.queryRules" => {
+            AuxOp::SafelinkQueryRules => {
                 let pattern = str_opt(p, "patternType");
                 if let Some(v) = &pattern {
                     validate_safelink_pattern(v)?;
@@ -360,7 +374,7 @@ mod ozone_aux {
                 out.insert("rules".to_owned(), rules.iter().map(|r| r.view()).collect());
                 Ok(with_cursor(out, cursor))
             }
-            "safelink.addRule" | "safelink.updateRule" => {
+            AuxOp::SafelinkAddRule | AuxOp::SafelinkUpdateRule => {
                 let w = SafelinkRuleWrite {
                     url: str_req(p, "url")?,
                     pattern: str_req(p, "pattern")?,
@@ -375,14 +389,14 @@ mod ozone_aux {
                 validate_safelink_pattern(&w.pattern)?;
                 validate_safelink_action(&w.action)?;
                 validate_safelink_reason(&w.reason)?;
-                let event = if op == "safelink.addRule" {
+                let event = if op == AuxOp::SafelinkAddRule {
                     ozone.add_safelink_rule(&w).await?
                 } else {
                     ozone.update_safelink_rule(&w).await?
                 };
                 Ok(event.view())
             }
-            "safelink.removeRule" => {
+            AuxOp::SafelinkRemoveRule => {
                 let r = SafelinkRuleRemove {
                     url: str_req(p, "url")?,
                     pattern: str_req(p, "pattern")?,
@@ -395,8 +409,8 @@ mod ozone_aux {
                 validate_safelink_pattern(&r.pattern)?;
                 Ok(ozone.remove_safelink_rule(&r).await?.view())
             }
-            "inbox.getUnreadCount" => {
-                let did = inbox_viewer(ozone, actor, str_opt(p, "did")).await?;
+            AuxOp::InboxGetUnreadCount => {
+                let did = inbox_viewer(actor, str_opt(p, "did"))?;
                 if let Some(section) = str_opt(p, "section") {
                     let total = ozone
                         .get_inbox_unread_count(&did, InboxSection::parse(&section)?)
@@ -421,8 +435,8 @@ mod ozone_aux {
                     }
                 }))
             }
-            "inbox.listNotifications" => {
-                let did = inbox_viewer(ozone, actor, str_opt(p, "did")).await?;
+            AuxOp::InboxListNotifications => {
+                let did = inbox_viewer(actor, str_opt(p, "did"))?;
                 let section = str_opt(p, "section")
                     .map(|s| InboxSection::parse(&s))
                     .transpose()?;
@@ -445,7 +459,7 @@ mod ozone_aux {
                 );
                 Ok(with_cursor(out, cursor))
             }
-            "inbox.updateSeen" => {
+            AuxOp::InboxMarkNotificationsSeen => {
                 let did = actor.ok_or_else(|| {
                     ModError::AuthRequired(
                         "updateSeen requires an authenticated account".to_owned(),
@@ -460,13 +474,13 @@ mod ozone_aux {
                 let applied = ozone.update_inbox_seen(did, &sections, &seen_at).await?;
                 Ok(json!({ "seenAt": applied }))
             }
-            "communication.listTemplates" => {
+            AuxOp::CommunicationListTemplates => {
                 let list = ozone.list_communication_templates().await?;
                 Ok(
                     json!({ "communicationTemplates": list.iter().map(|t| t.view()).collect::<Vec<_>>() }),
                 )
             }
-            "communication.createTemplate" => {
+            AuxOp::CommunicationCreateTemplate => {
                 let created_by =
                     str_opt(p, "createdBy").ok_or_else(|| bad("createdBy field is required"))?;
                 let t = ozone
@@ -481,7 +495,7 @@ mod ozone_aux {
                     .await?;
                 Ok(t.view())
             }
-            "communication.updateTemplate" => {
+            AuxOp::CommunicationUpdateTemplate => {
                 let id = template_id(p)?;
                 let updated_by =
                     str_opt(p, "updatedBy").ok_or_else(|| bad("updatedBy field is required"))?;
@@ -505,11 +519,11 @@ mod ozone_aux {
                     .await?;
                 Ok(t.view())
             }
-            "communication.deleteTemplate" => {
+            AuxOp::CommunicationDeleteTemplate => {
                 ozone.delete_communication_template(template_id(p)?).await?;
                 Ok(json!({}))
             }
-            "verification.listVerifications" => {
+            AuxOp::VerificationList => {
                 let (rows, cursor) = ozone
                     .list_verifications(&VerificationQuery {
                         cursor: str_opt(p, "cursor"),
@@ -529,10 +543,10 @@ mod ozone_aux {
                 );
                 Ok(with_cursor(out, cursor))
             }
-            "verification.grantVerifications" | "verification.revokeVerifications" => {
+            AuxOp::VerificationGrant | AuxOp::VerificationRevoke => {
                 Err(bad("Verifier not configured"))
             }
-            "setting.listOptions" => {
+            AuxOp::SettingListOptions => {
                 let scope = str_opt(p, "scope").unwrap_or_else(|| "instance".to_owned());
                 let did = if scope == "personal" {
                     actor.map(ToOwned::to_owned).ok_or_else(|| {
@@ -561,7 +575,7 @@ mod ozone_aux {
                 out.insert("options".to_owned(), Value::Array(options));
                 Ok(with_cursor(out, cursor))
             }
-            "set.querySets" => {
+            AuxOp::SetQuerySets => {
                 let (sets, cursor) = ozone
                     .query_sets(&SetQuery {
                         cursor: str_opt(p, "cursor"),
@@ -575,7 +589,13 @@ mod ozone_aux {
                 out.insert("sets".to_owned(), Value::Array(sets));
                 Ok(with_cursor(out, cursor))
             }
-            _ => Err(bad("unsupported aux operation")),
+            AuxOp::SearchRepos
+            | AuxOp::TeamList
+            | AuxOp::TeamAdd
+            | AuxOp::TeamUpdate
+            | AuxOp::TeamDelete
+            | AuxOp::AppViewGetProfiles
+            | AuxOp::AppViewGetAuthorFeed => Err(bad("unsupported aux operation")),
         }
     }
 }

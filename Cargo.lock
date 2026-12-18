@@ -8223,6 +8223,7 @@ dependencies = [
  "chrono",
  "cid",
  "futures",
+ "hex",
  "indexmap 1.9.3",
  "multihash",
  "multihash-codetable",
@@ -8489,6 +8490,7 @@ dependencies = [
  "tower-http 0.6.11",
  "tracing",
  "tracing-subscriber",
+ "url",
  "webpki-roots 0.26.11",
 ]
 
@@ -8497,7 +8499,6 @@ name = "rsky-moderation-core"
 version = "0.2.0"
 dependencies = [
  "chrono",
- "rsky-lexicon",
  "rsky-syntax",
  "serde",
  "serde_json",
@@ -8514,6 +8515,7 @@ dependencies = [
  "hmac 0.12.1",
  "p256 0.13.2",
  "rsky-crypto",
+ "rsky-syntax",
  "secp256k1",
  "serde",
  "serde_json",

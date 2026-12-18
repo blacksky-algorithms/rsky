@@ -1,5 +1,4 @@
 use crate::error::ModError;
-use rsky_syntax::aturi::AtUri as SyntaxAtUri;
 pub use rsky_syntax::aturi::SpaceRef;
 use rsky_syntax::aturi_validation::{parse_at_uri_string, AtUriParts, ParseAtUriStringOptions};
 use rsky_syntax::did::ensure_valid_did;
@@ -117,7 +116,12 @@ impl fmt::Display for RecordKey {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct AtUri(String);
+pub struct AtUri {
+    raw: String,
+    authority: String,
+    collection: String,
+    rkey: String,
+}
 
 impl AtUri {
     pub fn parse(input: impl Into<String>) -> Result<Self, ModError> {
@@ -129,15 +133,16 @@ impl AtUri {
                 "space URI must be parsed via ModSubject::parse_record_uri or SpaceRef".to_owned(),
             ));
         }
-        Ok(Self(parsed.to_string()))
+        Ok(Self {
+            authority: parsed.get_hostname().to_owned(),
+            collection: parsed.get_collection().to_owned(),
+            rkey: parsed.get_rkey().to_owned(),
+            raw: parsed.to_string(),
+        })
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub fn is_space(&self) -> bool {
-        Self::is_space_uri(&self.0)
+        &self.raw
     }
 
     pub fn is_space_uri(input: &str) -> bool {
@@ -147,14 +152,8 @@ impl AtUri {
             .is_some_and(|u| u.is_space)
     }
 
-    pub fn parts(&self) -> Result<(String, String, String), ModError> {
-        let parsed = SyntaxAtUri::new(self.0.clone(), None)
-            .map_err(|e| ModError::InvalidRequest(format!("invalid AT-URI: {e}")))?;
-        Ok((
-            parsed.get_hostname().to_owned(),
-            parsed.get_collection().to_owned(),
-            parsed.get_rkey().to_owned(),
-        ))
+    pub fn parts(&self) -> (&str, &str, &str) {
+        (&self.authority, &self.collection, &self.rkey)
     }
 }
 
@@ -167,13 +166,13 @@ impl TryFrom<String> for AtUri {
 
 impl From<AtUri> for String {
     fn from(value: AtUri) -> Self {
-        value.0
+        value.raw
     }
 }
 
 impl fmt::Display for AtUri {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.raw)
     }
 }
 
@@ -231,10 +230,33 @@ impl ModSubject {
         }
     }
 
+    pub fn from_space_row_parts(
+        subject_type: crate::space_sm::SpaceSubjectType,
+        space_uri: &str,
+        subject_key: &str,
+        author_did: &str,
+        record_cid: Option<String>,
+    ) -> Result<Self, ModError> {
+        match subject_type {
+            crate::space_sm::SpaceSubjectType::Record => {
+                Self::parse_record_uri(subject_key, record_cid)
+            }
+            crate::space_sm::SpaceSubjectType::Member => Ok(Self::SpaceMember {
+                space: SpaceRef::parse(space_uri)
+                    .map_err(|e| ModError::Internal(format!("invalid space_uri: {e}")))?,
+                member: Did::parse(author_did)?,
+            }),
+            crate::space_sm::SpaceSubjectType::Space => {
+                Ok(Self::Space(SpaceRef::parse(space_uri).map_err(|e| {
+                    ModError::Internal(format!("invalid space_uri: {e}"))
+                })?))
+            }
+        }
+    }
+
     pub fn is_space(&self) -> bool {
         match self {
-            Self::Account(_) => false,
-            Self::PublicRecord { uri, .. } => uri.is_space(),
+            Self::Account(_) | Self::PublicRecord { .. } => false,
             Self::SpaceRecord { .. } | Self::SpaceMember { .. } | Self::Space(_) => true,
         }
     }

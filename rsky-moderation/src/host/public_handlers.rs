@@ -6,21 +6,14 @@ use rsky_moderation_core::command::{
     CreateReportCmd, CreateReportOutput, EmitEventCmd, GetConfigCmd, GetEventCmd, GetRecordCmd,
     GetRecordsCmd, GetRepoCmd, GetReposCmd, QueryEventsCmd, QueryStatusesCmd,
 };
-use rsky_moderation_core::{GrantSpec, ModError};
+use rsky_moderation_core::{enforce_label_allowlist, GrantSpec, ModError};
 use serde_json::{json, Map, Value};
 
 pub const ROLE_ADMIN: &str = "tools.ozone.team.defs#roleAdmin";
 pub const MAX_BATCH_LOOKUP: usize = 100;
 
-/// Distinguishes "no Ozone database configured" from "storage present, operation not wired".
-fn store_pending(host: &OzoneHost, op: &'static str) -> ModError {
-    match host.storage() {
-        ModerationStorage::InMemoryStub => {
-            ModError::Unavailable(format!("moderation storage is not configured for {op}"))
-        }
-        #[cfg(feature = "postgres")]
-        ModerationStorage::Postgres { .. } => ModError::NotImplemented(op),
-    }
+fn store_unavailable(op: &'static str) -> ModError {
+    ModError::Unavailable(format!("moderation storage is not configured for {op}"))
 }
 
 fn reporter_did(grant: &GrantSpec, host: &OzoneHost) -> String {
@@ -45,10 +38,10 @@ pub(crate) async fn do_create_report(
     match host.storage() {
         ModerationStorage::InMemoryStub => {
             let _ = (reported_by, created_at);
-            Err(store_pending(host, "do_create_report"))
+            Err(store_unavailable("do_create_report"))
         }
         #[cfg(feature = "postgres")]
-        ModerationStorage::Postgres { ozone, .. } => {
+        ModerationStorage::Postgres { ozone } => {
             let reporter_status = ozone.get_repo_status(&reported_by).await?;
             let is_reporter_muted = reporter_status
                 .as_ref()
@@ -95,36 +88,6 @@ pub(crate) async fn do_create_report(
     }
 }
 
-fn label_vals(event: &Value, key: &str) -> Vec<String> {
-    event
-        .get(key)
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub(crate) fn enforce_label_allowlist(event: &Value, grant: &GrantSpec) -> Result<(), ModError> {
-    let Some(allowed) = grant.allowed_label_vals.as_ref() else {
-        return Ok(());
-    };
-    for key in ["createLabelVals", "negateLabelVals"] {
-        if let Some(val) = label_vals(event, key)
-            .into_iter()
-            .find(|v| !allowed.contains(v))
-        {
-            return Err(ModError::Forbidden(format!(
-                "label value not allowed by policy: {val}"
-            )));
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn event_type(event: &Value) -> Result<&str, ModError> {
     let raw = event
         .get("$type")
@@ -145,14 +108,24 @@ pub(crate) async fn do_emit_event(
     match host.storage() {
         ModerationStorage::InMemoryStub => {
             let _ = (now_iso, ev_type, host.email_sender());
-            Err(store_pending(host, "do_emit_event"))
+            Err(store_unavailable("do_emit_event"))
         }
         #[cfg(feature = "postgres")]
-        ModerationStorage::Postgres { ozone, .. } => {
+        ModerationStorage::Postgres { ozone } => {
             let mut cmd = cmd;
             let (subject_did, record_path, subject_uri, subject_cid, subject_type) =
                 split_public_subject(&cmd.subject)?;
             if ev_type == crate::daemons::MOD_EVENT_EMAIL {
+                let subject_line = cmd
+                    .event
+                    .get("subjectLine")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if subject_line.trim().is_empty() {
+                    return Err(ModError::InvalidRequest(
+                        "subjectLine is required for modEventEmail".to_owned(),
+                    ));
+                }
                 if let Some(sender) = host.email_sender() {
                     crate::daemons::dispatch_mod_event_email(
                         sender,
@@ -225,10 +198,10 @@ pub(crate) async fn do_query_statuses(
     match host.storage() {
         ModerationStorage::InMemoryStub => {
             let _ = limit;
-            Err(store_pending(host, "do_query_statuses"))
+            Err(store_unavailable("do_query_statuses"))
         }
         #[cfg(feature = "postgres")]
-        ModerationStorage::Postgres { ozone, .. } => {
+        ModerationStorage::Postgres { ozone } => {
             let filter =
                 parse_query_statuses_filter(&cmd.params, limit, host.clock().now_iso_ms())?;
             if !include_spaces {
@@ -245,27 +218,23 @@ pub(crate) async fn do_query_statuses(
                 return Ok(Value::Object(out));
             }
             use crate::host::space_handlers::{do_space_query_statuses, format_space_status_view};
-            use crate::store::ozone_pg::events::StatusSortField as PgStatusSortField;
             use crate::store::space_pg::{SpaceCursor, SpaceStatusQuery, SpaceStatusSort};
             use rsky_moderation_core::cursor::{
-                decode_status_cursor, encode_status_cursor, StatusCursorRow,
-                StatusSortField as CoreStatusSortField,
+                decode_status_cursor, encode_status_cursor, SortDirection, StatusCursorRow,
+                StatusSortField,
             };
             use rsky_moderation_core::space_sm::{merge_sorted_pages, DescNullsLastKey};
 
             let space_sort = match filter.sort_field {
-                PgStatusSortField::LastReviewedAt => SpaceStatusSort::LastReviewedAt,
-                PgStatusSortField::LastReportedAt => SpaceStatusSort::LastReportedAt,
+                StatusSortField::LastReviewedAt => SpaceStatusSort::LastReviewedAt,
+                StatusSortField::LastReportedAt => SpaceStatusSort::LastReportedAt,
                 _ => {
                     return Err(ModError::InvalidRequest(
                         "sortField is not supported for space-scoped queries".to_owned(),
                     ));
                 }
             };
-            if matches!(
-                filter.sort_direction,
-                crate::store::ozone_pg::events::SortDirection::Asc
-            ) {
+            if matches!(filter.sort_direction, SortDirection::Asc) {
                 return Err(ModError::InvalidRequest(
                     "sortDirection=asc is not supported for space-scoped queries".to_owned(),
                 ));
@@ -337,8 +306,8 @@ pub(crate) async fn do_query_statuses(
             let (merged, has_more) =
                 merge_sorted_pages(public_rows, space_rows, page_limit, |(k, _)| k.clone());
             let core_sort = match space_sort {
-                SpaceStatusSort::LastReviewedAt => CoreStatusSortField::LastReviewedAt,
-                SpaceStatusSort::LastReportedAt => CoreStatusSortField::LastReportedAt,
+                SpaceStatusSort::LastReviewedAt => StatusSortField::LastReviewedAt,
+                SpaceStatusSort::LastReportedAt => StatusSortField::LastReportedAt,
             };
             let next_cursor = if has_more {
                 merged
@@ -396,10 +365,10 @@ pub(crate) async fn do_query_events(
     match host.storage() {
         ModerationStorage::InMemoryStub => {
             let _ = limit;
-            Err(store_pending(host, "do_query_events"))
+            Err(store_unavailable("do_query_events"))
         }
         #[cfg(feature = "postgres")]
-        ModerationStorage::Postgres { ozone, .. } => {
+        ModerationStorage::Postgres { ozone } => {
             let filter = parse_query_events_filter(&cmd.params, limit)?;
             if !include_spaces {
                 let (items, next_cursor) = ozone.query_events(&filter).await?;
@@ -420,7 +389,7 @@ pub(crate) async fn do_query_events(
 
             if matches!(
                 filter.sort_direction,
-                crate::store::ozone_pg::events::SortDirection::Asc
+                rsky_moderation_core::cursor::SortDirection::Asc
             ) {
                 return Err(ModError::InvalidRequest(
                     "sortDirection=asc is not supported for space-scoped queries".to_owned(),
@@ -527,10 +496,10 @@ pub(crate) async fn do_get_event(
     match host.storage() {
         ModerationStorage::InMemoryStub => {
             let _ = cmd;
-            Err(store_pending(host, "do_get_event"))
+            Err(store_unavailable("do_get_event"))
         }
         #[cfg(feature = "postgres")]
-        ModerationStorage::Postgres { ozone, .. } => {
+        ModerationStorage::Postgres { ozone } => {
             let id = i32::try_from(cmd.id)
                 .map_err(|_| ModError::InvalidRequest("invalid event id".to_owned()))?;
             let row = ozone
@@ -553,10 +522,10 @@ pub(crate) async fn do_get_repo(
     match host.storage() {
         ModerationStorage::InMemoryStub => {
             let _ = cmd;
-            Err(store_pending(host, "do_get_repo"))
+            Err(store_unavailable("do_get_repo"))
         }
         #[cfg(feature = "postgres")]
-        ModerationStorage::Postgres { ozone, .. } => {
+        ModerationStorage::Postgres { ozone } => {
             let status = ozone.get_repo_status(cmd.did.as_str()).await?;
             let mut obj = Map::new();
             obj.insert("did".to_owned(), Value::String(cmd.did.to_string()));
@@ -599,9 +568,9 @@ pub(crate) async fn do_get_repos(
     let (cmd, _grant) = authorized.into_parts();
     check_batch_len(cmd.dids.len(), "dids")?;
     match host.storage() {
-        ModerationStorage::InMemoryStub => Err(store_pending(host, "do_get_repos")),
+        ModerationStorage::InMemoryStub => Err(store_unavailable("do_get_repos")),
         #[cfg(feature = "postgres")]
-        ModerationStorage::Postgres { ozone, .. } => {
+        ModerationStorage::Postgres { ozone } => {
             let did_strs: Vec<String> = cmd.dids.iter().map(ToString::to_string).collect();
             let statuses = ozone.search_repos(&did_strs).await?;
             let by_did: std::collections::HashMap<&str, _> =
@@ -636,10 +605,10 @@ pub(crate) async fn do_get_record(
     match host.storage() {
         ModerationStorage::InMemoryStub => {
             let _ = cmd;
-            Err(store_pending(host, "do_get_record"))
+            Err(store_unavailable("do_get_record"))
         }
         #[cfg(feature = "postgres")]
-        ModerationStorage::Postgres { ozone, .. } => {
+        ModerationStorage::Postgres { ozone } => {
             let (did, record_path, uri, cid, _) = split_public_subject(&cmd.subject)?;
             let status = ozone.get_subject_status(&did, &record_path, "").await?;
             let mut mod_obj = Map::new();
@@ -672,9 +641,9 @@ pub(crate) async fn do_get_records(
     let (cmd, _grant) = authorized.into_parts();
     check_batch_len(cmd.subjects.len(), "uris")?;
     match host.storage() {
-        ModerationStorage::InMemoryStub => Err(store_pending(host, "do_get_records")),
+        ModerationStorage::InMemoryStub => Err(store_unavailable("do_get_records")),
         #[cfg(feature = "postgres")]
-        ModerationStorage::Postgres { ozone, .. } => {
+        ModerationStorage::Postgres { ozone } => {
             let mut records = Vec::with_capacity(cmd.subjects.len());
             for subject in &cmd.subjects {
                 let (did, record_path, uri, cid, _) = split_public_subject(subject)?;
@@ -747,7 +716,6 @@ mod http_facing {
     use crate::store::ModerationStorage;
     use rsky_identity::safe_fetch::{FetchError, SafeClient};
     use rsky_moderation_core::ModError;
-    use rsky_oauth::service_jwt::{create_service_jwt, ServiceJwtError, ServiceJwtPayload};
     #[cfg(feature = "postgres")]
     use serde_json::Map;
     use serde_json::Value;
@@ -755,7 +723,6 @@ mod http_facing {
     pub const QUERY_LABELS_DEFAULT_LIMIT: i64 = 50;
     pub const QUERY_LABELS_MAX_LIMIT: i64 = 250;
     const APPVIEW_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-    const SERVICE_JWT_TTL_SECS: i64 = 60;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct QueryLabelsParams {
@@ -814,7 +781,7 @@ mod http_facing {
                 params.limit
             ))),
             #[cfg(feature = "postgres")]
-            ModerationStorage::Postgres { ozone, .. } => {
+            ModerationStorage::Postgres { ozone } => {
                 let (rows, cursor) = ozone
                     .query_labels(
                         &params.uri_patterns,
@@ -865,24 +832,14 @@ mod http_facing {
             else {
                 return Ok(None);
             };
-            let key = rsky_common::sign::secret_key_from_hex(key_hex)
-                .map_err(|_| ModError::Internal("invalid labeler signing key".to_owned()))?;
-            let now = clock.now_unix_secs();
-            let payload = ServiceJwtPayload {
-                iss: tenant.labeler_did.to_string(),
-                aud: aud.clone(),
-                exp: now + SERVICE_JWT_TTL_SECS,
-                iat: Some(now),
-                lxm: Some(lxm.to_owned()),
-                jti: None,
-            };
-            create_service_jwt(&payload, "ES256K", |bytes| {
-                rsky_common::sign::sign_sha256_bytes(bytes, &key)
-                    .map(|s| s.to_vec())
-                    .map_err(|_| ServiceJwtError::BadJwt)
-            })
+            crate::daemons::sign_service_jwt(
+                key_hex,
+                tenant.labeler_did.as_str(),
+                aud,
+                lxm,
+                clock.now_unix_secs(),
+            )
             .map(Some)
-            .map_err(|e| ModError::Internal(format!("service jwt signing failed: {e}")))
         }
 
         pub async fn get(
@@ -1055,12 +1012,12 @@ mod pg_bridge {
                 "com.atproto.admin.defs#repoRef".to_owned(),
             )),
             ModSubject::PublicRecord { uri, cid } => {
-                let (did, collection, rkey) = uri.parts()?;
+                let (did, collection, rkey) = uri.parts();
                 if collection.is_empty() || rkey.is_empty() {
                     return Err(ModError::InvalidRequest("missing record path".to_owned()));
                 }
                 Ok((
-                    did,
+                    did.to_owned(),
                     format!("{collection}/{rkey}"),
                     Some(uri.as_str().to_owned()),
                     cid.clone(),
@@ -1609,15 +1566,7 @@ mod pg_bridge {
         params: &Value,
         limit: i64,
     ) -> Result<QueryEventsFilter, ModError> {
-        let sort_direction = match str_opt(params, "sortDirection").as_deref() {
-            Some("asc") => SortDirection::Asc,
-            None | Some("desc") => SortDirection::Desc,
-            Some(other) => {
-                return Err(ModError::InvalidRequest(format!(
-                    "invalid sortDirection: {other}"
-                )))
-            }
-        };
+        let sort_direction = SortDirection::parse(str_opt(params, "sortDirection").as_deref())?;
         let subject_type = match str_opt(params, "subjectType").as_deref() {
             None => None,
             Some("account") => Some(SubjectTypeFilter::Account),
@@ -1660,27 +1609,8 @@ mod pg_bridge {
         limit: i64,
         now_iso: String,
     ) -> Result<QueryStatusesFilter, ModError> {
-        let sort_direction = match str_opt(params, "sortDirection").as_deref() {
-            Some("asc") => SortDirection::Asc,
-            None | Some("desc") => SortDirection::Desc,
-            Some(other) => {
-                return Err(ModError::InvalidRequest(format!(
-                    "invalid sortDirection: {other}"
-                )))
-            }
-        };
-        let sort_field = match str_opt(params, "sortField").as_deref() {
-            None | Some("lastReportedAt") => StatusSortField::LastReportedAt,
-            Some("lastReviewedAt") => StatusSortField::LastReviewedAt,
-            Some("reportedRecordsCount") => StatusSortField::ReportedRecordsCount,
-            Some("takendownRecordsCount") => StatusSortField::TakendownRecordsCount,
-            Some("priorityScore") => StatusSortField::PriorityScore,
-            Some(other) => {
-                return Err(ModError::InvalidRequest(format!(
-                    "invalid sortField: {other}"
-                )))
-            }
-        };
+        let sort_direction = SortDirection::parse(str_opt(params, "sortDirection").as_deref())?;
+        let sort_field = StatusSortField::parse(str_opt(params, "sortField").as_deref())?;
         let subject_type = match str_opt(params, "subjectType").as_deref() {
             None => None,
             Some("account") => Some(SubjectTypeFilter::Account),

@@ -1,5 +1,5 @@
 use crate::authz::ModerationAuthorizer;
-use crate::config::{PeerModPolicy, TenantConfig};
+use crate::config::{PeerModPolicy, TenantView};
 use async_trait::async_trait;
 use rsky_moderation_core::space_sm::{EVT_COMMENT, EVT_LABEL};
 use rsky_moderation_core::{
@@ -88,9 +88,10 @@ impl ModerationAuthorizer for CompositeAuthorizer {
     async fn authorize_command(
         &self,
         caller: &VerifiedCaller,
-        tenant: &TenantConfig,
+        tenant: &TenantView,
         action: ActionKind,
         subject: Option<&ModSubject>,
+        event_type: Option<&str>,
     ) -> Result<AuthzDecision, ModError> {
         match caller {
             VerifiedCaller::Public => Ok(AuthzDecision::Deny(DenyReason::Unauthenticated)),
@@ -101,46 +102,7 @@ impl ModerationAuthorizer for CompositeAuthorizer {
                 if !touches_space(subject) =>
             {
                 self.public_authorizer
-                    .authorize_command(caller, tenant, action, subject)
-                    .await
-            }
-            VerifiedCaller::DelegatedService {
-                service: DelegatedServiceKind::PeerModerator,
-                acting_did,
-            } => {
-                if peer_action_allowed(action) && self.peer_subject_allowed(subject) {
-                    Ok(AuthzDecision::Allow(self.peer_grant(acting_did)))
-                } else {
-                    Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator))
-                }
-            }
-            VerifiedCaller::ServiceAuth { .. }
-            | VerifiedCaller::LegacyBasicAdmin
-            | VerifiedCaller::DelegatedService { .. } => self
-                .delegated()?
-                .authorize_command(caller, tenant, action, subject)
-                .await
-                .map_err(fail_closed),
-        }
-    }
-
-    async fn authorize_emit_event_detail(
-        &self,
-        caller: &VerifiedCaller,
-        tenant: &TenantConfig,
-        event_type: &str,
-        subject: Option<&ModSubject>,
-    ) -> Result<AuthzDecision, ModError> {
-        match caller {
-            VerifiedCaller::Public => Ok(AuthzDecision::Deny(DenyReason::Unauthenticated)),
-            VerifiedCaller::LegacyBasicAdmin if touches_space(subject) => {
-                Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator))
-            }
-            VerifiedCaller::ServiceAuth { .. } | VerifiedCaller::LegacyBasicAdmin
-                if !touches_space(subject) =>
-            {
-                self.public_authorizer
-                    .authorize_emit_event_detail(caller, tenant, event_type, subject)
+                    .authorize_command(caller, tenant, action, subject, event_type)
                     .await
             }
             VerifiedCaller::DelegatedService {
@@ -150,18 +112,25 @@ impl ModerationAuthorizer for CompositeAuthorizer {
                 if !self.peer_subject_allowed(subject) {
                     return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
                 }
-                if event_type != EVT_LABEL && event_type != EVT_COMMENT {
-                    return Ok(AuthzDecision::Deny(DenyReason::PolicyDenied(
-                        "event type not allowed by peer moderation policy".to_owned(),
-                    )));
+                if let Some(ev) = event_type {
+                    if ev != EVT_LABEL && ev != EVT_COMMENT {
+                        return Ok(AuthzDecision::Deny(DenyReason::PolicyDenied(
+                            "event type not allowed by peer moderation policy".to_owned(),
+                        )));
+                    }
+                    return Ok(AuthzDecision::Allow(self.peer_grant(acting_did)));
                 }
-                Ok(AuthzDecision::Allow(self.peer_grant(acting_did)))
+                if peer_action_allowed(action) {
+                    Ok(AuthzDecision::Allow(self.peer_grant(acting_did)))
+                } else {
+                    Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator))
+                }
             }
             VerifiedCaller::ServiceAuth { .. }
             | VerifiedCaller::LegacyBasicAdmin
             | VerifiedCaller::DelegatedService { .. } => self
                 .delegated()?
-                .authorize_emit_event_detail(caller, tenant, event_type, subject)
+                .authorize_command(caller, tenant, action, subject, event_type)
                 .await
                 .map_err(fail_closed),
         }
@@ -170,7 +139,7 @@ impl ModerationAuthorizer for CompositeAuthorizer {
     async fn read_scope(
         &self,
         caller: &VerifiedCaller,
-        tenant: &TenantConfig,
+        tenant: &TenantView,
         action: ActionKind,
     ) -> Result<ReadDecision, ModError> {
         match caller {
@@ -178,7 +147,7 @@ impl ModerationAuthorizer for CompositeAuthorizer {
                 can_read_public: false,
                 space_access: SpaceReadFilter::None,
             }),
-            VerifiedCaller::ServiceAuth { .. } | VerifiedCaller::LegacyBasicAdmin => {
+            VerifiedCaller::LegacyBasicAdmin => {
                 let decision = self
                     .public_authorizer
                     .read_scope(caller, tenant, action)
@@ -186,6 +155,26 @@ impl ModerationAuthorizer for CompositeAuthorizer {
                 Ok(ReadDecision {
                     can_read_public: decision.can_read_public,
                     space_access: SpaceReadFilter::None,
+                })
+            }
+            VerifiedCaller::ServiceAuth { .. } => {
+                let public_decision = self
+                    .public_authorizer
+                    .read_scope(caller, tenant, action)
+                    .await?;
+                let space_access = match self.delegated_authorizer.as_ref() {
+                    Some(delegated) => {
+                        delegated
+                            .read_scope(caller, tenant, action)
+                            .await
+                            .map_err(fail_closed)?
+                            .space_access
+                    }
+                    None => SpaceReadFilter::None,
+                };
+                Ok(ReadDecision {
+                    can_read_public: public_decision.can_read_public,
+                    space_access,
                 })
             }
             VerifiedCaller::DelegatedService {
@@ -227,8 +216,7 @@ impl ModerationAuthorizer for CompositeAuthorizer {
 mod tests {
     use super::*;
     use crate::authz::deny_all::DenyAllAuthorizer;
-    use crate::config::{DaemonConfig, ServiceTokens};
-    use rsky_moderation_core::{Did, SpaceRef};
+    use rsky_moderation_core::{Did, Nsid, SpaceRef};
     use std::collections::BTreeSet;
 
     struct Down;
@@ -238,45 +226,59 @@ mod tests {
         async fn authorize_command(
             &self,
             _: &VerifiedCaller,
-            _: &TenantConfig,
+            _: &TenantView,
             _: ActionKind,
             _: Option<&ModSubject>,
+            _: Option<&str>,
         ) -> Result<AuthzDecision, ModError> {
             Err(ModError::Internal(
                 "connection refused to authz backend".to_owned(),
             ))
         }
-        async fn authorize_emit_event_detail(
-            &self,
-            _: &VerifiedCaller,
-            _: &TenantConfig,
-            _: &str,
-            _: Option<&ModSubject>,
-        ) -> Result<AuthzDecision, ModError> {
-            Err(ModError::Unavailable("down".to_owned()))
-        }
         async fn read_scope(
             &self,
             _: &VerifiedCaller,
-            _: &TenantConfig,
+            _: &TenantView,
             _: ActionKind,
         ) -> Result<ReadDecision, ModError> {
             Err(ModError::Unavailable("down".to_owned()))
         }
     }
 
-    fn tenant() -> TenantConfig {
-        TenantConfig {
+    struct SpaceOnlyAllow(String);
+
+    #[async_trait]
+    impl ModerationAuthorizer for SpaceOnlyAllow {
+        async fn authorize_command(
+            &self,
+            _: &VerifiedCaller,
+            _: &TenantView,
+            _: ActionKind,
+            _: Option<&ModSubject>,
+            _: Option<&str>,
+        ) -> Result<AuthzDecision, ModError> {
+            Ok(AuthzDecision::Allow(GrantSpec::default()))
+        }
+        async fn read_scope(
+            &self,
+            _: &VerifiedCaller,
+            _: &TenantView,
+            _: ActionKind,
+        ) -> Result<ReadDecision, ModError> {
+            Ok(ReadDecision {
+                can_read_public: false,
+                space_access: SpaceReadFilter::Allow {
+                    allowed_authority_types: Vec::new(),
+                    allowed_space_uris: vec![self.0.clone()],
+                },
+            })
+        }
+    }
+
+    fn tenant() -> TenantView {
+        TenantView {
             labeler_did: Did::parse("did:plc:labelerlabelerlabeler00").expect("did"),
-            public_url: "http://localhost".to_owned(),
-            appview_url: None,
-            appview_did: None,
-            pds_url: None,
-            pds_did: None,
-            signing_key_hex: None,
-            service_tokens: ServiceTokens::default(),
             peer_mod_policy: PeerModPolicy::default(),
-            daemons: DaemonConfig::default(),
         }
     }
 
@@ -305,7 +307,7 @@ mod tests {
             acting_did: Did::parse("did:plc:ewvi7nxzyoun6zhxrhs64oiz").expect("did"),
         };
         let err = authz
-            .authorize_command(&app, &t, ActionKind::EmitEvent, None)
+            .authorize_command(&app, &t, ActionKind::EmitEvent, None, None)
             .await
             .expect_err("must fail closed");
         assert_eq!(err.http_status_code(), 503);
@@ -319,17 +321,59 @@ mod tests {
         let other = ModSubject::Space(space("b"));
         assert!(matches!(
             authz
-                .authorize_emit_event_detail(&peer, &t, EVT_LABEL, Some(&ok))
+                .authorize_command(&peer, &t, ActionKind::EmitEvent, Some(&ok), Some(EVT_LABEL))
                 .await
                 .expect("decision"),
             AuthzDecision::Allow(GrantSpec { allowed_label_vals: Some(ref v), .. }) if v.contains("spam")
         ));
         assert!(matches!(
             authz
-                .authorize_emit_event_detail(&peer, &t, EVT_LABEL, Some(&other))
+                .authorize_command(
+                    &peer,
+                    &t,
+                    ActionKind::EmitEvent,
+                    Some(&other),
+                    Some(EVT_LABEL)
+                )
                 .await
                 .expect("decision"),
             AuthzDecision::Deny(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn service_auth_merges_delegated_space_read_scope() {
+        let uri = space("a").to_string();
+        let authz = CompositeAuthorizer::new(
+            Arc::new(DenyAllAuthorizer::new()),
+            Some(Arc::new(SpaceOnlyAllow(uri.clone()))),
+            PeerModPolicy::default(),
+        );
+        let t = tenant();
+        let svc = VerifiedCaller::ServiceAuth {
+            did: Did::parse("did:plc:ewvi7nxzyoun6zhxrhs64oiz").expect("did"),
+            lxm: Nsid::parse("tools.ozone.moderation.queryStatuses").expect("nsid"),
+        };
+        let dec = authz
+            .read_scope(&svc, &t, ActionKind::QueryStatuses)
+            .await
+            .expect("read_scope");
+        assert!(!dec.can_read_public);
+        assert_eq!(
+            dec.space_access,
+            SpaceReadFilter::Allow {
+                allowed_authority_types: Vec::new(),
+                allowed_space_uris: vec![uri],
+            }
+        );
+        let basic = authz
+            .read_scope(
+                &VerifiedCaller::LegacyBasicAdmin,
+                &t,
+                ActionKind::QueryStatuses,
+            )
+            .await
+            .expect("basic read_scope");
+        assert_eq!(basic.space_access, SpaceReadFilter::None);
     }
 }

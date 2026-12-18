@@ -60,6 +60,12 @@ impl Default for DaemonConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct TenantView {
+    pub labeler_did: Did,
+    pub peer_mod_policy: PeerModPolicy,
+}
+
 #[derive(Clone)]
 pub struct TenantConfig {
     pub labeler_did: Did,
@@ -72,6 +78,29 @@ pub struct TenantConfig {
     pub service_tokens: ServiceTokens,
     pub peer_mod_policy: PeerModPolicy,
     pub daemons: DaemonConfig,
+}
+
+impl TenantConfig {
+    pub fn view(&self) -> TenantView {
+        TenantView {
+            labeler_did: self.labeler_did.clone(),
+            peer_mod_policy: self.peer_mod_policy.clone(),
+        }
+    }
+
+    pub fn pds_target(&self) -> Option<crate::daemons::XrpcServiceTarget> {
+        Some(crate::daemons::XrpcServiceTarget {
+            url: self.pds_url.clone()?,
+            did: self.pds_did.clone()?,
+        })
+    }
+
+    pub fn appview_target(&self) -> Option<crate::daemons::XrpcServiceTarget> {
+        Some(crate::daemons::XrpcServiceTarget {
+            url: self.appview_url.clone()?,
+            did: self.appview_did.clone()?,
+        })
+    }
 }
 
 impl fmt::Debug for TenantConfig {

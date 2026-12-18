@@ -33,7 +33,6 @@ WHERE "confirmedAt" IS NULL
   AND id > $3
 ORDER BY id ASC
 LIMIT $4
-FOR UPDATE SKIP LOCKED
 "#;
 
 pub async fn try_acquire_leader_lock<C: GenericClient>(

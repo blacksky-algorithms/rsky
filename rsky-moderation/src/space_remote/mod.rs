@@ -110,11 +110,6 @@ pub trait ReporterAccessChecker: Send + Sync {
     ) -> Result<bool, ModError>;
 }
 
-#[async_trait]
-pub trait SpaceRecordHydrator: Send + Sync {
-    async fn fetch_record(&self, subject: &ModSubject) -> Result<Option<Value>, ModError>;
-}
-
 fn space_ref(space_uri: &str) -> Result<SpaceRef, LabelerCallError> {
     SpaceRef::parse(space_uri)
         .map_err(|e| LabelerCallError::Permanent(format!("invalid space uri: {e}")))
@@ -136,6 +131,10 @@ impl RemoteAtprotoSpaceAdapter {
             labeler_did,
             clock,
         }
+    }
+
+    pub fn labeler_did(&self) -> &Did {
+        &self.labeler_did
     }
 
     async fn ensure_delegation(
@@ -215,35 +214,6 @@ impl LabelerXrpcClient for RemoteAtprotoSpaceAdapter {
     }
 }
 
-#[async_trait]
-impl SpaceRecordHydrator for RemoteAtprotoSpaceAdapter {
-    async fn fetch_record(&self, subject: &ModSubject) -> Result<Option<Value>, ModError> {
-        let ModSubject::SpaceRecord {
-            space,
-            author,
-            collection,
-            rkey,
-            ..
-        } = subject
-        else {
-            return Ok(None);
-        };
-        let req = SpaceGetRecord {
-            space: space.to_string(),
-            repo: author.to_string(),
-            collection: collection.to_string(),
-            rkey: rkey.to_string(),
-        };
-        match self.inner.space_get_record(&self.labeler_did, req).await {
-            Ok(v) => Ok(v),
-            Err(LabelerCallError::NotFound | LabelerCallError::SpaceForbidden) => Ok(None),
-            Err(_) => Err(ModError::Unavailable(
-                "space record hydration unavailable".to_owned(),
-            )),
-        }
-    }
-}
-
 const NO_SPACE_ACCESS: &str = "caller does not have access to this space";
 
 /// Reporter-standing gate for space reports. Standing is decided before any
@@ -251,13 +221,13 @@ const NO_SPACE_ACCESS: &str = "caller does not have access to this space";
 /// refusal is identical whether or not the subject exists.
 pub struct SpaceReportGate {
     checker: Arc<dyn ReporterAccessChecker>,
-    hydrator: Option<Arc<dyn SpaceRecordHydrator>>,
+    hydrator: Option<(Arc<dyn LabelerXrpcClient>, Did)>,
 }
 
 impl SpaceReportGate {
     pub fn new(
         checker: Arc<dyn ReporterAccessChecker>,
-        hydrator: Option<Arc<dyn SpaceRecordHydrator>>,
+        hydrator: Option<(Arc<dyn LabelerXrpcClient>, Did)>,
     ) -> Self {
         Self { checker, hydrator }
     }
@@ -287,68 +257,88 @@ impl SpaceReportGate {
         if !allowed {
             return Err(ModError::Forbidden(NO_SPACE_ACCESS.to_owned()));
         }
-        let Some(hydrator) = &self.hydrator else {
+        let Some((client, labeler_did)) = &self.hydrator else {
             return Ok(None);
         };
-        Ok(hydrator.fetch_record(subject).await.ok().flatten())
+        let ModSubject::SpaceRecord {
+            space,
+            author,
+            collection,
+            rkey,
+            ..
+        } = subject
+        else {
+            return Ok(None);
+        };
+        let req = SpaceGetRecord {
+            space: space.to_string(),
+            repo: author.to_string(),
+            collection: collection.to_string(),
+            rkey: rkey.to_string(),
+        };
+        match client.space_get_record(labeler_did, req).await {
+            Ok(snapshot) => Ok(snapshot),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    space = %space,
+                    "space record hydration failed; proceeding without snapshot"
+                );
+                Ok(None)
+            }
+        }
     }
 }
 
 #[cfg(feature = "postgres")]
-pub use pg_entry::*;
+pub struct SpacesRuntimeConfig {
+    pub pool: deadpool_postgres::Pool,
+    pub labeler_did: Did,
+    pub clock: Arc<dyn Clock>,
+    pub public_authorizer: Arc<dyn crate::authz::ModerationAuthorizer>,
+    pub delegated_authorizer: Arc<dyn crate::authz::ModerationAuthorizer>,
+    pub peer_mod_policy: crate::config::PeerModPolicy,
+    pub reporter_checker: Arc<dyn ReporterAccessChecker>,
+    pub labeler_client: Arc<dyn LabelerXrpcClient>,
+    pub outbox_config: outbox_worker::OutboxWorkerConfig,
+}
 
 #[cfg(feature = "postgres")]
-mod pg_entry {
-    use super::SpaceReportGate;
-    use crate::authz::ReadScope;
-    use crate::host::space_handlers;
-    use crate::host::OzoneHost;
-    use crate::store::space_pg::{
-        SpaceEventQuery, SpaceEventRow, SpaceStatusQuery, SpaceStatusRow,
-    };
-    use rsky_moderation_core::command::{CreateReportCmd, CreateReportOutput};
-    use rsky_moderation_core::{ModCommand, ModError, VerifiedCaller};
+pub struct SpacesRuntime {
+    pub authorizer: Arc<crate::authz::composite::CompositeAuthorizer>,
+    pub report_gate: Arc<SpaceReportGate>,
+    pub outbox_worker: Arc<outbox_worker::SpaceLabelOutboxWorker>,
+}
 
-    /// Space `createReport` with reporter standing + snapshot capture. Authorization
-    /// runs first, then the gate, then the write.
-    pub async fn create_gated_space_report<'a>(
-        host: &'a OzoneHost,
-        caller: &VerifiedCaller,
-        cmd: CreateReportCmd,
-        gate: &'a SpaceReportGate,
-    ) -> Result<CreateReportOutput, ModError> {
-        if !cmd.touches_spaces() {
-            return Err(ModError::InvalidRequest(
-                "gated space report requires a space subject".to_owned(),
-            ));
+#[cfg(feature = "postgres")]
+impl SpacesRuntime {
+    pub fn build(cfg: SpacesRuntimeConfig) -> Self {
+        let adapter = Arc::new(RemoteAtprotoSpaceAdapter::new(
+            Arc::clone(&cfg.labeler_client),
+            cfg.labeler_did.clone(),
+            Arc::clone(&cfg.clock),
+        ));
+        let authorizer = Arc::new(crate::authz::composite::CompositeAuthorizer::new(
+            cfg.public_authorizer,
+            Some(cfg.delegated_authorizer),
+            cfg.peer_mod_policy,
+        ));
+        let report_gate = Arc::new(SpaceReportGate::new(
+            cfg.reporter_checker,
+            Some((cfg.labeler_client, cfg.labeler_did)),
+        ));
+        let outbox_wakeup = Arc::new(tokio::sync::Notify::new());
+        let outbox_worker = Arc::new(outbox_worker::SpaceLabelOutboxWorker::new(
+            cfg.pool,
+            adapter,
+            cfg.clock,
+            outbox_wakeup,
+            cfg.outbox_config,
+        ));
+        Self {
+            authorizer,
+            report_gate,
+            outbox_worker,
         }
-        host.execute(caller, cmd, move |h, authorized| async move {
-            space_handlers::do_space_create_report_gated(h, authorized, Some(gate)).await
-        })
-        .await
-    }
-
-    pub async fn space_query_statuses(
-        host: &OzoneHost,
-        scope: &ReadScope,
-        filter: &SpaceStatusQuery,
-    ) -> Result<Vec<SpaceStatusRow>, ModError> {
-        space_handlers::do_space_query_statuses(host, scope, filter).await
-    }
-
-    pub async fn space_query_events(
-        host: &OzoneHost,
-        scope: &ReadScope,
-        filter: &SpaceEventQuery,
-    ) -> Result<Vec<SpaceEventRow>, ModError> {
-        space_handlers::do_space_query_events(host, scope, filter).await
-    }
-
-    pub async fn space_get_event(
-        host: &OzoneHost,
-        scope: &ReadScope,
-        id: i64,
-    ) -> Result<Option<SpaceEventRow>, ModError> {
-        space_handlers::do_space_get_event(host, scope, id).await
     }
 }

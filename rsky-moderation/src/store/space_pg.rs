@@ -1,12 +1,10 @@
 use crate::authz::ReadScope;
-use crate::store::{SpaceCommitOutcome, SpaceModStore};
-use async_trait::async_trait;
+use crate::store::SpaceCommitOutcome;
 use deadpool_postgres::Pool;
 use rsky_moderation_core::space_sm::{
-    decode_plan_part, DescNullsLastKey, SpaceBanOp, SpaceEventPlan, SpaceReportPlan,
-    SpaceStatusRecord, OUTBOX_OP_CREATE, OUTBOX_OP_DELETE,
+    DescNullsLastKey, SpaceBanOp, SpaceStatusRecord, OUTBOX_OP_CREATE, OUTBOX_OP_DELETE,
 };
-use rsky_moderation_core::{ModError, SpaceReadFilter, SpaceWritePlan};
+use rsky_moderation_core::{ModError, ModSubject, SpaceReadFilter, SpaceWritePlan};
 use serde_json::Value;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{GenericClient, Row};
@@ -543,11 +541,10 @@ pub async fn apply_space_plan(
     tx: &tokio_postgres::Transaction<'_>,
     plan: &SpaceWritePlan,
 ) -> Result<SpaceCommitOutcome, ModError> {
-    let event_value = plan
+    let ev = plan
         .event
         .as_ref()
         .ok_or_else(|| ModError::Internal("space plan has no event".to_owned()))?;
-    let ev: SpaceEventPlan = decode_plan_part(event_value)?;
 
     let event_id: i64 = tx
         .query_one(
@@ -579,8 +576,7 @@ pub async fn apply_space_plan(
     }
 
     let mut status_id = None;
-    if let Some(v) = &plan.next_status {
-        let s: SpaceStatusRecord = decode_plan_part(v)?;
+    if let Some(s) = &plan.next_status {
         if s.tenant_did != ev.tenant_did || s.subject_key != ev.subject_key {
             return Err(ModError::Internal(
                 "space plan status/event subject mismatch".to_owned(),
@@ -620,8 +616,7 @@ pub async fn apply_space_plan(
         status_id = Some(id);
     }
 
-    if let Some(v) = &plan.report {
-        let r: SpaceReportPlan = decode_plan_part(v)?;
+    if let Some(r) = &plan.report {
         tx.execute(
             SQL_INSERT_SPACE_REPORT,
             &[
@@ -689,8 +684,8 @@ pub async fn apply_space_plan(
         .map_err(pg_err)?;
     }
 
-    if let Some(v) = &plan.ban_op {
-        match decode_plan_part::<SpaceBanOp>(v)? {
+    if let Some(ban_op) = &plan.ban_op {
+        match ban_op {
             SpaceBanOp::Ban {
                 tenant_did,
                 space_uri,
@@ -753,12 +748,7 @@ impl PgSpaceModStore {
     }
 
     pub async fn run_migrations(&self) -> Result<(), ModError> {
-        let client = self.client().await?;
-        client
-            .batch_execute(RSKY_MOD_INIT_SQL)
-            .await
-            .map_err(|e| ModError::Internal(format!("rsky_mod migration failed: {e}")))?;
-        Ok(())
+        run_space_migrations(&self.pool).await
     }
 
     pub async fn query_space_statuses(
@@ -809,21 +799,57 @@ impl PgSpaceModStore {
     }
 }
 
-#[async_trait]
-impl SpaceModStore for PgSpaceModStore {
-    async fn apply_space_plan(
-        &self,
-        plan: &SpaceWritePlan,
-    ) -> Result<SpaceCommitOutcome, ModError> {
-        let mut client = self.client().await?;
-        let tx = client
-            .transaction()
-            .await
-            .map_err(|e| ModError::Internal(format!("begin tx failed: {e}")))?;
-        let outcome = apply_space_plan(&tx, plan).await?;
-        tx.commit()
-            .await
-            .map_err(|e| ModError::Internal(format!("commit tx failed: {e}")))?;
-        Ok(outcome)
+pub async fn run_space_migrations(pool: &Pool) -> Result<(), ModError> {
+    let client = pool
+        .get()
+        .await
+        .map_err(|e| ModError::Unavailable(format!("postgres pool error: {e}")))?;
+    client
+        .batch_execute(RSKY_MOD_INIT_SQL)
+        .await
+        .map_err(|e| ModError::Internal(format!("rsky_mod migration failed: {e}")))?;
+    client
+        .execute(
+            "INSERT INTO rsky_mod.schema_migrations (version) VALUES (1) ON CONFLICT (version) DO NOTHING",
+            &[],
+        )
+        .await
+        .map_err(|e| ModError::Internal(format!("rsky_mod migration record failed: {e}")))?;
+    Ok(())
+}
+
+pub async fn commit_space_transition<F>(
+    pool: &Pool,
+    tenant_did: &str,
+    subject: &ModSubject,
+    ban_guard: Option<(&str, &str, &str)>,
+    build: F,
+) -> Result<SpaceCommitOutcome, ModError>
+where
+    F: FnOnce(Option<&SpaceStatusRecord>) -> Result<SpaceWritePlan, ModError>,
+{
+    let subject_key = subject.canonical_key();
+    let mut client = pool
+        .get()
+        .await
+        .map_err(|e| ModError::Unavailable(format!("postgres pool error: {e}")))?;
+    let tx = client.transaction().await.map_err(pg_err)?;
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+        &[&tenant_did, &subject_key],
+    )
+    .await
+    .map_err(pg_err)?;
+    if let Some((space_uri, member_did, now_iso)) = ban_guard {
+        if is_member_banned_with(&*tx, tenant_did, space_uri, member_did, now_iso).await? {
+            return Err(ModError::Forbidden(
+                "caller does not have access to this space".to_owned(),
+            ));
+        }
     }
+    let current = load_space_status_for_update(&*tx, tenant_did, &subject_key).await?;
+    let plan = build(current.as_ref())?;
+    let outcome = apply_space_plan(&tx, &plan).await?;
+    tx.commit().await.map_err(pg_err)?;
+    Ok(outcome)
 }

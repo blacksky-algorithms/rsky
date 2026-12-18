@@ -7,13 +7,14 @@ use rsky_moderation::authz::composite::CompositeAuthorizer;
 use rsky_moderation::authz::ozone_member::{MemberRecord, OzoneMemberAuthorizer, ROLE_ADMIN};
 use rsky_moderation::authz::ModerationAuthorizer;
 use rsky_moderation::clock::{Clock, FakeClock};
-use rsky_moderation::config::{DaemonConfig, PeerModPolicy, ServiceTokens, TenantConfig};
+use rsky_moderation::config::{
+    DaemonConfig, PeerModPolicy, ServiceTokens, TenantConfig, TenantView,
+};
 use rsky_moderation::host::OzoneHost;
 use rsky_moderation::space_remote::outbox_worker::{OutboxWorkerConfig, SpaceLabelOutboxWorker};
 use rsky_moderation::space_remote::{
-    create_gated_space_report, ClientAttestation, CreateRecordOutput, LabelerCallError,
-    LabelerXrpcClient, ReporterAccessChecker, SpaceCreateRecord, SpaceDeleteRecord, SpaceGetRecord,
-    SpaceRecordHydrator, SpaceReportGate,
+    ClientAttestation, CreateRecordOutput, LabelerCallError, LabelerXrpcClient,
+    ReporterAccessChecker, SpaceCreateRecord, SpaceDeleteRecord, SpaceGetRecord, SpaceReportGate,
 };
 use rsky_moderation::store::ozone_pg::aux::{
     SQL_LIST_COMMUNICATION_TEMPLATES, SQL_LIST_MEMBERS, SQL_QUERY_SAFELINK_EVENTS,
@@ -25,10 +26,10 @@ use rsky_moderation::store::ozone_pg::labels::{
 };
 use rsky_moderation::store::ozone_pg::{LabelSigner, OzonePgStore};
 use rsky_moderation::store::space_pg::{
-    PgSpaceModStore, SpaceCursor, SpaceEventQuery, SpaceStatusQuery, SpaceStatusSort,
-    SQL_GET_SPACE_STATUS_FOR_UPDATE, SQL_IS_MEMBER_BANNED,
+    apply_space_plan, PgSpaceModStore, SpaceCursor, SpaceEventQuery, SpaceStatusQuery,
+    SpaceStatusSort, SQL_GET_SPACE_STATUS_FOR_UPDATE, SQL_IS_MEMBER_BANNED,
 };
-use rsky_moderation::store::{ModerationStorage, SpaceModStore};
+use rsky_moderation::store::ModerationStorage;
 use rsky_moderation_core::command::{
     CreateReportCmd, EmitEventCmd, GetEventCmd, QueryEventsCmd, QueryStatusesCmd,
 };
@@ -138,9 +139,10 @@ impl ModerationAuthorizer for FakeDelegated {
     async fn authorize_command(
         &self,
         caller: &VerifiedCaller,
-        _: &TenantConfig,
+        _: &TenantView,
         _: ActionKind,
         _: Option<&ModSubject>,
+        _: Option<&str>,
     ) -> Result<AuthzDecision, ModError> {
         if self.down.load(Ordering::SeqCst) {
             return Err(ModError::Internal("authz backend timeout".to_owned()));
@@ -151,21 +153,10 @@ impl ModerationAuthorizer for FakeDelegated {
         }))
     }
 
-    async fn authorize_emit_event_detail(
-        &self,
-        caller: &VerifiedCaller,
-        t: &TenantConfig,
-        _: &str,
-        subject: Option<&ModSubject>,
-    ) -> Result<AuthzDecision, ModError> {
-        self.authorize_command(caller, t, ActionKind::EmitEvent, subject)
-            .await
-    }
-
     async fn read_scope(
         &self,
         _: &VerifiedCaller,
-        _: &TenantConfig,
+        _: &TenantView,
         _: ActionKind,
     ) -> Result<ReadDecision, ModError> {
         if self.down.load(Ordering::SeqCst) {
@@ -192,14 +183,46 @@ impl ReporterAccessChecker for FakeReporterAccess {
     }
 }
 
-struct CountingHydrator {
+struct CountingHydratorClient {
     calls: AtomicUsize,
     snapshot: Value,
 }
 
 #[async_trait]
-impl SpaceRecordHydrator for CountingHydrator {
-    async fn fetch_record(&self, _: &ModSubject) -> Result<Option<Value>, ModError> {
+impl LabelerXrpcClient for CountingHydratorClient {
+    async fn get_delegation_token(
+        &self,
+        _: &Did,
+        _: &SpaceRef,
+    ) -> Result<String, LabelerCallError> {
+        Err(LabelerCallError::Permanent("unused".to_owned()))
+    }
+
+    async fn get_client_attestation(&self, _: &str) -> Result<ClientAttestation, LabelerCallError> {
+        Err(LabelerCallError::Permanent("unused".to_owned()))
+    }
+
+    async fn space_create_record(
+        &self,
+        _: &Did,
+        _: SpaceCreateRecord,
+    ) -> Result<CreateRecordOutput, LabelerCallError> {
+        Err(LabelerCallError::Permanent("unused".to_owned()))
+    }
+
+    async fn space_delete_record(
+        &self,
+        _: &Did,
+        _: SpaceDeleteRecord,
+    ) -> Result<(), LabelerCallError> {
+        Err(LabelerCallError::Permanent("unused".to_owned()))
+    }
+
+    async fn space_get_record(
+        &self,
+        _: &Did,
+        _: SpaceGetRecord,
+    ) -> Result<Option<Value>, LabelerCallError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(Some(self.snapshot.clone()))
     }
@@ -258,7 +281,6 @@ async fn fixture(
         clock,
         ModerationStorage::Postgres {
             ozone: ozone.clone(),
-            spaces: spaces.clone(),
         },
     );
     Fixture {
@@ -501,34 +523,38 @@ async fn pg_f3_zero_public_leak_and_anti_oracle() {
         .expect_err("unconfigured space report gate must fail closed");
     assert!(matches!(unconfigured_err, ModError::Unavailable(_)));
 
-    let allow_gate = SpaceReportGate::new(
+    let allow_gate = Arc::new(SpaceReportGate::new(
         Arc::new(FakeReporterAccess {
             allow: true,
             ..Default::default()
         }),
-        Some(Arc::new(CountingHydrator {
-            calls: AtomicUsize::new(0),
-            snapshot: json!({"text": format!("snapshot {canary}")}),
-        })),
-    );
-    let first = create_gated_space_report(
-        &fx.host,
-        &service(&reporter),
-        report(&rec, &rec_raw, reason_spam, &format!("report {canary}")),
-        &allow_gate,
-    )
-    .await
-    .expect("space report");
+        Some((
+            Arc::new(CountingHydratorClient {
+                calls: AtomicUsize::new(0),
+                snapshot: json!({"text": format!("snapshot {canary}")}),
+            }) as Arc<dyn LabelerXrpcClient>,
+            labeler.clone(),
+        )),
+    ));
+    let mut fx = fx;
+    fx.host = fx.host.with_space_report_gate(allow_gate);
+    let first = fx
+        .host
+        .create_report(
+            &service(&reporter),
+            report(&rec, &rec_raw, reason_spam, &format!("report {canary}")),
+        )
+        .await
+        .expect("space report");
     assert!(first.id < 0);
 
-    create_gated_space_report(
-        &fx.host,
-        &service(&reporter),
-        report(&rec, &rec_raw, reason_spam, &format!("gated {canary}")),
-        &allow_gate,
-    )
-    .await
-    .expect("gated report");
+    fx.host
+        .create_report(
+            &service(&reporter),
+            report(&rec, &rec_raw, reason_spam, &format!("gated {canary}")),
+        )
+        .await
+        .expect("gated report");
 
     let m = app(&moderator);
     let mut event_ids = Vec::new();
@@ -572,22 +598,21 @@ async fn pg_f3_zero_public_leak_and_anti_oracle() {
         .await
         .expect("ban lookup"));
     // Banned author keeps appeal standing on their own record.
-    create_gated_space_report(
-        &fx.host,
-        &service(&author),
-        report(&rec, &rec_raw, reason_appeal, &format!("appeal {canary}")),
-        &allow_gate,
-    )
-    .await
-    .expect("banned author appeal");
-    let denied = create_gated_space_report(
-        &fx.host,
-        &service(&author),
-        report(&rec, &rec_raw, reason_spam, "spam"),
-        &allow_gate,
-    )
-    .await
-    .expect_err("banned member cannot file non-appeal report");
+    fx.host
+        .create_report(
+            &service(&author),
+            report(&rec, &rec_raw, reason_appeal, &format!("appeal {canary}")),
+        )
+        .await
+        .expect("banned author appeal");
+    let denied = fx
+        .host
+        .create_report(
+            &service(&author),
+            report(&rec, &rec_raw, reason_spam, "spam"),
+        )
+        .await
+        .expect_err("banned member cannot file non-appeal report");
     assert_eq!(denied.http_status_code(), 403);
 
     // Positive control: canaries landed in rsky_mod.
@@ -645,14 +670,14 @@ async fn pg_f3_zero_public_leak_and_anti_oracle() {
         .await
         .expect("queryLabels public");
     assert!(!pub_labels.is_empty());
-    for caller in [service(&admin)] {
+    // LegacyBasicAdmin is hardcoded-denied from spaces: zero canary leak on all read paths.
+    for caller in [VerifiedCaller::LegacyBasicAdmin] {
         let statuses = fx
             .host
             .query_statuses(
                 &caller,
                 QueryStatusesCmd {
                     params: json!({"limit": 100}),
-                    include_spaces: false,
                 },
             )
             .await
@@ -664,7 +689,6 @@ async fn pg_f3_zero_public_leak_and_anti_oracle() {
                 &caller,
                 QueryEventsCmd {
                     params: json!({"limit": 100}),
-                    include_spaces: false,
                 },
             )
             .await
@@ -677,9 +701,39 @@ async fn pg_f3_zero_public_leak_and_anti_oracle() {
         {
             assert!(!e.client_message().contains(&canary));
         } else {
-            panic!("public getEvent must not return a space event");
+            panic!("LegacyBasicAdmin getEvent must not return a space event");
         }
     }
+
+    // ServiceAuth merges delegated ReadScope: admin with FakeDelegated space scope CAN read in-scope space rows.
+    let svc_statuses = fx
+        .host
+        .query_statuses(
+            &service(&admin),
+            QueryStatusesCmd {
+                params: json!({"limit": 100}),
+            },
+        )
+        .await
+        .expect("service auth queryStatuses");
+    assert!(svc_statuses.to_string().contains(&canary));
+    let svc_events = fx
+        .host
+        .query_events(
+            &service(&admin),
+            QueryEventsCmd {
+                params: json!({"limit": 100}),
+            },
+        )
+        .await
+        .expect("service auth queryEvents");
+    assert!(svc_events.to_string().contains(&canary));
+    let svc_ev = fx
+        .host
+        .get_event(&service(&admin), GetEventCmd { id: event_ids[0] })
+        .await
+        .expect("service auth getEvent in-scope space event");
+    assert_eq!(svc_ev.get("id").and_then(Value::as_i64), Some(event_ids[0]));
 
     // Anti-oracle: getEvent outside ReadScope.
     let app_scope = fx
@@ -738,29 +792,36 @@ async fn pg_f3_zero_public_leak_and_anti_oracle() {
 
     // Anti-oracle: reporter without standing, existing vs non-existent subject.
     let deny_checker = Arc::new(FakeReporterAccess::default());
-    let hydrator = Arc::new(CountingHydrator {
+    let hydrator = Arc::new(CountingHydratorClient {
         calls: AtomicUsize::new(0),
         snapshot: json!({}),
     });
-    let deny_gate = SpaceReportGate::new(deny_checker.clone(), Some(hydrator.clone()));
+    let deny_gate = Arc::new(SpaceReportGate::new(
+        deny_checker.clone(),
+        Some((
+            hydrator.clone() as Arc<dyn LabelerXrpcClient>,
+            labeler.clone(),
+        )),
+    ));
+    fx.host = fx.host.with_space_report_gate(deny_gate);
     let outsider = did(&format!("did:plc:f3leakoutsider{p}"));
     let (ghost, ghost_raw) = space_record(&space, author.as_str(), "3zzzzzzzzzzzz");
-    let e_existing = create_gated_space_report(
-        &fx.host,
-        &service(&outsider),
-        report(&rec, &rec_raw, reason_spam, "x"),
-        &deny_gate,
-    )
-    .await
-    .expect_err("denied");
-    let e_missing = create_gated_space_report(
-        &fx.host,
-        &service(&outsider),
-        report(&ghost, &ghost_raw, reason_spam, "x"),
-        &deny_gate,
-    )
-    .await
-    .expect_err("denied");
+    let e_existing = fx
+        .host
+        .create_report(
+            &service(&outsider),
+            report(&rec, &rec_raw, reason_spam, "x"),
+        )
+        .await
+        .expect_err("denied");
+    let e_missing = fx
+        .host
+        .create_report(
+            &service(&outsider),
+            report(&ghost, &ghost_raw, reason_spam, "x"),
+        )
+        .await
+        .expect_err("denied");
     assert_eq!(err_shape(&e_existing), err_shape(&e_missing));
     assert_eq!(e_existing.http_status_code(), 403);
     assert_eq!(deny_checker.calls.load(Ordering::SeqCst), 2);
@@ -1319,15 +1380,16 @@ async fn pg_f3_outbox_fifo_and_idempotency() {
         subj("3eeeeeeeeeeee"),
     );
     let enqueue = |subject: ModSubject, event: Value| {
-        let store = &store;
+        let pool = pool.clone();
         let tenant = tenant.clone();
         async move {
             let plan =
                 compute_space_transition(None, &tenant, &subject, &event, "did:plc:mod", now_iso)
                     .expect("plan");
-            SpaceModStore::apply_space_plan(store, &plan)
-                .await
-                .expect("apply");
+            let mut client = pool.get().await.expect("client");
+            let tx = client.transaction().await.expect("tx");
+            apply_space_plan(&tx, &plan).await.expect("apply");
+            tx.commit().await.expect("commit");
         }
     };
     enqueue(a.clone(), json!({"$type": EVT_TAKEDOWN})).await;
