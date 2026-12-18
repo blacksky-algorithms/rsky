@@ -17,24 +17,11 @@ postgres = [
 ]
 http = ["dep:axum", "dep:tower", "dep:tower-http", "dep:url"]
 cli = ["postgres", "http", "dep:tracing-subscriber"]
-parity-harness = [
-    "cli",
-    "dep:futures",
-    "dep:reqwest",
-    "dep:serde_ipld_dagcbor",
-    "dep:sha2",
-    "dep:tokio-tungstenite",
-]
 
 [[bin]]
 name = "rsky-ozone"
 path = "src/bin/rsky-ozone.rs"
 required-features = ["cli"]
-
-[[bin]]
-name = "ozone-parity"
-path = "src/bin/ozone-parity.rs"
-required-features = ["parity-harness"]
 
 [dependencies]
 anyhow = "1"
@@ -43,8 +30,6 @@ axum = { version = "0.8", features = ["ws", "macros"], optional = true }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["serde", "clock"] }
 deadpool-postgres = { version = "0.13", optional = true }
-futures = { version = "0.3", optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"], optional = true }
 rsky-common = { workspace = true }
 rsky-crypto = { workspace = true }
 rsky-identity = { workspace = true }
@@ -57,15 +42,12 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pemfile = { version = "2", optional = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
-serde_ipld_dagcbor = { workspace = true, optional = true }
 serde_json = { workspace = true }
-sha2 = { workspace = true, optional = true }
 subtle = "2.6"
 thiserror = "2.0"
 tokio = { workspace = true }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"], optional = true }
 tokio-postgres-rustls = { version = "0.13", optional = true }
-tokio-tungstenite = { version = "0.26", optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 tower-http = { version = "0.6", features = ["cors", "trace"], optional = true }
 tracing = "0.1"

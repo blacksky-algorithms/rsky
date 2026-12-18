@@ -9,4 +9,3 @@ pub mod atproto_bytes;
 pub mod blob_refs;
 pub mod chat;
 pub mod com;
-pub mod tools;
