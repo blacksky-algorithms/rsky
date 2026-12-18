@@ -485,8 +485,11 @@ impl SpaceStore {
     /// checks `deletedAt`. Refusing a deleted space here is ours and stricter,
     /// kept deliberately and pinned by
     /// `a_space_deleted_before_its_first_write_is_still_refused`.
-    /// `RepoNotFound` belongs to `listRepoOps`, which is the one read that
-    /// cannot answer without a repo.
+    ///
+    /// The refusal is called `RepoNotFound` on every one of the seven reads,
+    /// not just the three that cannot answer without a repo, so that the two
+    /// read gates cannot give one space two different names. `space_read_error`
+    /// is where that name is chosen, and says why.
     pub async fn readable_repo_state(&self, space_uri: &str) -> Result<Option<SpaceRepoState>> {
         let space_uri = space_uri.to_string();
         self.db
@@ -763,8 +766,14 @@ impl SpaceStore {
     /// definition and delete the authority's own repo in it -- its records,
     /// blob references and operation log -- in one transaction (0016 beta,
     /// §Space deletion). The repo's row stays, empty and flagged deleted, as
-    /// the record of the deletion the beta has the authority keep, so reads
-    /// answer `SpaceDeleted`. Blobs that nothing else references are released.
+    /// the record of the deletion the beta has the authority keep. Blobs that
+    /// nothing else references are released.
+    ///
+    /// The read methods answer `RepoNotFound` for a space deleted this way --
+    /// `SpaceDeleted` is a name only `authorizeSpaceSync` declares, and the
+    /// rename happens in `space_read_error`. A caller holding a space
+    /// credential is the exception: `space_auth.rs` refuses in the request
+    /// guard, before any handler runs, and still says `SpaceDeleted`.
     ///
     /// Together, because `deleteSpace` answers a retry from the tombstone
     /// alone. Were the two separate, a delete that stopped between them would

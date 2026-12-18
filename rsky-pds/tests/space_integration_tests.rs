@@ -9298,10 +9298,13 @@ async fn space_write_methods_answer_only_their_declared_properties() {
 /// Same space state, two different answers.
 ///
 /// Both now answer `RepoNotFound`, which these lexicons declare and
-/// `SpaceDeleted` is not among them. The reference reaches the same place by
-/// dropping the `space_repo` row in `deleteSpace`: a read of a deleted space
-/// is a read of a space whose repo is not there. This is also what `main`
-/// answered for this half, before the `space_def` check took over.
+/// `SpaceDeleted` is not among them. It is also what `main` answered for this
+/// half, before the `space_def` check took over. The name comes from the
+/// reference's `getRepo`, `getLatestCommit` and `listRepoOps`, which throw it
+/// once `deleteSpace` has dropped the `space_repo` row; the reference's other
+/// four reads have no repo gate and answer an empty list or the specific
+/// not-found instead. rsky refuses all seven, as `main` did, and uses the one
+/// name for all of them so the two read gates cannot disagree.
 ///
 /// Found by `anarres-llm` reviewing #391.
 #[tokio::test]

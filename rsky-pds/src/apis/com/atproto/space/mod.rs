@@ -261,12 +261,22 @@ pub(crate) fn deleted_as_not_found(error: ApiError) -> ApiError {
 /// and no deleted-specific name, so a strict client refuses `SpaceDeleted`
 /// from any of them.
 ///
-/// The name is `RepoNotFound`, which is what the reference answers: its
-/// `deleteSpace` drops the `space_repo` row outright
-/// (`packages/pds/src/actor-store/space/transactor.ts`), and a read that then
-/// finds no repo state throws `RepoNotFound` (`getLatestCommit.ts`,
-/// `listRepoOps.ts`, `getRepo.ts`). The reference keeps `SpaceNotFound` for a
-/// space whose *host account* is missing (`util.ts`), which is not this case.
+/// The name is `RepoNotFound`. For three of the seven that is what the
+/// reference answers: its `deleteSpace` drops the `space_repo` row outright
+/// (`packages/pds/src/actor-store/space/transactor.ts`), and `getRepo.ts`,
+/// `getLatestCommit.ts` and `listRepoOps.ts` throw `RepoNotFound` when they
+/// then find no repo state. The reference keeps `SpaceNotFound` for a space
+/// whose *host account* is missing (`util.ts`), which is not this case.
+///
+/// The other four are not the reference's shape and are not claimed to be.
+/// `listRecords`, `listBlobs`, `getRecord` and `getBlob` have no repo gate
+/// there at all -- only `assertSpaceRead` and `assertRepoAvailability`, which
+/// asks after the *account* -- and `deleteSpace` drops `space_record` and the
+/// blob rows too, so on a deleted space the reference answers an empty list,
+/// `RecordNotFound` or `BlobNotFound`. rsky refuses all seven instead, which
+/// is what `main` already did for these four; this function only decides what
+/// a refusal is called, not whether there is one. `RepoNotFound` is the name
+/// for all seven so that the two read gates cannot disagree about one space.
 ///
 /// The distinction reaches rsky-daemon, which reads a writer's repo through
 /// four of these methods: `from_repo_host_xrpc` maps `RepoNotFound` to
