@@ -74,3 +74,4 @@ tokio-tungstenite = "0.24"
 futures-util = "0.3"
 tower = { version = "0.4", features = ["util"] }
 tempfile = "3"
+tokio-postgres = "0.7"

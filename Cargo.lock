@@ -8262,6 +8262,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-postgres",
  "tokio-tungstenite 0.24.0",
  "tokio-util",
  "tower 0.4.13",
