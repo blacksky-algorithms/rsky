@@ -7,6 +7,12 @@ space can be read as one whole.
 `rsky-daemon --help` lists every setting. Each can be given as an option or as
 an environment variable.
 
+## Metrics
+
+`/metrics` and `/_health` are served with the other routes. With
+`DAEMON_METRICS_PORT` set they are also served alone on that port, on every
+interface, for a scraper on another host.
+
 ## Stream
 
 What is held can be served as `network.bsky.jetstream.spaces.subscribeEvents`.

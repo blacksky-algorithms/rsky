@@ -144,6 +144,11 @@ pub struct HostConfig {
     #[arg(long, env = "DAEMON_STREAM_BIND")]
     pub stream_bind: Option<SocketAddr>,
 
+    /// Port on which only `/metrics` and `/_health` are served, on every
+    /// interface.
+    #[arg(long, env = "DAEMON_METRICS_PORT")]
+    pub metrics_port: Option<u16>,
+
     /// DIDs that may subscribe to the stream.
     #[arg(long, env = "DAEMON_STREAM_SUBSCRIBER_DIDS", value_delimiter = ',')]
     pub stream_subscribers: Vec<String>,
@@ -214,6 +219,7 @@ mod tests {
         assert_eq!(config.space_type, "community.blacksky.feed");
         assert!(!config.permissive_network);
         assert!(config.stream_bind.is_none() && config.stream_subscribers.is_empty());
+        assert!(config.metrics_port.is_none());
         let mut arguments = vec!["rsky-daemon", "--service-did", "did:web:daemon.test"];
         arguments.extend(["--signing-key", "00", "--space-source", "appview"]);
         let config = HostConfig::parse_from(&arguments);
