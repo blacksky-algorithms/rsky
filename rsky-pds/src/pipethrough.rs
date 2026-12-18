@@ -140,6 +140,18 @@ impl<'r> FromRequest<'r> for ProxyRequest<'r> {
     }
 }
 
+impl ProxyRequest<'_> {
+    /// A header of the incoming request, by name. HTTP header names are
+    /// case-insensitive and `headers` is keyed by the name as it was sent,
+    /// so matching one exactly would depend on the client's spelling.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(sent, _)| sent.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
 pub async fn pipethrough(
     req: &ProxyRequest<'_>,
     requester: Option<String>,
@@ -344,8 +356,7 @@ pub async fn format_headers(
     };
     // forward select headers to upstream services
     for header in REQ_HEADERS_TO_FORWARD {
-        let val = req.headers.get(header);
-        if let Some(val) = val {
+        if let Some(val) = req.header(header) {
             headers.insert(header, HeaderValue::from_str(val)?);
         }
     }
@@ -411,8 +422,7 @@ fn remember_proxy_target(header: &str, service_url: &str) {
 }
 
 pub async fn parse_proxy_header(req: &ProxyRequest<'_>) -> Result<Option<ProxyHeader>> {
-    let headers = &req.headers;
-    let proxy_to: Option<&String> = headers.get("atproto-proxy");
+    let proxy_to: Option<&str> = req.header("atproto-proxy");
     match proxy_to {
         None => Ok(None),
         Some(proxy_to) => {
