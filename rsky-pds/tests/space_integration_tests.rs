@@ -9568,26 +9568,31 @@ async fn refusals_carry_the_names_their_lexicons_declare() {
         ),
     ];
 
-    let mut refusals = 0usize;
-    for (method, path_of) in &reads {
-        let declared = declared_errors("space", method);
-        assert!(
-            !declared.is_empty(),
-            "{method}'s lexicon declares no errors at all, so this check is vacuous"
-        );
-        for (case, space) in [
-            ("deleted after a write", &written_uri),
-            ("deleted before any write", &unwritten_uri),
-            ("never created", &absent),
-        ] {
+    // Each case's own count is pinned, rather than one total across all three.
+    // A single floor cannot say what it means to say: the never-created case
+    // alone supplies five refusals, enough to clear a floor of fourteen while
+    // five of the deleted-case reads had quietly started answering 200.
+    //
+    // Both deleted cases refuse on all seven. The never-created case refuses
+    // on five: `listRecords` and `listBlobs` answer an empty 200 for a space
+    // that does not exist, which is the reference's shape rather than an
+    // omission -- its `listRecords.ts` asserts the caller's access and then
+    // lists the space's rows, with no check that the space was ever created,
+    // so an unknown space is an empty one.
+    for (case, space, expected) in [
+        ("deleted after a write", &written_uri, 7usize),
+        ("deleted before any write", &unwritten_uri, 7),
+        ("never created", &absent, 5),
+    ] {
+        let mut refusals = 0usize;
+        for (method, path_of) in &reads {
+            let declared = declared_errors("space", method);
+            assert!(
+                !declared.is_empty(),
+                "{method}'s lexicon declares no errors at all, so this check is vacuous"
+            );
             let (status, body) = get_json(&s.client, &path_of(space), &s.author_token).await;
             if status == Status::Ok {
-                // Not every case is a refusal, and that is the reference's
-                // shape rather than an omission: its `listRecords` asserts the
-                // caller's access and then lists the space's rows, with no
-                // check that the space was ever created, so an unknown space
-                // is an empty one. Only the names it does send are this
-                // test's business.
                 continue;
             }
             let name = body["error"].as_str().unwrap_or_default().to_string();
@@ -9598,11 +9603,9 @@ async fn refusals_carry_the_names_their_lexicons_declare() {
             );
             refusals += 1;
         }
+        assert_eq!(
+            refusals, expected,
+            "{case}: {expected} of the seven reads should refuse, {refusals} did"
+        );
     }
-    // Both deleted cases refuse on all seven reads. Pinned so the sweep cannot
-    // quietly empty itself out if a read stops refusing.
-    assert!(
-        refusals >= 14,
-        "only {refusals} refusals were seen; the deleted cases should refuse on all seven reads"
-    );
 }
