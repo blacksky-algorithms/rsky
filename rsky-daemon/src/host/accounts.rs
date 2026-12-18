@@ -13,7 +13,7 @@ use crate::host::stream::log::{Log, ACTIVE, DELETED, INACTIVE};
 use crate::host::{lock, rows, Host};
 use crate::store::sqlite::db_err;
 use crate::types::Did;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use std::sync::Arc;
 use tokio::task::JoinSet;
@@ -98,6 +98,19 @@ impl Host {
                 let Some(log) = Log::of(tx, now)? else {
                     return Ok(false);
                 };
+                // An answer awaited while there came reason to ask again says
+                // nothing of the account as it now is.
+                let is_asked_anew = tx
+                    .query_row(
+                        "SELECT ask_at IS NOT ?2 FROM accounts WHERE did = ?1",
+                        params![did, pending],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                if is_asked_anew.unwrap_or(true) {
+                    return Ok(false);
+                }
                 let before = log.standing(&did)?.0;
                 let state = state.unwrap_or_else(|| before.clone());
                 let has_changed = log.account(&did, &state)?;
@@ -111,11 +124,9 @@ impl Host {
                 } else if has_changed && before == DELETED {
                     recall_owner(tx, &did, now.timestamp())?;
                 }
-                // Left alone if there was reason to ask again meanwhile.
                 tx.execute(
-                    "UPDATE accounts SET ask_at = NULL, heard = NULL
-                     WHERE did = ?1 AND ask_at = ?2",
-                    params![did, pending],
+                    "UPDATE accounts SET ask_at = NULL, heard = NULL WHERE did = ?1",
+                    [&did],
                 )
                 .map_err(db_err)?;
                 tx.execute(

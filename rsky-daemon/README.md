@@ -29,8 +29,10 @@ What is held can be served as `network.bsky.jetstream.spaces.subscribeEvents`.
   its host cannot be asked, it is kept and asked about again every hour. A host
   that merely lacks an account it said nothing of on the relay may have lost
   it, so its records are kept. An identity event has the account's DID
-  document resolved anew. When the relay cannot be heard from where it was
-  left, the host of every account is asked once.
+  document resolved anew and its host asked. An answer that was awaited while
+  more was heard of the account is not taken, and its host is asked again.
+  When the relay cannot be heard from where it was left, or an account event
+  cannot be read, the host of every account is asked once.
 
 A daemon that keeps the stream also keeps what an account's move leaves behind:
 records that the new host of a writer lacks, or writers that the new host of a

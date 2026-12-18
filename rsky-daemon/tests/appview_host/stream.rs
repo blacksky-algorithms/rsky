@@ -5,7 +5,7 @@ use crate::world::{
 };
 use futures_util::{SinkExt, StreamExt};
 use rsky_daemon::host::identity::ServiceIdentity;
-use rsky_daemon::host::relay::SILENCE;
+use rsky_daemon::host::relay::{read_frame, Heard, PLACE_EVERY, SILENCE};
 use rsky_daemon::host::stream::{log, GET_STATUS, SUBSCRIBE};
 use rsky_daemon::host::Host;
 use rsky_daemon::test_support::{Gate, MockPds};
@@ -244,6 +244,9 @@ fn say(world: &World, did: &str, status: Option<Value>) {
 /// Have the host hear what was said on the relay since.
 async fn hear(world: &World, host: &Host) {
     for account in world.said() {
+        let (Heard::Account(account), _) = read_frame(&account_frame(&account)).unwrap() else {
+            unreachable!()
+        };
         host.hear(&world.relay(), account).await.unwrap();
     }
 }
@@ -1975,10 +1978,143 @@ async fn a_relay_is_heard_from_where_it_was_left() {
         "daemon_relay_account_events_total{held=\"yes\"} 1",
         "daemon_relay_account_events_total{held=\"no\"} 1",
         "daemon_relay_identity_events_total 1",
-        "daemon_relay_gaps_total 1",
+        // Once as the relay was not heard before, once for the account event
+        // that could not be read.
+        "daemon_relay_gaps_total 2",
     ] {
         assert!(metrics.contains(measured), "{measured} in {metrics}");
     }
+}
+
+#[tokio::test]
+async fn a_relay_that_says_nothing_of_accounts_is_still_heard_from_where_it_was_left() {
+    let world = World::new().await;
+    let Served { host, .. } = serve(&world).await;
+    let relay = world.relay();
+    let commits = |seqs: std::ops::RangeInclusive<u32>| {
+        let commit = |seq| frame(&json!({ "op": 1, "t": "#commit" }), &json!({ "seq": seq }));
+        seqs.map(commit).collect::<Vec<_>>()
+    };
+
+    // The first event heard gives a place to go on from.
+    world.services().relayed = commits(1..=5);
+    host.listen(&relay, SILENCE).await.unwrap();
+    // From then on the place is noted once in so many events.
+    world.services().relayed = commits(2..=PLACE_EVERY);
+    host.listen(&relay, SILENCE).await.unwrap();
+    world.services().relayed = commits(2..=PLACE_EVERY + 5);
+    host.listen(&relay, SILENCE).await.unwrap();
+    host.listen(&relay, SILENCE).await.unwrap();
+    let cursors = world.services().relay_cursors.clone();
+    let place = (PLACE_EVERY + 1).to_string();
+    assert_eq!(
+        cursors,
+        [
+            None,
+            Some("1".into()),
+            Some("1".into()),
+            Some(place.clone())
+        ]
+    );
+    let metrics = metrics(&host).await;
+    for measured in [
+        format!("daemon_relay{{value=\"seq\"}} {place}"),
+        "daemon_relay_gaps_total 1".into(),
+    ] {
+        assert!(metrics.contains(&measured), "{measured} in {metrics}");
+    }
+}
+
+#[tokio::test]
+async fn an_account_event_that_is_not_understood_is_not_lost() {
+    let world = World::new().await;
+    world.post(ALICE, 1, "a", "text");
+    world.post(BOB, 2, "b", "text");
+    let Served { host, .. } = serve(&world).await;
+    catch_up(&host).await;
+    let relay = world.relay();
+    let event = |kind: &str, body: Value| frame(&json!({ "op": 1, "t": kind }), &body);
+    world.services().relayed = vec![event("#commit", json!({ "seq": 0 }))];
+    host.listen(&relay, SILENCE).await.unwrap();
+    while host.check_accounts().await.unwrap() > 0 {}
+
+    // A status that is not known of is still that of an account not active.
+    let paused = json!({ "seq": 1, "did": BOB, "active": false, "status": "paused" });
+    world.services().relayed = vec![event("#account", paused)];
+    answer(&world, BOB, Some(json!(500)));
+    host.listen(&relay, SILENCE).await.unwrap();
+    assert_eq!(to_be_asked(&world), (1, 2));
+    assert_eq!(host.check_accounts().await.unwrap(), 1);
+    assert_eq!((world.count(RECORDS), told(&world)), (2, "paused".into()));
+
+    // One that cannot be read may be of any account, so each is asked about,
+    // and the relay is heard from after it in time.
+    let mut events = vec![event("#account", json!({ "seq": 2, "did": 7 }))];
+    events.extend((3..=PLACE_EVERY + 1).map(|seq| event("#commit", json!({ "seq": seq }))));
+    world.services().relayed = events;
+    host.listen(&relay, SILENCE).await.unwrap();
+    assert_eq!(to_be_asked(&world), (2, 2));
+    host.listen(&relay, SILENCE).await.unwrap();
+    let cursors = world.services().relay_cursors.clone();
+    let place = |seq: u32| Some(seq.to_string());
+    assert_eq!(cursors, [None, place(0), place(1), place(PLACE_EVERY + 1)]);
+}
+
+/// Start asking about the accounts that are to be asked about, and return
+/// once Bob's host has made its answer and not yet given it.
+async fn ask_until_answered(
+    world: &World,
+    host: &Arc<Host>,
+) -> (Arc<Gate>, tokio::task::JoinHandle<usize>) {
+    let gate = Arc::new(Gate::default());
+    let state = world.pds.state.clone();
+    let name = format!("status of {BOB}");
+    state.write().unwrap().gates.insert(name, gate.clone());
+    let host = host.clone();
+    let asking = tokio::spawn(async move { host.check_accounts().await.unwrap() });
+    gate.reached.notified().await;
+    state.write().unwrap().gates.clear();
+    (gate, asking)
+}
+
+#[tokio::test]
+async fn an_answer_awaited_while_more_is_heard_of_the_account_is_not_taken() {
+    let world = World::new().await;
+    world.post(BOB, 1, "b", "text");
+    let Served { host, .. } = serve(&world).await;
+    catch_up(&host).await;
+    let relay = world.relay();
+    host.listen(&relay, SILENCE).await.unwrap();
+    while host.check_accounts().await.unwrap() > 0 {}
+
+    // Bob's host has no such account when asked, after a relay said that he
+    // is deleted. Before its answer is in, the relay says that he is active.
+    delete_account(&world, BOB);
+    hear(&world, &host).await;
+    let (gate, asking) = ask_until_answered(&world, &host).await;
+    restore_account(&world, BOB);
+    hear(&world, &host).await;
+    gate.opened.notify_one();
+    assert_eq!(asking.await.unwrap(), 1);
+    assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
+    assert_eq!(to_be_asked(&world), (1, 2));
+    assert_eq!(host.check_accounts().await.unwrap(), 1);
+    assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
+    assert_eq!(to_be_asked(&world), (0, 2));
+
+    // The same when his identity changes meanwhile, as the host that was
+    // asked may no longer be his.
+    delete_account(&world, BOB);
+    hear(&world, &host).await;
+    let (gate, asking) = ask_until_answered(&world, &host).await;
+    let moved = json!({ "seq": 9, "did": BOB, "time": "2027-01-15T08:00:00.000Z" });
+    world.services().relayed = vec![frame(&json!({ "op": 1, "t": "#identity" }), &moved)];
+    host.listen(&relay, SILENCE).await.unwrap();
+    answer(&world, BOB, None);
+    gate.opened.notify_one();
+    assert_eq!(asking.await.unwrap(), 1);
+    assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
+    assert_eq!(to_be_asked(&world), (1, 2));
 }
 
 /// How many accounts are to be asked about now, and how many there are.

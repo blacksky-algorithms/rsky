@@ -140,6 +140,10 @@ impl HostMetrics {
     pub(crate) fn relay_account(&self, is_held: bool, seq: i64) {
         let held = if is_held { "yes" } else { "no" };
         self.relay_accounts.with_label_values(&[held]).inc();
+        self.relay_seq(seq);
+    }
+
+    pub(crate) fn relay_seq(&self, seq: i64) {
         self.relay.with_label_values(&["seq"]).set(seq);
     }
 
