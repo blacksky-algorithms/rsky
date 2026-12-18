@@ -1,6 +1,7 @@
 //! Writes to the tables of space records.
 
 use super::message::{Address, Change, Event, MAX_URI_BYTES, Record};
+use super::notify;
 use crate::indexer::labels::{Limits, session};
 use crate::ingester::labels::within;
 use crate::types::WintermuteError;
@@ -44,8 +45,11 @@ const PURGE_REST: &str = "\
           bool_or(collection = 'app.bsky.feed.postgate') AS post \
         FROM gone WHERE collection IN ('app.bsky.feed.threadgate', 'app.bsky.feed.postgate') \
         GROUP BY 1) g \
-  WHERE p.uri = g.uri AND p.uri NOT IN (SELECT uri FROM gone)) \
-SELECT count(*) FROM gone";
+  WHERE p.uri = g.uri AND p.uri NOT IN (SELECT uri FROM gone)) ";
+
+/// Deletes the notifications of the records in `gone`.
+const PURGE_TOLD: &str =
+    ", told AS (DELETE FROM notification WHERE \"recordUri\" IN (SELECT uri FROM gone)) ";
 
 fn text<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
     value.pointer(pointer).and_then(Value::as_str)
@@ -80,8 +84,12 @@ struct Post {
 #[derive(Debug, PartialEq, Eq)]
 struct Subject {
     table: &'static str,
+    /// The notification reasons for the subject's author and for the author of the `via` repost.
+    told: [&'static str; 2],
     uri: String,
     cid: String,
+    /// The URI of the repost this like or repost came through.
+    via: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -153,15 +161,19 @@ fn post(at: &Address, value: &Value) -> Result<Post, &'static str> {
 
 fn kind(record: &Record) -> Result<Kind, &'static str> {
     let (at, value) = (&record.at, &record.value);
-    let subject = |table| {
+    let subject = |table, told| {
         let uri = text(value, "/subject/uri").filter(|uri| is_within(&at.space, uri));
         let (uri, cid) = uri
             .zip(text(value, "/subject/cid"))
             .ok_or("of what is not in the space")?;
+        let is_repost = |via: &&str| via.rsplit('/').nth(1) == Some(REPOST);
+        let via = text(value, "/via/uri").filter(|via| is_within(&at.space, via));
         Ok(Kind::Subject(Subject {
             table,
+            told,
             uri: uri.to_owned(),
             cid: clean(cid),
+            via: via.filter(is_repost).map(str::to_owned),
         }))
     };
     let gate = |column| {
@@ -174,8 +186,8 @@ fn kind(record: &Record) -> Result<Kind, &'static str> {
     };
     match at.collection.as_str() {
         POST => post(at, value).map(Kind::Post),
-        LIKE => subject("space_like"),
-        REPOST => subject("space_repost"),
+        LIKE => subject("space_like", ["like", "like-via-repost"]),
+        REPOST => subject("space_repost", ["repost", "repost-via-repost"]),
         THREADGATE => gate("hasThreadGate"),
         POSTGATE => gate("hasPostGate"),
         LABEL => {
@@ -217,6 +229,8 @@ pub struct Stream {
     client: ClientWrapper,
     source: String,
     cursor: i64,
+    /// Whether notifications are written for the records of this stream.
+    tells: bool,
     /// When the connection last ran a statement.
     used: Instant,
 }
@@ -234,8 +248,14 @@ impl Stream {
             client,
             source: source.to_owned(),
             cursor: 0,
+            tells: false,
             used: Instant::now(),
         }))
+    }
+
+    #[must_use]
+    pub fn telling(self, tells: bool) -> Self {
+        Self { tells, ..self }
     }
 
     /// Runs a statement if none ran for `quiet`, so that the database does not close the connection as idle.
@@ -313,7 +333,8 @@ impl Stream {
 
     async fn purge_some(&mut self) -> Result<i64, WintermuteError> {
         let txn = self.client.transaction().await?;
-        let gone = purge(&txn, "source = $1", &[&self.source]).await?;
+        // The new archive resends these records, so their notifications stay and nobody is notified twice.
+        let gone = purge(&txn, "source = $1", &[&self.source], false).await?;
         txn.commit().await?;
         Ok(gone)
     }
@@ -332,8 +353,8 @@ impl Stream {
                 .take_while(|event| event.change.removes().is_none());
             let run = run.count().max(1);
             match (first.seq, first.change.removes()) {
-                (Some(seq), Some((filter, named))) => {
-                    self.remove(seq, filter, &named, limit).await?;
+                (Some(seq), Some((filter, named, forgets))) => {
+                    self.remove(seq, filter, &named, forgets, limit).await?;
                 }
                 // A removal without a `seq` cannot be checked against the cursor, so it is skipped.
                 (None, Some(_)) => {}
@@ -360,7 +381,7 @@ impl Stream {
             let Some(seq) = event.seq.filter(|seq| *seq > cursor) else {
                 continue;
             };
-            apply(&mut txn, &self.source, &event.change).await?;
+            apply(&mut txn, &self.source, &event.change, self.tells).await?;
             cursor = seq;
         }
         save(&txn, &self.source, cursor).await?;
@@ -375,6 +396,7 @@ impl Stream {
         seq: i64,
         filter: &str,
         named: &[&String],
+        forgets: bool,
         limit: Duration,
     ) -> Result<(), WintermuteError> {
         let source = self.source.clone();
@@ -388,7 +410,7 @@ impl Stream {
                 if seq <= stored(&txn, &source).await? {
                     return Ok::<_, WintermuteError>(0);
                 }
-                let gone = purge(&txn, filter, &params).await?;
+                let gone = purge(&txn, filter, &params, forgets).await?;
                 if gone < PURGE_ROWS {
                     save(&txn, &source, seq).await?;
                 }
@@ -407,17 +429,16 @@ impl Stream {
 }
 
 impl Change {
-    /// For a message that removes many records, the SQL filter and its parameters; the caller appends the syncer's DID as the last one.
-    fn removes(&self) -> Option<(&'static str, Vec<&String>)> {
+    /// For a message that removes many records: the SQL filter, its parameters before the syncer's DID, and whether their notifications go too.
+    fn removes(&self) -> Option<(&'static str, Vec<&String>, bool)> {
+        const OF_AUTHOR: &str = "\"spaceUri\" = $1 AND did = $2 AND source = $3";
         match self {
-            Self::RepoRemoved { space, did } => {
-                let filter = "\"spaceUri\" = $1 AND did = $2 AND source = $3";
-                Some((filter, vec![space, did]))
-            }
+            Self::RepoRemoved { space, did } => Some((OF_AUTHOR, vec![space, did], true)),
+            Self::Resent { space, did } => Some((OF_AUTHOR, vec![space, did], false)),
             Self::SpaceDeleted { space } => {
-                Some(("\"spaceUri\" = $1 AND source = $2", vec![space]))
+                Some(("\"spaceUri\" = $1 AND source = $2", vec![space], true))
             }
-            Self::AccountDeleted { did } => Some(("did = $1 AND source = $2", vec![did])),
+            Self::AccountDeleted { did } => Some(("did = $1 AND source = $2", vec![did], true)),
             _ => None,
         }
     }
@@ -448,16 +469,19 @@ async fn save(txn: &Transaction<'_>, source: &str, cursor: i64) -> Result<(), Wi
     Ok(())
 }
 
-/// Removes up to `PURGE_ROWS` of the records `filter` matches, with their derived rows, and returns how many.
+/// Removes up to `PURGE_ROWS` of the records `filter` matches, with their derived rows and, if `forgets`, their notifications; returns how many.
 async fn purge(
     txn: &Transaction<'_>,
     filter: &str,
     params: &[&(dyn ToSql + Sync)],
+    forgets: bool,
 ) -> Result<i64, WintermuteError> {
+    let told = if forgets { PURGE_TOLD } else { "" };
     let statement = format!(
         "WITH gone AS (DELETE FROM space_record WHERE uri IN \
          (SELECT uri FROM space_record WHERE {filter} LIMIT {PURGE_ROWS}) AND {filter} \
-         RETURNING uri, \"spaceUri\", did, collection, rkey){PURGE_REST}"
+         RETURNING uri, \"spaceUri\", did, collection, rkey){PURGE_REST}{told}\
+         SELECT count(*) FROM gone"
     );
     let statement = txn.prepare_cached(&statement).await?;
     Ok(txn.query_one(&statement, params).await?.get(0))
@@ -467,10 +491,14 @@ async fn apply(
     txn: &mut Transaction<'_>,
     source: &str,
     change: &Change,
+    tells: bool,
 ) -> Result<(), WintermuteError> {
     let (name, done) = match change {
         Change::Put(record) => match kind(record) {
-            Ok(kind) => ("put", put_or_remove(txn, source, record, kind).await),
+            Ok(kind) => {
+                let put = put_or_remove(txn, source, record, kind, tells).await;
+                ("put", put)
+            }
             Err(why) => {
                 tracing::warn!("not storing {}: {why}", record.at.uri);
                 metrics::SPACE_STREAM_ERRORS_TOTAL
@@ -494,9 +522,10 @@ async fn put_or_remove(
     source: &str,
     record: &Record,
     kind: Kind,
+    tells: bool,
 ) -> Result<(), WintermuteError> {
     let attempt = txn.transaction().await?;
-    let refused = match put(&attempt, source, record, kind).await {
+    let refused = match put(&attempt, source, record, kind, tells).await {
         Ok(()) => return Ok(attempt.commit().await?),
         Err(error) if is_refused(&error) => error,
         Err(error) => return Err(error),
@@ -510,8 +539,9 @@ async fn put_or_remove(
 }
 
 async fn delete(txn: &Transaction<'_>, source: &str, at: &Address) -> Result<(), WintermuteError> {
-    purge(txn, "uri = $1 AND source = $2", &[&at.uri, &source]).await?;
-    Ok(())
+    purge(txn, "uri = $1 AND source = $2", &[&at.uri, &source], false).await?;
+    // A resend keeps a record's notifications while the record is absent, so a delete removes them here.
+    notify::forget_gone(txn, &at.uri).await
 }
 
 /// Whether the public post `quoted` has a postgate that stops anyone but its author from quoting it.
@@ -540,11 +570,13 @@ async fn put(
     source: &str,
     record: &Record,
     kind: Kind,
+    tells: bool,
 ) -> Result<(), WintermuteError> {
     let (at, space) = (&record.at, record.at.space.to_string());
     let (uri, cid, time) = (&at.uri, &record.cid, &record.time);
     let created = text(&record.value, "/createdAt");
     let created = created.map_or_else(|| time.clone(), normalize_datetime_always);
+    let sort_at = created.as_str().min(time.as_str());
     let statement = txn
         .prepare_cached(
             "INSERT INTO space_record \
@@ -629,6 +661,11 @@ async fn put(
                 ],
             )
             .await?;
+            notify::forget(txn, record).await?;
+            if tells {
+                let allowed = quote.0.as_deref().filter(|_| post.violates != Some(true));
+                notify::post(txn, record, root.0.as_deref(), allowed, sort_at).await?;
+            }
         }
         Kind::Subject(subject) => {
             let statement = format!(
@@ -654,6 +691,11 @@ async fn put(
                 ],
             )
             .await?;
+            notify::forget(txn, record).await?;
+            if tells {
+                let (of, via) = (&subject.uri, subject.via.as_deref());
+                notify::subject(txn, record, subject.told, of, via, sort_at).await?;
+            }
         }
         Kind::Label(label) => {
             let statement = txn

@@ -53,6 +53,10 @@ pub struct Args {
     #[clap(long, env = "SPACE_STREAM_SIGNING_KEY", hide_env_values = true)]
     space_stream_signing_key: Option<String>,
 
+    /// Whether to write notifications for the records of those streams; `false` unless set to `true`.
+    #[clap(long, env = "SPACE_STREAM_NOTIFICATIONS")]
+    space_stream_notifications: Option<bool>,
+
     #[clap(long, env = "DATABASE_URL")]
     database_url: String,
 
@@ -112,6 +116,7 @@ fn main() -> Result<()> {
         &args.space_stream_hosts,
         args.space_stream_did.as_deref(),
         args.space_stream_signing_key.as_deref(),
+        args.space_stream_notifications.unwrap_or_default(),
         &args.database_url,
     )?;
 

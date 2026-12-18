@@ -70,6 +70,13 @@ impl World {
             let clear = format!("DELETE FROM {table} WHERE \"spaceUri\" LIKE $1");
             client.execute(&clear, &[&spaces]).await.unwrap();
         }
+        client
+            .execute(
+                "DELETE FROM notification WHERE \"recordUri\" LIKE $1",
+                &[&spaces],
+            )
+            .await
+            .unwrap();
         let dids = format!("did:plc:{}0%", self.name);
         client
             .execute("DELETE FROM record WHERE did LIKE $1", &[&dids])
@@ -99,6 +106,44 @@ impl World {
             }
         }
         rows
+    }
+
+    /// The test's notifications, each written `recipient reason record subject`.
+    async fn told(&self) -> Vec<String> {
+        let client = self.pool.get().await.unwrap();
+        let spaces = format!("at:space/did:plc:{}0%", self.name);
+        let rows = client
+            .query(
+                "SELECT did || ' ' || reason || ' ' || \"recordUri\" || ' ' || \
+                   coalesce(\"reasonSubject\", '-') \
+                 FROM notification WHERE \"recordUri\" LIKE $1",
+                &[&spaces],
+            )
+            .await
+            .unwrap();
+        let short = |row: &tokio_postgres::Row| {
+            row.get::<_, String>(0)
+                .replace(&format!("{}/", self.space), "")
+                .replace(&format!("did:plc:{}0", self.name), "")
+                .replace("app.bsky.feed.", "")
+        };
+        let mut told: Vec<String> = rows.iter().map(short).collect();
+        told.sort();
+        told
+    }
+
+    /// The ids of the test's notification rows; a new id means someone was notified again.
+    async fn tellings(&self) -> Vec<i64> {
+        let client = self.pool.get().await.unwrap();
+        let spaces = format!("at:space/did:plc:{}0%", self.name);
+        let rows = client
+            .query(
+                "SELECT id FROM notification WHERE \"recordUri\" LIKE $1 ORDER BY id",
+                &[&spaces],
+            )
+            .await
+            .unwrap();
+        rows.iter().map(|row| row.get(0)).collect()
     }
 
     /// The row of `table` at `uri`.
@@ -428,14 +473,18 @@ fn messages_are_read_as_what_they_change() {
         space: space.clone(),
         did: "did:plc:bob".to_owned(),
     };
+    let resent = Change::Resent {
+        space: space.clone(),
+        did: "did:plc:bob".to_owned(),
+    };
     let sync = frame(&json!({ "$type": "x#sync", "seq": 9, "did": "did:plc:bob", "space": space }));
     let changes = [
         (
             scope(5, &space, "repoRemoved", Some("did:plc:bob")),
             Some(5),
-            removed.clone(),
+            removed,
         ),
-        (sync, Some(9), removed),
+        (sync, Some(9), resent),
         (
             scope(6, &space, "spaceDeleted", None),
             Some(6),
@@ -907,6 +956,615 @@ async fn what_a_space_does_not_allow_is_not_kept() {
     assert!(w.row("space_post", &root).await.is_some());
 }
 
+fn mentioning(mut record: Value, dids: &[&str]) -> Value {
+    let mention = |did: &&str| json!({ "$type": "app.bsky.richtext.facet#mention", "did": did });
+    let link = json!({
+        "$type": "app.bsky.richtext.facet#link", "uri": "https://example.com",
+        "did": "did:plc:linked",
+    });
+    record["facets"] = json!([
+        { "features": dids.iter().map(mention).collect::<Vec<_>>() },
+        { "features": [link, { "$type": "app.bsky.richtext.facet#mention" }, 5] },
+        { "features": "none" },
+        "no facet",
+    ]);
+    record
+}
+
+fn by_way_of(mut record: Value, via: &str) -> Value {
+    record["via"] = json!({ "uri": via, "cid": "cidvia" });
+    record
+}
+
+/// The records of a stream, each as (author, path, value).
+type Steps = Vec<(&'static str, String, Value)>;
+
+/// A threadgate that hides its thread's first reply, a thread six replies deep with a mention, likes and reposts, and the gated thread.
+fn threads(w: &World) -> Steps {
+    let p = |who: &str, rkey: &str| w.uri(who, &format!("app.bsky.feed.post/{rkey}"));
+    let post_at = |rkey: &str| format!("app.bsky.feed.post/{rkey}");
+    let (p1, p4) = (p("owner", "p1"), p("owner", "p4"));
+    let answer = |to: &str| reply(&p1, to);
+    let public = format!("at://{}/app.bsky.feed.post/q1", w.did("dana"));
+    let long = format!("did:web:{}", "x".repeat(1100));
+    let (bob, carol, dana) = (w.did("bob"), w.did("carol"), w.did("dana"));
+    let named: [&str; 6] = [&bob, &carol, &carol, &w.owner, "bob", &long];
+    let mut later = mentioning(quote(&public), &[&dana]);
+    later["createdAt"] = json!("2027-01-01T00:00:00Z");
+    let reposted = w.uri("bob", "app.bsky.feed.repost/rp1");
+    let elsewhere = format!("at://{bob}/app.bsky.feed.repost/rp1");
+    let like = |rkey: &str| format!("app.bsky.feed.like/{rkey}");
+    let hides = json!({
+        "$type": "app.bsky.feed.threadgate", "post": p4, "createdAt": "2026-12-16T10:00:00Z",
+        "hiddenReplies": [p("bob", "h1"), 5, "a\0b"],
+    });
+    vec![
+        ("owner", "app.bsky.feed.threadgate/p4".to_owned(), hides),
+        ("owner", post_at("p1"), mentioning(quote(&public), &named)),
+        ("owner", post_at("p2"), later),
+        ("owner", post_at("p3"), quote(&p("bob", "r4"))),
+        ("eve", post_at("r1"), answer(&p1)),
+        ("frank", post_at("r2"), answer(&p("eve", "r1"))),
+        ("owner", post_at("r3"), answer(&p("frank", "r2"))),
+        ("bob", post_at("r4"), answer(&p("owner", "r3"))),
+        ("carol", post_at("r5"), answer(&p("bob", "r4"))),
+        ("dana", post_at("r6"), answer(&p("carol", "r5"))),
+        (
+            "bob",
+            post_at("r7"),
+            mentioning(answer(&p("owner", "r3")), &[&w.owner]),
+        ),
+        (
+            "bob",
+            "app.bsky.feed.repost/rp1".to_owned(),
+            about("repost", &p1),
+        ),
+        (
+            "carol",
+            like("l1"),
+            by_way_of(about("like", &p("eve", "r1")), &reposted),
+        ),
+        (
+            "owner",
+            like("l2"),
+            by_way_of(about("like", &p1), &reposted),
+        ),
+        ("bob", like("l3"), by_way_of(about("like", &p1), &reposted)),
+        (
+            "carol",
+            like("l4"),
+            by_way_of(about("like", &p1), &p("eve", "r1")),
+        ),
+        (
+            "carol",
+            like("l5"),
+            by_way_of(about("like", &p1), &elsewhere),
+        ),
+        (
+            "carol",
+            "app.bsky.feed.repost/rp2".to_owned(),
+            by_way_of(about("repost", &p("eve", "r1")), &reposted),
+        ),
+        ("owner", post_at("p4"), post("gated")),
+        ("bob", post_at("h1"), reply(&p4, &p4)),
+        ("carol", post_at("h2"), reply(&p4, &p("bob", "h1"))),
+        ("dana", post_at("h3"), reply(&p4, &p("carol", "h2"))),
+    ]
+}
+
+fn numbered(w: &World, steps: &[(&'static str, String, Value)]) -> Vec<String> {
+    let commit = |((who, path, record), seq): (&(&str, String, Value), i64)| {
+        commit(seq, &w.space, &w.did(who), path, Some(record.clone()))
+    };
+    steps.iter().zip(1..).map(commit).collect()
+}
+
+const TOLD: &[&str] = &[
+    "bob like-via-repost carol/like/l1 bob/repost/rp1",
+    "bob mention owner/post/p1 -",
+    "bob reply carol/post/h2 bob/post/h1",
+    "bob reply carol/post/r5 bob/post/r4",
+    "bob reply dana/post/h3 bob/post/h1",
+    "bob reply dana/post/r6 bob/post/r4",
+    "bob repost-via-repost carol/repost/rp2 bob/repost/rp1",
+    "carol mention owner/post/p1 -",
+    "carol reply dana/post/h3 carol/post/h2",
+    "carol reply dana/post/r6 carol/post/r5",
+    "dana mention owner/post/p2 -",
+    "dana quote owner/post/p1 at://dana/post/q1",
+    "eve like carol/like/l1 eve/post/r1",
+    "eve reply bob/post/r4 eve/post/r1",
+    "eve reply bob/post/r7 eve/post/r1",
+    "eve reply carol/post/r5 eve/post/r1",
+    "eve reply frank/post/r2 eve/post/r1",
+    "eve reply owner/post/r3 eve/post/r1",
+    "eve repost carol/repost/rp2 eve/post/r1",
+    "frank reply bob/post/r4 frank/post/r2",
+    "frank reply bob/post/r7 frank/post/r2",
+    "frank reply carol/post/r5 frank/post/r2",
+    "frank reply dana/post/r6 frank/post/r2",
+    "frank reply owner/post/r3 frank/post/r2",
+    "owner like bob/like/l3 owner/post/p1",
+    "owner like carol/like/l4 owner/post/p1",
+    "owner like carol/like/l5 owner/post/p1",
+    "owner mention bob/post/r7 -",
+    "owner reply bob/post/h1 owner/post/p4",
+    "owner reply bob/post/r4 owner/post/r3",
+    "owner reply carol/post/r5 owner/post/r3",
+    "owner reply dana/post/r6 owner/post/r3",
+    "owner reply eve/post/r1 owner/post/p1",
+    "owner reply frank/post/r2 owner/post/p1",
+    "owner repost bob/repost/rp1 owner/post/p1",
+];
+
+#[tokio::test]
+async fn those_a_record_concerns_are_told_of_it() {
+    let w = world("told").await;
+    let mut stream = w.stream().await.telling(true);
+    let limits = Limits::default();
+    let frames = numbered(&w, &threads(&w));
+    stream.store(&events(&frames), &limits).await.unwrap();
+    let told = w.told().await;
+    assert_eq!(told, TOLD);
+
+    // Each notification carries the record's author, CID and sort time.
+    let client = w.pool.get().await.unwrap();
+    let row = |record: String, who: &'static str| {
+        let (client, who) = (&client, w.did(who));
+        async move {
+            let row = client
+                .query_one(
+                    "SELECT author, \"recordCid\", \"sortAt\" FROM notification \
+                     WHERE \"recordUri\" = $1 AND did = $2",
+                    &[&record, &who],
+                )
+                .await
+                .unwrap();
+            [0, 1, 2].map(|at| row.get::<_, String>(at))
+        }
+    };
+    assert_eq!(
+        row(w.uri("eve", "app.bsky.feed.post/r1"), "owner").await,
+        [
+            w.did("eve"),
+            "cid5".to_owned(),
+            "2026-12-16T10:05:00.000Z".to_owned()
+        ]
+    );
+    assert_eq!(
+        row(w.uri("owner", "app.bsky.feed.post/p2"), "dana").await,
+        [w.owner.clone(), "cid3".to_owned(), at(3)]
+    );
+    assert_eq!(
+        row(w.uri("carol", "app.bsky.feed.like/l1"), "bob").await,
+        [
+            w.did("carol"),
+            "cid13".to_owned(),
+            "2026-12-16T10:10:00.000Z".to_owned()
+        ]
+    );
+    assert_eq!(
+        row(w.uri("dana", "app.bsky.feed.post/h3"), "bob").await,
+        [
+            w.did("dana"),
+            "cid22".to_owned(),
+            "2026-12-16T10:05:00.000Z".to_owned()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_same_are_told_in_whatever_order_records_come() {
+    for (name, order) in [("toldback", 0), ("toldtops", 1), ("toldmixed", 2)] {
+        let w = world(name).await;
+        let mut stream = w.stream().await.telling(true);
+        let mut steps = threads(&w);
+        let mut rest = steps.split_off(1);
+        if order < 2 {
+            rest.reverse();
+            // Top-level posts first, or last.
+            let is_reply = |step: &(&str, String, Value)| !step.1.contains("/p");
+            rest.sort_by_key(|step| (order == 1) == is_reply(step));
+        } else {
+            // Every third record first, then the others in reverse order.
+            let (mut first, mut second) = (Vec::new(), Vec::new());
+            for (index, step) in rest.into_iter().enumerate() {
+                if index % 3 == 0 {
+                    first.push(step);
+                } else {
+                    second.insert(0, step);
+                }
+            }
+            first.append(&mut second);
+            rest = first;
+        }
+        steps.append(&mut rest);
+        let frames = numbered(&w, &steps);
+        // The first half one message per transaction, the rest in one batch.
+        for frame in &frames[..frames.len() / 2] {
+            let one = events(std::slice::from_ref(frame));
+            stream.store(&one, &Limits::default()).await.unwrap();
+        }
+        let others = events(&frames[frames.len() / 2..]);
+        stream.store(&others, &Limits::default()).await.unwrap();
+        assert_eq!(w.told().await, TOLD, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn no_one_is_told_unless_it_is_asked_for() {
+    let w = world("untold").await;
+    let limits = Limits::default();
+    let frames = numbered(&w, &threads(&w));
+    let mut stream = w.stream().await;
+    stream.store(&events(&frames), &limits).await.unwrap();
+    assert_eq!(w.count().await, 22);
+    assert_eq!(w.told().await, Vec::<String>::new());
+    drop(stream);
+
+    // A notification written while notifications were on is still deleted with its record after they are turned off.
+    let p1 = w.uri("owner", "app.bsky.feed.post/p1");
+    let mut stream = w.stream().await.telling(true);
+    let liked = commit(
+        31,
+        &w.space,
+        &w.did("bob"),
+        "app.bsky.feed.like/l9",
+        Some(about("like", &p1)),
+    );
+    stream.store(&events(&[liked]), &limits).await.unwrap();
+    assert_eq!(w.told().await, ["owner like bob/like/l9 owner/post/p1"]);
+    drop(stream);
+    let mut stream = w.stream().await;
+    let unliked = commit(33, &w.space, &w.did("bob"), "app.bsky.feed.like/l9", None);
+    stream.store(&events(&[unliked]), &limits).await.unwrap();
+    assert_eq!(w.told().await, Vec::<String>::new());
+    drop(stream);
+
+    // A notification for one version of a record does not survive a newer version either.
+    let put = |seq: i64, path: &str, record: Value| {
+        commit(seq, &w.space, &w.did("bob"), path, Some(record))
+    };
+    let first = [
+        put(35, "app.bsky.feed.like/l9", about("like", &p1)),
+        put(
+            37,
+            "app.bsky.feed.post/r9",
+            mentioning(reply(&p1, &p1), &[&w.did("carol")]),
+        ),
+    ];
+    let mut stream = w.stream().await.telling(true);
+    stream.store(&events(&first), &limits).await.unwrap();
+    assert_eq!(w.told().await.len(), 3);
+    drop(stream);
+    let second = [
+        put(39, "app.bsky.feed.like/l9", about("like", &p1)),
+        put(41, "app.bsky.feed.post/r9", reply(&p1, &p1)),
+    ];
+    let mut stream = w.stream().await;
+    stream.store(&events(&second), &limits).await.unwrap();
+    assert_eq!(w.told().await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn no_one_is_told_twice_of_one_version_of_a_record() {
+    let w = world("retold").await;
+    let mut stream = w.stream().await.telling(true);
+    let limits = Limits::default();
+    let (bob, carol, dana) = (w.did("bob"), w.did("carol"), w.did("dana"));
+    let p1 = w.uri("owner", "app.bsky.feed.post/p1");
+    let r1 = w.uri("bob", "app.bsky.feed.post/r1");
+    let put = |seq: i64, who: &str, path: &str, record: Value| {
+        commit(seq, &w.space, &w.did(who), path, Some(record))
+    };
+    let frames = [
+        put(
+            1,
+            "owner",
+            "app.bsky.feed.post/p1",
+            mentioning(post("hi"), &[&bob, &carol]),
+        ),
+        put(3, "bob", "app.bsky.feed.post/r1", reply(&p1, &p1)),
+        put(5, "carol", "app.bsky.feed.like/l1", about("like", &p1)),
+    ];
+    stream.store(&events(&frames), &limits).await.unwrap();
+    let first = [
+        "bob mention owner/post/p1 -",
+        "carol mention owner/post/p1 -",
+        "owner like carol/like/l1 owner/post/p1",
+        "owner reply bob/post/r1 owner/post/p1",
+    ];
+    assert_eq!(w.told().await, first);
+    let tellings = w.tellings().await;
+    assert_eq!(tellings.len(), 4);
+
+    // A new archive that resends every record notifies no one again.
+    stream.adopt("two", &limits).await.unwrap();
+    assert_eq!((w.count().await, stream.cursor()), (0, 0));
+    assert_eq!(w.tellings().await, tellings);
+    stream.store(&events(&frames), &limits).await.unwrap();
+    assert_eq!((w.count().await, w.tellings().await), (3, tellings.clone()));
+
+    // A `#sync` that resends one author's records notifies no one again.
+    let sync = frame(&json!({ "$type": "x#sync", "seq": 7, "did": bob, "space": w.space }));
+    stream.store(&events(&[sync]), &limits).await.unwrap();
+    assert_eq!((w.count().await, w.tellings().await), (2, tellings.clone()));
+    let again = put(9, "bob", "app.bsky.feed.post/r1", reply(&p1, &p1));
+    let again = with(&again, "/payload/cid", json!("cid3"));
+    stream.store(&events(&[again]), &limits).await.unwrap();
+    assert_eq!((w.count().await, w.tellings().await), (3, tellings.clone()));
+
+    // After a `#sync`, a delete removes the kept notification unless another syncer still holds the record.
+    let elsewhere = format!("did:web:{}.other.test", w.name);
+    let l1 = w.uri("carol", "app.bsky.feed.like/l1");
+    let sync = frame(&json!({ "$type": "x#sync", "seq": 10, "did": carol, "space": w.space }));
+    stream.store(&events(&[sync]), &limits).await.unwrap();
+    assert_eq!((w.count().await, w.tellings().await), (2, tellings.clone()));
+    let client = w.pool.get().await.unwrap();
+    client
+        .execute(
+            "INSERT INTO space_record (uri, cid, \"spaceUri\", did, collection, rkey, rev, \
+               json, source, \"indexedAt\") \
+             VALUES ($1, 'cid5', $2, $3, 'app.bsky.feed.like', 'l1', 'v', '{}', $4, 't')",
+            &[&l1, &w.space, &carol, &elsewhere],
+        )
+        .await
+        .unwrap();
+    let unliked = commit(12, &w.space, &carol, "app.bsky.feed.like/l1", None);
+    stream.store(&events(&[unliked]), &limits).await.unwrap();
+    assert_eq!((w.count().await, w.tellings().await), (3, tellings.clone()));
+    client
+        .execute("DELETE FROM space_record WHERE uri = $1", &[&l1])
+        .await
+        .unwrap();
+    let unliked = commit(14, &w.space, &carol, "app.bsky.feed.like/l1", None);
+    stream.store(&events(&[unliked]), &limits).await.unwrap();
+    assert_eq!(w.told().await, [first[0], first[1], first[3]]);
+    let liked = put(16, "carol", "app.bsky.feed.like/l1", about("like", &p1));
+    stream.store(&events(&[liked]), &limits).await.unwrap();
+    assert_eq!(w.told().await, first);
+    let tellings = w.tellings().await;
+
+    // An edited record notifies the recipients of the new version and nobody else.
+    let edited = put(
+        31,
+        "owner",
+        "app.bsky.feed.post/p1",
+        mentioning(post("hi"), &[&carol, &dana]),
+    );
+    stream.store(&events(&[edited]), &limits).await.unwrap();
+    let second = [
+        "carol mention owner/post/p1 -",
+        "dana mention owner/post/p1 -",
+        "owner like carol/like/l1 owner/post/p1",
+        "owner reply bob/post/r1 owner/post/p1",
+    ];
+    assert_eq!(w.told().await, second);
+    let now = w.tellings().await;
+    assert_eq!(now[..2], [tellings[2], tellings[3]]);
+    assert!(now[2] > tellings[3] && now[3] > now[2]);
+    let moved = put(33, "carol", "app.bsky.feed.like/l1", about("like", &r1));
+    stream.store(&events(&[moved]), &limits).await.unwrap();
+    let third = [
+        "bob like carol/like/l1 bob/post/r1",
+        "carol mention owner/post/p1 -",
+        "dana mention owner/post/p1 -",
+        "owner reply bob/post/r1 owner/post/p1",
+    ];
+    assert_eq!(w.told().await, third);
+
+    // Every way of removing a record removes its notifications.
+    let outside = w.space_of("bob", AUDIENCE);
+    let outside = format!("{outside}/{bob}/app.bsky.feed.post/x1");
+    let steps = [
+        (
+            commit(35, &w.space, &carol, "app.bsky.feed.like/l1", None),
+            vec![third[1], third[2], third[3]],
+        ),
+        (
+            put(
+                37,
+                "bob",
+                "app.bsky.feed.post/r1",
+                reply(&outside, &outside),
+            ),
+            vec![third[1], third[2]],
+        ),
+        (
+            put(39, "carol", "app.bsky.feed.post/r2", reply(&p1, &p1)),
+            vec![
+                third[1],
+                third[2],
+                "owner reply carol/post/r2 owner/post/p1",
+            ],
+        ),
+        (
+            scope(41, &w.space, "repoRemoved", Some(&carol)),
+            vec![third[1], third[2]],
+        ),
+        (
+            put(43, "bob", "app.bsky.feed.like/l2", about("like", &p1)),
+            vec![third[1], third[2], "owner like bob/like/l2 owner/post/p1"],
+        ),
+        (
+            account(45, &bob, false, "deleted"),
+            vec![third[1], third[2]],
+        ),
+        (scope(47, &w.space, "spaceDeleted", None), vec![]),
+    ];
+    for (step, left) in steps {
+        stream
+            .store(&events(&[step.clone()]), &limits)
+            .await
+            .unwrap();
+        assert_eq!(w.told().await, left, "{step}");
+    }
+}
+
+/// A like that arrives via the post author's own repost notifies that author once.
+#[tokio::test]
+async fn one_told_of_a_like_is_not_told_of_it_again_for_their_repost() {
+    let w = world("likedbyown").await;
+    let mut stream = w.stream().await.telling(true);
+    let p1 = w.uri("owner", "app.bsky.feed.post/p1");
+    let reposted = w.uri("owner", "app.bsky.feed.repost/x1");
+    let liked = by_way_of(about("like", &p1), &reposted);
+    let steps = vec![
+        ("owner", "app.bsky.feed.post/p1".to_owned(), post("hi")),
+        (
+            "owner",
+            "app.bsky.feed.repost/x1".to_owned(),
+            about("repost", &p1),
+        ),
+        ("bob", "app.bsky.feed.like/l1".to_owned(), liked),
+    ];
+    let frames = numbered(&w, &steps);
+    stream
+        .store(&events(&frames), &Limits::default())
+        .await
+        .unwrap();
+    assert_eq!(w.told().await, ["owner like bob/like/l1 owner/post/p1"]);
+}
+
+/// Only the first `MAX_HIDDEN` hidden replies of a threadgate count.
+#[tokio::test]
+async fn a_gate_hides_no_more_replies_than_it_may_list() {
+    let w = world("hiddenmany").await;
+    let mut stream = w.stream().await.telling(true);
+    let p = |who: &str, rkey: &str| w.uri(who, &format!("app.bsky.feed.post/{rkey}"));
+    let gate = |of: &str, before: usize, hidden: String| {
+        let mut list = vec![json!("at:space/other"); before];
+        list.push(json!(hidden));
+        let gate = json!({
+            "$type": "app.bsky.feed.threadgate", "post": p("owner", of),
+            "createdAt": "2026-12-16T10:00:00Z", "hiddenReplies": list,
+        });
+        ("owner", format!("app.bsky.feed.threadgate/{of}"), gate)
+    };
+    let post_at = |rkey: &str| format!("app.bsky.feed.post/{rkey}");
+    let (p1, p2) = (p("owner", "p1"), p("owner", "p2"));
+    let steps = vec![
+        gate("p1", 299, p("bob", "r1")),
+        gate("p2", 300, p("bob", "r2")),
+        ("owner", post_at("p1"), post("one")),
+        ("owner", post_at("p2"), post("two")),
+        ("bob", post_at("r1"), reply(&p1, &p1)),
+        ("bob", post_at("r2"), reply(&p2, &p2)),
+        ("carol", post_at("a1"), reply(&p1, &p("bob", "r1"))),
+        ("carol", post_at("a2"), reply(&p2, &p("bob", "r2"))),
+    ];
+    let frames = numbered(&w, &steps);
+    stream
+        .store(&events(&frames), &Limits::default())
+        .await
+        .unwrap();
+    let told = [
+        "bob reply carol/post/a1 bob/post/r1",
+        "bob reply carol/post/a2 bob/post/r2",
+        "owner reply bob/post/r1 owner/post/p1",
+        "owner reply bob/post/r2 owner/post/p2",
+        "owner reply carol/post/a2 owner/post/p2",
+    ];
+    assert_eq!(w.told().await, told);
+}
+
+#[tokio::test]
+async fn a_reply_its_thread_does_not_allow_tells_no_one_it_answers() {
+    let w = world("disallowed").await;
+    let mut stream = w.stream().await.telling(true);
+    let limits = Limits::default();
+    let carol = w.did("carol");
+    let p = |who: &str, rkey: &str| w.uri(who, &format!("app.bsky.feed.post/{rkey}"));
+    let p1 = p("owner", "p1");
+    let put = |seq: i64, who: &str, rkey: &str, record: Value| {
+        let path = format!("app.bsky.feed.post/{rkey}");
+        commit(seq, &w.space, &w.did(who), &path, Some(record))
+    };
+    let disallow = |uri: String| {
+        let pool = w.pool.clone();
+        async move {
+            let client = pool.get().await.unwrap();
+            let marked = client
+                .execute(
+                    "UPDATE space_post SET \"violatesThreadGate\" = true WHERE uri = $1",
+                    &[&uri],
+                )
+                .await
+                .unwrap();
+            assert_eq!(marked, 1);
+        }
+    };
+    let answer = |to: &str| reply(&p1, to);
+    let frames = [
+        put(1, "owner", "p1", post("hi")),
+        put(3, "bob", "r1", mentioning(answer(&p1), &[&carol])),
+    ];
+    stream.store(&events(&frames), &limits).await.unwrap();
+    let named = "carol mention bob/post/r1 -";
+    assert_eq!(
+        w.told().await,
+        [named, "owner reply bob/post/r1 owner/post/p1"]
+    );
+
+    // A reply that violates the threadgate still notifies its mentions, and replies to it notify as usual.
+    disallow(p("bob", "r1")).await;
+    let frames = [
+        put(5, "bob", "r1", mentioning(answer(&p1), &[&carol])),
+        put(7, "dana", "r2", answer(&p("bob", "r1"))),
+    ];
+    stream.store(&events(&frames), &limits).await.unwrap();
+    let answered = [
+        "bob reply dana/post/r2 bob/post/r1",
+        named,
+        "owner reply dana/post/r2 owner/post/p1",
+    ];
+    assert_eq!(w.told().await, answered);
+
+    // A violating reply that arrived before its parent notifies no one either.
+    let early = put(9, "erin", "r4", answer(&p("frank", "r3")));
+    stream.store(&events(&[early]), &limits).await.unwrap();
+    disallow(p("erin", "r4")).await;
+    let late = put(11, "frank", "r3", answer(&p1));
+    stream.store(&events(&[late]), &limits).await.unwrap();
+    let mut all = answered.to_vec();
+    all.push("owner reply frank/post/r3 owner/post/p1");
+    assert_eq!(w.told().await, all);
+
+    // A reply to a violating reply notifies the ancestors above it, in either arrival order.
+    let below = put(13, "gail", "r6", answer(&p("erin", "r5")));
+    stream.store(&events(&[below]), &limits).await.unwrap();
+    let between = put(15, "erin", "r5", answer(&p("frank", "r7")));
+    stream.store(&events(&[between]), &limits).await.unwrap();
+    disallow(p("erin", "r5")).await;
+    let above = put(17, "frank", "r7", answer(&p1));
+    stream.store(&events(&[above]), &limits).await.unwrap();
+    all.extend([
+        "erin reply gail/post/r6 erin/post/r5",
+        "frank reply gail/post/r6 frank/post/r7",
+        "owner reply frank/post/r7 owner/post/p1",
+        "owner reply gail/post/r6 owner/post/p1",
+    ]);
+    all.sort_unstable();
+    assert_eq!(w.told().await, all);
+
+    // The same holds when the violating reply moves under another post after its own reply arrived.
+    let below = put(19, "gail", "x2", answer(&p("erin", "x1")));
+    let between = put(21, "erin", "x1", answer(&p("hank", "m1")));
+    stream
+        .store(&events(&[below, between]), &limits)
+        .await
+        .unwrap();
+    disallow(p("erin", "x1")).await;
+    let moved = put(23, "erin", "x1", answer(&p1));
+    stream.store(&events(&[moved]), &limits).await.unwrap();
+    all.extend([
+        "erin reply gail/post/x2 erin/post/x1",
+        "owner reply gail/post/x2 owner/post/p1",
+    ]);
+    all.sort_unstable();
+    assert_eq!(w.told().await, all);
+}
+
 /// The `hasThreadGate` and `hasPostGate` flags of the post at `uri`.
 async fn gates(w: &World, uri: &str) -> (bool, bool) {
     let stored = w.row("space_post", uri).await.unwrap();
@@ -971,7 +1629,7 @@ async fn a_gate_marks_its_post_whichever_comes_first() {
 #[tokio::test]
 async fn a_quote_is_marked_by_what_it_quotes() {
     let w = world("quoted").await;
-    let mut stream = w.stream().await;
+    let mut stream = w.stream().await.telling(true);
     let alice = w.owner.clone();
     let client = w.pool.get().await.unwrap();
     let closed = json!({ "embeddingRules": [{ "$type": "app.bsky.feed.postgate#disableRule" }] });
@@ -1055,6 +1713,64 @@ async fn a_quote_is_marked_by_what_it_quotes() {
         );
         let cid = quoted.filter(|_| seq != 6).map(|_| "cidquoted");
         assert_eq!(stored["quoteCid"], json!(cid), "{record}");
+    }
+    // A recipient already notified of a record for one reason gets no second notification for the same version when its quote becomes allowed.
+    let answered = w.uri("dana", "app.bsky.feed.post/a1");
+    let mut both = reply(&answered, &answered);
+    both["embed"] = quote(&public("dana"))["embed"].clone();
+    let frames = [
+        commit(
+            31,
+            &w.space,
+            &w.did("dana"),
+            "app.bsky.feed.post/a1",
+            Some(reply(
+                &w.uri("owner", "app.bsky.feed.post/q2"),
+                &w.uri("owner", "app.bsky.feed.post/q2"),
+            )),
+        ),
+        commit(
+            33,
+            &w.space,
+            &alice,
+            "app.bsky.feed.post/a2",
+            Some(both.clone()),
+        ),
+    ];
+    stream
+        .store(&events(&frames), &Limits::default())
+        .await
+        .unwrap();
+    let dana = "dana reply owner/post/a2 dana/post/a1";
+    assert!(w.told().await.contains(&dana.to_owned()));
+    client
+        .execute(
+            "DELETE FROM record WHERE uri = $1",
+            &[&format!("at://{}/app.bsky.feed.postgate/q1", w.did("dana"))],
+        )
+        .await
+        .unwrap();
+    let again = commit(35, &w.space, &alice, "app.bsky.feed.post/a2", Some(both));
+    let again = with(&again, "/payload/cid", json!("cid33"));
+    stream
+        .store(&events(&[again]), &Limits::default())
+        .await
+        .unwrap();
+    let told = w.told().await;
+    let of_it = |told: &&String| told.contains(" owner/post/a2 ");
+    assert_eq!(told.iter().filter(of_it).collect::<Vec<_>>(), [dana]);
+    let about_them = |told: &String| !told.contains("/post/a");
+    let quoted: Vec<String> = told.into_iter().filter(about_them).collect();
+
+    // Only an allowed quote notifies the quoted post's author.
+    let told = ["erin", "frank", "gail"].map(|who| format!("{who} quote owner/post/q"));
+    let told: Vec<String> = (2..)
+        .zip(told)
+        .map(|(q, told)| format!("{told}{q} "))
+        .collect();
+    assert_eq!(quoted.len(), 3);
+    for (quoted, told) in quoted.iter().zip(told) {
+        assert!(quoted.starts_with(&told), "{quoted}");
     }
 }
 
@@ -1390,7 +2106,7 @@ async fn strict(name: &'static str) -> World {
     let w = world(name).await;
     let tables: Vec<String> = TABLES
         .iter()
-        .chain(&["record"])
+        .chain(&["record", "notification"])
         .map(|table| format!("CREATE TABLE {schema}.{table} (LIKE public.{table} INCLUDING ALL);"))
         .collect();
     let ddl = format!(
@@ -1415,7 +2131,7 @@ async fn strict(name: &'static str) -> World {
 #[serial_test::serial(shutdown_flag)]
 async fn a_record_that_cannot_be_stored_is_removed_and_a_failure_stops_the_stream() {
     let w = strict("refused").await;
-    let mut stream = w.stream().await;
+    let mut stream = w.stream().await.telling(true);
     let limits = Limits::default();
     let bob = w.did("bob");
     let root = w.uri("owner", "app.bsky.feed.post/p1");
@@ -1442,9 +2158,12 @@ async fn a_record_that_cannot_be_stored_is_removed_and_a_failure_stops_the_strea
     ];
     stream.store(&events(&frames[..1]), &limits).await.unwrap();
     assert!(w.row("space_like", &like).await.is_some());
+    assert_eq!(w.told().await, ["owner like bob/like/l1 owner/post/p1"]);
     let before = errors("refused");
     stream.store(&events(&frames[1..]), &limits).await.unwrap();
     assert!(errors("refused") > before);
+    // No notification remains for the record, neither for the rejected version nor for the one before.
+    assert_eq!(w.told().await, ["owner repost bob/repost/s1 owner/post/p1"]);
     assert_eq!(w.row("space_like", &like).await, None);
     assert_eq!(w.row("space_record", &like).await, None);
     assert!(
@@ -1499,9 +2218,10 @@ async fn a_record_that_cannot_be_stored_is_removed_and_a_failure_stops_the_strea
 fn a_manager_follows_the_syncers_it_is_told_of() {
     let url = database_url();
     let host = "did:web:syncer.test@http://127.0.0.1:9".to_owned();
-    let none = SpaceStreamManager::new(&[], Some(SUBSCRIBER), Some(KEY), &url);
+    let none = SpaceStreamManager::new(&[], Some(SUBSCRIBER), Some(KEY), false, &url);
     assert!(none.unwrap().is_none());
-    let none = SpaceStreamManager::new(&[String::new(), " ".to_owned()], None, None, &url);
+    let none = [String::new(), " ".to_owned()];
+    let none = SpaceStreamManager::new(&none, None, None, true, &url);
     assert!(none.unwrap().is_none());
     for (hosts, did, key) in [
         (vec![host.clone()], None, Some(KEY)),
@@ -1513,11 +2233,14 @@ fn a_manager_follows_the_syncers_it_is_told_of() {
             Some(KEY),
         ),
     ] {
-        assert!(SpaceStreamManager::new(&hosts, did, key, &url).is_err());
+        assert!(SpaceStreamManager::new(&hosts, did, key, false, &url).is_err());
     }
     let hosts = [host, String::new()];
-    let manager = SpaceStreamManager::new(&hosts, Some(SUBSCRIBER), Some(KEY), &url);
+    let quiet = SpaceStreamManager::new(&hosts, Some(SUBSCRIBER), Some(KEY), false, &url);
+    assert!(!quiet.unwrap().unwrap().sources[0].tells);
+    let manager = SpaceStreamManager::new(&hosts, Some(SUBSCRIBER), Some(KEY), true, &url);
     let manager = manager.unwrap().unwrap();
+    assert!(manager.sources[0].tells);
     crate::SHUTDOWN.store(true, Ordering::Relaxed);
     let ran = manager.run();
     crate::SHUTDOWN.store(false, Ordering::Relaxed);
@@ -1655,6 +2378,7 @@ async fn a_syncer_is_asked_for_its_stream_from_where_it_was_left() {
         .await
         .unwrap();
     let after = chrono::Utc::now().timestamp();
+    assert_eq!(w.told().await, Vec::<String>::new());
     assert_eq!(
         (w.count().await, w.noted(&w.source).await),
         (2, (Some("one".to_owned()), 2))
@@ -1688,10 +2412,11 @@ async fn a_syncer_is_asked_for_its_stream_from_where_it_was_left() {
 
     // The syncer resends the message the cursor names, and it is not stored twice.
     let syncer = Syncer::start(Script::of("one", vec![liked(2), liked(3)])).await;
-    let from = source(&w, &syncer);
+    let from = source(&w, &syncer).telling(true);
     connect_and_stream(&from, &identity(), &w.pool, &limits)
         .await
         .unwrap();
+    assert_eq!(w.told().await, ["owner like bob/like/l3 owner/post/p1"]);
     assert_eq!((w.count().await, w.noted(&w.source).await.1), (3, 3));
     assert!(syncer.asked()[1].starts_with(&format!("GET /xrpc/{SUBSCRIBE}?cursor=2&")));
 

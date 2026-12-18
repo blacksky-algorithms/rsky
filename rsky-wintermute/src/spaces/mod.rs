@@ -1,6 +1,7 @@
 //! Subscribes to the private space streams of syncers and stores the records they send.
 
 pub mod message;
+mod notify;
 pub mod source;
 pub mod store;
 #[cfg(test)]
@@ -41,12 +42,13 @@ impl SpaceStreamManager {
         hosts: &[String],
         did: Option<&str>,
         key: Option<&str>,
+        tells: bool,
         database_url: &str,
     ) -> Result<Option<Self>, WintermuteError> {
         let hosts = hosts.iter().filter(|host| !host.trim().is_empty());
         let sources: Vec<Source> = hosts
-            .map(|host| Source::parse(host))
-            .collect::<Result<_, _>>()?;
+            .map(|host| Ok(Source::parse(host)?.telling(tells)))
+            .collect::<Result<_, WintermuteError>>()?;
         if sources.is_empty() {
             return Ok(None);
         }
@@ -153,9 +155,10 @@ pub(crate) async fn connect_and_stream(
     limits: &Limits,
 ) -> Result<(), WintermuteError> {
     let claim = || Stream::claim(pool, &source.did, limits);
-    let Some(mut stream) = claim_when_free(&source.did, limits, claim).await? else {
+    let Some(stream) = claim_when_free(&source.did, limits, claim).await? else {
         return Ok(());
     };
+    let mut stream = stream.telling(source.tells);
     let serves = || {
         let asked = archive(source, identity);
         within(limits.connect, "asking a syncer of its archive", asked)

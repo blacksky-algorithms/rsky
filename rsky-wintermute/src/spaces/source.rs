@@ -67,6 +67,8 @@ impl Identity {
 pub struct Source {
     /// The syncer's DID, which is the audience of tokens and the source recorded on its rows.
     pub did: String,
+    /// Whether notifications are written for its records.
+    pub tells: bool,
     status: Url,
     stream: Url,
 }
@@ -102,9 +104,15 @@ impl Source {
         let stream = method(if scheme == "http" { "ws" } else { "wss" }, SUBSCRIBE)?;
         Ok(Self {
             did: did.to_owned(),
+            tells: false,
             status,
             stream,
         })
+    }
+
+    #[must_use]
+    pub fn telling(self, tells: bool) -> Self {
+        Self { tells, ..self }
     }
 
     #[must_use]

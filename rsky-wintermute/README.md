@@ -98,6 +98,7 @@ RUST_LOG=info \
 | `SPACE_STREAM_HOSTS` | (empty) | Comma-separated syncers whose space streams to follow, each written `did@host` |
 | `SPACE_STREAM_DID` | (none) | The DID wintermute subscribes as; required with `SPACE_STREAM_HOSTS` |
 | `SPACE_STREAM_SIGNING_KEY` | (none) | The k256 signing key of that DID, in hex; required with `SPACE_STREAM_HOSTS` |
+| `SPACE_STREAM_NOTIFICATIONS` | `false` | `true` to write notifications for space stream records |
 | `METRICS_PORT` | `9090` | Port for Prometheus metrics endpoint |
 | `PLC_URL` | `https://plc.directory` | PLC directory used to resolve DID documents |
 | `RUST_LOG` | (none) | Log level (`error`, `warn`, `info`, `debug`, `trace`) |
@@ -206,6 +207,7 @@ Prometheus metrics are exposed at `http://localhost:9090/metrics`:
 - `ingester_websocket_connections` - Active WebSocket connections
 - `space_stream_messages_total` - Space stream messages applied, by kind (`put`, `delete`, `invalid`, `removal`, `other`)
 - `space_stream_errors_total` - Space stream messages not stored (`not_understood`, `invalid`, `refused`) and failures (`store`, `connection`)
+- `space_stream_notifications_total` - Notifications written for space stream records, by kind (`named`, `reply`, `like`, `repost`)
 - `space_stream_cursor` - `seq` of the last message stored, by syncer
 - `space_stream_last_stored_seconds` - Unix time a message was last stored, by syncer
 - `ingester_errors_total` - Ingestion errors by type
@@ -331,6 +333,26 @@ Only the syncer that sent a record removes it. That happens when the record
 is deleted, the writer is removed from the space, the space is deleted, or
 the account is deleted. An unreachable syncer removes nothing, and neither
 does a space that a syncer stops listing.
+
+#### Notifications
+
+With `SPACE_STREAM_NOTIFICATIONS=true`, a stored post, like or repost also
+writes rows to the appview's `notification` table. The recipients match those
+of a public record: the accounts a post mentions, the author of a quoted
+public post, the authors of the four posts above a reply, the author of a
+liked or reposted post, and the author of the repost a like or repost came
+through. A recipient gets one row per record and none for their own record.
+
+wintermute does not check whether a recipient may see the record. The appview
+checks when it reads the row and before it sends a push. Leave this setting
+off until the appview does both, because a row triggers a push as soon as it
+is written.
+
+Each version of a record writes its rows once. Replaying a stream from its
+start writes no new rows, and neither does a syncer that resends an author's
+records. A new version of a record replaces the rows of the previous version.
+Rows are deleted with their record, a removed writer, a deleted space or a
+deleted account, whether or not the setting is on.
 
 ### Backpressure
 

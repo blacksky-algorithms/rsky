@@ -26,6 +26,15 @@ pub static SPACE_STREAM_ERRORS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(||
     .unwrap()
 });
 
+pub static SPACE_STREAM_NOTIFICATIONS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "space_stream_notifications_total",
+        "Notifications written of the records of space streams",
+        &["kind"]
+    )
+    .unwrap()
+});
+
 pub static SPACE_STREAM_CURSOR: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     register_int_gauge_vec!(
         "space_stream_cursor",
