@@ -12,6 +12,15 @@ LIMIT $1
 FOR UPDATE SKIP LOCKED
 "#;
 
+pub const SQL_FETCH_PENDING_BLOB_PUSH_EVENTS: &str = r#"
+SELECT id, "eventType", "subjectDid", "subjectBlobCid", "subjectUri", "takedownRef", attempts, "lastAttempted"
+FROM public.blob_push_event
+WHERE "confirmedAt" IS NULL
+ORDER BY id ASC
+LIMIT $1
+FOR UPDATE SKIP LOCKED
+"#;
+
 pub const PUSH_MAX_ATTEMPTS: i32 = 10;
 pub const STRIKE_EXPIRY_JOB: &str = "strike_expiry";
 pub const QUEUE_ROUTER_JOB: &str = "queue_router";
@@ -27,6 +36,17 @@ const REASON_OTHER: &str = "com.atproto.moderation.defs#reasonOther";
 const SQL_CLAIM_PENDING_REPO_PUSH_EVENTS: &str = r#"
 SELECT id, "eventType", "subjectDid", "takedownRef", attempts, "lastAttempted"
 FROM public.repo_push_event
+WHERE "confirmedAt" IS NULL
+  AND attempts < $1
+  AND ("lastAttempted" IS NULL OR "lastAttempted" <= $2)
+  AND id > $3
+ORDER BY id ASC
+LIMIT $4
+"#;
+
+const SQL_CLAIM_PENDING_BLOB_PUSH_EVENTS: &str = r#"
+SELECT id, "eventType", "subjectDid", "subjectBlobCid", "subjectUri", "takedownRef", attempts, "lastAttempted"
+FROM public.blob_push_event
 WHERE "confirmedAt" IS NULL
   AND attempts < $1
   AND ("lastAttempted" IS NULL OR "lastAttempted" <= $2)
@@ -123,6 +143,81 @@ pub async fn mark_repo_push_failed<C: GenericClient>(
     client
         .execute(
             r#"UPDATE public.repo_push_event SET attempts = attempts + 1, "lastAttempted" = $2 WHERE id = $1"#,
+            &[&id, &now],
+        )
+        .await
+        .map_err(pg_err)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobPushEventRow {
+    pub id: i32,
+    pub event_type: String,
+    pub subject_did: String,
+    pub subject_blob_cid: String,
+    pub subject_uri: Option<String>,
+    pub takedown_ref: Option<String>,
+    pub attempts: i32,
+    pub last_attempted: Option<DateTime<Utc>>,
+}
+
+impl BlobPushEventRow {
+    fn from_row(row: &Row) -> Result<Self, ModError> {
+        Ok(Self {
+            id: row.try_get("id").map_err(pg_err)?,
+            event_type: row.try_get("eventType").map_err(pg_err)?,
+            subject_did: row.try_get("subjectDid").map_err(pg_err)?,
+            subject_blob_cid: row.try_get("subjectBlobCid").map_err(pg_err)?,
+            subject_uri: row.try_get("subjectUri").map_err(pg_err)?,
+            takedown_ref: row.try_get("takedownRef").map_err(pg_err)?,
+            attempts: row.try_get("attempts").map_err(pg_err)?,
+            last_attempted: row.try_get("lastAttempted").map_err(pg_err)?,
+        })
+    }
+}
+
+pub async fn claim_pending_blob_push_events<C: GenericClient>(
+    client: &C,
+    after_id: i32,
+    retry_before: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<BlobPushEventRow>, ModError> {
+    client
+        .query(
+            SQL_CLAIM_PENDING_BLOB_PUSH_EVENTS,
+            &[&PUSH_MAX_ATTEMPTS, &retry_before, &after_id, &limit],
+        )
+        .await
+        .map_err(pg_err)?
+        .iter()
+        .map(BlobPushEventRow::from_row)
+        .collect()
+}
+
+pub async fn mark_blob_push_confirmed<C: GenericClient>(
+    client: &C,
+    id: i32,
+    now: DateTime<Utc>,
+) -> Result<(), ModError> {
+    client
+        .execute(
+            r#"UPDATE public.blob_push_event SET "confirmedAt" = $2 WHERE id = $1"#,
+            &[&id, &now],
+        )
+        .await
+        .map_err(pg_err)?;
+    Ok(())
+}
+
+pub async fn mark_blob_push_failed<C: GenericClient>(
+    client: &C,
+    id: i32,
+    now: DateTime<Utc>,
+) -> Result<(), ModError> {
+    client
+        .execute(
+            r#"UPDATE public.blob_push_event SET attempts = attempts + 1, "lastAttempted" = $2 WHERE id = $1"#,
             &[&id, &now],
         )
         .await

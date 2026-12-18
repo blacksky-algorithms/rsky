@@ -19,8 +19,13 @@ use rsky_moderation::space_remote::{
 use rsky_moderation::store::ozone_pg::aux::{
     SQL_LIST_COMMUNICATION_TEMPLATES, SQL_LIST_MEMBERS, SQL_QUERY_SAFELINK_EVENTS,
 };
-use rsky_moderation::store::ozone_pg::daemons::SQL_FETCH_PENDING_REPO_PUSH_EVENTS;
-use rsky_moderation::store::ozone_pg::events::{SQL_GET_EVENT_BY_ID, SQL_GET_SUBJECT_STATUS};
+use rsky_moderation::store::ozone_pg::daemons::{
+    SQL_FETCH_PENDING_BLOB_PUSH_EVENTS, SQL_FETCH_PENDING_REPO_PUSH_EVENTS,
+};
+use rsky_moderation::store::ozone_pg::events::{
+    SQL_GET_EVENT_BY_ID, SQL_GET_SUBJECT_STATUS, SQL_RESET_BLOB_PUSH_EVENTS,
+    SQL_UPSERT_BLOB_PUSH_EVENT,
+};
 use rsky_moderation::store::ozone_pg::labels::{
     SQL_GET_ACTIVE_SIGNING_KEY, SQL_QUERY_LABELS_BY_CURSOR,
 };
@@ -344,6 +349,12 @@ async fn pg_schema_fingerprint_and_prepare_all_sql_constants() {
             "SQL_FETCH_PENDING_REPO_PUSH_EVENTS",
             SQL_FETCH_PENDING_REPO_PUSH_EVENTS,
         ),
+        (
+            "SQL_FETCH_PENDING_BLOB_PUSH_EVENTS",
+            SQL_FETCH_PENDING_BLOB_PUSH_EVENTS,
+        ),
+        ("SQL_UPSERT_BLOB_PUSH_EVENT", SQL_UPSERT_BLOB_PUSH_EVENT),
+        ("SQL_RESET_BLOB_PUSH_EVENTS", SQL_RESET_BLOB_PUSH_EVENTS),
         ("SQL_LIST_MEMBERS", SQL_LIST_MEMBERS),
         (
             "SQL_LIST_COMMUNICATION_TEMPLATES",

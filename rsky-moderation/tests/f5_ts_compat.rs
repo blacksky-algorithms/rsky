@@ -1020,6 +1020,7 @@ async fn oracle_f5_twin_db_mutation_diff() {
                 "uri": record_uri,
                 "cid": record_cid
             },
+            "subjectBlobCids": ["bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"],
             "createdBy": LABELER_DID
         }),
         json!({
@@ -1032,6 +1033,20 @@ async fn oracle_f5_twin_db_mutation_diff() {
                 "uri": record_uri,
                 "cid": record_cid
             },
+            "subjectBlobCids": ["bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"],
+            "createdBy": LABELER_DID
+        }),
+        json!({
+            "event": {
+                "$type": "tools.ozone.moderation.defs#modEventTakedown",
+                "comment": "twin record blob takedown active"
+            },
+            "subject": {
+                "$type": "com.atproto.repo.strongRef",
+                "uri": format!("at://{SUBJECT_DID}/app.bsky.feed.post/3ktwinblob2"),
+                "cid": record_cid
+            },
+            "subjectBlobCids": ["bafkreigaknpexyvxt76zgkitavbwx6ejgfheup5oybpm77f3pxzrvwpfdi"],
             "createdBy": LABELER_DID
         }),
         json!({
@@ -1324,8 +1339,55 @@ async fn oracle_f5_twin_db_mutation_diff() {
         "repo_push_event row-for-row diff mismatch"
     );
 
-    // 5-7. record_push_event, blob_push_event, report counts
-    for table in ["record_push_event", "blob_push_event", "report"] {
+    // 5. blob_push_event row-for-row diff (both reversed NULL takedownRef and active BSKY-TAKEDOWN-*)
+    let q_blob_push = r#"
+        SELECT "eventType", "subjectDid", "subjectBlobCid", "subjectUri", "takedownRef"
+        FROM public.blob_push_event
+        ORDER BY "eventType" ASC, "subjectDid" ASC, "subjectBlobCid" ASC
+    "#;
+    let map_blob_push = |r: &tokio_postgres::Row| {
+        let tref: Option<String> = r.get(4);
+        let tref_shape = tref.as_deref().map(|s| {
+            if s.starts_with("BSKY-TAKEDOWN-") {
+                "BSKY-TAKEDOWN-<id>"
+            } else {
+                s
+            }
+        });
+        json!({
+            "eventType": r.get::<_, String>(0),
+            "subjectDid": r.get::<_, String>(1),
+            "subjectBlobCid": r.get::<_, String>(2),
+            "subjectUri": r.get::<_, Option<String>>(3),
+            "takedownRefShape": tref_shape,
+        })
+    };
+    let ts_bp_rows: Vec<Value> = ts_c
+        .query(q_blob_push, &[])
+        .await
+        .expect("ts blob_push")
+        .iter()
+        .map(map_blob_push)
+        .collect();
+    let rsky_bp_rows: Vec<Value> = rsky_c
+        .query(q_blob_push, &[])
+        .await
+        .expect("rsky blob_push")
+        .iter()
+        .map(map_blob_push)
+        .collect();
+    assert_eq!(
+        rsky_bp_rows.len(),
+        2,
+        "expected 2 blob_push_event rows (1 reversed, 1 active)"
+    );
+    assert_eq!(
+        rsky_bp_rows, ts_bp_rows,
+        "blob_push_event row-for-row diff mismatch"
+    );
+
+    // 6-7. record_push_event, report counts
+    for table in ["record_push_event", "report"] {
         let q = format!("SELECT count(*)::bigint FROM public.{table}");
         let ts_cnt: i64 = ts_c.query_one(&q, &[]).await.expect("ts cnt").get(0);
         let rsky_cnt: i64 = rsky_c.query_one(&q, &[]).await.expect("rsky cnt").get(0);

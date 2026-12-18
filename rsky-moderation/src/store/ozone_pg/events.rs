@@ -106,6 +106,26 @@ WHERE "subjectDid" = $1 AND "eventType" = ANY($2)
 RETURNING id
 "#;
 
+pub const SQL_UPSERT_BLOB_PUSH_EVENT: &str = r#"
+INSERT INTO public.blob_push_event ("eventType", "subjectDid", "subjectBlobCid", "subjectUri", "takedownRef")
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT ("subjectDid", "subjectBlobCid", "eventType") DO UPDATE SET
+    "takedownRef" = EXCLUDED."takedownRef",
+    "confirmedAt" = NULL,
+    attempts = 0,
+    "lastAttempted" = NULL
+RETURNING id
+"#;
+
+pub const SQL_RESET_BLOB_PUSH_EVENTS: &str = r#"
+UPDATE public.blob_push_event
+SET "takedownRef" = NULL, "confirmedAt" = NULL, attempts = 0, "lastAttempted" = NULL
+WHERE "subjectDid" = $1
+  AND "eventType" = ANY($2)
+  AND "subjectBlobCid" = ANY($3)
+RETURNING id
+"#;
+
 fn get<'a, T: tokio_postgres::types::FromSql<'a>>(row: &'a Row, col: &str) -> Result<T, ModError> {
     row.try_get(col).map_err(pg_err)
 }
@@ -655,6 +675,21 @@ pub struct RepoPushWrite {
     pub takedown_ref: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobPushWrite {
+    pub event_type: String,
+    pub subject_did: String,
+    pub subject_blob_cid: String,
+    pub subject_uri: Option<String>,
+    pub takedown_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobPushReset {
+    pub subject_did: String,
+    pub blob_cids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EventSideEffects {
     pub status: Option<SubjectStatusUpsert>,
@@ -662,6 +697,8 @@ pub struct EventSideEffects {
     pub negate_active_takedown_labels: Option<(String, String, String)>,
     pub repo_push: Vec<RepoPushWrite>,
     pub reset_repo_push_did: Option<String>,
+    pub blob_push: Vec<BlobPushWrite>,
+    pub reset_blob_push: Option<BlobPushReset>,
     pub acknowledge_account_subjects: bool,
 }
 
@@ -671,6 +708,7 @@ pub struct EventCommit {
     pub status: Option<SubjectStatusRow>,
     pub labels: Vec<SignedLabelRow>,
     pub repo_push_event_ids: Vec<i32>,
+    pub blob_push_event_ids: Vec<i32>,
 }
 
 pub fn iso_to_millis(iso: &str) -> Result<i64, ModError> {
@@ -1337,6 +1375,43 @@ pub async fn reset_repo_push_events_in_tx(
         .collect()
 }
 
+pub async fn insert_blob_push_event_in_tx(
+    tx: &Transaction<'_>,
+    push: &BlobPushWrite,
+) -> Result<i32, ModError> {
+    tx.query_one(
+        SQL_UPSERT_BLOB_PUSH_EVENT,
+        &[
+            &push.event_type,
+            &push.subject_did,
+            &push.subject_blob_cid,
+            &push.subject_uri,
+            &push.takedown_ref,
+        ],
+    )
+    .await
+    .map_err(pg_err)?
+    .try_get(0)
+    .map_err(pg_err)
+}
+
+pub async fn reset_blob_push_events_in_tx(
+    tx: &Transaction<'_>,
+    subject_did: &str,
+    event_types: &[String],
+    blob_cids: &[String],
+) -> Result<Vec<i32>, ModError> {
+    tx.query(
+        SQL_RESET_BLOB_PUSH_EVENTS,
+        &[&subject_did, &event_types, &blob_cids],
+    )
+    .await
+    .map_err(pg_err)?
+    .iter()
+    .map(|r| r.try_get(0).map_err(pg_err))
+    .collect()
+}
+
 async fn query_typed<C: GenericClient, T>(
     client: &C,
     sql: &str,
@@ -1441,6 +1516,22 @@ impl OzonePgStore {
             let push_types = vec!["pds_takedown".to_owned(), "appview_takedown".to_owned()];
             let _ = reset_repo_push_events_in_tx(&tx, did, &push_types).await?;
         }
+        let mut blob_push_event_ids = Vec::with_capacity(effects.blob_push.len());
+        for push in &effects.blob_push {
+            blob_push_event_ids.push(insert_blob_push_event_in_tx(&tx, push).await?);
+        }
+        if let Some(reset) = effects.reset_blob_push.as_ref() {
+            if !reset.blob_cids.is_empty() {
+                let push_types = vec!["pds_takedown".to_owned(), "appview_takedown".to_owned()];
+                let _ = reset_blob_push_events_in_tx(
+                    &tx,
+                    &reset.subject_did,
+                    &push_types,
+                    &reset.blob_cids,
+                )
+                .await?;
+            }
+        }
         if event.strike_count.is_some() {
             update_subject_strike_count_in_tx(&tx, &event_row.subject_did, &event_row.created_at)
                 .await?;
@@ -1455,6 +1546,7 @@ impl OzonePgStore {
             status,
             labels,
             repo_push_event_ids,
+            blob_push_event_ids,
         })
     }
 }
@@ -2489,6 +2581,8 @@ mod pg_tests {
                         negate_active_takedown_labels: None,
                         repo_push: Vec::new(),
                         reset_repo_push_did: None,
+                        blob_push: Vec::new(),
+                        reset_blob_push: None,
                         acknowledge_account_subjects: false,
                     })
                 })

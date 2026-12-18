@@ -27,6 +27,14 @@ pub trait PdsPushClient: Send + Sync {
         did: &str,
         takedown_ref: Option<&str>,
     ) -> Result<(), ModError>;
+
+    /// Pushes a `com.atproto.admin.defs#repoBlobRef` takedown or reversal.
+    async fn update_blob_status(
+        &self,
+        did: &str,
+        cid: &str,
+        takedown_ref: Option<&str>,
+    ) -> Result<(), ModError>;
 }
 
 #[async_trait]
@@ -47,6 +55,22 @@ pub fn update_subject_status_body(did: &str, takedown_ref: Option<&str>) -> Valu
     }
     json!({
         "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did },
+        "takedown": Value::Object(takedown),
+    })
+}
+
+pub fn update_blob_status_body(did: &str, cid: &str, takedown_ref: Option<&str>) -> Value {
+    let mut takedown = serde_json::Map::new();
+    takedown.insert("applied".to_owned(), Value::Bool(takedown_ref.is_some()));
+    if let Some(r) = takedown_ref {
+        takedown.insert("ref".to_owned(), Value::String(r.to_owned()));
+    }
+    json!({
+        "subject": {
+            "$type": "com.atproto.admin.defs#repoBlobRef",
+            "did": did,
+            "cid": cid,
+        },
         "takedown": Value::Object(takedown),
     })
 }
@@ -265,6 +289,22 @@ impl PdsPushClient for SafePdsPushClient {
             .await?;
         classify_push_response(status, &body)
     }
+
+    async fn update_blob_status(
+        &self,
+        did: &str,
+        cid: &str,
+        takedown_ref: Option<&str>,
+    ) -> Result<(), ModError> {
+        let (status, body) = self
+            .caller
+            .post(
+                LXM_UPDATE_SUBJECT_STATUS,
+                &update_blob_status_body(did, cid, takedown_ref),
+            )
+            .await?;
+        classify_push_response(status, &body)
+    }
 }
 
 /// Delivers moderator email through a configured PDS's `com.atproto.admin.sendEmail`.
@@ -438,7 +478,7 @@ mod runner {
         }
 
         pub async fn run_event_pusher_once(&self) -> Result<DaemonRun<PushReport>, ModError> {
-            self.as_leader(LEADER_LOCK_EVENT_PUSHER, self.push_repo_events())
+            self.as_leader(LEADER_LOCK_EVENT_PUSHER, self.push_all_events())
                 .await
         }
 
@@ -479,6 +519,16 @@ mod runner {
             .await
         }
 
+        async fn push_all_events(&self) -> Result<PushReport, ModError> {
+            let repo = self.push_repo_events().await?;
+            let blob = self.push_blob_events().await?;
+            Ok(PushReport {
+                confirmed: repo.confirmed + blob.confirmed,
+                failed: repo.failed + blob.failed,
+                deferred: repo.deferred + blob.deferred,
+            })
+        }
+
         async fn push_repo_events(&self) -> Result<PushReport, ModError> {
             let mut report = PushReport::default();
             let retry_before =
@@ -516,6 +566,53 @@ mod runner {
                         tracing::warn!(id = evt.id, error = %e, "failed to push out event");
                         let client = self.ozone.client().await?;
                         sql::mark_repo_push_failed(&**client, evt.id, self.host.clock().now())
+                            .await?;
+                        report.failed += 1;
+                    }
+                }
+            }
+            Ok(report)
+        }
+
+        async fn push_blob_events(&self) -> Result<PushReport, ModError> {
+            let mut report = PushReport::default();
+            let retry_before =
+                self.host.clock().now() - chrono::Duration::seconds(RETRY_INTERVAL_SECS);
+            let pending = {
+                let client = self.ozone.client().await?;
+                sql::claim_pending_blob_push_events(&**client, 0, retry_before, 50).await?
+            };
+            for evt in pending {
+                let target = match evt.event_type.as_str() {
+                    "pds_takedown" => self.pds.as_ref(),
+                    "appview_takedown" => self.appview.as_ref(),
+                    _ => None,
+                };
+                let Some(target) = target else {
+                    continue;
+                };
+                match target
+                    .update_blob_status(
+                        &evt.subject_did,
+                        &evt.subject_blob_cid,
+                        evt.takedown_ref.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        let client = self.ozone.client().await?;
+                        sql::mark_blob_push_confirmed(&**client, evt.id, self.host.clock().now())
+                            .await?;
+                        report.confirmed += 1;
+                    }
+                    Err(ModError::Unavailable(_)) => {
+                        report.deferred += 1;
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(id = evt.id, error = %e, "failed to push out blob event");
+                        let client = self.ozone.client().await?;
+                        sql::mark_blob_push_failed(&**client, evt.id, self.host.clock().now())
                             .await?;
                         report.failed += 1;
                     }
@@ -949,6 +1046,48 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn update_blob_status_body_matches_repo_blob_ref_shape() {
+        let applied = update_blob_status_body(
+            "did:plc:alice",
+            "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+            Some("BSKY-TAKEDOWN-42"),
+        );
+        assert_eq!(
+            applied,
+            json!({
+                "subject": {
+                    "$type": "com.atproto.admin.defs#repoBlobRef",
+                    "did": "did:plc:alice",
+                    "cid": "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+                },
+                "takedown": {
+                    "applied": true,
+                    "ref": "BSKY-TAKEDOWN-42",
+                }
+            })
+        );
+
+        let reversed = update_blob_status_body(
+            "did:plc:alice",
+            "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+            None,
+        );
+        assert_eq!(
+            reversed,
+            json!({
+                "subject": {
+                    "$type": "com.atproto.admin.defs#repoBlobRef",
+                    "did": "did:plc:alice",
+                    "cid": "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+                },
+                "takedown": {
+                    "applied": false,
+                }
+            })
+        );
+    }
+
     pub(super) struct ScriptedPush {
         pub(super) did: String,
         pub(super) script: Mutex<Vec<Result<(), ModError>>>,
@@ -963,7 +1102,24 @@ mod tests {
             _takedown_ref: Option<&str>,
         ) -> Result<(), ModError> {
             if did != self.did {
-                return Err(ModError::Unavailable("not this test's subject".to_owned()));
+                return Ok(());
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.script
+                .lock()
+                .map_err(|_| ModError::Internal("poisoned".to_owned()))?
+                .pop()
+                .unwrap_or(Ok(()))
+        }
+
+        async fn update_blob_status(
+            &self,
+            did: &str,
+            _cid: &str,
+            _takedown_ref: Option<&str>,
+        ) -> Result<(), ModError> {
+            if did != self.did {
+                return Ok(());
             }
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.script
@@ -1068,9 +1224,12 @@ mod tests {
             Ok(())
         }
 
+        static PUSHER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
         #[tokio::test]
         #[ignore = "requires-postgres"]
         async fn pg_event_pusher_retries_500_then_delivers_once() -> TestResult {
+            let _guard = PUSHER_TEST_LOCK.lock().await;
             let pool = pool()?;
             let clock = Arc::new(FakeClock::new(t0()?));
             let did = uniq("push");
@@ -1323,6 +1482,236 @@ VALUES ('tools.ozone.moderation.defs#modEventTakedown', 'com.atproto.admin.defs#
                     .is_member_banned(&tenant_did, &space.to_string(), author.as_str(), &after_iso)
                     .await?
             );
+            Ok(())
+        }
+
+        #[cfg(feature = "http")]
+        #[tokio::test]
+        #[ignore = "requires-postgres"]
+        async fn pg_event_pusher_pushes_blob_takedown_reversal_and_handles_429_and_500(
+        ) -> TestResult {
+            use axum::extract::State;
+            use axum::http::StatusCode;
+            use axum::routing::post;
+            use axum::{Json, Router};
+            use rsky_identity::safe_fetch::NetworkPolicy;
+            use std::collections::VecDeque;
+            use std::time::Duration;
+
+            let _guard = PUSHER_TEST_LOCK.lock().await;
+            let pool = pool()?;
+            let clock = Arc::new(FakeClock::new(t0()?));
+
+            let did = uniq("blobpush");
+            let post_uri = format!("at://{did}/app.bsky.feed.post/3kblob1");
+            let blob_cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+
+            let received: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+            let responses: Arc<Mutex<VecDeque<StatusCode>>> =
+                Arc::new(Mutex::new(VecDeque::from([
+                    StatusCode::TOO_MANY_REQUESTS,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    StatusCode::OK,
+                    StatusCode::OK,
+                ])));
+            let target_did = did.clone();
+            let state = (Arc::clone(&received), Arc::clone(&responses), target_did);
+            let app = Router::new()
+                .route(
+                    "/xrpc/com.atproto.admin.updateSubjectStatus",
+                    post(
+                        |State((rec, resps, want_did)): State<(
+                            Arc<Mutex<Vec<Value>>>,
+                            Arc<Mutex<VecDeque<StatusCode>>>,
+                            String,
+                        )>,
+                         Json(body): Json<Value>| async move {
+                            let is_ours = body.pointer("/subject/$type").and_then(Value::as_str)
+                                == Some("com.atproto.admin.defs#repoBlobRef")
+                                && body.pointer("/subject/did").and_then(Value::as_str)
+                                    == Some(want_did.as_str());
+                            if !is_ours {
+                                return (StatusCode::OK, Json(json!({})));
+                            }
+                            if let Ok(mut g) = rec.lock() {
+                                g.push(body);
+                            }
+                            let code = resps
+                                .lock()
+                                .ok()
+                                .and_then(|mut q| q.pop_front())
+                                .unwrap_or(StatusCode::OK);
+                            (code, Json(json!({})))
+                        },
+                    ),
+                )
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let pds_url = format!("http://127.0.0.1:{port}");
+            let safe_client = SafeClient::new(NetworkPolicy::PERMISSIVE, Duration::from_secs(5))?;
+            let pds_push = Arc::new(SafePdsPushClient::new(
+                safe_client,
+                XrpcServiceTarget {
+                    url: pds_url.clone(),
+                    did: "did:web:pds.test".to_owned(),
+                },
+                "did:plc:labeler".to_owned(),
+                "1111111111111111111111111111111111111111111111111111111111111111".to_owned(),
+                clock.clone(),
+            ));
+
+            let ozone = Arc::new(
+                OzonePgStore::new(pool.clone()).with_label_signer(LabelSigner {
+                    src: "did:plc:labeler".to_owned(),
+                    signing_key_hex:
+                        "1111111111111111111111111111111111111111111111111111111111111111"
+                            .to_owned(),
+                    signing_key_id: 1,
+                }),
+            );
+            let tenant = TenantConfig {
+                labeler_did: Did::parse("did:plc:labeler")?,
+                public_url: "http://localhost".to_owned(),
+                appview_url: None,
+                appview_did: None,
+                pds_url: Some(pds_url),
+                pds_did: Some("did:web:pds.test".to_owned()),
+                signing_key_hex: None,
+                service_tokens: ServiceTokens::default(),
+                peer_mod_policy: PeerModPolicy::default(),
+                daemons: DaemonConfig::default(),
+            };
+            let h = Arc::new(OzoneHost::new(
+                tenant,
+                Arc::new(OzoneMemberAuthorizer::with_store(ozone.clone())),
+                clock.clone(),
+                ModerationStorage::Postgres { ozone },
+            ));
+            let runner =
+                DaemonRunner::new(DaemonConfig::default(), Arc::clone(&h))?.with_pds_push(pds_push);
+
+            let subject = ModSubject::parse_record_uri(
+                &post_uri,
+                Some("bafyreifake000000000000000000000000000000000000000000000001".to_owned()),
+            )?;
+            let raw_subject = json!({
+                "$type": "com.atproto.repo.strongRef",
+                "uri": post_uri,
+                "cid": "bafyreifake000000000000000000000000000000000000000000000001",
+            });
+
+            // 1. Record takedown with blob CID enqueues blob_push_event.
+            h.emit_event(
+                &VerifiedCaller::LegacyBasicAdmin,
+                EmitEventCmd {
+                    event: json!({
+                        "$type": "tools.ozone.moderation.defs#modEventTakedown",
+                        "comment": "blob takedown"
+                    }),
+                    subject: subject.clone(),
+                    raw_subject: raw_subject.clone(),
+                    created_by: Did::parse("did:plc:blobmod")?,
+                    subject_blob_cids: vec![blob_cid.to_owned()],
+                },
+            )
+            .await?;
+
+            let client = pool.get().await?;
+            let (c, d) = (&client, &did);
+            let blob_state = || async move {
+                let row = c
+                    .query_one(
+                        r#"SELECT attempts, "confirmedAt" IS NOT NULL AS confirmed, "takedownRef" FROM public.blob_push_event WHERE "subjectDid" = $1 AND "subjectBlobCid" = $2 AND "eventType" = 'pds_takedown'"#,
+                        &[d, &blob_cid],
+                    )
+                    .await?;
+                Ok::<_, tokio_postgres::Error>((
+                    row.get::<_, i32>(0),
+                    row.get::<_, bool>(1),
+                    row.get::<_, Option<String>>(2),
+                ))
+            };
+
+            // 2. First run hits 429: deferred without spending an attempt.
+            let run1 = runner.run_event_pusher_once().await?;
+            assert!(matches!(run1, DaemonRun::Ran(r) if r.deferred >= 1 && r.failed == 0));
+            let (att1, conf1, ref1) = blob_state().await?;
+            assert_eq!((att1, conf1), (0, false));
+            assert!(ref1
+                .as_deref()
+                .is_some_and(|r| r.starts_with("BSKY-TAKEDOWN-")));
+
+            // 3. Second run hits 500: attempts increments to 1, unconfirmed.
+            let run2 = runner.run_event_pusher_once().await?;
+            assert!(matches!(run2, DaemonRun::Ran(r) if r.failed >= 1));
+            let (att2, conf2, _) = blob_state().await?;
+            assert_eq!((att2, conf2), (1, false));
+
+            // 4. Advance past 30s retry window -> 200 OK confirms takedown.
+            clock.advance(chrono::Duration::seconds(31));
+            let run3 = runner.run_event_pusher_once().await?;
+            assert!(matches!(run3, DaemonRun::Ran(r) if r.confirmed >= 1));
+            let (att3, conf3, _) = blob_state().await?;
+            assert_eq!((att3, conf3), (1, true));
+
+            // 5. Reverse takedown resets blob_push_event with takedownRef=NULL, attempts=0, confirmedAt=NULL.
+            h.emit_event(
+                &VerifiedCaller::LegacyBasicAdmin,
+                EmitEventCmd {
+                    event: json!({
+                        "$type": "tools.ozone.moderation.defs#modEventReverseTakedown",
+                        "comment": "blob restore"
+                    }),
+                    subject,
+                    raw_subject,
+                    created_by: Did::parse("did:plc:blobmod")?,
+                    subject_blob_cids: vec![blob_cid.to_owned()],
+                },
+            )
+            .await?;
+            let (att_rev, conf_rev, ref_rev) = blob_state().await?;
+            assert_eq!((att_rev, conf_rev, ref_rev), (0, false, None));
+
+            // 6. Pusher delivers reversal (applied: false, no ref) and confirms.
+            let run4 = runner.run_event_pusher_once().await?;
+            assert!(matches!(run4, DaemonRun::Ran(r) if r.confirmed >= 1));
+            let (att_done, conf_done, ref_done) = blob_state().await?;
+            assert_eq!((att_done, conf_done, ref_done), (0, true, None));
+
+            let payloads = received
+                .lock()
+                .map_err(|_| ModError::Internal("poisoned".to_owned()))?
+                .clone();
+            assert_eq!(payloads.len(), 4);
+            assert_eq!(
+                payloads[2]["subject"],
+                json!({
+                    "$type": "com.atproto.admin.defs#repoBlobRef",
+                    "did": did,
+                    "cid": blob_cid,
+                })
+            );
+            assert_eq!(payloads[2]["takedown"]["applied"], json!(true));
+            assert_eq!(
+                payloads[3],
+                json!({
+                    "subject": {
+                        "$type": "com.atproto.admin.defs#repoBlobRef",
+                        "did": did,
+                        "cid": blob_cid,
+                    },
+                    "takedown": {
+                        "applied": false,
+                    }
+                })
+            );
+
+            server.abort();
             Ok(())
         }
     }

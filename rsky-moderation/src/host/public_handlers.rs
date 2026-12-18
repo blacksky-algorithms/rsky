@@ -981,9 +981,9 @@ use pg_bridge::*;
 #[cfg(feature = "postgres")]
 mod pg_bridge {
     use crate::store::ozone_pg::events::{
-        EventCommit, EventSideEffects, ModEventRow, NewModEvent, QueryEventsFilter,
-        QueryStatusesFilter, RepoPushWrite, SortDirection, StatusField, StatusSortField,
-        SubjectStatusRow, SubjectStatusUpsert, SubjectTypeFilter,
+        BlobPushReset, BlobPushWrite, EventCommit, EventSideEffects, ModEventRow, NewModEvent,
+        QueryEventsFilter, QueryStatusesFilter, RepoPushWrite, SortDirection, StatusField,
+        StatusSortField, SubjectStatusRow, SubjectStatusUpsert, SubjectTypeFilter,
     };
     use crate::store::ozone_pg::OzonePgStore;
     use rsky_moderation_core::ozone_sm::{
@@ -1349,9 +1349,36 @@ mod pg_bridge {
                 } else {
                     None
                 };
+                let resolve_takedown_services = |target_services: &[String]| -> Vec<&'static str> {
+                    if target_services.is_empty() {
+                        let mut out = Vec::new();
+                        if has_pds {
+                            out.push("pds_takedown");
+                        }
+                        out
+                    } else {
+                        let mut out = Vec::new();
+                        for svc in target_services {
+                            let mapped = match svc.as_str() {
+                                "pds" if has_pds => Some("pds_takedown"),
+                                "appview" if has_appview => Some("appview_takedown"),
+                                _ => None,
+                            };
+                            if let Some(et) = mapped {
+                                if !out.contains(&et) {
+                                    out.push(et);
+                                }
+                            }
+                        }
+                        out
+                    }
+                };
                 let mut repo_push = Vec::new();
                 let mut reset_repo_push_did = None;
+                let mut blob_push = Vec::new();
+                let mut reset_blob_push = None;
                 let is_account_subject = uri_owned.is_none() && msg_id_owned.is_none();
+                let is_record_subject = uri_owned.is_some();
                 // Account-only repo_push_event: NEVER enqueue account takedown for record/message subjects!
                 if is_account_subject {
                     if let Some(op) = transition.repo_push_op {
@@ -1363,28 +1390,7 @@ mod pg_bridge {
                             } => {
                                 let kind = if is_suspend { "SUSPEND" } else { "TAKEDOWN" };
                                 let tref = format!("BSKY-{kind}-{}", ev_row.id);
-                                let services: Vec<&str> = if target_services.is_empty() {
-                                    let mut out = Vec::new();
-                                    if has_pds {
-                                        out.push("pds");
-                                    }
-                                    out
-                                } else {
-                                    target_services
-                                        .iter()
-                                        .map(String::as_str)
-                                        .filter(|s| match *s {
-                                            "pds" => has_pds,
-                                            "appview" => has_appview,
-                                            _ => false,
-                                        })
-                                        .collect()
-                                };
-                                for svc in services {
-                                    let event_type = match svc {
-                                        "appview" => "appview_takedown",
-                                        _ => "pds_takedown",
-                                    };
+                                for event_type in resolve_takedown_services(&target_services) {
                                     repo_push.push(RepoPushWrite {
                                         event_type: event_type.to_owned(),
                                         subject_did: ev_row.subject_did.clone(),
@@ -1394,6 +1400,40 @@ mod pg_bridge {
                             }
                             RepoPushOp::ReverseTakedown { .. } => {
                                 reset_repo_push_did = Some(ev_row.subject_did.clone());
+                            }
+                        }
+                    }
+                } else if is_record_subject && !blob_cids_owned.is_empty() {
+                    if let Some(op) = transition.repo_push_op {
+                        let mut unique_cids: Vec<String> =
+                            Vec::with_capacity(blob_cids_owned.len());
+                        for c in &blob_cids_owned {
+                            if !unique_cids.contains(c) {
+                                unique_cids.push(c.clone());
+                            }
+                        }
+                        match op {
+                            RepoPushOp::Takedown {
+                                target_services, ..
+                            } => {
+                                let tref = format!("BSKY-TAKEDOWN-{}", ev_row.id);
+                                for event_type in resolve_takedown_services(&target_services) {
+                                    for cid in &unique_cids {
+                                        blob_push.push(BlobPushWrite {
+                                            event_type: event_type.to_owned(),
+                                            subject_did: ev_row.subject_did.clone(),
+                                            subject_blob_cid: cid.clone(),
+                                            subject_uri: uri_owned.clone(),
+                                            takedown_ref: Some(tref.clone()),
+                                        });
+                                    }
+                                }
+                            }
+                            RepoPushOp::ReverseTakedown { .. } => {
+                                reset_blob_push = Some(BlobPushReset {
+                                    subject_did: ev_row.subject_did.clone(),
+                                    blob_cids: unique_cids,
+                                });
                             }
                         }
                     }
@@ -1414,6 +1454,8 @@ mod pg_bridge {
                     negate_active_takedown_labels,
                     repo_push,
                     reset_repo_push_did,
+                    blob_push,
+                    reset_blob_push,
                     acknowledge_account_subjects: is_account_subject
                         && transition.acknowledge_account_subjects,
                 })
