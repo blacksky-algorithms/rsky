@@ -1,6 +1,20 @@
 #![cfg(feature = "postgres")]
 
-use deadpool_postgres::{Config, Runtime};
+use async_trait::async_trait;
+use chrono::{DateTime, TimeZone, Utc};
+use deadpool_postgres::{Config, Pool, Runtime};
+use rsky_moderation::authz::composite::CompositeAuthorizer;
+use rsky_moderation::authz::ozone_member::{MemberRecord, OzoneMemberAuthorizer, ROLE_ADMIN};
+use rsky_moderation::authz::ModerationAuthorizer;
+use rsky_moderation::clock::{Clock, FakeClock};
+use rsky_moderation::config::{DaemonConfig, PeerModPolicy, ServiceTokens, TenantConfig};
+use rsky_moderation::host::OzoneHost;
+use rsky_moderation::space_remote::outbox_worker::{OutboxWorkerConfig, SpaceLabelOutboxWorker};
+use rsky_moderation::space_remote::{
+    create_gated_space_report, ClientAttestation, CreateRecordOutput, LabelerCallError,
+    LabelerXrpcClient, ReporterAccessChecker, SpaceCreateRecord, SpaceDeleteRecord, SpaceGetRecord,
+    SpaceRecordHydrator, SpaceReportGate,
+};
 use rsky_moderation::store::ozone_pg::aux::{
     SQL_LIST_COMMUNICATION_TEMPLATES, SQL_LIST_MEMBERS, SQL_QUERY_SAFELINK_EVENTS,
 };
@@ -9,17 +23,277 @@ use rsky_moderation::store::ozone_pg::events::{SQL_GET_EVENT_BY_ID, SQL_GET_SUBJ
 use rsky_moderation::store::ozone_pg::labels::{
     SQL_GET_ACTIVE_SIGNING_KEY, SQL_QUERY_LABELS_BY_CURSOR,
 };
-use rsky_moderation::store::ozone_pg::OzonePgStore;
-use rsky_moderation::store::space_pg::PgSpaceModStore;
+use rsky_moderation::store::ozone_pg::{LabelSigner, OzonePgStore};
+use rsky_moderation::store::space_pg::{
+    PgSpaceModStore, SpaceCursor, SpaceEventQuery, SpaceStatusQuery, SpaceStatusSort,
+    SQL_GET_SPACE_STATUS_FOR_UPDATE, SQL_IS_MEMBER_BANNED,
+};
+use rsky_moderation::store::{ModerationStorage, SpaceModStore};
+use rsky_moderation_core::command::{
+    CreateReportCmd, EmitEventCmd, GetEventCmd, QueryEventsCmd, QueryStatusesCmd,
+};
+use rsky_moderation_core::space_sm::{
+    compute_space_transition, deterministic_label_rkey, merge_sorted_pages, DescNullsLastKey,
+    EVT_LABEL, EVT_REVERSE_TAKEDOWN, EVT_TAKEDOWN, TAKEDOWN_LABEL_VAL,
+};
+use rsky_moderation_core::{
+    ActionKind, AuthzDecision, DelegatedServiceKind, Did, GrantSpec, ModError, ModSubject, Nsid,
+    ReadDecision, SpaceReadFilter, SpaceRef, VerifiedCaller,
+};
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 use tokio_postgres::NoTls;
 
-fn test_pool() -> deadpool_postgres::Pool {
+const SK: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const SPACE_TYPE: &str = "app.example.space";
+
+fn test_pool() -> Pool {
     let url = std::env::var("RSKY_MOD_TEST_DATABASE_URL")
         .expect("RSKY_MOD_TEST_DATABASE_URL must be set by verify-integration.sh");
     let mut cfg = Config::new();
     cfg.url = Some(url);
     cfg.create_pool(Some(Runtime::Tokio1), NoTls)
         .expect("create pg pool")
+}
+
+fn did(s: &str) -> Did {
+    Did::parse(s).expect("did")
+}
+
+fn pid() -> u32 {
+    std::process::id()
+}
+
+fn tenant(labeler: &Did) -> TenantConfig {
+    TenantConfig {
+        labeler_did: labeler.clone(),
+        public_url: "http://localhost".to_owned(),
+        appview_url: None,
+        appview_did: None,
+        pds_url: None,
+        pds_did: None,
+        signing_key_hex: None,
+        service_tokens: ServiceTokens::default(),
+        peer_mod_policy: PeerModPolicy::default(),
+        daemons: DaemonConfig::default(),
+    }
+}
+
+fn space_ref(space_did: &str, space_type: &str, skey: &str) -> SpaceRef {
+    SpaceRef {
+        space_did: space_did.to_owned(),
+        space_type: space_type.to_owned(),
+        skey: skey.to_owned(),
+    }
+}
+
+fn space_record(space: &SpaceRef, author: &str, rkey: &str) -> (ModSubject, Value) {
+    let uri = format!("{space}/{author}/app.example.post/{rkey}");
+    let subject = ModSubject::parse_record_uri(&uri, Some("bafyreicanarycid".to_owned()))
+        .expect("space subject");
+    let raw = json!({"$type": "com.atproto.repo.strongRef", "uri": uri, "cid": "bafyreicanarycid"});
+    (subject, raw)
+}
+
+fn service(d: &Did) -> VerifiedCaller {
+    VerifiedCaller::ServiceAuth {
+        did: d.clone(),
+        lxm: Nsid::parse("tools.ozone.moderation.emitEvent").expect("nsid"),
+    }
+}
+
+fn app(d: &Did) -> VerifiedCaller {
+    VerifiedCaller::DelegatedService {
+        service: DelegatedServiceKind::ModeratorApp,
+        acting_did: d.clone(),
+    }
+}
+
+fn peer(d: &Did) -> VerifiedCaller {
+    VerifiedCaller::DelegatedService {
+        service: DelegatedServiceKind::PeerModerator,
+        acting_did: d.clone(),
+    }
+}
+
+fn actor(caller: &VerifiedCaller) -> Option<Did> {
+    match caller {
+        VerifiedCaller::ServiceAuth { did, .. } => Some(did.clone()),
+        VerifiedCaller::DelegatedService { acting_did, .. } => Some(acting_did.clone()),
+        _ => None,
+    }
+}
+
+/// In-memory stand-in for an external, space-aware authorization service.
+struct FakeDelegated {
+    down: AtomicBool,
+    scope: SpaceReadFilter,
+}
+
+#[async_trait]
+impl ModerationAuthorizer for FakeDelegated {
+    async fn authorize_command(
+        &self,
+        caller: &VerifiedCaller,
+        _: &TenantConfig,
+        _: ActionKind,
+        _: Option<&ModSubject>,
+    ) -> Result<AuthzDecision, ModError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(ModError::Internal("authz backend timeout".to_owned()));
+        }
+        Ok(AuthzDecision::Allow(GrantSpec {
+            actor_did: actor(caller),
+            allowed_label_vals: None,
+        }))
+    }
+
+    async fn authorize_emit_event_detail(
+        &self,
+        caller: &VerifiedCaller,
+        t: &TenantConfig,
+        _: &str,
+        subject: Option<&ModSubject>,
+    ) -> Result<AuthzDecision, ModError> {
+        self.authorize_command(caller, t, ActionKind::EmitEvent, subject)
+            .await
+    }
+
+    async fn read_scope(
+        &self,
+        _: &VerifiedCaller,
+        _: &TenantConfig,
+        _: ActionKind,
+    ) -> Result<ReadDecision, ModError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(ModError::Unavailable("authz backend timeout".to_owned()));
+        }
+        Ok(ReadDecision {
+            can_read_public: false,
+            space_access: self.scope.clone(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct FakeReporterAccess {
+    allow: bool,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl ReporterAccessChecker for FakeReporterAccess {
+    async fn can_report(&self, _: &Did, _: &ModSubject, _: bool) -> Result<bool, ModError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.allow)
+    }
+}
+
+struct CountingHydrator {
+    calls: AtomicUsize,
+    snapshot: Value,
+}
+
+#[async_trait]
+impl SpaceRecordHydrator for CountingHydrator {
+    async fn fetch_record(&self, _: &ModSubject) -> Result<Option<Value>, ModError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(self.snapshot.clone()))
+    }
+}
+
+struct Fixture {
+    host: OzoneHost,
+    ozone: Arc<OzonePgStore>,
+    spaces: Arc<PgSpaceModStore>,
+    delegated: Arc<FakeDelegated>,
+}
+
+async fn fixture(
+    pool: &Pool,
+    labeler: &Did,
+    admin: &Did,
+    scope: SpaceReadFilter,
+    policy: PeerModPolicy,
+) -> Fixture {
+    let spaces = Arc::new(PgSpaceModStore::new(pool.clone()));
+    spaces.run_migrations().await.expect("migrations");
+    let base = OzonePgStore::new(pool.clone());
+    let key_id = base
+        .ensure_signing_key("did:key:test-signer")
+        .await
+        .expect("signing key");
+    let ozone = Arc::new(base.with_label_signer(LabelSigner {
+        src: labeler.to_string(),
+        signing_key_hex: SK.to_owned(),
+        signing_key_id: key_id,
+    }));
+    let delegated = Arc::new(FakeDelegated {
+        down: AtomicBool::new(false),
+        scope,
+    });
+    let public = Arc::new(OzoneMemberAuthorizer::with_members([(
+        admin.clone(),
+        MemberRecord {
+            role: ROLE_ADMIN.to_owned(),
+            disabled: false,
+        },
+    )]));
+    let composite = Arc::new(CompositeAuthorizer::new(
+        public,
+        Some(delegated.clone() as Arc<dyn ModerationAuthorizer>),
+        policy,
+    ));
+    let clock = Arc::new(FakeClock::new(
+        Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 0)
+            .single()
+            .expect("time"),
+    ));
+    let host = OzoneHost::new(
+        tenant(labeler),
+        composite,
+        clock,
+        ModerationStorage::Postgres {
+            ozone: ozone.clone(),
+            spaces: spaces.clone(),
+        },
+    );
+    Fixture {
+        host,
+        ozone,
+        spaces,
+        delegated,
+    }
+}
+
+fn emit(subject: &ModSubject, raw: &Value, event: Value, by: &Did) -> EmitEventCmd {
+    EmitEventCmd {
+        event,
+        subject: subject.clone(),
+        raw_subject: raw.clone(),
+        created_by: by.clone(),
+        subject_blob_cids: Vec::new(),
+    }
+}
+
+fn report(subject: &ModSubject, raw: &Value, reason_type: &str, reason: &str) -> CreateReportCmd {
+    CreateReportCmd {
+        reason_type: reason_type.to_owned(),
+        reason: Some(reason.to_owned()),
+        subject: subject.clone(),
+        raw_subject: raw.clone(),
+    }
+}
+
+fn err_shape(e: &ModError) -> (u16, &'static str, String) {
+    (
+        e.http_status_code(),
+        e.xrpc_error_name(),
+        e.client_message(),
+    )
 }
 
 #[tokio::test]
@@ -54,6 +328,51 @@ async fn pg_schema_fingerprint_and_prepare_all_sql_constants() {
             SQL_LIST_COMMUNICATION_TEMPLATES,
         ),
         ("SQL_QUERY_SAFELINK_EVENTS", SQL_QUERY_SAFELINK_EVENTS),
+        (
+            "SQL_INSERT_SPACE_EVENT",
+            rsky_moderation::store::space_pg::SQL_INSERT_SPACE_EVENT,
+        ),
+        (
+            "SQL_UPSERT_SPACE_STATUS",
+            rsky_moderation::store::space_pg::SQL_UPSERT_SPACE_STATUS,
+        ),
+        (
+            "SQL_INSERT_SPACE_REPORT",
+            rsky_moderation::store::space_pg::SQL_INSERT_SPACE_REPORT,
+        ),
+        (
+            "SQL_UPSERT_SPACE_LABEL_RECORD",
+            rsky_moderation::store::space_pg::SQL_UPSERT_SPACE_LABEL_RECORD,
+        ),
+        (
+            "SQL_INSERT_SPACE_OUTBOX",
+            rsky_moderation::store::space_pg::SQL_INSERT_SPACE_OUTBOX,
+        ),
+        (
+            "SQL_UPSERT_SPACE_BAN",
+            rsky_moderation::store::space_pg::SQL_UPSERT_SPACE_BAN,
+        ),
+        (
+            "SQL_DELETE_SPACE_BAN",
+            rsky_moderation::store::space_pg::SQL_DELETE_SPACE_BAN,
+        ),
+        ("SQL_IS_MEMBER_BANNED", SQL_IS_MEMBER_BANNED),
+        (
+            "SQL_GET_SPACE_STATUS_FOR_UPDATE",
+            SQL_GET_SPACE_STATUS_FOR_UPDATE,
+        ),
+        (
+            "SQL_CLAIM_HEAD_OF_LINE",
+            rsky_moderation::space_remote::outbox_worker::SQL_CLAIM_HEAD_OF_LINE,
+        ),
+        (
+            "SQL_RECLAIM_STALE_IN_FLIGHT",
+            rsky_moderation::space_remote::outbox_worker::SQL_RECLAIM_STALE_IN_FLIGHT,
+        ),
+        (
+            "SQL_SETTLE_OUTBOX_ITEM",
+            rsky_moderation::space_remote::outbox_worker::SQL_SETTLE_OUTBOX_ITEM,
+        ),
     ] {
         client
             .prepare(sql)
@@ -61,7 +380,6 @@ async fn pg_schema_fingerprint_and_prepare_all_sql_constants() {
             .unwrap_or_else(|e| panic!("PREPARE failed for {name}: {e}\nSQL:\n{sql}"));
     }
 
-    // Verify rsky_mod negative sequences are strictly negative and disjoint from public.* (> 0)
     let neg_event_id: i64 = client
         .query_one(
             "SELECT nextval('rsky_mod.space_moderation_event_id_seq')",
@@ -82,20 +400,1054 @@ async fn pg_schema_fingerprint_and_prepare_all_sql_constants() {
     assert!(neg_status_id < 0, "space status ID must be negative");
 }
 
-#[tokio::test]
-#[ignore = "red:track-2a:f3_zero_public_leak_and_anti_oracle"]
-async fn red_track2a_f3_zero_public_leak_and_anti_oracle() {
-    unimplemented!("Implemented in Track 2A");
+async fn public_canary_hits(pool: &Pool, canary: &str) -> Vec<(String, i64)> {
+    let client = pool.get().await.expect("client");
+    let tables: Vec<String> = client
+        .query(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename",
+            &[],
+        )
+        .await
+        .expect("tables")
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(tables.iter().any(|t| t == "moderation_event"));
+    let pattern = format!("%{canary}%");
+    let mut hits = Vec::new();
+    for t in tables {
+        let sql =
+            format!("SELECT count(*) FROM public.\"{t}\" x WHERE row_to_json(x)::text LIKE $1");
+        let n: i64 = client
+            .query_one(sql.as_str(), &[&pattern])
+            .await
+            .expect("scan")
+            .get(0);
+        if n > 0 {
+            hits.push((t, n));
+        }
+    }
+    hits
 }
 
 #[tokio::test]
-#[ignore = "red:track-2a:f3_two_way_merge_property_test"]
-async fn red_track2a_f3_two_way_merge_property_test() {
-    unimplemented!("Implemented in Track 2A");
+#[ignore = "requires-postgres"]
+async fn pg_f3_zero_public_leak_and_anti_oracle() {
+    let pool = test_pool();
+    let p = pid();
+    let canary = format!("zqcanary{p}k");
+    let labeler = did(&format!("did:plc:f3leaklabeler{p}"));
+    let admin = did(&format!("did:plc:f3leakadmin{p}"));
+    let moderator = did(&format!("did:plc:f3leakmod{p}"));
+    let reporter = did(&format!("did:plc:f3leakreporter{p}"));
+    let author = did(&format!("did:plc:f3leakauthor{p}"));
+    let peer_did = did(&format!("did:plc:f3leakpeer{p}"));
+    let space_did = format!("did:plc:f3leakspace{p}");
+    let space = space_ref(&space_did, SPACE_TYPE, &canary);
+    let other_space = space_ref(&space_did, SPACE_TYPE, "otherspace");
+
+    let fx = fixture(
+        &pool,
+        &labeler,
+        &admin,
+        SpaceReadFilter::Allow {
+            allowed_authority_types: vec![(did(&space_did), SPACE_TYPE.to_owned())],
+            allowed_space_uris: Vec::new(),
+        },
+        PeerModPolicy {
+            allowed_label_vals: BTreeSet::from(["peer-ok".to_owned()]),
+            allowed_space_uris: BTreeSet::from([space.to_string()]),
+        },
+    )
+    .await;
+
+    // Sentinel public label proves the public write path is live in this run.
+    let sentinel = format!("sentinel{p}");
+    let pub_uri = format!("at://{author}/app.bsky.feed.post/3k2yihcrp6f2c");
+    let pub_subject =
+        ModSubject::parse_record_uri(&pub_uri, Some("bafyreipublic".to_owned())).expect("pub");
+    let pub_raw =
+        json!({"$type": "com.atproto.repo.strongRef", "uri": pub_uri, "cid": "bafyreipublic"});
+    fx.host
+        .emit_event(
+            &service(&admin),
+            emit(
+                &pub_subject,
+                &pub_raw,
+                json!({"$type": EVT_LABEL, "createLabelVals": [sentinel], "negateLabelVals": []}),
+                &admin,
+            ),
+        )
+        .await
+        .expect("sentinel public label");
+
+    let (rec, rec_raw) = space_record(&space, author.as_str(), "3k2yihcrp6f2c");
+    let member = ModSubject::SpaceMember {
+        space: space.clone(),
+        member: author.clone(),
+    };
+    let member_raw = json!({"$type": "com.atproto.admin.defs#repoRef", "did": author.to_string()});
+    let reason_spam = "com.atproto.moderation.defs#reasonSpam";
+    let reason_appeal = "com.atproto.moderation.defs#reasonAppeal";
+
+    let first = fx
+        .host
+        .create_report(
+            &service(&reporter),
+            report(&rec, &rec_raw, reason_spam, &format!("report {canary}")),
+        )
+        .await
+        .expect("space report");
+    assert!(first.id < 0);
+
+    let allow_gate = SpaceReportGate::new(
+        Arc::new(FakeReporterAccess {
+            allow: true,
+            ..Default::default()
+        }),
+        Some(Arc::new(CountingHydrator {
+            calls: AtomicUsize::new(0),
+            snapshot: json!({"text": format!("snapshot {canary}")}),
+        })),
+    );
+    create_gated_space_report(
+        &fx.host,
+        &service(&reporter),
+        report(&rec, &rec_raw, reason_spam, &format!("gated {canary}")),
+        &allow_gate,
+    )
+    .await
+    .expect("gated report");
+
+    let m = app(&moderator);
+    let mut event_ids = Vec::new();
+    for event in [
+        json!({"$type": EVT_LABEL, "createLabelVals": [format!("lbl-{canary}")], "negateLabelVals": [], "comment": canary}),
+        json!({"$type": "tools.ozone.moderation.defs#modEventTag", "add": [canary], "remove": []}),
+        json!({"$type": "tools.ozone.moderation.defs#modEventComment", "comment": format!("note {canary}")}),
+        json!({"$type": EVT_TAKEDOWN, "comment": canary}),
+        json!({"$type": EVT_REVERSE_TAKEDOWN, "comment": canary}),
+        json!({"$type": "tools.ozone.moderation.defs#modEventEscalate"}),
+    ] {
+        let out = fx
+            .host
+            .emit_event(&m, emit(&rec, &rec_raw, event, &moderator))
+            .await
+            .expect("space event");
+        let id = out.get("id").and_then(Value::as_i64).expect("id");
+        assert!(id < 0, "space event ids are negative");
+        event_ids.push(id);
+    }
+    fx.host
+        .emit_event(
+            &m,
+            emit(
+                &member,
+                &member_raw,
+                json!({"$type": EVT_TAKEDOWN, "comment": format!("ban {canary}")}),
+                &moderator,
+            ),
+        )
+        .await
+        .expect("member ban");
+    assert!(fx
+        .spaces
+        .is_member_banned(
+            labeler.as_str(),
+            &space.to_string(),
+            author.as_str(),
+            "2026-12-18T12:00:00.000Z"
+        )
+        .await
+        .expect("ban lookup"));
+    // Banned author keeps appeal standing on their own record.
+    fx.host
+        .create_report(
+            &service(&author),
+            report(&rec, &rec_raw, reason_appeal, &format!("appeal {canary}")),
+        )
+        .await
+        .expect("banned author appeal");
+    let denied = fx
+        .host
+        .create_report(
+            &service(&author),
+            report(&rec, &rec_raw, reason_spam, "spam"),
+        )
+        .await
+        .expect_err("banned member cannot file non-appeal report");
+    assert_eq!(denied.http_status_code(), 403);
+
+    // Positive control: canaries landed in rsky_mod.
+    let client = pool.get().await.expect("client");
+    let pattern = format!("%{canary}%");
+    let space_hits: i64 = client
+        .query_one(
+            "SELECT count(*) FROM rsky_mod.space_moderation_event x WHERE row_to_json(x)::text LIKE $1",
+            &[&pattern],
+        )
+        .await
+        .expect("space scan")
+        .get(0);
+    assert!(space_hits >= 8, "space events recorded: {space_hits}");
+    let snapshots: i64 = client
+        .query_one(
+            "SELECT count(*) FROM rsky_mod.space_report WHERE snapshot_json::text LIKE $1",
+            &[&pattern],
+        )
+        .await
+        .expect("snapshot scan")
+        .get(0);
+    assert_eq!(snapshots, 1);
+    let sentinel_rows: i64 = client
+        .query_one(
+            "SELECT count(*) FROM public.label WHERE val = $1",
+            &[&sentinel],
+        )
+        .await
+        .expect("sentinel")
+        .get(0);
+    assert!(sentinel_rows >= 1, "sentinel public label must exist");
+
+    // Zero leak into every public.* table.
+    assert_eq!(public_canary_hits(&pool, &canary).await, Vec::new());
+
+    // Zero leak via public read surfaces.
+    let (labels, _) = fx
+        .ozone
+        .query_labels(
+            &[
+                rec_raw["uri"].as_str().expect("uri").to_owned(),
+                space.to_string(),
+            ],
+            &[],
+            50,
+            None,
+        )
+        .await
+        .expect("queryLabels");
+    assert!(labels.is_empty());
+    let (pub_labels, _) = fx
+        .ozone
+        .query_labels(&[pub_uri.clone()], &[], 50, None)
+        .await
+        .expect("queryLabels public");
+    assert!(!pub_labels.is_empty());
+    for caller in [service(&admin)] {
+        let statuses = fx
+            .host
+            .query_statuses(
+                &caller,
+                QueryStatusesCmd {
+                    params: json!({"limit": 100}),
+                    include_spaces: false,
+                },
+            )
+            .await
+            .expect("queryStatuses");
+        assert!(!statuses.to_string().contains(&canary));
+        let events = fx
+            .host
+            .query_events(
+                &caller,
+                QueryEventsCmd {
+                    params: json!({"limit": 100}),
+                    include_spaces: false,
+                },
+            )
+            .await
+            .expect("queryEvents");
+        assert!(!events.to_string().contains(&canary));
+        if let Err(e) = fx
+            .host
+            .get_event(&caller, GetEventCmd { id: event_ids[0] })
+            .await
+        {
+            assert!(!e.client_message().contains(&canary));
+        } else {
+            panic!("public getEvent must not return a space event");
+        }
+    }
+
+    // Anti-oracle: getEvent outside ReadScope.
+    let app_scope = fx
+        .host
+        .authorize_read(&m, ActionKind::GetEvent)
+        .await
+        .expect("app scope");
+    assert!(fx
+        .spaces
+        .get_space_event(&app_scope, event_ids[0])
+        .await
+        .expect("get")
+        .is_some());
+    let narrow = fixture(
+        &pool,
+        &labeler,
+        &admin,
+        SpaceReadFilter::None,
+        PeerModPolicy {
+            allowed_label_vals: BTreeSet::new(),
+            allowed_space_uris: BTreeSet::from([other_space.to_string()]),
+        },
+    )
+    .await;
+    let peer_scope = narrow
+        .host
+        .authorize_read(&peer(&peer_did), ActionKind::GetEvent)
+        .await
+        .expect("peer scope");
+    let existing = narrow
+        .spaces
+        .get_space_event(&peer_scope, event_ids[0])
+        .await
+        .expect("existing");
+    let missing = narrow
+        .spaces
+        .get_space_event(&peer_scope, -987_654_321)
+        .await
+        .expect("missing");
+    assert_eq!(existing, None);
+    assert_eq!(missing, None);
+    let scoped = narrow
+        .spaces
+        .query_space_events(
+            &peer_scope,
+            &SpaceEventQuery {
+                limit: 100,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("scoped query");
+    assert!(scoped
+        .iter()
+        .all(|e| e.space_uri == other_space.to_string()));
+
+    // Anti-oracle: reporter without standing, existing vs non-existent subject.
+    let deny_checker = Arc::new(FakeReporterAccess::default());
+    let hydrator = Arc::new(CountingHydrator {
+        calls: AtomicUsize::new(0),
+        snapshot: json!({}),
+    });
+    let deny_gate = SpaceReportGate::new(deny_checker.clone(), Some(hydrator.clone()));
+    let outsider = did(&format!("did:plc:f3leakoutsider{p}"));
+    let (ghost, ghost_raw) = space_record(&space, author.as_str(), "3zzzzzzzzzzzz");
+    let e_existing = create_gated_space_report(
+        &fx.host,
+        &service(&outsider),
+        report(&rec, &rec_raw, reason_spam, "x"),
+        &deny_gate,
+    )
+    .await
+    .expect_err("denied");
+    let e_missing = create_gated_space_report(
+        &fx.host,
+        &service(&outsider),
+        report(&ghost, &ghost_raw, reason_spam, "x"),
+        &deny_gate,
+    )
+    .await
+    .expect_err("denied");
+    assert_eq!(err_shape(&e_existing), err_shape(&e_missing));
+    assert_eq!(e_existing.http_status_code(), 403);
+    assert_eq!(deny_checker.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(hydrator.calls.load(Ordering::SeqCst), 0);
+
+    // CompositeAuthorizer fails closed on external authz outage.
+    let before: i64 = client
+        .query_one(
+            "SELECT count(*) FROM rsky_mod.space_moderation_event WHERE tenant_did = $1",
+            &[&labeler.to_string()],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    fx.delegated.down.store(true, Ordering::SeqCst);
+    let outage = fx
+        .host
+        .emit_event(
+            &m,
+            emit(
+                &rec,
+                &rec_raw,
+                json!({"$type": "tools.ozone.moderation.defs#modEventEscalate"}),
+                &moderator,
+            ),
+        )
+        .await
+        .expect_err("outage must fail closed");
+    assert_eq!(outage.http_status_code(), 503);
+    assert!(!outage.client_message().contains("timeout"));
+    let read_outage = fx
+        .host
+        .authorize_read(&m, ActionKind::QueryEvents)
+        .await
+        .err()
+        .expect("read outage must fail closed");
+    assert_eq!(read_outage.http_status_code(), 503);
+    let report_outage = fx
+        .host
+        .create_report(
+            &service(&reporter),
+            report(&rec, &rec_raw, reason_spam, "x"),
+        )
+        .await
+        .expect_err("report outage");
+    assert_eq!(report_outage.http_status_code(), 503);
+    fx.delegated.down.store(false, Ordering::SeqCst);
+    let after: i64 = client
+        .query_one(
+            "SELECT count(*) FROM rsky_mod.space_moderation_event WHERE tenant_did = $1",
+            &[&labeler.to_string()],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(before, after, "no side effects during outage");
+
+    // PeerModPolicy: label allowlist + space allowlist + event-type restriction.
+    let pc = peer(&peer_did);
+    fx.host
+        .emit_event(
+            &pc,
+            emit(
+                &rec,
+                &rec_raw,
+                json!({"$type": EVT_LABEL, "createLabelVals": ["peer-ok"], "negateLabelVals": []}),
+                &peer_did,
+            ),
+        )
+        .await
+        .expect("peer allowed label");
+    for (subject, raw, event) in [
+        (
+            rec.clone(),
+            rec_raw.clone(),
+            json!({"$type": EVT_LABEL, "createLabelVals": ["peer-bad"], "negateLabelVals": []}),
+        ),
+        (rec.clone(), rec_raw.clone(), json!({"$type": EVT_TAKEDOWN})),
+        (
+            space_record(&other_space, author.as_str(), "3k2yihcrp6f2c").0,
+            rec_raw.clone(),
+            json!({"$type": EVT_LABEL, "createLabelVals": ["peer-ok"], "negateLabelVals": []}),
+        ),
+    ] {
+        let e = fx
+            .host
+            .emit_event(&pc, emit(&subject, &raw, event, &peer_did))
+            .await
+            .expect_err("peer policy must deny");
+        assert_eq!(e.http_status_code(), 403);
+    }
+
+    // LegacyBasicAdmin never touches spaces.
+    let legacy = fx
+        .host
+        .emit_event(
+            &VerifiedCaller::LegacyBasicAdmin,
+            emit(
+                &rec,
+                &rec_raw,
+                json!({"$type": "tools.ozone.moderation.defs#modEventEscalate"}),
+                &admin,
+            ),
+        )
+        .await
+        .expect_err("legacy denied");
+    assert_eq!(legacy.http_status_code(), 403);
+
+    assert_eq!(public_canary_hits(&pool, &canary).await, Vec::new());
+}
+
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % n
+    }
+}
+
+fn ts(day: u64, hour: u64) -> String {
+    format!("2026-01-{:02}T{:02}:00:00.000Z", day + 1, hour)
+}
+
+type Key = (Option<String>, i64);
+
+fn k(r: &Key) -> DescNullsLastKey {
+    DescNullsLastKey {
+        primary: r.0.clone(),
+        id: r.1,
+    }
+}
+
+fn public_cursor_sql(
+    col: &str,
+    cursor: &Option<Key>,
+    next: usize,
+) -> (
+    String,
+    Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>>,
+) {
+    match cursor {
+        None => ("TRUE".to_owned(), Vec::new()),
+        Some((Some(p), id)) => (
+            format!(
+                "(({col} COLLATE \"C\" < ${a} COLLATE \"C\") OR ({col} = ${a} AND id::bigint < ${b}) OR {col} IS NULL)",
+                a = next,
+                b = next + 1
+            ),
+            vec![Box::new(p.clone()), Box::new(*id)],
+        ),
+        Some((None, id)) => (
+            format!("({col} IS NULL AND id::bigint < ${next})"),
+            vec![Box::new(*id)],
+        ),
+    }
+}
+
+async fn public_page(
+    pool: &Pool,
+    base_sql: &str,
+    col: &str,
+    filter_param: &str,
+    cursor: &Option<Key>,
+    limit: i64,
+) -> Vec<Key> {
+    let client = pool.get().await.expect("client");
+    let (pred, mut extra) = public_cursor_sql(col, cursor, 2);
+    let lim_idx = 2 + extra.len();
+    let sql = format!(
+        "{base_sql} AND {pred} ORDER BY {col} COLLATE \"C\" DESC NULLS LAST, id DESC LIMIT ${lim_idx}"
+    );
+    let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> =
+        vec![Box::new(filter_param.to_owned())];
+    params.append(&mut extra);
+    params.push(Box::new(limit));
+    let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
+        .iter()
+        .map(|b| b.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
+        .collect();
+    client
+        .query(sql.as_str(), &refs)
+        .await
+        .expect("public page")
+        .iter()
+        .map(|r| (r.get::<_, Option<String>>(0), r.get::<_, i64>(1)))
+        .collect()
 }
 
 #[tokio::test]
-#[ignore = "red:track-2a:f3_outbox_fifo_and_idempotency"]
-async fn red_track2a_f3_outbox_fifo_and_idempotency() {
-    unimplemented!("Implemented in Track 2A");
+#[ignore = "requires-postgres"]
+async fn pg_f3_two_way_merge_property_test() {
+    let pool = test_pool();
+    let p = pid();
+    let labeler = did(&format!("did:plc:f3mergelabeler{p}"));
+    let admin = did(&format!("did:plc:f3mergeadmin{p}"));
+    let moderator = did(&format!("did:plc:f3mergemod{p}"));
+    let space_did = format!("did:plc:f3mergespace{p}");
+    let decoy_did = format!("did:plc:f3mergedecoy{p}");
+    let fx = fixture(
+        &pool,
+        &labeler,
+        &admin,
+        SpaceReadFilter::Allow {
+            allowed_authority_types: vec![(did(&space_did), SPACE_TYPE.to_owned())],
+            allowed_space_uris: Vec::new(),
+        },
+        PeerModPolicy::default(),
+    )
+    .await;
+    let scope = fx
+        .host
+        .authorize_read(&app(&moderator), ActionKind::QueryEvents)
+        .await
+        .expect("scope");
+    let client = pool.get().await.expect("client");
+
+    for seed in 1..=3_u64 {
+        let mut rng = Lcg(seed * 7919 + u64::from(p));
+        let marker = format!("did:plc:f3mergemarker{p}s{seed}");
+        let skey = format!("merge{seed}");
+        let space_uri = space_ref(&space_did, SPACE_TYPE, &skey).to_string();
+        let n = 25 + rng.next(15);
+        for i in 0..n {
+            let t = ts(rng.next(4), rng.next(3));
+            client
+                .execute(
+                    "INSERT INTO public.moderation_event (action, \"subjectType\", \"subjectDid\", \"createdAt\", \"createdBy\") VALUES ('tools.ozone.moderation.defs#modEventComment', 'com.atproto.admin.defs#repoRef', $1, $2, $1)",
+                    &[&marker, &t],
+                )
+                .await
+                .expect("public event");
+            let t2 = ts(rng.next(4), rng.next(3));
+            for (sd, st) in [
+                (space_did.as_str(), SPACE_TYPE),
+                (space_did.as_str(), "app.example.other"),
+                (decoy_did.as_str(), SPACE_TYPE),
+            ] {
+                let uri = space_ref(sd, st, &skey).to_string();
+                client
+                    .execute(
+                        "INSERT INTO rsky_mod.space_moderation_event (tenant_did, space_did, space_type, space_uri, subject_key, subject_type, author_did, action, created_by, created_at) VALUES ($1, $2, $3, $4, $5, 'record', $6, 'tools.ozone.moderation.defs#modEventComment', $6, $7)",
+                        &[&labeler.to_string(), &sd, &st, &uri, &format!("{uri}#{seed}e{i}"), &marker, &t2],
+                    )
+                    .await
+                    .expect("space event");
+            }
+            let reviewed: Option<String> = (rng.next(3) != 0).then(|| ts(rng.next(4), rng.next(3)));
+            client
+                .execute(
+                    "INSERT INTO public.moderation_subject_status (did, \"reviewState\", \"createdAt\", \"updatedAt\", \"lastReviewedAt\") VALUES ($1, 'tools.ozone.moderation.defs#reviewOpen', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', $2)",
+                    &[&format!("{marker}r{i}"), &reviewed],
+                )
+                .await
+                .expect("public status");
+            let reviewed2: Option<String> =
+                (rng.next(3) != 0).then(|| ts(rng.next(4), rng.next(3)));
+            for (sd, st) in [
+                (space_did.as_str(), SPACE_TYPE),
+                (decoy_did.as_str(), SPACE_TYPE),
+            ] {
+                let uri = space_ref(sd, st, &skey).to_string();
+                client
+                    .execute(
+                        "INSERT INTO rsky_mod.space_subject_status (tenant_did, space_did, space_type, space_uri, subject_key, subject_type, author_did, review_state, last_reviewed_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, 'record', $6, 'tools.ozone.moderation.defs#reviewOpen', $7, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                        &[&labeler.to_string(), &sd, &st, &uri, &format!("{uri}#{seed}s{i}"), &marker, &reviewed2],
+                    )
+                    .await
+                    .expect("space status");
+            }
+        }
+
+        let ev_oracle: Vec<Key> = client
+            .query(
+                "SELECT k, id FROM (
+                    SELECT \"createdAt\" AS k, id::bigint AS id FROM public.moderation_event WHERE \"createdBy\" = $1
+                    UNION ALL
+                    SELECT created_at, id FROM rsky_mod.space_moderation_event
+                    WHERE tenant_did = $2 AND space_did = $3 AND space_type = $4 AND space_uri = $5
+                 ) u ORDER BY k COLLATE \"C\" DESC NULLS LAST, id DESC",
+                &[&marker, &labeler.to_string(), &space_did, &SPACE_TYPE, &space_uri],
+            )
+            .await
+            .expect("event oracle")
+            .iter()
+            .map(|r| (r.get::<_, Option<String>>(0), r.get::<_, i64>(1)))
+            .collect();
+        assert!(ev_oracle.iter().any(|r| r.1 > 0) && ev_oracle.iter().any(|r| r.1 < 0));
+
+        let st_oracle: Vec<Key> = client
+            .query(
+                "SELECT k, id FROM (
+                    SELECT \"lastReviewedAt\" AS k, id::bigint AS id FROM public.moderation_subject_status WHERE did LIKE $1
+                    UNION ALL
+                    SELECT last_reviewed_at, id FROM rsky_mod.space_subject_status
+                    WHERE tenant_did = $2 AND space_did = $3 AND space_type = $4 AND space_uri = $5
+                 ) u ORDER BY k COLLATE \"C\" DESC NULLS LAST, id DESC",
+                &[&format!("{marker}r%"), &labeler.to_string(), &space_did, &SPACE_TYPE, &space_uri],
+            )
+            .await
+            .expect("status oracle")
+            .iter()
+            .map(|r| (r.get::<_, Option<String>>(0), r.get::<_, i64>(1)))
+            .collect();
+        assert!(st_oracle.iter().any(|r| r.0.is_none() && r.1 > 0));
+        assert!(st_oracle.iter().any(|r| r.0.is_none() && r.1 < 0));
+
+        for limit in [1_usize, 2, 3, 5, 8, 200] {
+            let lim = i64::try_from(limit).expect("lim");
+            // Events
+            let mut got: Vec<Key> = Vec::new();
+            let mut cursor: Option<Key> = None;
+            loop {
+                let public = public_page(
+                    &pool,
+                    "SELECT \"createdAt\", id::bigint FROM public.moderation_event WHERE \"createdBy\" = $1",
+                    "\"createdAt\"",
+                    &marker,
+                    &cursor,
+                    lim + 1,
+                )
+                .await;
+                let space: Vec<Key> = fx
+                    .spaces
+                    .query_space_events(
+                        &scope,
+                        &SpaceEventQuery {
+                            limit: lim + 1,
+                            cursor: cursor
+                                .clone()
+                                .map(|(primary, id)| SpaceCursor { primary, id }),
+                            created_by: Some(marker.clone()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("space events")
+                    .into_iter()
+                    .map(|e| {
+                        assert_eq!(e.space_did, space_did);
+                        assert_eq!(e.space_type, SPACE_TYPE);
+                        (Some(e.created_at), e.id)
+                    })
+                    .collect();
+                let (page, more) = merge_sorted_pages(public, space, limit, k);
+                let start = got.len();
+                let end = (start + limit).min(ev_oracle.len());
+                assert_eq!(
+                    page,
+                    ev_oracle[start..end].to_vec(),
+                    "events seed={seed} limit={limit} start={start}"
+                );
+                assert_eq!(more, end < ev_oracle.len());
+                got.extend(page);
+                if !more {
+                    break;
+                }
+                cursor = got.last().cloned();
+            }
+            assert_eq!(got, ev_oracle);
+
+            // Statuses (nullable primary)
+            let mut got: Vec<Key> = Vec::new();
+            let mut cursor: Option<Key> = None;
+            loop {
+                let public = public_page(
+                    &pool,
+                    "SELECT \"lastReviewedAt\", id::bigint FROM public.moderation_subject_status WHERE did LIKE $1",
+                    "\"lastReviewedAt\"",
+                    &format!("{marker}r%"),
+                    &cursor,
+                    lim + 1,
+                )
+                .await;
+                let space: Vec<Key> = fx
+                    .spaces
+                    .query_space_statuses(
+                        &scope,
+                        &SpaceStatusQuery {
+                            sort: SpaceStatusSort::LastReviewedAt,
+                            limit: lim + 1,
+                            cursor: cursor
+                                .clone()
+                                .map(|(primary, id)| SpaceCursor { primary, id }),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("space statuses")
+                    .into_iter()
+                    .filter(|r| r.status.space_uri == space_uri)
+                    .map(|r| (r.status.last_reviewed_at, r.id))
+                    .collect();
+                let (page, more) = merge_sorted_pages(public, space, limit, k);
+                let start = got.len();
+                let end = (start + limit).min(st_oracle.len());
+                assert_eq!(
+                    page,
+                    st_oracle[start..end].to_vec(),
+                    "statuses seed={seed} limit={limit} start={start}"
+                );
+                assert_eq!(more, end < st_oracle.len());
+                got.extend(page);
+                if !more {
+                    break;
+                }
+                cursor = got.last().cloned();
+            }
+            assert_eq!(got, st_oracle);
+        }
+        // Statuses of earlier seeds share the space authority; isolate by space_uri via a
+        // per-seed scope so the space side never over-fetches across seeds.
+        client
+            .execute(
+                "UPDATE rsky_mod.space_subject_status SET space_did = $1 WHERE tenant_did = $2 AND space_uri = $3",
+                &[&format!("{space_did}done"), &labeler.to_string(), &space_uri],
+            )
+            .await
+            .expect("retire seed statuses");
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Outcome {
+    AlreadyExists,
+    NotFound,
+    SessionInvalid,
+    SpaceForbidden,
+    Transient,
+    Permanent,
+}
+
+impl Outcome {
+    fn err(self) -> LabelerCallError {
+        match self {
+            Self::AlreadyExists => LabelerCallError::AlreadyExists,
+            Self::NotFound => LabelerCallError::NotFound,
+            Self::SessionInvalid => LabelerCallError::SessionInvalid,
+            Self::SpaceForbidden => LabelerCallError::SpaceForbidden,
+            Self::Transient => LabelerCallError::Transient("503".to_owned()),
+            Self::Permanent => LabelerCallError::Permanent("400".to_owned()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ScriptedLabeler {
+    calls: Mutex<Vec<(String, String)>>,
+    script: Mutex<HashMap<(String, String), VecDeque<Outcome>>>,
+}
+
+impl ScriptedLabeler {
+    fn push(&self, op: &str, rkey: &str, outcomes: &[Outcome]) {
+        self.script.lock().expect("lock").insert(
+            (op.to_owned(), rkey.to_owned()),
+            outcomes.iter().copied().collect(),
+        );
+    }
+
+    fn next(&self, op: &str, rkey: &str) -> Option<Outcome> {
+        self.calls
+            .lock()
+            .expect("lock")
+            .push((op.to_owned(), rkey.to_owned()));
+        self.script
+            .lock()
+            .expect("lock")
+            .get_mut(&(op.to_owned(), rkey.to_owned()))
+            .and_then(VecDeque::pop_front)
+    }
+
+    fn calls(&self) -> Vec<(String, String)> {
+        self.calls.lock().expect("lock").clone()
+    }
+}
+
+#[async_trait]
+impl LabelerXrpcClient for ScriptedLabeler {
+    async fn get_delegation_token(
+        &self,
+        _: &Did,
+        _: &SpaceRef,
+    ) -> Result<String, LabelerCallError> {
+        Err(LabelerCallError::Permanent("unused".to_owned()))
+    }
+    async fn get_client_attestation(&self, _: &str) -> Result<ClientAttestation, LabelerCallError> {
+        Err(LabelerCallError::Permanent("unused".to_owned()))
+    }
+    async fn space_create_record(
+        &self,
+        _: &Did,
+        req: SpaceCreateRecord,
+    ) -> Result<CreateRecordOutput, LabelerCallError> {
+        match self.next("create", &req.rkey) {
+            None => Ok(CreateRecordOutput {
+                uri: format!("{}/x/{}/{}", req.space, req.collection, req.rkey),
+                cid: "bafyreiok".to_owned(),
+            }),
+            Some(o) => Err(o.err()),
+        }
+    }
+    async fn space_delete_record(
+        &self,
+        _: &Did,
+        req: SpaceDeleteRecord,
+    ) -> Result<(), LabelerCallError> {
+        match self.next("delete", &req.rkey) {
+            None => Ok(()),
+            Some(o) => Err(o.err()),
+        }
+    }
+    async fn space_get_record(
+        &self,
+        _: &Did,
+        _: SpaceGetRecord,
+    ) -> Result<Option<Value>, LabelerCallError> {
+        Ok(None)
+    }
+}
+
+async fn outbox_rows(pool: &Pool, tenant: &str) -> Vec<(i64, String, String, String, i32)> {
+    let client = pool.get().await.expect("client");
+    client
+        .query(
+            "SELECT id, subject_key, op, status, attempts FROM rsky_mod.space_label_outbox WHERE tenant_did = $1 ORDER BY id",
+            &[&tenant],
+        )
+        .await
+        .expect("rows")
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires-postgres"]
+async fn pg_f3_outbox_fifo_and_idempotency() {
+    let pool = test_pool();
+    let p = pid();
+    let tenant = format!("did:plc:f3outboxlabeler{p}");
+    let space_did = format!("did:plc:f3outboxspace{p}");
+    let space = space_ref(&space_did, SPACE_TYPE, "outbox");
+    let store = PgSpaceModStore::new(pool.clone());
+    store.run_migrations().await.expect("migrations");
+    let now_iso = "2026-12-18T12:00:00.000Z";
+
+    let subj = |rkey: &str| space_record(&space, &format!("did:plc:f3outboxauthor{p}"), rkey).0;
+    let (a, b, c, d, e) = (
+        subj("3aaaaaaaaaaaa"),
+        subj("3bbbbbbbbbbbb"),
+        subj("3cccccccccccc"),
+        subj("3dddddddddddd"),
+        subj("3eeeeeeeeeeee"),
+    );
+    let enqueue = |subject: ModSubject, event: Value| {
+        let store = &store;
+        let tenant = tenant.clone();
+        async move {
+            let plan =
+                compute_space_transition(None, &tenant, &subject, &event, "did:plc:mod", now_iso)
+                    .expect("plan");
+            SpaceModStore::apply_space_plan(store, &plan)
+                .await
+                .expect("apply");
+        }
+    };
+    enqueue(a.clone(), json!({"$type": EVT_TAKEDOWN})).await;
+    enqueue(a.clone(), json!({"$type": EVT_REVERSE_TAKEDOWN})).await;
+    enqueue(
+        b.clone(),
+        json!({"$type": EVT_LABEL, "createLabelVals": ["b1"]}),
+    )
+    .await;
+    enqueue(
+        c.clone(),
+        json!({"$type": EVT_LABEL, "createLabelVals": ["c1"]}),
+    )
+    .await;
+    enqueue(
+        c.clone(),
+        json!({"$type": EVT_LABEL, "negateLabelVals": ["c1"]}),
+    )
+    .await;
+    enqueue(
+        d.clone(),
+        json!({"$type": EVT_LABEL, "createLabelVals": ["d1"]}),
+    )
+    .await;
+    enqueue(
+        e.clone(),
+        json!({"$type": EVT_LABEL, "createLabelVals": ["e1"]}),
+    )
+    .await;
+
+    let space_uri = space.to_string();
+    let rk =
+        |s: &ModSubject, val: &str| deterministic_label_rkey(&space_uri, &s.canonical_key(), val);
+    let rk_a = rk(&a, TAKEDOWN_LABEL_VAL);
+    let rk_b = rk(&b, "b1");
+    let rk_c = rk(&c, "c1");
+    let rk_e = rk(&e, "e1");
+
+    let labeler = Arc::new(ScriptedLabeler::default());
+    labeler.push(
+        "create",
+        &rk_a,
+        &[Outcome::Transient, Outcome::AlreadyExists],
+    );
+    labeler.push("delete", &rk_a, &[Outcome::NotFound]);
+    labeler.push("create", &rk_b, &[Outcome::SessionInvalid]);
+    labeler.push("create", &rk_c, &[Outcome::SpaceForbidden]);
+    labeler.push("create", &rk_e, &[Outcome::Permanent]);
+
+    let start: DateTime<Utc> = Utc
+        .with_ymd_and_hms(2099, 1, 1, 0, 0, 0)
+        .single()
+        .expect("time");
+    let clock = Arc::new(FakeClock::new(start));
+    let worker = SpaceLabelOutboxWorker::new(
+        pool.clone(),
+        labeler.clone(),
+        clock.clone() as Arc<dyn Clock>,
+        Arc::new(Notify::new()),
+        OutboxWorkerConfig {
+            tenant_dids: Some(vec![tenant.clone()]),
+            ..Default::default()
+        },
+    );
+    let metrics = worker.metrics();
+
+    // Drain 1: only heads of line (a1, b1, c1, d1, e1).
+    assert_eq!(worker.drain_once().await.expect("drain"), 5);
+    let rows = outbox_rows(&pool, &tenant).await;
+    let status = |rows: &[(i64, String, String, String, i32)], key: &str, op: &str| {
+        rows.iter()
+            .find(|r| r.1 == key && r.2 == op)
+            .map(|r| (r.3.clone(), r.4))
+            .expect("row")
+    };
+    let ka = a.canonical_key();
+    let kb = b.canonical_key();
+    let kc = c.canonical_key();
+    assert_eq!(status(&rows, &ka, "create"), ("pending".to_owned(), 1));
+    assert_eq!(status(&rows, &ka, "delete"), ("pending".to_owned(), 0));
+    assert_eq!(status(&rows, &kb, "create"), ("pending".to_owned(), 1));
+    assert_eq!(
+        status(&rows, &kc, "create"),
+        ("revoked_by_space".to_owned(), 1)
+    );
+    assert_eq!(status(&rows, &d.canonical_key(), "create").0, "delivered");
+    assert_eq!(
+        status(&rows, &e.canonical_key(), "create").0,
+        "failed_permanent"
+    );
+    assert_eq!(metrics.session_invalid_total.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.revoked_by_space_total.load(Ordering::Relaxed), 1);
+
+    // Drain 2: revoked c1 no longer blocks c2; a2 stays blocked behind a1's backoff.
+    assert_eq!(worker.drain_once().await.expect("drain"), 1);
+    let rows = outbox_rows(&pool, &tenant).await;
+    assert_eq!(status(&rows, &kc, "delete").0, "delivered");
+    assert_eq!(worker.drain_once().await.expect("drain"), 0);
+    assert_eq!(
+        status(&outbox_rows(&pool, &tenant).await, &ka, "delete"),
+        ("pending".to_owned(), 0)
+    );
+
+    // Past backoff: a1 retries (AlreadyExists = delivered), b1 retries and succeeds.
+    clock.advance(chrono::Duration::seconds(5));
+    assert_eq!(worker.drain_once().await.expect("drain"), 2);
+    // Then a2 (NotFound on delete = delivered).
+    assert_eq!(worker.drain_once().await.expect("drain"), 1);
+    assert_eq!(worker.drain_once().await.expect("drain"), 0);
+
+    let rows = outbox_rows(&pool, &tenant).await;
+    assert_eq!(status(&rows, &ka, "create"), ("delivered".to_owned(), 2));
+    assert_eq!(status(&rows, &ka, "delete"), ("delivered".to_owned(), 1));
+    assert_eq!(status(&rows, &kb, "create").0, "delivered");
+    assert_eq!(status(&rows, &kc, "create").0, "revoked_by_space");
+    assert!(rows.iter().all(|r| r.3 != "in_flight"));
+
+    let a_calls: Vec<(String, String)> = labeler
+        .calls()
+        .into_iter()
+        .filter(|(_, rkey)| *rkey == rk_a)
+        .collect();
+    assert_eq!(
+        a_calls,
+        vec![
+            ("create".to_owned(), rk_a.clone()),
+            ("create".to_owned(), rk_a.clone()),
+            ("delete".to_owned(), rk_a.clone()),
+        ],
+        "apply -> reverse must be strictly FIFO on one deterministic rkey"
+    );
+    assert_eq!(metrics.session_invalid_total.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.revoked_by_space_total.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.failed_permanent_total.load(Ordering::Relaxed), 1);
 }
