@@ -27,13 +27,17 @@ for FORBIDDEN in tokio tokio-postgres rusqlite axum reqwest rsky-repo rsky-crypt
   fi
 done
 
-echo "=== [verify-fast] anti-cheat static checks ==="
-if grep -rnE "#!?\[.*allow\(clippy::" rsky-moderation-core/src rsky-moderation/src; then
-  echo "ERROR: allow(clippy::...) is forbidden in rsky-moderation* src/"
+echo "=== [verify-fast] anti-cheat & open-source cleanliness static checks ==="
+if grep -rnE "#!?\[allow\(" rsky-moderation-core/src rsky-moderation/src; then
+  echo "ERROR: #[allow(...)] / #![allow(...)] is forbidden in rsky-moderation* src/"
   exit 1
 fi
 if grep -rn "cfg!(test)" rsky-moderation-core/src rsky-moderation/src; then
   echo "ERROR: cfg!(test) runtime branching is forbidden in rsky-moderation* src/"
+  exit 1
+fi
+if grep -rniE '\b(acorn|blacksky|openfga|bff)\b' rsky-moderation-core rsky-moderation/src rsky-moderation/tests rsky-moderation/schema; then
+  echo "ERROR: internal/downstream identifier found in open-source rsky-moderation* crate!"
   exit 1
 fi
 

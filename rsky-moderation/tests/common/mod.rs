@@ -335,6 +335,10 @@ impl OracleContainerHarness {
                 &format!("OZONE_APPVIEW_URL={upstream_docker_url}"),
                 "-e",
                 "OZONE_APPVIEW_DID=did:web:appview.test",
+                "-e",
+                &format!("OZONE_PDS_URL={upstream_docker_url}"),
+                "-e",
+                "OZONE_PDS_DID=did:web:pds.test",
                 PINNED_OZONE_IMAGE,
             ])
             .status()

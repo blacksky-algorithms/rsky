@@ -316,7 +316,7 @@ pub struct PushReport {
 }
 
 #[cfg(feature = "postgres")]
-pub use runner::DaemonRunner;
+pub use runner::{spawn_daemons, DaemonRunner};
 
 #[cfg(feature = "postgres")]
 mod runner {
@@ -599,6 +599,102 @@ mod runner {
             }
             Ok(reverted)
         }
+    }
+
+    fn spawn_periodic<F, Fut>(
+        name: &'static str,
+        interval_ms: u64,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        mut tick_fn: F,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<(), ModError>> + Send,
+    {
+        let period = std::time::Duration::from_millis(interval_ms.max(50));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        if let Err(e) = tick_fn().await {
+                            tracing::warn!(daemon = name, error = %e, "daemon tick failed");
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    pub fn spawn_daemons(
+        runner: Arc<DaemonRunner>,
+        config: DaemonConfig,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        if !config.enable_daemons {
+            return Vec::new();
+        }
+        let r1 = Arc::clone(&runner);
+        let r2 = Arc::clone(&runner);
+        let r3 = Arc::clone(&runner);
+        let r4 = Arc::clone(&runner);
+        let r5 = Arc::clone(&runner);
+        vec![
+            spawn_periodic(
+                "event_pusher",
+                config.event_pusher_interval_ms,
+                shutdown.clone(),
+                move || {
+                    let r = Arc::clone(&r1);
+                    async move { r.run_event_pusher_once().await.map(|_| ()) }
+                },
+            ),
+            spawn_periodic(
+                "event_reverser",
+                config.event_reverser_interval_ms,
+                shutdown.clone(),
+                move || {
+                    let r = Arc::clone(&r2);
+                    async move { r.run_event_reverser_once().await.map(|_| ()) }
+                },
+            ),
+            spawn_periodic(
+                "strike_expiry",
+                config.strike_expiry_interval_ms,
+                shutdown.clone(),
+                move || {
+                    let r = Arc::clone(&r3);
+                    async move { r.run_strike_expiry_once().await.map(|_| ()) }
+                },
+            ),
+            spawn_periodic(
+                "mv_refresher",
+                config.mv_refresher_interval_ms,
+                shutdown.clone(),
+                move || {
+                    let r = Arc::clone(&r4);
+                    async move { r.run_mv_refresher_once().await.map(|_| ()) }
+                },
+            ),
+            spawn_periodic(
+                "queue_router",
+                config.queue_router_interval_ms,
+                shutdown,
+                move || {
+                    let r = Arc::clone(&r5);
+                    async move { r.run_queue_router_once().await.map(|_| ()) }
+                },
+            ),
+        ]
     }
 }
 

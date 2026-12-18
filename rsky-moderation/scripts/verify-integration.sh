@@ -35,12 +35,12 @@ export RSKY_MOD_TEST_DATABASE_URL="postgres://postgres:postgres@127.0.0.1:${PG_P
 
 if [ -f "rsky-moderation/schema/ozone-0.10.9.sql" ]; then
   echo "=== [verify-integration] loading schema/ozone-0.10.9.sql ==="
-  psql "$RSKY_MOD_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c "DROP SCHEMA IF EXISTS public CASCADE;" >/dev/null
-  psql "$RSKY_MOD_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f rsky-moderation/schema/ozone-0.10.9.sql >/dev/null
+  docker exec -i "$CONTAINER_NAME" psql -U postgres -d ozone_test -v ON_ERROR_STOP=1 -c "DROP SCHEMA IF EXISTS public CASCADE;" >/dev/null
+  docker exec -i "$CONTAINER_NAME" psql -U postgres -d ozone_test -v ON_ERROR_STOP=1 < rsky-moderation/schema/ozone-0.10.9.sql >/dev/null
 fi
 
 echo "=== [verify-integration] loading schema/rsky_mod/0001_init.sql ==="
-psql "$RSKY_MOD_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f rsky-moderation/schema/rsky_mod/0001_init.sql >/dev/null
+docker exec -i "$CONTAINER_NAME" psql -U postgres -d ozone_test -v ON_ERROR_STOP=1 < rsky-moderation/schema/rsky_mod/0001_init.sql >/dev/null
 
 echo "=== [verify-integration] running Postgres integration & PREPARE tests ==="
 rustup run 1.86 cargo test -p rsky-moderation --features cli --lib pg_tests -- --ignored --nocapture

@@ -17,6 +17,7 @@ pub struct OzoneHost {
     authorizer: Arc<dyn ModerationAuthorizer>,
     clock: Arc<dyn Clock>,
     storage: ModerationStorage,
+    space_report_gate: Option<Arc<crate::space_remote::SpaceReportGate>>,
 }
 
 impl OzoneHost {
@@ -31,7 +32,20 @@ impl OzoneHost {
             authorizer,
             clock,
             storage,
+            space_report_gate: None,
         }
+    }
+
+    pub fn with_space_report_gate(
+        mut self,
+        gate: Arc<crate::space_remote::SpaceReportGate>,
+    ) -> Self {
+        self.space_report_gate = Some(gate);
+        self
+    }
+
+    pub(crate) fn space_report_gate(&self) -> Option<&crate::space_remote::SpaceReportGate> {
+        self.space_report_gate.as_deref()
     }
 
     pub fn tenant(&self) -> &TenantConfig {
@@ -119,8 +133,10 @@ impl OzoneHost {
         cmd: rsky_moderation_core::command::CreateReportCmd,
     ) -> Result<rsky_moderation_core::command::CreateReportOutput, ModError> {
         if cmd.touches_spaces() {
-            self.execute(caller, cmd, space_handlers::do_space_create_report)
-                .await
+            self.execute(caller, cmd, |h, auth| {
+                space_handlers::do_space_create_report_gated(h, auth, h.space_report_gate())
+            })
+            .await
         } else {
             self.execute(caller, cmd, public_handlers::do_create_report)
                 .await
@@ -195,6 +211,15 @@ impl OzoneHost {
         caller: &VerifiedCaller,
         cmd: rsky_moderation_core::command::GetEventCmd,
     ) -> Result<serde_json::Value, ModError> {
+        if cmd.id < 0 {
+            if matches!(caller, VerifiedCaller::LegacyBasicAdmin) {
+                return Err(ModError::Forbidden(
+                    "basic admin cannot access spaces".to_owned(),
+                ));
+            }
+            let scope = self.authorize_read(caller, ActionKind::GetEvent).await?;
+            return space_handlers::do_space_get_event_view(self, &scope, cmd.id).await;
+        }
         self.execute(caller, cmd, public_handlers::do_get_event)
             .await
     }

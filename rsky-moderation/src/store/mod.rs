@@ -1,6 +1,8 @@
 #[cfg(feature = "postgres")]
 pub mod ozone_pg;
 #[cfg(feature = "postgres")]
+pub mod pg_tls;
+#[cfg(feature = "postgres")]
 pub mod space_pg;
 
 use async_trait::async_trait;

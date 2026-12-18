@@ -475,7 +475,9 @@ impl Drop for LabelStream {
 }
 
 #[cfg(feature = "postgres")]
-pub use pg::{label_from_row, run_postgres_listener, PgLabelSource};
+pub use pg::{
+    label_from_row, run_postgres_listener, run_postgres_listener_with_tls, PgLabelSource,
+};
 
 #[cfg(feature = "postgres")]
 mod pg {
@@ -595,20 +597,13 @@ LIMIT $2::bigint
         }
     }
 
-    async fn connect_listener(
-        config: &tokio_postgres::Config,
-    ) -> Result<
-        (
-            tokio_postgres::Client,
-            mpsc::Receiver<()>,
-            tokio::task::JoinHandle<()>,
-        ),
-        ModError,
-    > {
-        let (client, mut connection) = config
-            .connect(NoTls)
-            .await
-            .map_err(|e| ModError::Unavailable(format!("label listener connect failed: {e}")))?;
+    fn spawn_connection_driver<S, T>(
+        mut connection: tokio_postgres::Connection<S, T>,
+    ) -> (mpsc::Receiver<()>, tokio::task::JoinHandle<()>)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel::<()>(1);
         let driver = tokio::spawn(async move {
             loop {
@@ -627,6 +622,38 @@ LIMIT $2::bigint
                 }
             }
         });
+        (rx, driver)
+    }
+
+    async fn connect_listener(
+        config: &tokio_postgres::Config,
+        tls_mode: &crate::store::pg_tls::PgTlsMode,
+    ) -> Result<
+        (
+            tokio_postgres::Client,
+            mpsc::Receiver<()>,
+            tokio::task::JoinHandle<()>,
+        ),
+        ModError,
+    > {
+        let (client, rx, driver) = match tls_mode {
+            crate::store::pg_tls::PgTlsMode::Disable => {
+                let (client, connection) = config.connect(NoTls).await.map_err(|e| {
+                    ModError::Unavailable(format!("label listener connect failed: {e}"))
+                })?;
+                let (rx, driver) = spawn_connection_driver(connection);
+                (client, rx, driver)
+            }
+            crate::store::pg_tls::PgTlsMode::Require { ca_cert_pem } => {
+                let connector =
+                    crate::store::pg_tls::build_rustls_connector(ca_cert_pem.as_deref())?;
+                let (client, connection) = config.connect(connector).await.map_err(|e| {
+                    ModError::Unavailable(format!("label listener TLS connect failed: {e}"))
+                })?;
+                let (rx, driver) = spawn_connection_driver(connection);
+                (client, rx, driver)
+            }
+        };
         if let Err(e) = client
             .batch_execute(&format!("LISTEN {LABEL_CHANNEL}"))
             .await
@@ -643,6 +670,21 @@ LIMIT $2::bigint
     pub async fn run_postgres_listener(
         sequencer: Arc<LabelSequencer>,
         config: tokio_postgres::Config,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        run_postgres_listener_with_tls(
+            sequencer,
+            config,
+            crate::store::pg_tls::PgTlsMode::Disable,
+            shutdown,
+        )
+        .await;
+    }
+
+    pub async fn run_postgres_listener_with_tls(
+        sequencer: Arc<LabelSequencer>,
+        config: tokio_postgres::Config,
+        tls_mode: crate::store::pg_tls::PgTlsMode,
         mut shutdown: watch::Receiver<bool>,
     ) {
         let fallback = std::time::Duration::from_millis(sequencer.config().poll_fallback_ms.max(1));
@@ -650,7 +692,7 @@ LIMIT $2::bigint
             if *shutdown.borrow() {
                 break;
             }
-            match connect_listener(&config).await {
+            match connect_listener(&config, &tls_mode).await {
                 Ok((client, wake, driver)) => {
                     let exit = sequencer.run_with_wakeups(wake, &mut shutdown).await;
                     driver.abort();

@@ -1,13 +1,20 @@
 [package]
 name = "rsky-moderation"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Drop-in AT Protocol / Ozone and permissioned-space moderation runtime"
 
 [features]
 default = []
-postgres = ["dep:tokio-postgres", "dep:deadpool-postgres"]
+postgres = [
+    "dep:tokio-postgres",
+    "dep:deadpool-postgres",
+    "dep:tokio-postgres-rustls",
+    "dep:rustls",
+    "dep:rustls-pemfile",
+    "dep:webpki-roots",
+]
 http = ["dep:axum", "dep:tower", "dep:tower-http"]
 cli = ["postgres", "http", "dep:tracing-subscriber"]
 
@@ -26,10 +33,12 @@ rsky-common = { workspace = true }
 rsky-crypto = { workspace = true }
 rsky-identity = { workspace = true }
 rsky-lexicon = { workspace = true }
-rsky-moderation-core = { path = "../rsky-moderation-core", version = "0.1.0" }
+rsky-moderation-core = { path = "../rsky-moderation-core", version = "0.2.0" }
 rsky-oauth = { path = "../rsky-oauth", version = "2.3.0" }
 rsky-space = { path = "../rsky-space", version = "0.6.0" }
 rsky-syntax = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
 serde_json = { workspace = true }
@@ -37,10 +46,12 @@ subtle = "2.6"
 thiserror = "2.0"
 tokio = { workspace = true }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"], optional = true }
+tokio-postgres-rustls = { version = "0.13", optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 tower-http = { version = "0.6", features = ["cors", "trace"], optional = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+webpki-roots = { version = "0.26", optional = true }
 
 [dev-dependencies]
 futures = "0.3"

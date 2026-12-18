@@ -31,13 +31,6 @@ fn enforce_label_allowlist(event: &Value, grant: &GrantSpec) -> Result<(), ModEr
     Ok(())
 }
 
-pub(crate) async fn do_space_create_report(
-    host: &OzoneHost,
-    authorized: Authorized<CreateReportCmd>,
-) -> Result<CreateReportOutput, ModError> {
-    do_space_create_report_gated(host, authorized, None).await
-}
-
 pub(crate) async fn do_space_create_report_gated(
     host: &OzoneHost,
     authorized: Authorized<CreateReportCmd>,
@@ -83,6 +76,28 @@ pub(crate) async fn do_space_emit_event(
         }
         #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone, .. } => pg::emit_event(host, ozone, cmd).await,
+    }
+}
+
+pub(crate) async fn do_space_get_event_view(
+    host: &OzoneHost,
+    scope: &crate::authz::ReadScope,
+    id: i64,
+) -> Result<Value, ModError> {
+    #[cfg(feature = "postgres")]
+    {
+        let row = pg::do_space_get_event(host, scope, id)
+            .await?
+            .ok_or_else(|| ModError::NotFound {
+                code: "NotFound",
+                msg: format!("moderation event {id} not found"),
+            })?;
+        Ok(pg::format_space_event_view(&row))
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = (host, scope, id);
+        Err(storage_unavailable("do_space_get_event"))
     }
 }
 
@@ -273,5 +288,87 @@ mod pg {
     ) -> Result<Option<SpaceEventRow>, ModError> {
         let client = pg_store(host)?.client().await?;
         get_space_event_with(&**client, scope, id).await
+    }
+
+    pub(crate) fn format_space_status_view(row: &SpaceStatusRow) -> Value {
+        let s = &row.status;
+        let subject = if let Some(cid) = s.record_cid.as_deref() {
+            json!({
+                "$type": "com.atproto.repo.strongRef",
+                "uri": s.subject_key,
+                "cid": cid,
+            })
+        } else {
+            json!({
+                "$type": "com.atproto.admin.defs#repoRef",
+                "did": s.author_did,
+                "spaceUri": s.space_uri,
+            })
+        };
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".to_owned(), Value::from(row.id));
+        obj.insert(
+            "reviewState".to_owned(),
+            Value::String(s.review_state.clone()),
+        );
+        obj.insert("subject".to_owned(), subject);
+        obj.insert("subjectBlobCids".to_owned(), Value::Array(Vec::new()));
+        obj.insert(
+            "subjectRepoHandle".to_owned(),
+            Value::String(s.space_uri.clone()),
+        );
+        obj.insert("createdAt".to_owned(), Value::String(s.created_at.clone()));
+        obj.insert("updatedAt".to_owned(), Value::String(s.updated_at.clone()));
+        obj.insert("takendown".to_owned(), Value::Bool(s.takendown));
+        obj.insert("appealed".to_owned(), Value::Bool(s.appealed));
+        obj.insert(
+            "tags".to_owned(),
+            Value::Array(s.tags.iter().cloned().map(Value::String).collect()),
+        );
+        if let Some(v) = &s.last_reported_at {
+            obj.insert("lastReportedAt".to_owned(), Value::String(v.clone()));
+        }
+        if let Some(v) = &s.last_reviewed_at {
+            obj.insert("lastReviewedAt".to_owned(), Value::String(v.clone()));
+        }
+        if let Some(v) = &s.last_reviewed_by {
+            obj.insert("lastReviewedBy".to_owned(), Value::String(v.clone()));
+        }
+        if let Some(v) = &s.mute_until {
+            obj.insert("muteUntil".to_owned(), Value::String(v.clone()));
+        }
+        if let Some(v) = &s.suspend_until {
+            obj.insert("suspendUntil".to_owned(), Value::String(v.clone()));
+        }
+        Value::Object(obj)
+    }
+
+    pub(crate) fn format_space_event_view(row: &SpaceEventRow) -> Value {
+        let mut event = serde_json::Map::new();
+        event.insert("$type".to_owned(), Value::String(row.action.clone()));
+        if let Some(comment) = &row.comment {
+            event.insert("comment".to_owned(), Value::String(comment.clone()));
+        }
+        let subject = if let Some(cid) = row.record_cid.as_deref() {
+            json!({
+                "$type": "com.atproto.repo.strongRef",
+                "uri": row.subject_key,
+                "cid": cid,
+            })
+        } else {
+            json!({
+                "$type": "com.atproto.admin.defs#repoRef",
+                "did": row.author_did,
+                "spaceUri": row.space_uri,
+            })
+        };
+        json!({
+            "id": row.id,
+            "event": Value::Object(event),
+            "subject": subject,
+            "subjectBlobCids": [],
+            "createdBy": row.created_by,
+            "createdAt": row.created_at,
+        })
     }
 }

@@ -102,6 +102,82 @@ fn non_empty_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
+fn parse_bool_env(key: &str, default: bool) -> bool {
+    match non_empty_env(key).as_deref() {
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") => true,
+        Some("0") | Some("false") | Some("FALSE") | Some("no") => false,
+        _ => default,
+    }
+}
+
+fn parse_u64_env(key: &str, default: u64) -> u64 {
+    non_empty_env(key)
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+#[derive(Clone)]
+pub struct RuntimeConfig {
+    pub database_url: String,
+    pub db_ssl_mode: Option<String>,
+    pub db_ca_cert_path: Option<String>,
+    pub port: u16,
+    pub did_plc_url: String,
+    pub sequencer_subscriber_buffer: usize,
+    pub allow_loopback_http: bool,
+}
+
+impl fmt::Debug for RuntimeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeConfig")
+            .field("database_url", &"[REDACTED]")
+            .field("db_ssl_mode", &self.db_ssl_mode)
+            .field("db_ca_cert_path", &self.db_ca_cert_path)
+            .field("port", &self.port)
+            .field("did_plc_url", &self.did_plc_url)
+            .field(
+                "sequencer_subscriber_buffer",
+                &self.sequencer_subscriber_buffer,
+            )
+            .field("allow_loopback_http", &self.allow_loopback_http)
+            .finish()
+    }
+}
+
+impl RuntimeConfig {
+    pub fn from_env() -> Result<Self, ModError> {
+        let database_url = non_empty_env("OZONE_DB_POSTGRES_URL")
+            .or_else(|| non_empty_env("DATABASE_URL"))
+            .ok_or_else(|| {
+                ModError::InvalidRequest(
+                    "OZONE_DB_POSTGRES_URL or DATABASE_URL is required".to_owned(),
+                )
+            })?;
+        let port = non_empty_env("OZONE_PORT")
+            .map(|p| {
+                p.parse::<u16>()
+                    .map_err(|_| ModError::InvalidRequest("OZONE_PORT must be a u16".to_owned()))
+            })
+            .transpose()?
+            .unwrap_or(3000);
+        let sequencer_subscriber_buffer =
+            usize::try_from(parse_u64_env("RSKY_MOD_SEQ_SUBSCRIBER_BUFFER", 256))
+                .unwrap_or(256)
+                .max(2);
+        Ok(Self {
+            database_url,
+            db_ssl_mode: non_empty_env("OZONE_DB_SSL_MODE"),
+            db_ca_cert_path: non_empty_env("OZONE_DB_CA_CERT_PATH")
+                .or_else(|| non_empty_env("PGSSLROOTCERT")),
+            port,
+            did_plc_url: non_empty_env("OZONE_DID_PLC_URL")
+                .unwrap_or_else(|| "https://plc.directory".to_owned()),
+            sequencer_subscriber_buffer,
+            allow_loopback_http: parse_bool_env("RSKY_MOD_ALLOW_LOOPBACK_HTTP", false),
+        })
+    }
+}
+
 impl TenantConfig {
     pub fn from_env() -> Result<Self, ModError> {
         let did_str = non_empty_env("OZONE_SERVER_DID")
@@ -109,6 +185,7 @@ impl TenantConfig {
         let labeler_did = Did::parse(did_str)?;
         let public_url =
             non_empty_env("OZONE_PUBLIC_URL").unwrap_or_else(|| "http://localhost:3000".to_owned());
+        let default_daemons = DaemonConfig::default();
         Ok(Self {
             labeler_did,
             public_url,
@@ -123,7 +200,29 @@ impl TenantConfig {
                 legacy_basic_admin_password: non_empty_env("OZONE_ADMIN_PASSWORD"),
             },
             peer_mod_policy: PeerModPolicy::default(),
-            daemons: DaemonConfig::default(),
+            daemons: DaemonConfig {
+                enable_daemons: parse_bool_env("RSKY_MOD_ENABLE_DAEMONS", false),
+                event_pusher_interval_ms: parse_u64_env(
+                    "RSKY_MOD_EVENT_PUSHER_INTERVAL_MS",
+                    default_daemons.event_pusher_interval_ms,
+                ),
+                event_reverser_interval_ms: parse_u64_env(
+                    "RSKY_MOD_EVENT_REVERSER_INTERVAL_MS",
+                    default_daemons.event_reverser_interval_ms,
+                ),
+                strike_expiry_interval_ms: parse_u64_env(
+                    "RSKY_MOD_STRIKE_EXPIRY_INTERVAL_MS",
+                    default_daemons.strike_expiry_interval_ms,
+                ),
+                mv_refresher_interval_ms: parse_u64_env(
+                    "RSKY_MOD_MV_REFRESHER_INTERVAL_MS",
+                    default_daemons.mv_refresher_interval_ms,
+                ),
+                queue_router_interval_ms: parse_u64_env(
+                    "RSKY_MOD_QUEUE_ROUTER_INTERVAL_MS",
+                    default_daemons.queue_router_interval_ms,
+                ),
+            },
         })
     }
 }
