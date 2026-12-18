@@ -1724,12 +1724,6 @@ mod pg_bridge {
                 did: row.did.clone(),
             }
         };
-        let tags: Option<Vec<String>> = row.tags.as_ref().and_then(Value::as_array).map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect()
-        });
         let view = SubjectStatusView {
             id: row.id,
             subject,
@@ -1748,7 +1742,7 @@ mod pg_bridge {
             last_appealed_at: row.last_appealed_at.clone(),
             suspend_until: row.suspend_until.clone(),
             appealed: row.appealed,
-            tags,
+            tags: json_str_vec(row.tags.as_ref()),
             age_assurance_state: (!row.age_assurance_state.is_empty())
                 .then(|| row.age_assurance_state.clone()),
             age_assurance_updated_by: row.age_assurance_updated_by.clone(),

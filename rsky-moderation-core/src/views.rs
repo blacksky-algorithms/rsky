@@ -374,8 +374,7 @@ pub struct SubjectStatusView {
     pub suspend_until: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub appealed: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tags: Option<Vec<String>>,
+    pub tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub age_assurance_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -423,8 +422,8 @@ mod tests {
     }
 
     #[test]
-    fn status_view_distinguishes_null_tags_from_empty_tags() {
-        let base = |tags: Option<Vec<String>>| SubjectStatusView {
+    fn status_view_always_serializes_tags_and_blob_cids_arrays() {
+        let view = SubjectStatusView {
             id: 1,
             subject: ModSubjectView::RepoRef {
                 did: "did:plc:abc".to_owned(),
@@ -444,15 +443,13 @@ mod tests {
             last_appealed_at: None,
             suspend_until: None,
             appealed: None,
-            tags,
+            tags: Vec::new(),
             age_assurance_state: None,
             age_assurance_updated_by: None,
         };
-        let v_null = serde_json::to_value(base(None)).expect("serialize");
-        assert!(v_null.get("tags").is_none());
-
-        let v_empty = serde_json::to_value(base(Some(Vec::new()))).expect("serialize");
-        assert_eq!(v_empty["tags"], json!([]));
+        let val = serde_json::to_value(view).expect("serialize");
+        assert_eq!(val["tags"], json!([]));
+        assert_eq!(val["subjectBlobCids"], json!([]));
     }
 
     #[test]
