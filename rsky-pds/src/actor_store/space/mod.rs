@@ -472,6 +472,28 @@ impl SpaceStore {
             .await
     }
 
+    /// Repo state for a read that may legitimately precede the repo's first
+    /// commit: a repo that is not there yet answers `None` rather than
+    /// erroring, while a deleted space still errors.
+    ///
+    /// The reference does not gate these reads at all. Its `listRecords`
+    /// asserts the caller's read and the account's availability and then reads
+    /// `space_record` (`packages/pds/src/api/com/atproto/space/listRecords.ts`,
+    /// and its reader at `actor-store/space/reader.ts:146`), so a space whose
+    /// repo holds no commit lists empty — and so does a deleted one, since the
+    /// path never reaches `getActiveSpacePolicy`, which is where the reference
+    /// checks `deletedAt`. Refusing a deleted space here is ours and stricter,
+    /// kept deliberately and pinned by
+    /// `a_space_deleted_before_its_first_write_is_still_refused`.
+    /// `RepoNotFound` belongs to `listRepoOps`, which is the one read that
+    /// cannot answer without a repo.
+    pub async fn readable_repo_state(&self, space_uri: &str) -> Result<Option<SpaceRepoState>> {
+        let space_uri = space_uri.to_string();
+        self.db
+            .run(move |conn| readable_repo_state_in(conn, &space_uri))
+            .await
+    }
+
     pub async fn get_record(
         &self,
         space_uri: &str,
@@ -1968,14 +1990,42 @@ fn repo_state_in(conn: &Connection, space_uri: &str) -> Result<Option<SpaceRepoS
         .optional()?)
 }
 
-fn live_repo_state_in(conn: &Connection, space_uri: &str) -> Result<SpaceRepoState> {
-    match repo_state_in(conn, space_uri)? {
-        Some(repo) if repo.deleted => {
-            Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into())
-        }
-        Some(repo) => Ok(repo),
-        None => Err(SpaceStoreError::RepoNotFound(space_uri.to_string()).into()),
+/// Whether this space is deleted, by either flag that can record it.
+///
+/// `delete_space` always flags `space_def`, but its `space_repo` update
+/// touches no row when the authority never wrote to the space, so keying only
+/// on the repo row let a space deleted before its first write read as one that
+/// simply has no commit yet. The repo row is still consulted because a store
+/// migrated from 1.15 carries the flag there alone — see `flag_repo_deleted`.
+///
+/// Both read gates go through this, so `getLatestCommit` and `listRepoOps`
+/// cannot disagree with `listRecords` about whether a space is gone.
+fn space_is_deleted_in(conn: &Connection, space_uri: &str) -> Result<bool> {
+    if repo_state_in(conn, space_uri)?.is_some_and(|repo| repo.deleted) {
+        return Ok(true);
     }
+    let deleted: Option<bool> = conn
+        .query_row(
+            "SELECT deleted FROM space_def WHERE space_uri = ?1",
+            [space_uri],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(deleted == Some(true))
+}
+
+/// Repo state for a read that tolerates a repo with no commit yet. See
+/// [`SpaceStore::readable_repo_state`].
+fn readable_repo_state_in(conn: &Connection, space_uri: &str) -> Result<Option<SpaceRepoState>> {
+    if space_is_deleted_in(conn, space_uri)? {
+        return Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into());
+    }
+    repo_state_in(conn, space_uri)
+}
+
+fn live_repo_state_in(conn: &Connection, space_uri: &str) -> Result<SpaceRepoState> {
+    readable_repo_state_in(conn, space_uri)?
+        .ok_or_else(|| SpaceStoreError::RepoNotFound(space_uri.to_string()).into())
 }
 
 /// Stores a repo's revision and digest, starting the repo on its first commit.

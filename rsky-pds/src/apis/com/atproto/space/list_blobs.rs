@@ -1,7 +1,7 @@
 use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::space::{open_local_repo, parse_space_uri, space_error};
+use crate::apis::com::atproto::space::{open_local_repo, parse_space_uri, space_read_error};
 use crate::apis::ApiError;
 use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceExportAuth};
 use crate::space_scope::SpaceRequest;
@@ -39,17 +39,27 @@ pub async fn space_list_blobs(
         is_space_user_or_admin(&auth, &repo),
     )
     .await?;
-    // Proves the repo exists in this space before any listing is returned.
+    // A space repo holding no commit yet lists empty, as the reference does:
+    // its `listBlobs` asserts the caller's read and the account's
+    // availability, then reads the blob rows, with no repo-state gate
+    // (`packages/pds/src/api/com/atproto/space/listBlobs.ts`). A deleted repo
+    // is still refused.
+    //
+    // `3775f0dd` made this change for `listRecords` and left `listBlobs`
+    // alone, reasoning that a missing blob is already an error. That holds for
+    // `getBlob`, which names one blob; this is a list, and an empty one is the
+    // answer. Comail's certification run inventories a new space's blobs
+    // before writing to it and stopped here.
     reader
         .space
-        .live_repo_state(&space_id.uri())
+        .readable_repo_state(&space_id.uri())
         .await
-        .map_err(space_error)?;
+        .map_err(space_read_error)?;
     let page = reader
         .space
         .list_space_blobs(&space_id.uri(), cursor, limit as usize)
         .await
-        .map_err(space_error)?;
+        .map_err(space_read_error)?;
     // The cursor follows the rows read, not the rows returned, so filtering
     // cannot make the next page skip anything.
     let cursor = (page.len() as i64 == limit)

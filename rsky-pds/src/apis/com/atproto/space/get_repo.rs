@@ -7,7 +7,7 @@ use crate::actor_store::space::SpaceRecordRow;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::kem::ActorKemKeys;
 use crate::apis::com::atproto::space::{
-    internal_error, open_local_repo, parse_space_uri, space_error,
+    internal_error, open_local_repo, parse_space_uri, space_read_error,
 };
 use crate::apis::ApiError;
 use crate::exports::{until_failure, ByteStream, Exports};
@@ -156,7 +156,11 @@ pub async fn space_get_repo(
     // -- a member who has not written yet -- is the account's own state, and
     // answers `RepoNotFound`, the error the getRepo lexicon declares. Clients
     // read it as an empty repo; `SpaceNotFound` would read as being refused.
-    // A deleted space's repo still answers `SpaceDeleted`.
+    // A deleted space answers `RepoNotFound` as well, through
+    // `space_read_error` below: the reference drops the `space_repo` row on
+    // delete, so the repo is simply gone. A caller holding a space credential
+    // is the exception and still sees `SpaceDeleted`, because the request
+    // guard in `space_auth.rs` refuses before this handler runs.
     let accepts = |format: &str| {
         accept.is_some_and(|accept| {
             accept
@@ -174,7 +178,7 @@ pub async fn space_get_repo(
         .space
         .export_repo(&space_id.uri(), wants_car, EXPORT_DEADLINE, slot)
         .await
-        .map_err(space_error)?;
+        .map_err(space_read_error)?;
     let hash = export.repo.hash();
     let rev = export.repo.rev.clone();
     let mut responder = if wants_car {

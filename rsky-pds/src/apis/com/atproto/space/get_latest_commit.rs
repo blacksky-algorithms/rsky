@@ -2,7 +2,7 @@ use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::kem::ActorKemKeys;
-use crate::apis::com::atproto::space::{open_local_repo, parse_space_uri, space_error};
+use crate::apis::com::atproto::space::{open_local_repo, parse_space_uri, space_read_error};
 use crate::apis::ApiError;
 use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceReadAuth};
 use crate::space_mac::{
@@ -49,7 +49,7 @@ pub async fn serve_latest_commit_with_hash(
         .space
         .live_repo_state(&space_id.uri())
         .await
-        .map_err(space_error)?;
+        .map_err(space_read_error)?;
     let hash = state.hash();
     let keypair = reader
         .keypair()
@@ -85,7 +85,7 @@ pub async fn serve_latest_space_commit(
         .space
         .live_repo_state(&space_id.uri())
         .await
-        .map_err(space_error)?;
+        .map_err(space_read_error)?;
     let hash = state.hash();
     // The commit names the space as the caller did, as its MAC does.
     let commit = space_commit(&space_id.display_uri(), &reader.did, &state.rev, &hash);

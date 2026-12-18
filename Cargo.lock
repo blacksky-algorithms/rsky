@@ -8397,7 +8397,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-lexicon"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8461,7 +8461,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-pds"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -8720,7 +8720,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-space-host"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-trait",
  "axum 0.7.9",

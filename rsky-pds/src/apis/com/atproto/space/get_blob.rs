@@ -1,7 +1,7 @@
 use crate::account_manager::AccountManager;
 use crate::actor_store::blobstore::{BlobNotFoundError, BlobstoreFactory};
 use crate::actor_store::ActorStore;
-use crate::apis::com::atproto::space::{open_local_repo, parse_space_uri, space_error};
+use crate::apis::com::atproto::space::{open_local_repo, parse_space_uri, space_read_error};
 use crate::apis::ApiError;
 use crate::exports::{BlobBody, Exports};
 use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceExportAuth};
@@ -40,16 +40,28 @@ pub async fn space_get_blob(
         is_space_user_or_admin(&auth, &repo),
     )
     .await?;
+    // A space repo holding no commit yet has no blob in it, which is
+    // `BlobNotFound` below, not `RepoNotFound` here. The reference gates
+    // nothing up front: `getBlob.ts` asserts the read and the account, then
+    // answers `BlobNotFound` when `isBlobInSpace` says no, deliberately not
+    // revealing whether an unreferenced blob exists. A deleted repo is still
+    // refused.
+    //
+    // `3775f0dd` left this path alone, reasoning the difference was "the
+    // error's name rather than whether the call answers". The name is the
+    // thing a caller reads: Comail's certification uploads an unreferenced
+    // blob and requires 404, or 400 with code `BlobNotFound`, before it will
+    // accept that the host withholds it. `RepoNotFound` fails that check.
     reader
         .space
-        .live_repo_state(&space_id.uri())
+        .readable_repo_state(&space_id.uri())
         .await
-        .map_err(space_error)?;
+        .map_err(space_read_error)?;
     let referenced = reader
         .space
         .space_references_blob(&space_id.uri(), &cid)
         .await
-        .map_err(space_error)?;
+        .map_err(space_read_error)?;
     if !referenced {
         return Err(ApiError::BlobNotFound);
     }

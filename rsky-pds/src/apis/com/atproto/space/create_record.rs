@@ -3,8 +3,8 @@ use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::publish::reject_managed_collections;
 use crate::apis::com::atproto::space::{
-    apply_space_writes, commit_meta, parse_space_uri, prepare_space_record,
-    require_repo_matches_subject, valid_key_part,
+    apply_space_writes, parse_space_uri, prepare_space_record, require_repo_matches_subject,
+    valid_key_part,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
@@ -86,6 +86,5 @@ pub async fn space_create_record(
     Ok(Json(CreateRecordOutput {
         uri: space_id.display_record_uri(&did, &collection, &rkey),
         cid,
-        commit: Some(commit_meta(&commit)),
     }))
 }

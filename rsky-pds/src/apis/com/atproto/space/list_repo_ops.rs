@@ -6,7 +6,7 @@ use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::get_latest_commit::{commit_fields, space_commit};
 use crate::apis::com::atproto::space::kem::ActorKemKeys;
 use crate::apis::com::atproto::space::{
-    internal_error, open_local_repo, parse_space_uri, space_error,
+    internal_error, open_local_repo, parse_space_uri, space_error, space_read_error,
 };
 use crate::apis::ApiError;
 use crate::space_auth::{authorize_space_read, is_space_user_or_admin, SpaceReadAuth};
@@ -90,7 +90,7 @@ pub async fn space_list_repo_ops(
             !exclude_values,
         )
         .await
-        .map_err(space_error)?;
+        .map_err(space_read_error)?;
     // The beta declares no such error: a syncer learns from the commit that
     // the log it was given does not reach back far enough.
     if space_id.form == UriForm::Alpha && !page.repo.has_history_since(since.as_deref()) {
