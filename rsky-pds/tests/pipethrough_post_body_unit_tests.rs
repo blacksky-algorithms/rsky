@@ -239,3 +239,21 @@ async fn an_empty_body_is_not_an_internal_error() {
         "bodyless POST failed with RuntimeError: {echo}"
     );
 }
+
+/// A body past the proxy's limit is refused outright. `into_bytes` caps
+/// instead of failing, so without the completeness check the upstream would
+/// receive a truncated body and never know.
+#[tokio::test]
+async fn a_body_over_the_limit_is_refused() {
+    let (_dir, client) = client().await;
+    let too_big = vec![b'a'; 50 * 1000 * 1000 + 1];
+    let response = client
+        .post("/xrpc/xyz.example.ping")
+        .header(ContentType::Plain)
+        .body(too_big)
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let echo = response.into_string().await.unwrap();
+    assert_eq!(echo, format!("ERROR {:?}", ApiError::PayloadTooLarge));
+}
