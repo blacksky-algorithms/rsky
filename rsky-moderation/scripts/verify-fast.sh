@@ -71,9 +71,9 @@ if grep -rnE "(public\.member|FROM member)" rsky-moderation/src/host/; then
   exit 1
 fi
 
-echo "=== [verify-fast] L2 unit tests + F1 + F2 + F4 ==="
+echo "=== [verify-fast] unit tests + authz, route allowlist & label CBOR parity ==="
 rustup run 1.86 cargo test -p rsky-moderation-core
 rustup run 1.86 cargo test -p rsky-moderation --features cli --lib
-rustup run 1.86 cargo test -p rsky-moderation --features cli --test f1_authz_matrix --test f2_route_allowlist --test f4_label_cbor_parity
+rustup run 1.86 cargo test -p rsky-moderation --features cli --test authz_matrix --test route_allowlist --test label_cbor_parity
 
 echo "=== [verify-fast] PASS ==="

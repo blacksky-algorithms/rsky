@@ -171,7 +171,7 @@ async fn start_rsky_server(
 
 #[tokio::test]
 #[ignore = "requires-oracle"]
-async fn oracle_f6_pinned_0_10_9_boots_cleanly_with_fake_upstreams() {
+async fn oracle_pinned_0_10_9_boots_cleanly_with_fake_upstreams() {
     assert_eq!(
         std::env::var("RSKY_MOD_REQUIRE_ORACLE").as_deref(),
         Ok("1"),
@@ -217,7 +217,7 @@ async fn oracle_f6_pinned_0_10_9_boots_cleanly_with_fake_upstreams() {
 
 #[tokio::test]
 #[ignore = "requires-oracle"]
-async fn oracle_f6_bidirectional_ts_rsky_label_and_sequencer_roundtrip() {
+async fn oracle_bidirectional_ts_rsky_label_and_sequencer_roundtrip() {
     let upstreams = FakeUpstreams::start().await;
     let harness = OracleContainerHarness::start(upstreams.addr.port());
     let client = reqwest::Client::new();
@@ -341,7 +341,7 @@ async fn oracle_f6_bidirectional_ts_rsky_label_and_sequencer_roundtrip() {
 
 #[tokio::test]
 #[ignore = "requires-oracle"]
-async fn oracle_f6_concurrent_label_tx_zero_skipped_seq_and_consumer_too_slow() {
+async fn oracle_concurrent_label_tx_zero_skipped_seq_and_consumer_too_slow() {
     let upstreams = FakeUpstreams::start().await;
     let harness = OracleContainerHarness::start(upstreams.addr.port());
     let client = reqwest::Client::new();
@@ -418,7 +418,7 @@ async fn oracle_f6_concurrent_label_tx_zero_skipped_seq_and_consumer_too_slow() 
 
 #[tokio::test]
 #[ignore = "requires-oracle"]
-async fn oracle_f6_event_pusher_retry_leader_lock_and_rollback() {
+async fn oracle_event_pusher_retry_leader_lock_and_rollback() {
     use chrono::{Duration as ChronoDuration, TimeZone, Utc};
     use rsky_identity::safe_fetch::{NetworkPolicy, SafeClient};
     use rsky_moderation::clock::FakeClock;
@@ -638,7 +638,7 @@ async fn oracle_f6_event_pusher_retry_leader_lock_and_rollback() {
 
 #[tokio::test]
 #[ignore = "requires-oracle"]
-async fn oracle_f6_real_rsky_ozone_binary_ws_consumer_too_slow_and_sigterm() {
+async fn oracle_real_rsky_ozone_binary_ws_consumer_too_slow_and_sigterm() {
     use std::process::Stdio;
     use tokio::process::Command as TokioCommand;
 

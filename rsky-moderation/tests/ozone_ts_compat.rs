@@ -76,7 +76,7 @@ fn make_jwt(iss: &str, lxm: &str) -> String {
         exp: 1_800_000_600,
         iat: Some(1_800_000_000),
         lxm: Some(lxm.to_owned()),
-        jti: Some("f5-jti".to_owned()),
+        jti: Some("ozone-compat-jti".to_owned()),
     };
     create_service_jwt(&payload, SECP256K1_JWT_ALG, |msg| {
         sign_sha256_bytes(msg, &sk)
@@ -185,7 +185,7 @@ fn basic_admin_header() -> String {
 
 #[test]
 #[ignore = "requires-oracle"]
-fn oracle_f5_fixture_sha256_manifest_integrity() {
+fn oracle_fixture_sha256_manifest_integrity() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ts-ozone-0.10.9");
     let manifest =
         std::fs::read_to_string(dir.join("SHA256SUMS")).expect("SHA256SUMS manifest must exist");
@@ -211,7 +211,7 @@ fn oracle_f5_fixture_sha256_manifest_integrity() {
 
 #[tokio::test]
 #[ignore = "requires-oracle"]
-async fn oracle_f5_account_takedown_lifecycle_parity() {
+async fn oracle_account_takedown_lifecycle_parity() {
     let upstreams = FakeUpstreams::start().await;
     let harness = OracleContainerHarness::start(upstreams.addr.port());
     let client = reqwest::Client::new();
@@ -378,7 +378,7 @@ async fn oracle_f5_account_takedown_lifecycle_parity() {
 
 #[tokio::test]
 #[ignore = "requires-oracle"]
-async fn oracle_f5_label_apply_negate_and_query_labels_parity() {
+async fn oracle_label_apply_negate_and_query_labels_parity() {
     let upstreams = FakeUpstreams::start().await;
     let harness = OracleContainerHarness::start(upstreams.addr.port());
     let client = reqwest::Client::new();
@@ -471,7 +471,7 @@ async fn oracle_f5_label_apply_negate_and_query_labels_parity() {
 
 #[tokio::test]
 #[ignore = "requires-oracle"]
-async fn oracle_f5_query_statuses_and_events_combinatorial_parity() {
+async fn oracle_query_statuses_and_events_combinatorial_parity() {
     let upstreams = FakeUpstreams::start().await;
     let harness = OracleContainerHarness::start(upstreams.addr.port());
     let client = reqwest::Client::new();
@@ -561,7 +561,7 @@ async fn oracle_f5_query_statuses_and_events_combinatorial_parity() {
 
 #[tokio::test]
 #[ignore = "requires-oracle"]
-async fn oracle_f5_member_rbac_matrix_parity() {
+async fn oracle_member_rbac_matrix_parity() {
     let upstreams = FakeUpstreams::start().await;
     let harness = OracleContainerHarness::start(upstreams.addr.port());
     let client = reqwest::Client::new();
@@ -663,7 +663,7 @@ async fn oracle_f5_member_rbac_matrix_parity() {
 
 #[tokio::test]
 #[ignore = "requires-oracle"]
-async fn oracle_f5_safelink_inbox_communication_and_mailer_parity() {
+async fn oracle_safelink_inbox_communication_and_mailer_parity() {
     use rsky_identity::safe_fetch::{NetworkPolicy, SafeClient};
     use rsky_moderation::daemons::{dispatch_mod_event_email, PdsEmailSender, XrpcServiceTarget};
 
@@ -884,7 +884,7 @@ async fn oracle_f5_safelink_inbox_communication_and_mailer_parity() {
 
 #[tokio::test]
 #[ignore = "requires-oracle"]
-async fn oracle_f5_twin_db_mutation_diff() {
+async fn oracle_twin_db_mutation_diff() {
     use std::process::Command;
 
     let upstreams = FakeUpstreams::start().await;

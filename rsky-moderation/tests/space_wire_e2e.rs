@@ -769,11 +769,11 @@ fn pg_pool() -> Result<Pool> {
 
 #[tokio::test]
 #[ignore = "requires-postgres-and-space-binaries"]
-async fn pg_f7_real_space_host_and_pds_wire_e2e() -> Result<()> {
+async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
     let pds_bin = find_workspace_binary("RSKY_PDS_BIN", "rsky-pds")?;
     let sh_bin = find_workspace_binary("RSKY_SPACE_HOST_BIN", "rsky-space-host")?;
 
-    let tmp = TempDirGuard::create("rsky-mod-f7-wire")?;
+    let tmp = TempDirGuard::create("rsky-mod-space-wire")?;
     let pds_port = free_port()?;
     let sh_port = free_port()?;
     let pds_url = format!("http://127.0.0.1:{pds_port}");

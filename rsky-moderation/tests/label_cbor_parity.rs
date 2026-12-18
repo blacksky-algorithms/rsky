@@ -46,7 +46,7 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn f4_label_cbor_and_low_s_sig_byte_parity_with_atproto_ozone_0_10_9() {
+fn label_cbor_and_low_s_sig_byte_parity_with_atproto_ozone_0_10_9() {
     let sk = secret_key_from_hex(PRIV_HEX).expect("valid sk");
     let pk = public_key_from_secret(&sk);
 

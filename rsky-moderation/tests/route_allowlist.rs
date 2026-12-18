@@ -59,7 +59,7 @@ fn test_state() -> AppState {
 }
 
 #[test]
-fn f2_typed_router_rejects_non_allowlisted_public_route() {
+fn typed_router_rejects_non_allowlisted_public_route() {
     let router = TypedRouter::new(test_state());
     let err = router
         .public(
@@ -82,7 +82,7 @@ fn f2_typed_router_rejects_non_allowlisted_public_route() {
 }
 
 #[test]
-fn f2_registered_public_routes_match_exact_golden_allowlist() {
+fn registered_public_routes_match_exact_golden_allowlist() {
     let mut router = TypedRouter::new(test_state());
     router = register_core_routes(router).expect("core routes");
     router = register_aux_routes(router).expect("aux routes");
@@ -99,7 +99,7 @@ fn f2_registered_public_routes_match_exact_golden_allowlist() {
 }
 
 #[tokio::test]
-async fn f2_unauthenticated_requests_rejected_on_protected_routes_and_allowed_on_health() {
+async fn unauthenticated_requests_rejected_on_protected_routes_and_allowed_on_health() {
     let app = build_router(test_state()).expect("router");
 
     let health = app

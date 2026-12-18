@@ -465,7 +465,7 @@ async fn public_canary_hits(pool: &Pool, canary: &str) -> Vec<(String, i64)> {
 
 #[tokio::test]
 #[ignore = "requires-postgres"]
-async fn pg_f3_zero_public_leak_and_anti_oracle() {
+async fn pg_zero_public_leak_and_anti_oracle() {
     let pool = test_pool();
     let p = pid();
     let canary = format!("zqcanary{p}k");
@@ -1027,7 +1027,7 @@ async fn public_page(
 
 #[tokio::test]
 #[ignore = "requires-postgres"]
-async fn pg_f3_two_way_merge_property_test() {
+async fn pg_two_way_merge_property_test() {
     let pool = test_pool();
     let p = pid();
     let labeler = did(&format!("did:plc:f3mergelabeler{p}"));
@@ -1372,7 +1372,7 @@ async fn outbox_rows(pool: &Pool, tenant: &str) -> Vec<(i64, String, String, Str
 
 #[tokio::test]
 #[ignore = "requires-postgres"]
-async fn pg_f3_outbox_fifo_and_idempotency() {
+async fn pg_outbox_fifo_and_idempotency() {
     let pool = test_pool();
     let p = pid();
     let tenant = format!("did:plc:f3outboxlabeler{p}");
@@ -1539,7 +1539,7 @@ async fn pg_f3_outbox_fifo_and_idempotency() {
 
 #[tokio::test]
 #[ignore = "requires-postgres"]
-async fn pg_f3_all_for_tenant_isolation_and_basic_admin_ban() {
+async fn pg_all_for_tenant_isolation_and_basic_admin_ban() {
     let pool = test_pool();
     let p = pid();
     let tenant_a = did(&format!("did:plc:afttenanta{p}"));

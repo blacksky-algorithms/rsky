@@ -160,7 +160,7 @@ fn test_clock() -> Arc<FakeClock> {
 }
 
 #[tokio::test]
-async fn f1_deny_all_ablation_blocks_all_protected_routes_with_403_and_invocation_count() {
+async fn deny_all_ablation_blocks_all_protected_routes_with_403_and_invocation_count() {
     let deny = Arc::new(DenyAllAuthorizer::new());
     let host = Arc::new(OzoneHost::new(
         test_tenant(),
@@ -254,7 +254,7 @@ async fn f1_deny_all_ablation_blocks_all_protected_routes_with_403_and_invocatio
 }
 
 #[tokio::test]
-async fn f1_legacy_basic_admin_is_hard_blocked_from_spaces_even_under_allow_all() {
+async fn legacy_basic_admin_is_hard_blocked_from_spaces_even_under_allow_all() {
     let host = Arc::new(OzoneHost::new(
         test_tenant(),
         Arc::new(AllowEverythingAuthorizer),
@@ -313,7 +313,7 @@ async fn f1_legacy_basic_admin_is_hard_blocked_from_spaces_even_under_allow_all(
 }
 
 #[tokio::test]
-async fn f1_edge_authn_rejects_bad_aud_bearer_service_token_and_missing_did_headers() {
+async fn edge_authn_rejects_bad_aud_bearer_service_token_and_missing_did_headers() {
     let host = Arc::new(OzoneHost::new(
         test_tenant(),
         Arc::new(AllowEverythingAuthorizer),
@@ -376,8 +376,7 @@ async fn f1_edge_authn_rejects_bad_aud_bearer_service_token_and_missing_did_head
 }
 
 #[tokio::test]
-async fn f1_gate0_regressions_get_records_space_ban_empty_secrets_debug_redaction_and_aud_precheck()
-{
+async fn get_records_space_ban_empty_secrets_debug_redaction_and_aud_precheck() {
     let resolver = Arc::new(StaticKeyResolver::new(test_did_key()));
     let host = Arc::new(OzoneHost::new(
         test_tenant(),
@@ -529,7 +528,7 @@ impl ModerationAuthorizer for DenySecondSubjectAuthorizer {
 }
 
 #[tokio::test]
-async fn f1_batch_get_records_authorizes_every_subject() {
+async fn batch_get_records_authorizes_every_subject() {
     let allowed_uri = "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2a";
     let denied_uri = "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2b";
     let authz = Arc::new(DenySecondSubjectAuthorizer {
@@ -614,7 +613,7 @@ impl ModerationAuthorizer for DenyCrossActorInboxAuthorizer {
 }
 
 #[tokio::test]
-async fn f1_cross_actor_inbox_read_gated_by_authorizer() {
+async fn cross_actor_inbox_read_gated_by_authorizer() {
     let authz = Arc::new(DenyCrossActorInboxAuthorizer {
         saw_inbox_read_other: std::sync::atomic::AtomicBool::new(false),
     });
