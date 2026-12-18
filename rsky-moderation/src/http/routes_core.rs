@@ -1,6 +1,12 @@
+pub use crate::host::public_handlers::AppViewProxy;
+use crate::host::public_handlers::{self, QueryLabelsParams};
 use crate::http::typed_router::TypedRouter;
 use crate::http::{ApiError, AppState};
-use axum::extract::{Extension, Query, RawQuery, State};
+use crate::sequencer::{encode_stream_error_frame, LabelSequencer};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Extension, RawQuery, State};
+use axum::http::Uri;
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Json;
 use rsky_moderation_core::command::{
@@ -8,7 +14,8 @@ use rsky_moderation_core::command::{
     GetRepoCmd, GetReposCmd, QueryEventsCmd, QueryStatusesCmd,
 };
 use rsky_moderation_core::{ActionKind, Did, ModError, ModSubject, VerifiedCaller};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use std::sync::Arc;
 
 pub fn register_core_routes(mut router: TypedRouter) -> Result<TypedRouter, ModError> {
     router = router.public("/xrpc/_health", get(health))?;
@@ -58,12 +65,234 @@ async fn health() -> Json<Value> {
     Json(json!({ "version": env!("CARGO_PKG_VERSION") }))
 }
 
-async fn query_labels() -> Result<Json<Value>, ApiError> {
-    Err(ApiError(ModError::NotImplemented("queryLabels")))
+async fn query_labels(
+    State(state): State<AppState>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    let q = QueryParams::parse(raw.as_deref());
+    let params = QueryLabelsParams::new(
+        q.all("uriPatterns"),
+        q.all("sources"),
+        q.int("limit")?,
+        q.first("cursor"),
+    )?;
+    let out = public_handlers::do_query_labels(&state.host, params).await?;
+    Ok(Json(out))
 }
 
-async fn subscribe_labels() -> Result<Json<Value>, ApiError> {
-    Err(ApiError(ModError::NotImplemented("subscribeLabels")))
+async fn subscribe_labels(
+    ws: WebSocketUpgrade,
+    sequencer: Option<Extension<Arc<LabelSequencer>>>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let cursor = QueryParams::parse(raw.as_deref()).int("cursor")?;
+    let Some(Extension(sequencer)) = sequencer else {
+        return Err(ApiError(ModError::Unavailable(
+            "label sequencer is not running".to_owned(),
+        )));
+    };
+    Ok(ws.on_upgrade(move |socket| serve_label_socket(socket, sequencer, cursor)))
+}
+
+async fn send_frame(socket: &mut WebSocket, frame: &[u8]) -> bool {
+    socket
+        .send(Message::Binary(frame.to_vec().into()))
+        .await
+        .is_ok()
+}
+
+async fn serve_label_socket(
+    mut socket: WebSocket,
+    sequencer: Arc<LabelSequencer>,
+    cursor: Option<i64>,
+) {
+    let mut stream = match sequencer.open_stream(cursor).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(rejection)) => {
+            if let Ok(frame) = rejection.error_frame() {
+                send_frame(&mut socket, &frame).await;
+            }
+            let _ = socket.send(Message::Close(None)).await;
+            return;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "subscribeLabels failed to open stream");
+            if let Ok(frame) = encode_stream_error_frame("InternalServerError", None) {
+                send_frame(&mut socket, &frame).await;
+            }
+            let _ = socket.send(Message::Close(None)).await;
+            return;
+        }
+    };
+    loop {
+        tokio::select! {
+            next = stream.next_frame() => match next {
+                Ok(Some(frame)) => {
+                    if !send_frame(&mut socket, &frame).await {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!(error = %e, "subscribeLabels stream failed");
+                    if let Ok(frame) = encode_stream_error_frame("InternalServerError", None) {
+                        send_frame(&mut socket, &frame).await;
+                    }
+                    break;
+                }
+            },
+            incoming = socket.recv() => match incoming {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+    let _ = socket.send(Message::Close(None)).await;
+}
+
+/// Lexicon-typed query-string parsing that keeps repeated keys (`a=1&a=2`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct QueryParams {
+    pairs: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ParamSpec {
+    pub arrays: &'static [&'static str],
+    pub integers: &'static [&'static str],
+    pub booleans: &'static [&'static str],
+}
+
+const QUERY_STATUSES_SPEC: ParamSpec = ParamSpec {
+    arrays: &[
+        "hostingStatuses",
+        "ignoreSubjects",
+        "tags",
+        "excludeTags",
+        "collections",
+    ],
+    integers: &[
+        "queueCount",
+        "queueIndex",
+        "limit",
+        "minAccountSuspendCount",
+        "minReportedRecordsCount",
+        "minTakendownRecordsCount",
+        "minPriorityScore",
+        "minStrikeCount",
+    ],
+    booleans: &[
+        "includeAllUserRecords",
+        "includeMuted",
+        "onlyMuted",
+        "takendown",
+        "appealed",
+    ],
+};
+
+const QUERY_EVENTS_SPEC: ParamSpec = ParamSpec {
+    arrays: &[
+        "types",
+        "collections",
+        "addedLabels",
+        "removedLabels",
+        "addedTags",
+        "removedTags",
+        "reportTypes",
+        "policies",
+        "modTool",
+    ],
+    integers: &["limit"],
+    booleans: &["includeAllUserRecords", "hasComment", "withStrike"],
+};
+
+const SEARCH_REPOS_SPEC: ParamSpec = ParamSpec {
+    arrays: &[],
+    integers: &["limit"],
+    booleans: &[],
+};
+
+const LIST_MEMBERS_SPEC: ParamSpec = ParamSpec {
+    arrays: &["roles"],
+    integers: &["limit"],
+    booleans: &["disabled"],
+};
+
+impl QueryParams {
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        let pairs = raw
+            .unwrap_or_default()
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                (percent_decode(k), percent_decode(v))
+            })
+            .collect();
+        Self { pairs }
+    }
+
+    pub(crate) fn all(&self, key: &str) -> Vec<String> {
+        self.pairs
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+
+    pub(crate) fn first(&self, key: &str) -> Option<&str> {
+        self.pairs
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub(crate) fn int(&self, key: &str) -> Result<Option<i64>, ModError> {
+        self.first(key)
+            .map(|v| {
+                v.parse::<i64>()
+                    .map_err(|_| ModError::InvalidRequest(format!("{key} must be an integer")))
+            })
+            .transpose()
+    }
+
+    fn bool_value(key: &str, v: &str) -> Result<bool, ModError> {
+        match v {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(ModError::InvalidRequest(format!("{key} must be a boolean"))),
+        }
+    }
+
+    pub(crate) fn to_json(&self, spec: &ParamSpec) -> Result<Value, ModError> {
+        let mut out = Map::new();
+        for (key, value) in &self.pairs {
+            let k = key.as_str();
+            if spec.arrays.contains(&k) {
+                let entry = out
+                    .entry(key.clone())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Value::Array(arr) = entry {
+                    arr.push(Value::String(value.clone()));
+                }
+                continue;
+            }
+            if out.contains_key(k) {
+                continue;
+            }
+            let v = if spec.integers.contains(&k) {
+                json!(value.parse::<i64>().map_err(|_| {
+                    ModError::InvalidRequest(format!("{key} must be an integer"))
+                })?)
+            } else if spec.booleans.contains(&k) {
+                Value::Bool(Self::bool_value(k, value)?)
+            } else {
+                Value::String(value.clone())
+            };
+            out.insert(key.clone(), v);
+        }
+        Ok(Value::Object(out))
+    }
 }
 
 fn parse_subject_value(subject: &Value) -> Result<ModSubject, ModError> {
@@ -80,20 +309,6 @@ fn parse_subject_value(subject: &Value) -> Result<ModSubject, ModError> {
     Err(ModError::InvalidRequest(
         "subject must contain uri or did".to_owned(),
     ))
-}
-
-fn extract_repeated_query_param(raw_query: Option<&str>, key: &str) -> Vec<String> {
-    let Some(qs) = raw_query else {
-        return Vec::new();
-    };
-    qs.split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .filter(|(k, _)| *k == key)
-        .map(|(_, v)| {
-            // Decode percent-encoded URI characters minimally without pulling extra crates.
-            percent_decode(v)
-        })
-        .collect()
 }
 
 fn percent_decode(input: &str) -> String {
@@ -200,8 +415,9 @@ async fn emit_event(
 async fn query_statuses(
     State(state): State<AppState>,
     Extension(caller): Extension<VerifiedCaller>,
-    Query(params): Query<Value>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
+    let params = QueryParams::parse(raw.as_deref()).to_json(&QUERY_STATUSES_SPEC)?;
     let out = state
         .host
         .query_statuses(
@@ -218,8 +434,9 @@ async fn query_statuses(
 async fn query_events(
     State(state): State<AppState>,
     Extension(caller): Extension<VerifiedCaller>,
-    Query(params): Query<Value>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
+    let params = QueryParams::parse(raw.as_deref()).to_json(&QUERY_EVENTS_SPEC)?;
     let out = state
         .host
         .query_events(
@@ -233,16 +450,20 @@ async fn query_events(
     Ok(Json(out))
 }
 
+fn required<'a>(q: &'a QueryParams, key: &str) -> Result<&'a str, ModError> {
+    q.first(key)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| ModError::InvalidRequest(format!("missing {key}")))
+}
+
 async fn get_event(
     State(state): State<AppState>,
     Extension(caller): Extension<VerifiedCaller>,
-    Query(params): Query<Value>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
-    let id = params
-        .get("id")
-        .and_then(Value::as_str)
-        .and_then(|s| s.parse::<i64>().ok())
-        .ok_or_else(|| ModError::InvalidRequest("missing or invalid id".to_owned()))?;
+    let id = QueryParams::parse(raw.as_deref())
+        .int("id")?
+        .ok_or_else(|| ModError::InvalidRequest("missing id".to_owned()))?;
     let out = state.host.get_event(&caller, GetEventCmd { id }).await?;
     Ok(Json(out))
 }
@@ -250,14 +471,11 @@ async fn get_event(
 async fn get_repo(
     State(state): State<AppState>,
     Extension(caller): Extension<VerifiedCaller>,
-    Query(params): Query<Value>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
-    let did = params
-        .get("did")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ModError::InvalidRequest("missing did".to_owned()))?;
+    let q = QueryParams::parse(raw.as_deref());
     let cmd = GetRepoCmd {
-        did: Did::parse(did)?,
+        did: Did::parse(required(&q, "did")?)?,
     };
     let out = state.host.get_repo(&caller, cmd).await?;
     Ok(Json(out))
@@ -268,16 +486,16 @@ async fn get_repos(
     Extension(caller): Extension<VerifiedCaller>,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
-    let raw_dids = extract_repeated_query_param(raw.as_deref(), "dids");
+    let raw_dids = QueryParams::parse(raw.as_deref()).all("dids");
     if raw_dids.is_empty() {
         return Err(ApiError(ModError::InvalidRequest(
             "missing dids".to_owned(),
         )));
     }
-    let mut dids = Vec::with_capacity(raw_dids.len());
-    for raw_did in raw_dids {
-        dids.push(Did::parse(raw_did)?);
-    }
+    let dids = raw_dids
+        .into_iter()
+        .map(Did::parse)
+        .collect::<Result<Vec<_>, _>>()?;
     let out = state.host.get_repos(&caller, GetReposCmd { dids }).await?;
     Ok(Json(out))
 }
@@ -285,17 +503,14 @@ async fn get_repos(
 async fn get_record(
     State(state): State<AppState>,
     Extension(caller): Extension<VerifiedCaller>,
-    Query(params): Query<Value>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
-    let uri = params
-        .get("uri")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ModError::InvalidRequest("missing uri".to_owned()))?;
-    let cid = params
-        .get("cid")
-        .and_then(Value::as_str)
+    let q = QueryParams::parse(raw.as_deref());
+    let cid = q
+        .first("cid")
+        .filter(|c| !c.is_empty())
         .map(ToOwned::to_owned);
-    let subject = ModSubject::parse_record_uri(uri, cid)?;
+    let subject = ModSubject::parse_record_uri(required(&q, "uri")?, cid)?;
     let out = state
         .host
         .get_record(&caller, GetRecordCmd { subject })
@@ -308,16 +523,16 @@ async fn get_records(
     Extension(caller): Extension<VerifiedCaller>,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
-    let raw_uris = extract_repeated_query_param(raw.as_deref(), "uris");
+    let raw_uris = QueryParams::parse(raw.as_deref()).all("uris");
     if raw_uris.is_empty() {
         return Err(ApiError(ModError::InvalidRequest(
             "missing uris".to_owned(),
         )));
     }
-    let mut subjects = Vec::with_capacity(raw_uris.len());
-    for uri in raw_uris {
-        subjects.push(ModSubject::parse_record_uri(&uri, None)?);
-    }
+    let subjects = raw_uris
+        .iter()
+        .map(|uri| ModSubject::parse_record_uri(uri, None))
+        .collect::<Result<Vec<_>, _>>()?;
     let out = state
         .host
         .get_records(&caller, GetRecordsCmd { subjects })
@@ -328,8 +543,9 @@ async fn get_records(
 async fn search_repos(
     State(state): State<AppState>,
     Extension(caller): Extension<VerifiedCaller>,
-    Query(params): Query<Value>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
+    let params = QueryParams::parse(raw.as_deref()).to_json(&SEARCH_REPOS_SPEC)?;
     let cmd = AuxCommand::new(ActionKind::SearchRepos, params)?;
     let out = state.host.execute_aux(&caller, cmd).await?;
     Ok(Json(out))
@@ -346,8 +562,9 @@ async fn get_config(
 async fn team_read(
     State(state): State<AppState>,
     Extension(caller): Extension<VerifiedCaller>,
-    Query(params): Query<Value>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
+    let params = QueryParams::parse(raw.as_deref()).to_json(&LIST_MEMBERS_SPEC)?;
     let cmd = AuxCommand::new(ActionKind::TeamRead, params)?;
     let out = state.host.execute_aux(&caller, cmd).await?;
     Ok(Json(out))
@@ -366,9 +583,87 @@ async fn team_write(
 async fn appview_proxy(
     State(state): State<AppState>,
     Extension(caller): Extension<VerifiedCaller>,
-    Query(params): Query<Value>,
+    proxy: Option<Extension<AppViewProxy>>,
+    uri: Uri,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
+    let lxm = uri
+        .path()
+        .strip_prefix("/xrpc/")
+        .unwrap_or_default()
+        .to_owned();
+    let params = QueryParams::parse(raw.as_deref()).to_json(&ParamSpec {
+        arrays: &["actors"],
+        ..ParamSpec::default()
+    })?;
     let cmd = AuxCommand::new(ActionKind::AppViewProxy, params)?;
-    let out = state.host.execute_aux(&caller, cmd).await?;
+    let out = state
+        .host
+        .execute(&caller, cmd, |host, authorized| async move {
+            let _ = authorized;
+            let Some(Extension(proxy)) = proxy else {
+                return Err(ModError::Unavailable(
+                    "appview proxy is not configured".to_owned(),
+                ));
+            };
+            proxy
+                .get(host.tenant(), host.clock(), &lxm, raw.as_deref())
+                .await
+        })
+        .await?;
     Ok(Json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_keys_are_preserved_and_typed() {
+        let q = QueryParams::parse(Some(
+            "tags=a&tags=b%20c&limit=25&takendown=true&subject=did%3Aplc%3Ax&subject=ignored&ignoreSubjects=at%3A%2F%2Fx",
+        ));
+        assert_eq!(
+            q.to_json(&QUERY_STATUSES_SPEC).unwrap(),
+            json!({
+                "tags": ["a", "b c"],
+                "limit": 25,
+                "takendown": true,
+                "subject": "did:plc:x",
+                "ignoreSubjects": ["at://x"],
+            })
+        );
+    }
+
+    #[test]
+    fn single_array_value_is_still_an_array() {
+        let q = QueryParams::parse(Some("types=tools.ozone.moderation.defs%23modEventLabel"));
+        assert_eq!(
+            q.to_json(&QUERY_EVENTS_SPEC).unwrap(),
+            json!({ "types": ["tools.ozone.moderation.defs#modEventLabel"] })
+        );
+    }
+
+    #[test]
+    fn bad_scalars_are_rejected() {
+        assert!(QueryParams::parse(Some("limit=x"))
+            .to_json(&QUERY_EVENTS_SPEC)
+            .is_err());
+        assert!(QueryParams::parse(Some("hasComment=yes"))
+            .to_json(&QUERY_EVENTS_SPEC)
+            .is_err());
+        assert!(QueryParams::parse(Some("cursor=abc"))
+            .int("cursor")
+            .is_err());
+    }
+
+    #[test]
+    fn uri_patterns_and_sources_collect_all_values() {
+        let q = QueryParams::parse(Some(
+            "uriPatterns=did%3Aplc%3Aa&uriPatterns=did%3Aplc%3Ab&sources=did%3Aplc%3As",
+        ));
+        assert_eq!(q.all("uriPatterns"), vec!["did:plc:a", "did:plc:b"]);
+        assert_eq!(q.all("sources"), vec!["did:plc:s"]);
+        assert!(q.all("missing").is_empty());
+    }
 }
