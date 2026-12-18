@@ -1,11 +1,901 @@
 use crate::error::ModError;
-use crate::plan::SpaceWritePlan;
-use serde_json::Value;
+use crate::plan::{OutboxItem, SpaceWritePlan};
+use crate::subject::ModSubject;
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::cmp::Ordering;
 
-pub fn apply_space_event(
-    _current_status: Option<&Value>,
-    _event: &Value,
-    _now_iso: &str,
+pub const EVT_REPORT: &str = "tools.ozone.moderation.defs#modEventReport";
+pub const EVT_ESCALATE: &str = "tools.ozone.moderation.defs#modEventEscalate";
+pub const EVT_ACKNOWLEDGE: &str = "tools.ozone.moderation.defs#modEventAcknowledge";
+pub const EVT_COMMENT: &str = "tools.ozone.moderation.defs#modEventComment";
+pub const EVT_TAG: &str = "tools.ozone.moderation.defs#modEventTag";
+pub const EVT_MUTE: &str = "tools.ozone.moderation.defs#modEventMute";
+pub const EVT_UNMUTE: &str = "tools.ozone.moderation.defs#modEventUnmute";
+pub const EVT_RESOLVE_APPEAL: &str = "tools.ozone.moderation.defs#modEventResolveAppeal";
+pub const EVT_TAKEDOWN: &str = "tools.ozone.moderation.defs#modEventTakedown";
+pub const EVT_REVERSE_TAKEDOWN: &str = "tools.ozone.moderation.defs#modEventReverseTakedown";
+pub const EVT_LABEL: &str = "tools.ozone.moderation.defs#modEventLabel";
+
+pub const REVIEW_OPEN: &str = "tools.ozone.moderation.defs#reviewOpen";
+pub const REVIEW_ESCALATED: &str = "tools.ozone.moderation.defs#reviewEscalated";
+pub const REVIEW_CLOSED: &str = "tools.ozone.moderation.defs#reviewClosed";
+pub const REVIEW_NONE: &str = "tools.ozone.moderation.defs#reviewNone";
+
+pub const SPACE_LABEL_COLLECTION: &str = "com.atproto.label.record";
+pub const TAKEDOWN_LABEL_VAL: &str = "!takedown";
+pub const OUTBOX_OP_CREATE: &str = "create";
+pub const OUTBOX_OP_DELETE: &str = "delete";
+
+pub const SUBJECT_TYPE_RECORD: &str = "record";
+pub const SUBJECT_TYPE_MEMBER: &str = "member";
+pub const SUBJECT_TYPE_SPACE: &str = "space";
+
+const MAX_LABEL_VAL_LEN: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceStatusRecord {
+    pub tenant_did: String,
+    pub space_did: String,
+    pub space_type: String,
+    pub space_uri: String,
+    pub subject_key: String,
+    pub subject_type: String,
+    pub author_did: String,
+    pub record_cid: Option<String>,
+    pub review_state: String,
+    pub takendown: bool,
+    pub appealed: bool,
+    pub mute_until: Option<String>,
+    pub suspend_until: Option<String>,
+    pub last_reported_at: Option<String>,
+    pub last_reviewed_at: Option<String>,
+    pub last_reviewed_by: Option<String>,
+    pub report_count: i32,
+    pub priority_score: i32,
+    pub tags: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceEventPlan {
+    pub tenant_did: String,
+    pub space_did: String,
+    pub space_type: String,
+    pub space_uri: String,
+    pub subject_key: String,
+    pub subject_type: String,
+    pub author_did: String,
+    pub record_cid: Option<String>,
+    pub action: String,
+    pub created_by: String,
+    pub comment: Option<String>,
+    pub meta: Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceReportPlan {
+    pub reporter_did: String,
+    pub reason_type: String,
+    pub reason: Option<String>,
+    pub snapshot_json: Option<Value>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum SpaceBanOp {
+    Ban {
+        tenant_did: String,
+        space_uri: String,
+        member_did: String,
+        banned_by: String,
+        reason: Option<String>,
+        expires_at: Option<String>,
+        created_at: String,
+    },
+    Unban {
+        tenant_did: String,
+        space_uri: String,
+        member_did: String,
+    },
+}
+
+struct SubjectParts {
+    space_did: String,
+    space_type: String,
+    space_uri: String,
+    subject_key: String,
+    subject_type: &'static str,
+    author_did: String,
+    record_cid: Option<String>,
+    label_uri: String,
+    member_did: Option<String>,
+}
+
+fn subject_parts(subject: &ModSubject) -> Result<SubjectParts, ModError> {
+    match subject {
+        ModSubject::SpaceRecord {
+            space,
+            author,
+            collection,
+            rkey,
+            cid,
+        } => Ok(SubjectParts {
+            space_did: space.space_did.clone(),
+            space_type: space.space_type.clone(),
+            space_uri: space.to_string(),
+            subject_key: subject.canonical_key(),
+            subject_type: SUBJECT_TYPE_RECORD,
+            author_did: author.to_string(),
+            record_cid: cid.clone(),
+            label_uri: format!("{space}/{author}/{collection}/{rkey}"),
+            member_did: None,
+        }),
+        ModSubject::SpaceMember { space, member } => Ok(SubjectParts {
+            space_did: space.space_did.clone(),
+            space_type: space.space_type.clone(),
+            space_uri: space.to_string(),
+            subject_key: subject.canonical_key(),
+            subject_type: SUBJECT_TYPE_MEMBER,
+            author_did: member.to_string(),
+            record_cid: None,
+            label_uri: member.to_string(),
+            member_did: Some(member.to_string()),
+        }),
+        ModSubject::Space(space) => Ok(SubjectParts {
+            space_did: space.space_did.clone(),
+            space_type: space.space_type.clone(),
+            space_uri: space.to_string(),
+            subject_key: subject.canonical_key(),
+            subject_type: SUBJECT_TYPE_SPACE,
+            author_did: space.space_did.clone(),
+            record_cid: None,
+            label_uri: space.to_string(),
+            member_did: None,
+        }),
+        ModSubject::Account(_) | ModSubject::PublicRecord { .. } => Err(ModError::InvalidRequest(
+            "space moderation requires a space subject".to_owned(),
+        )),
+    }
+}
+
+const BASE32_SORTABLE: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
+
+fn fnv1a64(parts: &[&str]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            hash ^= 0xff;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        for byte in part.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// Pure, TID-shaped (13 chars, base32-sortable, top bit clear) record key so a
+/// retried createRecord/deleteRecord always targets the same record.
+pub fn deterministic_label_rkey(space_uri: &str, subject_key: &str, val: &str) -> String {
+    let mut n = fnv1a64(&[space_uri, subject_key, val]) & 0x7fff_ffff_ffff_ffff;
+    let mut out = [b'2'; 13];
+    for slot in out.iter_mut().rev() {
+        let idx = usize::try_from(n & 0x1f).unwrap_or(0);
+        *slot = BASE32_SORTABLE.get(idx).copied().unwrap_or(b'2');
+        n >>= 5;
+    }
+    out.iter().map(|b| char::from(*b)).collect()
+}
+
+fn parse_iso(now_iso: &str) -> Result<DateTime<Utc>, ModError> {
+    DateTime::parse_from_rfc3339(now_iso)
+        .map(|d| d.with_timezone(&Utc))
+        .map_err(|e| ModError::InvalidRequest(format!("invalid timestamp: {e}")))
+}
+
+fn iso_plus_hours(now_iso: &str, hours: i64) -> Result<String, ModError> {
+    let now = parse_iso(now_iso)?;
+    let delta = Duration::try_hours(hours)
+        .ok_or_else(|| ModError::InvalidRequest("durationInHours out of range".to_owned()))?;
+    let at = now
+        .checked_add_signed(delta)
+        .ok_or_else(|| ModError::InvalidRequest("durationInHours out of range".to_owned()))?;
+    Ok(at.to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+fn str_field(event: &Value, key: &str) -> Option<String> {
+    event
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn duration_hours(event: &Value, required: bool) -> Result<Option<i64>, ModError> {
+    match event.get("durationInHours") {
+        None | Some(Value::Null) if !required => Ok(None),
+        None | Some(Value::Null) => Err(ModError::InvalidRequest(
+            "durationInHours is required".to_owned(),
+        )),
+        Some(v) => {
+            let hours = v.as_i64().ok_or_else(|| {
+                ModError::InvalidRequest("durationInHours must be an integer".to_owned())
+            })?;
+            if hours <= 0 {
+                return Err(ModError::InvalidRequest(
+                    "durationInHours must be positive".to_owned(),
+                ));
+            }
+            Ok(Some(hours))
+        }
+    }
+}
+
+fn string_list(event: &Value, key: &str) -> Result<Vec<String>, ModError> {
+    let Some(raw) = event.get(key) else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| ModError::InvalidRequest(format!("{key} must be an array")))?;
+    let mut out: Vec<String> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| ModError::InvalidRequest(format!("{key} must contain strings")))?;
+        if s.is_empty() || s.len() > MAX_LABEL_VAL_LEN {
+            return Err(ModError::InvalidRequest(format!(
+                "{key} contains an invalid value"
+            )));
+        }
+        if !out.iter().any(|v| v == s) {
+            out.push(s.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn is_appeal_reason(reason_type: &str) -> bool {
+    reason_type.ends_with("#reasonAppeal")
+}
+
+fn fresh_status(tenant_did: &str, parts: &SubjectParts, now_iso: &str) -> SpaceStatusRecord {
+    SpaceStatusRecord {
+        tenant_did: tenant_did.to_owned(),
+        space_did: parts.space_did.clone(),
+        space_type: parts.space_type.clone(),
+        space_uri: parts.space_uri.clone(),
+        subject_key: parts.subject_key.clone(),
+        subject_type: parts.subject_type.to_owned(),
+        author_did: parts.author_did.clone(),
+        record_cid: parts.record_cid.clone(),
+        review_state: REVIEW_NONE.to_owned(),
+        takendown: false,
+        appealed: false,
+        mute_until: None,
+        suspend_until: None,
+        last_reported_at: None,
+        last_reviewed_at: None,
+        last_reviewed_by: None,
+        report_count: 0,
+        priority_score: 0,
+        tags: Vec::new(),
+        created_at: now_iso.to_owned(),
+        updated_at: now_iso.to_owned(),
+    }
+}
+
+fn mark_reviewed(status: &mut SpaceStatusRecord, created_by: &str, now_iso: &str) {
+    status.last_reviewed_at = Some(now_iso.to_owned());
+    status.last_reviewed_by = Some(created_by.to_owned());
+}
+
+fn label_outbox_item(
+    tenant_did: &str,
+    parts: &SubjectParts,
+    val: &str,
+    op: &str,
+    now_iso: &str,
+) -> OutboxItem {
+    let rkey = deterministic_label_rkey(&parts.space_uri, &parts.subject_key, val);
+    let payload_json = if op == OUTBOX_OP_CREATE {
+        let mut subject = Map::new();
+        subject.insert("uri".to_owned(), Value::String(parts.label_uri.clone()));
+        if let Some(cid) = &parts.record_cid {
+            subject.insert("cid".to_owned(), Value::String(cid.clone()));
+        }
+        json!({
+            "space": parts.space_uri,
+            "collection": SPACE_LABEL_COLLECTION,
+            "rkey": rkey,
+            "record": {
+                "$type": SPACE_LABEL_COLLECTION,
+                "subject": Value::Object(subject),
+                "val": val,
+                "cts": now_iso,
+            },
+        })
+    } else {
+        json!({
+            "space": parts.space_uri,
+            "collection": SPACE_LABEL_COLLECTION,
+            "rkey": rkey,
+        })
+    };
+    OutboxItem {
+        tenant_did: tenant_did.to_owned(),
+        space_uri: parts.space_uri.clone(),
+        subject_key: parts.subject_key.clone(),
+        val: val.to_owned(),
+        rkey,
+        op: op.to_owned(),
+        payload_json,
+    }
+}
+
+fn to_value<T: Serialize>(v: &T) -> Result<Value, ModError> {
+    serde_json::to_value(v).map_err(|e| ModError::Internal(format!("plan encode failed: {e}")))
+}
+
+pub fn decode_plan_part<T: for<'de> Deserialize<'de>>(v: &Value) -> Result<T, ModError> {
+    T::deserialize(v).map_err(|e| ModError::Internal(format!("plan decode failed: {e}")))
+}
+
+pub fn compute_space_transition(
+    current: Option<&SpaceStatusRecord>,
+    tenant_did: &str,
+    subject: &ModSubject,
+    event: &Value,
+    created_by: &str,
+    now_iso: &str,
 ) -> Result<SpaceWritePlan, ModError> {
-    Err(ModError::NotImplemented("space_sm::apply_space_event"))
+    let parts = subject_parts(subject)?;
+    parse_iso(now_iso)?;
+    if let Some(cur) = current {
+        if cur.tenant_did != tenant_did || cur.subject_key != parts.subject_key {
+            return Err(ModError::Internal(
+                "current status does not belong to this subject".to_owned(),
+            ));
+        }
+    }
+    let event_type = event
+        .get("$type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ModError::InvalidRequest("unsupported event $type".to_owned()))?;
+    let comment = str_field(event, "comment");
+
+    let mut status = current
+        .cloned()
+        .unwrap_or_else(|| fresh_status(tenant_did, &parts, now_iso));
+    if parts.record_cid.is_some() {
+        status.record_cid.clone_from(&parts.record_cid);
+    }
+    status.updated_at = now_iso.to_owned();
+
+    let mut meta = Map::new();
+    let mut report: Option<SpaceReportPlan> = None;
+    let mut outbox_items: Vec<OutboxItem> = Vec::new();
+    let mut ban_op: Option<SpaceBanOp> = None;
+
+    match event_type {
+        EVT_REPORT => {
+            let reason_type = str_field(event, "reportType")
+                .ok_or_else(|| ModError::InvalidRequest("reportType is required".to_owned()))?;
+            status.report_count = status.report_count.saturating_add(1);
+            status.last_reported_at = Some(now_iso.to_owned());
+            if is_appeal_reason(&reason_type) {
+                status.appealed = true;
+                status.review_state = REVIEW_ESCALATED.to_owned();
+            } else if status.review_state != REVIEW_ESCALATED {
+                status.review_state = REVIEW_OPEN.to_owned();
+            }
+            meta.insert("reportType".to_owned(), Value::String(reason_type.clone()));
+            report = Some(SpaceReportPlan {
+                reporter_did: created_by.to_owned(),
+                reason_type,
+                reason: comment.clone(),
+                snapshot_json: None,
+                created_at: now_iso.to_owned(),
+            });
+        }
+        EVT_ESCALATE => {
+            status.review_state = REVIEW_ESCALATED.to_owned();
+            mark_reviewed(&mut status, created_by, now_iso);
+        }
+        EVT_ACKNOWLEDGE => {
+            status.review_state = REVIEW_CLOSED.to_owned();
+            mark_reviewed(&mut status, created_by, now_iso);
+        }
+        EVT_COMMENT => {
+            if comment.is_none() {
+                return Err(ModError::InvalidRequest(
+                    "comment is required for modEventComment".to_owned(),
+                ));
+            }
+        }
+        EVT_TAG => {
+            let add = string_list(event, "add")?;
+            let remove = string_list(event, "remove")?;
+            if add.is_empty() && remove.is_empty() {
+                return Err(ModError::InvalidRequest(
+                    "modEventTag requires add or remove".to_owned(),
+                ));
+            }
+            status.tags.retain(|t| !remove.contains(t));
+            for tag in &add {
+                if !status.tags.contains(tag) {
+                    status.tags.push(tag.clone());
+                }
+            }
+            meta.insert("add".to_owned(), json!(add));
+            meta.insert("remove".to_owned(), json!(remove));
+        }
+        EVT_MUTE => {
+            let hours = duration_hours(event, true)?.unwrap_or(0);
+            status.mute_until = Some(iso_plus_hours(now_iso, hours)?);
+            meta.insert("durationInHours".to_owned(), json!(hours));
+        }
+        EVT_UNMUTE => {
+            status.mute_until = None;
+        }
+        EVT_RESOLVE_APPEAL => {
+            status.appealed = false;
+            mark_reviewed(&mut status, created_by, now_iso);
+        }
+        EVT_TAKEDOWN => {
+            let hours = duration_hours(event, false)?;
+            status.takendown = true;
+            status.review_state = REVIEW_CLOSED.to_owned();
+            status.suspend_until = match hours {
+                Some(h) => Some(iso_plus_hours(now_iso, h)?),
+                None => None,
+            };
+            mark_reviewed(&mut status, created_by, now_iso);
+            if let Some(h) = hours {
+                meta.insert("durationInHours".to_owned(), json!(h));
+            }
+            outbox_items.push(label_outbox_item(
+                tenant_did,
+                &parts,
+                TAKEDOWN_LABEL_VAL,
+                OUTBOX_OP_CREATE,
+                now_iso,
+            ));
+            if let Some(member_did) = &parts.member_did {
+                ban_op = Some(SpaceBanOp::Ban {
+                    tenant_did: tenant_did.to_owned(),
+                    space_uri: parts.space_uri.clone(),
+                    member_did: member_did.clone(),
+                    banned_by: created_by.to_owned(),
+                    reason: comment.clone(),
+                    expires_at: status.suspend_until.clone(),
+                    created_at: now_iso.to_owned(),
+                });
+            }
+        }
+        EVT_REVERSE_TAKEDOWN => {
+            status.takendown = false;
+            status.suspend_until = None;
+            status.review_state = REVIEW_CLOSED.to_owned();
+            mark_reviewed(&mut status, created_by, now_iso);
+            outbox_items.push(label_outbox_item(
+                tenant_did,
+                &parts,
+                TAKEDOWN_LABEL_VAL,
+                OUTBOX_OP_DELETE,
+                now_iso,
+            ));
+            if let Some(member_did) = &parts.member_did {
+                ban_op = Some(SpaceBanOp::Unban {
+                    tenant_did: tenant_did.to_owned(),
+                    space_uri: parts.space_uri.clone(),
+                    member_did: member_did.clone(),
+                });
+            }
+        }
+        EVT_LABEL => {
+            let create = string_list(event, "createLabelVals")?;
+            let negate = string_list(event, "negateLabelVals")?;
+            if create.is_empty() && negate.is_empty() {
+                return Err(ModError::InvalidRequest(
+                    "modEventLabel requires createLabelVals or negateLabelVals".to_owned(),
+                ));
+            }
+            if create.iter().any(|v| negate.contains(v)) {
+                return Err(ModError::InvalidRequest(
+                    "a label value cannot be both created and negated".to_owned(),
+                ));
+            }
+            status.review_state = REVIEW_CLOSED.to_owned();
+            mark_reviewed(&mut status, created_by, now_iso);
+            for val in &create {
+                outbox_items.push(label_outbox_item(
+                    tenant_did,
+                    &parts,
+                    val,
+                    OUTBOX_OP_CREATE,
+                    now_iso,
+                ));
+            }
+            for val in &negate {
+                outbox_items.push(label_outbox_item(
+                    tenant_did,
+                    &parts,
+                    val,
+                    OUTBOX_OP_DELETE,
+                    now_iso,
+                ));
+            }
+            meta.insert("createLabelVals".to_owned(), json!(create));
+            meta.insert("negateLabelVals".to_owned(), json!(negate));
+        }
+        _ => {
+            return Err(ModError::InvalidRequest(
+                "unsupported event $type for space subject".to_owned(),
+            ))
+        }
+    }
+
+    let event_plan = SpaceEventPlan {
+        tenant_did: tenant_did.to_owned(),
+        space_did: parts.space_did.clone(),
+        space_type: parts.space_type.clone(),
+        space_uri: parts.space_uri.clone(),
+        subject_key: parts.subject_key.clone(),
+        subject_type: parts.subject_type.to_owned(),
+        author_did: parts.author_did.clone(),
+        record_cid: parts.record_cid.clone(),
+        action: event_type.to_owned(),
+        created_by: created_by.to_owned(),
+        comment,
+        meta: Value::Object(meta),
+        created_at: now_iso.to_owned(),
+    };
+
+    Ok(SpaceWritePlan {
+        event: Some(to_value(&event_plan)?),
+        next_status: Some(to_value(&status)?),
+        report: report.as_ref().map(to_value).transpose()?,
+        outbox_items,
+        ban_op: ban_op.as_ref().map(to_value).transpose()?,
+    })
+}
+
+pub fn attach_report_snapshot(plan: &mut SpaceWritePlan, snapshot: Value) -> Result<(), ModError> {
+    let Some(report) = plan.report.as_mut() else {
+        return Err(ModError::Internal(
+            "plan has no report to attach a snapshot to".to_owned(),
+        ));
+    };
+    let obj = report
+        .as_object_mut()
+        .ok_or_else(|| ModError::Internal("report plan is not an object".to_owned()))?;
+    obj.insert("snapshot_json".to_owned(), snapshot);
+    Ok(())
+}
+
+/// Sort key equivalent to SQL `ORDER BY primary DESC NULLS LAST, id DESC`,
+/// expressed as an ascending `Ord`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescNullsLastKey {
+    pub primary: Option<String>,
+    pub id: i64,
+}
+
+impl Ord for DescNullsLastKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let primary = match (&self.primary, &other.primary) {
+            (Some(a), Some(b)) => b.as_bytes().cmp(a.as_bytes()),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        };
+        primary.then_with(|| other.id.cmp(&self.id))
+    }
+}
+
+impl PartialOrd for DescNullsLastKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Stateless 2-way keyset merge. Both inputs must already be sorted ascending
+/// by `key` and hold at most `limit + 1` rows past the same cursor. Returns the
+/// first `limit` merged rows and whether more rows exist.
+pub fn merge_sorted_pages<T, K, F>(
+    public_items: Vec<T>,
+    space_items: Vec<T>,
+    limit: usize,
+    key: F,
+) -> (Vec<T>, bool)
+where
+    K: Ord,
+    F: Fn(&T) -> K,
+{
+    let total = public_items.len().saturating_add(space_items.len());
+    let mut out: Vec<T> = Vec::with_capacity(limit.min(total));
+    let mut left = public_items.into_iter().peekable();
+    let mut right = space_items.into_iter().peekable();
+    while out.len() < limit {
+        let take_left = match (left.peek(), right.peek()) {
+            (Some(a), Some(b)) => key(a) <= key(b),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        let next = if take_left { left.next() } else { right.next() };
+        match next {
+            Some(item) => out.push(item),
+            None => break,
+        }
+    }
+    let has_more = left.peek().is_some() || right.peek().is_some();
+    (out, has_more)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subject::{Did, Nsid, RecordKey, SpaceRef};
+
+    const NOW: &str = "2026-12-18T12:00:00.000Z";
+    const TENANT: &str = "did:plc:labelerlabelerlabeler00";
+
+    fn space() -> SpaceRef {
+        SpaceRef {
+            space_did: "did:plc:d2mkddsbmnrgr3domzg5qexf".to_owned(),
+            space_type: "app.bsky.feed.post".to_owned(),
+            skey: "skey1".to_owned(),
+        }
+    }
+
+    fn record() -> ModSubject {
+        ModSubject::SpaceRecord {
+            space: space(),
+            author: Did::parse("did:plc:ewvi7nxzyoun6zhxrhs64oiz").expect("did"),
+            collection: Nsid::parse("app.bsky.feed.post").expect("nsid"),
+            rkey: RecordKey::parse("3k2yihcrp6f2c").expect("rkey"),
+            cid: Some("bafyreiabc".to_owned()),
+        }
+    }
+
+    fn member() -> ModSubject {
+        ModSubject::SpaceMember {
+            space: space(),
+            member: Did::parse("did:plc:ewvi7nxzyoun6zhxrhs64oiz").expect("did"),
+        }
+    }
+
+    fn status_of(plan: &SpaceWritePlan) -> SpaceStatusRecord {
+        decode_plan_part(plan.next_status.as_ref().expect("status")).expect("decode")
+    }
+
+    #[test]
+    fn rkey_is_deterministic_and_tid_shaped() {
+        let a = deterministic_label_rkey("at:space/x/y/z", "k", "!takedown");
+        let b = deterministic_label_rkey("at:space/x/y/z", "k", "!takedown");
+        let c = deterministic_label_rkey("at:space/x/y/z", "k", "spam");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), 13);
+        let first = a.chars().next().expect("first");
+        assert!("234567abcdefghij".contains(first));
+        assert!(a
+            .chars()
+            .all(|ch| "234567abcdefghijklmnopqrstuvwxyz".contains(ch)));
+        RecordKey::parse(a).expect("valid rkey");
+    }
+
+    #[test]
+    fn report_then_appeal() {
+        let p = compute_space_transition(
+            None,
+            TENANT,
+            &record(),
+            &json!({"$type": EVT_REPORT, "reportType": "com.atproto.moderation.defs#reasonSpam", "comment": "c"}),
+            "did:plc:reporter",
+            NOW,
+        )
+        .expect("plan");
+        let s = status_of(&p);
+        assert_eq!(s.review_state, REVIEW_OPEN);
+        assert_eq!(s.report_count, 1);
+        assert!(p.report.is_some());
+        assert!(p.outbox_items.is_empty());
+
+        let p2 = compute_space_transition(
+            Some(&s),
+            TENANT,
+            &record(),
+            &json!({"$type": EVT_REPORT, "reportType": "com.atproto.moderation.defs#reasonAppeal"}),
+            "did:plc:author",
+            NOW,
+        )
+        .expect("plan");
+        let s2 = status_of(&p2);
+        assert!(s2.appealed);
+        assert_eq!(s2.review_state, REVIEW_ESCALATED);
+        assert_eq!(s2.report_count, 2);
+
+        let p3 = compute_space_transition(
+            Some(&s2),
+            TENANT,
+            &record(),
+            &json!({"$type": EVT_RESOLVE_APPEAL}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("plan");
+        assert!(!status_of(&p3).appealed);
+    }
+
+    #[test]
+    fn takedown_member_bans_and_enqueues() {
+        let p = compute_space_transition(
+            None,
+            TENANT,
+            &member(),
+            &json!({"$type": EVT_TAKEDOWN, "durationInHours": 24}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("plan");
+        let s = status_of(&p);
+        assert!(s.takendown);
+        assert_eq!(s.suspend_until.as_deref(), Some("2026-12-19T12:00:00.000Z"));
+        assert_eq!(p.outbox_items.len(), 1);
+        assert_eq!(p.outbox_items[0].val, TAKEDOWN_LABEL_VAL);
+        assert_eq!(p.outbox_items[0].op, OUTBOX_OP_CREATE);
+        let ban: SpaceBanOp = decode_plan_part(p.ban_op.as_ref().expect("ban")).expect("ban");
+        assert!(matches!(ban, SpaceBanOp::Ban { .. }));
+
+        let r = compute_space_transition(
+            Some(&s),
+            TENANT,
+            &member(),
+            &json!({"$type": EVT_REVERSE_TAKEDOWN}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("plan");
+        assert!(!status_of(&r).takendown);
+        assert_eq!(r.outbox_items[0].op, OUTBOX_OP_DELETE);
+        assert_eq!(r.outbox_items[0].rkey, p.outbox_items[0].rkey);
+        let unban: SpaceBanOp = decode_plan_part(r.ban_op.as_ref().expect("ban")).expect("ban");
+        assert!(matches!(unban, SpaceBanOp::Unban { .. }));
+    }
+
+    #[test]
+    fn label_tag_mute_events() {
+        let p = compute_space_transition(
+            None,
+            TENANT,
+            &record(),
+            &json!({"$type": EVT_LABEL, "createLabelVals": ["spam"], "negateLabelVals": ["nsfw"]}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("plan");
+        assert_eq!(p.outbox_items.len(), 2);
+        assert!(compute_space_transition(
+            None,
+            TENANT,
+            &record(),
+            &json!({"$type": EVT_LABEL, "createLabelVals": ["x"], "negateLabelVals": ["x"]}),
+            "did:plc:mod",
+            NOW,
+        )
+        .is_err());
+
+        let t = compute_space_transition(
+            None,
+            TENANT,
+            &record(),
+            &json!({"$type": EVT_TAG, "add": ["a", "b"], "remove": []}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("plan");
+        let ts = status_of(&t);
+        assert_eq!(ts.tags, vec!["a".to_owned(), "b".to_owned()]);
+        let t2 = compute_space_transition(
+            Some(&ts),
+            TENANT,
+            &record(),
+            &json!({"$type": EVT_TAG, "remove": ["a"]}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("plan");
+        assert_eq!(status_of(&t2).tags, vec!["b".to_owned()]);
+
+        let m = compute_space_transition(
+            None,
+            TENANT,
+            &record(),
+            &json!({"$type": EVT_MUTE, "durationInHours": 2}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("plan");
+        let ms = status_of(&m);
+        assert_eq!(ms.mute_until.as_deref(), Some("2026-12-18T14:00:00.000Z"));
+        let u = compute_space_transition(
+            Some(&ms),
+            TENANT,
+            &record(),
+            &json!({"$type": EVT_UNMUTE}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("plan");
+        assert!(status_of(&u).mute_until.is_none());
+
+        for ty in [EVT_ESCALATE, EVT_ACKNOWLEDGE] {
+            compute_space_transition(None, TENANT, &record(), &json!({"$type": ty}), "m", NOW)
+                .expect("plan");
+        }
+        assert!(compute_space_transition(
+            None,
+            TENANT,
+            &record(),
+            &json!({"$type": EVT_COMMENT}),
+            "m",
+            NOW
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_public_subjects_and_unknown_events() {
+        let acct = ModSubject::Account(Did::parse("did:plc:ewvi7nxzyoun6zhxrhs64oiz").expect("d"));
+        assert!(compute_space_transition(
+            None,
+            TENANT,
+            &acct,
+            &json!({"$type": EVT_ESCALATE}),
+            "m",
+            NOW
+        )
+        .is_err());
+        assert!(compute_space_transition(
+            None,
+            TENANT,
+            &record(),
+            &json!({"$type": "tools.ozone.moderation.defs#modEventEmail"}),
+            "m",
+            NOW
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn merge_matches_full_sort_across_zero_and_nulls() {
+        let key = |r: &(Option<&'static str>, i64)| DescNullsLastKey {
+            primary: r.0.map(ToOwned::to_owned),
+            id: r.1,
+        };
+        let mut public = vec![(Some("b"), 5), (Some("a"), 3), (None, 9), (None, 1)];
+        let mut space = vec![(Some("b"), -1), (Some("c"), -4), (None, -2)];
+        public.sort_by_key(key);
+        space.sort_by_key(key);
+        let mut all: Vec<_> = public.iter().chain(space.iter()).copied().collect();
+        all.sort_by_key(key);
+        let (page, more) = merge_sorted_pages(public.clone(), space.clone(), 4, key);
+        assert_eq!(page, all[..4].to_vec());
+        assert!(more);
+        let (page, more) = merge_sorted_pages(public, space, 10, key);
+        assert_eq!(page, all);
+        assert!(!more);
+    }
 }
