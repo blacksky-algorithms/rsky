@@ -132,6 +132,12 @@ impl OzoneHost {
         caller: &VerifiedCaller,
         mut cmd: rsky_moderation_core::command::EmitEventCmd,
     ) -> Result<serde_json::Value, ModError> {
+        // Hardcoded non-overridable guard: LegacyBasicAdmin can NEVER touch spaces.
+        if matches!(caller, VerifiedCaller::LegacyBasicAdmin) && cmd.touches_spaces() {
+            return Err(ModError::Forbidden(
+                "basic admin cannot access spaces".to_owned(),
+            ));
+        }
         // Bind created_by to the authenticated actor for non-LegacyBasicAdmin callers.
         match caller {
             VerifiedCaller::ServiceAuth { did, .. } => {
@@ -142,12 +148,25 @@ impl OzoneHost {
             }
             VerifiedCaller::LegacyBasicAdmin | VerifiedCaller::Public => {}
         }
-        if cmd.touches_spaces() {
-            self.execute(caller, cmd, space_handlers::do_space_emit_event)
-                .await
+        let event_type = cmd
+            .event
+            .get("$type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let decision = self
+            .authorizer
+            .authorize_emit_event_detail(caller, &self.tenant, event_type, cmd.target_subject())
+            .await?;
+        let grant = match decision {
+            AuthzDecision::Allow(g) => g,
+            AuthzDecision::Deny(reason) => return Err(ModError::Forbidden(reason.message())),
+        };
+        let touches_spaces = cmd.touches_spaces();
+        let authorized = mint_authorized(cmd, grant);
+        if touches_spaces {
+            space_handlers::do_space_emit_event(self, authorized).await
         } else {
-            self.execute(caller, cmd, public_handlers::do_emit_event)
-                .await
+            public_handlers::do_emit_event(self, authorized).await
         }
     }
 

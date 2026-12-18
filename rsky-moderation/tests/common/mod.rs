@@ -230,11 +230,15 @@ pub struct OracleContainerHarness {
     pub pg_url: String,
 }
 
+static HARNESS_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
 impl OracleContainerHarness {
     pub fn start(upstream_port: u16) -> Self {
+        let seq = HARNESS_COUNTER.fetch_add(1, Ordering::SeqCst);
         let suffix = format!(
-            "{}-{}",
+            "{}-{}-{}",
             std::process::id(),
+            seq,
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
@@ -243,8 +247,8 @@ impl OracleContainerHarness {
         let network = format!("rsky-mod-ora-net-{suffix}");
         let pg_container = format!("rsky-mod-ora-pg-{suffix}");
         let ozone_container = format!("rsky-mod-ora-oz-{suffix}");
-        let pg_port = 16000 + (std::process::id() % 1000) as u16;
-        let oz_port = 17000 + (std::process::id() % 1000) as u16;
+        let pg_port = 16000 + ((std::process::id() as usize + seq * 17) % 1000) as u16;
+        let oz_port = 17000 + ((std::process::id() as usize + seq * 17) % 1000) as u16;
 
         let status = Command::new("docker")
             .args(["network", "create", &network])

@@ -34,7 +34,7 @@ impl SigningKeyResolver for DummyResolver {
 
 fn test_state() -> AppState {
     let tenant = TenantConfig {
-        labeler_did: Did::parse("did:plc:d2mkddsbmnrgr3domzg5qexf").expect("did"),
+        labeler_did: Did::parse("did:plc:synthlabeler000000000001").expect("did"),
         public_url: "https://mod.example.test".to_owned(),
         appview_url: None,
         appview_did: None,

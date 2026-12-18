@@ -40,9 +40,51 @@ pub(crate) async fn do_create_report(
             "reasonType is required".to_owned(),
         ));
     }
-    let _reported_by = reporter_did(&grant, host);
-    let _created_at = host.clock().now_iso_ms();
-    Err(store_pending(host, "do_create_report"))
+    let reported_by = reporter_did(&grant, host);
+    let created_at = host.clock().now_iso_ms();
+    match host.storage() {
+        ModerationStorage::InMemoryStub => {
+            let _ = (reported_by, created_at);
+            Err(store_pending(host, "do_create_report"))
+        }
+        #[cfg(feature = "postgres")]
+        ModerationStorage::Postgres { ozone, .. } => {
+            let mut event = json!({
+                "$type": "tools.ozone.moderation.defs#modEventReport",
+                "reportType": cmd.reason_type,
+            });
+            if let Some(reason) = &cmd.reason {
+                if let Some(obj) = event.as_object_mut() {
+                    obj.insert("comment".to_owned(), Value::String(reason.clone()));
+                }
+            }
+            let (subject_did, record_path, subject_uri, subject_cid, subject_type) =
+                split_public_subject(&cmd.subject)?;
+            let commit = commit_public_event(
+                ozone,
+                PublicEventInput {
+                    event: &event,
+                    subject_type: &subject_type,
+                    subject_did: &subject_did,
+                    record_path: &record_path,
+                    subject_uri: subject_uri.as_deref(),
+                    subject_cid: subject_cid.as_deref(),
+                    subject_blob_cids: &[],
+                    created_by: &reported_by,
+                    now_iso: &created_at,
+                },
+            )
+            .await?;
+            Ok(CreateReportOutput {
+                id: i64::from(commit.event.id),
+                reason_type: cmd.reason_type,
+                reason: cmd.reason,
+                subject: cmd.raw_subject,
+                reported_by,
+                created_at: commit.event.created_at,
+            })
+        }
+    }
 }
 
 fn label_vals(event: &Value, key: &str) -> Vec<String> {
@@ -90,7 +132,34 @@ pub(crate) async fn do_emit_event(
     let (cmd, grant) = authorized.into_parts();
     event_type(&cmd.event)?;
     enforce_label_allowlist(&cmd.event, &grant)?;
-    Err(store_pending(host, "do_emit_event"))
+    let now_iso = host.clock().now_iso_ms();
+    match host.storage() {
+        ModerationStorage::InMemoryStub => {
+            let _ = now_iso;
+            Err(store_pending(host, "do_emit_event"))
+        }
+        #[cfg(feature = "postgres")]
+        ModerationStorage::Postgres { ozone, .. } => {
+            let (subject_did, record_path, subject_uri, subject_cid, subject_type) =
+                split_public_subject(&cmd.subject)?;
+            let commit = commit_public_event(
+                ozone,
+                PublicEventInput {
+                    event: &cmd.event,
+                    subject_type: &subject_type,
+                    subject_did: &subject_did,
+                    record_path: &record_path,
+                    subject_uri: subject_uri.as_deref(),
+                    subject_cid: subject_cid.as_deref(),
+                    subject_blob_cids: &cmd.subject_blob_cids,
+                    created_by: cmd.created_by.as_str(),
+                    now_iso: &now_iso,
+                },
+            )
+            .await?;
+            Ok(format_event_view(&commit.event))
+        }
+    }
 }
 
 pub(crate) fn bounded_limit(params: &Value, default: i64, max: i64) -> Result<i64, ModError> {
@@ -124,8 +193,29 @@ pub(crate) async fn do_query_statuses(
     cmd: QueryStatusesCmd,
 ) -> Result<Value, ModError> {
     require_public_read(&scope)?;
-    bounded_limit(&cmd.params, 50, 100)?;
-    Err(store_pending(host, "do_query_statuses"))
+    let limit = bounded_limit(&cmd.params, 50, 100)?;
+    match host.storage() {
+        ModerationStorage::InMemoryStub => {
+            let _ = limit;
+            Err(store_pending(host, "do_query_statuses"))
+        }
+        #[cfg(feature = "postgres")]
+        ModerationStorage::Postgres { ozone, .. } => {
+            let filter =
+                parse_query_statuses_filter(&cmd.params, limit, host.clock().now_iso_ms())?;
+            let (items, next_cursor) = ozone.query_statuses(&filter).await?;
+            let statuses: Vec<Value> = items
+                .iter()
+                .map(|item| format_status_view(&item.status))
+                .collect();
+            let mut out = Map::new();
+            if let Some(c) = next_cursor {
+                out.insert("cursor".to_owned(), Value::String(c));
+            }
+            out.insert("subjectStatuses".to_owned(), Value::Array(statuses));
+            Ok(Value::Object(out))
+        }
+    }
 }
 
 pub(crate) async fn do_query_events(
@@ -134,24 +224,89 @@ pub(crate) async fn do_query_events(
     cmd: QueryEventsCmd,
 ) -> Result<Value, ModError> {
     require_public_read(&scope)?;
-    bounded_limit(&cmd.params, 50, 100)?;
-    Err(store_pending(host, "do_query_events"))
+    let limit = bounded_limit(&cmd.params, 50, 100)?;
+    match host.storage() {
+        ModerationStorage::InMemoryStub => {
+            let _ = limit;
+            Err(store_pending(host, "do_query_events"))
+        }
+        #[cfg(feature = "postgres")]
+        ModerationStorage::Postgres { ozone, .. } => {
+            let filter = parse_query_events_filter(&cmd.params, limit)?;
+            let (items, next_cursor) = ozone.query_events(&filter).await?;
+            let events: Vec<Value> = items.iter().map(format_event_view).collect();
+            let mut out = Map::new();
+            if let Some(c) = next_cursor {
+                out.insert("cursor".to_owned(), Value::String(c));
+            }
+            out.insert("events".to_owned(), Value::Array(events));
+            Ok(Value::Object(out))
+        }
+    }
 }
 
 pub(crate) async fn do_get_event(
     host: &OzoneHost,
     authorized: Authorized<GetEventCmd>,
 ) -> Result<Value, ModError> {
-    let (_cmd, _grant) = authorized.into_parts();
-    Err(store_pending(host, "do_get_event"))
+    let (cmd, _grant) = authorized.into_parts();
+    match host.storage() {
+        ModerationStorage::InMemoryStub => {
+            let _ = cmd;
+            Err(store_pending(host, "do_get_event"))
+        }
+        #[cfg(feature = "postgres")]
+        ModerationStorage::Postgres { ozone, .. } => {
+            let id = i32::try_from(cmd.id)
+                .map_err(|_| ModError::InvalidRequest("invalid event id".to_owned()))?;
+            let row = ozone
+                .get_event(id)
+                .await?
+                .ok_or_else(|| ModError::NotFound {
+                    code: "NotFound",
+                    msg: format!("moderation event {id} not found"),
+                })?;
+            Ok(format_event_view(&row))
+        }
+    }
 }
 
 pub(crate) async fn do_get_repo(
     host: &OzoneHost,
     authorized: Authorized<GetRepoCmd>,
 ) -> Result<Value, ModError> {
-    let (_cmd, _grant) = authorized.into_parts();
-    Err(store_pending(host, "do_get_repo"))
+    let (cmd, _grant) = authorized.into_parts();
+    match host.storage() {
+        ModerationStorage::InMemoryStub => {
+            let _ = cmd;
+            Err(store_pending(host, "do_get_repo"))
+        }
+        #[cfg(feature = "postgres")]
+        ModerationStorage::Postgres { ozone, .. } => {
+            let status = ozone.get_repo_status(cmd.did.as_str()).await?;
+            let mut obj = Map::new();
+            obj.insert("did".to_owned(), Value::String(cmd.did.to_string()));
+            obj.insert(
+                "handle".to_owned(),
+                Value::String("handle.invalid".to_owned()),
+            );
+            obj.insert("relatedRecords".to_owned(), Value::Array(Vec::new()));
+            obj.insert(
+                "indexedAt".to_owned(),
+                Value::String(
+                    status
+                        .as_ref()
+                        .map_or_else(|| host.clock().now_iso_ms(), |s| s.created_at.clone()),
+                ),
+            );
+            let mut mod_obj = Map::new();
+            if let Some(st) = status.as_ref() {
+                mod_obj.insert("subjectStatus".to_owned(), format_status_view(st));
+            }
+            obj.insert("moderation".to_owned(), Value::Object(mod_obj));
+            Ok(Value::Object(obj))
+        }
+    }
 }
 
 fn check_batch_len(len: usize, name: &str) -> Result<(), ModError> {
@@ -169,15 +324,71 @@ pub(crate) async fn do_get_repos(
 ) -> Result<Value, ModError> {
     let (cmd, _grant) = authorized.into_parts();
     check_batch_len(cmd.dids.len(), "dids")?;
-    Err(store_pending(host, "do_get_repos"))
+    match host.storage() {
+        ModerationStorage::InMemoryStub => Err(store_pending(host, "do_get_repos")),
+        #[cfg(feature = "postgres")]
+        ModerationStorage::Postgres { ozone, .. } => {
+            let did_strs: Vec<String> = cmd.dids.iter().map(ToString::to_string).collect();
+            let statuses = ozone.search_repos(&did_strs).await?;
+            let by_did: std::collections::HashMap<&str, _> =
+                statuses.iter().map(|s| (s.did.as_str(), s)).collect();
+            let repos: Vec<Value> = did_strs
+                .iter()
+                .map(|did| {
+                    let mut mod_obj = Map::new();
+                    if let Some(st) = by_did.get(did.as_str()) {
+                        mod_obj.insert("subjectStatus".to_owned(), format_status_view(st));
+                    }
+                    json!({
+                        "$type": "tools.ozone.moderation.defs#repoViewDetail",
+                        "did": did,
+                        "handle": "handle.invalid",
+                        "relatedRecords": [],
+                        "indexedAt": by_did.get(did.as_str()).map_or_else(|| host.clock().now_iso_ms(), |s| s.created_at.clone()),
+                        "moderation": Value::Object(mod_obj),
+                    })
+                })
+                .collect();
+            Ok(json!({ "repos": repos }))
+        }
+    }
 }
 
 pub(crate) async fn do_get_record(
     host: &OzoneHost,
     authorized: Authorized<GetRecordCmd>,
 ) -> Result<Value, ModError> {
-    let (_cmd, _grant) = authorized.into_parts();
-    Err(store_pending(host, "do_get_record"))
+    let (cmd, _grant) = authorized.into_parts();
+    match host.storage() {
+        ModerationStorage::InMemoryStub => {
+            let _ = cmd;
+            Err(store_pending(host, "do_get_record"))
+        }
+        #[cfg(feature = "postgres")]
+        ModerationStorage::Postgres { ozone, .. } => {
+            let (did, record_path, uri, cid, _) = split_public_subject(&cmd.subject)?;
+            let status = ozone.get_subject_status(&did, &record_path, "").await?;
+            let mut mod_obj = Map::new();
+            if let Some(st) = status.as_ref() {
+                mod_obj.insert("subjectStatus".to_owned(), format_status_view(st));
+            }
+            Ok(json!({
+                "uri": uri.unwrap_or_default(),
+                "cid": cid.or_else(|| status.as_ref().and_then(|s| s.record_cid.clone())).unwrap_or_default(),
+                "value": {},
+                "blobCids": [],
+                "indexedAt": status.as_ref().map_or_else(|| host.clock().now_iso_ms(), |s| s.created_at.clone()),
+                "moderation": Value::Object(mod_obj),
+                "repo": {
+                    "did": did,
+                    "handle": "handle.invalid",
+                    "relatedRecords": [],
+                    "indexedAt": host.clock().now_iso_ms(),
+                    "moderation": {},
+                }
+            }))
+        }
+    }
 }
 
 pub(crate) async fn do_get_records(
@@ -186,7 +397,38 @@ pub(crate) async fn do_get_records(
 ) -> Result<Value, ModError> {
     let (cmd, _grant) = authorized.into_parts();
     check_batch_len(cmd.subjects.len(), "uris")?;
-    Err(store_pending(host, "do_get_records"))
+    match host.storage() {
+        ModerationStorage::InMemoryStub => Err(store_pending(host, "do_get_records")),
+        #[cfg(feature = "postgres")]
+        ModerationStorage::Postgres { ozone, .. } => {
+            let mut records = Vec::with_capacity(cmd.subjects.len());
+            for subject in &cmd.subjects {
+                let (did, record_path, uri, cid, _) = split_public_subject(subject)?;
+                let status = ozone.get_subject_status(&did, &record_path, "").await?;
+                let mut mod_obj = Map::new();
+                if let Some(st) = status.as_ref() {
+                    mod_obj.insert("subjectStatus".to_owned(), format_status_view(st));
+                }
+                records.push(json!({
+                    "$type": "tools.ozone.moderation.defs#recordViewDetail",
+                    "uri": uri.unwrap_or_default(),
+                    "cid": cid.or_else(|| status.as_ref().and_then(|s| s.record_cid.clone())).unwrap_or_default(),
+                    "value": {},
+                    "blobCids": [],
+                    "indexedAt": status.as_ref().map_or_else(|| host.clock().now_iso_ms(), |s| s.created_at.clone()),
+                    "moderation": Value::Object(mod_obj),
+                    "repo": {
+                        "did": did,
+                        "handle": "handle.invalid",
+                        "relatedRecords": [],
+                        "indexedAt": host.clock().now_iso_ms(),
+                        "moderation": {},
+                    }
+                }));
+            }
+            Ok(json!({ "records": records }))
+        }
+    }
 }
 
 fn url_obj(url: Option<&str>) -> Value {
@@ -232,9 +474,9 @@ mod http_facing {
     use rsky_identity::safe_fetch::{FetchError, SafeClient};
     use rsky_moderation_core::ModError;
     use rsky_oauth::service_jwt::{create_service_jwt, ServiceJwtError, ServiceJwtPayload};
-    use serde_json::Value;
     #[cfg(feature = "postgres")]
-    use serde_json::{json, Map};
+    use serde_json::Map;
+    use serde_json::Value;
 
     pub const QUERY_LABELS_DEFAULT_LIMIT: i64 = 50;
     pub const QUERY_LABELS_MAX_LIMIT: i64 = 250;
@@ -288,31 +530,6 @@ mod http_facing {
         }
     }
 
-    #[cfg(feature = "postgres")]
-    pub fn label_view(label: &crate::sequencer::SequencedLabel) -> Value {
-        use base64::Engine;
-        let mut obj = Map::new();
-        obj.insert("ver".to_owned(), json!(label.ver));
-        obj.insert("src".to_owned(), json!(label.src));
-        obj.insert("uri".to_owned(), json!(label.uri));
-        if let Some(cid) = &label.cid {
-            obj.insert("cid".to_owned(), json!(cid));
-        }
-        obj.insert("val".to_owned(), json!(label.val));
-        if let Some(neg) = label.neg {
-            obj.insert("neg".to_owned(), json!(neg));
-        }
-        obj.insert("cts".to_owned(), json!(label.cts));
-        if let Some(exp) = &label.exp {
-            obj.insert("exp".to_owned(), json!(exp));
-        }
-        if let Some(sig) = &label.sig {
-            let b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(sig);
-            obj.insert("sig".to_owned(), json!({ "$bytes": b64 }));
-        }
-        Value::Object(obj)
-    }
-
     pub async fn do_query_labels(
         host: &OzoneHost,
         params: QueryLabelsParams,
@@ -324,9 +541,18 @@ mod http_facing {
             ))),
             #[cfg(feature = "postgres")]
             ModerationStorage::Postgres { ozone, .. } => {
-                let labels = pg_query_labels(ozone._pool(), &params).await?;
-                let cursor = labels.last().map(|l| l.seq.to_string());
-                let views: Vec<Value> = labels.iter().map(label_view).collect();
+                let (rows, cursor) = ozone
+                    .query_labels(
+                        &params.uri_patterns,
+                        &params.sources,
+                        params.limit,
+                        params.cursor,
+                    )
+                    .await?;
+                let mut views = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    views.push(row.to_wire().to_json()?);
+                }
                 let mut body = Map::new();
                 if let Some(c) = cursor {
                     body.insert("cursor".to_owned(), Value::String(c));
@@ -335,39 +561,6 @@ mod http_facing {
                 Ok(Value::Object(body))
             }
         }
-    }
-
-    #[cfg(feature = "postgres")]
-    async fn pg_query_labels(
-        pool: &deadpool_postgres::Pool,
-        params: &QueryLabelsParams,
-    ) -> Result<Vec<crate::sequencer::SequencedLabel>, ModError> {
-        const SQL: &str = r#"
-SELECT id::bigint AS id, src, uri, cid, val, neg, cts, exp, sig
-FROM public.label
-WHERE uri = ANY($1::text[])
-  AND (cardinality($2::text[]) = 0 OR src = ANY($2::text[]))
-  AND ($3::bigint IS NULL OR id > $3::bigint)
-ORDER BY id ASC
-LIMIT $4::bigint
-"#;
-        let client = pool
-            .get()
-            .await
-            .map_err(|e| ModError::Unavailable(format!("postgres pool error: {e}")))?;
-        let rows = client
-            .query(
-                SQL,
-                &[
-                    &params.uri_patterns,
-                    &params.sources,
-                    &params.cursor,
-                    &params.limit,
-                ],
-            )
-            .await
-            .map_err(|e| ModError::Internal(format!("queryLabels failed: {e}")))?;
-        rows.iter().map(crate::sequencer::label_from_row).collect()
     }
 
     pub const APPVIEW_PROXY_LXMS: &[&str] =
@@ -535,24 +728,616 @@ mod tests {
 
     #[test]
     fn label_view_omits_absent_fields_and_encodes_sig() {
-        let label = crate::sequencer::SequencedLabel {
-            seq: 1,
-            ver: 1,
+        let label = crate::store::ozone_pg::labels::SignedLabelRow {
+            id: 1,
             src: "did:plc:a".into(),
             uri: "did:plc:b".into(),
-            cid: None,
+            cid: String::new(),
             val: "spam".into(),
-            neg: None,
+            neg: false,
             cts: "2026-01-01T00:00:00.000Z".into(),
             exp: None,
             sig: Some(vec![1, 2, 3]),
+            signing_key_id: Some(1),
         };
         assert_eq!(
-            label_view(&label),
+            label.to_wire().to_json().expect("json"),
             json!({
                 "ver": 1, "src": "did:plc:a", "uri": "did:plc:b", "val": "spam",
                 "cts": "2026-01-01T00:00:00.000Z", "sig": { "$bytes": "AQID" }
             })
         );
+    }
+}
+
+#[cfg(feature = "postgres")]
+use pg_bridge::*;
+
+#[cfg(feature = "postgres")]
+mod pg_bridge {
+    use crate::store::ozone_pg::events::{
+        EventCommit, EventSideEffects, ModEventRow, NewModEvent, QueryEventsFilter,
+        QueryStatusesFilter, RepoPushWrite, SortDirection, StatusField, StatusSortField,
+        SubjectStatusRow, SubjectStatusUpsert, SubjectTypeFilter,
+    };
+    use crate::store::ozone_pg::OzonePgStore;
+    use rsky_moderation_core::ozone_sm::{
+        compute_transition, RepoPushOp, ReviewState, SubjectStatusRecord,
+    };
+    use rsky_moderation_core::{ModError, ModSubject};
+    use serde_json::{json, Map, Value};
+
+    pub(super) type SplitPublicSubject = (String, String, Option<String>, Option<String>, String);
+
+    pub(super) fn split_public_subject(
+        subject: &ModSubject,
+    ) -> Result<SplitPublicSubject, ModError> {
+        match subject {
+            ModSubject::Account(did) => Ok((
+                did.to_string(),
+                String::new(),
+                None,
+                None,
+                "com.atproto.admin.defs#repoRef".to_owned(),
+            )),
+            ModSubject::PublicRecord { uri, cid } => {
+                let raw = uri.as_str();
+                let rest = raw
+                    .strip_prefix("at://")
+                    .ok_or_else(|| ModError::InvalidRequest("invalid public AT-URI".to_owned()))?;
+                let (did, path) = rest
+                    .split_once('/')
+                    .ok_or_else(|| ModError::InvalidRequest("missing record path".to_owned()))?;
+                Ok((
+                    did.to_owned(),
+                    path.to_owned(),
+                    Some(raw.to_owned()),
+                    cid.clone(),
+                    "com.atproto.repo.strongRef".to_owned(),
+                ))
+            }
+            _ => Err(ModError::InvalidRequest(
+                "space subject cannot use public Ozone store".to_owned(),
+            )),
+        }
+    }
+
+    fn row_to_sm_record(row: &SubjectStatusRow) -> SubjectStatusRecord {
+        let tags: Option<Vec<String>> = row.tags.as_ref().and_then(Value::as_array).map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        });
+        let blob_cids: Option<Vec<String>> =
+            row.blob_cids.as_ref().and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            });
+        SubjectStatusRecord {
+            id: Some(i64::from(row.id)),
+            did: row.did.clone(),
+            record_path: row.record_path.clone(),
+            convo_id: row.convo_id.clone(),
+            record_cid: row.record_cid.clone(),
+            blob_cids,
+            review_state: ReviewState::parse(&row.review_state).unwrap_or(ReviewState::ReviewNone),
+            comment: row.comment.clone(),
+            mute_until: row.mute_until.clone(),
+            mute_reporting_until: row.mute_reporting_until.clone(),
+            last_reviewed_at: row.last_reviewed_at.clone(),
+            last_reviewed_by: row.last_reviewed_by.clone(),
+            last_reported_at: row.last_reported_at.clone(),
+            last_appealed_at: row.last_appealed_at.clone(),
+            takendown: row.takendown,
+            suspend_until: row.suspend_until.clone(),
+            appealed: row.appealed,
+            tags,
+            priority_score: row.priority_score,
+            hosting_status: row.hosting_status.clone(),
+            hosting_created_at: row.hosting_created_at.clone(),
+            hosting_updated_at: row.hosting_updated_at.clone(),
+            hosting_deleted_at: row.hosting_deleted_at.clone(),
+            hosting_deactivated_at: row.hosting_deactivated_at.clone(),
+            hosting_reactivated_at: row.hosting_reactivated_at.clone(),
+            age_assurance_state: row.age_assurance_state.clone(),
+            age_assurance_updated_by: row.age_assurance_updated_by.clone(),
+            created_at: row.created_at.clone(),
+            updated_at: row.updated_at.clone(),
+        }
+    }
+
+    fn sm_record_to_upsert(
+        rec: &SubjectStatusRecord,
+        existing_id: Option<i32>,
+        now_iso: &str,
+    ) -> SubjectStatusUpsert {
+        let tags_val = rec
+            .tags
+            .as_ref()
+            .map(|items| Value::Array(items.iter().map(|t| Value::String(t.clone())).collect()));
+        let blob_val = rec
+            .blob_cids
+            .as_ref()
+            .map(|items| Value::Array(items.iter().map(|c| Value::String(c.clone())).collect()));
+        let fields = vec![
+            StatusField::RecordCid(rec.record_cid.clone()),
+            StatusField::BlobCids(blob_val),
+            StatusField::ReviewState(rec.review_state.as_str().to_owned()),
+            StatusField::Comment(rec.comment.clone()),
+            StatusField::MuteUntil(rec.mute_until.clone()),
+            StatusField::MuteReportingUntil(rec.mute_reporting_until.clone()),
+            StatusField::LastReviewedAt(rec.last_reviewed_at.clone()),
+            StatusField::LastReviewedBy(rec.last_reviewed_by.clone()),
+            StatusField::LastReportedAt(rec.last_reported_at.clone()),
+            StatusField::LastAppealedAt(rec.last_appealed_at.clone()),
+            StatusField::Takendown(rec.takendown),
+            StatusField::SuspendUntil(rec.suspend_until.clone()),
+            StatusField::Appealed(rec.appealed),
+            StatusField::Tags(tags_val),
+            StatusField::PriorityScore(rec.priority_score),
+            StatusField::HostingStatus(rec.hosting_status.clone()),
+            StatusField::AgeAssuranceState(rec.age_assurance_state.clone()),
+            StatusField::AgeAssuranceUpdatedBy(rec.age_assurance_updated_by.clone()),
+        ];
+        SubjectStatusUpsert {
+            did: rec.did.clone(),
+            record_path: rec.record_path.clone(),
+            convo_id: String::new(),
+            id: existing_id,
+            now: now_iso.to_owned(),
+            insert: fields.clone(),
+            update: fields,
+        }
+    }
+
+    pub(super) struct PublicEventInput<'a> {
+        pub event: &'a Value,
+        pub subject_type: &'a str,
+        pub subject_did: &'a str,
+        pub record_path: &'a str,
+        pub subject_uri: Option<&'a str>,
+        pub subject_cid: Option<&'a str>,
+        pub subject_blob_cids: &'a [String],
+        pub created_by: &'a str,
+        pub now_iso: &'a str,
+    }
+
+    pub(super) async fn commit_public_event(
+        ozone: &OzonePgStore,
+        input: PublicEventInput<'_>,
+    ) -> Result<EventCommit, ModError> {
+        let PublicEventInput {
+            event,
+            subject_type,
+            subject_did,
+            record_path,
+            subject_uri,
+            subject_cid,
+            subject_blob_cids,
+            created_by,
+            now_iso,
+        } = input;
+        let action = event
+            .get("$type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ModError::InvalidRequest("missing event $type".to_owned()))?
+            .to_owned();
+        let comment = event
+            .get("comment")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let duration_in_hours = event
+            .get("durationInHours")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok());
+        let create_label_vals = join_str_array(event, "createLabelVals");
+        let negate_label_vals = join_str_array(event, "negateLabelVals");
+        let added_tags = event.get("add").cloned();
+        let removed_tags = event.get("remove").cloned();
+        let meta = extract_event_meta(event);
+        let blob_json = if subject_blob_cids.is_empty() {
+            None
+        } else {
+            Some(Value::Array(
+                subject_blob_cids
+                    .iter()
+                    .map(|c| Value::String(c.clone()))
+                    .collect(),
+            ))
+        };
+
+        let new_event = NewModEvent {
+            action,
+            subject_type: subject_type.to_owned(),
+            subject_did: subject_did.to_owned(),
+            subject_uri: subject_uri.map(ToOwned::to_owned),
+            subject_cid: subject_cid.map(ToOwned::to_owned),
+            subject_blob_cids: blob_json,
+            subject_message_id: None,
+            subject_convo_id: None,
+            comment,
+            meta,
+            created_at: now_iso.to_owned(),
+            created_by: created_by.to_owned(),
+            duration_in_hours,
+            expires_at: None,
+            create_label_vals,
+            negate_label_vals,
+            added_tags,
+            removed_tags,
+            legacy_ref_id: None,
+            mod_tool: None,
+            external_id: None,
+            severity_level: None,
+            strike_count: None,
+            strike_expires_at: None,
+        };
+
+        let event_clone = event.clone();
+        let did_owned = subject_did.to_owned();
+        let path_owned = record_path.to_owned();
+        let cid_owned = subject_cid.map(ToOwned::to_owned);
+        let actor_owned = created_by.to_owned();
+        let now_owned = now_iso.to_owned();
+
+        ozone
+            .insert_event_and_update_status_tx(&new_event, move |ev_row, current_row| {
+                let current_sm = current_row.map(row_to_sm_record);
+                let transition = compute_transition(
+                    current_sm.as_ref(),
+                    &did_owned,
+                    &path_owned,
+                    cid_owned.as_deref(),
+                    &event_clone,
+                    &actor_owned,
+                    &now_owned,
+                )?;
+                let status = if transition.persist_status {
+                    Some(sm_record_to_upsert(
+                        &transition.next_status,
+                        current_row.map(|r| r.id),
+                        &now_owned,
+                    ))
+                } else {
+                    None
+                };
+                let mut repo_push = Vec::new();
+                if let Some(op) = transition.repo_push_op {
+                    let (et, tref) = match op {
+                        RepoPushOp::Takedown { .. } => {
+                            ("pds_takedown".to_owned(), Some(now_owned.clone()))
+                        }
+                        RepoPushOp::ReverseTakedown { .. } => ("pds_takedown".to_owned(), None),
+                    };
+                    repo_push.push(RepoPushWrite {
+                        event_type: et,
+                        subject_did: ev_row.subject_did.clone(),
+                        takedown_ref: tref,
+                    });
+                }
+                Ok(EventSideEffects {
+                    status,
+                    labels: transition.public_labels,
+                    repo_push,
+                })
+            })
+            .await
+    }
+
+    fn join_str_array(event: &Value, key: &str) -> Option<String> {
+        let arr = event.get(key)?.as_array()?;
+        let strs: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+        if strs.is_empty() {
+            None
+        } else {
+            Some(strs.join(" "))
+        }
+    }
+
+    fn extract_event_meta(event: &Value) -> Option<Value> {
+        let mut meta = Map::new();
+        for key in [
+            "reportType",
+            "policies",
+            "acknowledgeAccountSubjects",
+            "isReporterMuted",
+        ] {
+            if let Some(v) = event.get(key) {
+                meta.insert(key.to_owned(), v.clone());
+            }
+        }
+        if meta.is_empty() {
+            None
+        } else {
+            Some(Value::Object(meta))
+        }
+    }
+
+    pub(super) fn format_event_view(row: &ModEventRow) -> Value {
+        let mut ev = Map::new();
+        ev.insert("$type".to_owned(), Value::String(row.action.clone()));
+        if let Some(c) = &row.comment {
+            ev.insert("comment".to_owned(), Value::String(c.clone()));
+        }
+        if let Some(d) = row.duration_in_hours {
+            ev.insert("durationInHours".to_owned(), json!(d));
+        }
+        if let Some(s) = &row.create_label_vals {
+            let vals: Vec<Value> = s
+                .split_whitespace()
+                .map(|v| Value::String(v.to_owned()))
+                .collect();
+            ev.insert("createLabelVals".to_owned(), Value::Array(vals));
+        }
+        if let Some(s) = &row.negate_label_vals {
+            let vals: Vec<Value> = s
+                .split_whitespace()
+                .map(|v| Value::String(v.to_owned()))
+                .collect();
+            ev.insert("negateLabelVals".to_owned(), Value::Array(vals));
+        }
+        if let Some(rt) = row.meta.as_ref().and_then(|m| m.get("reportType")) {
+            ev.insert("reportType".to_owned(), rt.clone());
+        }
+        let subject = if let Some(uri) = &row.subject_uri {
+            let mut s = Map::new();
+            s.insert(
+                "$type".to_owned(),
+                Value::String("com.atproto.repo.strongRef".to_owned()),
+            );
+            s.insert("uri".to_owned(), Value::String(uri.clone()));
+            if let Some(cid) = &row.subject_cid {
+                s.insert("cid".to_owned(), Value::String(cid.clone()));
+            }
+            Value::Object(s)
+        } else {
+            json!({
+                "$type": "com.atproto.admin.defs#repoRef",
+                "did": row.subject_did,
+            })
+        };
+        let blob_cids = row
+            .subject_blob_cids
+            .clone()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        json!({
+            "id": row.id,
+            "event": Value::Object(ev),
+            "subject": subject,
+            "subjectBlobCids": blob_cids,
+            "createdBy": row.created_by,
+            "createdAt": row.created_at,
+        })
+    }
+
+    pub(super) fn format_status_view(row: &SubjectStatusRow) -> Value {
+        let subject = if row.record_path.is_empty() {
+            json!({
+                "$type": "com.atproto.admin.defs#repoRef",
+                "did": row.did,
+            })
+        } else {
+            let mut s = Map::new();
+            s.insert(
+                "$type".to_owned(),
+                Value::String("com.atproto.repo.strongRef".to_owned()),
+            );
+            s.insert(
+                "uri".to_owned(),
+                Value::String(format!("at://{}/{}", row.did, row.record_path)),
+            );
+            if let Some(cid) = &row.record_cid {
+                s.insert("cid".to_owned(), Value::String(cid.clone()));
+            }
+            Value::Object(s)
+        };
+        let mut obj = Map::new();
+        obj.insert("id".to_owned(), json!(row.id));
+        obj.insert("subject".to_owned(), subject);
+        obj.insert(
+            "subjectBlobCids".to_owned(),
+            row.blob_cids
+                .clone()
+                .unwrap_or_else(|| Value::Array(Vec::new())),
+        );
+        obj.insert(
+            "reviewState".to_owned(),
+            Value::String(row.review_state.clone()),
+        );
+        obj.insert("takendown".to_owned(), Value::Bool(row.takendown));
+        obj.insert(
+            "createdAt".to_owned(),
+            Value::String(row.created_at.clone()),
+        );
+        obj.insert(
+            "updatedAt".to_owned(),
+            Value::String(row.updated_at.clone()),
+        );
+        obj.insert("priorityScore".to_owned(), json!(row.priority_score));
+        if let Some(v) = &row.comment {
+            obj.insert("comment".to_owned(), Value::String(v.clone()));
+        }
+        if let Some(v) = &row.mute_until {
+            obj.insert("muteUntil".to_owned(), Value::String(v.clone()));
+        }
+        if let Some(v) = &row.mute_reporting_until {
+            obj.insert("muteReportingUntil".to_owned(), Value::String(v.clone()));
+        }
+        if let Some(v) = &row.last_reviewed_at {
+            obj.insert("lastReviewedAt".to_owned(), Value::String(v.clone()));
+        }
+        if let Some(v) = &row.last_reviewed_by {
+            obj.insert("lastReviewedBy".to_owned(), Value::String(v.clone()));
+        }
+        if let Some(v) = &row.last_reported_at {
+            obj.insert("lastReportedAt".to_owned(), Value::String(v.clone()));
+        }
+        if let Some(v) = &row.last_appealed_at {
+            obj.insert("lastAppealedAt".to_owned(), Value::String(v.clone()));
+        }
+        if let Some(v) = &row.suspend_until {
+            obj.insert("suspendUntil".to_owned(), Value::String(v.clone()));
+        }
+        if let Some(v) = row.appealed {
+            obj.insert("appealed".to_owned(), Value::Bool(v));
+        }
+        if let Some(v) = &row.tags {
+            obj.insert("tags".to_owned(), v.clone());
+        }
+        Value::Object(obj)
+    }
+
+    fn str_opt(v: &Value, k: &str) -> Option<String> {
+        v.get(k).and_then(Value::as_str).map(ToOwned::to_owned)
+    }
+
+    fn bool_opt(v: &Value, k: &str) -> Option<bool> {
+        v.get(k).and_then(Value::as_bool)
+    }
+
+    fn i64_opt(v: &Value, k: &str) -> Option<i64> {
+        v.get(k).and_then(Value::as_i64)
+    }
+
+    fn str_vec(v: &Value, k: &str) -> Vec<String> {
+        v.get(k)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn parse_query_events_filter(
+        params: &Value,
+        limit: i64,
+    ) -> Result<QueryEventsFilter, ModError> {
+        let sort_direction = match str_opt(params, "sortDirection").as_deref() {
+            Some("asc") => SortDirection::Asc,
+            None | Some("desc") => SortDirection::Desc,
+            Some(other) => {
+                return Err(ModError::InvalidRequest(format!(
+                    "invalid sortDirection: {other}"
+                )))
+            }
+        };
+        let subject_type = match str_opt(params, "subjectType").as_deref() {
+            None => None,
+            Some("account") => Some(SubjectTypeFilter::Account),
+            Some("record") => Some(SubjectTypeFilter::Record),
+            Some(other) => {
+                return Err(ModError::InvalidRequest(format!(
+                    "invalid subjectType: {other}"
+                )))
+            }
+        };
+        Ok(QueryEventsFilter {
+            types: str_vec(params, "types"),
+            created_by: str_opt(params, "createdBy"),
+            sort_direction,
+            created_after: str_opt(params, "createdAfter"),
+            created_before: str_opt(params, "createdBefore"),
+            subject: str_opt(params, "subject"),
+            collections: str_vec(params, "collections"),
+            subject_type,
+            include_all_user_records: bool_opt(params, "includeAllUserRecords").unwrap_or(false),
+            has_comment: bool_opt(params, "hasComment").unwrap_or(false),
+            comment: str_opt(params, "comment"),
+            added_labels: str_vec(params, "addedLabels"),
+            removed_labels: str_vec(params, "removedLabels"),
+            added_tags: str_vec(params, "addedTags"),
+            removed_tags: str_vec(params, "removedTags"),
+            report_types: str_vec(params, "reportTypes"),
+            policies: str_vec(params, "policies"),
+            mod_tool: str_vec(params, "modTool"),
+            batch_id: str_opt(params, "batchId"),
+            age_assurance_state: str_opt(params, "ageAssuranceState"),
+            with_strike: bool_opt(params, "withStrike"),
+            limit,
+            cursor: str_opt(params, "cursor"),
+        })
+    }
+
+    pub(super) fn parse_query_statuses_filter(
+        params: &Value,
+        limit: i64,
+        now_iso: String,
+    ) -> Result<QueryStatusesFilter, ModError> {
+        let sort_direction = match str_opt(params, "sortDirection").as_deref() {
+            Some("asc") => SortDirection::Asc,
+            None | Some("desc") => SortDirection::Desc,
+            Some(other) => {
+                return Err(ModError::InvalidRequest(format!(
+                    "invalid sortDirection: {other}"
+                )))
+            }
+        };
+        let sort_field = match str_opt(params, "sortField").as_deref() {
+            None | Some("lastReviewedAt") => StatusSortField::LastReviewedAt,
+            Some("lastReportedAt") => StatusSortField::LastReportedAt,
+            Some("reportedRecordsCount") => StatusSortField::ReportedRecordsCount,
+            Some("takendownRecordsCount") => StatusSortField::TakendownRecordsCount,
+            Some("priorityScore") => StatusSortField::PriorityScore,
+            Some(other) => {
+                return Err(ModError::InvalidRequest(format!(
+                    "invalid sortField: {other}"
+                )))
+            }
+        };
+        let subject_type = match str_opt(params, "subjectType").as_deref() {
+            None => None,
+            Some("account") => Some(SubjectTypeFilter::Account),
+            Some("record") => Some(SubjectTypeFilter::Record),
+            Some(other) => {
+                return Err(ModError::InvalidRequest(format!(
+                    "invalid subjectType: {other}"
+                )))
+            }
+        };
+        Ok(QueryStatusesFilter {
+            now_iso,
+            subject: str_opt(params, "subject"),
+            include_all_user_records: bool_opt(params, "includeAllUserRecords").unwrap_or(false),
+            subject_type,
+            queue_count: i64_opt(params, "queueCount"),
+            queue_index: i64_opt(params, "queueIndex"),
+            queue_seed: str_opt(params, "queueSeed"),
+            collections: str_vec(params, "collections"),
+            ignore_subjects: str_vec(params, "ignoreSubjects"),
+            review_state: str_opt(params, "reviewState"),
+            last_reviewed_by: str_opt(params, "lastReviewedBy"),
+            reviewed_after: str_opt(params, "reviewedAfter"),
+            reviewed_before: str_opt(params, "reviewedBefore"),
+            reported_after: str_opt(params, "reportedAfter"),
+            reported_before: str_opt(params, "reportedBefore"),
+            hosting_updated_after: str_opt(params, "hostingUpdatedAfter"),
+            hosting_updated_before: str_opt(params, "hostingUpdatedBefore"),
+            hosting_deleted_after: str_opt(params, "hostingDeletedAfter"),
+            hosting_deleted_before: str_opt(params, "hostingDeletedBefore"),
+            hosting_statuses: str_vec(params, "hostingStatuses"),
+            takendown: bool_opt(params, "takendown").unwrap_or(false),
+            appealed: bool_opt(params, "appealed"),
+            include_muted: bool_opt(params, "includeMuted").unwrap_or(false),
+            only_muted: bool_opt(params, "onlyMuted").unwrap_or(false),
+            tags: str_vec(params, "tags"),
+            exclude_tags: str_vec(params, "excludeTags"),
+            min_account_suspend_count: i64_opt(params, "minAccountSuspendCount"),
+            min_reported_records_count: i64_opt(params, "minReportedRecordsCount"),
+            min_takendown_records_count: i64_opt(params, "minTakendownRecordsCount"),
+            min_priority_score: i64_opt(params, "minPriorityScore"),
+            min_strike_count: i64_opt(params, "minStrikeCount"),
+            age_assurance_state: str_opt(params, "ageAssuranceState"),
+            sort_field,
+            sort_direction,
+            limit,
+            cursor: str_opt(params, "cursor"),
+            include_stats: false,
+        })
     }
 }

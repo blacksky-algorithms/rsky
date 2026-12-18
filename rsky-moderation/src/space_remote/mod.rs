@@ -1,4 +1,3 @@
-pub mod bff_client;
 pub mod outbox_worker;
 
 use async_trait::async_trait;

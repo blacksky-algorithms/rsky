@@ -6,10 +6,10 @@ use rsky_moderation_core::{
 };
 
 #[derive(Debug, Default, Clone)]
-pub struct AcornOpenFgaAuthorizer;
+pub struct CompositeAuthorizer;
 
 #[async_trait]
-impl ModerationAuthorizer for AcornOpenFgaAuthorizer {
+impl ModerationAuthorizer for CompositeAuthorizer {
     async fn authorize_command(
         &self,
         _caller: &VerifiedCaller,
@@ -17,7 +17,7 @@ impl ModerationAuthorizer for AcornOpenFgaAuthorizer {
         _action: ActionKind,
         _subject: Option<&ModSubject>,
     ) -> Result<AuthzDecision, ModError> {
-        Err(ModError::NotImplemented("AcornOpenFgaAuthorizer"))
+        Err(ModError::NotImplemented("CompositeAuthorizer"))
     }
 
     async fn read_scope(
@@ -26,6 +26,6 @@ impl ModerationAuthorizer for AcornOpenFgaAuthorizer {
         _tenant: &TenantConfig,
         _action: ActionKind,
     ) -> Result<ReadDecision, ModError> {
-        Err(ModError::NotImplemented("AcornOpenFgaAuthorizer"))
+        Err(ModError::NotImplemented("CompositeAuthorizer"))
     }
 }

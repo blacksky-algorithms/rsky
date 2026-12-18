@@ -8441,6 +8441,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "deadpool-postgres",
+ "futures",
  "http-body-util",
  "reqwest 0.12.23",
  "rsky-common",

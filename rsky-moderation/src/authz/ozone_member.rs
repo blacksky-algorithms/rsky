@@ -301,6 +301,16 @@ impl ModerationAuthorizer for OzoneMemberAuthorizer {
         )
     }
 
+    async fn authorize_emit_event_detail(
+        &self,
+        caller: &VerifiedCaller,
+        _tenant: &TenantConfig,
+        event_type: &str,
+        subject: Option<&ModSubject>,
+    ) -> Result<AuthzDecision, ModError> {
+        self.authorize_emit_event(caller, event_type, subject).await
+    }
+
     async fn read_scope(
         &self,
         caller: &VerifiedCaller,
@@ -552,7 +562,7 @@ mod tests {
                 .await?
         ));
         let delegated = VerifiedCaller::DelegatedService {
-            service: rsky_moderation_core::DelegatedServiceKind::AcornWeb,
+            service: rsky_moderation_core::DelegatedServiceKind::ModeratorApp,
             acting_did: did(ADMIN)?,
         };
         assert!(

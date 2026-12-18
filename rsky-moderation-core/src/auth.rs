@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DelegatedServiceKind {
-    AcornWeb,
-    AppViewPeerMod,
+    ModeratorApp,
+    PeerModerator,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -4,8 +4,8 @@ use std::fmt;
 
 #[derive(Clone, Default)]
 pub struct ServiceTokens {
-    pub acorn_web_token: Option<String>,
-    pub appview_peer_mod_token: Option<String>,
+    pub moderator_app_token: Option<String>,
+    pub peer_moderator_token: Option<String>,
     pub legacy_basic_admin_password: Option<String>,
 }
 
@@ -13,12 +13,12 @@ impl fmt::Debug for ServiceTokens {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServiceTokens")
             .field(
-                "acorn_web_token",
-                &self.acorn_web_token.as_ref().map(|_| "[REDACTED]"),
+                "moderator_app_token",
+                &self.moderator_app_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field(
-                "appview_peer_mod_token",
-                &self.appview_peer_mod_token.as_ref().map(|_| "[REDACTED]"),
+                "peer_moderator_token",
+                &self.peer_moderator_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field(
                 "legacy_basic_admin_password",
@@ -118,8 +118,8 @@ impl TenantConfig {
             pds_did: non_empty_env("OZONE_PDS_DID"),
             signing_key_hex: non_empty_env("OZONE_SIGNING_KEY_HEX"),
             service_tokens: ServiceTokens {
-                acorn_web_token: non_empty_env("RSKY_MOD_ACORN_WEB_TOKEN"),
-                appview_peer_mod_token: non_empty_env("RSKY_MOD_APPVIEW_PEER_MOD_TOKEN"),
+                moderator_app_token: non_empty_env("RSKY_MOD_MODERATOR_APP_TOKEN"),
+                peer_moderator_token: non_empty_env("RSKY_MOD_PEER_MODERATOR_TOKEN"),
                 legacy_basic_admin_password: non_empty_env("OZONE_ADMIN_PASSWORD"),
             },
             peer_mod_policy: PeerModPolicy::default(),

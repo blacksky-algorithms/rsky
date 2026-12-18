@@ -23,15 +23,15 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 fn is_configured_service_token(state: &AppState, candidate: &str) -> bool {
     let tokens = &state.host.tenant().service_tokens;
-    let matches_acorn = tokens
-        .acorn_web_token
+    let matches_mod_app = tokens
+        .moderator_app_token
         .as_deref()
         .is_some_and(|t| ct_eq_non_empty(t, candidate));
     let matches_peer = tokens
-        .appview_peer_mod_token
+        .peer_moderator_token
         .as_deref()
         .is_some_and(|t| ct_eq_non_empty(t, candidate));
-    matches_acorn || matches_peer
+    matches_mod_app || matches_peer
 }
 
 pub async fn extract_service_auth_caller(
@@ -62,7 +62,7 @@ pub async fn extract_mod_command_caller(
     if let Some(svc_token) = header_str(headers, HEADER_MOD_SERVICE_TOKEN) {
         let tokens = &state.host.tenant().service_tokens;
         if tokens
-            .acorn_web_token
+            .moderator_app_token
             .as_deref()
             .is_some_and(|t| ct_eq_non_empty(t, svc_token))
         {
@@ -73,12 +73,12 @@ pub async fn extract_mod_command_caller(
                 ModError::AuthRequired("malformed X-Moderator-Did header".to_owned())
             })?;
             return Ok(VerifiedCaller::DelegatedService {
-                service: DelegatedServiceKind::AcornWeb,
+                service: DelegatedServiceKind::ModeratorApp,
                 acting_did,
             });
         }
         if tokens
-            .appview_peer_mod_token
+            .peer_moderator_token
             .as_deref()
             .is_some_and(|t| ct_eq_non_empty(t, svc_token))
         {
@@ -89,7 +89,7 @@ pub async fn extract_mod_command_caller(
                 ModError::AuthRequired("malformed X-Peer-Mod-Did header".to_owned())
             })?;
             return Ok(VerifiedCaller::DelegatedService {
-                service: DelegatedServiceKind::AppViewPeerMod,
+                service: DelegatedServiceKind::PeerModerator,
                 acting_did,
             });
         }

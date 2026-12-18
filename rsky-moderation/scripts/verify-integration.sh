@@ -43,6 +43,7 @@ echo "=== [verify-integration] loading schema/rsky_mod/0001_init.sql ==="
 psql "$RSKY_MOD_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f rsky-moderation/schema/rsky_mod/0001_init.sql >/dev/null
 
 echo "=== [verify-integration] running Postgres integration & PREPARE tests ==="
+rustup run 1.86 cargo test -p rsky-moderation --features cli --lib pg_tests -- --ignored --nocapture
 rustup run 1.86 cargo test -p rsky-moderation --features cli --test f3_spaces_isolation -- --ignored --skip red_ --nocapture
 
 echo "=== [verify-integration] PASS ==="

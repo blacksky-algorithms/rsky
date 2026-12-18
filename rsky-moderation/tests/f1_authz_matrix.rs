@@ -30,11 +30,11 @@ use serde_json::json;
 use std::sync::Arc;
 use tower::ServiceExt;
 
-const LABELER_DID: &str = "did:plc:d2mkddsbmnrgr3domzg5qexf";
+const LABELER_DID: &str = "did:plc:synthlabeler000000000001";
 const REPORTER_DID: &str = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
 const MOD_DID: &str = "did:plc:moduser11111111111111111";
-const ACORN_TOKEN: &str = "acorn-web-test-secret-token";
-const PEER_TOKEN: &str = "appview-peer-mod-test-secret-token";
+const MOD_APP_TOKEN: &str = "moderator-app-test-secret-token";
+const PEER_TOKEN: &str = "peer-moderator-test-secret-token";
 const ADMIN_PASS: &str = "legacy-admin-secret-pass";
 const TEST_SK_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
@@ -113,8 +113,8 @@ fn test_tenant() -> TenantConfig {
         pds_did: None,
         signing_key_hex: Some(TEST_SK_HEX.to_owned()),
         service_tokens: ServiceTokens {
-            acorn_web_token: Some(ACORN_TOKEN.to_owned()),
-            appview_peer_mod_token: Some(PEER_TOKEN.to_owned()),
+            moderator_app_token: Some(MOD_APP_TOKEN.to_owned()),
+            peer_moderator_token: Some(PEER_TOKEN.to_owned()),
             legacy_basic_admin_password: Some(ADMIN_PASS.to_owned()),
         },
         peer_mod_policy: PeerModPolicy::default(),
@@ -203,7 +203,7 @@ async fn f1_deny_all_ablation_blocks_all_protected_routes_with_403_and_invocatio
         .method("POST")
         .uri("/xrpc/tools.ozone.moderation.emitEvent")
         .header("content-type", "application/json")
-        .header(HEADER_MOD_SERVICE_TOKEN, ACORN_TOKEN)
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
         .header(HEADER_MODERATOR_DID, MOD_DID)
         .body(Body::from(
             json!({
@@ -226,7 +226,7 @@ async fn f1_deny_all_ablation_blocks_all_protected_routes_with_403_and_invocatio
     let req = Request::builder()
         .method("GET")
         .uri("/xrpc/tools.ozone.moderation.queryStatuses")
-        .header(HEADER_MOD_SERVICE_TOKEN, ACORN_TOKEN)
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
         .header(HEADER_MODERATOR_DID, MOD_DID)
         .body(Body::empty())
         .expect("req");
@@ -240,7 +240,7 @@ async fn f1_deny_all_ablation_blocks_all_protected_routes_with_403_and_invocatio
         .method("POST")
         .uri("/xrpc/tools.ozone.safelink.queryEvents")
         .header("content-type", "application/json")
-        .header(HEADER_MOD_SERVICE_TOKEN, ACORN_TOKEN)
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
         .header(HEADER_MODERATOR_DID, MOD_DID)
         .body(Body::from("{}"))
         .expect("req");
@@ -341,7 +341,7 @@ async fn f1_edge_authn_rejects_bad_aud_bearer_service_token_and_missing_did_head
     let req = Request::builder()
         .method("GET")
         .uri("/xrpc/tools.ozone.moderation.queryStatuses")
-        .header("authorization", format!("Bearer {ACORN_TOKEN}"))
+        .header("authorization", format!("Bearer {MOD_APP_TOKEN}"))
         .body(Body::empty())
         .expect("req");
     let resp = app.clone().oneshot(req).await.expect("resp");
@@ -351,7 +351,7 @@ async fn f1_edge_authn_rejects_bad_aud_bearer_service_token_and_missing_did_head
     let req = Request::builder()
         .method("GET")
         .uri("/xrpc/tools.ozone.moderation.queryStatuses")
-        .header(HEADER_MOD_SERVICE_TOKEN, ACORN_TOKEN)
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
         .body(Body::empty())
         .expect("req");
     let resp = app.clone().oneshot(req).await.expect("resp");
@@ -437,8 +437,8 @@ async fn f1_gate0_regressions_get_records_space_ban_empty_secrets_debug_redactio
     // P1-3b: Empty configured secrets MUST NOT authenticate empty headers
     let mut empty_tenant = test_tenant();
     empty_tenant.service_tokens = ServiceTokens {
-        acorn_web_token: Some(String::new()),
-        appview_peer_mod_token: Some(String::new()),
+        moderator_app_token: Some(String::new()),
+        peer_moderator_token: Some(String::new()),
         legacy_basic_admin_password: Some(String::new()),
     };
     let empty_host = Arc::new(OzoneHost::new(
@@ -475,15 +475,8 @@ async fn f1_gate0_regressions_get_records_space_ban_empty_secrets_debug_redactio
 
     // P1-4: Debug output redacts all secrets
     let dbg_tenant = format!("{:?}", test_tenant());
-    assert!(!dbg_tenant.contains(ACORN_TOKEN));
+    assert!(!dbg_tenant.contains(MOD_APP_TOKEN));
     assert!(!dbg_tenant.contains(PEER_TOKEN));
     assert!(!dbg_tenant.contains(ADMIN_PASS));
     assert!(!dbg_tenant.contains(TEST_SK_HEX));
-
-    let bff = rsky_moderation::space_remote::bff_client::BffLabelerClient {
-        bff_base_url: "http://bff.internal".to_owned(),
-        managed_api_token: "super-secret-bff-token".to_owned(),
-    };
-    let dbg_bff = format!("{bff:?}");
-    assert!(!dbg_bff.contains("super-secret-bff-token"));
 }

@@ -1,4 +1,4 @@
-pub mod acorn_fga;
+pub mod composite;
 pub mod deny_all;
 pub mod ozone_member;
 
@@ -69,6 +69,17 @@ pub trait ModerationAuthorizer: Send + Sync {
         action: ActionKind,
         subject: Option<&ModSubject>,
     ) -> Result<AuthzDecision, ModError>;
+
+    async fn authorize_emit_event_detail(
+        &self,
+        caller: &VerifiedCaller,
+        tenant: &TenantConfig,
+        _event_type: &str,
+        subject: Option<&ModSubject>,
+    ) -> Result<AuthzDecision, ModError> {
+        self.authorize_command(caller, tenant, ActionKind::EmitEvent, subject)
+            .await
+    }
 
     async fn read_scope(
         &self,
