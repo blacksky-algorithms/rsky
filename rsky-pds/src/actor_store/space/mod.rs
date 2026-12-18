@@ -1990,20 +1990,24 @@ fn repo_state_in(conn: &Connection, space_uri: &str) -> Result<Option<SpaceRepoS
         .optional()?)
 }
 
-/// Whether this space is deleted, by either flag that can record it.
+/// Whether this space is deleted.
 ///
-/// `delete_space` always flags `space_def`, but its `space_repo` update
-/// touches no row when the authority never wrote to the space, so keying only
-/// on the repo row let a space deleted before its first write read as one that
-/// simply has no commit yet. The repo row is still consulted because a store
-/// migrated from 1.15 carries the flag there alone — see `flag_repo_deleted`.
+/// `space_def` is the flag to read. `delete_space` always sets it, and sets
+/// `space_repo.deleted` in the same transaction, but that update touches no
+/// row when the authority never wrote to the space — so keying on the repo
+/// row let a space deleted before its first write read as one that simply has
+/// no commit yet.
+///
+/// The repo row is not consulted. Nothing outside `delete_space` sets its
+/// flag, and `delete_space` sets `space_def` with it, so a repo flagged on its
+/// own is a state this version cannot produce. A store migrated from 1.15 can
+/// carry one, and migration 010 clears exactly those: a member's repo marked
+/// deleted for another account's space "stay[s] theirs to read". Refusing it
+/// here would undo that.
 ///
 /// Both read gates go through this, so `getLatestCommit` and `listRepoOps`
 /// cannot disagree with `listRecords` about whether a space is gone.
 fn space_is_deleted_in(conn: &Connection, space_uri: &str) -> Result<bool> {
-    if repo_state_in(conn, space_uri)?.is_some_and(|repo| repo.deleted) {
-        return Ok(true);
-    }
     let deleted: Option<bool> = conn
         .query_row(
             "SELECT deleted FROM space_def WHERE space_uri = ?1",

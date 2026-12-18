@@ -741,30 +741,19 @@ async fn repo_lifecycle_flags_and_listing() {
         .unwrap();
     assert_eq!(uris(rest), vec![uri.clone(), remote.uri()]);
 
-    // deletion flags without erasing
+    // A repo row flagged deleted with no `space_def` beside it is the 1.15
+    // shape, and migration 010 clears exactly it -- a member's repo marked
+    // deleted for another account's space "stay[s] theirs to read". Nothing
+    // this version writes can produce the shape, since `delete_space` flags
+    // `space_def` in the same transaction, and the read gates key on
+    // `space_def` alone. So the flag does not refuse the read: it only drops
+    // the space from the listing.
     assert!(store.flag_repo_deleted(&uri).await.unwrap());
     assert!(!store
         .flag_repo_deleted("at://missing/space/x/y")
         .await
         .unwrap());
-    let err = store.live_repo_state(&uri).await.unwrap_err();
-    assert!(matches!(
-        err.downcast_ref::<SpaceStoreError>(),
-        Some(SpaceStoreError::SpaceDeleted(_))
-    ));
-    let err = store
-        .apply_writes(
-            &space,
-            vec![create("b", "no")],
-            vec![],
-            DEFAULT_OPLOG_WINDOW,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err.downcast_ref::<SpaceStoreError>(),
-        Some(SpaceStoreError::SpaceDeleted(_))
-    ));
+    assert!(store.live_repo_state(&uri).await.unwrap().deleted);
     // record rows survive the flag
     assert!(store
         .get_record(&uri, "com.example.post", "a")
@@ -1674,43 +1663,6 @@ async fn an_unwritten_space_is_deleted_to_both_read_gates() {
     // Nothing is written, so `space_repo` has no row to flag.
     store.delete_space(&uri).await.unwrap();
     assert!(store.repo_state(&uri).await.unwrap().is_none());
-
-    for err in [
-        store.readable_repo_state(&uri).await.unwrap_err(),
-        store.live_repo_state(&uri).await.unwrap_err(),
-    ] {
-        assert!(
-            matches!(
-                err.downcast_ref::<SpaceStoreError>(),
-                Some(SpaceStoreError::SpaceDeleted(_))
-            ),
-            "{err:?}"
-        );
-    }
-}
-
-/// A 1.15-era store carries the deleted flag on the repo row alone, and both
-/// gates still refuse it. `flag_repo_deleted` stands in for that shape.
-#[tokio::test]
-async fn a_repo_flagged_without_its_definition_is_still_deleted() {
-    let (_dir, store) = store().await;
-    let space = space();
-    let uri = space.uri();
-    store
-        .apply_writes(
-            &space,
-            vec![create("3ka", "hello")],
-            vec![],
-            DEFAULT_OPLOG_WINDOW,
-        )
-        .await
-        .unwrap();
-    assert!(store.flag_repo_deleted(&uri).await.unwrap());
-    assert!(!store
-        .get_space_def(&uri)
-        .await
-        .unwrap()
-        .is_some_and(|d| d.deleted));
 
     for err in [
         store.readable_repo_state(&uri).await.unwrap_err(),
