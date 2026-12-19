@@ -65,36 +65,39 @@ pub(crate) fn validate_space_blob(blob: SpaceBlob) -> Result<SpaceBlob, ModError
     })
 }
 
+/// Unique blob CIDs in document order, from typed blobs and legacy `{ cid, mimeType }` refs.
 #[cfg(any(feature = "postgres", test))]
-pub(crate) fn collect_blob_cids(value: &Value, out: &mut Vec<String>) {
-    match value {
-        Value::Object(map) => {
-            if map.get("$type").and_then(Value::as_str) == Some("blob") {
-                let cid = match map.get("ref") {
-                    Some(Value::Object(r)) => r.get("$link").and_then(Value::as_str),
-                    Some(Value::String(s)) => Some(s.as_str()),
-                    _ => None,
-                };
-                out.extend(cid.map(ToOwned::to_owned));
+fn extract_snapshot_blob_cids(snapshot: &Value) -> Vec<String> {
+    fn blob_cid(map: &serde_json::Map<String, Value>) -> Option<&str> {
+        match map.get("$type") {
+            Some(t) if t.as_str() == Some("blob") => {
+                let r = map.get("ref")?;
+                r.get("$link").unwrap_or(r).as_str()
             }
-            for v in map.values() {
-                collect_blob_cids(v, out);
+            Some(_) => None,
+            None => {
+                map.get("mimeType")?.as_str()?;
+                map.get("cid")?.as_str()
             }
         }
-        Value::Array(items) => {
-            for v in items {
-                collect_blob_cids(v, out);
-            }
-        }
-        _ => {}
     }
-}
-
-#[cfg(any(feature = "postgres", test))]
-pub(crate) fn snapshot_references_cid(snapshot: &Value, cid: &str) -> bool {
-    let mut cids = Vec::new();
-    collect_blob_cids(snapshot, &mut cids);
-    cids.iter().any(|c| c == cid)
+    fn walk(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(cid) = blob_cid(map) {
+                    if !out.iter().any(|c| c == cid) {
+                        out.push(cid.to_owned());
+                    }
+                }
+                map.values().for_each(|v| walk(v, out));
+            }
+            Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(snapshot, &mut out);
+    out
 }
 
 #[cfg(feature = "postgres")]
@@ -214,7 +217,7 @@ mod pg {
     use crate::store::ModerationStorage;
     use rsky_moderation_core::command::{CreateReportCmd, CreateReportOutput, EmitEventCmd};
     use rsky_moderation_core::space_sm::{
-        attach_report_snapshot, compute_space_transition, EVT_REPORT,
+        attach_report_snapshot, compute_space_transition, EVT_REPORT, SUBJECT_TYPE_RECORD,
     };
     use rsky_moderation_core::views::{
         LabelView, ModSubjectView, RecordViewDetail, RepoModerationView, RepoViewStub,
@@ -393,67 +396,34 @@ mod pg {
         get_space_event_with(&**client, scope, id).await
     }
 
-    pub(crate) fn format_space_status_view(row: &SpaceStatusRow) -> Value {
-        let s = &row.status;
-        let subject = if let Some(cid) = s.record_cid.as_deref() {
-            json!({
-                "$type": "com.atproto.repo.strongRef",
-                "uri": s.subject_key,
-                "cid": cid,
-            })
+    fn space_subject_view(
+        subject_type: &str,
+        subject_key: &str,
+        author_did: &str,
+        record_cid: Option<&str>,
+    ) -> ModSubjectView {
+        if subject_type == SUBJECT_TYPE_RECORD {
+            ModSubjectView::StrongRef {
+                uri: subject_key.to_owned(),
+                cid: record_cid.filter(|c| !c.is_empty()).map(ToOwned::to_owned),
+            }
         } else {
-            json!({
-                "$type": "com.atproto.admin.defs#repoRef",
-                "did": s.author_did,
-                "spaceUri": s.space_uri,
-            })
-        };
-        let mut obj = serde_json::Map::new();
-        obj.insert("id".to_owned(), Value::from(row.id));
-        obj.insert(
-            "reviewState".to_owned(),
-            Value::String(s.review_state.clone()),
-        );
-        obj.insert("subject".to_owned(), subject);
-        obj.insert("subjectBlobCids".to_owned(), Value::Array(Vec::new()));
-        obj.insert(
-            "subjectRepoHandle".to_owned(),
-            Value::String(s.space_uri.clone()),
-        );
-        obj.insert("createdAt".to_owned(), Value::String(s.created_at.clone()));
-        obj.insert("updatedAt".to_owned(), Value::String(s.updated_at.clone()));
-        obj.insert("takendown".to_owned(), Value::Bool(s.takendown));
-        obj.insert("appealed".to_owned(), Value::Bool(s.appealed));
-        obj.insert(
-            "tags".to_owned(),
-            Value::Array(s.tags.iter().cloned().map(Value::String).collect()),
-        );
-        if let Some(v) = &s.last_reported_at {
-            obj.insert("lastReportedAt".to_owned(), Value::String(v.clone()));
+            ModSubjectView::RepoRef {
+                did: author_did.to_owned(),
+            }
         }
-        if let Some(v) = &s.last_reviewed_at {
-            obj.insert("lastReviewedAt".to_owned(), Value::String(v.clone()));
-        }
-        if let Some(v) = &s.last_reviewed_by {
-            obj.insert("lastReviewedBy".to_owned(), Value::String(v.clone()));
-        }
-        if let Some(v) = &s.mute_until {
-            obj.insert("muteUntil".to_owned(), Value::String(v.clone()));
-        }
-        if let Some(v) = &s.suspend_until {
-            obj.insert("suspendUntil".to_owned(), Value::String(v.clone()));
-        }
-        Value::Object(obj)
     }
 
-    fn space_record_status_view(row: &SpaceStatusRow) -> SubjectStatusView {
+    pub(crate) fn space_status_view(row: &SpaceStatusRow) -> SubjectStatusView {
         let s = &row.status;
         SubjectStatusView {
             id: row.id,
-            subject: ModSubjectView::StrongRef {
-                uri: s.subject_key.clone(),
-                cid: s.record_cid.clone(),
-            },
+            subject: space_subject_view(
+                &s.subject_type,
+                &s.subject_key,
+                &s.author_did,
+                s.record_cid.as_deref(),
+            ),
             subject_blob_cids: Vec::new(),
             review_state: s.review_state.clone(),
             takendown: s.takendown,
@@ -472,7 +442,7 @@ mod pg {
             tags: s.tags.clone(),
             age_assurance_state: None,
             age_assurance_updated_by: None,
-            subject_repo_handle: Some(s.space_uri.clone()),
+            subject_repo_handle: None,
         }
     }
 
@@ -503,7 +473,14 @@ mod pg {
             .await?
             .into_iter()
             .next();
-        let record_cid = status.status.record_cid.clone();
+        // The snapshot's own CID wins because it identifies the content returned in `value`.
+        let record_cid = snapshot
+            .as_ref()
+            .and_then(|s| s.get("cid"))
+            .and_then(Value::as_str)
+            .or(status.status.record_cid.as_deref())
+            .filter(|c| !c.is_empty())
+            .map(ToOwned::to_owned);
         let labels = list_active_space_labels_with(&**client, scope, &uri)
             .await?
             .into_iter()
@@ -519,15 +496,7 @@ mod pg {
                 sig: None,
             })
             .collect();
-        // The snapshot's own CID wins because it identifies the content returned in `value`.
-        let cid = snapshot
-            .as_ref()
-            .and_then(|s| s.get("cid"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-            .or(record_cid)
-            .or_else(|| cid.clone())
-            .unwrap_or_default();
+        let cid = record_cid.or_else(|| cid.clone()).unwrap_or_default();
         let value = snapshot.map_or_else(
             || json!({}),
             |snap| match snap.get("value") {
@@ -535,8 +504,7 @@ mod pg {
                 _ => snap,
             },
         );
-        let mut blob_cids = Vec::new();
-        super::collect_blob_cids(&value, &mut blob_cids);
+        let blob_cids = super::extract_snapshot_blob_cids(&value);
         let now_iso = host.clock().now_iso_ms();
         Ok(RecordViewDetail {
             typ,
@@ -547,7 +515,7 @@ mod pg {
             blob_cids,
             indexed_at: status.status.created_at.clone(),
             moderation: RepoModerationView {
-                subject_status: Some(space_record_status_view(&status)),
+                subject_status: Some(space_status_view(&status)),
             },
             repo: RepoViewStub {
                 did: author.to_string(),
@@ -566,19 +534,12 @@ mod pg {
         if let Some(comment) = &row.comment {
             event.insert("comment".to_owned(), Value::String(comment.clone()));
         }
-        let subject = if let Some(cid) = row.record_cid.as_deref() {
-            json!({
-                "$type": "com.atproto.repo.strongRef",
-                "uri": row.subject_key,
-                "cid": cid,
-            })
-        } else {
-            json!({
-                "$type": "com.atproto.admin.defs#repoRef",
-                "did": row.author_did,
-                "spaceUri": row.space_uri,
-            })
-        };
+        let subject = space_subject_view(
+            &row.subject_type,
+            &row.subject_key,
+            &row.author_did,
+            row.record_cid.as_deref(),
+        );
         json!({
             "id": row.id,
             "event": Value::Object(event),
@@ -604,10 +565,11 @@ mod pg {
         let pg_client = ozone.client().await?;
         let snapshots =
             load_space_report_snapshots_with(&**pg_client, scope, &subject.canonical_key()).await?;
-        if !snapshots
-            .iter()
-            .any(|snap| super::snapshot_references_cid(snap, cid))
-        {
+        if !snapshots.iter().any(|snap| {
+            super::extract_snapshot_blob_cids(snap)
+                .iter()
+                .any(|c| c == cid)
+        }) {
             return Err(super::space_blob_not_found());
         }
         let Some((labeler_client, labeler_did)) = host.space_client() else {
@@ -689,54 +651,26 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_cid_matching_checks_blob_refs_only() {
+    fn snapshot_blob_walker_finds_typed_and_legacy_blobs_once() {
+        let image =
+            |r: Value| json!({ "$type": "blob", "ref": r, "mimeType": "image/png", "size": 1 });
         let snapshot = json!({
             "uri": "at:space/did:plc:auth/community/alpha/did:plc:author/app.bsky.feed.post/1",
             "cid": "bafyreirecordcidnotablob",
             "value": {
                 "$type": "app.bsky.feed.post",
-                "text": "attached image",
-                "embed": {
-                    "$type": "app.bsky.embed.images",
-                    "images": [
-                        {
-                            "alt": "pic",
-                            "image": {
-                                "$type": "blob",
-                                "ref": { "$link": "bafkreiattachedblob0001" },
-                                "mimeType": "image/png",
-                                "size": 123
-                            }
-                        },
-                        {
-                            "alt": "string-ref",
-                            "image": {
-                                "$type": "blob",
-                                "ref": "bafkreistringrefblob002",
-                                "mimeType": "image/jpeg",
-                                "size": 45
-                            }
-                        }
-                    ]
-                }
+                "a": [image(json!({ "$link": "bafkreilinked" })), image(json!("bafkreistring"))],
+                "b": { "cid": "bafkreilegacy", "mimeType": "image/jpeg" },
+                "c": image(json!({ "$link": "bafkreilinked" })),
+                "d": { "$type": "other", "cid": "bafkreiother", "mimeType": "image/png" },
+                "e": { "cid": "bafkreinomime" },
+                "f": { "$type": "blob" },
             }
         });
-        assert!(snapshot_references_cid(
-            &snapshot,
-            "bafkreiattachedblob0001"
-        ));
-        assert!(snapshot_references_cid(
-            &snapshot,
-            "bafkreistringrefblob002"
-        ));
-        assert!(!snapshot_references_cid(
-            &snapshot,
-            "bafyreirecordcidnotablob"
-        ));
-        assert!(!snapshot_references_cid(
-            &snapshot,
-            "bafkreiunreferenced999"
-        ));
+        assert_eq!(
+            extract_snapshot_blob_cids(&snapshot),
+            ["bafkreilinked", "bafkreistring", "bafkreilegacy"]
+        );
     }
 }
 
@@ -937,7 +871,7 @@ mod pg_tests {
                 "ver": 1,
                 "src": labeler.as_str(),
                 "uri": uri,
-                "cid": "bafyreistatuscid",
+                "cid": "bafyreisnapcid",
                 "val": "keep",
                 "cts": "2026-12-18T12:00:00.000Z",
             }])

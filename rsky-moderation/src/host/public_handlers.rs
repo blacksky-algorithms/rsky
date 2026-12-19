@@ -221,7 +221,7 @@ pub(crate) async fn do_query_statuses(
                 out.insert("subjectStatuses".to_owned(), Value::Array(statuses));
                 return Ok(Value::Object(out));
             }
-            use crate::host::space_handlers::{do_space_query_statuses, format_space_status_view};
+            use crate::host::space_handlers::{do_space_query_statuses, space_status_view};
             use crate::store::space_pg::{SpaceCursor, SpaceStatusQuery, SpaceStatusSort};
             use rsky_moderation_core::cursor::{
                 decode_status_cursor, encode_status_cursor, SortDirection, StatusCursorRow,
@@ -304,8 +304,8 @@ pub(crate) async fn do_query_statuses(
                 do_space_query_statuses(host, &scope, &space_filter)
                     .await?
                     .into_iter()
-                    .map(|row| (space_sort.key(&row), format_space_status_view(&row)))
-                    .collect();
+                    .map(|row| Ok((space_sort.key(&row), to_json(&space_status_view(&row))?)))
+                    .collect::<Result<_, ModError>>()?;
             let page_limit = usize::try_from(limit).unwrap_or(50);
             let (merged, has_more) =
                 merge_sorted_pages(public_rows, space_rows, page_limit, |(k, _)| k.clone());

@@ -1067,6 +1067,89 @@ async fn pg_record_and_blob_reads_enforce_read_scope_even_when_command_is_allowe
     assert_eq!(blob.http_status_code(), 404);
 }
 
+#[tokio::test]
+#[ignore = "requires-postgres"]
+async fn pg_space_views_use_lexicon_subject_refs() {
+    let pool = test_pool();
+    let p = pid();
+    let labeler = did(&format!("did:plc:svreflabeler{p}"));
+    let admin = did(&format!("did:plc:svrefadmin{p}"));
+    let author = did(&format!("did:plc:svrefauthor{p}"));
+    let space = space_ref(&format!("did:plc:svrefspace{p}"), SPACE_TYPE, "refs");
+    let fx = fixture(
+        &pool,
+        &labeler,
+        &admin,
+        SpaceReadFilter::AllForTenant,
+        PeerModPolicy::default(),
+    )
+    .await;
+    let caller = app(&admin);
+    let uri = format!("{space}/{author}/app.example.post/3k2yihcrp6f2c");
+    let without_cid = ModSubject::parse_record_uri(&uri, None).expect("record");
+    let member = ModSubject::SpaceMember {
+        space: space.clone(),
+        member: author.clone(),
+    };
+    for subject in [&without_cid, &member] {
+        fx.host
+            .emit_event(
+                &caller,
+                emit(
+                    subject,
+                    &json!({}),
+                    json!({"$type": EVT_LABEL, "createLabelVals": ["refs"]}),
+                    &admin,
+                ),
+            )
+            .await
+            .expect("label");
+    }
+    let params = json!({"limit": 50});
+    let statuses = fx
+        .host
+        .query_statuses(
+            &caller,
+            QueryStatusesCmd {
+                params: params.clone(),
+            },
+        )
+        .await
+        .expect("statuses");
+    let events = fx
+        .host
+        .query_events(&caller, QueryEventsCmd { params })
+        .await
+        .expect("events");
+    // The newest (most negative) id sorts last when sort timestamps are equal.
+    let expected = [
+        json!({ "$type": "com.atproto.repo.strongRef", "uri": uri }),
+        json!({ "$type": "com.atproto.admin.defs#repoRef", "did": author.to_string() }),
+    ];
+    for rows in [&statuses["subjectStatuses"], &events["events"]] {
+        let rows = rows.as_array().expect("rows");
+        let subjects: Vec<&Value> = rows.iter().map(|r| &r["subject"]).collect();
+        assert_eq!(subjects, expected.iter().collect::<Vec<_>>());
+        assert!(rows.iter().all(|r| r.get("subjectRepoHandle").is_none()));
+    }
+    let record = fx
+        .host
+        .get_record(
+            &caller,
+            GetRecordCmd {
+                subject: without_cid,
+            },
+        )
+        .await
+        .expect("record");
+    assert_eq!(
+        record["moderation"]["subjectStatus"],
+        statuses["subjectStatuses"][0]
+    );
+    assert_eq!(record["labels"][0]["val"], "refs");
+    assert!(record["labels"][0].get("cid").is_none());
+}
+
 struct Lcg(u64);
 
 impl Lcg {
