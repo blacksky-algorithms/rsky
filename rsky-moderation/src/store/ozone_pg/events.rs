@@ -1532,6 +1532,16 @@ impl OzonePgStore {
             .clone()
             .unwrap_or_else(|| event.subject_did.clone());
         let id = status_identifier(&subject, event.subject_convo_id.as_deref())?;
+        // External IDs are unique per account, across records. This lock must always be taken
+        // before the status lock so that writers cannot deadlock on the pair.
+        if let Some(ext) = event.external_id.as_deref().filter(|s| !s.is_empty()) {
+            let external_key = format!("{}:{ext}:{}", event.action, event.subject_did);
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('ozone_external_id'), hashtext($1))",
+                &[&external_key],
+            )
+            .await?;
+        }
         // Serialize concurrent first-inserts for the same subject where SELECT ... FOR UPDATE
         // would otherwise lock 0 rows and permit double-takedown / lost-update races.
         let lock_key = format!("{}:{}:{}", id.did, id.record_path, id.convo_id);
@@ -3004,9 +3014,12 @@ mod pg_tests {
         .await?;
 
         // The rival holds the child row, then waits on the account lock the event already holds.
-        // The event began waiting first, so its deadlock timer fires first and it is the victim.
+        // The rival's deadlock timer is far longer, so the event is always the victim.
         let mut rival = s.client().await?;
         let rival_tx = rival.transaction().await?;
+        rival_tx
+            .batch_execute("SET LOCAL deadlock_timeout = '30s'")
+            .await?;
         rival_tx
             .execute(
                 r#"SELECT id FROM public.moderation_subject_status WHERE did = $1 AND "recordPath" = $2 FOR UPDATE"#,
@@ -3123,6 +3136,50 @@ mod pg_tests {
             );
             assert!(account.is_ok(), "round {round}: {account:?}");
             assert!(record.is_ok(), "round {round}: {record:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_concurrent_external_id_across_records_is_deduplicated() -> TestResult {
+        let s = store().await?;
+        for round in 0..8 {
+            let did = uniq("extid");
+            let event_for = |path: &str| NewModEvent {
+                subject_uri: Some(format!("at://{did}/{path}")),
+                external_id: Some("ext-1".to_owned()),
+                ..child_event(&did)
+            };
+            let (path_a, path_b) = ("app.bsky.feed.post/aaa", "app.bsky.feed.post/bbb");
+            let (event_a, event_b) = (event_for(path_a), event_for(path_b));
+            let (a, b) = tokio::join!(
+                s.insert_event_and_update_status_tx(&event_a, |_, _| {
+                    Ok(status_effects(&did, path_a, REVIEW_OPEN))
+                }),
+                s.insert_event_and_update_status_tx(&event_b, |_, _| {
+                    Ok(status_effects(&did, path_b, REVIEW_OPEN))
+                }),
+            );
+            let results = [a, b];
+            let succeeded = results.iter().filter(|r| r.is_ok()).count();
+            let duplicates = results
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r,
+                        Err(ModError::Conflict {
+                            code: "DuplicateExternalId",
+                            ..
+                        })
+                    )
+                })
+                .count();
+            assert_eq!(
+                (succeeded, duplicates),
+                (1, 1),
+                "round {round}: {results:?}"
+            );
         }
         Ok(())
     }
