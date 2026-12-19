@@ -299,6 +299,21 @@ fn cursor_predicate(
     }
 }
 
+/// `created_at` is never NULL, so a cursor without a primary has nothing after it.
+fn event_cursor_predicate(
+    direction: SortDirection,
+    cursor: &SpaceCursor,
+    params: &mut Params,
+) -> String {
+    let Some(primary) = &cursor.primary else {
+        return "FALSE".to_owned();
+    };
+    let (_, cmp) = sort_sql(direction);
+    let p = params.bind(primary.clone());
+    let id = params.bind(cursor.id);
+    format!("(s.created_at COLLATE \"C\", s.id) {cmp} ({p}::text, {id}::bigint)")
+}
+
 /// Plain text columns that may be substring-matched. JSON expressions are not
 /// representable here; match those with `@>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,11 +398,11 @@ pub(crate) async fn load_space_status_for_update<C: GenericClient>(
         .map(|r| r.map(|r| r.status))
 }
 
-pub async fn query_space_statuses_with<C: GenericClient>(
-    client: &C,
+/// `None` means the scope grants no space rows.
+fn build_space_statuses_query(
     scope: &ReadScope,
     filter: &SpaceStatusQuery,
-) -> Result<Vec<SpaceStatusRow>, ModError> {
+) -> Result<Option<(String, Params)>, ModError> {
     // Exhaustive on purpose: a new filter field must reach the SQL to compile.
     let SpaceStatusQuery {
         sort,
@@ -417,7 +432,7 @@ pub async fn query_space_statuses_with<C: GenericClient>(
     let limit = bounded(*limit)?;
     let mut params = Params::default();
     let Some(scope_sql) = scope_predicate(scope, &mut params) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let mut wheres = vec![scope_sql];
     wheres.extend(subject_predicates(
@@ -507,6 +522,17 @@ pub async fn query_space_statuses_with<C: GenericClient>(
          ORDER BY {column} COLLATE \"C\" {dir} NULLS LAST, s.id {dir} LIMIT {lim}",
         wheres.join(" AND ")
     );
+    Ok(Some((sql, params)))
+}
+
+pub async fn query_space_statuses_with<C: GenericClient>(
+    client: &C,
+    scope: &ReadScope,
+    filter: &SpaceStatusQuery,
+) -> Result<Vec<SpaceStatusRow>, ModError> {
+    let Some((sql, params)) = build_space_statuses_query(scope, filter)? else {
+        return Ok(Vec::new());
+    };
     let rows = client
         .query(sql.as_str(), &params.refs())
         .await
@@ -514,11 +540,11 @@ pub async fn query_space_statuses_with<C: GenericClient>(
     rows.iter().map(SpaceStatusRow::from_row).collect()
 }
 
-pub async fn query_space_events_with<C: GenericClient>(
-    client: &C,
+/// `None` means the scope grants no space rows.
+fn build_space_events_query(
     scope: &ReadScope,
     filter: &SpaceEventQuery,
-) -> Result<Vec<SpaceEventRow>, ModError> {
+) -> Result<Option<(String, Params)>, ModError> {
     // Exhaustive on purpose: a new filter field must reach the SQL to compile.
     let SpaceEventQuery {
         sort_direction,
@@ -542,7 +568,7 @@ pub async fn query_space_events_with<C: GenericClient>(
     let limit = bounded(*limit)?;
     let mut params = Params::default();
     let Some(scope_sql) = scope_predicate(scope, &mut params) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let mut wheres = vec![scope_sql];
     wheres.extend(subject_predicates(
@@ -603,19 +629,25 @@ pub async fn query_space_events_with<C: GenericClient>(
     }
     let (dir, _) = sort_sql(*sort_direction);
     if let Some(c) = cursor {
-        wheres.push(cursor_predicate(
-            "s.created_at",
-            *sort_direction,
-            c,
-            &mut params,
-        ));
+        wheres.push(event_cursor_predicate(*sort_direction, c, &mut params));
     }
     let lim = params.bind(limit);
     let sql = format!(
         "SELECT {EVENT_COLUMNS} FROM rsky_mod.space_moderation_event s WHERE {} \
-         ORDER BY s.created_at COLLATE \"C\" {dir} NULLS LAST, s.id {dir} LIMIT {lim}",
+         ORDER BY s.created_at COLLATE \"C\" {dir}, s.id {dir} LIMIT {lim}",
         wheres.join(" AND ")
     );
+    Ok(Some((sql, params)))
+}
+
+pub async fn query_space_events_with<C: GenericClient>(
+    client: &C,
+    scope: &ReadScope,
+    filter: &SpaceEventQuery,
+) -> Result<Vec<SpaceEventRow>, ModError> {
+    let Some((sql, params)) = build_space_events_query(scope, filter)? else {
+        return Ok(Vec::new());
+    };
     let rows = client
         .query(sql.as_str(), &params.refs())
         .await
@@ -1185,6 +1217,134 @@ mod pg_tests {
         Ok(())
     }
 
+    fn plan_nodes<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
+        out.push(node);
+        for child in node["Plans"].as_array().into_iter().flatten() {
+            plan_nodes(child, out);
+        }
+    }
+
+    async fn assert_index_order(
+        tx: &tokio_postgres::Transaction<'_>,
+        (sql, params): (String, Params),
+        index: &str,
+        scan_direction: &str,
+    ) -> TestResult {
+        let explain = format!("EXPLAIN (FORMAT JSON) {sql}");
+        let plan: Value = tx
+            .query_one(explain.as_str(), &params.refs())
+            .await?
+            .try_get(0)?;
+        let mut nodes = Vec::new();
+        plan_nodes(&plan[0]["Plan"], &mut nodes);
+        let sorts = nodes
+            .iter()
+            .filter(|n| n["Node Type"].as_str().is_some_and(|t| t.ends_with("Sort")))
+            .count();
+        assert_eq!(sorts, 0, "{plan:#}");
+        assert!(
+            nodes.iter().any(|n| n["Node Type"] == "Index Scan"
+                && n["Index Name"] == index
+                && n["Scan Direction"] == scan_direction),
+            "expected {scan_direction} scan of {index}: {plan:#}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_space_sorts_are_served_by_indexes() -> TestResult {
+        let pool = test_pool()?;
+        let mut client = pool.get().await?;
+        let tx = client.transaction().await?;
+        let tenant = format!("did:plc:plantenant{}", std::process::id());
+        let scope = mint_read_scope(
+            Did::parse(tenant.as_str())?,
+            false,
+            SpaceReadFilter::AllForTenant,
+        );
+        for insert in [
+            "INSERT INTO rsky_mod.space_subject_status
+                (tenant_did, space_did, space_type, space_uri, subject_key, subject_type,
+                 author_did, review_state, last_reported_at, last_reviewed_at, created_at,
+                 updated_at)
+             SELECT $1, 'd', 't', 'u', 'k' || i, 'record', 'a', 'open',
+                    CASE WHEN i % 5 > 0 THEN 'r' || i END, CASE WHEN i % 7 > 0 THEN 'v' || i END,
+                    'now', 'now'
+             FROM generate_series(1, 2000) i",
+            "INSERT INTO rsky_mod.space_moderation_event
+                (tenant_did, space_did, space_type, space_uri, subject_key, subject_type,
+                 author_did, action, created_by, created_at)
+             SELECT $1, 'd', 't', 'u', 'k' || i, 'record', 'a', 'x', 'm', 'c' || i
+             FROM generate_series(1, 2000) i",
+        ] {
+            tx.execute(insert, &[&tenant]).await?;
+        }
+        tx.batch_execute(
+            "SET LOCAL enable_seqscan = off;
+             ANALYZE rsky_mod.space_subject_status;
+             ANALYZE rsky_mod.space_moderation_event;",
+        )
+        .await?;
+
+        let cursor = |primary: &str| {
+            Some(SpaceCursor {
+                primary: Some(primary.to_owned()),
+                id: -1,
+            })
+        };
+        for (sort, sort_direction, index) in [
+            (
+                SpaceStatusSort::LastReportedAt,
+                SortDirection::Desc,
+                "space_status_reported_idx",
+            ),
+            (
+                SpaceStatusSort::LastReportedAt,
+                SortDirection::Asc,
+                "space_status_reported_asc_idx",
+            ),
+            (
+                SpaceStatusSort::LastReviewedAt,
+                SortDirection::Desc,
+                "space_status_reviewed_idx",
+            ),
+            (
+                SpaceStatusSort::LastReviewedAt,
+                SortDirection::Asc,
+                "space_status_reviewed_asc_idx",
+            ),
+        ] {
+            for cursor in [None, cursor("r5")] {
+                let filter = SpaceStatusQuery {
+                    sort,
+                    sort_direction,
+                    cursor,
+                    limit: 10,
+                    ..Default::default()
+                };
+                let query = build_space_statuses_query(&scope, &filter)?.ok_or("no query")?;
+                assert_index_order(&tx, query, index, "Forward").await?;
+            }
+        }
+        for (sort_direction, scan) in [
+            (SortDirection::Desc, "Forward"),
+            (SortDirection::Asc, "Backward"),
+        ] {
+            for cursor in [None, cursor("c5")] {
+                let filter = SpaceEventQuery {
+                    sort_direction,
+                    cursor,
+                    limit: 10,
+                    ..Default::default()
+                };
+                let query = build_space_events_query(&scope, &filter)?.ok_or("no query")?;
+                assert_index_order(&tx, query, "space_event_time_id_idx", scan).await?;
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires-postgres"]
     async fn pg_space_filters_match_literally() -> TestResult {
@@ -1352,6 +1512,37 @@ mod pg_tests {
                 expected,
                 "{filter:?}"
             );
+        }
+        let mut asc = events.clone();
+        for (sort_direction, expected) in [
+            (SortDirection::Asc, asc.clone()),
+            (SortDirection::Desc, {
+                asc.reverse();
+                asc
+            }),
+        ] {
+            let mut cursor = None;
+            for want in expected {
+                let filter = SpaceEventQuery {
+                    limit: 1,
+                    sort_direction,
+                    cursor: cursor.take(),
+                    ..Default::default()
+                };
+                let rows = query_space_events_with(&*tx, &scope, &filter).await?;
+                let row = rows.first().ok_or("page ended early")?;
+                assert_eq!(row.id, want, "{sort_direction:?}");
+                cursor = Some(SpaceCursor {
+                    primary: Some(row.created_at.clone()),
+                    id: row.id,
+                });
+            }
+            let past_end = SpaceEventQuery {
+                cursor,
+                sort_direction,
+                ..base()
+            };
+            assert!(event_ids(&tx, &scope, &past_end).await?.is_empty());
         }
         Ok(())
     }

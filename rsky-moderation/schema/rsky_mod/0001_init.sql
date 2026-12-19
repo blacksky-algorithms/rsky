@@ -34,8 +34,11 @@ CREATE TABLE IF NOT EXISTS rsky_mod.space_subject_status (
     UNIQUE (tenant_did, subject_key)
 );
 
-CREATE INDEX IF NOT EXISTS space_status_reported_idx ON rsky_mod.space_subject_status (tenant_did, last_reported_at DESC NULLS LAST, id DESC);
-CREATE INDEX IF NOT EXISTS space_status_reviewed_idx ON rsky_mod.space_subject_status (tenant_did, last_reviewed_at DESC NULLS LAST, id DESC);
+CREATE INDEX IF NOT EXISTS space_status_reported_idx     ON rsky_mod.space_subject_status (tenant_did, last_reported_at COLLATE "C" DESC NULLS LAST, id DESC);
+CREATE INDEX IF NOT EXISTS space_status_reported_asc_idx ON rsky_mod.space_subject_status (tenant_did, last_reported_at COLLATE "C" ASC NULLS LAST, id ASC);
+CREATE INDEX IF NOT EXISTS space_status_reviewed_idx     ON rsky_mod.space_subject_status (tenant_did, last_reviewed_at COLLATE "C" DESC NULLS LAST, id DESC);
+CREATE INDEX IF NOT EXISTS space_status_reviewed_asc_idx ON rsky_mod.space_subject_status (tenant_did, last_reviewed_at COLLATE "C" ASC NULLS LAST, id ASC);
+CREATE INDEX IF NOT EXISTS space_status_tags_idx         ON rsky_mod.space_subject_status USING GIN (tags);
 CREATE INDEX IF NOT EXISTS space_status_author_idx   ON rsky_mod.space_subject_status (tenant_did, author_did, id DESC);
 CREATE INDEX IF NOT EXISTS space_status_scope_idx    ON rsky_mod.space_subject_status (tenant_did, space_did, space_type, space_uri);
 
@@ -56,9 +59,9 @@ CREATE TABLE IF NOT EXISTS rsky_mod.space_moderation_event (
     created_at         TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS space_event_time_id_idx   ON rsky_mod.space_moderation_event (tenant_did, created_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS space_event_author_idx    ON rsky_mod.space_moderation_event (tenant_did, author_did, created_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS space_event_subject_idx   ON rsky_mod.space_moderation_event (tenant_did, subject_key, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS space_event_time_id_idx   ON rsky_mod.space_moderation_event (tenant_did, created_at COLLATE "C" DESC, id DESC);
+CREATE INDEX IF NOT EXISTS space_event_author_idx    ON rsky_mod.space_moderation_event (tenant_did, author_did, created_at COLLATE "C" DESC, id DESC);
+CREATE INDEX IF NOT EXISTS space_event_subject_idx   ON rsky_mod.space_moderation_event (tenant_did, subject_key, created_at COLLATE "C" DESC, id DESC);
 CREATE INDEX IF NOT EXISTS space_event_scope_idx     ON rsky_mod.space_moderation_event (tenant_did, space_did, space_type, space_uri);
 
 CREATE TABLE IF NOT EXISTS rsky_mod.space_report (
