@@ -22,7 +22,7 @@ pub struct CountKeyset {
     pub id: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum SortDirection {
     Asc,
     #[default]
@@ -253,10 +253,10 @@ pub fn time_id_row_after_cursor(
     Ok(compare_time_id(row_ms, row_id, cursor_ms, cursor.id, direction) == Ordering::Greater)
 }
 
-pub fn compare_nullable_keyset(
-    a_primary: Option<i64>,
+pub fn compare_nullable_keyset<T: Ord>(
+    a_primary: Option<T>,
     a_id: i64,
-    b_primary: Option<i64>,
+    b_primary: Option<T>,
     b_id: i64,
     direction: SortDirection,
 ) -> Ordering {

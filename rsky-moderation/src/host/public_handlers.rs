@@ -186,6 +186,21 @@ fn require_public_read(scope: &ReadScope) -> Result<(), ModError> {
     }
 }
 
+#[cfg(feature = "postgres")]
+fn reads_public_rows(scope: &ReadScope, subject: Option<&str>) -> bool {
+    scope.can_read_public() && !subject.is_some_and(rsky_moderation_core::AtUri::is_space_uri)
+}
+
+#[cfg(feature = "postgres")]
+fn page_json(rows_key: &str, rows: Vec<Value>, cursor: Option<String>) -> Value {
+    let mut out = Map::new();
+    if let Some(c) = cursor {
+        out.insert("cursor".to_owned(), Value::String(c));
+    }
+    out.insert(rows_key.to_owned(), Value::Array(rows));
+    Value::Object(out)
+}
+
 pub(crate) async fn do_query_statuses(
     host: &OzoneHost,
     scope: ReadScope,
@@ -206,149 +221,101 @@ pub(crate) async fn do_query_statuses(
         }
         #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone } => {
-            let filter =
-                parse_query_statuses_filter(&cmd.params, limit, host.clock().now_iso_ms())?;
-            if !include_spaces {
-                let (items, next_cursor) = ozone.query_statuses(&filter).await?;
-                let statuses: Vec<Value> = items
-                    .iter()
-                    .map(|item| format_status_view(&item.status))
-                    .collect();
-                let mut out = Map::new();
-                if let Some(c) = next_cursor {
-                    out.insert("cursor".to_owned(), Value::String(c));
-                }
-                out.insert("subjectStatuses".to_owned(), Value::Array(statuses));
-                return Ok(Value::Object(out));
-            }
             use crate::host::space_handlers::{do_space_query_statuses, space_status_view};
-            use crate::store::space_pg::{SpaceCursor, SpaceStatusQuery, SpaceStatusSort};
             use rsky_moderation_core::cursor::{
-                decode_status_cursor, encode_status_cursor, SortDirection, StatusCursorRow,
-                StatusSortField,
+                decode_status_cursor, encode_status_cursor, StatusCursorRow,
             };
-            use rsky_moderation_core::space_sm::{merge_sorted_pages, DescNullsLastKey};
+            use rsky_moderation_core::filters::{
+                plan_space_status_query, SpaceCursor, SpaceQueryPlan, SpaceStatusSort,
+            };
+            use rsky_moderation_core::space_sm::{merge_sorted_pages, NullsLastKey};
 
-            let space_sort = match filter.sort_field {
-                StatusSortField::LastReviewedAt => SpaceStatusSort::LastReviewedAt,
-                StatusSortField::LastReportedAt => SpaceStatusSort::LastReportedAt,
-                _ => {
-                    return Err(ModError::InvalidRequest(
-                        "sortField is not supported for space-scoped queries".to_owned(),
-                    ));
+            let mut filter =
+                parse_query_statuses_filter(&cmd.params, limit, host.clock().now_iso_ms())?;
+            let fetch_limit = limit.saturating_add(1);
+            let plan = if include_spaces {
+                let cursor = decode_status_cursor(filter.cursor.as_deref())?.map(|c| SpaceCursor {
+                    primary: c.primary,
+                    id: c.id,
+                });
+                plan_space_status_query(&filter, fetch_limit, cursor)
+            } else {
+                SpaceQueryPlan::ExcludeSpaces
+            };
+            let read_public =
+                !include_spaces || reads_public_rows(&scope, filter.subject.as_deref());
+            let space_filter = match plan {
+                SpaceQueryPlan::Include(space_filter) => space_filter,
+                SpaceQueryPlan::ExcludeSpaces => {
+                    let (items, cursor) = if read_public {
+                        ozone.query_statuses(&filter).await?
+                    } else {
+                        (Vec::new(), None)
+                    };
+                    let statuses = items
+                        .iter()
+                        .map(|item| format_status_view(&item.status))
+                        .collect();
+                    return Ok(page_json("subjectStatuses", statuses, cursor));
                 }
             };
-            if matches!(filter.sort_direction, SortDirection::Asc) {
-                return Err(ModError::InvalidRequest(
-                    "sortDirection=asc is not supported for space-scoped queries".to_owned(),
-                ));
-            }
-            if filter.only_muted
-                || !filter.ignore_subjects.is_empty()
-                || !filter.collections.is_empty()
-                || filter.reported_after.is_some()
-                || filter.reported_before.is_some()
-                || filter.reviewed_after.is_some()
-                || filter.reviewed_before.is_some()
-                || filter.min_priority_score.is_some()
-            {
-                return Err(ModError::InvalidRequest(
-                    "requested filter is not supported for space-scoped queries".to_owned(),
-                ));
-            }
-            let space_cursor =
-                decode_status_cursor(filter.cursor.as_deref())?.map(|decoded| SpaceCursor {
-                    primary: decoded.primary,
-                    id: decoded.id,
-                });
-            let subject_is_space = filter
-                .subject
-                .as_deref()
-                .is_some_and(rsky_moderation_core::AtUri::is_space_uri);
-            let public_rows = if scope.can_read_public() && !subject_is_space {
-                let mut pub_filter = filter.clone();
-                pub_filter.limit = limit.saturating_add(1);
-                let (items, _) = ozone.query_statuses(&pub_filter).await?;
+            let key = |reviewed_at: &Option<String>, reported_at: &Option<String>, id: i64| {
+                let primary = match space_filter.sort {
+                    SpaceStatusSort::LastReviewedAt => reviewed_at,
+                    SpaceStatusSort::LastReportedAt => reported_at,
+                };
+                NullsLastKey {
+                    direction: space_filter.sort_direction,
+                    primary: primary.clone(),
+                    id,
+                }
+            };
+            let public_rows: Vec<(NullsLastKey, Value)> = if read_public {
+                filter.limit = fetch_limit;
+                let (items, _) = ozone.query_statuses(&filter).await?;
                 items
-                    .into_iter()
+                    .iter()
                     .map(|item| {
-                        let primary = match space_sort {
-                            SpaceStatusSort::LastReviewedAt => item.status.last_reviewed_at.clone(),
-                            SpaceStatusSort::LastReportedAt => item.status.last_reported_at.clone(),
-                        };
-                        let key = DescNullsLastKey {
-                            primary,
-                            id: i64::from(item.status.id),
-                        };
-                        (key, format_status_view(&item.status))
+                        let s = &item.status;
+                        (
+                            key(&s.last_reviewed_at, &s.last_reported_at, i64::from(s.id)),
+                            format_status_view(s),
+                        )
                     })
-                    .collect::<Vec<_>>()
+                    .collect()
             } else {
                 Vec::new()
             };
-            let space_filter = SpaceStatusQuery {
-                sort: space_sort,
-                limit: limit.saturating_add(1),
-                cursor: space_cursor,
-                subject_key: filter.subject.clone(),
-                review_state: filter.review_state.clone(),
-                takendown: if filter.takendown { Some(true) } else { None },
-                appealed: filter.appealed,
-                include_muted: filter.include_muted,
-                now_iso: Some(filter.now_iso.clone()),
-                tags: filter.tags.clone(),
-                exclude_tags: filter.exclude_tags.clone(),
-                last_reviewed_by: filter.last_reviewed_by.clone(),
-            };
-            let space_rows: Vec<(DescNullsLastKey, Value)> =
-                do_space_query_statuses(host, &scope, &space_filter)
-                    .await?
-                    .into_iter()
-                    .map(|row| Ok((space_sort.key(&row), to_json(&space_status_view(&row))?)))
-                    .collect::<Result<_, ModError>>()?;
+            let space_rows = do_space_query_statuses(host, &scope, &space_filter)
+                .await?
+                .iter()
+                .map(|row| {
+                    let s = &row.status;
+                    Ok((
+                        key(&s.last_reviewed_at, &s.last_reported_at, row.id),
+                        to_json(&space_status_view(row))?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, ModError>>()?;
             let page_limit = usize::try_from(limit).unwrap_or(50);
             let (merged, has_more) =
                 merge_sorted_pages(public_rows, space_rows, page_limit, |(k, _)| k.clone());
-            let core_sort = match space_sort {
-                SpaceStatusSort::LastReviewedAt => StatusSortField::LastReviewedAt,
-                SpaceStatusSort::LastReportedAt => StatusSortField::LastReportedAt,
-            };
-            let next_cursor = if has_more {
-                merged
-                    .last()
-                    .map(|(k, _)| {
-                        let row = StatusCursorRow {
+            let next_cursor = merged
+                .last()
+                .filter(|_| has_more)
+                .map(|(k, _)| {
+                    encode_status_cursor(
+                        filter.sort_field,
+                        &StatusCursorRow {
                             id: k.id,
-                            last_reported_at: if matches!(
-                                space_sort,
-                                SpaceStatusSort::LastReportedAt
-                            ) {
-                                k.primary.as_deref()
-                            } else {
-                                None
-                            },
-                            last_reviewed_at: if matches!(
-                                space_sort,
-                                SpaceStatusSort::LastReviewedAt
-                            ) {
-                                k.primary.as_deref()
-                            } else {
-                                None
-                            },
-                        };
-                        encode_status_cursor(core_sort, &row)
-                    })
-                    .transpose()?
-            } else {
-                None
-            };
-            let statuses: Vec<Value> = merged.into_iter().map(|(_, v)| v).collect();
-            let mut out = Map::new();
-            if let Some(c) = next_cursor {
-                out.insert("cursor".to_owned(), Value::String(c));
-            }
-            out.insert("subjectStatuses".to_owned(), Value::Array(statuses));
-            Ok(Value::Object(out))
+                            last_reported_at: k.primary.as_deref(),
+                            last_reviewed_at: k.primary.as_deref(),
+                        },
+                    )
+                })
+                .transpose()?;
+            let statuses = merged.into_iter().map(|(_, v)| v).collect();
+            Ok(page_json("subjectStatuses", statuses, next_cursor))
         }
     }
 }
@@ -373,121 +340,80 @@ pub(crate) async fn do_query_events(
         }
         #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone } => {
-            let filter = parse_query_events_filter(&cmd.params, limit)?;
-            if !include_spaces {
-                let (items, next_cursor) = ozone.query_events(&filter).await?;
-                let events: Vec<Value> = items.iter().map(format_event_view).collect();
-                let mut out = Map::new();
-                if let Some(c) = next_cursor {
-                    out.insert("cursor".to_owned(), Value::String(c));
-                }
-                out.insert("events".to_owned(), Value::Array(events));
-                return Ok(Value::Object(out));
-            }
             use crate::host::space_handlers::{do_space_query_events, format_space_event_view};
-            use crate::store::space_pg::{SpaceCursor, SpaceEventQuery};
             use rsky_moderation_core::cursor::{
                 decode_time_id_cursor, format_time_id_cursor, TimeIdKeyset,
             };
-            use rsky_moderation_core::space_sm::{merge_sorted_pages, DescNullsLastKey};
+            use rsky_moderation_core::filters::{
+                plan_space_event_query, SpaceCursor, SpaceQueryPlan,
+            };
+            use rsky_moderation_core::space_sm::{merge_sorted_pages, NullsLastKey};
 
-            if matches!(
-                filter.sort_direction,
-                rsky_moderation_core::cursor::SortDirection::Asc
-            ) {
-                return Err(ModError::InvalidRequest(
-                    "sortDirection=asc is not supported for space-scoped queries".to_owned(),
-                ));
-            }
-            if !filter.collections.is_empty()
-                || filter.has_comment
-                || filter.comment.is_some()
-                || !filter.added_labels.is_empty()
-                || !filter.removed_labels.is_empty()
-                || !filter.added_tags.is_empty()
-                || !filter.removed_tags.is_empty()
-                || !filter.report_types.is_empty()
-                || !filter.policies.is_empty()
-                || !filter.mod_tool.is_empty()
-                || filter.batch_id.is_some()
-                || filter.age_assurance_state.is_some()
-            {
-                return Err(ModError::InvalidRequest(
-                    "requested filter is not supported for space-scoped queries".to_owned(),
-                ));
-            }
-            let space_cursor =
-                decode_time_id_cursor(filter.cursor.as_deref())?.map(|decoded| SpaceCursor {
-                    primary: Some(decoded.primary),
-                    id: decoded.id,
-                });
-            let subject_is_space = filter
-                .subject
-                .as_deref()
-                .is_some_and(rsky_moderation_core::AtUri::is_space_uri);
-            let public_rows = if scope.can_read_public() && !subject_is_space {
-                let mut pub_filter = filter.clone();
-                pub_filter.limit = limit.saturating_add(1);
-                let (items, _) = ozone.query_events(&pub_filter).await?;
+            let mut filter = parse_query_events_filter(&cmd.params, limit)?;
+            let fetch_limit = limit.saturating_add(1);
+            let plan = if include_spaces {
+                let cursor =
+                    decode_time_id_cursor(filter.cursor.as_deref())?.map(|c| SpaceCursor {
+                        primary: Some(c.primary),
+                        id: c.id,
+                    });
+                plan_space_event_query(&filter, fetch_limit, cursor)
+            } else {
+                SpaceQueryPlan::ExcludeSpaces
+            };
+            let read_public =
+                !include_spaces || reads_public_rows(&scope, filter.subject.as_deref());
+            let space_filter = match plan {
+                SpaceQueryPlan::Include(space_filter) => space_filter,
+                SpaceQueryPlan::ExcludeSpaces => {
+                    let (items, cursor) = if read_public {
+                        ozone.query_events(&filter).await?
+                    } else {
+                        (Vec::new(), None)
+                    };
+                    let events = items.iter().map(format_event_view).collect();
+                    return Ok(page_json("events", events, cursor));
+                }
+            };
+            let key = |created_at: &str, id: i64| NullsLastKey {
+                direction: space_filter.sort_direction,
+                primary: Some(created_at.to_owned()),
+                id,
+            };
+            let public_rows: Vec<(NullsLastKey, Value)> = if read_public {
+                filter.limit = fetch_limit;
+                let (items, _) = ozone.query_events(&filter).await?;
                 items
-                    .into_iter()
+                    .iter()
                     .map(|row| {
-                        let key = DescNullsLastKey {
-                            primary: Some(row.created_at.clone()),
-                            id: i64::from(row.id),
-                        };
-                        (key, format_event_view(&row))
+                        (
+                            key(&row.created_at, i64::from(row.id)),
+                            format_event_view(row),
+                        )
                     })
-                    .collect::<Vec<_>>()
+                    .collect()
             } else {
                 Vec::new()
             };
-            let space_filter = SpaceEventQuery {
-                limit: limit.saturating_add(1),
-                cursor: space_cursor,
-                subject_key: filter.subject.clone(),
-                types: filter.types.clone(),
-                created_by: filter.created_by.clone(),
-                created_after: filter.created_after.clone(),
-                created_before: filter.created_before.clone(),
-            };
-            let space_rows: Vec<(DescNullsLastKey, Value)> =
-                do_space_query_events(host, &scope, &space_filter)
-                    .await?
-                    .into_iter()
-                    .map(|row| {
-                        let key = DescNullsLastKey {
-                            primary: Some(row.created_at.clone()),
-                            id: row.id,
-                        };
-                        (key, format_space_event_view(&row))
-                    })
-                    .collect();
+            let space_rows = do_space_query_events(host, &scope, &space_filter)
+                .await?
+                .iter()
+                .map(|row| (key(&row.created_at, row.id), format_space_event_view(row)))
+                .collect();
             let page_limit = usize::try_from(limit).unwrap_or(50);
             let (merged, has_more) =
                 merge_sorted_pages(public_rows, space_rows, page_limit, |(k, _)| k.clone());
-            let next_cursor = if has_more {
-                merged
-                    .last()
-                    .and_then(|(k, _)| {
-                        k.primary.as_deref().map(|ts| {
-                            format_time_id_cursor(&TimeIdKeyset {
-                                primary: ts.to_owned(),
-                                id: k.id,
-                            })
-                        })
-                    })
-                    .transpose()?
-            } else {
-                None
-            };
-            let events: Vec<Value> = merged.into_iter().map(|(_, v)| v).collect();
-            let mut out = Map::new();
-            if let Some(c) = next_cursor {
-                out.insert("cursor".to_owned(), Value::String(c));
-            }
-            out.insert("events".to_owned(), Value::Array(events));
-            Ok(Value::Object(out))
+            let next_cursor = merged
+                .last()
+                .filter(|_| has_more)
+                .and_then(|(k, _)| {
+                    k.primary
+                        .clone()
+                        .map(|primary| format_time_id_cursor(&TimeIdKeyset { primary, id: k.id }))
+                })
+                .transpose()?;
+            let events = merged.into_iter().map(|(_, v)| v).collect();
+            Ok(page_json("events", events, next_cursor))
         }
     }
 }

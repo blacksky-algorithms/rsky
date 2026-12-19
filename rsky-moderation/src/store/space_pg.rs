@@ -1,8 +1,14 @@
 use crate::authz::ReadScope;
 use crate::store::SpaceCommitOutcome;
 use deadpool_postgres::Pool;
+use rsky_moderation_core::cursor::SortDirection;
+use rsky_moderation_core::filters::SpaceSubjectMatch;
+pub use rsky_moderation_core::filters::{
+    SpaceCursor, SpaceEventFilter as SpaceEventQuery, SpaceStatusFilter as SpaceStatusQuery,
+    SpaceStatusSort,
+};
 use rsky_moderation_core::space_sm::{
-    DescNullsLastKey, SpaceBanOp, SpaceStatusRecord, OUTBOX_OP_CREATE, OUTBOX_OP_DELETE,
+    SpaceBanOp, SpaceStatusRecord, OUTBOX_OP_CREATE, OUTBOX_OP_DELETE, SUBJECT_TYPE_RECORD,
 };
 use rsky_moderation_core::{ModError, ModSubject, SpaceReadFilter, SpaceWritePlan};
 use serde_json::Value;
@@ -193,72 +199,10 @@ impl SpaceEventRow {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SpaceStatusSort {
-    #[default]
-    LastReportedAt,
-    LastReviewedAt,
-}
-
-impl SpaceStatusSort {
-    fn column(self) -> &'static str {
-        match self {
-            Self::LastReportedAt => "s.last_reported_at",
-            Self::LastReviewedAt => "s.last_reviewed_at",
-        }
-    }
-
-    pub fn key(self, row: &SpaceStatusRow) -> DescNullsLastKey {
-        let primary = match self {
-            Self::LastReportedAt => row.status.last_reported_at.clone(),
-            Self::LastReviewedAt => row.status.last_reviewed_at.clone(),
-        };
-        DescNullsLastKey {
-            primary,
-            id: row.id,
-        }
-    }
-}
-
-/// Keyset position: rows strictly after `(primary, id)` in
-/// `primary DESC NULLS LAST, id DESC` order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpaceCursor {
-    pub primary: Option<String>,
-    pub id: i64,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct SpaceStatusQuery {
-    pub sort: SpaceStatusSort,
-    pub limit: i64,
-    pub cursor: Option<SpaceCursor>,
-    pub subject_key: Option<String>,
-    pub review_state: Option<String>,
-    pub takendown: Option<bool>,
-    pub appealed: Option<bool>,
-    pub include_muted: bool,
-    pub now_iso: Option<String>,
-    pub tags: Vec<String>,
-    pub exclude_tags: Vec<String>,
-    pub last_reviewed_by: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct SpaceEventQuery {
-    pub limit: i64,
-    pub cursor: Option<SpaceCursor>,
-    pub subject_key: Option<String>,
-    pub types: Vec<String>,
-    pub created_by: Option<String>,
-    pub created_after: Option<String>,
-    pub created_before: Option<String>,
-}
-
-pub fn event_key(row: &SpaceEventRow) -> DescNullsLastKey {
-    DescNullsLastKey {
-        primary: Some(row.created_at.clone()),
-        id: row.id,
+fn status_sort_column(sort: SpaceStatusSort) -> &'static str {
+    match sort {
+        SpaceStatusSort::LastReportedAt => "s.last_reported_at",
+        SpaceStatusSort::LastReviewedAt => "s.last_reviewed_at",
     }
 }
 
@@ -327,18 +271,73 @@ fn scope_predicate(scope: &ReadScope, params: &mut Params) -> Option<String> {
     }
 }
 
-fn cursor_predicate(column: &str, cursor: &SpaceCursor, params: &mut Params) -> String {
+fn sort_sql(direction: SortDirection) -> (&'static str, &'static str) {
+    match direction {
+        SortDirection::Asc => ("ASC", ">"),
+        SortDirection::Desc => ("DESC", "<"),
+    }
+}
+
+fn cursor_predicate(
+    column: &str,
+    direction: SortDirection,
+    cursor: &SpaceCursor,
+    params: &mut Params,
+) -> String {
+    let (_, cmp) = sort_sql(direction);
     let id = params.bind(cursor.id);
     match &cursor.primary {
         Some(p) => {
             let p = params.bind(p.clone());
             format!(
-                "(({column} COLLATE \"C\" < {p} COLLATE \"C\") \
-                 OR ({column} = {p} AND s.id < {id}) OR {column} IS NULL)"
+                "(({column} COLLATE \"C\" {cmp} {p} COLLATE \"C\") \
+                 OR ({column} = {p} AND s.id {cmp} {id}) OR {column} IS NULL)"
             )
         }
-        None => format!("({column} IS NULL AND s.id < {id})"),
+        None => format!("({column} IS NULL AND s.id {cmp} {id})"),
     }
+}
+
+/// Case-insensitive substring match with LIKE wildcards taken literally.
+fn contains_predicate(expr: &str, needle: &str, params: &mut Params) -> String {
+    let escaped = needle
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let p = params.bind(format!("%{escaped}%"));
+    format!("{expr} ILIKE {p} ESCAPE '\\'")
+}
+
+fn subject_predicates(
+    subject: &Option<SpaceSubjectMatch>,
+    subject_type: Option<&'static str>,
+    collections: &[String],
+    params: &mut Params,
+) -> Vec<String> {
+    let mut wheres = Vec::new();
+    match subject {
+        Some(SpaceSubjectMatch::Key(k)) => {
+            wheres.push(format!("s.subject_key = {}", params.bind(k.clone())));
+        }
+        Some(SpaceSubjectMatch::Author(did)) => {
+            wheres.push(format!("s.author_did = {}", params.bind(did.clone())));
+        }
+        None => {}
+    }
+    if let Some(t) = subject_type {
+        wheres.push(format!("s.subject_type = {}", params.bind(t)));
+    }
+    if !collections.is_empty() {
+        let record = params.bind(SUBJECT_TYPE_RECORD);
+        let cols = params.bind(collections.to_vec());
+        // Anchored on the row's own space and author so a space type that is
+        // itself a collection NSID cannot match.
+        wheres.push(format!(
+            "s.subject_type = {record} AND EXISTS (SELECT 1 FROM unnest({cols}::text[]) AS c(nsid) \
+             WHERE starts_with(s.subject_key, s.space_uri || '/' || s.author_did || '/' || c.nsid || '/'))"
+        ));
+    }
+    wheres
 }
 
 fn bounded(limit: i64) -> Result<i64, ModError> {
@@ -379,29 +378,76 @@ pub async fn query_space_statuses_with<C: GenericClient>(
         return Ok(Vec::new());
     };
     let mut wheres = vec![scope_sql];
-    if let Some(k) = &filter.subject_key {
-        wheres.push(format!("s.subject_key = {}", params.bind(k.clone())));
+    wheres.extend(subject_predicates(
+        &filter.subject,
+        filter.subject_type,
+        &filter.collections,
+        &mut params,
+    ));
+    if let Some(q) = &filter.queue {
+        let seed = params.bind(q.seed.clone());
+        let count = params.bind(q.count);
+        let index = params.bind(q.index);
+        // Widened before ABS because ABS(int4 minimum) overflows.
+        wheres.push(format!(
+            "ABS(HASHTEXT({seed}::text || s.author_did)::bigint) % {count}::bigint = {index}::bigint"
+        ));
+    }
+    if !filter.ignore_dids.is_empty() {
+        wheres.push(format!(
+            "s.author_did != ALL({}::text[])",
+            params.bind(filter.ignore_dids.clone())
+        ));
+    }
+    if !filter.ignore_subject_keys.is_empty() {
+        wheres.push(format!(
+            "s.subject_key != ALL({}::text[])",
+            params.bind(filter.ignore_subject_keys.clone())
+        ));
     }
     if let Some(r) = &filter.review_state {
         wheres.push(format!("s.review_state = {}", params.bind(r.clone())));
     }
-    if let Some(t) = filter.takendown {
-        wheres.push(format!("s.takendown = {}", params.bind(t)));
+    if let Some(by) = &filter.last_reviewed_by {
+        wheres.push(format!("s.last_reviewed_by = {}", params.bind(by.clone())));
+    }
+    for (column, cmp, value) in [
+        ("s.last_reviewed_at", ">", &filter.reviewed_after),
+        ("s.last_reviewed_at", "<", &filter.reviewed_before),
+        // Ozone 0.10.9 filters reportedAfter on lastReviewedAt; kept for wire parity.
+        ("s.last_reviewed_at", ">", &filter.reported_after),
+        ("s.last_reported_at", "<", &filter.reported_before),
+    ] {
+        if let Some(v) = value {
+            wheres.push(format!(
+                "{column} COLLATE \"C\" {cmp} {}",
+                params.bind(v.clone())
+            ));
+        }
+    }
+    if filter.takendown {
+        wheres.push("s.takendown".to_owned());
     }
     if let Some(a) = filter.appealed {
         wheres.push(format!("s.appealed = {}", params.bind(a)));
     }
     if !filter.include_muted {
-        if let Some(now) = &filter.now_iso {
-            let p = params.bind(now.clone());
-            wheres.push(format!("(s.mute_until IS NULL OR s.mute_until <= {p})"));
-        }
-    }
-    if !filter.tags.is_empty() {
+        let now = params.bind(filter.now_iso.clone());
         wheres.push(format!(
-            "s.tags @> {}::text[]",
-            params.bind(filter.tags.clone())
+            "(s.mute_until IS NULL OR s.mute_until COLLATE \"C\" < {now})"
         ));
+    }
+    if filter.only_muted {
+        let now = params.bind(filter.now_iso.clone());
+        wheres.push(format!("s.mute_until COLLATE \"C\" > {now}"));
+    }
+    if !filter.tag_groups.is_empty() {
+        let ors: Vec<String> = filter
+            .tag_groups
+            .iter()
+            .map(|g| format!("s.tags @> {}::text[]", params.bind(g.clone())))
+            .collect();
+        wheres.push(format!("({})", ors.join(" OR ")));
     }
     if !filter.exclude_tags.is_empty() {
         wheres.push(format!(
@@ -409,17 +455,20 @@ pub async fn query_space_statuses_with<C: GenericClient>(
             params.bind(filter.exclude_tags.clone())
         ));
     }
-    if let Some(by) = &filter.last_reviewed_by {
-        wheres.push(format!("s.last_reviewed_by = {}", params.bind(by.clone())));
-    }
-    let column = filter.sort.column();
+    let column = status_sort_column(filter.sort);
+    let (dir, _) = sort_sql(filter.sort_direction);
     if let Some(c) = &filter.cursor {
-        wheres.push(cursor_predicate(column, c, &mut params));
+        wheres.push(cursor_predicate(
+            column,
+            filter.sort_direction,
+            c,
+            &mut params,
+        ));
     }
     let lim = params.bind(limit);
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM rsky_mod.space_subject_status s WHERE {} \
-         ORDER BY {column} COLLATE \"C\" DESC NULLS LAST, s.id DESC LIMIT {lim}",
+         ORDER BY {column} COLLATE \"C\" {dir} NULLS LAST, s.id {dir} LIMIT {lim}",
         wheres.join(" AND ")
     );
     let rows = client
@@ -440,9 +489,12 @@ pub async fn query_space_events_with<C: GenericClient>(
         return Ok(Vec::new());
     };
     let mut wheres = vec![scope_sql];
-    if let Some(k) = &filter.subject_key {
-        wheres.push(format!("s.subject_key = {}", params.bind(k.clone())));
-    }
+    wheres.extend(subject_predicates(
+        &filter.subject,
+        filter.subject_type,
+        &filter.collections,
+        &mut params,
+    ));
     if !filter.types.is_empty() {
         wheres.push(format!(
             "s.action = ANY({}::text[])",
@@ -464,13 +516,61 @@ pub async fn query_space_events_with<C: GenericClient>(
     if let Some(c) = &filter.created_by {
         wheres.push(format!("s.created_by = {}", params.bind(c.clone())));
     }
+    if filter.has_comment {
+        wheres.push("s.comment IS NOT NULL".to_owned());
+    }
+    if !filter.comment_keywords.is_empty() {
+        let ors: Vec<String> = filter
+            .comment_keywords
+            .iter()
+            .map(|k| contains_predicate("s.comment", k, &mut params))
+            .collect();
+        wheres.push(format!("({})", ors.join(" OR ")));
+    }
+    for label in &filter.added_labels {
+        wheres.push(contains_predicate(
+            "s.meta->>'createLabelVals'",
+            label,
+            &mut params,
+        ));
+    }
+    for label in &filter.removed_labels {
+        wheres.push(contains_predicate(
+            "s.meta->>'negateLabelVals'",
+            label,
+            &mut params,
+        ));
+    }
+    for (key, tags) in [
+        ("add", &filter.added_tags),
+        ("remove", &filter.removed_tags),
+    ] {
+        if !tags.is_empty() {
+            wheres.push(format!(
+                "s.meta->'{key}' @> {}::jsonb",
+                params.bind(Value::from(tags.clone()))
+            ));
+        }
+    }
+    if !filter.report_types.is_empty() {
+        wheres.push(format!(
+            "s.meta->>'reportType' = ANY({}::text[])",
+            params.bind(filter.report_types.clone())
+        ));
+    }
+    let (dir, _) = sort_sql(filter.sort_direction);
     if let Some(c) = &filter.cursor {
-        wheres.push(cursor_predicate("s.created_at", c, &mut params));
+        wheres.push(cursor_predicate(
+            "s.created_at",
+            filter.sort_direction,
+            c,
+            &mut params,
+        ));
     }
     let lim = params.bind(limit);
     let sql = format!(
         "SELECT {EVENT_COLUMNS} FROM rsky_mod.space_moderation_event s WHERE {} \
-         ORDER BY s.created_at COLLATE \"C\" DESC NULLS LAST, s.id DESC LIMIT {lim}",
+         ORDER BY s.created_at COLLATE \"C\" {dir} NULLS LAST, s.id {dir} LIMIT {lim}",
         wheres.join(" AND ")
     );
     let rows = client
@@ -928,4 +1028,219 @@ where
     let outcome = apply_space_plan(&tx, &plan).await?;
     tx.commit().await.map_err(pg_err)?;
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use crate::authz::mint_read_scope;
+    use deadpool_postgres::{Config, Runtime};
+    use rsky_moderation_core::Did;
+    use serde_json::json;
+    use tokio_postgres::NoTls;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const SPACE_DID: &str = "did:plc:filterspace";
+    const AUTHOR: &str = "did:plc:filterauthor";
+    const POST: &str = "app.bsky.feed.post";
+    const LIKE: &str = "app.bsky.feed.like";
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|i| (*i).to_owned()).collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_space_filters_match_literally() -> TestResult {
+        let mut cfg = Config::new();
+        cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
+        let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls)?;
+        let mut client = pool.get().await?;
+        // Rolled back on drop, so other suites never see these rows.
+        let tx = client.transaction().await?;
+        let tenant = format!("did:plc:filtertenant{}", std::process::id());
+        let scope = mint_read_scope(
+            Did::parse(tenant.as_str())?,
+            false,
+            SpaceReadFilter::AllForTenant,
+        );
+
+        // The space type equals a collection NSID, so a loose `%/post/%` match
+        // would wrongly select the like.
+        let space_uri = format!("at:space/{SPACE_DID}/{POST}/skey");
+        let mut statuses = Vec::new();
+        for (collection, tags, reviewed) in [
+            (POST, ["a", "b"], None),
+            (LIKE, ["a", "c"], Some("2026-01-01T00:00:02.000Z")),
+            (LIKE, ["d", "d"], Some("2026-01-01T00:00:01.000Z")),
+            (LIKE, ["e", "e"], None),
+        ] {
+            let key = format!("{space_uri}/{AUTHOR}/{collection}/rkey{}", statuses.len());
+            let id: i64 = tx
+                .query_one(
+                    "INSERT INTO rsky_mod.space_subject_status
+                        (tenant_did, space_did, space_type, space_uri, subject_key, subject_type,
+                         author_did, review_state, last_reviewed_at, tags, created_at, updated_at)
+                     VALUES ($1, $2, $3, $4, $5, 'record', $6, 'open', $7, $8, 'now', 'now')
+                     RETURNING id",
+                    &[
+                        &tenant,
+                        &SPACE_DID,
+                        &POST,
+                        &space_uri,
+                        &key,
+                        &AUTHOR,
+                        &reviewed,
+                        &strings(&tags),
+                    ],
+                )
+                .await?
+                .get(0);
+            statuses.push(id);
+        }
+        let base = || SpaceStatusQuery {
+            limit: 10,
+            include_muted: true,
+            sort: SpaceStatusSort::LastReviewedAt,
+            ..Default::default()
+        };
+        let asc = [statuses[2], statuses[1], statuses[3], statuses[0]];
+        let desc = [statuses[1], statuses[2], statuses[0], statuses[3]];
+        for (filter, expected) in [
+            (base(), desc.to_vec()),
+            (
+                SpaceStatusQuery {
+                    sort_direction: SortDirection::Asc,
+                    ..base()
+                },
+                asc.to_vec(),
+            ),
+            (
+                SpaceStatusQuery {
+                    collections: strings(&[POST]),
+                    ..base()
+                },
+                vec![statuses[0]],
+            ),
+            (
+                SpaceStatusQuery {
+                    collections: strings(&["app.bsky.feed.%"]),
+                    ..base()
+                },
+                Vec::new(),
+            ),
+            (
+                SpaceStatusQuery {
+                    tag_groups: vec![strings(&["a", "b"]), strings(&["d"])],
+                    ..base()
+                },
+                vec![statuses[2], statuses[0]],
+            ),
+            (
+                SpaceStatusQuery {
+                    exclude_tags: strings(&["a", "e"]),
+                    ..base()
+                },
+                vec![statuses[2]],
+            ),
+        ] {
+            let ids: Vec<i64> = query_space_statuses_with(&*tx, &scope, &filter)
+                .await?
+                .iter()
+                .map(|r| r.id)
+                .collect();
+            assert_eq!(ids, expected, "{filter:?}");
+        }
+        for (direction, expected) in [(SortDirection::Asc, asc), (SortDirection::Desc, desc)] {
+            let mut cursor = None;
+            for want in expected {
+                let rows = query_space_statuses_with(
+                    &*tx,
+                    &scope,
+                    &SpaceStatusQuery {
+                        limit: 1,
+                        sort_direction: direction,
+                        cursor: cursor.take(),
+                        ..base()
+                    },
+                )
+                .await?;
+                let row = rows.first().ok_or("page ended early")?;
+                assert_eq!(row.id, want, "{direction:?}");
+                cursor = Some(SpaceCursor {
+                    primary: row.status.last_reviewed_at.clone(),
+                    id: row.id,
+                });
+            }
+        }
+
+        let mut events = Vec::new();
+        for (comment, meta) in [
+            (Some("100% Sure"), json!({"createLabelVals": ["a_b"]})),
+            (Some("100 sure"), json!({"createLabelVals": ["axb"]})),
+            (Some("back\\slash"), json!({"add": ["x", "y"]})),
+            (None, json!({"add": ["x"]})),
+        ] {
+            let created_at = format!("2026-01-01T00:00:0{}.000Z", events.len());
+            let id: i64 = tx
+                .query_one(
+                    SQL_INSERT_SPACE_EVENT,
+                    &[
+                        &tenant,
+                        &SPACE_DID,
+                        &POST,
+                        &space_uri,
+                        &space_uri,
+                        &"space",
+                        &SPACE_DID,
+                        &None::<String>,
+                        &"action",
+                        &AUTHOR,
+                        &comment,
+                        &meta,
+                        &created_at,
+                    ],
+                )
+                .await?
+                .get(0);
+            events.push(id);
+        }
+        let base = || SpaceEventQuery {
+            limit: 10,
+            sort_direction: SortDirection::Asc,
+            ..Default::default()
+        };
+        for (filter, expected) in [
+            (
+                SpaceEventQuery {
+                    comment_keywords: strings(&["0% s", "K\\S"]),
+                    ..base()
+                },
+                vec![events[0], events[2]],
+            ),
+            (
+                SpaceEventQuery {
+                    added_labels: strings(&["a_b"]),
+                    ..base()
+                },
+                vec![events[0]],
+            ),
+            (
+                SpaceEventQuery {
+                    added_tags: strings(&["x", "y"]),
+                    ..base()
+                },
+                vec![events[2]],
+            ),
+        ] {
+            let ids: Vec<i64> = query_space_events_with(&*tx, &scope, &filter)
+                .await?
+                .iter()
+                .map(|r| r.id)
+                .collect();
+            assert_eq!(ids, expected, "{filter:?}");
+        }
+        Ok(())
+    }
 }

@@ -518,6 +518,10 @@ pub fn status_identifier(
 }
 
 pub use rsky_moderation_core::cursor::{SortDirection, StatusSortField};
+use rsky_moderation_core::filters::parse_tag_groups;
+pub use rsky_moderation_core::filters::{
+    QueryEventsFilter, QueryStatusesFilter, SubjectTypeFilter,
+};
 
 fn sort_dir_sql(d: SortDirection) -> &'static str {
     match d {
@@ -548,92 +552,6 @@ fn status_sort_is_time(f: StatusSortField) -> bool {
         f,
         StatusSortField::LastReportedAt | StatusSortField::LastReviewedAt
     )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SubjectTypeFilter {
-    Account,
-    Record,
-    Conversation,
-}
-
-impl SubjectTypeFilter {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "account" => Some(Self::Account),
-            "record" => Some(Self::Record),
-            "conversation" => Some(Self::Conversation),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct QueryEventsFilter {
-    pub types: Vec<String>,
-    pub created_by: Option<String>,
-    pub sort_direction: SortDirection,
-    pub created_after: Option<String>,
-    pub created_before: Option<String>,
-    pub subject: Option<String>,
-    pub collections: Vec<String>,
-    pub subject_type: Option<SubjectTypeFilter>,
-    pub include_all_user_records: bool,
-    pub has_comment: bool,
-    pub comment: Option<String>,
-    pub added_labels: Vec<String>,
-    pub removed_labels: Vec<String>,
-    pub added_tags: Vec<String>,
-    pub removed_tags: Vec<String>,
-    pub report_types: Vec<String>,
-    pub policies: Vec<String>,
-    pub mod_tool: Vec<String>,
-    pub batch_id: Option<String>,
-    pub age_assurance_state: Option<String>,
-    pub with_strike: Option<bool>,
-    pub limit: i64,
-    pub cursor: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct QueryStatusesFilter {
-    pub now_iso: String,
-    pub subject: Option<String>,
-    pub include_all_user_records: bool,
-    pub subject_type: Option<SubjectTypeFilter>,
-    pub queue_count: Option<i64>,
-    pub queue_index: Option<i64>,
-    pub queue_seed: Option<String>,
-    pub collections: Vec<String>,
-    pub ignore_subjects: Vec<String>,
-    pub review_state: Option<String>,
-    pub last_reviewed_by: Option<String>,
-    pub reviewed_after: Option<String>,
-    pub reviewed_before: Option<String>,
-    pub reported_after: Option<String>,
-    pub reported_before: Option<String>,
-    pub hosting_updated_after: Option<String>,
-    pub hosting_updated_before: Option<String>,
-    pub hosting_deleted_after: Option<String>,
-    pub hosting_deleted_before: Option<String>,
-    pub hosting_statuses: Vec<String>,
-    pub takendown: bool,
-    pub appealed: Option<bool>,
-    pub include_muted: bool,
-    pub only_muted: bool,
-    pub tags: Vec<String>,
-    pub exclude_tags: Vec<String>,
-    pub min_account_suspend_count: Option<i64>,
-    pub min_reported_records_count: Option<i64>,
-    pub min_takendown_records_count: Option<i64>,
-    pub min_priority_score: Option<i64>,
-    pub min_strike_count: Option<i64>,
-    pub age_assurance_state: Option<String>,
-    pub sort_field: StatusSortField,
-    pub sort_direction: SortDirection,
-    pub include_stats: bool,
-    pub limit: i64,
-    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -996,18 +914,6 @@ pub(crate) fn build_query_events(
         ),
         p,
     )))
-}
-
-fn parse_tag_groups(tags: &[String]) -> Vec<Vec<String>> {
-    tags.iter()
-        .map(|t| {
-            t.split("&&")
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-        })
-        .filter(|g| !g.is_empty())
-        .collect()
 }
 
 pub fn validate_review_state(state: &str) -> Result<(), ModError> {

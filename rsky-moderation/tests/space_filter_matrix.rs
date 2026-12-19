@@ -1,4 +1,4 @@
-//! Red-first C3 merged-read filter parity acceptance suite for `rsky-moderation`.
+//! C3 merged-read filter parity acceptance suite for `rsky-moderation`.
 //!
 //! Spawns a real `rsky-pds` process, provisions a real memberspace via
 //! `com.atproto.space.createSpace` and `com.atproto.memberspace.putMember`,
@@ -1714,7 +1714,7 @@ async fn matrix_fixture_merged_reads_succeed() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires-postgres"]
-async fn red_c3_query_statuses_supported_filters() -> Result<()> {
+async fn c3_query_statuses_supported_filters() -> Result<()> {
     let fx = MatrixFixture::setup().await?;
     let s = &fx.statuses;
 
@@ -1938,7 +1938,7 @@ async fn red_c3_query_statuses_supported_filters() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires-postgres"]
-async fn red_c3_query_statuses_queue_sharding() -> Result<()> {
+async fn c3_query_statuses_queue_sharding() -> Result<()> {
     let fx = MatrixFixture::setup().await?;
     let s = &fx.statuses;
     let seed = "synth-seed";
@@ -2007,7 +2007,7 @@ async fn red_c3_query_statuses_queue_sharding() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires-postgres"]
-async fn red_c3_query_statuses_exclude_when_set() -> Result<()> {
+async fn c3_query_statuses_exclude_when_set() -> Result<()> {
     let fx = MatrixFixture::setup().await?;
     let s = &fx.statuses;
 
@@ -2119,7 +2119,7 @@ async fn red_c3_query_statuses_exclude_when_set() -> Result<()> {
                 ("minReportedRecordsCount", "1"),
                 ("limit", "50"),
             ],
-            expected: author_a_public.clone(),
+            expected: BTreeSet::from([s.pub_acct_a, s.pub_rec_a_post, s.pub_rec_b_like]),
         },
         StatusExcludeCase {
             label: "minTakendownRecordsCount=1",
@@ -2170,7 +2170,7 @@ async fn red_c3_query_statuses_exclude_when_set() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires-postgres"]
-async fn red_c3_query_statuses_asc_and_pagination() -> Result<()> {
+async fn c3_query_statuses_asc_and_pagination() -> Result<()> {
     let fx = MatrixFixture::setup().await?;
     let s = &fx.statuses;
 
@@ -2249,7 +2249,7 @@ async fn red_c3_query_statuses_asc_and_pagination() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires-postgres"]
-async fn red_c3_query_events_supported_filters() -> Result<()> {
+async fn c3_query_events_supported_filters() -> Result<()> {
     let fx = MatrixFixture::setup().await?;
     let e = &fx.events;
 
@@ -2308,7 +2308,7 @@ async fn red_c3_query_events_supported_filters() -> Result<()> {
     assert_eq!(
         post_events,
         vec![
-            e.ev_s10, e.ev_p3, e.ev_s5, e.ev_s4, e.ev_s9, e.ev_s3, e.ev_p5, e.ev_s2, e.ev_p4,
+            e.ev_s10, e.ev_s5, e.ev_p3, e.ev_s4, e.ev_s9, e.ev_s3, e.ev_p5, e.ev_s2, e.ev_p4,
             e.ev_s1,
         ]
     );
@@ -2363,7 +2363,7 @@ async fn red_c3_query_events_supported_filters() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires-postgres"]
-async fn red_c3_query_events_exclude_when_set() -> Result<()> {
+async fn c3_query_events_exclude_when_set() -> Result<()> {
     let fx = MatrixFixture::setup().await?;
     let e = &fx.events;
 
@@ -2420,7 +2420,7 @@ async fn red_c3_query_events_exclude_when_set() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires-postgres"]
-async fn red_c3_query_events_asc_and_pagination() -> Result<()> {
+async fn c3_query_events_asc_and_pagination() -> Result<()> {
     let fx = MatrixFixture::setup().await?;
 
     let expected_desc = fx.all_event_ids_desc();

@@ -1,3 +1,4 @@
+use crate::cursor::{compare_nullable_keyset, SortDirection};
 use crate::error::ModError;
 use crate::plan::{OutboxItem, SpaceWritePlan};
 use crate::subject::ModSubject;
@@ -616,8 +617,41 @@ pub fn attach_report_snapshot(plan: &mut SpaceWritePlan, snapshot: Value) -> Res
     Ok(())
 }
 
-/// Sort key equivalent to SQL `ORDER BY primary DESC NULLS LAST, id DESC`,
+/// Sort key equivalent to SQL `ORDER BY primary <dir> NULLS LAST, id <dir>`,
 /// expressed as an ascending `Ord`.
+///
+/// Invariant: `primary` is a canonical `YYYY-MM-DDTHH:MM:SS.sssZ` UTC
+/// timestamp. That form is fixed-width with most-significant fields first, so
+/// byte order is exactly chronological order and matches SQL `COLLATE "C"`.
+/// Offsets or other sub-second precisions would break the merge order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NullsLastKey {
+    pub direction: SortDirection,
+    pub primary: Option<String>,
+    pub id: i64,
+}
+
+impl Ord for NullsLastKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.direction.cmp(&other.direction).then_with(|| {
+            compare_nullable_keyset(
+                self.primary.as_deref(),
+                self.id,
+                other.primary.as_deref(),
+                other.id,
+                self.direction,
+            )
+        })
+    }
+}
+
+impl PartialOrd for NullsLastKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// [`NullsLastKey`] fixed to descending order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescNullsLastKey {
     pub primary: Option<String>,
@@ -626,13 +660,13 @@ pub struct DescNullsLastKey {
 
 impl Ord for DescNullsLastKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        let primary = match (&self.primary, &other.primary) {
-            (Some(a), Some(b)) => b.as_bytes().cmp(a.as_bytes()),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        };
-        primary.then_with(|| other.id.cmp(&self.id))
+        compare_nullable_keyset(
+            self.primary.as_deref(),
+            self.id,
+            other.primary.as_deref(),
+            other.id,
+            SortDirection::Desc,
+        )
     }
 }
 
@@ -976,5 +1010,55 @@ mod tests {
         let (page, more) = merge_sorted_pages(public, space, 10, key);
         assert_eq!(page, all);
         assert!(!more);
+    }
+
+    #[test]
+    fn nulls_last_key_orders_both_directions() {
+        const T1: &str = "2026-01-01T00:00:01.000Z";
+        const T2: &str = "2026-01-01T00:00:02.000Z";
+        let rows = [
+            (None, 7),
+            (Some(T1), -2),
+            (Some(T2), 4),
+            (None, -5),
+            (Some(T1), 3),
+            (Some(T2), -9),
+        ];
+        let expected_asc = [
+            (Some(T1), -2),
+            (Some(T1), 3),
+            (Some(T2), -9),
+            (Some(T2), 4),
+            (None, -5),
+            (None, 7),
+        ];
+        let expected_desc = [
+            (Some(T2), 4),
+            (Some(T2), -9),
+            (Some(T1), 3),
+            (Some(T1), -2),
+            (None, 7),
+            (None, -5),
+        ];
+        for (direction, expected) in [
+            (SortDirection::Asc, expected_asc),
+            (SortDirection::Desc, expected_desc),
+        ] {
+            let key = |r: &(Option<&'static str>, i64)| NullsLastKey {
+                direction,
+                primary: r.0.map(ToOwned::to_owned),
+                id: r.1,
+            };
+            let mut all = rows;
+            all.sort_by_key(key);
+            assert_eq!(all, expected, "{direction:?}");
+
+            let (public, space): (Vec<_>, Vec<_>) = expected.iter().partition(|r| r.1 > 0);
+            for limit in 0..=rows.len() {
+                let (page, more) = merge_sorted_pages(public.clone(), space.clone(), limit, key);
+                assert_eq!(page, expected[..limit], "{direction:?} limit={limit}");
+                assert_eq!(more, limit < rows.len());
+            }
+        }
     }
 }
