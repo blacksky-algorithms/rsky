@@ -7,7 +7,7 @@
 //!    requires a covering `read` grant) — highest fidelity, not yet exercised here
 //!    because it requires an OAuth client/consent flow.
 //! 2. **Real `getServiceAuth` Bearer JWTs + dev-mode account sessions (active here):**
-//!    - Moderator HTTP calls (`/internal/space/blob`, `tools.ozone.moderation.getRecord`,
+//!    - Moderator HTTP calls (`tools.ozone.moderation.getSpaceBlob`, `tools.ozone.moderation.getRecord`,
 //!      `tools.ozone.moderation.getRepo`) authenticate with real service JWTs minted by
 //!      `rsky-pds` via `com.atproto.server.getServiceAuth` and verified against the
 //!      `FakePlcState`-backed `SigningKeyResolver` (checking both valid and wrong `lxm`).
@@ -88,6 +88,7 @@ const DPOP_KEY_BYTES: [u8; 32] = [0x53u8; 32];
 const LABELER_SIGNING_KEY_HEX: &str =
     "1111111111111111111111111111111111111111111111111111111111111111";
 const LXM_GET_RECORD: &str = "tools.ozone.moderation.getRecord";
+const LXM_GET_SPACE_BLOB: &str = "tools.ozone.moderation.getSpaceBlob";
 const LXM_GET_REPO: &str = "tools.ozone.moderation.getRepo";
 const LXM_EMIT_EVENT: &str = "tools.ozone.moderation.emitEvent";
 const LXM_CREATE_REPORT: &str = "com.atproto.moderation.createReport";
@@ -1404,6 +1405,14 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
         LXM_GET_RECORD,
     )
     .await?;
+    let mod_jwt_get_space_blob = mint_service_jwt(
+        &http,
+        &pds_url,
+        &moderator_jwt,
+        &labeler_did_str,
+        LXM_GET_SPACE_BLOB,
+    )
+    .await?;
     let mod_jwt_get_repo = mint_service_jwt(
         &http,
         &pds_url,
@@ -1420,12 +1429,12 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
         LXM_EMIT_EVENT,
     )
     .await?;
-    let outsider_jwt_get_record = mint_service_jwt(
+    let outsider_jwt_get_space_blob = mint_service_jwt(
         &http,
         &pds_url,
         &outsider_jwt,
         &labeler_did_str,
-        LXM_GET_RECORD,
+        LXM_GET_SPACE_BLOB,
     )
     .await?;
 
@@ -1546,10 +1555,10 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
         Some("hello real permissioned space wire")
     );
 
-    // 3b. /internal/space/blob auth & binding matrix against real rsky-pds.
+    // 3b. /xrpc/tools.ozone.moderation.getSpaceBlob auth & binding matrix against real rsky-pds.
     let blob_url = |cid: &str| {
         format!(
-            "/internal/space/blob?subjectUri={}&cid={cid}",
+            "/xrpc/tools.ozone.moderation.getSpaceBlob?subjectUri={}&cid={cid}",
             url::form_urlencoded::byte_serialize(subject_uri.as_bytes()).collect::<String>()
         )
     };
@@ -1608,25 +1617,27 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
                 .uri(blob_url(&blob_attached_cid))
                 .header(
                     header::AUTHORIZATION,
-                    format!("Bearer {mod_jwt_get_record}"),
+                    format!("Bearer {mod_jwt_get_space_blob}"),
                 )
                 .body(Body::empty())?,
         )
         .await?;
     assert_blob_ok(ok_bearer).await?;
 
-    // Negative (a): wrong-lxm Bearer service JWT -> 401 Unauthorized.
-    let wrong_lxm_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri(blob_url(&blob_attached_cid))
-                .header(header::AUTHORIZATION, format!("Bearer {mod_jwt_wrong_lxm}"))
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(wrong_lxm_resp.status(), StatusCode::UNAUTHORIZED);
+    // Negative (a): wrong-lxm Bearer service JWTs (including getRecord) -> 401 Unauthorized.
+    for wrong_jwt in [&mod_jwt_wrong_lxm, &mod_jwt_get_record] {
+        let wrong_lxm_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(blob_url(&blob_attached_cid))
+                    .header(header::AUTHORIZATION, format!("Bearer {wrong_jwt}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(wrong_lxm_resp.status(), StatusCode::UNAUTHORIZED);
+    }
 
     // Negative (b): CID-binding rejects a real blob in the same space not referenced by the reported post.
     let unref_delegated = app
@@ -1650,7 +1661,7 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
                 .uri(blob_url(&blob_unreferenced_cid))
                 .header(
                     header::AUTHORIZATION,
-                    format!("Bearer {mod_jwt_get_record}"),
+                    format!("Bearer {mod_jwt_get_space_blob}"),
                 )
                 .body(Body::empty())?,
         )
@@ -1707,7 +1718,7 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
                 .uri(blob_url(&blob_attached_cid))
                 .header(
                     header::AUTHORIZATION,
-                    format!("Bearer {outsider_jwt_get_record}"),
+                    format!("Bearer {outsider_jwt_get_space_blob}"),
                 )
                 .body(Body::empty())?,
         )

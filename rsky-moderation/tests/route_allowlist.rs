@@ -86,6 +86,16 @@ fn typed_router_rejects_non_allowlisted_public_route() {
         .err()
         .expect("/internal/space/blob must not be registered as public");
     assert!(matches!(err, ModError::Forbidden(_)));
+
+    let router = TypedRouter::new(test_state());
+    let err = router
+        .public(
+            "/xrpc/tools.ozone.moderation.getSpaceBlob",
+            get(|| async { "nope" }),
+        )
+        .err()
+        .expect("/xrpc/tools.ozone.moderation.getSpaceBlob must not be registered as public");
+    assert!(matches!(err, ModError::Forbidden(_)));
 }
 
 #[test]
@@ -131,7 +141,7 @@ async fn unauthenticated_requests_rejected_on_protected_routes_and_allowed_on_he
         ("GET", "/xrpc/tools.ozone.inbox.getUnreadCount"),
         (
             "GET",
-            "/internal/space/blob?subjectUri=at:space/did:plc:auth00000000000000000001/community/did:plc:author000000000000000001/app.bsky.feed.post/1&cid=bafkreitest",
+            "/xrpc/tools.ozone.moderation.getSpaceBlob?subjectUri=at:space/did:plc:auth00000000000000000001/community/did:plc:author000000000000000001/app.bsky.feed.post/1&cid=bafkreitest",
         ),
     ] {
         let resp = app
@@ -154,7 +164,7 @@ async fn unauthenticated_requests_rejected_on_protected_routes_and_allowed_on_he
 }
 
 #[tokio::test]
-async fn legacy_basic_admin_is_rejected_on_internal_space_blob() {
+async fn legacy_basic_admin_is_rejected_on_get_space_blob() {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
 
@@ -192,7 +202,7 @@ async fn legacy_basic_admin_is_rejected_on_internal_space_blob() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/internal/space/blob?subjectUri=at:space/did:plc:auth00000000000000000001/community/did:plc:author000000000000000001/app.bsky.feed.post/1&cid=bafkreitest")
+                .uri(SPACE_BLOB_URI)
                 .header("authorization", basic)
                 .body(Body::empty())
                 .expect("req"),
@@ -203,7 +213,7 @@ async fn legacy_basic_admin_is_rejected_on_internal_space_blob() {
 }
 
 const CORS_ORIGIN: &str = "https://ozone.example.test";
-const SPACE_BLOB_URI: &str = "/internal/space/blob?subjectUri=at:space/did:plc:auth00000000000000000001/community/did:plc:author000000000000000001/app.bsky.feed.post/1&cid=bafkreitest";
+const SPACE_BLOB_URI: &str = "/xrpc/tools.ozone.moderation.getSpaceBlob?subjectUri=at:space/did:plc:auth00000000000000000001/community/did:plc:author000000000000000001/app.bsky.feed.post/1&cid=bafkreitest";
 
 async fn send_preflight(uri: &str, method: &str, headers: &str) -> axum::response::Response {
     build_router(test_state())
@@ -262,6 +272,7 @@ async fn cors_preflight_succeeds_on_every_xrpc_route_class_without_auth() {
             requested,
         ),
         ("/xrpc/tools.ozone.set.querySets", "GET", requested),
+        (SPACE_BLOB_URI, "GET", requested),
     ] {
         let resp = send_preflight(uri, method, headers).await;
         assert!(
@@ -293,13 +304,55 @@ async fn cors_headers_present_on_xrpc_responses_including_auth_errors() {
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(header(&denied, "access-control-allow-origin"), Some("*"));
     assert_eq!(header(&denied, "access-control-allow-credentials"), None);
+
+    let blob_denied = send_cross_origin("GET", SPACE_BLOB_URI).await;
+    assert_eq!(blob_denied.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        header(&blob_denied, "access-control-allow-origin"),
+        Some("*")
+    );
+    assert_eq!(
+        header(&blob_denied, "access-control-allow-credentials"),
+        None
+    );
 }
 
 #[tokio::test]
 async fn cors_is_excluded_from_internal_routes() {
+    let internal_router = TypedRouter::new(test_state())
+        .mod_command_with_lxm(
+            "/internal/probe",
+            "tools.ozone.moderation.getRecord",
+            get(|| async { "ok" }),
+        )
+        .expect("internal probe")
+        .into_axum_router();
     let responses = [
-        send_preflight(SPACE_BLOB_URI, "GET", "authorization").await,
-        send_cross_origin("GET", SPACE_BLOB_URI).await,
+        internal_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/internal/probe")
+                    .header("origin", CORS_ORIGIN)
+                    .header("access-control-request-method", "GET")
+                    .header("access-control-request-headers", "authorization")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+        internal_router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/internal/probe")
+                    .header("origin", CORS_ORIGIN)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
     ];
     for resp in responses {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);

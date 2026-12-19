@@ -649,7 +649,7 @@ async fn cross_actor_inbox_read_gated_by_authorizer() {
     );
 }
 
-const SPACE_BLOB_URI: &str = "/internal/space/blob?subjectUri=at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c&cid=bafkreitest";
+const SPACE_BLOB_URI: &str = "/xrpc/tools.ozone.moderation.getSpaceBlob?subjectUri=at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c&cid=bafkreitest";
 
 fn state_with(authorizer: Arc<dyn ModerationAuthorizer>) -> AppState {
     AppState {
@@ -679,24 +679,29 @@ async fn get_space_blob_status(headers: &[(&str, &str)]) -> (StatusCode, usize) 
 }
 
 #[tokio::test]
-async fn internal_space_blob_bearer_is_bound_to_get_record_lxm() {
-    let wrong = format!(
-        "Bearer {}",
-        make_jwt(MOD_DID, LABELER_DID, "com.atproto.moderation.createReport")
-    );
-    assert_eq!(
-        get_space_blob_status(&[("authorization", &wrong)]).await,
-        (StatusCode::UNAUTHORIZED, 0),
-        "a JWT minted for another method must fail before authorization"
-    );
+async fn get_space_blob_bearer_is_bound_to_get_space_blob_lxm() {
+    for wrong_lxm in [
+        "com.atproto.moderation.createReport",
+        "tools.ozone.moderation.getRecord",
+    ] {
+        let wrong = format!("Bearer {}", make_jwt(MOD_DID, LABELER_DID, wrong_lxm));
+        assert_eq!(
+            get_space_blob_status(&[("authorization", &wrong)]).await,
+            (StatusCode::UNAUTHORIZED, 0),
+            "a JWT minted for {wrong_lxm} must fail before authorization"
+        );
+    }
 
     let right = format!(
         "Bearer {}",
-        make_jwt(MOD_DID, LABELER_DID, "tools.ozone.moderation.getRecord")
+        make_jwt(MOD_DID, LABELER_DID, "tools.ozone.moderation.getSpaceBlob")
     );
     let (status, authz_calls) = get_space_blob_status(&[("authorization", &right)]).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(authz_calls >= 1, "getRecord JWT must reach the authorizer");
+    assert!(
+        authz_calls >= 1,
+        "getSpaceBlob JWT must reach the authorizer"
+    );
 
     let (status, authz_calls) = get_space_blob_status(&[
         (HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN),

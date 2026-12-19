@@ -19,7 +19,7 @@ An AT Protocol / Ozone 0.10.9 compatible moderation engine and permissioned-spac
 - **`Public`** — unauthenticated endpoints.
 - **`ServiceAuth`** — AT Protocol service JWT (`Authorization: Bearer ...`) bound to the route's XRPC `lxm`.
 - **`ModCommand`** — moderator endpoints accepting service JWTs, trusted downstream operator UI / peer moderator tokens, or legacy HTTP Basic admin credentials (note: legacy Basic admin is restricted to public moderation and is rejected for permissioned-space operations).
-- **CORS:** applied to `/xrpc/*` routes only. `/internal/space/blob` is excluded from CORS, requires an explicit `lxm` claim on Bearer service JWT auth, and rejects legacy Basic admin credentials.
+- **CORS:** applied to `/xrpc/*` routes only (including `GET /xrpc/tools.ozone.moderation.getSpaceBlob`). Non-XRPC internal routes registered via `TypedRouter::mod_command_with_lxm` are excluded from CORS. `getSpaceBlob` requires an explicit `lxm: tools.ozone.moderation.getSpaceBlob` claim on Bearer service JWT auth and rejects legacy Basic admin credentials.
 
 ### Registered Routes (38)
 
@@ -62,7 +62,7 @@ An AT Protocol / Ozone 0.10.9 compatible moderation engine and permissioned-spac
 | `tools.ozone.set` | `GET /xrpc/tools.ozone.set.querySets` | `ModCommand` | Read-only |
 | `app.bsky` (AppView proxy) | `GET /xrpc/app.bsky.actor.getProfiles` | `ModCommand` | Proxied to configured AppView |
 | `app.bsky` (AppView proxy) | `GET /xrpc/app.bsky.feed.getAuthorFeed` | `ModCommand` | Proxied to configured AppView |
-| Internal (non-XRPC) | `GET /internal/space/blob` | `ModCommand` | Excluded from CORS; explicit `lxm` on Bearer auth; no legacy Basic admin |
+| `tools.ozone.moderation` | `GET /xrpc/tools.ozone.moderation.getSpaceBlob` | `ModCommand` | Explicit `lxm: tools.ozone.moderation.getSpaceBlob` on Bearer auth; no legacy Basic admin; CID-bound to reported snapshot |
 
 ## Not-Yet-Implemented Ozone 0.10.9 Route Families
 
