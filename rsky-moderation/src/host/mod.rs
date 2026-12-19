@@ -443,3 +443,137 @@ impl OzoneHost {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::SystemClock;
+    use crate::config::{DaemonConfig, PeerModPolicy, ServiceTokens, TenantView};
+    use async_trait::async_trait;
+    use rsky_moderation_core::{Did, ReadDecision};
+    use std::collections::BTreeSet;
+
+    struct MultiSubjectCmd {
+        subjects: Vec<ModSubject>,
+    }
+
+    impl ModCommand for MultiSubjectCmd {
+        type Output = GrantSpec;
+
+        fn action_kind(&self) -> ActionKind {
+            ActionKind::EmitEvent
+        }
+
+        fn target_subjects(&self) -> &[ModSubject] {
+            &self.subjects
+        }
+
+        fn touches_spaces(&self) -> bool {
+            false
+        }
+    }
+
+    struct PerSubjectGrants(Vec<(ModSubject, GrantSpec)>);
+
+    #[async_trait]
+    impl ModerationAuthorizer for PerSubjectGrants {
+        async fn authorize_command(
+            &self,
+            _caller: &VerifiedCaller,
+            _tenant: &TenantView,
+            _action: ActionKind,
+            subject: Option<&ModSubject>,
+            _event_type: Option<&str>,
+        ) -> Result<AuthzDecision, ModError> {
+            self.0
+                .iter()
+                .find(|(s, _)| Some(s) == subject)
+                .map(|(_, g)| AuthzDecision::Allow(g.clone()))
+                .ok_or_else(|| ModError::Internal("unexpected subject".to_owned()))
+        }
+
+        async fn read_scope(
+            &self,
+            _caller: &VerifiedCaller,
+            _tenant: &TenantView,
+            _action: ActionKind,
+        ) -> Result<ReadDecision, ModError> {
+            Err(ModError::Internal("read_scope is unused".to_owned()))
+        }
+    }
+
+    fn grant(actor: Option<&str>, labels: Option<&[&str]>) -> Result<GrantSpec, ModError> {
+        Ok(GrantSpec {
+            actor_did: actor.map(Did::parse).transpose()?,
+            allowed_label_vals: labels.map(|l| l.iter().map(|v| (*v).to_owned()).collect()),
+        })
+    }
+
+    /// Returns the grant that `OzoneHost::execute` hands to the command handler.
+    async fn delivered_grant(grants: Vec<GrantSpec>) -> Result<GrantSpec, ModError> {
+        let mut pairs = Vec::new();
+        for (i, g) in grants.into_iter().enumerate() {
+            let did = Did::parse(format!("did:plc:subject{i}"))?;
+            pairs.push((ModSubject::Account(did), g));
+        }
+        let subjects = pairs.iter().map(|(s, _)| s.clone()).collect();
+        let host = OzoneHost::new(
+            TenantConfig {
+                labeler_did: Did::parse("did:plc:synthlabeler000000000001")?,
+                public_url: "https://mod.example.test".to_owned(),
+                appview_url: None,
+                appview_did: None,
+                pds_url: None,
+                pds_did: None,
+                signing_key_hex: None,
+                service_tokens: ServiceTokens::default(),
+                peer_mod_policy: PeerModPolicy::default(),
+                daemons: DaemonConfig::default(),
+            },
+            Arc::new(PerSubjectGrants(pairs)),
+            Arc::new(SystemClock),
+            ModerationStorage::InMemoryStub,
+        );
+        host.execute(
+            &VerifiedCaller::Public,
+            MultiSubjectCmd { subjects },
+            |_, authorized| async move { Ok(authorized.into_parts().1) },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn execute_delivers_intersected_label_vals_to_handler() -> Result<(), ModError> {
+        let delivered = delivered_grant(vec![
+            grant(None, Some(&["spam", "rude", "porn"]))?,
+            grant(Some("did:plc:actor1"), None)?,
+            grant(None, Some(&["rude", "porn"]))?,
+            grant(Some("did:plc:actor1"), Some(&["spam", "rude"]))?,
+        ])
+        .await?;
+        assert_eq!(delivered, grant(Some("did:plc:actor1"), Some(&["rude"]))?);
+
+        let disjoint = delivered_grant(vec![
+            grant(None, Some(&["spam"]))?,
+            grant(None, Some(&["porn"]))?,
+        ])
+        .await?;
+        assert_eq!(disjoint.allowed_label_vals, Some(BTreeSet::new()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_conflicting_actor_grants() -> Result<(), ModError> {
+        let result = delivered_grant(vec![
+            grant(Some("did:plc:actor1"), None)?,
+            grant(None, None)?,
+            grant(Some("did:plc:actor2"), None)?,
+        ])
+        .await;
+        assert!(matches!(
+            result,
+            Err(ModError::Forbidden(ref m)) if m == "conflicting actor grants across subjects"
+        ));
+        Ok(())
+    }
+}
