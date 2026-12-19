@@ -988,6 +988,7 @@ LIMIT $3
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "postgres")]
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
@@ -1141,12 +1142,14 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     pub(super) struct ScriptedPush {
         pub(super) did: String,
         pub(super) script: Mutex<Vec<Result<(), ModError>>>,
         pub(super) calls: AtomicUsize,
     }
 
+    #[cfg(feature = "postgres")]
     #[async_trait]
     impl PdsPushClient for ScriptedPush {
         async fn update_subject_status(

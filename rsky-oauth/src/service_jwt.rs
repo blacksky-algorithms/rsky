@@ -392,4 +392,122 @@ mod tests {
             Err(ServiceJwtError::BadJwtType("at+jwt".to_owned()))
         );
     }
+
+    #[test]
+    fn xrpc_codes_cover_all_error_variants() {
+        assert_eq!(ServiceJwtError::BadJwt.xrpc_code(), "BadJwt");
+        assert_eq!(
+            ServiceJwtError::BadJwtType("at+jwt".to_owned()).xrpc_code(),
+            "BadJwtType"
+        );
+        assert_eq!(ServiceJwtError::JwtExpired.xrpc_code(), "JwtExpired");
+        assert_eq!(
+            ServiceJwtError::BadJwtAudience.xrpc_code(),
+            "BadJwtAudience"
+        );
+        assert_eq!(
+            ServiceJwtError::BadJwtLexiconMethod.xrpc_code(),
+            "BadJwtLexiconMethod"
+        );
+        assert_eq!(ServiceJwtError::BadJwtIss.xrpc_code(), "BadJwtIss");
+        assert_eq!(
+            ServiceJwtError::BadJwtSignature.xrpc_code(),
+            "BadJwtSignature"
+        );
+        assert_eq!(
+            ServiceJwtError::KeyResolution("boom".to_owned()).xrpc_code(),
+            "BadJwtSignature"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_jwt_bad_iss_alg_mismatch_and_bad_signature() {
+        let (sk_good, did_key_good) = keypair(0x11);
+        let (sk_wrong, _did_key_wrong) = keypair(0x33);
+        let resolver = StaticResolver {
+            initial: did_key_good.clone(),
+            refreshed: did_key_good,
+            calls: AtomicUsize::new(0),
+        };
+
+        // Malformed segment counts (not 3 dot-separated parts).
+        assert_eq!(
+            verify_service_jwt("not-a-jwt", None, None, 1950, &resolver).await,
+            Err(ServiceJwtError::BadJwt)
+        );
+        assert_eq!(
+            verify_service_jwt("a.b.c.d", None, None, 1950, &resolver).await,
+            Err(ServiceJwtError::BadJwt)
+        );
+
+        // Invalid iss values: non-DID, empty fragment, double fragment.
+        for bad_iss in [
+            "not-a-did",
+            "did:plc:ewvi7nxzyoun6zhxrhs64oiz#",
+            "did:plc:ewvi7nxzyoun6zhxrhs64oiz#svc#extra",
+        ] {
+            let payload = ServiceJwtPayload {
+                iss: bad_iss.to_owned(),
+                aud: "did:plc:d2mkddsbmnrgr3domzg5qexf".to_owned(),
+                exp: 2000,
+                iat: Some(1900),
+                lxm: None,
+                jti: None,
+            };
+            let jwt = create_service_jwt(&payload, SECP256K1_JWT_ALG, |input| {
+                Ok::<_, ServiceJwtError>(sign_k256(&sk_good, input))
+            })
+            .expect("jwt");
+            assert_eq!(
+                verify_service_jwt(&jwt, None, None, 1950, &resolver).await,
+                Err(ServiceJwtError::BadJwtIss)
+            );
+        }
+
+        // Valid DID#fragment service issuer succeeds.
+        let svc_payload = ServiceJwtPayload {
+            iss: "did:plc:ewvi7nxzyoun6zhxrhs64oiz#atproto_labeler".to_owned(),
+            aud: "did:plc:d2mkddsbmnrgr3domzg5qexf".to_owned(),
+            exp: 2000,
+            iat: Some(1900),
+            lxm: None,
+            jti: None,
+        };
+        let svc_jwt = create_service_jwt(&svc_payload, SECP256K1_JWT_ALG, |input| {
+            Ok::<_, ServiceJwtError>(sign_k256(&sk_good, input))
+        })
+        .expect("svc jwt");
+        assert_eq!(
+            verify_service_jwt(&svc_jwt, None, None, 1950, &resolver).await,
+            Ok(svc_payload)
+        );
+
+        // Algorithm mismatch (header claims ES256 while resolved key is ES256K) fails signature check.
+        let alg_payload = ServiceJwtPayload {
+            iss: "did:plc:ewvi7nxzyoun6zhxrhs64oiz".to_owned(),
+            aud: "did:plc:d2mkddsbmnrgr3domzg5qexf".to_owned(),
+            exp: 2000,
+            iat: Some(1900),
+            lxm: None,
+            jti: None,
+        };
+        let wrong_alg_jwt = create_service_jwt(&alg_payload, "ES256", |input| {
+            Ok::<_, ServiceJwtError>(sign_k256(&sk_good, input))
+        })
+        .expect("wrong alg jwt");
+        assert_eq!(
+            verify_service_jwt(&wrong_alg_jwt, None, None, 1950, &resolver).await,
+            Err(ServiceJwtError::BadJwtSignature)
+        );
+
+        // Wrong signing key fails even after force_refresh when key did not change.
+        let bad_sig_jwt = create_service_jwt(&alg_payload, SECP256K1_JWT_ALG, |input| {
+            Ok::<_, ServiceJwtError>(sign_k256(&sk_wrong, input))
+        })
+        .expect("bad sig jwt");
+        assert_eq!(
+            verify_service_jwt(&bad_sig_jwt, None, None, 1950, &resolver).await,
+            Err(ServiceJwtError::BadJwtSignature)
+        );
+    }
 }

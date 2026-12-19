@@ -916,6 +916,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn query_labels_params_reject_wildcards_and_bad_input() {
         assert!(QueryLabelsParams::new(vec!["*".into()], vec![], None, None).is_err());
@@ -945,6 +946,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn label_view_omits_absent_fields_and_encodes_sig() {
         let label = crate::store::ozone_pg::labels::SignedLabelRow {

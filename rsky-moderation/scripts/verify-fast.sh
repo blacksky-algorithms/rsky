@@ -73,6 +73,7 @@ fi
 
 echo "=== [verify-fast] unit tests + authz, route allowlist & label CBOR parity ==="
 rustup run 1.86 cargo test -p rsky-moderation-core
+rustup run 1.86 cargo test -p rsky-moderation
 rustup run 1.86 cargo test -p rsky-moderation --features cli --lib
 rustup run 1.86 cargo test -p rsky-moderation --features cli --test authz_matrix --test route_allowlist --test label_cbor_parity
 
