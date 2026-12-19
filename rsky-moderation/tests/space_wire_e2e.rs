@@ -47,8 +47,8 @@ use rsky_moderation::store::ozone_pg::OzonePgStore;
 use rsky_moderation::store::ModerationStorage;
 use rsky_moderation_core::command::{CreateReportCmd, EmitEventCmd};
 use rsky_moderation_core::space_sm::{
-    deterministic_label_rkey, EVT_REVERSE_TAKEDOWN, EVT_TAKEDOWN, SPACE_LABEL_COLLECTION,
-    TAKEDOWN_LABEL_VAL,
+    deterministic_label_rkey, SpaceLabelRecord, EVT_REVERSE_TAKEDOWN, EVT_TAKEDOWN,
+    SPACE_LABEL_COLLECTION, TAKEDOWN_LABEL_VAL,
 };
 use rsky_moderation_core::{
     ActionKind, AuthzDecision, DelegatedServiceKind, Did, GrantSpec, ModError, ModSubject, Nsid,
@@ -1355,25 +1355,16 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
         .ok_or_else(|| anyhow!("expected persisted label record on rsky-pds"))?;
 
     assert_eq!(
-        persisted.pointer("/value/$type").and_then(Value::as_str),
-        Some(SPACE_LABEL_COLLECTION)
-    );
-    assert_eq!(
-        persisted.pointer("/value/val").and_then(Value::as_str),
-        Some(TAKEDOWN_LABEL_VAL)
-    );
-    assert_eq!(
-        persisted
-            .pointer("/value/subject/uri")
-            .and_then(Value::as_str),
+        persisted.pointer("/value/uri").and_then(Value::as_str),
         Some(subject_uri.as_str())
     );
     assert_eq!(
-        persisted
-            .pointer("/value/subject/cid")
-            .and_then(Value::as_str),
+        persisted.pointer("/value/cid").and_then(Value::as_str),
         Some(post_cid.as_str())
     );
+    let label: SpaceLabelRecord = serde_json::from_value(persisted["value"].clone())?;
+    assert_eq!(label.typ, SPACE_LABEL_COLLECTION);
+    assert_eq!(label.val, TAKEDOWN_LABEL_VAL);
 
     // 6. modEventReverseTakedown -> SpaceLabelOutboxWorker -> real rsky-pds com.atproto.space.deleteRecord.
     host.emit_event(

@@ -133,6 +133,20 @@ pub enum SpaceBanOp {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceLabelRecord {
+    #[serde(rename = "$type")]
+    pub typ: String,
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cid: Option<String>,
+    pub val: String,
+    pub cts: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<String>,
+}
+
 struct SubjectParts {
     space_did: String,
     space_type: String,
@@ -336,24 +350,23 @@ fn label_outbox_item(
     val: &str,
     op: &str,
     now_iso: &str,
-) -> OutboxItem {
+) -> Result<OutboxItem, ModError> {
     let rkey = deterministic_label_rkey(&parts.space_uri, &parts.subject_key, val);
     let payload_json = if op == OUTBOX_OP_CREATE {
-        let mut subject = Map::new();
-        subject.insert("uri".to_owned(), Value::String(parts.label_uri.clone()));
-        if let Some(cid) = &parts.record_cid {
-            subject.insert("cid".to_owned(), Value::String(cid.clone()));
-        }
+        let record = serde_json::to_value(SpaceLabelRecord {
+            typ: SPACE_LABEL_COLLECTION.to_owned(),
+            uri: parts.label_uri.clone(),
+            cid: parts.record_cid.clone().filter(|c| !c.is_empty()),
+            val: val.to_owned(),
+            cts: now_iso.to_owned(),
+            exp: None,
+        })
+        .map_err(|e| ModError::Internal(format!("label record encode failed: {e}")))?;
         json!({
             "space": parts.space_uri,
             "collection": SPACE_LABEL_COLLECTION,
             "rkey": rkey,
-            "record": {
-                "$type": SPACE_LABEL_COLLECTION,
-                "subject": Value::Object(subject),
-                "val": val,
-                "cts": now_iso,
-            },
+            "record": record,
         })
     } else {
         json!({
@@ -362,7 +375,7 @@ fn label_outbox_item(
             "rkey": rkey,
         })
     };
-    OutboxItem {
+    Ok(OutboxItem {
         tenant_did: tenant_did.to_owned(),
         space_uri: parts.space_uri.clone(),
         subject_key: parts.subject_key.clone(),
@@ -370,7 +383,7 @@ fn label_outbox_item(
         rkey,
         op: op.to_owned(),
         payload_json,
-    }
+    })
 }
 
 pub fn compute_space_transition(
@@ -492,7 +505,7 @@ pub fn compute_space_transition(
                 TAKEDOWN_LABEL_VAL,
                 OUTBOX_OP_CREATE,
                 now_iso,
-            ));
+            )?);
             if let Some(member_did) = &parts.member_did {
                 ban_op = Some(SpaceBanOp::Ban {
                     tenant_did: tenant_did.to_owned(),
@@ -516,7 +529,7 @@ pub fn compute_space_transition(
                 TAKEDOWN_LABEL_VAL,
                 OUTBOX_OP_DELETE,
                 now_iso,
-            ));
+            )?);
             if let Some(member_did) = &parts.member_did {
                 ban_op = Some(SpaceBanOp::Unban {
                     tenant_did: tenant_did.to_owned(),
@@ -547,7 +560,7 @@ pub fn compute_space_transition(
                     val,
                     OUTBOX_OP_CREATE,
                     now_iso,
-                ));
+                )?);
             }
             for val in &negate {
                 outbox_items.push(label_outbox_item(
@@ -556,7 +569,7 @@ pub fn compute_space_transition(
                     val,
                     OUTBOX_OP_DELETE,
                     now_iso,
-                ));
+                )?);
             }
             meta.insert("createLabelVals".to_owned(), json!(create));
             meta.insert("negateLabelVals".to_owned(), json!(negate));
@@ -793,6 +806,52 @@ mod tests {
         assert_eq!(r.outbox_items[0].rkey, p.outbox_items[0].rkey);
         let unban = r.ban_op.clone().expect("ban");
         assert!(matches!(unban, SpaceBanOp::Unban { .. }));
+    }
+
+    #[test]
+    fn label_record_matches_lexicon_shape() {
+        let with_cid = |raw: Option<&str>| {
+            let mut subject = record();
+            if let ModSubject::SpaceRecord { cid, .. } = &mut subject {
+                *cid = raw.map(ToOwned::to_owned);
+            }
+            subject
+        };
+        for (subject, expected_cid) in [
+            (with_cid(Some("bafyreiabc")), Some("bafyreiabc")),
+            (with_cid(Some("")), None),
+            (with_cid(None), None),
+            (member(), None),
+        ] {
+            let plan = compute_space_transition(
+                None,
+                TENANT,
+                &subject,
+                &json!({"$type": EVT_LABEL, "createLabelVals": ["spam"]}),
+                "did:plc:mod",
+                NOW,
+            )
+            .expect("plan");
+            let raw = plan.outbox_items[0].payload_json["record"].clone();
+            let obj = raw.as_object().expect("record object");
+            for key in ["$type", "uri", "val", "cts"] {
+                assert!(obj.contains_key(key), "missing {key}: {raw}");
+            }
+            assert!(!obj.contains_key("subject"));
+            assert_eq!(obj.contains_key("cid"), expected_cid.is_some());
+            let typed: SpaceLabelRecord = serde_json::from_value(raw.clone()).expect("typed");
+            assert_eq!(typed.typ, SPACE_LABEL_COLLECTION);
+            assert_eq!(typed.cid.as_deref(), expected_cid);
+            assert_eq!(serde_json::to_value(&typed).expect("serialize"), raw);
+        }
+        assert!(serde_json::from_value::<SpaceLabelRecord>(json!({
+            "$type": SPACE_LABEL_COLLECTION,
+            "uri": "did:plc:a",
+            "val": "spam",
+            "cts": NOW,
+            "subject": { "uri": "did:plc:a" },
+        }))
+        .is_err());
     }
 
     #[test]

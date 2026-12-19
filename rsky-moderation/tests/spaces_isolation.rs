@@ -40,7 +40,7 @@ use rsky_moderation_core::command::{
 };
 use rsky_moderation_core::space_sm::{
     compute_space_transition, deterministic_label_rkey, merge_sorted_pages, DescNullsLastKey,
-    EVT_LABEL, EVT_REVERSE_TAKEDOWN, EVT_TAKEDOWN, TAKEDOWN_LABEL_VAL,
+    SpaceLabelRecord, EVT_LABEL, EVT_REVERSE_TAKEDOWN, EVT_TAKEDOWN, TAKEDOWN_LABEL_VAL,
 };
 use rsky_moderation_core::{
     ActionKind, AuthzDecision, DelegatedServiceKind, Did, GrantSpec, ModError, ModSubject, Nsid,
@@ -1294,6 +1294,7 @@ impl Outcome {
 #[derive(Default)]
 struct ScriptedLabeler {
     calls: Mutex<Vec<(String, String)>>,
+    records: Mutex<Vec<Value>>,
     script: Mutex<HashMap<(String, String), VecDeque<Outcome>>>,
 }
 
@@ -1339,6 +1340,7 @@ impl LabelerXrpcClient for ScriptedLabeler {
         _: &Did,
         req: SpaceCreateRecord,
     ) -> Result<CreateRecordOutput, LabelerCallError> {
+        self.records.lock().expect("lock").push(req.record.clone());
         match self.next("create", &req.rkey) {
             None => Ok(CreateRecordOutput {
                 uri: format!("{}/x/{}/{}", req.space, req.collection, req.rkey),
@@ -1534,6 +1536,20 @@ async fn pg_outbox_fifo_and_idempotency() {
     assert_eq!(status(&rows, &kb, "create").0, "delivered");
     assert_eq!(status(&rows, &kc, "create").0, "revoked_by_space");
     assert!(rows.iter().all(|r| r.3 != "in_flight"));
+
+    let written = labeler.records.lock().expect("lock").clone();
+    assert!(!written.is_empty());
+    for raw in &written {
+        let label: SpaceLabelRecord =
+            serde_json::from_value(raw.clone()).expect("lexicon label record");
+        assert!(
+            label.uri.starts_with(&format!("{space_uri}/")),
+            "{}",
+            label.uri
+        );
+        assert_eq!(raw.get("cid").and_then(Value::as_str), label.cid.as_deref());
+        assert!(label.cid.is_some(), "{raw}");
+    }
 
     let a_calls: Vec<(String, String)> = labeler
         .calls()
