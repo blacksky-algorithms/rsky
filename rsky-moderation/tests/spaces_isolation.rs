@@ -39,8 +39,9 @@ use rsky_moderation_core::command::{
     CreateReportCmd, EmitEventCmd, GetEventCmd, GetRecordCmd, GetRecordsCmd, QueryEventsCmd,
     QueryStatusesCmd,
 };
+use rsky_moderation_core::cursor::SortDirection;
 use rsky_moderation_core::space_sm::{
-    compute_space_transition, deterministic_label_rkey, merge_sorted_pages, DescNullsLastKey,
+    compute_space_transition, deterministic_label_rkey, merge_sorted_pages, NullsLastKey,
     SpaceLabelRecord, EVT_LABEL, EVT_REVERSE_TAKEDOWN, EVT_TAKEDOWN, TAKEDOWN_LABEL_VAL,
 };
 use rsky_moderation_core::{
@@ -1168,8 +1169,9 @@ fn ts(day: u64, hour: u64) -> String {
 
 type Key = (Option<String>, i64);
 
-fn k(r: &Key) -> DescNullsLastKey {
-    DescNullsLastKey {
+fn k(r: &Key) -> NullsLastKey {
+    NullsLastKey {
+        direction: SortDirection::Desc,
         primary: r.0.clone(),
         id: r.1,
     }

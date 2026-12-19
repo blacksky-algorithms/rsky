@@ -651,31 +651,6 @@ impl PartialOrd for NullsLastKey {
     }
 }
 
-/// [`NullsLastKey`] fixed to descending order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DescNullsLastKey {
-    pub primary: Option<String>,
-    pub id: i64,
-}
-
-impl Ord for DescNullsLastKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        compare_nullable_keyset(
-            self.primary.as_deref(),
-            self.id,
-            other.primary.as_deref(),
-            other.id,
-            SortDirection::Desc,
-        )
-    }
-}
-
-impl PartialOrd for DescNullsLastKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 /// Stateless 2-way keyset merge. Both inputs must already be sorted ascending
 /// by `key` and hold at most `limit + 1` rows past the same cursor. Returns the
 /// first `limit` merged rows and whether more rows exist.
@@ -994,7 +969,8 @@ mod tests {
 
     #[test]
     fn merge_matches_full_sort_across_zero_and_nulls() {
-        let key = |r: &(Option<&'static str>, i64)| DescNullsLastKey {
+        let key = |r: &(Option<&'static str>, i64)| NullsLastKey {
+            direction: SortDirection::Desc,
             primary: r.0.map(ToOwned::to_owned),
             id: r.1,
         };

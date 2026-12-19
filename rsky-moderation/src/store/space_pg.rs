@@ -8,7 +8,7 @@ pub use rsky_moderation_core::filters::{
     SpaceStatusSort,
 };
 use rsky_moderation_core::space_sm::{
-    SpaceBanOp, SpaceStatusRecord, OUTBOX_OP_CREATE, OUTBOX_OP_DELETE, SUBJECT_TYPE_RECORD,
+    SpaceBanOp, SpaceStatusRecord, SpaceSubjectType, OUTBOX_OP_CREATE, OUTBOX_OP_DELETE,
 };
 use rsky_moderation_core::{ModError, ModSubject, SpaceReadFilter, SpaceWritePlan};
 use serde_json::Value;
@@ -325,7 +325,7 @@ fn contains_predicate(column: TextColumn, needle: &str, params: &mut Params) -> 
 
 fn subject_predicates(
     subject: &Option<SpaceSubjectMatch>,
-    subject_type: Option<&'static str>,
+    subject_type: Option<SpaceSubjectType>,
     collections: &[String],
     params: &mut Params,
 ) -> Vec<String> {
@@ -340,10 +340,10 @@ fn subject_predicates(
         None => {}
     }
     if let Some(t) = subject_type {
-        wheres.push(format!("s.subject_type = {}", params.bind(t)));
+        wheres.push(format!("s.subject_type = {}", params.bind(t.as_str())));
     }
     if !collections.is_empty() {
-        let record = params.bind(SUBJECT_TYPE_RECORD);
+        let record = params.bind(SpaceSubjectType::Record.as_str());
         let cols = params.bind(collections.to_vec());
         // Anchored on the row's own space and author so a space type that is
         // itself a collection NSID cannot match.
@@ -387,51 +387,77 @@ pub async fn query_space_statuses_with<C: GenericClient>(
     scope: &ReadScope,
     filter: &SpaceStatusQuery,
 ) -> Result<Vec<SpaceStatusRow>, ModError> {
-    let limit = bounded(filter.limit)?;
+    // Exhaustive on purpose: a new filter field must reach the SQL to compile.
+    let SpaceStatusQuery {
+        sort,
+        sort_direction,
+        limit,
+        cursor,
+        now_iso,
+        subject,
+        subject_type,
+        queue,
+        collections,
+        ignore_dids,
+        ignore_subject_keys,
+        review_state,
+        last_reviewed_by,
+        reviewed_after,
+        reviewed_before,
+        reported_after,
+        reported_before,
+        takendown,
+        appealed,
+        include_muted,
+        only_muted,
+        tag_groups,
+        exclude_tags,
+    } = filter;
+    let limit = bounded(*limit)?;
     let mut params = Params::default();
     let Some(scope_sql) = scope_predicate(scope, &mut params) else {
         return Ok(Vec::new());
     };
     let mut wheres = vec![scope_sql];
     wheres.extend(subject_predicates(
-        &filter.subject,
-        filter.subject_type,
-        &filter.collections,
+        subject,
+        *subject_type,
+        collections,
         &mut params,
     ));
-    if let Some(q) = &filter.queue {
-        let seed = params.bind(q.seed.clone());
-        let count = params.bind(q.count);
-        let index = params.bind(q.index);
+    if let Some(q) = queue {
+        let seed = params.bind(q.seed().to_owned());
+        let count = params.bind(q.count());
+        let index = params.bind(q.index());
         // Widened before ABS because ABS(int4 minimum) overflows.
         wheres.push(format!(
             "ABS(HASHTEXT({seed}::text || s.author_did)::bigint) % {count}::bigint = {index}::bigint"
         ));
     }
-    if !filter.ignore_dids.is_empty() {
+    if !ignore_dids.is_empty() {
         wheres.push(format!(
             "s.author_did != ALL({}::text[])",
-            params.bind(filter.ignore_dids.clone())
+            params.bind(ignore_dids.clone())
         ));
     }
-    if !filter.ignore_subject_keys.is_empty() {
+    if !ignore_subject_keys.is_empty() {
         wheres.push(format!(
             "s.subject_key != ALL({}::text[])",
-            params.bind(filter.ignore_subject_keys.clone())
+            params.bind(ignore_subject_keys.clone())
         ));
     }
-    if let Some(r) = &filter.review_state {
+    if let Some(r) = review_state {
         wheres.push(format!("s.review_state = {}", params.bind(r.clone())));
     }
-    if let Some(by) = &filter.last_reviewed_by {
+    if let Some(by) = last_reviewed_by {
         wheres.push(format!("s.last_reviewed_by = {}", params.bind(by.clone())));
     }
     for (column, cmp, value) in [
-        ("s.last_reviewed_at", ">", &filter.reviewed_after),
-        ("s.last_reviewed_at", "<", &filter.reviewed_before),
+        ("s.last_reviewed_at", ">", reviewed_after),
+        ("s.last_reviewed_at", "<", reviewed_before),
         // Ozone 0.10.9 filters reportedAfter on lastReviewedAt; kept for wire parity.
-        ("s.last_reviewed_at", ">", &filter.reported_after),
-        ("s.last_reported_at", "<", &filter.reported_before),
+        ("s.last_reviewed_at", ">", reported_after),
+        ("s.last_reported_at", "<", reported_before),
     ] {
         if let Some(v) = value {
             wheres.push(format!(
@@ -440,45 +466,39 @@ pub async fn query_space_statuses_with<C: GenericClient>(
             ));
         }
     }
-    if filter.takendown {
+    if *takendown {
         wheres.push("s.takendown".to_owned());
     }
-    if let Some(a) = filter.appealed {
-        wheres.push(format!("s.appealed = {}", params.bind(a)));
+    if let Some(a) = appealed {
+        wheres.push(format!("s.appealed = {}", params.bind(*a)));
     }
-    if !filter.include_muted {
-        let now = params.bind(filter.now_iso.clone());
+    if !*include_muted {
+        let now = params.bind(now_iso.clone());
         wheres.push(format!(
             "(s.mute_until IS NULL OR s.mute_until COLLATE \"C\" < {now})"
         ));
     }
-    if filter.only_muted {
-        let now = params.bind(filter.now_iso.clone());
+    if *only_muted {
+        let now = params.bind(now_iso.clone());
         wheres.push(format!("s.mute_until COLLATE \"C\" > {now}"));
     }
-    if !filter.tag_groups.is_empty() {
-        let ors: Vec<String> = filter
-            .tag_groups
+    if !tag_groups.is_empty() {
+        let ors: Vec<String> = tag_groups
             .iter()
             .map(|g| format!("s.tags @> {}::text[]", params.bind(g.clone())))
             .collect();
         wheres.push(format!("({})", ors.join(" OR ")));
     }
-    if !filter.exclude_tags.is_empty() {
+    if !exclude_tags.is_empty() {
         wheres.push(format!(
             "NOT (s.tags && {}::text[])",
-            params.bind(filter.exclude_tags.clone())
+            params.bind(exclude_tags.clone())
         ));
     }
-    let column = status_sort_column(filter.sort);
-    let (dir, _) = sort_sql(filter.sort_direction);
-    if let Some(c) = &filter.cursor {
-        wheres.push(cursor_predicate(
-            column,
-            filter.sort_direction,
-            c,
-            &mut params,
-        ));
+    let column = status_sort_column(*sort);
+    let (dir, _) = sort_sql(*sort_direction);
+    if let Some(c) = cursor {
+        wheres.push(cursor_predicate(column, *sort_direction, c, &mut params));
     }
     let lim = params.bind(limit);
     let sql = format!(
@@ -498,55 +518,74 @@ pub async fn query_space_events_with<C: GenericClient>(
     scope: &ReadScope,
     filter: &SpaceEventQuery,
 ) -> Result<Vec<SpaceEventRow>, ModError> {
-    let limit = bounded(filter.limit)?;
+    // Exhaustive on purpose: a new filter field must reach the SQL to compile.
+    let SpaceEventQuery {
+        sort_direction,
+        limit,
+        cursor,
+        types,
+        created_by,
+        created_after,
+        created_before,
+        subject,
+        subject_type,
+        collections,
+        has_comment,
+        comment_keywords,
+        added_labels,
+        removed_labels,
+        added_tags,
+        removed_tags,
+        report_types,
+    } = filter;
+    let limit = bounded(*limit)?;
     let mut params = Params::default();
     let Some(scope_sql) = scope_predicate(scope, &mut params) else {
         return Ok(Vec::new());
     };
     let mut wheres = vec![scope_sql];
     wheres.extend(subject_predicates(
-        &filter.subject,
-        filter.subject_type,
-        &filter.collections,
+        subject,
+        *subject_type,
+        collections,
         &mut params,
     ));
-    if !filter.types.is_empty() {
+    if !types.is_empty() {
         wheres.push(format!(
             "s.action = ANY({}::text[])",
-            params.bind(filter.types.clone())
+            params.bind(types.clone())
         ));
     }
-    if let Some(after) = &filter.created_after {
+    if let Some(after) = created_after {
         wheres.push(format!(
             "s.created_at COLLATE \"C\" >= {}",
             params.bind(after.clone())
         ));
     }
-    if let Some(before) = &filter.created_before {
+    if let Some(before) = created_before {
         wheres.push(format!(
             "s.created_at COLLATE \"C\" <= {}",
             params.bind(before.clone())
         ));
     }
-    if let Some(c) = &filter.created_by {
+    if let Some(c) = created_by {
         wheres.push(format!("s.created_by = {}", params.bind(c.clone())));
     }
-    if filter.has_comment {
+    if *has_comment {
         wheres.push("s.comment IS NOT NULL".to_owned());
     }
-    if !filter.comment_keywords.is_empty() {
-        let ors: Vec<String> = filter
-            .comment_keywords
+    if !comment_keywords.is_empty() {
+        let ors: Vec<String> = comment_keywords
             .iter()
             .map(|k| contains_predicate(TextColumn::Comment, k, &mut params))
             .collect();
         wheres.push(format!("({})", ors.join(" OR ")));
     }
     for (key, values) in [
-        ("createLabelVals", &filter.added_labels),
-        ("negateLabelVals", &filter.removed_labels),
-        ("add", &filter.added_tags),
-        ("remove", &filter.removed_tags),
+        ("createLabelVals", added_labels),
+        ("negateLabelVals", removed_labels),
+        ("add", added_tags),
+        ("remove", removed_tags),
     ] {
         if !values.is_empty() {
             wheres.push(format!(
@@ -555,17 +594,17 @@ pub async fn query_space_events_with<C: GenericClient>(
             ));
         }
     }
-    if !filter.report_types.is_empty() {
+    if !report_types.is_empty() {
         wheres.push(format!(
             "s.meta->>'reportType' = ANY({}::text[])",
-            params.bind(filter.report_types.clone())
+            params.bind(report_types.clone())
         ));
     }
-    let (dir, _) = sort_sql(filter.sort_direction);
-    if let Some(c) = &filter.cursor {
+    let (dir, _) = sort_sql(*sort_direction);
+    if let Some(c) = cursor {
         wheres.push(cursor_predicate(
             "s.created_at",
-            filter.sort_direction,
+            *sort_direction,
             c,
             &mut params,
         ));

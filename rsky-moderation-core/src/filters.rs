@@ -1,5 +1,5 @@
 use crate::cursor::{SortDirection, StatusSortField};
-use crate::space_sm::{SUBJECT_TYPE_MEMBER, SUBJECT_TYPE_RECORD};
+use crate::space_sm::SpaceSubjectType;
 use crate::subject::{Did, ModSubject, SpaceRef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,10 +21,10 @@ impl SubjectTypeFilter {
 
     /// Space rows about a whole space match neither `account` nor `record`;
     /// they only appear in unfiltered queries.
-    pub fn space_subject_type(self) -> Option<&'static str> {
+    pub fn space_subject_type(self) -> Option<SpaceSubjectType> {
         match self {
-            Self::Record => Some(SUBJECT_TYPE_RECORD),
-            Self::Account => Some(SUBJECT_TYPE_MEMBER),
+            Self::Record => Some(SpaceSubjectType::Record),
+            Self::Account => Some(SpaceSubjectType::Member),
             Self::Conversation => None,
         }
     }
@@ -142,11 +142,32 @@ pub enum SpaceSubjectMatch {
     Author(String),
 }
 
+/// One shard of a hash-partitioned queue; `0 <= index < count` always holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceQueueShard {
-    pub count: i64,
-    pub index: i64,
-    pub seed: String,
+    count: i64,
+    index: i64,
+    seed: String,
+}
+
+impl SpaceQueueShard {
+    pub fn new(count: i64, index: i64, seed: String) -> Option<Self> {
+        (0..count)
+            .contains(&index)
+            .then_some(Self { count, index, seed })
+    }
+
+    pub fn count(&self) -> i64 {
+        self.count
+    }
+
+    pub fn index(&self) -> i64 {
+        self.index
+    }
+
+    pub fn seed(&self) -> &str {
+        &self.seed
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -157,7 +178,7 @@ pub struct SpaceStatusFilter {
     pub cursor: Option<SpaceCursor>,
     pub now_iso: String,
     pub subject: Option<SpaceSubjectMatch>,
-    pub subject_type: Option<&'static str>,
+    pub subject_type: Option<SpaceSubjectType>,
     pub queue: Option<SpaceQueueShard>,
     pub collections: Vec<String>,
     pub ignore_dids: Vec<String>,
@@ -186,7 +207,7 @@ pub struct SpaceEventFilter {
     pub created_after: Option<String>,
     pub created_before: Option<String>,
     pub subject: Option<SpaceSubjectMatch>,
-    pub subject_type: Option<&'static str>,
+    pub subject_type: Option<SpaceSubjectType>,
     pub collections: Vec<String>,
     pub has_comment: bool,
     pub comment_keywords: Vec<String>,
@@ -221,7 +242,7 @@ fn subject_author(subject: &str) -> Option<String> {
 
 struct SubjectScope {
     subject: Option<SpaceSubjectMatch>,
-    subject_type: Option<&'static str>,
+    subject_type: Option<SpaceSubjectType>,
     collections: Vec<String>,
 }
 
@@ -336,12 +357,8 @@ pub fn plan_space_status_query(
         return SpaceQueryPlan::ExcludeSpaces;
     };
     let queue = match (queue_count, queue_index) {
-        (Some(count), Some(index)) if scope.subject.is_none() && (0..*count).contains(index) => {
-            Some(SpaceQueueShard {
-                count: *count,
-                index: *index,
-                seed: queue_seed.clone().unwrap_or_default(),
-            })
+        (Some(count), Some(index)) if scope.subject.is_none() => {
+            SpaceQueueShard::new(*count, *index, queue_seed.clone().unwrap_or_default())
         }
         _ => None,
     };
@@ -518,8 +535,16 @@ mod tests {
     #[test]
     fn subject_type_parses_and_maps_to_space_rows() {
         for (raw, parsed, mapped) in [
-            ("account", SubjectTypeFilter::Account, Some("member")),
-            ("record", SubjectTypeFilter::Record, Some("record")),
+            (
+                "account",
+                SubjectTypeFilter::Account,
+                Some(SpaceSubjectType::Member),
+            ),
+            (
+                "record",
+                SubjectTypeFilter::Record,
+                Some(SpaceSubjectType::Record),
+            ),
             ("conversation", SubjectTypeFilter::Conversation, None),
         ] {
             assert_eq!(SubjectTypeFilter::parse(raw), Some(parsed));
@@ -634,13 +659,12 @@ mod tests {
 
     #[test]
     fn queue_shard_applies_only_when_the_public_query_applies_it() {
-        let shard = |seed: &str| {
-            Some(SpaceQueueShard {
-                count: 4,
-                index: 3,
-                seed: seed.to_owned(),
-            })
-        };
+        let shard = |seed: &str| SpaceQueueShard::new(4, 3, seed.to_owned());
+        let valid = shard("x").unwrap();
+        assert_eq!((valid.count(), valid.index(), valid.seed()), (4, 3, "x"));
+        for (count, index) in [(0, 0), (-1, 0), (4, -1), (4, 4), (i64::MIN, i64::MIN)] {
+            assert_eq!(SpaceQueueShard::new(count, index, String::new()), None);
+        }
         assert_eq!(
             st!(queue_count: Some(4), queue_index: Some(3), queue_seed: s("x")),
             st_ok!(queue: shard("x"))
@@ -670,19 +694,19 @@ mod tests {
         let posts = || v(&["app.bsky.feed.post"]);
         assert_eq!(
             st!(subject_type: Some(SubjectTypeFilter::Record), collections: posts()),
-            st_ok!(subject_type: Some("record"), collections: posts())
+            st_ok!(subject_type: Some(SpaceSubjectType::Record), collections: posts())
         );
         assert_eq!(
             st!(subject_type: Some(SubjectTypeFilter::Account), collections: posts()),
-            st_ok!(subject_type: Some("member"))
+            st_ok!(subject_type: Some(SpaceSubjectType::Member))
         );
         assert_eq!(
             ev!(subject_type: Some(SubjectTypeFilter::Record), collections: posts()),
-            ev_ok!(subject_type: Some("record"), collections: posts())
+            ev_ok!(subject_type: Some(SpaceSubjectType::Record), collections: posts())
         );
         assert_eq!(
             ev!(subject_type: Some(SubjectTypeFilter::Account), collections: posts()),
-            ev_ok!(subject_type: Some("member"))
+            ev_ok!(subject_type: Some(SpaceSubjectType::Member))
         );
         assert_eq!(
             ev!(subject: s(AUTHOR), subject_type: Some(SubjectTypeFilter::Record)),
