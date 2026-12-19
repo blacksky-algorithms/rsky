@@ -1,10 +1,83 @@
 use crate::authz::Authorized;
 use crate::host::OzoneHost;
-use crate::space_remote::SpaceReportGate;
+use crate::space_remote::{SpaceBlob, SpaceReportGate};
 use crate::store::ModerationStorage;
 use rsky_moderation_core::command::{CreateReportCmd, CreateReportOutput, EmitEventCmd};
-use rsky_moderation_core::{enforce_label_allowlist, ModError};
+use rsky_moderation_core::{enforce_label_allowlist, ModError, ModSubject};
 use serde_json::Value;
+
+#[cfg(any(feature = "postgres", test))]
+pub const MAX_SPACE_BLOB_BYTES: usize = 10 * 1024 * 1024;
+
+#[cfg(any(feature = "postgres", test))]
+const SAFE_BLOB_MIME_ALLOWLIST: &[&str] = &[
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "video/mp4",
+    "video/webm",
+];
+
+pub(crate) fn space_blob_not_found() -> ModError {
+    ModError::NotFound {
+        code: "NotFound",
+        msg: "space blob not found".to_owned(),
+    }
+}
+
+#[cfg(any(feature = "postgres", test))]
+pub(crate) fn normalize_and_validate_blob_mime(raw: &str) -> Result<String, ModError> {
+    let base = raw
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if SAFE_BLOB_MIME_ALLOWLIST.contains(&base.as_str()) {
+        Ok(base)
+    } else {
+        Err(ModError::InvalidRequest(
+            "unsupported space blob content type".to_owned(),
+        ))
+    }
+}
+
+#[cfg(any(feature = "postgres", test))]
+pub(crate) fn validate_space_blob(blob: SpaceBlob) -> Result<SpaceBlob, ModError> {
+    if blob.bytes.len() > MAX_SPACE_BLOB_BYTES {
+        return Err(ModError::InvalidRequest(
+            "space blob exceeds maximum size".to_owned(),
+        ));
+    }
+    let content_type = normalize_and_validate_blob_mime(&blob.content_type)?;
+    Ok(SpaceBlob {
+        bytes: blob.bytes,
+        content_type,
+    })
+}
+
+#[cfg(any(feature = "postgres", test))]
+pub(crate) fn snapshot_references_cid(snapshot: &Value, cid: &str) -> bool {
+    match snapshot {
+        Value::Object(map) => {
+            if map.get("$type").and_then(Value::as_str) == Some("blob") {
+                match map.get("ref") {
+                    Some(Value::Object(r))
+                        if r.get("$link").and_then(Value::as_str) == Some(cid) =>
+                    {
+                        return true;
+                    }
+                    Some(Value::String(s)) if s == cid => return true,
+                    _ => {}
+                }
+            }
+            map.values().any(|v| snapshot_references_cid(v, cid))
+        }
+        Value::Array(items) => items.iter().any(|v| snapshot_references_cid(v, cid)),
+        _ => false,
+    }
+}
 
 #[cfg(feature = "postgres")]
 pub(crate) use pg::*;
@@ -84,6 +157,23 @@ pub(crate) async fn do_space_get_event_view(
     }
 }
 
+pub(crate) async fn do_space_get_blob(
+    host: &OzoneHost,
+    scope: &crate::authz::ReadScope,
+    subject: &ModSubject,
+    cid: &str,
+) -> Result<SpaceBlob, ModError> {
+    #[cfg(feature = "postgres")]
+    {
+        pg::get_space_blob(host, scope, subject, cid).await
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = (host, scope, subject, cid);
+        Err(storage_unavailable("do_space_get_blob"))
+    }
+}
+
 #[cfg(feature = "postgres")]
 mod pg {
     use crate::authz::ReadScope;
@@ -91,8 +181,8 @@ mod pg {
     use crate::store::ozone_pg::OzonePgStore;
     use crate::store::space_pg::{
         commit_space_transition, get_space_event_with, is_member_banned_with,
-        query_space_events_with, query_space_statuses_with, SpaceEventQuery, SpaceEventRow,
-        SpaceStatusQuery, SpaceStatusRow,
+        load_space_report_snapshots_with, query_space_events_with, query_space_statuses_with,
+        SpaceEventQuery, SpaceEventRow, SpaceStatusQuery, SpaceStatusRow,
     };
     use crate::store::ModerationStorage;
     use rsky_moderation_core::command::{CreateReportCmd, CreateReportOutput, EmitEventCmd};
@@ -352,5 +442,155 @@ mod pg {
             "createdBy": row.created_by,
             "createdAt": row.created_at,
         })
+    }
+
+    pub(super) async fn get_space_blob(
+        host: &OzoneHost,
+        scope: &ReadScope,
+        subject: &ModSubject,
+        cid: &str,
+    ) -> Result<crate::space_remote::SpaceBlob, ModError> {
+        let ModSubject::SpaceRecord { space, author, .. } = subject else {
+            return Err(ModError::InvalidRequest(
+                "space blob requires a space record subject".to_owned(),
+            ));
+        };
+        let ozone = pg_store(host)?;
+        let pg_client = ozone.client().await?;
+        let snapshots =
+            load_space_report_snapshots_with(&**pg_client, scope, &subject.canonical_key()).await?;
+        if !snapshots
+            .iter()
+            .any(|snap| super::snapshot_references_cid(snap, cid))
+        {
+            return Err(super::space_blob_not_found());
+        }
+        let Some((labeler_client, labeler_did)) = host.space_client() else {
+            return Err(ModError::Unavailable(
+                "space blob client is not configured".to_owned(),
+            ));
+        };
+        let req = crate::space_remote::SpaceGetBlob {
+            space: space.to_string(),
+            repo: author.to_string(),
+            cid: cid.to_owned(),
+        };
+        let blob = labeler_client
+            .space_get_blob(labeler_did, req)
+            .await
+            .map_err(|e| match e {
+                crate::space_remote::LabelerCallError::NotFound => super::space_blob_not_found(),
+                crate::space_remote::LabelerCallError::Transient(msg) => ModError::Unavailable(msg),
+                crate::space_remote::LabelerCallError::SpaceForbidden
+                | crate::space_remote::LabelerCallError::SessionInvalid => {
+                    ModError::Unavailable("space blob fetch unauthorized".to_owned())
+                }
+                other => ModError::Internal(format!("space blob fetch failed: {other}")),
+            })?
+            .ok_or_else(super::space_blob_not_found)?;
+        super::validate_space_blob(blob)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn blob_mime_validation_allows_safe_media_and_rejects_unsafe() {
+        for (raw, expected) in [
+            ("image/jpeg", "image/jpeg"),
+            ("IMAGE/PNG; charset=binary", "image/png"),
+            ("image/webp", "image/webp"),
+            ("image/gif", "image/gif"),
+            ("video/mp4; codecs=avc1", "video/mp4"),
+            ("video/webm", "video/webm"),
+        ] {
+            let normalized = normalize_and_validate_blob_mime(raw);
+            assert_eq!(normalized.ok().as_deref(), Some(expected));
+        }
+
+        for unsafe_mime in [
+            "image/svg+xml",
+            "image/svg+xml; charset=utf-8",
+            "text/html",
+            "text/html; charset=utf-8",
+            "application/javascript",
+            "application/octet-stream",
+            "",
+        ] {
+            let err = normalize_and_validate_blob_mime(unsafe_mime);
+            assert!(
+                matches!(err, Err(ModError::InvalidRequest(_))),
+                "mime `{unsafe_mime}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn blob_size_cap_rejects_over_10_mib() {
+        let exact = validate_space_blob(SpaceBlob {
+            bytes: vec![0u8; MAX_SPACE_BLOB_BYTES],
+            content_type: "image/png".to_owned(),
+        });
+        assert!(exact.is_ok());
+
+        let too_large = validate_space_blob(SpaceBlob {
+            bytes: vec![0u8; MAX_SPACE_BLOB_BYTES + 1],
+            content_type: "image/png".to_owned(),
+        });
+        assert!(matches!(too_large, Err(ModError::InvalidRequest(_))));
+    }
+
+    #[test]
+    fn snapshot_cid_matching_checks_blob_refs_only() {
+        let snapshot = json!({
+            "uri": "at:space/did:plc:auth/community/alpha/did:plc:author/app.bsky.feed.post/1",
+            "cid": "bafyreirecordcidnotablob",
+            "value": {
+                "$type": "app.bsky.feed.post",
+                "text": "attached image",
+                "embed": {
+                    "$type": "app.bsky.embed.images",
+                    "images": [
+                        {
+                            "alt": "pic",
+                            "image": {
+                                "$type": "blob",
+                                "ref": { "$link": "bafkreiattachedblob0001" },
+                                "mimeType": "image/png",
+                                "size": 123
+                            }
+                        },
+                        {
+                            "alt": "string-ref",
+                            "image": {
+                                "$type": "blob",
+                                "ref": "bafkreistringrefblob002",
+                                "mimeType": "image/jpeg",
+                                "size": 45
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        assert!(snapshot_references_cid(
+            &snapshot,
+            "bafkreiattachedblob0001"
+        ));
+        assert!(snapshot_references_cid(
+            &snapshot,
+            "bafkreistringrefblob002"
+        ));
+        assert!(!snapshot_references_cid(
+            &snapshot,
+            "bafyreirecordcidnotablob"
+        ));
+        assert!(!snapshot_references_cid(
+            &snapshot,
+            "bafkreiunreferenced999"
+        ));
     }
 }

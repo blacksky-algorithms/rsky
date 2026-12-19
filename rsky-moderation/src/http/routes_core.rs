@@ -4,9 +4,10 @@ use crate::http::auth_extract::Caller;
 use crate::http::typed_router::TypedRouter;
 use crate::http::{ApiError, AppState};
 use crate::sequencer::{encode_stream_error_frame, LabelSequencer};
+use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{RawQuery, State};
-use axum::http::Uri;
+use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Json;
@@ -63,7 +64,8 @@ pub fn register_core_routes(mut router: TypedRouter) -> Result<TypedRouter, ModE
             post(team_delete_member),
         )
         .mod_command("/xrpc/app.bsky.actor.getProfiles", get(appview_proxy))
-        .mod_command("/xrpc/app.bsky.feed.getAuthorFeed", get(appview_proxy));
+        .mod_command("/xrpc/app.bsky.feed.getAuthorFeed", get(appview_proxy))
+        .mod_command("/internal/space/blob", get(get_space_blob));
 
     Ok(router)
 }
@@ -520,6 +522,48 @@ async fn get_records(
         .get_records(&caller, GetRecordsCmd { subjects })
         .await?;
     Ok(Json(out))
+}
+
+async fn get_space_blob(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    if matches!(caller, VerifiedCaller::Public) {
+        return Err(ApiError(ModError::AuthRequired(
+            "authentication required".to_owned(),
+        )));
+    }
+    if matches!(caller, VerifiedCaller::LegacyBasicAdmin) {
+        return Err(ApiError(ModError::Forbidden(
+            "basic admin cannot access spaces".to_owned(),
+        )));
+    }
+    let q = QueryParams::parse(raw.as_deref());
+    let subject_uri = q
+        .first("subjectUri")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ApiError(ModError::InvalidRequest("missing subjectUri".to_owned())))?;
+    let cid = q
+        .first("cid")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ApiError(ModError::InvalidRequest("missing cid".to_owned())))?;
+    let subject = ModSubject::parse_record_uri(subject_uri, None)?;
+    let blob = state.host.get_space_blob(&caller, subject, cid).await?;
+    let content_type = HeaderValue::from_str(&blob.content_type)
+        .map_err(|e| ApiError(ModError::Internal(format!("invalid content type: {e}"))))?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'")
+        .body(Body::from(blob.bytes))
+        .map_err(|e| {
+            ApiError(ModError::Internal(format!(
+                "failed to build blob response: {e}"
+            )))
+        })
 }
 
 async fn search_repos(

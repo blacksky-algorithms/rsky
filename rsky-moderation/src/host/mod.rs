@@ -8,7 +8,8 @@ use crate::config::TenantConfig;
 use crate::store::ModerationStorage;
 use rsky_moderation_core::command::{AuxCommand, AuxOp, EmitEventCmd};
 use rsky_moderation_core::{
-    ActionKind, AuthzDecision, GrantSpec, ModCommand, ModError, SpaceReadFilter, VerifiedCaller,
+    ActionKind, AuthzDecision, GrantSpec, ModCommand, ModError, ModSubject, SpaceReadFilter,
+    VerifiedCaller,
 };
 use std::future::Future;
 use std::sync::Arc;
@@ -22,6 +23,7 @@ pub struct OzoneHost {
     clock: Arc<dyn Clock>,
     storage: ModerationStorage,
     space_report_gate: Option<Arc<crate::space_remote::SpaceReportGate>>,
+    space_client: Option<Arc<dyn crate::space_remote::LabelerXrpcClient>>,
     email_sender: Option<Arc<dyn crate::daemons::EmailSender>>,
     #[cfg(feature = "http")]
     appview_proxy: Option<AppViewProxy>,
@@ -40,6 +42,7 @@ impl OzoneHost {
             clock,
             storage,
             space_report_gate: None,
+            space_client: None,
             email_sender: None,
             #[cfg(feature = "http")]
             appview_proxy: None,
@@ -51,6 +54,14 @@ impl OzoneHost {
         gate: Arc<crate::space_remote::SpaceReportGate>,
     ) -> Self {
         self.space_report_gate = Some(gate);
+        self
+    }
+
+    pub fn with_space_client(
+        mut self,
+        client: Arc<dyn crate::space_remote::LabelerXrpcClient>,
+    ) -> Self {
+        self.space_client = Some(client);
         self
     }
 
@@ -74,6 +85,22 @@ impl OzoneHost {
 
     pub(crate) fn space_report_gate(&self) -> Option<&crate::space_remote::SpaceReportGate> {
         self.space_report_gate.as_deref()
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) fn space_client(
+        &self,
+    ) -> Option<(
+        &dyn crate::space_remote::LabelerXrpcClient,
+        &rsky_moderation_core::Did,
+    )> {
+        if let Some(client) = self.space_client.as_deref() {
+            return Some((client, &self.tenant.labeler_did));
+        }
+        self.space_report_gate
+            .as_deref()
+            .and_then(|g| g.hydrator())
+            .map(|(c, did)| (c.as_ref(), did))
     }
 
     pub(crate) fn email_sender(&self) -> Option<&dyn crate::daemons::EmailSender> {
@@ -327,6 +354,39 @@ impl OzoneHost {
     ) -> Result<serde_json::Value, ModError> {
         self.execute(caller, cmd, public_handlers::do_get_records)
             .await
+    }
+
+    pub async fn get_space_blob(
+        &self,
+        caller: &VerifiedCaller,
+        subject: ModSubject,
+        cid: &str,
+    ) -> Result<crate::space_remote::SpaceBlob, ModError> {
+        match caller {
+            VerifiedCaller::Public => {
+                return Err(ModError::AuthRequired("authentication required".to_owned()));
+            }
+            VerifiedCaller::LegacyBasicAdmin => {
+                return Err(ModError::Forbidden(
+                    "basic admin cannot access spaces".to_owned(),
+                ));
+            }
+            VerifiedCaller::ServiceAuth { .. } | VerifiedCaller::DelegatedService { .. } => {}
+        }
+        let cid = cid.trim();
+        if cid.is_empty() {
+            return Err(ModError::InvalidRequest("cid is required".to_owned()));
+        }
+        let ModSubject::SpaceRecord { ref space, .. } = subject else {
+            return Err(ModError::InvalidRequest(
+                "space blob requires a space record subject".to_owned(),
+            ));
+        };
+        let scope = self.authorize_read(caller, ActionKind::GetRecord).await?;
+        if !scope.space_access().allows_space(space) {
+            return Err(space_handlers::space_blob_not_found());
+        }
+        space_handlers::do_space_get_blob(self, &scope, &subject, cid).await
     }
 
     pub async fn get_config(&self, caller: &VerifiedCaller) -> Result<serde_json::Value, ModError> {

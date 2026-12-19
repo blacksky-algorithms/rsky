@@ -60,6 +60,20 @@ pub struct SpaceGetRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SpaceGetBlob {
+    pub space: String,
+    pub repo: String,
+    pub cid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceBlob {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateRecordOutput {
     pub uri: String,
     pub cid: String,
@@ -95,6 +109,12 @@ pub trait LabelerXrpcClient: Send + Sync {
         labeler_did: &Did,
         req: SpaceGetRecord,
     ) -> Result<Option<Value>, LabelerCallError>;
+
+    async fn space_get_blob(
+        &self,
+        labeler_did: &Did,
+        req: SpaceGetBlob,
+    ) -> Result<Option<SpaceBlob>, LabelerCallError>;
 }
 
 /// Decides whether `reporter` has standing to report `subject`. Implementations
@@ -212,6 +232,14 @@ impl LabelerXrpcClient for RemoteAtprotoSpaceAdapter {
     ) -> Result<Option<Value>, LabelerCallError> {
         self.inner.space_get_record(labeler_did, req).await
     }
+
+    async fn space_get_blob(
+        &self,
+        labeler_did: &Did,
+        req: SpaceGetBlob,
+    ) -> Result<Option<SpaceBlob>, LabelerCallError> {
+        self.inner.space_get_blob(labeler_did, req).await
+    }
 }
 
 const NO_SPACE_ACCESS: &str = "caller does not have access to this space";
@@ -230,6 +258,11 @@ impl SpaceReportGate {
         hydrator: Option<(Arc<dyn LabelerXrpcClient>, Did)>,
     ) -> Self {
         Self { checker, hydrator }
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) fn hydrator(&self) -> Option<(&Arc<dyn LabelerXrpcClient>, &Did)> {
+        self.hydrator.as_ref().map(|(c, d)| (c, d))
     }
 
     pub async fn admit(

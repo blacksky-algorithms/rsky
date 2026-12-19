@@ -740,6 +740,34 @@ pub async fn apply_space_plan(
     })
 }
 
+pub async fn load_space_report_snapshots_with<C: GenericClient>(
+    client: &C,
+    scope: &ReadScope,
+    subject_key: &str,
+) -> Result<Vec<Value>, ModError> {
+    let mut params = Params::default();
+    let Some(scope_sql) = scope_predicate(scope, &mut params) else {
+        return Ok(Vec::new());
+    };
+    let subj = params.bind(subject_key.to_owned());
+    let sql = format!(
+        "SELECT r.snapshot_json \
+         FROM rsky_mod.space_report r \
+         JOIN rsky_mod.space_subject_status s \
+           ON s.tenant_did = r.tenant_did AND s.subject_key = r.subject_key \
+         WHERE {scope_sql} AND s.subject_key = {subj} AND r.snapshot_json IS NOT NULL \
+         ORDER BY r.created_at DESC, r.id DESC \
+         LIMIT 32"
+    );
+    let rows = client.query(&sql, &params.refs()).await.map_err(pg_err)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let snap: Value = row.try_get("snapshot_json").map_err(pg_err)?;
+        out.push(snap);
+    }
+    Ok(out)
+}
+
 pub struct PgSpaceModStore {
     pool: Pool,
 }

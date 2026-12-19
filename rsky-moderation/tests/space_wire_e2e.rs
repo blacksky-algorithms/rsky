@@ -2,13 +2,15 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
+use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{header, Request, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use deadpool_postgres::{Config, Pool, Runtime};
+use http_body_util::BodyExt as _;
 use rsky_common::sign::{public_key_from_secret, secret_key_from_hex};
 use rsky_crypto::utils::encode_did_key;
 use rsky_moderation::authz::ozone_member::OzoneMemberAuthorizer;
@@ -18,11 +20,12 @@ use rsky_moderation::config::{
     DaemonConfig, PeerModPolicy, ServiceTokens, TenantConfig, TenantView,
 };
 use rsky_moderation::host::OzoneHost;
+use rsky_moderation::http::{build_router, AppState};
 use rsky_moderation::space_remote::outbox_worker::OutboxWorkerConfig;
 use rsky_moderation::space_remote::{
     ClientAttestation, CreateRecordOutput, LabelerCallError, LabelerXrpcClient,
-    ReporterAccessChecker, SpaceCreateRecord, SpaceDeleteRecord, SpaceGetRecord, SpacesRuntime,
-    SpacesRuntimeConfig,
+    ReporterAccessChecker, SpaceBlob, SpaceCreateRecord, SpaceDeleteRecord, SpaceGetBlob,
+    SpaceGetRecord, SpacesRuntime, SpacesRuntimeConfig,
 };
 use rsky_moderation::store::ozone_pg::OzonePgStore;
 use rsky_moderation::store::ModerationStorage;
@@ -37,6 +40,7 @@ use rsky_moderation_core::{
 };
 use rsky_oauth::jwk::{EcCurve, Jwk};
 use rsky_oauth::jwt::{sign as sign_jwt, JwtClaims, JwtHeader};
+use rsky_oauth::service_jwt::{ServiceJwtError, SigningKeyResolver};
 use rsky_space::credential::{decode as decode_space_cred, verify_signature as verify_space_sig};
 use rsky_space::space_id::SpaceId;
 use serde_json::{json, Value};
@@ -50,11 +54,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_postgres::NoTls;
+use tower::ServiceExt as _;
 
 const AUTHORITY_DID: &str = "did:plc:spaceauthwire00000000001";
 const AUTHORITY_KEY_HEX: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 const PDS_ADMIN_PASS: &str = "wire-e2e-pds-admin-pass";
 const DPOP_KEY_BYTES: [u8; 32] = [0x53u8; 32];
+const PNG_ATTACHED: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0,
+    0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 0, 3, 1,
+    1, 0, 201, 254, 146, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+const PNG_UNREFERENCED: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0,
+    0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 96, 96, 248, 15, 0, 1, 3,
+    1, 0, 8, 137, 194, 236, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
 
 struct ChildGuard {
     child: Child,
@@ -705,12 +720,91 @@ impl LabelerXrpcClient for RealSpaceWireClient {
         }
         Ok(Some(body))
     }
+
+    async fn space_get_blob(
+        &self,
+        labeler_did: &Did,
+        req: SpaceGetBlob,
+    ) -> Result<Option<SpaceBlob>, LabelerCallError> {
+        let space_ref = SpaceRef::parse(&req.space)
+            .map_err(|e| LabelerCallError::Permanent(format!("invalid space ref: {e}")))?;
+        let cred = self
+            .fetch_and_verify_space_credential(labeler_did, &space_ref)
+            .await?;
+        let path = "/xrpc/com.atproto.space.getBlob";
+        let htu = format!("{}{path}", self.pds_public_url);
+        let proof = self
+            .sign_dpop("GET", &htu, Some(&cred))
+            .map_err(|e| LabelerCallError::Permanent(e.to_string()))?;
+
+        let resp = self
+            .http
+            .get(format!("{}{path}", self.pds_url))
+            .query(&[
+                ("space", req.space.as_str()),
+                ("repo", req.repo.as_str()),
+                ("cid", req.cid.as_str()),
+            ])
+            .header("Authorization", format!("DPoP {cred}"))
+            .header("DPoP", proof)
+            .send()
+            .await
+            .map_err(|e| LabelerCallError::Transient(format!("pds getBlob failed: {e}")))?;
+
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| LabelerCallError::Transient(format!("pds getBlob body failed: {e}")))?;
+        if status == StatusCode::BAD_REQUEST {
+            if let Ok(err_json) = serde_json::from_slice::<Value>(&bytes) {
+                if err_json["error"].as_str() == Some("BlobNotFound") {
+                    return Ok(None);
+                }
+            }
+        }
+        if !status.is_success() {
+            return Err(LabelerCallError::Permanent(format!(
+                "getBlob HTTP {status}: {}",
+                String::from_utf8_lossy(&bytes)
+            )));
+        }
+        Ok(Some(SpaceBlob {
+            bytes: bytes.to_vec(),
+            content_type,
+        }))
+    }
 }
 
-struct AllowAllSpaceAuthorizer;
+struct DummyKeyResolver;
 
 #[async_trait]
-impl ModerationAuthorizer for AllowAllSpaceAuthorizer {
+impl SigningKeyResolver for DummyKeyResolver {
+    async fn resolve_signing_key(
+        &self,
+        _iss: &str,
+        _force_refresh: bool,
+    ) -> Result<String, ServiceJwtError> {
+        Err(ServiceJwtError::KeyResolution("unused".to_owned()))
+    }
+}
+
+struct ScopedSpaceAuthorizer {
+    authorized_mod_did: Did,
+    allowed_space_uri: String,
+}
+
+#[async_trait]
+impl ModerationAuthorizer for ScopedSpaceAuthorizer {
     async fn authorize_command(
         &self,
         caller: &VerifiedCaller,
@@ -732,14 +826,36 @@ impl ModerationAuthorizer for AllowAllSpaceAuthorizer {
 
     async fn read_scope(
         &self,
-        _caller: &VerifiedCaller,
+        caller: &VerifiedCaller,
         _tenant: &TenantView,
         _action: ActionKind,
     ) -> Result<ReadDecision, ModError> {
-        Ok(ReadDecision {
-            can_read_public: false,
-            space_access: SpaceReadFilter::None,
-        })
+        match caller {
+            VerifiedCaller::DelegatedService { acting_did, .. }
+                if acting_did == &self.authorized_mod_did =>
+            {
+                Ok(ReadDecision {
+                    can_read_public: false,
+                    space_access: SpaceReadFilter::Allow {
+                        allowed_authority_types: Vec::new(),
+                        allowed_space_uris: vec![self.allowed_space_uri.clone()],
+                    },
+                })
+            }
+            VerifiedCaller::DelegatedService { .. } => Ok(ReadDecision {
+                can_read_public: false,
+                space_access: SpaceReadFilter::Allow {
+                    allowed_authority_types: Vec::new(),
+                    allowed_space_uris: vec![
+                        "at:space/did:plc:otherspace00000000000001/community/other".to_owned(),
+                    ],
+                },
+            }),
+            _ => Ok(ReadDecision {
+                can_read_public: false,
+                space_access: SpaceReadFilter::None,
+            }),
+        }
     }
 }
 
@@ -815,7 +931,37 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
     let space_ref =
         SpaceRef::parse(&space_id.space_ref()).map_err(|e| anyhow!("invalid space ref: {e}"))?;
 
-    // 1. Author writes a real post into the permissioned space on rsky-pds.
+    // 1. Author uploads two real PNG blobs to rsky-pds and writes a space post referencing ONLY blob_attached.
+    let upload_blob = |bytes: &'static [u8]| {
+        let http = http.clone();
+        let url = format!("{pds_url}/xrpc/com.atproto.repo.uploadBlob");
+        let jwt = author_jwt.clone();
+        async move {
+            let resp = http
+                .post(&url)
+                .header("Authorization", format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, "image/png")
+                .body(bytes)
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                bail!("uploadBlob failed: {body}");
+            }
+            let body: Value = resp.json().await?;
+            let blob = body["blob"].clone();
+            let cid = blob
+                .pointer("/ref/$link")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("missing blob ref.$link in uploadBlob response: {body}"))?
+                .to_owned();
+            Ok::<(Value, String), anyhow::Error>((blob, cid))
+        }
+    };
+    let (blob_attached_ref, blob_attached_cid) = upload_blob(PNG_ATTACHED).await?;
+    let (blob_unreferenced_ref, blob_unreferenced_cid) = upload_blob(PNG_UNREFERENCED).await?;
+    assert_ne!(blob_attached_cid, blob_unreferenced_cid);
+
     let post_rkey = "3kwirepost001";
     let post_resp = http
         .post(format!("{pds_url}/xrpc/com.atproto.space.createRecord"))
@@ -828,7 +974,14 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
             "record": {
                 "$type": "app.bsky.feed.post",
                 "text": "hello real permissioned space wire",
-                "createdAt": "2026-12-18T12:00:00.000Z"
+                "createdAt": "2026-12-18T12:00:00.000Z",
+                "embed": {
+                    "$type": "app.bsky.embed.images",
+                    "images": [{
+                        "alt": "attached wire test png",
+                        "image": blob_attached_ref,
+                    }]
+                }
             }
         }))
         .send()
@@ -842,6 +995,36 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
         .as_str()
         .ok_or_else(|| anyhow!("missing cid in author post response"))?
         .to_owned();
+
+    // Also attach blob_unreferenced to a second, unreported space post so rsky-pds genuinely
+    // considers it a valid blob in this space; CID-binding in rsky-moderation must still block it.
+    let other_post_resp = http
+        .post(format!("{pds_url}/xrpc/com.atproto.space.createRecord"))
+        .header("Authorization", format!("Bearer {author_jwt}"))
+        .json(&json!({
+            "space": space_ref.to_string(),
+            "repo": author_did_str,
+            "collection": "app.bsky.feed.post",
+            "rkey": "3kwirepost002",
+            "record": {
+                "$type": "app.bsky.feed.post",
+                "text": "unreported space post with separate blob",
+                "createdAt": "2026-12-18T12:00:01.000Z",
+                "embed": {
+                    "$type": "app.bsky.embed.images",
+                    "images": [{
+                        "alt": "unreferenced wire test png",
+                        "image": blob_unreferenced_ref,
+                    }]
+                }
+            }
+        }))
+        .send()
+        .await?;
+    if !other_post_resp.status().is_success() {
+        let body = other_post_resp.text().await.unwrap_or_default();
+        bail!("author second space createRecord failed: {body}");
+    }
 
     // 2. Wire real HTTP LabelerXrpcClient + SpacesRuntime + OzoneHost against Postgres.
     let wire_client = Arc::new(RealSpaceWireClient::new(
@@ -873,7 +1056,10 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
         labeler_did: labeler_did.clone(),
         clock: Arc::clone(&clock),
         public_authorizer: Arc::new(OzoneMemberAuthorizer::with_store(Arc::clone(&ozone_store))),
-        delegated_authorizer: Arc::new(AllowAllSpaceAuthorizer),
+        delegated_authorizer: Arc::new(ScopedSpaceAuthorizer {
+            authorized_mod_did: labeler_did.clone(),
+            allowed_space_uri: space_ref.to_string(),
+        }),
         peer_mod_policy: PeerModPolicy::default(),
         reporter_checker: Arc::new(AllowMemberReporter {
             allowed_did: reporter_did.clone(),
@@ -885,6 +1071,8 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
         },
     });
 
+    let mod_service_token = "wire-e2e-mod-token";
+    let admin_password = "wire-e2e-basic-admin-pass";
     let tenant = TenantConfig {
         labeler_did: labeler_did.clone(),
         public_url: "http://localhost".to_owned(),
@@ -893,17 +1081,23 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
         pds_url: None,
         pds_did: None,
         signing_key_hex: None,
-        service_tokens: ServiceTokens::default(),
+        service_tokens: ServiceTokens {
+            moderator_app_token: Some(mod_service_token.to_owned()),
+            peer_moderator_token: None,
+            legacy_basic_admin_password: Some(admin_password.to_owned()),
+        },
         peer_mod_policy: PeerModPolicy::default(),
         daemons: DaemonConfig::default(),
     };
-    let host = OzoneHost::new(
-        tenant,
-        runtime.authorizer.clone(),
-        clock,
-        ModerationStorage::Postgres { ozone: ozone_store },
-    )
-    .with_space_report_gate(runtime.report_gate.clone());
+    let host = Arc::new(
+        OzoneHost::new(
+            tenant,
+            runtime.authorizer.clone(),
+            clock,
+            ModerationStorage::Postgres { ozone: ozone_store },
+        )
+        .with_space_report_gate(runtime.report_gate.clone()),
+    );
 
     let subject_uri = format!("{space_ref}/{author_did_str}/app.bsky.feed.post/{post_rkey}");
     let subject = ModSubject::parse_record_uri(&subject_uri, Some(post_cid.clone()))?;
@@ -943,6 +1137,119 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
         hydrated_val.pointer("/value/text").and_then(Value::as_str),
         Some("hello real permissioned space wire")
     );
+
+    // 3b. Private space blob preview via HTTP GET /internal/space/blob against real rsky-pds.
+    let app = build_router(AppState {
+        host: Arc::clone(&host),
+        key_resolver: Arc::new(DummyKeyResolver),
+        sequencer: None,
+    })?;
+
+    let blob_url = |cid: &str| {
+        format!(
+            "/internal/space/blob?subjectUri={}&cid={cid}",
+            url::form_urlencoded::byte_serialize(subject_uri.as_bytes()).collect::<String>()
+        )
+    };
+
+    // Happy path: authorized moderator fetches attached blob -> 200 + exact PNG bytes + security headers.
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(blob_url(&blob_attached_cid))
+                .header("x-mod-service-token", mod_service_token)
+                .header("x-moderator-did", labeler_did.as_str())
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(
+        ok_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert_eq!(
+        ok_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+    assert_eq!(
+        ok_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        ok_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("default-src 'none'")
+    );
+    let body_bytes = ok_resp.into_body().collect().await?.to_bytes();
+    assert_eq!(body_bytes.as_ref(), PNG_ATTACHED);
+
+    // Negative (a): CID-binding rejects a real blob in the same space not referenced by the reported post.
+    let unref_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(blob_url(&blob_unreferenced_cid))
+                .header("x-mod-service-token", mod_service_token)
+                .header("x-moderator-did", labeler_did.as_str())
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(unref_resp.status(), StatusCode::NOT_FOUND);
+
+    // Negative (b): Public (no auth) and LegacyBasicAdmin are rejected.
+    let public_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(blob_url(&blob_attached_cid))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(public_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let basic_header = format!(
+        "Basic {}",
+        STANDARD.encode(format!("admin:{admin_password}"))
+    );
+    let basic_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(blob_url(&blob_attached_cid))
+                .header(header::AUTHORIZATION, basic_header)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(basic_resp.status(), StatusCode::FORBIDDEN);
+
+    // Negative (c): Out-of-scope space moderator is rejected with identical anti-oracle 404.
+    let outsider_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(blob_url(&blob_attached_cid))
+                .header("x-mod-service-token", mod_service_token)
+                .header("x-moderator-did", "did:plc:outsidermod0000000000001")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(outsider_resp.status(), StatusCode::NOT_FOUND);
 
     // 4. modEventTakedown -> SpaceLabelOutboxWorker -> real rsky-pds com.atproto.space.createRecord.
     let mod_caller = VerifiedCaller::DelegatedService {

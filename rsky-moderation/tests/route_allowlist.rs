@@ -79,6 +79,13 @@ fn typed_router_rejects_non_allowlisted_public_route() {
         .err()
         .expect("safelink.queryEvents is authenticated in 0.10.9 and must not be public");
     assert!(matches!(err, ModError::Forbidden(_)));
+
+    let router = TypedRouter::new(test_state());
+    let err = router
+        .public("/internal/space/blob", get(|| async { "nope" }))
+        .err()
+        .expect("/internal/space/blob must not be registered as public");
+    assert!(matches!(err, ModError::Forbidden(_)));
 }
 
 #[test]
@@ -122,6 +129,10 @@ async fn unauthenticated_requests_rejected_on_protected_routes_and_allowed_on_he
         ("GET", "/xrpc/tools.ozone.moderation.queryEvents"),
         ("POST", "/xrpc/tools.ozone.safelink.queryEvents"),
         ("GET", "/xrpc/tools.ozone.inbox.getUnreadCount"),
+        (
+            "GET",
+            "/internal/space/blob?subjectUri=at:space/did:plc:auth00000000000000000001/community/did:plc:author000000000000000001/app.bsky.feed.post/1&cid=bafkreitest",
+        ),
     ] {
         let resp = app
             .clone()
@@ -140,4 +151,53 @@ async fn unauthenticated_requests_rejected_on_protected_routes_and_allowed_on_he
             "route {method} {path} must reject unauthenticated callers"
         );
     }
+}
+
+#[tokio::test]
+async fn legacy_basic_admin_is_rejected_on_internal_space_blob() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    let tenant = TenantConfig {
+        labeler_did: Did::parse("did:plc:synthlabeler000000000001").expect("did"),
+        public_url: "https://mod.example.test".to_owned(),
+        appview_url: None,
+        appview_did: None,
+        pds_url: None,
+        pds_did: None,
+        signing_key_hex: None,
+        service_tokens: ServiceTokens {
+            moderator_app_token: None,
+            peer_moderator_token: None,
+            legacy_basic_admin_password: Some("admin-secret".to_owned()),
+        },
+        peer_mod_policy: PeerModPolicy::default(),
+        daemons: DaemonConfig::default(),
+    };
+    let host = Arc::new(OzoneHost::new(
+        tenant,
+        Arc::new(DenyAllAuthorizer::new()),
+        Arc::new(SystemClock),
+        ModerationStorage::InMemoryStub,
+    ));
+    let app = build_router(AppState {
+        host,
+        key_resolver: Arc::new(DummyResolver),
+        sequencer: None,
+    })
+    .expect("router");
+
+    let basic = format!("Basic {}", STANDARD.encode("admin:admin-secret"));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/internal/space/blob?subjectUri=at:space/did:plc:auth00000000000000000001/community/did:plc:author000000000000000001/app.bsky.feed.post/1&cid=bafkreitest")
+                .header("authorization", basic)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }

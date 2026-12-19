@@ -1,4 +1,4 @@
-use crate::subject::{Did, Nsid};
+use crate::subject::{Did, Nsid, SpaceRef};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -103,6 +103,24 @@ pub enum SpaceReadFilter {
 }
 
 impl SpaceReadFilter {
+    /// Returns true if this filter grants read access to `space`.
+    pub fn allows_space(&self, space: &SpaceRef) -> bool {
+        match self {
+            Self::None => false,
+            Self::AllForTenant => true,
+            Self::Allow {
+                allowed_authority_types,
+                allowed_space_uris,
+            } => {
+                let uri = space.to_string();
+                allowed_space_uris.iter().any(|u| u == &uri)
+                    || allowed_authority_types
+                        .iter()
+                        .any(|(d, t)| d.as_str() == space.space_did && t == &space.space_type)
+            }
+        }
+    }
+
     /// Merges two space read filters, preserving `AllForTenant` if either side grants it.
     pub fn merge(self, other: Self) -> Self {
         match (self, other) {

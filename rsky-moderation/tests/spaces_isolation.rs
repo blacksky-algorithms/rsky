@@ -231,6 +231,14 @@ impl LabelerXrpcClient for CountingHydratorClient {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(Some(self.snapshot.clone()))
     }
+
+    async fn space_get_blob(
+        &self,
+        _: &Did,
+        _: rsky_moderation::space_remote::SpaceGetBlob,
+    ) -> Result<Option<rsky_moderation::space_remote::SpaceBlob>, LabelerCallError> {
+        Ok(None)
+    }
 }
 
 struct Fixture {
@@ -1352,6 +1360,13 @@ impl LabelerXrpcClient for ScriptedLabeler {
         _: &Did,
         _: SpaceGetRecord,
     ) -> Result<Option<Value>, LabelerCallError> {
+        Ok(None)
+    }
+    async fn space_get_blob(
+        &self,
+        _: &Did,
+        _: rsky_moderation::space_remote::SpaceGetBlob,
+    ) -> Result<Option<rsky_moderation::space_remote::SpaceBlob>, LabelerCallError> {
         Ok(None)
     }
 }
