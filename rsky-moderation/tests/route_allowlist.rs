@@ -450,3 +450,106 @@ fn mod_command_registration_requires_a_bound_lxm() {
     assert_eq!(router.manifest().len(), 1);
     assert_eq!(router.manifest()[0].class, RouteClass::ModCommand);
 }
+
+#[tokio::test]
+async fn batch_lookup_rejects_over_cap_before_authorizer_invocation() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use http_body_util::BodyExt as _;
+
+    let deny = Arc::new(DenyAllAuthorizer::new());
+    let tenant = TenantConfig {
+        labeler_did: Did::parse("did:plc:synthlabeler000000000001").expect("did"),
+        public_url: "https://mod.example.test".to_owned(),
+        appview_url: None,
+        appview_did: None,
+        pds_url: None,
+        pds_did: None,
+        signing_key_hex: None,
+        service_tokens: ServiceTokens {
+            moderator_app_token: None,
+            peer_moderator_token: None,
+            legacy_basic_admin_password: Some("admin-secret".to_owned()),
+        },
+        peer_mod_policy: PeerModPolicy::default(),
+        daemons: DaemonConfig::default(),
+    };
+    let host = Arc::new(OzoneHost::new(
+        tenant,
+        Arc::clone(&deny) as Arc<dyn rsky_moderation::authz::ModerationAuthorizer>,
+        Arc::new(SystemClock),
+        ModerationStorage::InMemoryStub,
+    ));
+    let app = build_router(AppState {
+        host,
+        key_resolver: Arc::new(DummyResolver),
+        sequencer: None,
+    })
+    .expect("router");
+    let basic = format!("Basic {}", STANDARD.encode("admin:admin-secret"));
+
+    let dids_query = (0..101)
+        .map(|i| format!("dids=did:plc:batch{i:020}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let resp_repos = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/xrpc/tools.ozone.moderation.getRepos?{dids_query}"
+                ))
+                .header("authorization", &basic)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(resp_repos.status(), StatusCode::BAD_REQUEST);
+    let body = resp_repos
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(json["error"], "InvalidRequest");
+    assert_eq!(
+        deny.call_count(),
+        0,
+        "getRepos must reject >100 dids before invoking authorizer"
+    );
+
+    let uris_query = (0..101)
+        .map(|i| format!("uris=at://did:plc:batch{i:020}/app.bsky.feed.post/1"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let resp_records = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/xrpc/tools.ozone.moderation.getRecords?{uris_query}"
+                ))
+                .header("authorization", &basic)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(resp_records.status(), StatusCode::BAD_REQUEST);
+    let body = resp_records
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(json["error"], "InvalidRequest");
+    assert_eq!(
+        deny.call_count(),
+        0,
+        "getRecords must reject >100 uris before invoking authorizer"
+    );
+}

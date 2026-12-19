@@ -495,6 +495,12 @@ async fn get_repos(
             "missing dids".to_owned(),
         )));
     }
+    if raw_dids.len() > public_handlers::MAX_BATCH_LOOKUP {
+        return Err(ApiError(ModError::InvalidRequest(format!(
+            "dids must contain between 1 and {} items",
+            public_handlers::MAX_BATCH_LOOKUP
+        ))));
+    }
     let dids = raw_dids
         .into_iter()
         .map(Did::parse)
@@ -531,6 +537,12 @@ async fn get_records(
         return Err(ApiError(ModError::InvalidRequest(
             "missing uris".to_owned(),
         )));
+    }
+    if raw_uris.len() > public_handlers::MAX_BATCH_LOOKUP {
+        return Err(ApiError(ModError::InvalidRequest(format!(
+            "uris must contain between 1 and {} items",
+            public_handlers::MAX_BATCH_LOOKUP
+        ))));
     }
     let subjects = raw_uris
         .iter()
