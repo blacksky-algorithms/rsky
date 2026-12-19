@@ -1825,6 +1825,15 @@ async fn c3_query_statuses_exclude_when_set() -> Result<()> {
             ],
             expected: acct_a_only,
         },
+        StatusExcludeCase {
+            label: "subjectType=conversation",
+            params: vec![
+                ("includeMuted", "true"),
+                ("subjectType", "conversation"),
+                ("limit", "50"),
+            ],
+            expected: BTreeSet::new(),
+        },
     ];
 
     for case in cases {
@@ -1841,6 +1850,18 @@ async fn c3_query_statuses_exclude_when_set() -> Result<()> {
             case.label
         );
     }
+
+    let count_cursor_ids = fx
+        .status_ids_ok(&[
+            ("sortField", "priorityScore"),
+            ("cursor", "100::1"),
+            ("limit", "50"),
+        ])
+        .await?;
+    assert!(
+        count_cursor_ids.iter().all(|id| *id > 0),
+        "sortField=priorityScore with cursor: expected zero space rows, got {count_cursor_ids:?}"
+    );
 
     Ok(())
 }
@@ -2075,6 +2096,16 @@ async fn c3_query_events_exclude_when_set() -> Result<()> {
             label: "withStrike=true",
             params: vec![("withStrike", "true"), ("limit", "50")],
             expected: vec![e.ev_p1],
+        },
+        EventExcludeCase {
+            label: "subjectType=conversation",
+            params: vec![("subjectType", "conversation"), ("limit", "50")],
+            expected: Vec::new(),
+        },
+        EventExcludeCase {
+            label: "addedLabels=[",
+            params: vec![("addedLabels", "["), ("limit", "50")],
+            expected: Vec::new(),
         },
     ];
 
