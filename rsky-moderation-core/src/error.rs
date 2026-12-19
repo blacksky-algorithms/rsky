@@ -11,6 +11,8 @@ pub enum ModError {
     #[error("{code}: {msg}")]
     NotFound { code: &'static str, msg: String },
     #[error("{code}: {msg}")]
+    HttpNotFound { code: &'static str, msg: String },
+    #[error("{code}: {msg}")]
     Conflict { code: &'static str, msg: String },
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
@@ -26,7 +28,8 @@ impl ModError {
             Self::InvalidRequest(_) => 400,
             Self::AuthRequired(_) => 401,
             Self::Forbidden(_) => 403,
-            Self::NotFound { .. } => 404,
+            Self::NotFound { .. } => 400,
+            Self::HttpNotFound { .. } => 404,
             Self::Conflict { .. } => 400,
             Self::NotImplemented(_) => 501,
             Self::Unavailable(_) => 503,
@@ -39,7 +42,7 @@ impl ModError {
             Self::InvalidRequest(_) => "InvalidRequest",
             Self::AuthRequired(_) => "AuthenticationRequired",
             Self::Forbidden(_) => "Forbidden",
-            Self::NotFound { code, .. } => code,
+            Self::NotFound { code, .. } | Self::HttpNotFound { code, .. } => code,
             Self::Conflict { code, .. } => code,
             Self::NotImplemented(_) => "NotImplemented",
             Self::Unavailable(_) => "ServiceUnavailable",
@@ -53,9 +56,34 @@ impl ModError {
             | Self::AuthRequired(m)
             | Self::Forbidden(m)
             | Self::Unavailable(m) => m.clone(),
-            Self::NotFound { msg, .. } | Self::Conflict { msg, .. } => msg.clone(),
+            Self::NotFound { msg, .. }
+            | Self::HttpNotFound { msg, .. }
+            | Self::Conflict { msg, .. } => msg.clone(),
             Self::NotImplemented(op) => format!("not implemented: {op}"),
             Self::Internal(_) => "internal server error".to_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xrpc_not_found_is_400_and_http_not_found_is_404() {
+        let msg = "record not found".to_owned();
+        let xrpc = ModError::NotFound {
+            code: "RecordNotFound",
+            msg: msg.clone(),
+        };
+        let http = ModError::HttpNotFound {
+            code: "NotFound",
+            msg: msg.clone(),
+        };
+        for (err, status, name) in [(xrpc, 400, "RecordNotFound"), (http, 404, "NotFound")] {
+            assert_eq!(err.http_status_code(), status);
+            assert_eq!(err.xrpc_error_name(), name);
+            assert_eq!(err.client_message(), msg);
         }
     }
 }

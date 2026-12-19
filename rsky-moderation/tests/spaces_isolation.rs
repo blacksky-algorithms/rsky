@@ -1032,6 +1032,7 @@ async fn pg_record_and_blob_reads_enforce_read_scope_even_when_command_is_allowe
         .await
         .expect_err("out of scope");
     assert_eq!(hidden.xrpc_error_name(), "RecordNotFound");
+    assert_eq!(hidden.http_status_code(), 400);
     for (host, subject) in [(&out_of_scope.host, &missing), (&in_scope.host, &missing)] {
         let absent = get(host, subject).await.expect_err("missing record");
         assert_eq!(err_shape(&hidden), err_shape(&absent));
@@ -1062,6 +1063,7 @@ async fn pg_record_and_blob_reads_enforce_read_scope_even_when_command_is_allowe
         .get_space_blob(&caller, existing, "bafkreiblob")
         .await
         .expect_err("out of scope blob");
+    assert!(matches!(blob, ModError::HttpNotFound { .. }), "{blob:?}");
     assert_eq!(blob.http_status_code(), 404);
 }
 
@@ -1771,7 +1773,7 @@ async fn pg_all_for_tenant_isolation_and_basic_admin_ban() {
         .expect("create space report");
     }
 
-    // Grab the negated event ID for tenant_b's report to verify cross-tenant anti-oracle 404.
+    // Grab the negated event ID for tenant_b's report to verify cross-tenant anti-oracle error.
     let pg = pool.get().await.expect("pg");
     let b_event_id: i64 = pg
         .query_one(

@@ -1288,6 +1288,7 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
 
     // Negative (c): Out-of-scope space moderator is rejected with identical anti-oracle 404.
     let outsider_resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("GET")
@@ -1298,6 +1299,35 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
         )
         .await?;
     assert_eq!(outsider_resp.status(), StatusCode::NOT_FOUND);
+
+    // Negative (d): XRPC getRecord answers 400 RecordNotFound, identically for a hidden record
+    // and for one that does not exist.
+    let missing_uri = format!("{space_ref}/{author_did_str}/app.bsky.feed.post/3kmissing0001");
+    let mut not_found_bodies = Vec::new();
+    for (uri, acting_did) in [
+        (&subject_uri, "did:plc:outsidermod0000000000001"),
+        (&missing_uri, moderator_did.as_str()),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/xrpc/tools.ozone.moderation.getRecord?uri={}",
+                        url::form_urlencoded::byte_serialize(uri.as_bytes()).collect::<String>()
+                    ))
+                    .header("x-mod-service-token", mod_service_token)
+                    .header("x-moderator-did", acting_did)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(&resp.into_body().collect().await?.to_bytes())?;
+        assert_eq!(body["error"], "RecordNotFound");
+        not_found_bodies.push(body);
+    }
+    assert_eq!(not_found_bodies[0], not_found_bodies[1]);
 
     // 4. modEventTakedown -> SpaceLabelOutboxWorker -> real rsky-pds com.atproto.space.createRecord.
     let mod_caller = VerifiedCaller::DelegatedService {

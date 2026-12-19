@@ -1908,4 +1908,13 @@ async fn oracle_detail_view_labels_parity() {
         check_keys(&r, &t, &event_keys);
         assert_eq!(r["subjectBlobs"], t["subjectBlobs"]);
     }
+
+    let uri = "/xrpc/tools.ozone.moderation.getEvent?id=999999999";
+    let (st, rsky_err) = send_json(&app, "GET", uri, Some(&auth), None).await;
+    let (ts_st, ts_err) = send_ts(&client, ts, "GET", uri, &auth, None).await;
+    assert_eq!(
+        (st.as_u16(), ts_st),
+        (400, 400),
+        "rsky={rsky_err} ts={ts_err}"
+    );
 }

@@ -20,7 +20,7 @@ const SAFE_BLOB_MIME_ALLOWLIST: &[&str] = &[
 ];
 
 pub(crate) fn space_blob_not_found() -> ModError {
-    ModError::NotFound {
+    ModError::HttpNotFound {
         code: "NotFound",
         msg: "space blob not found".to_owned(),
     }
