@@ -74,6 +74,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut ozone_store = OzonePgStore::new(pool.clone());
     ozone_store.verify_schema_fingerprint().await?;
+    ozone_store
+        .check_pending_scheduled_actions(runtime.allow_pending_scheduled_actions)
+        .await?;
 
     let label_signer = LabelSigner::provision(&ozone_store, &tenant).await?;
     if let Some(signer) = label_signer.clone() {

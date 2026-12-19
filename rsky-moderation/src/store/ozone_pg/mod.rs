@@ -167,6 +167,14 @@ impl OzonePgStore {
         Ok(())
     }
 
+    pub async fn check_pending_scheduled_actions(
+        &self,
+        allow_pending: bool,
+    ) -> Result<i64, ModError> {
+        let client = self.client().await?;
+        check_pending_scheduled_actions_with(&**client, allow_pending).await
+    }
+
     pub async fn ensure_signing_key(&self, signing_key_did: &str) -> Result<i32, ModError> {
         let client = self.client().await?;
         labels::ensure_signing_key(&**client, signing_key_did).await
@@ -242,6 +250,33 @@ fn check_required_objects(
         }
     }
     Ok(())
+}
+
+pub(crate) async fn check_pending_scheduled_actions_with(
+    client: &impl tokio_postgres::GenericClient,
+    allow_pending: bool,
+) -> Result<i64, ModError> {
+    let row = client
+        .query_one(
+            "SELECT COUNT(*)::bigint FROM public.scheduled_action WHERE status = 'pending'",
+            &[],
+        )
+        .await
+        .map_err(pg_err)?;
+    let count: i64 = row.try_get(0).map_err(pg_err)?;
+    if count > 0 && !allow_pending {
+        return Err(ModError::Unavailable(format!(
+            "refusing to boot: {count} pending scheduled_action row(s) exist and scheduled actions are not executed by this server; set RSKY_MOD_ALLOW_PENDING_SCHEDULED_ACTIONS=1 to override"
+        )));
+    }
+    if count > 0 && allow_pending {
+        tracing::error!(
+            pending_count = count,
+            "proceeding despite pending scheduled_action rows due to RSKY_MOD_ALLOW_PENDING_SCHEDULED_ACTIONS override"
+        );
+        return Ok(count);
+    }
+    Ok(0)
 }
 
 pub(crate) fn pg_err(e: tokio_postgres::Error) -> ModError {
@@ -368,6 +403,55 @@ mod pg_tests {
             matches!(err, ModError::Internal(ref m) if m.contains("account_record_status_stats")),
             "unexpected error: {err:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn check_pending_scheduled_actions_enforces_boot_guard() -> TestResult {
+        let store = test_store()?;
+        let mut client = store.client().await?;
+        let tx = client.transaction().await?;
+
+        // Ensure clean baseline inside the rolled-back transaction.
+        tx.execute("DELETE FROM public.scheduled_action", &[])
+            .await?;
+        assert_eq!(check_pending_scheduled_actions_with(&*tx, false).await?, 0);
+
+        // Non-pending rows ('executed', 'cancelled') are ignored.
+        for (i, status) in ["executed", "cancelled"].iter().enumerate() {
+            tx.execute(
+                r#"INSERT INTO public.scheduled_action
+                   (action, did, "createdBy", "createdAt", "updatedAt", status)
+                   VALUES ('takedown', $1, 'did:plc:mod', '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z', $2)"#,
+                &[&format!("did:plc:sched-nonpending-{i}"), status],
+            )
+            .await?;
+        }
+        assert_eq!(check_pending_scheduled_actions_with(&*tx, false).await?, 0);
+
+        // Pending rows fail closed when allow_pending is false.
+        for i in 0..2 {
+            tx.execute(
+                r#"INSERT INTO public.scheduled_action
+                   (action, did, "createdBy", "createdAt", "updatedAt", status)
+                   VALUES ('takedown', $1, 'did:plc:mod', '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z', 'pending')"#,
+                &[&format!("did:plc:sched-pending-{i}")],
+            )
+            .await?;
+        }
+        let err = check_pending_scheduled_actions_with(&*tx, false)
+            .await
+            .expect_err("expected boot refusal with pending scheduled_action rows");
+        assert!(
+            matches!(err, ModError::Unavailable(ref m) if m.contains("2 pending scheduled_action") && m.contains("RSKY_MOD_ALLOW_PENDING_SCHEDULED_ACTIONS")),
+            "unexpected error: {err:?}"
+        );
+
+        // Override allows boot and reports exact pending count.
+        assert_eq!(check_pending_scheduled_actions_with(&*tx, true).await?, 2);
+
+        tx.rollback().await?;
         Ok(())
     }
 }

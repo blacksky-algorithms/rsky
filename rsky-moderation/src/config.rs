@@ -131,12 +131,16 @@ fn non_empty_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
-fn parse_bool_env(key: &str, default: bool) -> bool {
-    match non_empty_env(key).as_deref() {
+fn parse_bool_value(value: Option<&str>, default: bool) -> bool {
+    match value {
         Some("1") | Some("true") | Some("TRUE") | Some("yes") => true,
         Some("0") | Some("false") | Some("FALSE") | Some("no") => false,
         _ => default,
     }
+}
+
+fn parse_bool_env(key: &str, default: bool) -> bool {
+    parse_bool_value(non_empty_env(key).as_deref(), default)
 }
 
 fn parse_u64_env(key: &str, default: u64) -> u64 {
@@ -154,6 +158,7 @@ pub struct RuntimeConfig {
     pub did_plc_url: String,
     pub sequencer_subscriber_buffer: usize,
     pub allow_loopback_http: bool,
+    pub allow_pending_scheduled_actions: bool,
 }
 
 impl fmt::Debug for RuntimeConfig {
@@ -169,6 +174,10 @@ impl fmt::Debug for RuntimeConfig {
                 &self.sequencer_subscriber_buffer,
             )
             .field("allow_loopback_http", &self.allow_loopback_http)
+            .field(
+                "allow_pending_scheduled_actions",
+                &self.allow_pending_scheduled_actions,
+            )
             .finish()
     }
 }
@@ -203,6 +212,10 @@ impl RuntimeConfig {
                 .unwrap_or_else(|| "https://plc.directory".to_owned()),
             sequencer_subscriber_buffer,
             allow_loopback_http: parse_bool_env("RSKY_MOD_ALLOW_LOOPBACK_HTTP", false),
+            allow_pending_scheduled_actions: parse_bool_env(
+                "RSKY_MOD_ALLOW_PENDING_SCHEDULED_ACTIONS",
+                false,
+            ),
         })
     }
 }
@@ -253,5 +266,51 @@ impl TenantConfig {
                 ),
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bool_value_defaults_false_and_parses_truthy_and_falsy() {
+        assert!(!parse_bool_value(None, false));
+        assert!(parse_bool_value(None, true));
+        assert!(!parse_bool_value(Some("unexpected"), false));
+
+        for truthy in ["1", "true", "TRUE", "yes"] {
+            assert!(
+                parse_bool_value(Some(truthy), false),
+                "expected {truthy:?} to parse as true"
+            );
+        }
+        for falsy in ["0", "false", "FALSE", "no"] {
+            assert!(
+                !parse_bool_value(Some(falsy), true),
+                "expected {falsy:?} to parse as false"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_config_debug_includes_allow_pending_scheduled_actions_and_redacts_db_url() {
+        let cfg = RuntimeConfig {
+            database_url: "postgres://user:secret@localhost/ozone".to_owned(),
+            db_ssl_mode: None,
+            db_ca_cert_path: None,
+            port: 3000,
+            did_plc_url: "https://plc.directory".to_owned(),
+            sequencer_subscriber_buffer: 256,
+            allow_loopback_http: false,
+            allow_pending_scheduled_actions: parse_bool_env(
+                "RSKY_MOD_ALLOW_PENDING_SCHEDULED_ACTIONS_UNSET_TEST_KEY",
+                false,
+            ),
+        };
+        assert!(!cfg.allow_pending_scheduled_actions);
+        let rendered = format!("{cfg:?}");
+        assert!(rendered.contains("allow_pending_scheduled_actions: false"));
+        assert!(!rendered.contains("secret"));
     }
 }
