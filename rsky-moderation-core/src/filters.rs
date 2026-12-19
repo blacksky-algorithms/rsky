@@ -1,6 +1,95 @@
 use crate::cursor::{SortDirection, StatusSortField};
+use crate::error::ModError;
 use crate::space_sm::SpaceSubjectType;
 use crate::subject::{Did, ModSubject, SpaceRef};
+use std::ops::Deref;
+
+pub const MAX_ITEM_BYTES: usize = 1024;
+pub const MAX_COMMENT_BYTES: usize = 512;
+
+/// An element whose own size a [`BoundedList`] can check.
+pub trait BoundedItem {
+    fn byte_len(&self) -> usize;
+}
+
+impl BoundedItem for String {
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T: BoundedItem, const MAX: usize> BoundedItem for BoundedList<T, MAX> {
+    fn byte_len(&self) -> usize {
+        self.iter().map(T::byte_len).max().unwrap_or(0)
+    }
+}
+
+/// At most `MAX` items of at most [`MAX_ITEM_BYTES`] bytes each. The inner
+/// `Vec` is private so every value has passed those checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedList<T, const MAX: usize>(Vec<T>);
+
+impl<T, const MAX: usize> BoundedList<T, MAX> {
+    pub fn try_from_vec(items: Vec<T>) -> Result<Self, ModError>
+    where
+        T: BoundedItem,
+    {
+        if items.len() > MAX {
+            return Err(ModError::InvalidRequest(format!(
+                "at most {MAX} items are allowed"
+            )));
+        }
+        if items.iter().any(|i| i.byte_len() > MAX_ITEM_BYTES) {
+            return Err(ModError::InvalidRequest(format!(
+                "items must be at most {MAX_ITEM_BYTES} bytes"
+            )));
+        }
+        Ok(Self(items))
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.0.iter()
+    }
+
+    pub fn into_vec(self) -> Vec<T> {
+        self.0
+    }
+
+    /// Splits into matching and non-matching items; neither half can outgrow
+    /// the original.
+    pub fn partition(self, matches: impl FnMut(&T) -> bool) -> (Self, Self) {
+        let (yes, no) = self.0.into_iter().partition(matches);
+        (Self(yes), Self(no))
+    }
+}
+
+impl<T, const MAX: usize> Default for BoundedList<T, MAX> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T, const MAX: usize> Deref for BoundedList<T, MAX> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+pub type FilterList = BoundedList<String, 100>;
+pub type CollectionList = BoundedList<String, 20>;
+pub type CommentKeywords = BoundedList<String, 25>;
+pub type TagGroup = BoundedList<String, 10>;
+pub type TagGroups = BoundedList<TagGroup, 25>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubjectTypeFilter {
@@ -32,24 +121,24 @@ impl SubjectTypeFilter {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueryEventsFilter {
-    pub types: Vec<String>,
+    pub types: FilterList,
     pub created_by: Option<String>,
     pub sort_direction: SortDirection,
     pub created_after: Option<String>,
     pub created_before: Option<String>,
     pub subject: Option<String>,
-    pub collections: Vec<String>,
+    pub collections: CollectionList,
     pub subject_type: Option<SubjectTypeFilter>,
     pub include_all_user_records: bool,
     pub has_comment: bool,
-    pub comment: Option<String>,
-    pub added_labels: Vec<String>,
-    pub removed_labels: Vec<String>,
-    pub added_tags: Vec<String>,
-    pub removed_tags: Vec<String>,
-    pub report_types: Vec<String>,
-    pub policies: Vec<String>,
-    pub mod_tool: Vec<String>,
+    pub comment_keywords: CommentKeywords,
+    pub added_labels: FilterList,
+    pub removed_labels: FilterList,
+    pub added_tags: FilterList,
+    pub removed_tags: FilterList,
+    pub report_types: FilterList,
+    pub policies: FilterList,
+    pub mod_tool: FilterList,
     pub batch_id: Option<String>,
     pub age_assurance_state: Option<String>,
     pub with_strike: Option<bool>,
@@ -66,8 +155,8 @@ pub struct QueryStatusesFilter {
     pub queue_count: Option<i64>,
     pub queue_index: Option<i64>,
     pub queue_seed: Option<String>,
-    pub collections: Vec<String>,
-    pub ignore_subjects: Vec<String>,
+    pub collections: CollectionList,
+    pub ignore_subjects: FilterList,
     pub review_state: Option<String>,
     pub last_reviewed_by: Option<String>,
     pub reviewed_after: Option<String>,
@@ -78,13 +167,13 @@ pub struct QueryStatusesFilter {
     pub hosting_updated_before: Option<String>,
     pub hosting_deleted_after: Option<String>,
     pub hosting_deleted_before: Option<String>,
-    pub hosting_statuses: Vec<String>,
+    pub hosting_statuses: FilterList,
     pub takendown: bool,
     pub appealed: Option<bool>,
     pub include_muted: bool,
     pub only_muted: bool,
-    pub tags: Vec<String>,
-    pub exclude_tags: Vec<String>,
+    pub tag_groups: TagGroups,
+    pub exclude_tags: FilterList,
     pub min_account_suspend_count: Option<i64>,
     pub min_reported_records_count: Option<i64>,
     pub min_takendown_records_count: Option<i64>,
@@ -99,16 +188,36 @@ pub struct QueryStatusesFilter {
 }
 
 /// Tag filters are OR-ed together; `&&` inside one entry ANDs its parts.
-pub fn parse_tag_groups(tags: &[String]) -> Vec<Vec<String>> {
-    tags.iter()
+pub fn parse_tag_groups(tags: Vec<String>) -> Result<TagGroups, ModError> {
+    let groups = BoundedList::<String, 25>::try_from_vec(tags)?
+        .iter()
         .map(|t| {
-            t.split("&&")
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
+            TagGroup::try_from_vec(
+                t.split("&&")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            )
         })
-        .filter(|g| !g.is_empty())
-        .collect()
+        .filter(|g| !g.as_ref().is_ok_and(|g| g.is_empty()))
+        .collect::<Result<Vec<_>, _>>()?;
+    TagGroups::try_from_vec(groups)
+}
+
+/// Comment filters are OR-ed keywords separated by `||`.
+pub fn parse_comment_keywords(comment: &str) -> Result<CommentKeywords, ModError> {
+    if comment.len() > MAX_COMMENT_BYTES {
+        return Err(ModError::InvalidRequest(format!(
+            "must be at most {MAX_COMMENT_BYTES} bytes"
+        )));
+    }
+    CommentKeywords::try_from_vec(
+        comment
+            .split("||")
+            .filter(|k| !k.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .collect(),
+    )
 }
 
 /// Whether a public moderation query can match space rows at all, and if so
@@ -180,9 +289,9 @@ pub struct SpaceStatusFilter {
     pub subject: Option<SpaceSubjectMatch>,
     pub subject_type: Option<SpaceSubjectType>,
     pub queue: Option<SpaceQueueShard>,
-    pub collections: Vec<String>,
-    pub ignore_dids: Vec<String>,
-    pub ignore_subject_keys: Vec<String>,
+    pub collections: CollectionList,
+    pub ignore_dids: FilterList,
+    pub ignore_subject_keys: FilterList,
     pub review_state: Option<String>,
     pub last_reviewed_by: Option<String>,
     pub reviewed_after: Option<String>,
@@ -193,8 +302,8 @@ pub struct SpaceStatusFilter {
     pub appealed: Option<bool>,
     pub include_muted: bool,
     pub only_muted: bool,
-    pub tag_groups: Vec<Vec<String>>,
-    pub exclude_tags: Vec<String>,
+    pub tag_groups: TagGroups,
+    pub exclude_tags: FilterList,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -202,20 +311,20 @@ pub struct SpaceEventFilter {
     pub sort_direction: SortDirection,
     pub limit: i64,
     pub cursor: Option<SpaceCursor>,
-    pub types: Vec<String>,
+    pub types: FilterList,
     pub created_by: Option<String>,
     pub created_after: Option<String>,
     pub created_before: Option<String>,
     pub subject: Option<SpaceSubjectMatch>,
     pub subject_type: Option<SpaceSubjectType>,
-    pub collections: Vec<String>,
+    pub collections: CollectionList,
     pub has_comment: bool,
-    pub comment_keywords: Vec<String>,
-    pub added_labels: Vec<String>,
-    pub removed_labels: Vec<String>,
-    pub added_tags: Vec<String>,
-    pub removed_tags: Vec<String>,
-    pub report_types: Vec<String>,
+    pub comment_keywords: CommentKeywords,
+    pub added_labels: FilterList,
+    pub removed_labels: FilterList,
+    pub added_tags: FilterList,
+    pub removed_tags: FilterList,
+    pub report_types: FilterList,
 }
 
 fn non_empty(value: &Option<String>) -> Option<&str> {
@@ -243,7 +352,7 @@ fn subject_author(subject: &str) -> Option<String> {
 struct SubjectScope {
     subject: Option<SpaceSubjectMatch>,
     subject_type: Option<SpaceSubjectType>,
-    collections: Vec<String>,
+    collections: CollectionList,
 }
 
 /// Same precedence as the public queries: an explicit subject overrides
@@ -253,7 +362,7 @@ fn subject_scope(
     subject: &Option<String>,
     include_all_user_records: bool,
     subject_type: Option<SubjectTypeFilter>,
-    collections: &[String],
+    collections: &CollectionList,
 ) -> Option<SubjectScope> {
     let subject = match non_empty(subject) {
         None if subject_type == Some(SubjectTypeFilter::Conversation) => return None,
@@ -268,8 +377,8 @@ fn subject_scope(
         },
         subject,
         collections: match subject_type {
-            Some(SubjectTypeFilter::Account) => Vec::new(),
-            _ => collections.to_vec(),
+            Some(SubjectTypeFilter::Account) => CollectionList::default(),
+            _ => collections.clone(),
         },
     })
 }
@@ -306,7 +415,7 @@ pub fn plan_space_status_query(
         appealed,
         include_muted,
         only_muted,
-        tags,
+        tag_groups,
         exclude_tags,
         min_account_suspend_count,
         min_reported_records_count,
@@ -363,8 +472,7 @@ pub fn plan_space_status_query(
         _ => None,
     };
     let (ignore_dids, ignore_subject_keys) = ignore_subjects
-        .iter()
-        .cloned()
+        .clone()
         .partition(|s| Did::parse(s.as_str()).is_ok());
 
     SpaceQueryPlan::Include(SpaceStatusFilter {
@@ -389,7 +497,7 @@ pub fn plan_space_status_query(
         appealed: *appealed,
         include_muted: *include_muted,
         only_muted: *only_muted,
-        tag_groups: parse_tag_groups(tags),
+        tag_groups: tag_groups.clone(),
         exclude_tags: exclude_tags.clone(),
     })
 }
@@ -411,7 +519,7 @@ pub fn plan_space_event_query(
         subject_type,
         include_all_user_records,
         has_comment,
-        comment,
+        comment_keywords,
         added_labels,
         removed_labels,
         added_tags,
@@ -456,13 +564,7 @@ pub fn plan_space_event_query(
         subject_type: scope.subject_type,
         collections: scope.collections,
         has_comment: *has_comment,
-        comment_keywords: comment
-            .as_deref()
-            .unwrap_or_default()
-            .split("||")
-            .filter(|k| !k.trim().is_empty())
-            .map(ToOwned::to_owned)
-            .collect(),
+        comment_keywords: comment_keywords.clone(),
         added_labels: added_labels.clone(),
         removed_labels: removed_labels.clone(),
         added_tags: added_tags.clone(),
@@ -482,8 +584,16 @@ mod tests {
         Some(v.to_owned())
     }
 
-    fn v(items: &[&str]) -> Vec<String> {
+    fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|i| (*i).to_owned()).collect()
+    }
+
+    fn v<const MAX: usize>(items: &[&str]) -> BoundedList<String, MAX> {
+        BoundedList::try_from_vec(strings(items)).unwrap()
+    }
+
+    fn groups(items: &[&str]) -> TagGroups {
+        parse_tag_groups(strings(items)).unwrap()
     }
 
     fn status(filter: QueryStatusesFilter) -> SpaceQueryPlan<SpaceStatusFilter> {
@@ -551,6 +661,57 @@ mod tests {
             assert_eq!(parsed.space_subject_type(), mapped);
         }
         assert_eq!(SubjectTypeFilter::parse("space"), None);
+    }
+
+    fn assert_rejected<T: std::fmt::Debug>(result: Result<T, ModError>) {
+        assert!(
+            matches!(result, Err(ModError::InvalidRequest(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn bounded_list_enforces_item_count_and_size() {
+        let items = |n: usize| vec!["x".to_owned(); n];
+        assert_eq!(FilterList::try_from_vec(items(100)).unwrap().len(), 100);
+        assert_rejected(FilterList::try_from_vec(items(101)));
+        assert_eq!(CollectionList::try_from_vec(items(20)).unwrap().len(), 20);
+        assert_rejected(CollectionList::try_from_vec(items(21)));
+        assert!(FilterList::try_from_vec(vec!["x".repeat(1024)]).is_ok());
+        assert_rejected(FilterList::try_from_vec(vec!["x".repeat(1025)]));
+
+        let list: FilterList = v(&["a", "b", "c"]);
+        assert_eq!(list.as_slice(), strings(&["a", "b", "c"]));
+        let (b, rest) = list.partition(|i| i == "b");
+        assert_eq!(b.into_vec(), strings(&["b"]));
+        assert_eq!(rest.into_vec(), strings(&["a", "c"]));
+        assert!(FilterList::default().is_empty());
+    }
+
+    #[test]
+    fn tag_groups_split_and_are_bounded() {
+        let parsed = groups(&["a && b", "c", " ", "&&"]);
+        assert_eq!(parsed.as_slice(), [v(&["a", "b"]), v(&["c"])]);
+
+        let terms = |n: usize| vec!["t"; n].join("&&");
+        assert_eq!(groups(&[&terms(10)])[0].len(), 10);
+        assert_rejected(parse_tag_groups(vec![terms(11)]));
+        assert!(parse_tag_groups(vec!["t".to_owned(); 25]).is_ok());
+        assert_rejected(parse_tag_groups(vec!["t".to_owned(); 26]));
+        assert_rejected(parse_tag_groups(vec![" ".to_owned(); 26]));
+    }
+
+    #[test]
+    fn comment_keywords_split_and_are_bounded() {
+        let parsed = parse_comment_keywords("one|| ||two words").unwrap();
+        assert_eq!(parsed.as_slice(), strings(&["one", "two words"]));
+
+        let keywords = |n: usize| vec!["k"; n].join("||");
+        assert_eq!(parse_comment_keywords(&keywords(25)).unwrap().len(), 25);
+        assert_rejected(parse_comment_keywords(&keywords(26)));
+        assert!(parse_comment_keywords(&"x".repeat(512)).is_ok());
+        assert_rejected(parse_comment_keywords(&"x".repeat(513)));
+        assert_rejected(parse_comment_keywords(&"|".repeat(513)));
     }
 
     #[test]
@@ -623,8 +784,8 @@ mod tests {
             (st!(include_muted: true), st_ok!(include_muted: true)),
             (st!(only_muted: true), st_ok!(only_muted: true)),
             (
-                st!(tags: v(&["a && b", "c", " "])),
-                st_ok!(tag_groups: vec![v(&["a", "b"]), v(&["c"])]),
+                st!(tag_groups: groups(&["a && b", "c"])),
+                st_ok!(tag_groups: groups(&["a && b", "c"])),
             ),
             (
                 st!(exclude_tags: v(&["x"])),
@@ -794,7 +955,7 @@ mod tests {
             (ev!(created_before: s("t")), ev_ok!(created_before: s("t"))),
             (ev!(has_comment: true), ev_ok!(has_comment: true)),
             (
-                ev!(comment: s("one|| ||two words")),
+                ev!(comment_keywords: v(&["one", "two words"])),
                 ev_ok!(comment_keywords: v(&["one", "two words"])),
             ),
             (

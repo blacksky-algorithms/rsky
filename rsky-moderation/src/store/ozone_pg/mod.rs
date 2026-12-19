@@ -3,7 +3,7 @@ pub mod daemons;
 pub mod events;
 pub mod labels;
 
-use deadpool_postgres::Pool;
+use deadpool_postgres::{Pool, PoolError};
 use rsky_moderation_core::ModError;
 use tokio_postgres::types::ToSql;
 
@@ -115,10 +115,7 @@ impl OzonePgStore {
     }
 
     pub(crate) async fn client(&self) -> Result<deadpool_postgres::Object, ModError> {
-        self.pool()
-            .get()
-            .await
-            .map_err(|e| ModError::Unavailable(format!("postgres pool error: {e}")))
+        self.pool().get().await.map_err(pool_err)
     }
 
     pub async fn verify_schema_fingerprint(&self) -> Result<(), ModError> {
@@ -283,10 +280,27 @@ pub(crate) fn pg_err(e: tokio_postgres::Error) -> ModError {
     ModError::Internal(format!("postgres error: {e}"))
 }
 
+/// `Unavailable` messages reach clients, so the cause is only logged.
+pub(crate) fn pool_err(e: PoolError) -> ModError {
+    tracing::warn!(error = %e, "postgres pool error");
+    ModError::Unavailable("database temporarily unavailable".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn pool_errors_are_not_exposed_to_clients() {
+        let err = pool_err(PoolError::PostCreateHook(
+            deadpool_postgres::HookError::message("db.internal:5432 refused"),
+        ));
+        assert_eq!(
+            err,
+            ModError::Unavailable("database temporarily unavailable".to_owned())
+        );
+    }
 
     #[test]
     fn required_object_lists_have_expected_counts() {

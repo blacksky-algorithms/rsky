@@ -234,18 +234,22 @@ pub(crate) async fn do_query_statuses(
                 parse_query_statuses_filter(&cmd.params, limit, host.clock().now_iso_ms())?;
             let fetch_limit = limit.saturating_add(1);
             let plan = if include_spaces {
-                let cursor = decode_status_cursor(filter.cursor.as_deref())?.map(|c| SpaceCursor {
-                    primary: c.primary,
-                    id: c.id,
-                });
-                plan_space_status_query(&filter, fetch_limit, cursor)
+                plan_space_status_query(&filter, fetch_limit, None)
             } else {
                 SpaceQueryPlan::ExcludeSpaces
             };
             let read_public =
                 !include_spaces || reads_public_rows(&scope, filter.subject.as_deref());
             let space_filter = match plan {
-                SpaceQueryPlan::Include(space_filter) => space_filter,
+                SpaceQueryPlan::Include(mut space_filter) => {
+                    // Only now is the sort known to use a timestamp cursor.
+                    space_filter.cursor =
+                        decode_status_cursor(filter.cursor.as_deref())?.map(|c| SpaceCursor {
+                            primary: c.primary,
+                            id: c.id,
+                        });
+                    space_filter
+                }
                 SpaceQueryPlan::ExcludeSpaces => {
                     let (items, cursor) = if read_public {
                         ozone.query_statuses(&filter).await?
@@ -892,6 +896,74 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn query_filters_reject_over_cap_lists() {
+        let events = |params: Value| parse_query_events_filter(&params, 50).map(|_| ());
+        let statuses =
+            |params: Value| parse_query_statuses_filter(&params, 50, String::new()).map(|_| ());
+        type Parse<'a> = &'a dyn Fn(Value) -> Result<(), ModError>;
+        let event_lists = [
+            ("collections", 20),
+            ("types", 100),
+            ("addedLabels", 100),
+            ("removedLabels", 100),
+            ("addedTags", 100),
+            ("removedTags", 100),
+            ("reportTypes", 100),
+            ("policies", 100),
+            ("modTool", 100),
+        ];
+        let status_lists = [
+            ("collections", 20),
+            ("tags", 25),
+            ("ignoreSubjects", 100),
+            ("excludeTags", 100),
+            ("hostingStatuses", 100),
+        ];
+        let cases: [(Parse, &[(&str, usize)]); 2] =
+            [(&events, &event_lists), (&statuses, &status_lists)];
+        for (parse, lists) in cases {
+            for (key, max) in lists {
+                parse(json!({ *key: vec!["x"; *max] })).unwrap();
+                for over in [
+                    json!({ *key: vec!["x"; max + 1] }),
+                    json!({ *key: ["x".repeat(1025)] }),
+                ] {
+                    match parse(over) {
+                        Err(ModError::InvalidRequest(msg)) => {
+                            assert!(msg.starts_with(key), "{msg}");
+                        }
+                        other => panic!("{key}: {other:?}"),
+                    }
+                }
+            }
+        }
+        for params in [
+            json!({ "comment": vec!["k"; 26].join("||") }),
+            json!({ "comment": "x".repeat(513) }),
+        ] {
+            assert!(matches!(events(params), Err(ModError::InvalidRequest(_))));
+        }
+        assert!(matches!(
+            statuses(json!({ "tags": [vec!["t"; 11].join("&&")] })),
+            Err(ModError::InvalidRequest(_))
+        ));
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn review_state_is_validated_while_parsing() {
+        let parse = |state: &str| {
+            parse_query_statuses_filter(&json!({ "reviewState": state }), 50, String::new())
+                .map(|f| f.review_state)
+        };
+        let open = "tools.ozone.moderation.defs#reviewOpen";
+        assert_eq!(parse(open), Ok(Some(open.to_owned())));
+        assert_eq!(parse(""), Ok(None));
+        assert!(matches!(parse("open"), Err(ModError::InvalidRequest(_))));
+    }
+
     #[test]
     fn label_allowlist_is_enforced() {
         let grant = GrantSpec {
@@ -938,11 +1010,13 @@ use pg_bridge::*;
 #[cfg(feature = "postgres")]
 mod pg_bridge {
     use crate::store::ozone_pg::events::{
-        BlobPushReset, BlobPushWrite, EventCommit, EventSideEffects, ModEventRow, NewModEvent,
-        QueryEventsFilter, QueryStatusesFilter, RepoPushWrite, SortDirection, StatusField,
-        StatusSortField, SubjectStatusRow, SubjectStatusUpsert, SubjectTypeFilter,
+        validate_review_state, BlobPushReset, BlobPushWrite, EventCommit, EventSideEffects,
+        ModEventRow, NewModEvent, QueryEventsFilter, QueryStatusesFilter, RepoPushWrite,
+        SortDirection, StatusField, StatusSortField, SubjectStatusRow, SubjectStatusUpsert,
+        SubjectTypeFilter,
     };
     use crate::store::ozone_pg::OzonePgStore;
+    use rsky_moderation_core::filters::{parse_comment_keywords, parse_tag_groups, BoundedList};
     use rsky_moderation_core::ozone_sm::{
         compute_transition, RepoPushOp, ReviewState, SubjectStatusRecord,
     };
@@ -1901,6 +1975,20 @@ mod pg_bridge {
             .unwrap_or_default()
     }
 
+    fn named<T>(k: &str, parsed: Result<T, ModError>) -> Result<T, ModError> {
+        parsed.map_err(|e| match e {
+            ModError::InvalidRequest(msg) => ModError::InvalidRequest(format!("{k}: {msg}")),
+            other => other,
+        })
+    }
+
+    fn bounded_list<const MAX: usize>(
+        params: &Value,
+        k: &str,
+    ) -> Result<BoundedList<String, MAX>, ModError> {
+        named(k, BoundedList::try_from_vec(str_vec(params, k)))
+    }
+
     fn parse_subject_type(params: &Value) -> Result<Option<SubjectTypeFilter>, ModError> {
         str_opt(params, "subjectType")
             .map(|raw| {
@@ -1917,24 +2005,27 @@ mod pg_bridge {
         let sort_direction = SortDirection::parse(str_opt(params, "sortDirection").as_deref())?;
         let subject_type = parse_subject_type(params)?;
         Ok(QueryEventsFilter {
-            types: str_vec(params, "types"),
+            types: bounded_list(params, "types")?,
             created_by: str_opt(params, "createdBy"),
             sort_direction,
             created_after: str_opt(params, "createdAfter"),
             created_before: str_opt(params, "createdBefore"),
             subject: str_opt(params, "subject"),
-            collections: str_vec(params, "collections"),
+            collections: bounded_list(params, "collections")?,
             subject_type,
             include_all_user_records: bool_opt(params, "includeAllUserRecords").unwrap_or(false),
             has_comment: bool_opt(params, "hasComment").unwrap_or(false),
-            comment: str_opt(params, "comment"),
-            added_labels: str_vec(params, "addedLabels"),
-            removed_labels: str_vec(params, "removedLabels"),
-            added_tags: str_vec(params, "addedTags"),
-            removed_tags: str_vec(params, "removedTags"),
-            report_types: str_vec(params, "reportTypes"),
-            policies: str_vec(params, "policies"),
-            mod_tool: str_vec(params, "modTool"),
+            comment_keywords: named(
+                "comment",
+                parse_comment_keywords(&str_opt(params, "comment").unwrap_or_default()),
+            )?,
+            added_labels: bounded_list(params, "addedLabels")?,
+            removed_labels: bounded_list(params, "removedLabels")?,
+            added_tags: bounded_list(params, "addedTags")?,
+            removed_tags: bounded_list(params, "removedTags")?,
+            report_types: bounded_list(params, "reportTypes")?,
+            policies: bounded_list(params, "policies")?,
+            mod_tool: bounded_list(params, "modTool")?,
             batch_id: str_opt(params, "batchId"),
             age_assurance_state: str_opt(params, "ageAssuranceState"),
             with_strike: bool_opt(params, "withStrike"),
@@ -1951,6 +2042,10 @@ mod pg_bridge {
         let sort_direction = SortDirection::parse(str_opt(params, "sortDirection").as_deref())?;
         let sort_field = StatusSortField::parse(str_opt(params, "sortField").as_deref())?;
         let subject_type = parse_subject_type(params)?;
+        let review_state = str_opt(params, "reviewState").filter(|s| !s.is_empty());
+        if let Some(state) = &review_state {
+            validate_review_state(state)?;
+        }
         Ok(QueryStatusesFilter {
             now_iso,
             subject: str_opt(params, "subject"),
@@ -1959,9 +2054,9 @@ mod pg_bridge {
             queue_count: i64_opt(params, "queueCount"),
             queue_index: i64_opt(params, "queueIndex"),
             queue_seed: str_opt(params, "queueSeed"),
-            collections: str_vec(params, "collections"),
-            ignore_subjects: str_vec(params, "ignoreSubjects"),
-            review_state: str_opt(params, "reviewState"),
+            collections: bounded_list(params, "collections")?,
+            ignore_subjects: bounded_list(params, "ignoreSubjects")?,
+            review_state,
             last_reviewed_by: str_opt(params, "lastReviewedBy"),
             reviewed_after: str_opt(params, "reviewedAfter"),
             reviewed_before: str_opt(params, "reviewedBefore"),
@@ -1971,13 +2066,13 @@ mod pg_bridge {
             hosting_updated_before: str_opt(params, "hostingUpdatedBefore"),
             hosting_deleted_after: str_opt(params, "hostingDeletedAfter"),
             hosting_deleted_before: str_opt(params, "hostingDeletedBefore"),
-            hosting_statuses: str_vec(params, "hostingStatuses"),
+            hosting_statuses: bounded_list(params, "hostingStatuses")?,
             takendown: bool_opt(params, "takendown").unwrap_or(false),
             appealed: bool_opt(params, "appealed"),
             include_muted: bool_opt(params, "includeMuted").unwrap_or(false),
             only_muted: bool_opt(params, "onlyMuted").unwrap_or(false),
-            tags: str_vec(params, "tags"),
-            exclude_tags: str_vec(params, "excludeTags"),
+            tag_groups: named("tags", parse_tag_groups(str_vec(params, "tags")))?,
+            exclude_tags: bounded_list(params, "excludeTags")?,
             min_account_suspend_count: i64_opt(params, "minAccountSuspendCount"),
             min_reported_records_count: i64_opt(params, "minReportedRecordsCount"),
             min_takendown_records_count: i64_opt(params, "minTakendownRecordsCount"),

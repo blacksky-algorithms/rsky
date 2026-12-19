@@ -1,4 +1,5 @@
 use crate::authz::ReadScope;
+use crate::store::ozone_pg::pool_err;
 use crate::store::SpaceCommitOutcome;
 use deadpool_postgres::Pool;
 use rsky_moderation_core::cursor::SortDirection;
@@ -437,13 +438,13 @@ pub async fn query_space_statuses_with<C: GenericClient>(
     if !ignore_dids.is_empty() {
         wheres.push(format!(
             "s.author_did != ALL({}::text[])",
-            params.bind(ignore_dids.clone())
+            params.bind(ignore_dids.to_vec())
         ));
     }
     if !ignore_subject_keys.is_empty() {
         wheres.push(format!(
             "s.subject_key != ALL({}::text[])",
-            params.bind(ignore_subject_keys.clone())
+            params.bind(ignore_subject_keys.to_vec())
         ));
     }
     if let Some(r) = review_state {
@@ -485,14 +486,14 @@ pub async fn query_space_statuses_with<C: GenericClient>(
     if !tag_groups.is_empty() {
         let ors: Vec<String> = tag_groups
             .iter()
-            .map(|g| format!("s.tags @> {}::text[]", params.bind(g.clone())))
+            .map(|g| format!("s.tags @> {}::text[]", params.bind(g.to_vec())))
             .collect();
         wheres.push(format!("({})", ors.join(" OR ")));
     }
     if !exclude_tags.is_empty() {
         wheres.push(format!(
             "NOT (s.tags && {}::text[])",
-            params.bind(exclude_tags.clone())
+            params.bind(exclude_tags.to_vec())
         ));
     }
     let column = status_sort_column(*sort);
@@ -553,7 +554,7 @@ pub async fn query_space_events_with<C: GenericClient>(
     if !types.is_empty() {
         wheres.push(format!(
             "s.action = ANY({}::text[])",
-            params.bind(types.clone())
+            params.bind(types.to_vec())
         ));
     }
     if let Some(after) = created_after {
@@ -590,14 +591,14 @@ pub async fn query_space_events_with<C: GenericClient>(
         if !values.is_empty() {
             wheres.push(format!(
                 "s.meta->'{key}' @> {}::jsonb",
-                params.bind(Value::from(values.clone()))
+                params.bind(Value::from(values.to_vec()))
             ));
         }
     }
     if !report_types.is_empty() {
         wheres.push(format!(
             "s.meta->>'reportType' = ANY({}::text[])",
-            params.bind(report_types.clone())
+            params.bind(report_types.to_vec())
         ));
     }
     let (dir, _) = sort_sql(*sort_direction);
@@ -959,10 +960,7 @@ impl PgSpaceModStore {
     }
 
     async fn client(&self) -> Result<deadpool_postgres::Object, ModError> {
-        self.pool
-            .get()
-            .await
-            .map_err(|e| ModError::Unavailable(format!("postgres pool error: {e}")))
+        self.pool.get().await.map_err(pool_err)
     }
 
     pub async fn run_migrations(&self) -> Result<(), ModError> {
@@ -1018,10 +1016,7 @@ impl PgSpaceModStore {
 }
 
 pub async fn run_space_migrations(pool: &Pool) -> Result<(), ModError> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|e| ModError::Unavailable(format!("postgres pool error: {e}")))?;
+    let client = pool.get().await.map_err(pool_err)?;
     client
         .batch_execute(RSKY_MOD_INIT_SQL)
         .await
@@ -1047,10 +1042,7 @@ where
     F: FnOnce(Option<&SpaceStatusRecord>) -> Result<SpaceWritePlan, ModError>,
 {
     let subject_key = subject.canonical_key();
-    let mut client = pool
-        .get()
-        .await
-        .map_err(|e| ModError::Unavailable(format!("postgres pool error: {e}")))?;
+    let mut client = pool.get().await.map_err(pool_err)?;
     let tx = client.transaction().await.map_err(pg_err)?;
     tx.execute(
         "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
@@ -1077,6 +1069,7 @@ mod pg_tests {
     use super::*;
     use crate::authz::mint_read_scope;
     use deadpool_postgres::{Config, Runtime};
+    use rsky_moderation_core::filters::{parse_tag_groups, BoundedList};
     use rsky_moderation_core::Did;
     use serde_json::json;
     use tokio_postgres::NoTls;
@@ -1090,6 +1083,10 @@ mod pg_tests {
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|i| (*i).to_owned()).collect()
+    }
+
+    fn list<const MAX: usize>(items: &[&str]) -> Result<BoundedList<String, MAX>, ModError> {
+        BoundedList::try_from_vec(strings(items))
     }
 
     fn test_pool() -> Result<Pool, Box<dyn std::error::Error>> {
@@ -1166,12 +1163,12 @@ mod pg_tests {
         ] {
             let by_added = SpaceEventQuery {
                 limit: 10,
-                added_labels: strings(&[label]),
+                added_labels: list(&[label])?,
                 ..Default::default()
             };
             let by_removed = SpaceEventQuery {
                 limit: 10,
-                removed_labels: strings(&[label]),
+                removed_labels: list(&[label])?,
                 ..Default::default()
             };
             assert_eq!(
@@ -1254,28 +1251,28 @@ mod pg_tests {
             ),
             (
                 SpaceStatusQuery {
-                    collections: strings(&[POST]),
+                    collections: list(&[POST])?,
                     ..base()
                 },
                 vec![statuses[0]],
             ),
             (
                 SpaceStatusQuery {
-                    collections: strings(&["app.bsky.feed.%"]),
+                    collections: list(&["app.bsky.feed.%"])?,
                     ..base()
                 },
                 Vec::new(),
             ),
             (
                 SpaceStatusQuery {
-                    tag_groups: vec![strings(&["a", "b"]), strings(&["d"])],
+                    tag_groups: parse_tag_groups(strings(&["a && b", "d"]))?,
                     ..base()
                 },
                 vec![statuses[2], statuses[0]],
             ),
             (
                 SpaceStatusQuery {
-                    exclude_tags: strings(&["a", "e"]),
+                    exclude_tags: list(&["a", "e"])?,
                     ..base()
                 },
                 vec![statuses[2]],
@@ -1330,21 +1327,21 @@ mod pg_tests {
         for (filter, expected) in [
             (
                 SpaceEventQuery {
-                    comment_keywords: strings(&["0% s", "K\\S"]),
+                    comment_keywords: list(&["0% s", "K\\S"])?,
                     ..base()
                 },
                 vec![events[0], events[2]],
             ),
             (
                 SpaceEventQuery {
-                    added_labels: strings(&["a_b"]),
+                    added_labels: list(&["a_b"])?,
                     ..base()
                 },
                 vec![events[0]],
             ),
             (
                 SpaceEventQuery {
-                    added_tags: strings(&["x", "y"]),
+                    added_tags: list(&["x", "y"])?,
                     ..base()
                 },
                 vec![events[2]],

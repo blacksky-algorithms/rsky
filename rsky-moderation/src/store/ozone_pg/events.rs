@@ -518,7 +518,6 @@ pub fn status_identifier(
 }
 
 pub use rsky_moderation_core::cursor::{SortDirection, StatusSortField};
-use rsky_moderation_core::filters::parse_tag_groups;
 pub use rsky_moderation_core::filters::{
     QueryEventsFilter, QueryStatusesFilter, SubjectTypeFilter,
 };
@@ -806,7 +805,7 @@ pub(crate) fn build_query_events(
         ));
     }
     if !f.types.is_empty() {
-        w.push(format!("action = ANY({})", p.bind(f.types.clone())));
+        w.push(format!("action = ANY({})", p.bind(f.types.to_vec())));
     }
     if let Some(v) = &f.created_by {
         w.push(format!(r#""createdBy" = {}"#, p.bind(v.clone())));
@@ -817,26 +816,24 @@ pub(crate) fn build_query_events(
     if let Some(v) = &f.created_before {
         w.push(format!(r#""createdAt" <= {}"#, p.bind(v.clone())));
     }
-    if let Some(comment) = &f.comment {
-        let ors: Vec<String> = comment
-            .split("||")
-            .filter(|k| !k.trim().is_empty())
+    if !f.comment_keywords.is_empty() {
+        let ors: Vec<String> = f
+            .comment_keywords
+            .iter()
             .map(|k| format!("comment ILIKE {}", p.bind(format!("%{k}%"))))
             .collect();
-        if !ors.is_empty() {
-            w.push(format!("({})", ors.join(" OR ")));
-        }
+        w.push(format!("({})", ors.join(" OR ")));
     }
     if f.has_comment {
         w.push("comment IS NOT NULL".to_owned());
     }
-    for label in &f.added_labels {
+    for label in f.added_labels.iter() {
         w.push(format!(
             r#""createLabelVals" ILIKE {}"#,
             p.bind(format!("%{label}%"))
         ));
     }
-    for label in &f.removed_labels {
+    for label in f.removed_labels.iter() {
         w.push(format!(
             r#""negateLabelVals" ILIKE {}"#,
             p.bind(format!("%{label}%"))
@@ -845,19 +842,19 @@ pub(crate) fn build_query_events(
     if !f.added_tags.is_empty() {
         w.push(format!(
             r#""addedTags" @> {}"#,
-            p.bind(Value::from(f.added_tags.clone()))
+            p.bind(Value::from(f.added_tags.to_vec()))
         ));
     }
     if !f.removed_tags.is_empty() {
         w.push(format!(
             r#""removedTags" @> {}"#,
-            p.bind(Value::from(f.removed_tags.clone()))
+            p.bind(Value::from(f.removed_tags.to_vec()))
         ));
     }
     if !f.report_types.is_empty() {
         w.push(format!(
             "meta->>'reportType' = ANY({})",
-            p.bind(f.report_types.clone())
+            p.bind(f.report_types.to_vec())
         ));
     }
     if !f.policies.is_empty() {
@@ -871,7 +868,7 @@ pub(crate) fn build_query_events(
     if !f.mod_tool.is_empty() {
         w.push(format!(
             r#""modTool" IS NOT NULL AND ("modTool" ->> 'name') = ANY({})"#,
-            p.bind(f.mod_tool.clone())
+            p.bind(f.mod_tool.to_vec())
         ));
     }
     if let Some(batch_id) = &f.batch_id {
@@ -952,12 +949,13 @@ pub(crate) fn build_query_statuses(
         }
         if let (Some(count), Some(index)) = (f.queue_count, f.queue_index) {
             if count > 0 && (0..count).contains(&index) {
+                // Widened before ABS because ABS(int4 minimum) overflows.
                 let hashed = match f.queue_seed.as_deref().filter(|s| !s.is_empty()) {
                     Some(seed) => format!(
-                        "ABS(HASHTEXT({}::text || mss.did))",
+                        "ABS(HASHTEXT({}::text || mss.did)::bigint)",
                         p.bind(seed.to_owned())
                     ),
-                    None => "ABS(HASHTEXT(mss.did))".to_owned(),
+                    None => "ABS(HASHTEXT(mss.did)::bigint)".to_owned(),
                 };
                 w.push(format!(
                     "{hashed} % {}::bigint = {}::bigint",
@@ -1021,7 +1019,7 @@ pub(crate) fn build_query_statuses(
     if !f.hosting_statuses.is_empty() {
         w.push(format!(
             r#"mss."hostingStatus" = ANY({})"#,
-            p.bind(f.hosting_statuses.clone())
+            p.bind(f.hosting_statuses.to_vec())
         ));
     }
     if f.takendown {
@@ -1044,14 +1042,14 @@ pub(crate) fn build_query_statuses(
             r#"(mss."muteUntil" > {now} OR mss."muteReportingUntil" > {now})"#
         ));
     }
-    let groups = parse_tag_groups(&f.tags);
-    if !groups.is_empty() {
-        let ors: Vec<String> = groups
-            .into_iter()
+    if !f.tag_groups.is_empty() {
+        let ors: Vec<String> = f
+            .tag_groups
+            .iter()
             .map(|g| {
                 let ands: Vec<String> = g
-                    .into_iter()
-                    .map(|t| format!("mss.tags ? {}", p.bind(t)))
+                    .iter()
+                    .map(|t| format!("mss.tags ? {}", p.bind(t.clone())))
                     .collect();
                 format!("({})", ands.join(" AND "))
             })
@@ -1061,7 +1059,7 @@ pub(crate) fn build_query_statuses(
     if !f.exclude_tags.is_empty() {
         w.push(format!(
             "(NOT (mss.tags ?| {}::text[]) OR mss.tags IS NULL)",
-            p.bind(f.exclude_tags.clone())
+            p.bind(f.exclude_tags.to_vec())
         ));
     }
 
@@ -1974,6 +1972,7 @@ fn member_not_found() -> ModError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rsky_moderation_core::filters::{parse_comment_keywords, parse_tag_groups, FilterList};
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
@@ -2009,13 +2008,32 @@ mod tests {
         Ok(())
     }
 
+    fn list(items: &[&str]) -> Result<FilterList, ModError> {
+        FilterList::try_from_vec(items.iter().map(|i| (*i).to_owned()).collect())
+    }
+
+    #[test]
+    fn queue_shard_hash_is_widened_before_abs() -> TestResult {
+        for queue_seed in [None, Some("seed".to_owned())] {
+            let (sql, _) = build_query_statuses(&QueryStatusesFilter {
+                queue_count: Some(2),
+                queue_index: Some(1),
+                queue_seed,
+                limit: 1,
+                ..Default::default()
+            })?;
+            assert!(sql.contains("mss.did)::bigint) % "), "{sql}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn query_events_sql_is_parameterized() -> TestResult {
         let f = QueryEventsFilter {
             subject: Some("at://did:plc:abc/app.bsky.feed.post/3k".into()),
-            types: vec!["tools.ozone.moderation.defs#modEventTakedown".into()],
-            comment: Some("spam||' OR 1=1 --||".into()),
-            added_tags: vec!["t1".into()],
+            types: list(&["tools.ozone.moderation.defs#modEventTakedown"])?,
+            comment_keywords: parse_comment_keywords("spam||' OR 1=1 --||")?,
+            added_tags: list(&["t1"])?,
             cursor: Some("1734499040905::12".into()),
             limit: 50,
             ..Default::default()
@@ -2050,7 +2068,7 @@ mod tests {
         let sorted = QueryStatusesFilter {
             sort_field: StatusSortField::ReportedRecordsCount,
             cursor: Some("3::17".into()),
-            tags: vec!["a && b".into(), "c".into()],
+            tag_groups: parse_tag_groups(vec!["a && b".into(), "c".into()])?,
             ..base.clone()
         };
         let (sql, _) = build_query_statuses(&sorted)?;
@@ -2123,6 +2141,7 @@ mod tests {
 #[cfg(test)]
 mod pg_tests {
     use super::*;
+    use rsky_moderation_core::filters::{parse_tag_groups, FilterList};
     type TestResult = Result<(), Box<dyn std::error::Error>>;
     use crate::store::ozone_pg::LabelSigner;
     use deadpool_postgres::{Config, Runtime};
@@ -2378,7 +2397,7 @@ mod pg_tests {
             vec![commit.event.id]
         );
         f.cursor = None;
-        f.types = vec![takedown.to_owned()];
+        f.types = FilterList::try_from_vec(vec![takedown.to_owned()])?;
         f.limit = 10;
         assert_eq!(s.query_events(&f).await?.0.len(), 1);
 
@@ -2394,12 +2413,12 @@ mod pg_tests {
             .ok_or("cursor")?
             .ends_with(&format!("::{}", status.id)));
         let tagged = QueryStatusesFilter {
-            tags: vec!["a && b".to_owned()],
+            tag_groups: parse_tag_groups(vec!["a && b".to_owned()])?,
             ..base.clone()
         };
         assert_eq!(s.query_statuses(&tagged).await?.0.len(), 1);
         let excluded = QueryStatusesFilter {
-            exclude_tags: vec!["b".to_owned()],
+            exclude_tags: FilterList::try_from_vec(vec!["b".to_owned()])?,
             ..base.clone()
         };
         assert_eq!(s.query_statuses(&excluded).await?.0.len(), 0);
@@ -2978,7 +2997,7 @@ mod pg_tests {
         let (events, _) = s
             .query_events(&QueryEventsFilter {
                 subject: Some(did.clone()),
-                types: vec![ACK.to_owned()],
+                types: FilterList::try_from_vec(vec![ACK.to_owned()])?,
                 limit: 10,
                 ..Default::default()
             })
