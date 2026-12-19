@@ -1,6 +1,7 @@
 use crate::http::auth_extract::{extract_mod_command_caller, extract_service_auth_caller};
 use crate::http::{ApiError, AppState};
 use axum::extract::{Request, State};
+use axum::http::Method;
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::MethodRouter;
@@ -8,7 +9,7 @@ use axum::Router;
 use rsky_moderation_core::{ModError, VerifiedCaller};
 use std::sync::Arc;
 use std::time::Duration;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowHeaders, Any, CorsLayer};
 
 const XRPC_PREFIX: &str = "/xrpc/";
 const CORS_MAX_AGE: Duration = Duration::from_secs(86_400);
@@ -161,9 +162,20 @@ impl TypedRouter {
         reason = "TypedRouter is the single sanctioned axum::Router route registration boundary"
     )]
     pub fn into_axum_router(self) -> Router {
-        let xrpc = self
-            .xrpc_inner
-            .layer(CorsLayer::very_permissive().max_age(CORS_MAX_AGE));
+        let cors = CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+                Method::HEAD,
+                Method::OPTIONS,
+            ])
+            .allow_headers(AllowHeaders::mirror_request())
+            .max_age(CORS_MAX_AGE);
+        let xrpc = self.xrpc_inner.layer(cors);
         xrpc.merge(self.internal_inner).with_state(self.state)
     }
 }

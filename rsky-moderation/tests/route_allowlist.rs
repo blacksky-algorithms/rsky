@@ -269,12 +269,14 @@ async fn cors_preflight_succeeds_on_every_xrpc_route_class_without_auth() {
             "preflight {uri} returned {}",
             resp.status()
         );
-        assert_eq!(
-            header(&resp, "access-control-allow-origin"),
-            Some(CORS_ORIGIN)
-        );
+        assert_eq!(header(&resp, "access-control-allow-origin"), Some("*"));
         assert_eq!(header(&resp, "access-control-max-age"), Some("86400"));
-        assert_eq!(header(&resp, "access-control-allow-methods"), Some(method));
+        assert_eq!(header(&resp, "access-control-allow-credentials"), None);
+        assert!(
+            header(&resp, "access-control-allow-methods")
+                .is_some_and(|allowed| allowed.split(',').any(|m| m.trim() == method)),
+            "preflight {uri} must allow {method}"
+        );
         assert_eq!(header(&resp, "access-control-allow-headers"), Some(headers));
     }
 }
@@ -283,17 +285,14 @@ async fn cors_preflight_succeeds_on_every_xrpc_route_class_without_auth() {
 async fn cors_headers_present_on_xrpc_responses_including_auth_errors() {
     let health = send_cross_origin("GET", "/xrpc/_health").await;
     assert_eq!(health.status(), StatusCode::OK);
-    assert_eq!(
-        header(&health, "access-control-allow-origin"),
-        Some(CORS_ORIGIN)
-    );
+    assert_eq!(header(&health, "access-control-allow-origin"), Some("*"));
+
+    assert_eq!(header(&health, "access-control-allow-credentials"), None);
 
     let denied = send_cross_origin("GET", "/xrpc/tools.ozone.moderation.queryStatuses").await;
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        header(&denied, "access-control-allow-origin"),
-        Some(CORS_ORIGIN)
-    );
+    assert_eq!(header(&denied, "access-control-allow-origin"), Some("*"));
+    assert_eq!(header(&denied, "access-control-allow-credentials"), None);
 }
 
 #[tokio::test]
