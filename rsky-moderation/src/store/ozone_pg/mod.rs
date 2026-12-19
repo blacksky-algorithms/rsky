@@ -14,13 +14,29 @@ pub const REQUIRED_OZONE_TABLES: &[&str] = &[
     "signing_key",
     "member",
     "repo_push_event",
+    "blob_push_event",
     "report",
     "report_stat",
     "inbox_notification",
+    "inbox_seen",
     "communication_template",
     "job_cursor",
     "safelink_rule",
     "safelink_event",
+    "account_strike",
+    "expiring_tag",
+    "scheduled_action",
+    "set_detail",
+    "set_value",
+    "setting",
+    "verification",
+];
+
+pub const REQUIRED_OZONE_MATVIEWS: &[&str] = &[
+    "account_events_stats",
+    "record_events_stats",
+    "account_record_events_stats",
+    "account_record_status_stats",
 ];
 
 #[derive(Clone)]
@@ -106,26 +122,48 @@ impl OzonePgStore {
     }
 
     pub async fn verify_schema_fingerprint(&self) -> Result<(), ModError> {
+        self.verify_schema_fingerprint_in_schema("public").await
+    }
+
+    pub(crate) async fn verify_schema_fingerprint_in_schema(
+        &self,
+        schema: &str,
+    ) -> Result<(), ModError> {
         let client = self.client().await?;
 
-        let rows = client
+        let table_rows = client
             .query(
-                "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
-                &[],
+                "SELECT tablename FROM pg_tables WHERE schemaname = $1",
+                &[&schema],
             )
             .await
             .map_err(|e| ModError::Internal(format!("schema fingerprint query failed: {e}")))?;
 
-        let present: std::collections::HashSet<String> =
-            rows.into_iter().map(|r| r.get::<_, String>(0)).collect();
+        let present_tables: std::collections::HashSet<String> = table_rows
+            .into_iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect();
+        check_required_objects(&present_tables, REQUIRED_OZONE_TABLES, schema, "table")?;
 
-        for required in REQUIRED_OZONE_TABLES {
-            if !present.contains(*required) {
-                return Err(ModError::Internal(format!(
-                    "missing required public table: {required}"
-                )));
-            }
-        }
+        let mv_rows = client
+            .query(
+                "SELECT matviewname FROM pg_matviews WHERE schemaname = $1",
+                &[&schema],
+            )
+            .await
+            .map_err(|e| {
+                ModError::Internal(format!("schema matview fingerprint query failed: {e}"))
+            })?;
+
+        let present_matviews: std::collections::HashSet<String> =
+            mv_rows.into_iter().map(|r| r.get::<_, String>(0)).collect();
+        check_required_objects(
+            &present_matviews,
+            REQUIRED_OZONE_MATVIEWS,
+            schema,
+            "materialized view",
+        )?;
+
         Ok(())
     }
 
@@ -190,6 +228,146 @@ impl SqlParams {
     }
 }
 
+fn check_required_objects(
+    present: &std::collections::HashSet<String>,
+    required: &[&str],
+    schema: &str,
+    kind: &str,
+) -> Result<(), ModError> {
+    for name in required {
+        if !present.contains(*name) {
+            return Err(ModError::Internal(format!(
+                "missing required {schema} {kind}: {name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn pg_err(e: tokio_postgres::Error) -> ModError {
     ModError::Internal(format!("postgres error: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn required_object_lists_have_expected_counts() {
+        assert_eq!(REQUIRED_OZONE_TABLES.len(), 22);
+        assert_eq!(REQUIRED_OZONE_MATVIEWS.len(), 4);
+    }
+
+    #[test]
+    fn check_required_objects_reports_missing_item() {
+        let present: HashSet<String> = REQUIRED_OZONE_TABLES
+            .iter()
+            .filter(|t| **t != "account_strike")
+            .map(|t| (*t).to_owned())
+            .collect();
+        let err = check_required_objects(&present, REQUIRED_OZONE_TABLES, "public", "table")
+            .expect_err("expected missing table error");
+        assert!(matches!(err, ModError::Internal(ref m) if m.contains("account_strike")));
+    }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use deadpool_postgres::{Config, Runtime};
+    use tokio_postgres::NoTls;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn test_store() -> Result<OzonePgStore, Box<dyn std::error::Error>> {
+        let mut cfg = Config::new();
+        cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
+        let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls)?;
+        Ok(OzonePgStore::new(pool))
+    }
+
+    async fn create_full_dummy_schema(store: &OzonePgStore, schema: &str) -> TestResult {
+        let client = store.client().await?;
+        client
+            .batch_execute(&format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};"
+            ))
+            .await?;
+        for table in REQUIRED_OZONE_TABLES {
+            client
+                .batch_execute(&format!("CREATE TABLE {schema}.{table} (id int);"))
+                .await?;
+        }
+        for mv in REQUIRED_OZONE_MATVIEWS {
+            client
+                .batch_execute(&format!(
+                    "CREATE MATERIALIZED VIEW {schema}.{mv} AS SELECT 1 AS id;"
+                ))
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn verify_schema_fingerprint_passes_on_full_public_schema() -> TestResult {
+        let store = test_store()?;
+        store.verify_schema_fingerprint().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn verify_schema_fingerprint_fails_when_required_table_missing() -> TestResult {
+        let store = test_store()?;
+        let schema = format!("rsky_fp_missing_tbl_{}", std::process::id());
+        create_full_dummy_schema(&store, &schema).await?;
+
+        let full_res = store.verify_schema_fingerprint_in_schema(&schema).await;
+        let client = store.client().await?;
+        client
+            .batch_execute(&format!("DROP TABLE {schema}.account_strike;"))
+            .await?;
+        let missing_res = store.verify_schema_fingerprint_in_schema(&schema).await;
+        client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE;"))
+            .await?;
+
+        full_res?;
+        let err = missing_res.expect_err("expected missing table error");
+        assert!(
+            matches!(err, ModError::Internal(ref m) if m.contains("account_strike")),
+            "unexpected error: {err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn verify_schema_fingerprint_fails_when_required_matview_missing() -> TestResult {
+        let store = test_store()?;
+        let schema = format!("rsky_fp_missing_mv_{}", std::process::id());
+        create_full_dummy_schema(&store, &schema).await?;
+
+        let full_res = store.verify_schema_fingerprint_in_schema(&schema).await;
+        let client = store.client().await?;
+        client
+            .batch_execute(&format!(
+                "DROP MATERIALIZED VIEW {schema}.account_record_status_stats;"
+            ))
+            .await?;
+        let missing_res = store.verify_schema_fingerprint_in_schema(&schema).await;
+        client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE;"))
+            .await?;
+
+        full_res?;
+        let err = missing_res.expect_err("expected missing materialized view error");
+        assert!(
+            matches!(err, ModError::Internal(ref m) if m.contains("account_record_status_stats")),
+            "unexpected error: {err:?}"
+        );
+        Ok(())
+    }
 }
