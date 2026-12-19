@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+#[cfg(feature = "cli")]
+pub mod pds_harness;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};

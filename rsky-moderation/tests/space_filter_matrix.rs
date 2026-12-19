@@ -10,15 +10,18 @@
 
 #![cfg(feature = "cli")]
 
+mod common;
+
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::extract::{Path, State};
 use axum::http::{header, Request, StatusCode};
-use axum::routing::get;
-use axum::{Json, Router};
-use base64::Engine as _;
-use deadpool_postgres::{Config, Pool, Runtime};
+use axum::Router;
+use common::pds_harness::{
+    create_pds_account, db_test_lock, find_workspace_binary, free_port, mint_service_jwt, pg_pool,
+    spawn_pds, start_fake_plc, wait_for_health, ChildGuard, FakePlcState, TempDirGuard,
+};
+use deadpool_postgres::Pool;
 use http_body_util::BodyExt as _;
 use rsky_moderation::authz::composite::CompositeAuthorizer;
 use rsky_moderation::authz::ozone_member::{OzoneMemberAuthorizer, ROLE_MODERATOR};
@@ -39,19 +42,13 @@ use rsky_moderation_core::{
     ActionKind, AuthzDecision, DenyReason, Did, GrantSpec, ModError, ModSubject, ReadDecision,
     SpaceReadFilter, SpaceRef, VerifiedCaller,
 };
-use rsky_oauth::service_jwt::{ServiceJwtError, SigningKeyResolver};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
-use std::net::TcpListener;
-use std::path::{Path as FsPath, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
-use tokio_postgres::NoTls;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::OwnedMutexGuard;
 use tower::ServiceExt as _;
 
-const PDS_ADMIN_PASS: &str = "matrix-e2e-pds-admin-pass";
 const LXM_QUERY_STATUSES: &str = "tools.ozone.moderation.queryStatuses";
 const LXM_QUERY_EVENTS: &str = "tools.ozone.moderation.queryEvents";
 
@@ -62,328 +59,6 @@ const EVT_AGE_ASSURANCE_PUBLIC: &str = "tools.ozone.moderation.defs#ageAssurance
 
 const MUTE_FAR_FUTURE: &str = "2099-01-01T00:00:00.000Z";
 const T_MID: &str = "2026-01-01T00:00:10.000Z";
-
-fn db_test_lock() -> Arc<AsyncMutex<()>> {
-    static LOCK: OnceLock<Arc<AsyncMutex<()>>> = OnceLock::new();
-    Arc::clone(LOCK.get_or_init(|| Arc::new(AsyncMutex::new(()))))
-}
-
-struct ChildGuard {
-    child: Child,
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn create(prefix: &str) -> Result<Self> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| anyhow!("clock error: {e}"))?
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&path)?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &FsPath {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn free_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    Ok(listener.local_addr()?.port())
-}
-
-fn find_workspace_binary(env_var: &str, bin_name: &str) -> Result<PathBuf> {
-    if let Ok(explicit) = std::env::var(env_var) {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Ok(path);
-        }
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .ok_or_else(|| anyhow!("workspace root not found"))?;
-    for profile in ["debug", "release"] {
-        let candidate = workspace_root.join("target").join(profile).join(bin_name);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    bail!("binary `{bin_name}` not found (set {env_var} or build with `cargo build -p {bin_name}`)")
-}
-
-#[derive(Clone)]
-struct FakePlcState {
-    pds_url: String,
-    docs: Arc<Mutex<HashMap<String, Value>>>,
-}
-
-impl FakePlcState {
-    fn new(pds_url: String) -> Self {
-        Self {
-            pds_url,
-            docs: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    fn register_doc(&self, did: &str, did_key: &str, pds_url: &str) {
-        let multibase = did_key.strip_prefix("did:key:").unwrap_or(did_key);
-        let doc = json!({
-            "id": did,
-            "alsoKnownAs": [format!("at://{did}.test")],
-            "verificationMethod": [{
-                "id": format!("{did}#atproto"),
-                "type": "Multikey",
-                "controller": did,
-                "publicKeyMultibase": multibase,
-            }],
-            "service": [{
-                "id": "#atproto_pds",
-                "type": "AtprotoPersonalDataServer",
-                "serviceEndpoint": pds_url,
-            }],
-        });
-        if let Ok(mut guard) = self.docs.lock() {
-            guard.insert(did.to_owned(), doc);
-        }
-    }
-
-    fn did_key_for(&self, did: &str) -> Result<String, ServiceJwtError> {
-        let guard = self
-            .docs
-            .lock()
-            .map_err(|_| ServiceJwtError::KeyResolution("fake PLC lock poisoned".to_owned()))?;
-        let doc = guard
-            .get(did)
-            .ok_or_else(|| ServiceJwtError::KeyResolution(format!("unknown DID: {did}")))?;
-        let multibase = doc
-            .pointer("/verificationMethod/0/publicKeyMultibase")
-            .and_then(Value::as_str)
-            .filter(|k| !k.is_empty())
-            .ok_or_else(|| {
-                ServiceJwtError::KeyResolution(format!("missing publicKeyMultibase for {did}"))
-            })?;
-        Ok(format!("did:key:{multibase}"))
-    }
-}
-
-#[async_trait]
-impl SigningKeyResolver for FakePlcState {
-    async fn resolve_signing_key(
-        &self,
-        iss: &str,
-        _force_refresh: bool,
-    ) -> Result<String, ServiceJwtError> {
-        let did = iss.split_once('#').map_or(iss, |(d, _)| d);
-        self.did_key_for(did)
-    }
-}
-
-async fn plc_get_did(
-    State(state): State<FakePlcState>,
-    Path(did): Path<String>,
-) -> Result<Json<Value>, StatusCode> {
-    let guard = state
-        .docs
-        .lock()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    guard
-        .get(&did)
-        .cloned()
-        .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
-}
-
-async fn plc_post_op(
-    State(state): State<FakePlcState>,
-    Path(did): Path<String>,
-    Json(op): Json<Value>,
-) -> Result<Json<Value>, StatusCode> {
-    let atproto_key = op
-        .pointer("/verificationMethods/atproto")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if !atproto_key.is_empty() {
-        state.register_doc(&did, atproto_key, &state.pds_url);
-    }
-    Ok(Json(json!({})))
-}
-
-async fn start_fake_plc(state: FakePlcState) -> Result<u16> {
-    let app = Router::new()
-        .route("/{did}", get(plc_get_did).post(plc_post_op))
-        .with_state(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    Ok(port)
-}
-
-async fn wait_for_health(http: &reqwest::Client, base_url: &str, name: &str) -> Result<()> {
-    let url = format!("{base_url}/xrpc/_health");
-    for _ in 0..160 {
-        if let Ok(resp) = http.get(&url).send().await {
-            if resp.status().is_success() {
-                return Ok(());
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    bail!("{name} did not become healthy at {url}")
-}
-
-fn spawn_pds(bin: &FsPath, dir: &FsPath, port: u16, plc_url: &str) -> Result<ChildGuard> {
-    std::fs::create_dir_all(dir.join("blobs"))?;
-    std::fs::create_dir_all(dir.join("actors"))?;
-    std::fs::create_dir_all(dir.join("rsky/locks"))?;
-
-    let mut cmd = Command::new(bin);
-    cmd.env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("HOME", dir)
-        .env("ROCKET_ADDRESS", "127.0.0.1")
-        .env("ROCKET_PORT", port.to_string())
-        .env("ROCKET_LOG_LEVEL", "critical")
-        .env("PDS_HOSTNAME", "localhost")
-        .env("PDS_PORT", port.to_string())
-        .env("PDS_SERVICE_DID", "did:web:localho.st")
-        .env("PDS_SERVICE_HANDLE_DOMAINS", ".test")
-        .env("PDS_ADMIN_PASS", PDS_ADMIN_PASS)
-        .env("PDS_DID_PLC_URL", plc_url)
-        .env("PDS_MAILGUN_API_KEY", "")
-        .env("PDS_EMAIL_SMTP_URL", "")
-        .env("PDS_BSKY_APP_VIEW_URL", plc_url)
-        .env("PDS_BSKY_APP_VIEW_DID", "did:web:appview.invalid")
-        .env(
-            "PDS_JWT_KEY_K256_PRIVATE_KEY_HEX",
-            "9d5907143471e8f0e8df0f8b9512a8c5377878ee767f18fcf961055ecfc071cd",
-        )
-        .env(
-            "PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX",
-            "6a5e8b2ffbf2d9c9e7c5a2c62f0f19c4ac0a9da1a2a3e9d2f0a4a4a6a5b4c3d2",
-        )
-        .env(
-            "PDS_REPO_SIGNING_KEY_K256_PRIVATE_KEY_HEX",
-            "71cfcf4882a6cff494c3d0affadd3858eb3a5838e7b5e15170e696a590a4fa01",
-        )
-        .env("PDS_BLOBSTORE_DISK_LOCATION", dir.join("blobs"))
-        .env("PDS_ACTOR_STORE_DIRECTORY", dir.join("actors"))
-        .env("PDS_ACCOUNT_DB_LOCATION", dir.join("account.sqlite"))
-        .env("PDS_SEQUENCER_DB_LOCATION", dir.join("sequencer.sqlite"))
-        .env("PDS_DID_CACHE_DB_LOCATION", dir.join("did_cache.sqlite"))
-        .env("PDS_LIFECYCLE_DB", dir.join("rsky/lifecycle.sqlite"))
-        .env("PDS_LOCK_DIR", dir.join("rsky/locks"))
-        .env(
-            "PDS_BLOB_ATTEMPTS_DB",
-            dir.join("rsky/blob-attempts.sqlite"),
-        )
-        .env(
-            "PDS_BLOB_GENERATIONS_DB",
-            dir.join("rsky/blob-generations.sqlite"),
-        )
-        .env("PDS_REPAIR_DB", dir.join("rsky/repair.sqlite"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    let child = cmd.spawn().context("spawn rsky-pds")?;
-    Ok(ChildGuard { child })
-}
-
-async fn create_pds_account(
-    http: &reqwest::Client,
-    pds_url: &str,
-    prefix: &str,
-) -> Result<(String, String)> {
-    let basic = format!(
-        "Basic {}",
-        base64::engine::general_purpose::STANDARD.encode(format!("admin:{PDS_ADMIN_PASS}"))
-    );
-    let invite_resp = http
-        .post(format!(
-            "{pds_url}/xrpc/com.atproto.server.createInviteCode"
-        ))
-        .header("Authorization", &basic)
-        .json(&json!({ "useCount": 1 }))
-        .send()
-        .await?;
-    if !invite_resp.status().is_success() {
-        let body = invite_resp.text().await.unwrap_or_default();
-        bail!("createInviteCode failed: {body}");
-    }
-    let invite_body: Value = invite_resp.json().await?;
-    let invite_code = invite_body["code"]
-        .as_str()
-        .ok_or_else(|| anyhow!("missing invite code"))?;
-
-    let create_resp = http
-        .post(format!("{pds_url}/xrpc/com.atproto.server.createAccount"))
-        .json(&json!({
-            "email": format!("{prefix}@example.test"),
-            "handle": format!("{prefix}.test"),
-            "password": "matrix-e2e-password",
-            "inviteCode": invite_code,
-        }))
-        .send()
-        .await?;
-    if !create_resp.status().is_success() {
-        let body = create_resp.text().await.unwrap_or_default();
-        bail!("createAccount for {prefix} failed: {body}");
-    }
-    let created: Value = create_resp.json().await?;
-    let did = created["did"]
-        .as_str()
-        .ok_or_else(|| anyhow!("missing did in createAccount"))?
-        .to_owned();
-    let access_jwt = created["accessJwt"]
-        .as_str()
-        .ok_or_else(|| anyhow!("missing accessJwt in createAccount"))?
-        .to_owned();
-    Ok((did, access_jwt))
-}
-
-async fn mint_service_jwt(
-    http: &reqwest::Client,
-    pds_url: &str,
-    access_jwt: &str,
-    aud: &str,
-    lxm: &str,
-) -> Result<String> {
-    let resp = http
-        .get(format!("{pds_url}/xrpc/com.atproto.server.getServiceAuth"))
-        .query(&[("aud", aud), ("lxm", lxm)])
-        .header("Authorization", format!("Bearer {access_jwt}"))
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("getServiceAuth({lxm}) failed: {body}");
-    }
-    let body: Value = resp.json().await?;
-    body["token"]
-        .as_str()
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| anyhow!("missing token in getServiceAuth response: {body}"))
-}
 
 struct AllSpacesForModAuthorizer {
     moderator_did: Did,
@@ -431,14 +106,6 @@ impl ModerationAuthorizer for AllSpacesForModAuthorizer {
     }
 }
 
-fn pg_pool() -> Result<Pool> {
-    let url = std::env::var("RSKY_MOD_TEST_DATABASE_URL")
-        .context("RSKY_MOD_TEST_DATABASE_URL must be set")?;
-    let mut cfg = Config::new();
-    cfg.url = Some(url);
-    Ok(cfg.create_pool(Some(Runtime::Tokio1), NoTls)?)
-}
-
 struct SeededStatuses {
     space_rec_a_post: i64,
     space_rec_a_like: i64,
@@ -479,6 +146,9 @@ struct MatrixFixture {
     app: Router,
     jwt_statuses: String,
     jwt_events: String,
+    labeler_did_str: String,
+    moderator_did_str: String,
+    space_ref: SpaceRef,
     authority_did: String,
     author_a_did: String,
     author_b_did: String,
@@ -496,7 +166,7 @@ impl MatrixFixture {
         let pds_port = free_port()?;
         let pds_url = format!("http://127.0.0.1:{pds_port}");
 
-        let plc_state = FakePlcState::new(pds_url.clone());
+        let plc_state = FakePlcState::new();
         let plc_port = start_fake_plc(plc_state.clone()).await?;
         let plc_url = format!("http://127.0.0.1:{plc_port}");
 
@@ -673,7 +343,11 @@ impl MatrixFixture {
             format!("{space_ref}/{author_a_did}/app.bsky.feed.like/3kmatlike000a");
         let space_rec_b_post_key =
             format!("{space_ref}/{author_b_did}/app.bsky.feed.post/3kmatpost000b");
-        let space_member_a_key = format!("{space_ref}/member/{author_a_did}");
+        let space_member_a_key = ModSubject::SpaceMember {
+            space: space_ref.clone(),
+            member: Did::parse(author_a_did.clone())?,
+        }
+        .canonical_key();
         let space_root_key = space_ref.to_string();
 
         // Seed 5 space statuses with strictly distinct, interleaved timestamps.
@@ -1245,6 +919,9 @@ impl MatrixFixture {
             app,
             jwt_statuses,
             jwt_events,
+            labeler_did_str,
+            moderator_did_str,
+            space_ref,
             authority_did,
             author_a_did,
             author_b_did,
@@ -2438,6 +2115,230 @@ async fn c3_query_events_asc_and_pagination() -> Result<()> {
             assert_eq!(
                 walked, expected,
                 "event cursor walk mismatch for ({sort_dir}, limit={page_limit})"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires-postgres"]
+async fn c3_cross_leg_ties_and_last_reported_nulls_last() -> Result<()> {
+    let fx = MatrixFixture::setup().await?;
+    let pg = fx.pool.get().await?;
+
+    let tie_ts = "2026-01-01T00:00:12.500Z";
+
+    // 1. Cross-leg non-null timestamp tie on statuses (public id > 0 vs space id < 0).
+    let tie_pub_status_id: i32 = pg
+        .query_one(
+            r#"INSERT INTO public.moderation_subject_status (
+                   did, "recordPath", "convoId", "recordCid", "reviewState", takendown,
+                   "lastReportedAt", "lastReviewedAt", "lastReviewedBy",
+                   "createdAt", "updatedAt"
+               ) VALUES (
+                   $1, 'app.bsky.feed.post/3ktiepub0001', '', 'bafyreitiepub0001', $2, FALSE,
+                   $3, $3, $4,
+                   $3, $3
+               ) RETURNING id"#,
+            &[
+                &fx.author_a_did,
+                &REVIEW_OPEN,
+                &tie_ts,
+                &fx.moderator_did_str,
+            ],
+        )
+        .await?
+        .get(0);
+    let tie_pub_status = i64::from(tie_pub_status_id);
+
+    let tie_space_status_key = format!(
+        "{}/{}/app.bsky.feed.post/3ktiespace001",
+        fx.space_ref, fx.author_a_did
+    );
+    let tie_space_status = insert_space_status(
+        &pg,
+        SpaceStatusSeed {
+            tenant_did: &fx.labeler_did_str,
+            space_ref: &fx.space_ref,
+            subject_key: &tie_space_status_key,
+            subject_type: SUBJECT_TYPE_RECORD,
+            author_did: &fx.author_a_did,
+            record_cid: Some("bafyreitiespace001"),
+            review_state: REVIEW_OPEN,
+            mute_until: None,
+            last_reported_at: Some(tie_ts),
+            last_reviewed_at: Some(tie_ts),
+            tags: &[],
+        },
+    )
+    .await?;
+
+    // 2. lastReportedAt IS NULL rows on both legs (must sort NULLS LAST in both desc and asc).
+    let null_rep_pub_id: i32 = pg
+        .query_one(
+            r#"INSERT INTO public.moderation_subject_status (
+                   did, "recordPath", "convoId", "recordCid", "reviewState", takendown,
+                   "lastReportedAt", "lastReviewedAt", "lastReviewedBy",
+                   "createdAt", "updatedAt"
+               ) VALUES (
+                   $1, 'app.bsky.feed.post/3knullreppub1', '', 'bafyreinullreppub1', $2, FALSE,
+                   NULL, '2026-01-01T00:00:01.000Z', $3,
+                   '2026-01-01T00:00:01.000Z', '2026-01-01T00:00:01.000Z'
+               ) RETURNING id"#,
+            &[&fx.author_b_did, &REVIEW_CLOSED, &fx.moderator_did_str],
+        )
+        .await?
+        .get(0);
+    let null_rep_pub = i64::from(null_rep_pub_id);
+
+    let null_rep_space_key = format!(
+        "{}/{}/app.bsky.feed.post/3knullrepspc1",
+        fx.space_ref, fx.author_b_did
+    );
+    let null_rep_space = insert_space_status(
+        &pg,
+        SpaceStatusSeed {
+            tenant_did: &fx.labeler_did_str,
+            space_ref: &fx.space_ref,
+            subject_key: &null_rep_space_key,
+            subject_type: SUBJECT_TYPE_RECORD,
+            author_did: &fx.author_b_did,
+            record_cid: Some("bafyreinullrepspc1"),
+            review_state: REVIEW_CLOSED,
+            mute_until: None,
+            last_reported_at: None,
+            last_reviewed_at: Some("2026-01-01T00:00:01.500Z"),
+            tags: &[],
+        },
+    )
+    .await?;
+
+    // Verify status tie ordering and cursor walk across limit=1 and limit=2 in both desc and asc.
+    for sort_field in ["lastReviewedAt", "lastReportedAt"] {
+        for sort_dir in ["desc", "asc"] {
+            let base = [("sortField", sort_field), ("sortDirection", sort_dir)];
+            let full = fx
+                .status_ids_ok(&[
+                    ("sortField", sort_field),
+                    ("sortDirection", sort_dir),
+                    ("limit", "50"),
+                ])
+                .await?;
+            let pub_pos = full
+                .iter()
+                .position(|id| *id == tie_pub_status)
+                .ok_or_else(|| anyhow!("missing tie_pub_status in {full:?}"))?;
+            let space_pos = full
+                .iter()
+                .position(|id| *id == tie_space_status)
+                .ok_or_else(|| anyhow!("missing tie_space_status in {full:?}"))?;
+            if sort_dir == "desc" {
+                assert_eq!(
+                    pub_pos + 1,
+                    space_pos,
+                    "({sort_field}, desc): tied public row (id > 0) must immediately precede space row (id < 0): {full:?}"
+                );
+            } else {
+                assert_eq!(
+                    space_pos + 1,
+                    pub_pos,
+                    "({sort_field}, asc): tied space row (id < 0) must immediately precede public row (id > 0): {full:?}"
+                );
+            }
+
+            if sort_field == "lastReportedAt" {
+                let tail: BTreeSet<i64> = full[full.len() - 2..].iter().copied().collect();
+                assert_eq!(
+                    tail,
+                    BTreeSet::from([null_rep_pub, null_rep_space]),
+                    "(lastReportedAt, {sort_dir}): NULL rows must sort NULLS LAST, got {full:?}"
+                );
+            }
+
+            for page_limit in [1usize, 2] {
+                let walked = fx.walk_status_pages(&base, page_limit).await?;
+                assert_eq!(
+                    walked, full,
+                    "status tie cursor walk mismatch for ({sort_field}, {sort_dir}, limit={page_limit})"
+                );
+            }
+        }
+    }
+
+    // 3. Cross-leg non-null timestamp tie on events (public id > 0 vs space id < 0).
+    let tie_pub_event_id: i32 = pg
+        .query_one(
+            r#"INSERT INTO public.moderation_event (
+                   action, "subjectType", "subjectDid", "subjectUri", "subjectCid",
+                   "createdBy", "createdAt", comment
+               ) VALUES (
+                   $1, 'com.atproto.repo.strongRef', $2, $3, 'bafyreitiepub0001',
+                   $4, $5, 'tie-pub-event'
+               ) RETURNING id"#,
+            &[
+                &EVT_COMMENT,
+                &fx.author_a_did,
+                &format!("at://{}/app.bsky.feed.post/3ktiepub0001", fx.author_a_did),
+                &fx.moderator_did_str,
+                &tie_ts,
+            ],
+        )
+        .await?
+        .get(0);
+    let tie_pub_event = i64::from(tie_pub_event_id);
+
+    let tie_space_event = insert_space_event(
+        &pg,
+        SpaceEventSeed {
+            tenant_did: &fx.labeler_did_str,
+            space_ref: &fx.space_ref,
+            subject_key: &tie_space_status_key,
+            subject_type: SUBJECT_TYPE_RECORD,
+            author_did: &fx.author_a_did,
+            record_cid: Some("bafyreitiespace001"),
+            action: EVT_COMMENT,
+            created_by: &fx.moderator_did_str,
+            comment: Some("tie-space-event"),
+            meta: json!({}),
+            created_at: tie_ts,
+        },
+    )
+    .await?;
+
+    for sort_dir in ["desc", "asc"] {
+        let base = [("sortDirection", sort_dir)];
+        let full = fx
+            .event_ids_ok(&[("sortDirection", sort_dir), ("limit", "50")])
+            .await?;
+        let pub_pos = full
+            .iter()
+            .position(|id| *id == tie_pub_event)
+            .ok_or_else(|| anyhow!("missing tie_pub_event in {full:?}"))?;
+        let space_pos = full
+            .iter()
+            .position(|id| *id == tie_space_event)
+            .ok_or_else(|| anyhow!("missing tie_space_event in {full:?}"))?;
+        if sort_dir == "desc" {
+            assert_eq!(
+                pub_pos + 1,
+                space_pos,
+                "(events, desc): tied public event (id > 0) must immediately precede space event (id < 0): {full:?}"
+            );
+        } else {
+            assert_eq!(
+                space_pos + 1,
+                pub_pos,
+                "(events, asc): tied space event (id < 0) must immediately precede public event (id > 0): {full:?}"
+            );
+        }
+
+        for page_limit in [1usize, 2] {
+            let walked = fx.walk_event_pages(&base, page_limit).await?;
+            assert_eq!(
+                walked, full,
+                "event tie cursor walk mismatch for ({sort_dir}, limit={page_limit})"
             );
         }
     }

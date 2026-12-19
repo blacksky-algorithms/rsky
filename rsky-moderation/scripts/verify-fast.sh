@@ -89,6 +89,54 @@ bad = [
 if bad:
     sys.exit(f"ERROR: space reads without a ReadScope parameter in {path}: {', '.join(bad)}")
 PY
+python3 - <<'PY'
+import glob
+import re
+import sys
+from collections import defaultdict
+
+top_level = re.compile(
+    r"^(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+
+space_defs = defaultdict(list)
+for path in sorted(glob.glob("rsky-moderation/tests/space_*.rs")):
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            m = top_level.match(line)
+            if m:
+                space_defs[m.group(1)].append(path)
+
+dups = {name: sorted(set(paths)) for name, paths in space_defs.items() if len(set(paths)) > 1}
+if dups:
+    lines = [f"  {name}: {', '.join(paths)}" for name, paths in sorted(dups.items())]
+    sys.exit(
+        "ERROR: duplicate top-level fn/struct/enum across rsky-moderation/tests/space_*.rs:\n"
+        + "\n".join(lines)
+    )
+
+harness_names = {
+    "FakePlcState",
+    "spawn_pds",
+    "create_pds_account",
+    "start_fake_plc",
+    "ChildGuard",
+    "TempDirGuard",
+    "mint_service_jwt",
+}
+leaked = []
+for path in sorted(glob.glob("rsky-moderation/tests/*.rs")):
+    with open(path, encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            m = top_level.match(line)
+            if m and m.group(1) in harness_names:
+                leaked.append(f"  {path}:{lineno}: {m.group(1)}")
+if leaked:
+    sys.exit(
+        "ERROR: shared PDS harness helper defined outside rsky-moderation/tests/common/:\n"
+        + "\n".join(leaked)
+    )
+PY
 
 echo "=== [verify-fast] unit tests + authz, route allowlist & label CBOR parity ==="
 rustup run 1.86 cargo test -p rsky-moderation-core
