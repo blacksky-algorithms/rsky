@@ -10,7 +10,8 @@ use rsky_moderation_core::command::{
 };
 #[cfg(feature = "postgres")]
 use rsky_moderation_core::views::{
-    RecordViewNotFound, RepoViewDetail, RECORD_VIEW_DETAIL, RECORD_VIEW_NOT_FOUND, REPO_VIEW_DETAIL,
+    ModEventViewDetail, RecordViewNotFound, RepoViewDetail, RECORD_VIEW_DETAIL,
+    RECORD_VIEW_NOT_FOUND, REPO_VIEW_DETAIL,
 };
 #[cfg(feature = "postgres")]
 use rsky_moderation_core::ModSubject;
@@ -24,6 +25,11 @@ pub const MAX_BATCH_LOOKUP: usize = 100;
 
 fn store_unavailable(op: &'static str) -> ModError {
     ModError::Unavailable(format!("moderation storage is not configured for {op}"))
+}
+
+#[cfg(feature = "postgres")]
+pub(crate) fn to_json<T: serde::Serialize>(view: &T) -> Result<Value, ModError> {
+    serde_json::to_value(view).map_err(|e| ModError::Internal(format!("view encode failed: {e}")))
 }
 
 fn reporter_did(grant: &GrantSpec, host: &OzoneHost) -> String {
@@ -507,7 +513,10 @@ pub(crate) async fn do_get_event(
                     code: "NotFound",
                     msg: format!("moderation event {id} not found"),
                 })?;
-            Ok(format_event_view(&row))
+            to_json(&ModEventViewDetail {
+                event_view: event_view(&row),
+                subject_blobs: Vec::new(),
+            })
         }
     }
 }
@@ -986,8 +995,8 @@ mod pg_bridge {
         compute_transition, RepoPushOp, ReviewState, SubjectStatusRecord,
     };
     use rsky_moderation_core::views::{
-        LabelView, ModSubjectView, ModTool, RecordViewDetail, RepoModerationView, RepoViewDetail,
-        RepoViewStub, SubjectStatusView,
+        LabelView, ModEventView, ModSubjectView, ModTool, RecordViewDetail, RepoModerationView,
+        RepoViewDetail, RepoViewStub, SubjectStatusView,
     };
     use rsky_moderation_core::{ModError, ModSubject};
     use serde_json::{Map, Value};
@@ -1580,7 +1589,11 @@ mod pg_bridge {
     }
 
     pub(super) fn format_event_view(row: &ModEventRow) -> Value {
-        use rsky_moderation_core::views::{ModEventDetail, ModEventView};
+        serde_json::to_value(event_view(row)).unwrap_or(Value::Null)
+    }
+
+    pub(super) fn event_view(row: &ModEventRow) -> ModEventView {
+        use rsky_moderation_core::views::ModEventDetail;
 
         let meta = row.meta.as_ref();
         let comment = row.comment.clone();
@@ -1774,7 +1787,7 @@ mod pg_bridge {
             }
         };
 
-        let view = ModEventView {
+        ModEventView {
             id: row.id,
             event: detail,
             subject,
@@ -1785,13 +1798,7 @@ mod pg_bridge {
                 .mod_tool
                 .as_ref()
                 .and_then(|v| ModTool::parse_value(v).ok()),
-        };
-        serde_json::to_value(view).unwrap_or(Value::Null)
-    }
-
-    pub(super) fn to_json<T: serde::Serialize>(view: &T) -> Result<Value, ModError> {
-        serde_json::to_value(view)
-            .map_err(|e| ModError::Internal(format!("view encode failed: {e}")))
+        }
     }
 
     pub(super) async fn labels_by_uri(
@@ -1850,6 +1857,7 @@ mod pg_bridge {
                 .or_else(|| status.and_then(|s| s.record_cid.clone()))
                 .unwrap_or_default(),
             value: Value::Object(Map::new()),
+            blobs: Vec::new(),
             blob_cids: Vec::new(),
             indexed_at: status.map_or_else(|| now_iso.to_owned(), |s| s.created_at.clone()),
             moderation: moderation_view(status),

@@ -384,6 +384,14 @@ pub struct ModEventView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ModEventViewDetail<E = ModEventView> {
+    #[serde(flatten)]
+    pub event_view: E,
+    pub subject_blobs: Vec<BlobView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SubjectStatusView {
     pub id: i64,
     pub subject: ModSubjectView,
@@ -456,6 +464,16 @@ pub struct RepoModerationView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BlobView {
+    pub cid: String,
+    pub mime_type: String,
+    pub size: i64,
+    pub created_at: String,
+    pub moderation: RepoModerationView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RepoViewStub {
     pub did: String,
     pub handle: String,
@@ -486,6 +504,7 @@ pub struct RecordViewDetail {
     pub uri: String,
     pub cid: String,
     pub value: Value,
+    pub blobs: Vec<BlobView>,
     pub blob_cids: Vec<String>,
     pub indexed_at: String,
     pub moderation: RepoModerationView,
@@ -661,6 +680,7 @@ mod tests {
             uri: "at://did:plc:a/app.bsky.feed.post/1".to_owned(),
             cid: "bafy".to_owned(),
             value: json!({}),
+            blobs: Vec::new(),
             blob_cids: Vec::new(),
             indexed_at: stub.indexed_at.clone(),
             moderation: RepoModerationView::default(),
@@ -674,6 +694,7 @@ mod tests {
                 "uri": "at://did:plc:a/app.bsky.feed.post/1",
                 "cid": "bafy",
                 "value": {},
+                "blobs": [],
                 "blobCids": [],
                 "indexedAt": "2026-01-01T00:00:00.000Z",
                 "moderation": {},
@@ -687,6 +708,83 @@ mod tests {
                 "labels": [],
             })
         );
+    }
+
+    fn assert_required_keys<T: Serialize>(view: &T, required: &[&str]) -> Value {
+        let value = serde_json::to_value(view).expect("serialize");
+        for key in required {
+            assert!(value.get(key).is_some(), "missing required {key}: {value}");
+        }
+        value
+    }
+
+    #[test]
+    fn minimal_views_serialize_every_lexicon_required_key() {
+        let stub = repo_stub();
+        assert_required_keys(
+            &RepoViewDetail {
+                typ: None,
+                did: stub.did.clone(),
+                handle: stub.handle.clone(),
+                related_records: Vec::new(),
+                indexed_at: stub.indexed_at.clone(),
+                moderation: RepoModerationView::default(),
+                labels: Vec::new(),
+            },
+            &["did", "handle", "relatedRecords", "indexedAt", "moderation"],
+        );
+        let blob = BlobView {
+            cid: "bafk".to_owned(),
+            mime_type: "image/png".to_owned(),
+            size: 1,
+            created_at: stub.indexed_at.clone(),
+            moderation: RepoModerationView::default(),
+        };
+        assert_required_keys(&blob, &["cid", "mimeType", "size", "createdAt"]);
+        let record = assert_required_keys(
+            &RecordViewDetail {
+                typ: None,
+                uri: "at://did:plc:a/app.bsky.feed.post/1".to_owned(),
+                cid: "bafy".to_owned(),
+                value: json!({}),
+                blobs: Vec::new(),
+                blob_cids: Vec::new(),
+                indexed_at: stub.indexed_at.clone(),
+                moderation: RepoModerationView::default(),
+                repo: stub,
+                labels: Vec::new(),
+            },
+            &[
+                "uri",
+                "cid",
+                "value",
+                "blobs",
+                "indexedAt",
+                "moderation",
+                "repo",
+            ],
+        );
+        assert_eq!(record["blobs"], json!([]));
+        let event_view = ModEventView {
+            id: 1,
+            event: ModEventDetail::CancelScheduledTakedown { comment: None },
+            subject: ModSubjectView::RepoRef {
+                did: "did:plc:a".to_owned(),
+            },
+            subject_blob_cids: Vec::new(),
+            created_by: "did:plc:mod".to_owned(),
+            created_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            mod_tool: None,
+        };
+        let base = ["id", "event", "subject", "createdBy", "createdAt"];
+        assert_required_keys(&event_view, &base);
+        assert_required_keys(&event_view, &["subjectBlobCids"]);
+        let detail = ModEventViewDetail {
+            event_view,
+            subject_blobs: Vec::new(),
+        };
+        let detail = assert_required_keys(&detail, &base);
+        assert_eq!(detail["subjectBlobs"], json!([]));
     }
 
     #[test]

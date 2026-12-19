@@ -768,6 +768,7 @@ async fn pg_zero_public_leak_and_anti_oracle() {
         .await
         .expect("service auth getEvent in-scope space event");
     assert_eq!(svc_ev.get("id").and_then(Value::as_i64), Some(event_ids[0]));
+    assert_eq!(svc_ev["subjectBlobs"], json!([]));
 
     // Anti-oracle: getEvent outside ReadScope.
     let app_scope = fx

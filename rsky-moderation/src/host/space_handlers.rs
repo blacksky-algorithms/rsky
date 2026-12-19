@@ -166,7 +166,10 @@ pub(crate) async fn do_space_get_event_view(
                 code: "NotFound",
                 msg: format!("moderation event {id} not found"),
             })?;
-        Ok(pg::format_space_event_view(&row))
+        crate::host::public_handlers::to_json(&rsky_moderation_core::views::ModEventViewDetail {
+            event_view: pg::format_space_event_view(&row),
+            subject_blobs: Vec::new(),
+        })
     }
     #[cfg(not(feature = "postgres"))]
     {
@@ -535,6 +538,7 @@ mod pg {
             uri,
             cid,
             value,
+            blobs: Vec::new(),
             blob_cids,
             indexed_at: status.status.created_at.clone(),
             moderation: RepoModerationView {
@@ -912,6 +916,7 @@ mod pg_tests {
         assert_eq!(view["uri"], json!(uri));
         assert_eq!(view["cid"], "bafyreisnapcid");
         assert_eq!(view["value"]["text"], "latest");
+        assert_eq!(view["blobs"], json!([]));
         assert_eq!(view["blobCids"], json!(["bafkreilatestblob"]));
         assert_eq!(view["repo"]["did"], json!(author));
         assert_eq!(

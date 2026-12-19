@@ -1774,6 +1774,7 @@ async fn oracle_detail_view_labels_parity() {
     let repo_subject = json!({ "$type": "com.atproto.admin.defs#repoRef", "did": SUBJECT_DID });
     let record_subject =
         json!({ "$type": "com.atproto.repo.strongRef", "uri": record_uri, "cid": cid });
+    let mut event_ids = Vec::new();
     for subject in [&repo_subject, &record_subject] {
         for (create, negate) in [
             (json!(["spam", "rude"]), json!([])),
@@ -1796,6 +1797,7 @@ async fn oracle_detail_view_labels_parity() {
             )
             .await;
             assert_eq!(st, StatusCode::OK, "{out}");
+            event_ids.push(out["id"].as_i64().expect("event id"));
         }
     }
     let pg = pool.get().await.expect("pg");
@@ -1839,13 +1841,41 @@ async fn oracle_detail_view_labels_parity() {
         );
     };
     let active = ["spam", "unsigned"];
+    let check_keys = |rsky: &Value, ts_view: &Value, required: &[&str]| {
+        for key in required {
+            assert!(ts_view.get(key).is_some(), "ts lacks {key}: {ts_view}");
+            assert!(rsky.get(key).is_some(), "rsky lacks {key}: {rsky}");
+        }
+    };
+    let repo_keys = ["did", "handle", "relatedRecords", "indexedAt", "moderation"];
+    let record_keys = [
+        "uri",
+        "cid",
+        "value",
+        "blobs",
+        "indexedAt",
+        "moderation",
+        "repo",
+    ];
+    let event_keys = [
+        "id",
+        "event",
+        "subject",
+        "subjectBlobs",
+        "createdBy",
+        "createdAt",
+    ];
 
     let (r, t) = get_both(format!("getRepo?did={SUBJECT_DID}")).await;
     check(&r, &t, &active);
+    check_keys(&r, &t, &repo_keys);
     assert!(r.get("$type").is_none());
     let (r, t) = get_both(format!("getRepos?dids={SUBJECT_DID}&dids={plain_did}")).await;
     check(&r["repos"][0], &t["repos"][0], &active);
     check(&r["repos"][1], &t["repos"][1], &[]);
+    for i in 0..2 {
+        check_keys(&r["repos"][i], &t["repos"][i], &repo_keys);
+    }
     assert_eq!(
         r["repos"][0]["$type"],
         "tools.ozone.moderation.defs#repoViewDetail"
@@ -1854,6 +1884,7 @@ async fn oracle_detail_view_labels_parity() {
 
     let (r, t) = get_both(format!("getRecord?uri={}", enc(&record_uri))).await;
     check(&r, &t, &active);
+    check_keys(&r, &t, &record_keys);
     assert!(r.get("$type").is_none());
     let (r, t) = get_both(format!(
         "getRecords?uris={}&uris={}",
@@ -1863,8 +1894,18 @@ async fn oracle_detail_view_labels_parity() {
     .await;
     check(&r["records"][0], &t["records"][0], &active);
     check(&r["records"][1], &t["records"][1], &[]);
+    for i in 0..2 {
+        check_keys(&r["records"][i], &t["records"][i], &record_keys);
+        assert_eq!(r["records"][i]["blobs"], t["records"][i]["blobs"]);
+    }
     assert_eq!(
         r["records"][0]["$type"],
         "tools.ozone.moderation.defs#recordViewDetail"
     );
+
+    for id in event_ids {
+        let (r, t) = get_both(format!("getEvent?id={id}")).await;
+        check_keys(&r, &t, &event_keys);
+        assert_eq!(r["subjectBlobs"], t["subjectBlobs"]);
+    }
 }
