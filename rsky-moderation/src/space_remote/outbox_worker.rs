@@ -136,6 +136,15 @@ fn backoff_duration(config: &OutboxWorkerConfig, attempts: i32) -> ChronoDuratio
     ChronoDuration::try_milliseconds(ms).unwrap_or(ChronoDuration::zero())
 }
 
+fn permanent_error_class(outcome: &Settle) -> &'static str {
+    match outcome {
+        Settle::SessionInvalid => "session_invalid",
+        Settle::Retry(_) => "transient_exhausted",
+        Settle::Permanent(_) => "permanent",
+        Settle::Delivered | Settle::Revoked => "unknown",
+    }
+}
+
 fn resolve_settlement(
     metrics: &OutboxMetrics,
     config: &OutboxWorkerConfig,
@@ -143,6 +152,7 @@ fn resolve_settlement(
     outcome: Settle,
     now: DateTime<Utc>,
 ) -> (&'static str, DateTime<Utc>, Option<String>) {
+    let error_class = permanent_error_class(&outcome);
     let (status, next, err): (&'static str, DateTime<Utc>, Option<String>) = match outcome {
         Settle::Delivered => {
             metrics.delivered_total.fetch_add(1, Ordering::Relaxed);
@@ -201,13 +211,12 @@ fn resolve_settlement(
         }
     };
     if status == STATUS_FAILED_PERMANENT {
-        let reason = err.as_deref().unwrap_or("unknown");
         tracing::error!(
             outbox_id = item.id,
             tenant_did = %item.tenant_did,
             op = %item.op,
             attempts = item.attempts,
-            reason = %reason,
+            error_class,
             "space label outbox item failed permanently"
         );
     }
@@ -462,26 +471,43 @@ mod tests {
                 "session_invalid_exhausted",
                 sample_item(3),
                 Settle::SessionInvalid,
+                "session_invalid",
+                None,
             ),
             (
                 "retry_exhausted",
                 sample_item(3),
-                Settle::Retry("upstream 503".to_owned()),
+                Settle::Retry(
+                    "upstream 503 for at:space/did:plc:leaked-space/rkey by did:plc:leaked-author"
+                        .to_owned(),
+                ),
+                "transient_exhausted",
+                Some(
+                    "upstream 503 for at:space/did:plc:leaked-space/rkey by did:plc:leaked-author",
+                ),
             ),
             (
                 "permanent_immediate",
                 sample_item(1),
-                Settle::Permanent("bad payload".to_owned()),
+                Settle::Permanent(
+                    "bad payload for at:space/did:plc:leaked-space/rkey by did:plc:leaked-author"
+                        .to_owned(),
+                ),
+                "permanent",
+                Some("bad payload for at:space/did:plc:leaked-space/rkey by did:plc:leaked-author"),
             ),
         ];
 
-        for (label, item, outcome) in cases {
+        for (label, item, outcome, expected_class, expected_db_err) in cases {
             let sub = Arc::new(CaptureSubscriber::default());
             let metrics = OutboxMetrics::default();
-            let (status, _, _) = tracing::subscriber::with_default(Arc::clone(&sub), || {
+            let (status, _, db_err) = tracing::subscriber::with_default(Arc::clone(&sub), || {
                 resolve_settlement(&metrics, &cfg, &item, outcome, now)
             });
             assert_eq!(status, STATUS_FAILED_PERMANENT, "{label}");
+            if let Some(expected_msg) = expected_db_err {
+                assert_eq!(db_err.as_deref(), Some(expected_msg), "{label}");
+            }
             assert_eq!(
                 OutboxMetrics::get(&metrics.failed_permanent_total),
                 1,
@@ -494,12 +520,25 @@ mod tests {
             assert_eq!(*level, Level::ERROR, "{label}");
 
             let field_names: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
-            for required in ["outbox_id", "tenant_did", "op", "attempts", "reason"] {
+            for required in ["outbox_id", "tenant_did", "op", "attempts", "error_class"] {
                 assert!(
                     field_names.contains(&required),
                     "{label}: missing field {required} in {fields:?}"
                 );
             }
+            assert!(
+                !field_names.contains(&"reason"),
+                "{label}: raw reason field must not be logged: {fields:?}"
+            );
+            let logged_class = fields
+                .iter()
+                .find(|(k, _)| k == "error_class")
+                .map(|(_, v)| v.as_str());
+            assert_eq!(
+                logged_class,
+                Some(format!("{expected_class:?}").as_str()),
+                "{label}: unexpected error_class in {fields:?}"
+            );
             let rendered = format!("{fields:?}");
             for forbidden in [
                 "space_uri",
@@ -508,6 +547,11 @@ mod tests {
                 "secret-space",
                 "secret-subject",
                 "secret-author",
+                "leaked-space",
+                "leaked-author",
+                "at:space/",
+                "upstream 503",
+                "bad payload",
             ] {
                 assert!(
                     !rendered.contains(forbidden),
