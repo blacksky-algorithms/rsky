@@ -1,3 +1,4 @@
+use super::events::TxError;
 use super::{pg_err, OzonePgStore, SqlParams};
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine;
@@ -224,7 +225,7 @@ pub async fn upsert_labels_in_tx(
     signing_key_hex: &str,
     signing_key_id: i32,
     ops: &[PublicLabelOp],
-) -> Result<Vec<SignedLabelRow>, ModError> {
+) -> Result<Vec<SignedLabelRow>, TxError> {
     if ops.is_empty() {
         return Ok(Vec::new());
     }
@@ -232,8 +233,7 @@ pub async fn upsert_labels_in_tx(
         .map_err(|e| ModError::Internal(format!("invalid label signing key: {e}")))?;
 
     tx.execute(SQL_LABEL_SEQ_LOCK, &[&LABEL_SEQ_ADVISORY_LOCK_KEY])
-        .await
-        .map_err(pg_err)?;
+        .await?;
 
     let mut out = Vec::with_capacity(ops.len());
     for op in ops {
@@ -266,15 +266,13 @@ pub async fn upsert_labels_in_tx(
                     &signing_key_id,
                 ],
             )
-            .await
-            .map_err(pg_err)?;
+            .await?;
         out.push(SignedLabelRow::from_row(&row)?);
     }
 
     let max_id = out.iter().map(|r| r.id).max().unwrap_or_default();
     tx.execute(SQL_NOTIFY_LABEL_CHANNEL, &[&max_id.to_string()])
-        .await
-        .map_err(pg_err)?;
+        .await?;
     Ok(out)
 }
 
@@ -282,13 +280,12 @@ pub async fn active_label_vals_for_uri<C: GenericClient>(
     client: &C,
     uri: &str,
     vals: &[String],
-) -> Result<Vec<String>, ModError> {
+) -> Result<Vec<String>, TxError> {
     client
         .query(SQL_ACTIVE_LABEL_VALS_FOR_URI, &[&uri, &vals])
-        .await
-        .map_err(pg_err)?
+        .await?
         .iter()
-        .map(|r| r.try_get(0).map_err(pg_err))
+        .map(|r| r.try_get(0).map_err(TxError::from))
         .collect()
 }
 

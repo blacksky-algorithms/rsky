@@ -4,6 +4,8 @@ use crate::authz::ozone_member;
 use chrono::{DateTime, Utc};
 use rsky_moderation_core::{Did, ModError, PublicLabelOp};
 use serde_json::Value;
+use std::time::Duration;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{GenericClient, Row, Transaction};
 
@@ -131,6 +133,48 @@ WHERE "subjectDid" = $1
   AND "subjectBlobCid" = ANY($3)
 RETURNING id
 "#;
+
+const DEADLOCK_RETRY_BACKOFF_MS: [u64; 3] = [10, 25, 50];
+
+/// Transaction failure that keeps deadlocks distinguishable from every other error.
+#[derive(Debug, thiserror::Error)]
+pub enum TxError {
+    #[error(transparent)]
+    Deadlock(ModError),
+    #[error(transparent)]
+    Mod(#[from] ModError),
+}
+
+impl From<tokio_postgres::Error> for TxError {
+    fn from(err: tokio_postgres::Error) -> Self {
+        if is_deadlock_error(&err) {
+            Self::Deadlock(pg_err(err))
+        } else {
+            Self::Mod(pg_err(err))
+        }
+    }
+}
+
+impl From<TxError> for ModError {
+    fn from(err: TxError) -> Self {
+        match err {
+            TxError::Deadlock(e) | TxError::Mod(e) => e,
+        }
+    }
+}
+
+fn is_deadlock_error(err: &tokio_postgres::Error) -> bool {
+    err.code() == Some(&SqlState::T_R_DEADLOCK_DETECTED)
+}
+
+fn deadlock_backoff(err: &TxError, attempt: usize) -> Option<Duration> {
+    match err {
+        TxError::Deadlock(_) => DEADLOCK_RETRY_BACKOFF_MS
+            .get(attempt)
+            .map(|ms| Duration::from_millis(*ms)),
+        TxError::Mod(_) => None,
+    }
+}
 
 fn get<'a, T: tokio_postgres::types::FromSql<'a>>(row: &'a Row, col: &str) -> Result<T, ModError> {
     row.try_get(col).map_err(pg_err)
@@ -1238,7 +1282,7 @@ fn status_cursor(row: &SubjectStatusWithStats, field: StatusSortField) -> Result
 pub async fn insert_moderation_event_in_tx(
     tx: &Transaction<'_>,
     e: &NewModEvent,
-) -> Result<ModEventRow, ModError> {
+) -> Result<ModEventRow, TxError> {
     let row = tx
         .query_one(
             SQL_INSERT_EVENT,
@@ -1269,9 +1313,8 @@ pub async fn insert_moderation_event_in_tx(
                 &e.strike_expires_at,
             ],
         )
-        .await
-        .map_err(pg_err)?;
-    ModEventRow::from_row(&row)
+        .await?;
+    Ok(ModEventRow::from_row(&row)?)
 }
 
 pub async fn get_subject_status_for_update_in_tx(
@@ -1279,23 +1322,23 @@ pub async fn get_subject_status_for_update_in_tx(
     did: &str,
     record_path: &str,
     convo_id: &str,
-) -> Result<Option<SubjectStatusRow>, ModError> {
+) -> Result<Option<SubjectStatusRow>, TxError> {
     let sql = format!(
         r#"SELECT {} FROM public.moderation_subject_status mss WHERE did = $1 AND "recordPath" = $2 AND "convoId" = $3 FOR UPDATE"#,
         status_select(false)
     );
     tx.query_opt(&sql, &[&did, &record_path, &convo_id])
-        .await
-        .map_err(pg_err)?
+        .await?
         .as_ref()
         .map(SubjectStatusRow::from_row)
         .transpose()
+        .map_err(TxError::from)
 }
 
 pub async fn upsert_subject_status_in_tx(
     tx: &Transaction<'_>,
     upsert: SubjectStatusUpsert,
-) -> Result<SubjectStatusRow, ModError> {
+) -> Result<SubjectStatusRow, TxError> {
     let mut p = SqlParams::default();
     let mut cols: Vec<String> = vec![
         "did".to_owned(),
@@ -1348,8 +1391,8 @@ pub async fn upsert_subject_status_in_tx(
         vals.join(", "),
         sets.join(", ")
     );
-    let row = tx.query_one(&sql, &p.refs()).await.map_err(pg_err)?;
-    SubjectStatusRow::from_row(&row)
+    let row = tx.query_one(&sql, &p.refs()).await?;
+    Ok(SubjectStatusRow::from_row(&row)?)
 }
 
 pub async fn insert_repo_push_event_in_tx(
@@ -1357,34 +1400,32 @@ pub async fn insert_repo_push_event_in_tx(
     event_type: &str,
     subject_did: &str,
     takedown_ref: Option<&str>,
-) -> Result<i32, ModError> {
+) -> Result<i32, TxError> {
     tx.query_one(
         SQL_UPSERT_REPO_PUSH_EVENT,
         &[&event_type, &subject_did, &takedown_ref],
     )
-    .await
-    .map_err(pg_err)?
+    .await?
     .try_get(0)
-    .map_err(pg_err)
+    .map_err(TxError::from)
 }
 
 pub async fn reset_repo_push_events_in_tx(
     tx: &Transaction<'_>,
     subject_did: &str,
     event_types: &[String],
-) -> Result<Vec<i32>, ModError> {
+) -> Result<Vec<i32>, TxError> {
     tx.query(SQL_RESET_REPO_PUSH_EVENTS, &[&subject_did, &event_types])
-        .await
-        .map_err(pg_err)?
+        .await?
         .iter()
-        .map(|r| r.try_get(0).map_err(pg_err))
+        .map(|r| r.try_get(0).map_err(TxError::from))
         .collect()
 }
 
 pub async fn insert_blob_push_event_in_tx(
     tx: &Transaction<'_>,
     push: &BlobPushWrite,
-) -> Result<i32, ModError> {
+) -> Result<i32, TxError> {
     tx.query_one(
         SQL_UPSERT_BLOB_PUSH_EVENT,
         &[
@@ -1395,10 +1436,9 @@ pub async fn insert_blob_push_event_in_tx(
             &push.takedown_ref,
         ],
     )
-    .await
-    .map_err(pg_err)?
+    .await?
     .try_get(0)
-    .map_err(pg_err)
+    .map_err(TxError::from)
 }
 
 pub async fn reset_blob_push_events_in_tx(
@@ -1406,22 +1446,21 @@ pub async fn reset_blob_push_events_in_tx(
     subject_did: &str,
     event_types: &[String],
     blob_cids: &[String],
-) -> Result<Vec<i32>, ModError> {
+) -> Result<Vec<i32>, TxError> {
     tx.query(
         SQL_RESET_BLOB_PUSH_EVENTS,
         &[&subject_did, &event_types, &blob_cids],
     )
-    .await
-    .map_err(pg_err)?
+    .await?
     .iter()
-    .map(|r| r.try_get(0).map_err(pg_err))
+    .map(|r| r.try_get(0).map_err(TxError::from))
     .collect()
 }
 
 async fn external_id_exists_in_tx(
     tx: &Transaction<'_>,
     event: &NewModEvent,
-) -> Result<bool, ModError> {
+) -> Result<bool, TxError> {
     let Some(external_id) = event.external_id.as_deref().filter(|s| !s.is_empty()) else {
         return Ok(false);
     };
@@ -1430,8 +1469,7 @@ async fn external_id_exists_in_tx(
             SQL_EXTERNAL_ID_EXISTS,
             &[&event.action, &external_id, &event.subject_did],
         )
-        .await
-        .map_err(pg_err)?
+        .await?
         .is_some())
 }
 
@@ -1454,13 +1492,40 @@ impl OzonePgStore {
     pub async fn insert_event_and_update_status_tx<F>(
         &self,
         event: &NewModEvent,
-        compute: F,
+        mut compute: F,
     ) -> Result<EventCommit, ModError>
     where
-        F: FnOnce(&ModEventRow, Option<&SubjectStatusRow>) -> Result<EventSideEffects, ModError>,
+        F: FnMut(&ModEventRow, Option<&SubjectStatusRow>) -> Result<EventSideEffects, ModError>,
+    {
+        let mut attempt = 0;
+        loop {
+            let err = match self.try_event_tx(event, &mut compute).await {
+                Ok(commit) => return Ok(commit),
+                Err(err) => err,
+            };
+            let Some(backoff) = deadlock_backoff(&err, attempt) else {
+                return Err(err.into());
+            };
+            attempt += 1;
+            tracing::warn!(
+                attempt,
+                max_retries = DEADLOCK_RETRY_BACKOFF_MS.len(),
+                "deadlock detected in moderation event transaction; retrying"
+            );
+            tokio::time::sleep(backoff).await;
+        }
+    }
+
+    async fn try_event_tx<F>(
+        &self,
+        event: &NewModEvent,
+        compute: &mut F,
+    ) -> Result<EventCommit, TxError>
+    where
+        F: FnMut(&ModEventRow, Option<&SubjectStatusRow>) -> Result<EventSideEffects, ModError>,
     {
         let mut client = self.client().await?;
-        let tx = client.transaction().await.map_err(pg_err)?;
+        let tx = client.transaction().await?;
 
         let subject = event
             .subject_uri
@@ -1474,8 +1539,7 @@ impl OzonePgStore {
             "SELECT pg_advisory_xact_lock(hashtext('ozone_status'), hashtext($1))",
             &[&lock_key],
         )
-        .await
-        .map_err(pg_err)?;
+        .await?;
 
         let is_duplicate = external_id_exists_in_tx(&tx, event).await?;
         let event_row = insert_moderation_event_in_tx(&tx, event).await?;
@@ -1486,11 +1550,11 @@ impl OzonePgStore {
         let effects = compute(&event_row, current.as_ref())?;
         // Upstream reports subject-state conflicts ahead of a duplicate external ID.
         if is_duplicate {
-            return Err(ModError::Conflict {
+            return Err(TxError::Mod(ModError::Conflict {
                 code: "DuplicateExternalId",
                 msg: "An event with the same external ID already exists for the subject."
                     .to_owned(),
-            });
+            }));
         }
 
         let status = match effects.status {
@@ -1572,7 +1636,7 @@ impl OzonePgStore {
             resolve_subjects_for_account_in_tx(&tx, &event_row).await?;
         }
 
-        tx.commit().await.map_err(pg_err)?;
+        tx.commit().await?;
         Ok(EventCommit {
             event: event_row,
             status,
@@ -1587,7 +1651,7 @@ async fn update_subject_strike_count_in_tx(
     tx: &Transaction<'_>,
     subject_did: &str,
     now_iso: &str,
-) -> Result<(), ModError> {
+) -> Result<(), TxError> {
     tx.execute(
         r#"INSERT INTO public.account_strike (did, "activeStrikeCount", "totalStrikeCount", "firstStrikeAt", "lastStrikeAt")
 SELECT e."subjectDid",
@@ -1606,14 +1670,14 @@ ON CONFLICT (did) DO UPDATE SET
         &[&subject_did, &now_iso],
     )
     .await
-    .map_err(pg_err)?;
+    ?;
     Ok(())
 }
 
 async fn resolve_subjects_for_account_in_tx(
     tx: &Transaction<'_>,
     account_event: &ModEventRow,
-) -> Result<(), ModError> {
+) -> Result<(), TxError> {
     let sql = format!(
         r#"SELECT {}
 FROM public.moderation_subject_status mss
@@ -1627,13 +1691,12 @@ ORDER BY id ASC
 FOR UPDATE"#,
         status_select(false)
     );
-    let children = query_typed(
-        tx,
-        &sql,
-        &[&account_event.subject_did],
-        SubjectStatusRow::from_row,
-    )
-    .await?;
+    let children = tx
+        .query(&sql, &[&account_event.subject_did])
+        .await?
+        .iter()
+        .map(SubjectStatusRow::from_row)
+        .collect::<Result<Vec<_>, _>>()?;
     if children.is_empty() {
         return Ok(());
     }
@@ -2092,6 +2155,27 @@ mod tests {
     }
 
     #[test]
+    fn deadlock_retry_is_bounded_and_ignores_other_errors() -> TestResult {
+        let deadlock = TxError::Deadlock(ModError::Internal("x".to_owned()));
+        let delays: Vec<u128> = (0..)
+            .map_while(|n| deadlock_backoff(&deadlock, n))
+            .map(|d| d.as_millis())
+            .collect();
+        assert_eq!(delays, vec![10, 25, 50]);
+        for err in [
+            ModError::Conflict {
+                code: "DuplicateExternalId",
+                msg: "deadlock detected".to_owned(),
+            },
+            ModError::Internal("deadlock detected".to_owned()),
+            ModError::Unavailable("pool".to_owned()),
+        ] {
+            assert_eq!(deadlock_backoff(&TxError::from(err), 0), None);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dedupe_keeps_last() -> TestResult {
         let out = dedupe_fields(vec![
             StatusField::Takendown(true),
@@ -2138,7 +2222,14 @@ mod pg_tests {
     }
 
     async fn store() -> Result<OzonePgStore, Box<dyn std::error::Error>> {
+        store_with_options(None).await
+    }
+
+    async fn store_with_options(
+        options: Option<&str>,
+    ) -> Result<OzonePgStore, Box<dyn std::error::Error>> {
         let mut cfg = Config::new();
+        cfg.options = options.map(ToOwned::to_owned);
         cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls)?;
         let s = OzonePgStore::new(pool);
@@ -2703,7 +2794,7 @@ mod pg_tests {
                     id: None,
                     now: now.to_owned(),
                     insert: child_fields.clone(),
-                    update: child_fields,
+                    update: child_fields.clone(),
                 }),
                 ..Default::default()
             })
@@ -2752,7 +2843,7 @@ mod pg_tests {
                         id: None,
                         now: now.to_owned(),
                         insert: msg_fields.clone(),
-                        update: msg_fields,
+                        update: msg_fields.clone(),
                     }),
                     ..Default::default()
                 })
@@ -2806,7 +2897,7 @@ mod pg_tests {
                     id: None,
                     now: now.to_owned(),
                     insert: acct_fields.clone(),
-                    update: acct_fields,
+                    update: acct_fields.clone(),
                 }),
                 acknowledge_account_subjects: true,
                 ..Default::default()
@@ -2844,6 +2935,195 @@ mod pg_tests {
             (strike_row.get::<_, i32>(0), strike_row.get::<_, i32>(1)),
             (2, 2)
         );
+        Ok(())
+    }
+
+    const ACK: &str = "tools.ozone.moderation.defs#modEventAcknowledge";
+    const CHILD_PATH: &str = "app.bsky.feed.post/3k2yihcrp6f2c";
+
+    fn status_effects(did: &str, path: &str, state: &str) -> EventSideEffects {
+        let fields = vec![StatusField::ReviewState(state.to_owned())];
+        EventSideEffects {
+            status: Some(SubjectStatusUpsert {
+                did: did.to_owned(),
+                record_path: path.to_owned(),
+                convo_id: String::new(),
+                id: None,
+                now: "2026-12-18T01:00:00.000Z".to_owned(),
+                insert: fields.clone(),
+                update: fields,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn child_event(did: &str) -> NewModEvent {
+        NewModEvent {
+            subject_type: "com.atproto.repo.strongRef".to_owned(),
+            subject_uri: Some(format!("at://{did}/{CHILD_PATH}")),
+            subject_cid: Some("bafyreichildcid".to_owned()),
+            ..event(
+                did,
+                "tools.ozone.moderation.defs#modEventEscalate",
+                "2026-12-18T01:00:00.000Z",
+            )
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_deadlock_is_classified_by_sqlstate() -> TestResult {
+        let s = store().await?;
+        let client = s.client().await?;
+        for (code, expected) in [("40P01", true), ("40001", false), ("23505", false)] {
+            let err = client
+                .batch_execute(&format!(
+                    "DO $$ BEGIN RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '{code}'; END $$"
+                ))
+                .await
+                .err()
+                .ok_or("raise must fail")?;
+            assert_eq!(is_deadlock_error(&err), expected, "{code}");
+            assert_eq!(
+                deadlock_backoff(&TxError::from(err), 0).is_some(),
+                expected,
+                "{code}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_event_tx_retries_after_deadlock_and_never_on_other_errors() -> TestResult {
+        let s = store().await?;
+        let did = uniq("dlk");
+        s.insert_event_and_update_status_tx(&child_event(&did), |_, _| {
+            Ok(status_effects(&did, CHILD_PATH, REVIEW_OPEN))
+        })
+        .await?;
+
+        // The rival holds the child row, then waits on the account lock the event already holds.
+        // The event began waiting first, so its deadlock timer fires first and it is the victim.
+        let mut rival = s.client().await?;
+        let rival_tx = rival.transaction().await?;
+        rival_tx
+            .execute(
+                r#"SELECT id FROM public.moderation_subject_status WHERE did = $1 AND "recordPath" = $2 FOR UPDATE"#,
+                &[&did, &CHILD_PATH],
+            )
+            .await?;
+        let rival_pid: i32 = rival_tx
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await?
+            .get(0);
+
+        let mut calls = 0;
+        let ack = event(&did, ACK, "2026-12-18T02:00:00.000Z");
+        let event_tx = s.insert_event_and_update_status_tx(&ack, |_, _| {
+            calls += 1;
+            Ok(EventSideEffects {
+                acknowledge_account_subjects: true,
+                ..status_effects(&did, "", REVIEW_CLOSED)
+            })
+        });
+        let close_cycle = async {
+            let blocked = || async {
+                let client = s.client().await?;
+                let n: i64 = client
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                        &[&rival_pid],
+                    )
+                    .await?
+                    .get(0);
+                Ok::<_, Box<dyn std::error::Error>>(n > 0)
+            };
+            while !blocked().await? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            rival_tx
+                .execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('ozone_status'), hashtext($1))",
+                    &[&format!("{did}::")],
+                )
+                .await?;
+            rival_tx.commit().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let (commit, closed) = tokio::join!(event_tx, close_cycle);
+        closed?;
+        let commit = commit?;
+        assert_eq!(calls, 2, "the deadlocked attempt must be retried once");
+
+        let (events, _) = s
+            .query_events(&QueryEventsFilter {
+                subject: Some(did.clone()),
+                types: vec![ACK.to_owned()],
+                limit: 10,
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(
+            events.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![commit.event.id],
+            "the rolled-back attempt must leave no event"
+        );
+        let child = s
+            .get_subject_status(&did, CHILD_PATH, "")
+            .await?
+            .ok_or("child status")?;
+        assert_eq!(child.review_state, REVIEW_CLOSED);
+
+        let mut calls = 0;
+        let failed = s
+            .insert_event_and_update_status_tx(&ack, |_, _| {
+                calls += 1;
+                Err(ModError::Internal("deadlock detected".to_owned()))
+            })
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(calls, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_concurrent_account_and_record_events_survive_deadlocks() -> TestResult {
+        let s = store_with_options(Some("-c deadlock_timeout=50ms")).await?;
+        for round in 0..8 {
+            let did = uniq("dls");
+            s.insert_event_and_update_status_tx(&child_event(&did), |_, _| {
+                Ok(status_effects(&did, CHILD_PATH, REVIEW_OPEN))
+            })
+            .await?;
+            let account_event = NewModEvent {
+                strike_count: Some(1),
+                ..event(&did, ACK, "2026-12-18T02:00:00.000Z")
+            };
+            let record_event = NewModEvent {
+                strike_count: Some(1),
+                ..child_event(&did)
+            };
+            let record_uri = format!("at://{did}/{CHILD_PATH}");
+            let (account, record) = tokio::join!(
+                s.insert_event_and_update_status_tx(&account_event, |_, _| {
+                    Ok(EventSideEffects {
+                        labels: vec![op(&did, "spam", false)],
+                        acknowledge_account_subjects: true,
+                        ..status_effects(&did, "", REVIEW_CLOSED)
+                    })
+                }),
+                s.insert_event_and_update_status_tx(&record_event, |_, _| {
+                    Ok(EventSideEffects {
+                        labels: vec![op(&record_uri, "spam", false)],
+                        ..status_effects(&did, CHILD_PATH, REVIEW_OPEN)
+                    })
+                }),
+            );
+            assert!(account.is_ok(), "round {round}: {account:?}");
+            assert!(record.is_ok(), "round {round}: {record:?}");
+        }
         Ok(())
     }
 }
