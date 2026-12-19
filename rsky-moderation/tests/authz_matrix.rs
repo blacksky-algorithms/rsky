@@ -1,0 +1,650 @@
+#![cfg(feature = "http")]
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use chrono::{TimeZone, Utc};
+use rsky_common::sign::{public_key_from_secret, secret_key_from_hex};
+use rsky_crypto::constants::SECP256K1_JWT_ALG;
+use rsky_crypto::did::format_did_key;
+use rsky_moderation::authz::deny_all::DenyAllAuthorizer;
+use rsky_moderation::authz::ModerationAuthorizer;
+use rsky_moderation::clock::FakeClock;
+use rsky_moderation::config::{
+    DaemonConfig, PeerModPolicy, ServiceTokens, TenantConfig, TenantView,
+};
+use rsky_moderation::host::OzoneHost;
+use rsky_moderation::http::auth_extract::{
+    HEADER_MODERATOR_DID, HEADER_MOD_SERVICE_TOKEN, HEADER_PEER_MOD_DID,
+};
+use rsky_moderation::http::{build_router, AppState};
+use rsky_moderation::store::ModerationStorage;
+use rsky_moderation_core::{
+    ActionKind, AuthzDecision, Did, GrantSpec, ModError, ModSubject, ReadDecision, SpaceReadFilter,
+    VerifiedCaller,
+};
+use rsky_oauth::service_jwt::{
+    create_service_jwt, ServiceJwtError, ServiceJwtPayload, SigningKeyResolver,
+};
+use serde_json::json;
+use std::sync::Arc;
+use tower::ServiceExt;
+
+const LABELER_DID: &str = "did:plc:synthlabeler000000000001";
+const REPORTER_DID: &str = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
+const MOD_DID: &str = "did:plc:moduser11111111111111111";
+const MOD_APP_TOKEN: &str = "moderator-app-test-secret-token";
+const PEER_TOKEN: &str = "peer-moderator-test-secret-token";
+const ADMIN_PASS: &str = "legacy-admin-secret-pass";
+const TEST_SK_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+struct StaticKeyResolver {
+    did_key: String,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl StaticKeyResolver {
+    fn new(did_key: String) -> Self {
+        Self {
+            did_key,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl SigningKeyResolver for StaticKeyResolver {
+    async fn resolve_signing_key(
+        &self,
+        _iss: &str,
+        _force_refresh: bool,
+    ) -> Result<String, ServiceJwtError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.did_key.clone())
+    }
+}
+
+struct AllowEverythingAuthorizer;
+
+#[async_trait]
+impl ModerationAuthorizer for AllowEverythingAuthorizer {
+    async fn authorize_command(
+        &self,
+        _caller: &VerifiedCaller,
+        _tenant: &TenantView,
+        _action: ActionKind,
+        _subject: Option<&ModSubject>,
+        _event_type: Option<&str>,
+    ) -> Result<AuthzDecision, ModError> {
+        Ok(AuthzDecision::Allow(GrantSpec::default()))
+    }
+
+    async fn read_scope(
+        &self,
+        _caller: &VerifiedCaller,
+        _tenant: &TenantView,
+        _action: ActionKind,
+    ) -> Result<ReadDecision, ModError> {
+        Ok(ReadDecision {
+            can_read_public: true,
+            space_access: SpaceReadFilter::Allow {
+                allowed_authority_types: vec![(
+                    Did::parse(LABELER_DID)?,
+                    "app.bsky.feed.post".to_owned(),
+                )],
+                allowed_space_uris: vec![
+                    "at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1".to_owned(),
+                ],
+            },
+        })
+    }
+}
+
+fn test_tenant() -> TenantConfig {
+    TenantConfig {
+        labeler_did: Did::parse(LABELER_DID).expect("valid did"),
+        public_url: "https://mod.example.test".to_owned(),
+        appview_url: None,
+        appview_did: None,
+        pds_url: None,
+        pds_did: None,
+        signing_key_hex: Some(TEST_SK_HEX.to_owned()),
+        service_tokens: ServiceTokens {
+            moderator_app_token: Some(MOD_APP_TOKEN.to_owned()),
+            peer_moderator_token: Some(PEER_TOKEN.to_owned()),
+            legacy_basic_admin_password: Some(ADMIN_PASS.to_owned()),
+        },
+        peer_mod_policy: PeerModPolicy::default(),
+        daemons: DaemonConfig::default(),
+    }
+}
+
+fn test_did_key() -> String {
+    let sk = secret_key_from_hex(TEST_SK_HEX).expect("sk");
+    let pk = public_key_from_secret(&sk);
+    format_did_key(
+        SECP256K1_JWT_ALG.to_owned(),
+        pk.serialize_uncompressed().to_vec(),
+    )
+    .expect("did:key")
+}
+
+fn make_jwt(iss: &str, aud: &str, lxm: &str) -> String {
+    let sk = secret_key_from_hex(TEST_SK_HEX).expect("sk");
+    let payload = ServiceJwtPayload {
+        iss: iss.to_owned(),
+        aud: aud.to_owned(),
+        exp: 1_800_000_600,
+        iat: Some(1_800_000_000),
+        lxm: Some(lxm.to_owned()),
+        jti: Some("test-jti".to_owned()),
+    };
+    create_service_jwt(&payload, SECP256K1_JWT_ALG, |msg| {
+        rsky_common::sign::sign_sha256_bytes(msg, &sk)
+            .map(|sig| sig.to_vec())
+            .map_err(|_| ServiceJwtError::BadJwtSignature)
+    })
+    .expect("jwt")
+}
+
+fn test_clock() -> Arc<FakeClock> {
+    Arc::new(FakeClock::new(
+        Utc.timestamp_opt(1_800_000_050, 0).single().expect("ts"),
+    ))
+}
+
+#[tokio::test]
+async fn deny_all_ablation_blocks_all_protected_routes_with_403_and_invocation_count() {
+    let deny = Arc::new(DenyAllAuthorizer::new());
+    let host = Arc::new(OzoneHost::new(
+        test_tenant(),
+        deny.clone(),
+        test_clock(),
+        ModerationStorage::InMemoryStub,
+    ));
+    let app = build_router(AppState {
+        host,
+        key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
+        sequencer: None,
+    })
+    .expect("router");
+
+    // 1. ServiceAuth createReport
+    let jwt = make_jwt(
+        REPORTER_DID,
+        LABELER_DID,
+        "com.atproto.moderation.createReport",
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri("/xrpc/com.atproto.moderation.createReport")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {jwt}"))
+        .body(Body::from(
+            json!({
+                "reasonType": "com.atproto.moderation.defs#reasonSpam",
+                "subject": {
+                    "$type": "com.atproto.admin.defs#repoRef",
+                    "did": REPORTER_DID
+                }
+            })
+            .to_string(),
+        ))
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(deny.call_count() >= 1);
+
+    // 2. DelegatedService ModeratorApp emitEvent
+    let before = deny.call_count();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/xrpc/tools.ozone.moderation.emitEvent")
+        .header("content-type", "application/json")
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
+        .header(HEADER_MODERATOR_DID, MOD_DID)
+        .body(Body::from(
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventAcknowledge" },
+                "subject": {
+                    "$type": "com.atproto.admin.defs#repoRef",
+                    "did": REPORTER_DID
+                },
+                "createdBy": MOD_DID
+            })
+            .to_string(),
+        ))
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(deny.call_count() > before);
+
+    // 3. DelegatedService ModeratorApp queryStatuses
+    let before = deny.call_count();
+    let req = Request::builder()
+        .method("GET")
+        .uri("/xrpc/tools.ozone.moderation.queryStatuses")
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
+        .header(HEADER_MODERATOR_DID, MOD_DID)
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(deny.call_count() > before);
+
+    // 4. safelink.queryEvents (authenticated ModCommand!)
+    let before = deny.call_count();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/xrpc/tools.ozone.safelink.queryEvents")
+        .header("content-type", "application/json")
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
+        .header(HEADER_MODERATOR_DID, MOD_DID)
+        .body(Body::from("{}"))
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(deny.call_count() > before);
+}
+
+#[tokio::test]
+async fn legacy_basic_admin_is_hard_blocked_from_spaces_even_under_allow_all() {
+    let host = Arc::new(OzoneHost::new(
+        test_tenant(),
+        Arc::new(AllowEverythingAuthorizer),
+        test_clock(),
+        ModerationStorage::InMemoryStub,
+    ));
+
+    // ReadScope forces SpaceReadFilter::None for LegacyBasicAdmin
+    let scope = host
+        .authorize_read(&VerifiedCaller::LegacyBasicAdmin, ActionKind::QueryStatuses)
+        .await
+        .expect("public read allowed");
+    assert!(scope.can_read_public());
+    assert_eq!(*scope.space_access(), SpaceReadFilter::None);
+
+    let app = build_router(AppState {
+        host,
+        key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
+        sequencer: None,
+    })
+    .expect("router");
+
+    let basic = STANDARD.encode(format!("admin:{ADMIN_PASS}"));
+
+    // Space emitEvent via LegacyBasicAdmin -> 403
+    let req = Request::builder()
+        .method("POST")
+        .uri("/xrpc/tools.ozone.moderation.emitEvent")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Basic {basic}"))
+        .body(Body::from(
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventAcknowledge" },
+                "subject": {
+                    "$type": "com.atproto.repo.strongRef",
+                    "uri": "at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c",
+                    "cid": "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+                },
+                "createdBy": MOD_DID
+            })
+            .to_string(),
+        ))
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Space getEvent (negative id) via LegacyBasicAdmin -> 403
+    let req = Request::builder()
+        .method("GET")
+        .uri("/xrpc/tools.ozone.moderation.getEvent?id=-1")
+        .header("authorization", format!("Basic {basic}"))
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn edge_authn_rejects_bad_aud_bearer_service_token_and_missing_did_headers() {
+    let host = Arc::new(OzoneHost::new(
+        test_tenant(),
+        Arc::new(AllowEverythingAuthorizer),
+        test_clock(),
+        ModerationStorage::InMemoryStub,
+    ));
+    let app = build_router(AppState {
+        host,
+        key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
+        sequencer: None,
+    })
+    .expect("router");
+
+    // 1. Wrong jwt.aud -> 401
+    let bad_aud_jwt = make_jwt(
+        REPORTER_DID,
+        "did:plc:wronglabeler1111111111111",
+        "com.atproto.moderation.createReport",
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri("/xrpc/com.atproto.moderation.createReport")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {bad_aud_jwt}"))
+        .body(Body::from("{}"))
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. X-Mod-Service-Token sent inside Authorization: Bearer -> 401
+    let req = Request::builder()
+        .method("GET")
+        .uri("/xrpc/tools.ozone.moderation.queryStatuses")
+        .header("authorization", format!("Bearer {MOD_APP_TOKEN}"))
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Missing X-Moderator-Did with ModeratorApp token -> 401
+    let req = Request::builder()
+        .method("GET")
+        .uri("/xrpc/tools.ozone.moderation.queryStatuses")
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Malformed X-Peer-Mod-Did with AppViewPeerMod token -> 401
+    let req = Request::builder()
+        .method("GET")
+        .uri("/xrpc/tools.ozone.moderation.queryStatuses")
+        .header(HEADER_MOD_SERVICE_TOKEN, PEER_TOKEN)
+        .header(HEADER_PEER_MOD_DID, "not-a-did")
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn get_records_space_ban_empty_secrets_debug_redaction_and_aud_precheck() {
+    let resolver = Arc::new(StaticKeyResolver::new(test_did_key()));
+    let host = Arc::new(OzoneHost::new(
+        test_tenant(),
+        Arc::new(AllowEverythingAuthorizer),
+        test_clock(),
+        ModerationStorage::InMemoryStub,
+    ));
+    let app = build_router(AppState {
+        host,
+        key_resolver: resolver.clone(),
+        sequencer: None,
+    })
+    .expect("router");
+
+    // P0-1: LegacyBasicAdmin calling getRecords with a space URI MUST get 403
+    let basic = STANDARD.encode(format!("admin:{ADMIN_PASS}"));
+    let req = Request::builder()
+        .method("GET")
+        .uri("/xrpc/tools.ozone.moderation.getRecords?uris=at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c")
+        .header("authorization", format!("Basic {basic}"))
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // P1-1: AtUri::parse rejects at:space/... URIs
+    assert!(rsky_moderation_core::AtUri::parse(
+        "at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c"
+    )
+    .is_err());
+
+    // P1-3a: Basic auth with non-'admin' username rejected with 401
+    let bad_user_basic = STANDARD.encode(format!("notadmin:{ADMIN_PASS}"));
+    let req = Request::builder()
+        .method("GET")
+        .uri("/xrpc/tools.ozone.server.getConfig")
+        .header("authorization", format!("Basic {bad_user_basic}"))
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // P1-6: Wrong jwt.aud rejects with 401 BEFORE calling SigningKeyResolver
+    let bad_aud_jwt = make_jwt(
+        REPORTER_DID,
+        "did:plc:wronglabeler1111111111111",
+        "com.atproto.moderation.createReport",
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri("/xrpc/com.atproto.moderation.createReport")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {bad_aud_jwt}"))
+        .body(Body::from("{}"))
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        resolver.call_count(),
+        0,
+        "wrong jwt.aud must fail before DID/key resolution"
+    );
+
+    // P1-3b: Empty configured secrets MUST NOT authenticate empty headers
+    let mut empty_tenant = test_tenant();
+    empty_tenant.service_tokens = ServiceTokens {
+        moderator_app_token: Some(String::new()),
+        peer_moderator_token: Some(String::new()),
+        legacy_basic_admin_password: Some(String::new()),
+    };
+    let empty_host = Arc::new(OzoneHost::new(
+        empty_tenant,
+        Arc::new(AllowEverythingAuthorizer),
+        test_clock(),
+        ModerationStorage::InMemoryStub,
+    ));
+    let empty_app = build_router(AppState {
+        host: empty_host,
+        key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
+        sequencer: None,
+    })
+    .expect("router");
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/xrpc/tools.ozone.server.getConfig")
+        .header(HEADER_MOD_SERVICE_TOKEN, "")
+        .header(HEADER_MODERATOR_DID, MOD_DID)
+        .body(Body::empty())
+        .expect("req");
+    let resp = empty_app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let empty_basic = STANDARD.encode("admin:");
+    let req = Request::builder()
+        .method("GET")
+        .uri("/xrpc/tools.ozone.server.getConfig")
+        .header("authorization", format!("Basic {empty_basic}"))
+        .body(Body::empty())
+        .expect("req");
+    let resp = empty_app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // P1-4: Debug output redacts all secrets
+    let dbg_tenant = format!("{:?}", test_tenant());
+    assert!(!dbg_tenant.contains(MOD_APP_TOKEN));
+    assert!(!dbg_tenant.contains(PEER_TOKEN));
+    assert!(!dbg_tenant.contains(ADMIN_PASS));
+    assert!(!dbg_tenant.contains(TEST_SK_HEX));
+}
+
+struct DenySecondSubjectAuthorizer {
+    denied_uri: String,
+    seen: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl ModerationAuthorizer for DenySecondSubjectAuthorizer {
+    async fn authorize_command(
+        &self,
+        _caller: &VerifiedCaller,
+        _tenant: &TenantView,
+        _action: ActionKind,
+        subject: Option<&ModSubject>,
+        _event_type: Option<&str>,
+    ) -> Result<AuthzDecision, ModError> {
+        self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(ModSubject::PublicRecord { uri, .. }) = subject {
+            if uri.as_str() == self.denied_uri {
+                return Ok(AuthzDecision::Deny(
+                    rsky_moderation_core::DenyReason::PolicyDenied("denied second".to_owned()),
+                ));
+            }
+        }
+        Ok(AuthzDecision::Allow(GrantSpec::default()))
+    }
+
+    async fn read_scope(
+        &self,
+        _caller: &VerifiedCaller,
+        _tenant: &TenantView,
+        _action: ActionKind,
+    ) -> Result<ReadDecision, ModError> {
+        Ok(ReadDecision {
+            can_read_public: true,
+            space_access: SpaceReadFilter::None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn batch_get_records_authorizes_every_subject() {
+    let allowed_uri = "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2a";
+    let denied_uri = "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2b";
+    let authz = Arc::new(DenySecondSubjectAuthorizer {
+        denied_uri: denied_uri.to_owned(),
+        seen: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let host = Arc::new(OzoneHost::new(
+        test_tenant(),
+        authz.clone(),
+        test_clock(),
+        ModerationStorage::InMemoryStub,
+    ));
+    let app = build_router(AppState {
+        host,
+        key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
+        sequencer: None,
+    })
+    .expect("router");
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/xrpc/tools.ozone.moderation.getRecords?uris={allowed_uri}&uris={denied_uri}"
+        ))
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
+        .header(HEADER_MODERATOR_DID, MOD_DID)
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        authz.seen.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "authorizer must be invoked for every subject in getRecords"
+    );
+}
+
+struct DenyCrossActorInboxAuthorizer {
+    saw_inbox_read_other: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl ModerationAuthorizer for DenyCrossActorInboxAuthorizer {
+    async fn authorize_command(
+        &self,
+        caller: &VerifiedCaller,
+        _tenant: &TenantView,
+        action: ActionKind,
+        _subject: Option<&ModSubject>,
+        _event_type: Option<&str>,
+    ) -> Result<AuthzDecision, ModError> {
+        if action == ActionKind::InboxReadOther {
+            self.saw_inbox_read_other
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return Ok(AuthzDecision::Deny(
+                rsky_moderation_core::DenyReason::PolicyDenied(
+                    "cross-actor inbox denied".to_owned(),
+                ),
+            ));
+        }
+        let actor_did = match caller {
+            VerifiedCaller::DelegatedService { acting_did, .. } => Some(acting_did.clone()),
+            VerifiedCaller::ServiceAuth { did, .. } => Some(did.clone()),
+            _ => None,
+        };
+        Ok(AuthzDecision::Allow(GrantSpec {
+            actor_did,
+            allowed_label_vals: None,
+        }))
+    }
+
+    async fn read_scope(
+        &self,
+        _caller: &VerifiedCaller,
+        _tenant: &TenantView,
+        _action: ActionKind,
+    ) -> Result<ReadDecision, ModError> {
+        Ok(ReadDecision {
+            can_read_public: true,
+            space_access: SpaceReadFilter::None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn cross_actor_inbox_read_gated_by_authorizer() {
+    let authz = Arc::new(DenyCrossActorInboxAuthorizer {
+        saw_inbox_read_other: std::sync::atomic::AtomicBool::new(false),
+    });
+    let host = Arc::new(OzoneHost::new(
+        test_tenant(),
+        authz.clone(),
+        test_clock(),
+        ModerationStorage::InMemoryStub,
+    ));
+    let app = build_router(AppState {
+        host,
+        key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
+        sequencer: None,
+    })
+    .expect("router");
+    let other_did = "did:plc:otheruser1111111111111111";
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/xrpc/tools.ozone.inbox.getUnreadCount?did={other_did}"
+        ))
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
+        .header(HEADER_MODERATOR_DID, MOD_DID)
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(
+        authz
+            .saw_inbox_read_other
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "cross-actor inbox read must invoke ModerationAuthorizer with ActionKind::InboxReadOther"
+    );
+}

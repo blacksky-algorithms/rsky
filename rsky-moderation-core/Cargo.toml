@@ -1,0 +1,21 @@
+[package]
+name = "rsky-moderation-core"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Pure domain core for AT Protocol / Ozone and permissioned-space moderation"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["serde"] }
+rsky-syntax = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = "2.0"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+await_holding_lock = "deny"

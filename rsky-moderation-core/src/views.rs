@@ -1,0 +1,490 @@
+use serde::Serialize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "$type")]
+pub enum ModSubjectView {
+    #[serde(rename = "com.atproto.admin.defs#repoRef")]
+    RepoRef { did: String },
+    #[serde(rename = "com.atproto.repo.strongRef")]
+    StrongRef {
+        uri: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cid: Option<String>,
+    },
+    #[serde(rename = "chat.bsky.convo.defs#messageRef", rename_all = "camelCase")]
+    MessageRef {
+        did: String,
+        convo_id: String,
+        message_id: String,
+    },
+    #[serde(rename = "chat.bsky.convo.defs#convoRef", rename_all = "camelCase")]
+    ConvoRef { did: String, convo_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "$type")]
+pub enum ModEventDetail {
+    #[serde(
+        rename = "tools.ozone.moderation.defs#modEventTakedown",
+        rename_all = "camelCase"
+    )]
+    Takedown {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        duration_in_hours: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        acknowledge_account_subjects: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        policies: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target_services: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        severity_level: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        strike_count: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        strike_expires_at: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        create_label_vals: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        negate_label_vals: Option<Vec<String>>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#modEventReverseTakedown",
+        rename_all = "camelCase"
+    )]
+    ReverseTakedown {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        policies: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        severity_level: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        strike_count: Option<i32>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#modEventAcknowledge",
+        rename_all = "camelCase"
+    )]
+    Acknowledge {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        acknowledge_account_subjects: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        create_label_vals: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        negate_label_vals: Option<Vec<String>>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#modEventEscalate",
+        rename_all = "camelCase"
+    )]
+    Escalate {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        create_label_vals: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        negate_label_vals: Option<Vec<String>>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#modEventComment",
+        rename_all = "camelCase"
+    )]
+    Comment {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sticky: Option<bool>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#modEventLabel",
+        rename_all = "camelCase"
+    )]
+    Label {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        duration_in_hours: Option<i32>,
+        create_label_vals: Vec<String>,
+        negate_label_vals: Vec<String>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#modEventReport",
+        rename_all = "camelCase"
+    )]
+    Report {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        is_reporter_muted: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        report_type: Option<String>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#modEventMute",
+        rename_all = "camelCase"
+    )]
+    Mute {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        duration_in_hours: Option<i32>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#modEventUnmute",
+        rename_all = "camelCase"
+    )]
+    Unmute {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#modEventMuteReporter",
+        rename_all = "camelCase"
+    )]
+    MuteReporter {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        duration_in_hours: Option<i32>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#modEventUnmuteReporter",
+        rename_all = "camelCase"
+    )]
+    UnmuteReporter {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#modEventEmail",
+        rename_all = "camelCase"
+    )]
+    Email {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        subject_line: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        is_delivered: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        policies: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        severity_level: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        strike_count: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        strike_expires_at: Option<String>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#modEventResolveAppeal",
+        rename_all = "camelCase"
+    )]
+    ResolveAppeal {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#modEventDivert",
+        rename_all = "camelCase"
+    )]
+    Divert {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#modEventTag",
+        rename_all = "camelCase"
+    )]
+    Tag {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#modEventPriorityScore",
+        rename_all = "camelCase"
+    )]
+    PriorityScore {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        score: i64,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#accountEvent",
+        rename_all = "camelCase"
+    )]
+    Account {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        active: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timestamp: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#identityEvent",
+        rename_all = "camelCase"
+    )]
+    Identity {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timestamp: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        handle: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pds_host: Option<String>,
+        tombstone: bool,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#recordEvent",
+        rename_all = "camelCase"
+    )]
+    Record {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        op: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cid: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timestamp: Option<String>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#ageAssuranceEvent",
+        rename_all = "camelCase"
+    )]
+    AgeAssurance {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        access: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        created_at: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attempt_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        init_ip: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        init_ua: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        complete_ip: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        complete_ua: Option<String>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#ageAssuranceOverrideEvent",
+        rename_all = "camelCase"
+    )]
+    AgeAssuranceOverride {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        access: Option<String>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#ageAssurancePurgeEvent",
+        rename_all = "camelCase"
+    )]
+    AgeAssurancePurge {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#revokeAccountCredentialsEvent",
+        rename_all = "camelCase"
+    )]
+    RevokeAccountCredentials {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#scheduleTakedownEvent",
+        rename_all = "camelCase"
+    )]
+    ScheduleTakedown {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        execute_at: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        execute_after: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        execute_until: Option<String>,
+    },
+    #[serde(
+        rename = "tools.ozone.moderation.defs#cancelScheduledTakedownEvent",
+        rename_all = "camelCase"
+    )]
+    CancelScheduledTakedown {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModEventView {
+    pub id: i32,
+    pub event: ModEventDetail,
+    pub subject: ModSubjectView,
+    pub subject_blob_cids: Vec<String>,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubjectStatusView {
+    pub id: i32,
+    pub subject: ModSubjectView,
+    pub subject_blob_cids: Vec<String>,
+    pub review_state: String,
+    pub takendown: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub priority_score: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mute_until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mute_reporting_until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reviewed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reviewed_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reported_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_appealed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suspend_until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub appealed: Option<bool>,
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_assurance_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_assurance_updated_by: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn email_view_omits_is_delivered_when_none_and_serializes_when_some() {
+        let none_ev = ModEventDetail::Email {
+            comment: None,
+            subject_line: Some("Notice".to_owned()),
+            content: Some("Body".to_owned()),
+            is_delivered: None,
+            policies: None,
+            severity_level: None,
+            strike_count: None,
+            strike_expires_at: None,
+        };
+        let v_none = serde_json::to_value(&none_ev).expect("serialize");
+        assert!(v_none.get("isDelivered").is_none());
+
+        let false_ev = ModEventDetail::Email {
+            comment: None,
+            subject_line: Some("Notice".to_owned()),
+            content: Some("Body".to_owned()),
+            is_delivered: Some(false),
+            policies: None,
+            severity_level: Some("sev-1".to_owned()),
+            strike_count: Some(2),
+            strike_expires_at: Some("2027-01-01T00:00:00.000Z".to_owned()),
+        };
+        let v_false = serde_json::to_value(&false_ev).expect("serialize");
+        assert_eq!(v_false["isDelivered"], json!(false));
+        assert_eq!(v_false["strikeCount"], json!(2));
+        assert_eq!(v_false["severityLevel"], json!("sev-1"));
+        assert_eq!(
+            v_false["strikeExpiresAt"],
+            json!("2027-01-01T00:00:00.000Z")
+        );
+    }
+
+    #[test]
+    fn status_view_always_serializes_tags_and_blob_cids_arrays() {
+        let view = SubjectStatusView {
+            id: 1,
+            subject: ModSubjectView::RepoRef {
+                did: "did:plc:abc".to_owned(),
+            },
+            subject_blob_cids: Vec::new(),
+            review_state: "tools.ozone.moderation.defs#reviewOpen".to_owned(),
+            takendown: false,
+            created_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            priority_score: 0,
+            comment: None,
+            mute_until: None,
+            mute_reporting_until: None,
+            last_reviewed_at: None,
+            last_reviewed_by: None,
+            last_reported_at: None,
+            last_appealed_at: None,
+            suspend_until: None,
+            appealed: None,
+            tags: Vec::new(),
+            age_assurance_state: None,
+            age_assurance_updated_by: None,
+        };
+        let val = serde_json::to_value(view).expect("serialize");
+        assert_eq!(val["tags"], json!([]));
+        assert_eq!(val["subjectBlobCids"], json!([]));
+    }
+
+    #[test]
+    fn message_ref_and_takedown_ack_serialize_to_ozone_wire_shape() {
+        let view = ModEventView {
+            id: 42,
+            event: ModEventDetail::Takedown {
+                comment: Some("bye".to_owned()),
+                duration_in_hours: None,
+                acknowledge_account_subjects: Some(true),
+                policies: Some(vec!["spam".to_owned()]),
+                target_services: None,
+                severity_level: Some("high".to_owned()),
+                strike_count: Some(3),
+                strike_expires_at: None,
+                create_label_vals: None,
+                negate_label_vals: None,
+            },
+            subject: ModSubjectView::MessageRef {
+                did: "did:plc:sender".to_owned(),
+                convo_id: "convo-1".to_owned(),
+                message_id: "msg-1".to_owned(),
+            },
+            subject_blob_cids: Vec::new(),
+            created_by: "did:plc:mod".to_owned(),
+            created_at: "2026-01-01T00:00:00.000Z".to_owned(),
+        };
+        let val = serde_json::to_value(&view).expect("serialize");
+        assert_eq!(
+            val["subject"]["$type"],
+            json!("chat.bsky.convo.defs#messageRef")
+        );
+        assert_eq!(val["subject"]["convoId"], json!("convo-1"));
+        assert_eq!(val["subject"]["messageId"], json!("msg-1"));
+        assert_eq!(val["event"]["acknowledgeAccountSubjects"], json!(true));
+        assert_eq!(val["event"]["strikeCount"], json!(3));
+    }
+}

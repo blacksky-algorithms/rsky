@@ -1,0 +1,257 @@
+use rsky_moderation_core::{Did, ModError};
+use std::collections::BTreeSet;
+use std::fmt;
+
+#[derive(Clone, Default)]
+pub struct ServiceTokens {
+    pub moderator_app_token: Option<String>,
+    pub peer_moderator_token: Option<String>,
+    pub legacy_basic_admin_password: Option<String>,
+}
+
+impl fmt::Debug for ServiceTokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServiceTokens")
+            .field(
+                "moderator_app_token",
+                &self.moderator_app_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "peer_moderator_token",
+                &self.peer_moderator_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "legacy_basic_admin_password",
+                &self
+                    .legacy_basic_admin_password
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PeerModPolicy {
+    pub allowed_label_vals: BTreeSet<String>,
+    pub allowed_space_uris: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub enable_daemons: bool,
+    pub event_pusher_interval_ms: u64,
+    pub event_reverser_interval_ms: u64,
+    pub strike_expiry_interval_ms: u64,
+    pub mv_refresher_interval_ms: u64,
+    pub queue_router_interval_ms: u64,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            enable_daemons: false,
+            event_pusher_interval_ms: 5_000,
+            event_reverser_interval_ms: 15_000,
+            strike_expiry_interval_ms: 60_000,
+            mv_refresher_interval_ms: 60_000,
+            queue_router_interval_ms: 5_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TenantView {
+    pub labeler_did: Did,
+    pub peer_mod_policy: PeerModPolicy,
+}
+
+#[derive(Clone)]
+pub struct TenantConfig {
+    pub labeler_did: Did,
+    pub public_url: String,
+    pub appview_url: Option<String>,
+    pub appview_did: Option<String>,
+    pub pds_url: Option<String>,
+    pub pds_did: Option<String>,
+    pub signing_key_hex: Option<String>,
+    pub service_tokens: ServiceTokens,
+    pub peer_mod_policy: PeerModPolicy,
+    pub daemons: DaemonConfig,
+}
+
+impl TenantConfig {
+    pub fn view(&self) -> TenantView {
+        TenantView {
+            labeler_did: self.labeler_did.clone(),
+            peer_mod_policy: self.peer_mod_policy.clone(),
+        }
+    }
+
+    pub fn pds_target(&self) -> Option<crate::daemons::XrpcServiceTarget> {
+        Some(crate::daemons::XrpcServiceTarget {
+            url: self.pds_url.clone()?,
+            did: self.pds_did.clone()?,
+        })
+    }
+
+    pub fn appview_target(&self) -> Option<crate::daemons::XrpcServiceTarget> {
+        Some(crate::daemons::XrpcServiceTarget {
+            url: self.appview_url.clone()?,
+            did: self.appview_did.clone()?,
+        })
+    }
+}
+
+impl fmt::Debug for TenantConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TenantConfig")
+            .field("labeler_did", &self.labeler_did)
+            .field("public_url", &self.public_url)
+            .field("appview_url", &self.appview_url)
+            .field("appview_did", &self.appview_did)
+            .field("pds_url", &self.pds_url)
+            .field("pds_did", &self.pds_did)
+            .field(
+                "signing_key_hex",
+                &self.signing_key_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("service_tokens", &self.service_tokens)
+            .field("peer_mod_policy", &self.peer_mod_policy)
+            .field("daemons", &self.daemons)
+            .finish()
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "config.rs is the single sanctioned location to read process environment variables"
+)]
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn parse_bool_env(key: &str, default: bool) -> bool {
+    match non_empty_env(key).as_deref() {
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") => true,
+        Some("0") | Some("false") | Some("FALSE") | Some("no") => false,
+        _ => default,
+    }
+}
+
+fn parse_u64_env(key: &str, default: u64) -> u64 {
+    non_empty_env(key)
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+#[derive(Clone)]
+pub struct RuntimeConfig {
+    pub database_url: String,
+    pub db_ssl_mode: Option<String>,
+    pub db_ca_cert_path: Option<String>,
+    pub port: u16,
+    pub did_plc_url: String,
+    pub sequencer_subscriber_buffer: usize,
+    pub allow_loopback_http: bool,
+}
+
+impl fmt::Debug for RuntimeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeConfig")
+            .field("database_url", &"[REDACTED]")
+            .field("db_ssl_mode", &self.db_ssl_mode)
+            .field("db_ca_cert_path", &self.db_ca_cert_path)
+            .field("port", &self.port)
+            .field("did_plc_url", &self.did_plc_url)
+            .field(
+                "sequencer_subscriber_buffer",
+                &self.sequencer_subscriber_buffer,
+            )
+            .field("allow_loopback_http", &self.allow_loopback_http)
+            .finish()
+    }
+}
+
+impl RuntimeConfig {
+    pub fn from_env() -> Result<Self, ModError> {
+        let database_url = non_empty_env("OZONE_DB_POSTGRES_URL")
+            .or_else(|| non_empty_env("DATABASE_URL"))
+            .ok_or_else(|| {
+                ModError::InvalidRequest(
+                    "OZONE_DB_POSTGRES_URL or DATABASE_URL is required".to_owned(),
+                )
+            })?;
+        let port = non_empty_env("OZONE_PORT")
+            .map(|p| {
+                p.parse::<u16>()
+                    .map_err(|_| ModError::InvalidRequest("OZONE_PORT must be a u16".to_owned()))
+            })
+            .transpose()?
+            .unwrap_or(3000);
+        let sequencer_subscriber_buffer =
+            usize::try_from(parse_u64_env("RSKY_MOD_SEQ_SUBSCRIBER_BUFFER", 256))
+                .unwrap_or(256)
+                .max(2);
+        Ok(Self {
+            database_url,
+            db_ssl_mode: non_empty_env("OZONE_DB_SSL_MODE"),
+            db_ca_cert_path: non_empty_env("OZONE_DB_CA_CERT_PATH")
+                .or_else(|| non_empty_env("PGSSLROOTCERT")),
+            port,
+            did_plc_url: non_empty_env("OZONE_DID_PLC_URL")
+                .unwrap_or_else(|| "https://plc.directory".to_owned()),
+            sequencer_subscriber_buffer,
+            allow_loopback_http: parse_bool_env("RSKY_MOD_ALLOW_LOOPBACK_HTTP", false),
+        })
+    }
+}
+
+impl TenantConfig {
+    pub fn from_env() -> Result<Self, ModError> {
+        let did_str = non_empty_env("OZONE_SERVER_DID")
+            .ok_or_else(|| ModError::InvalidRequest("OZONE_SERVER_DID is required".to_owned()))?;
+        let labeler_did = Did::parse(did_str)?;
+        let public_url =
+            non_empty_env("OZONE_PUBLIC_URL").unwrap_or_else(|| "http://localhost:3000".to_owned());
+        let default_daemons = DaemonConfig::default();
+        Ok(Self {
+            labeler_did,
+            public_url,
+            appview_url: non_empty_env("OZONE_APPVIEW_URL"),
+            appview_did: non_empty_env("OZONE_APPVIEW_DID"),
+            pds_url: non_empty_env("OZONE_PDS_URL"),
+            pds_did: non_empty_env("OZONE_PDS_DID"),
+            signing_key_hex: non_empty_env("OZONE_SIGNING_KEY_HEX"),
+            service_tokens: ServiceTokens {
+                moderator_app_token: non_empty_env("RSKY_MOD_MODERATOR_APP_TOKEN"),
+                peer_moderator_token: non_empty_env("RSKY_MOD_PEER_MODERATOR_TOKEN"),
+                legacy_basic_admin_password: non_empty_env("OZONE_ADMIN_PASSWORD"),
+            },
+            peer_mod_policy: PeerModPolicy::default(),
+            daemons: DaemonConfig {
+                enable_daemons: parse_bool_env("RSKY_MOD_ENABLE_DAEMONS", false),
+                event_pusher_interval_ms: parse_u64_env(
+                    "RSKY_MOD_EVENT_PUSHER_INTERVAL_MS",
+                    default_daemons.event_pusher_interval_ms,
+                ),
+                event_reverser_interval_ms: parse_u64_env(
+                    "RSKY_MOD_EVENT_REVERSER_INTERVAL_MS",
+                    default_daemons.event_reverser_interval_ms,
+                ),
+                strike_expiry_interval_ms: parse_u64_env(
+                    "RSKY_MOD_STRIKE_EXPIRY_INTERVAL_MS",
+                    default_daemons.strike_expiry_interval_ms,
+                ),
+                mv_refresher_interval_ms: parse_u64_env(
+                    "RSKY_MOD_MV_REFRESHER_INTERVAL_MS",
+                    default_daemons.mv_refresher_interval_ms,
+                ),
+                queue_router_interval_ms: parse_u64_env(
+                    "RSKY_MOD_QUEUE_ROUTER_INTERVAL_MS",
+                    default_daemons.queue_router_interval_ms,
+                ),
+            },
+        })
+    }
+}
