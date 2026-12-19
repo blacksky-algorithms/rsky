@@ -138,9 +138,9 @@ fn backoff_duration(config: &OutboxWorkerConfig, attempts: i32) -> ChronoDuratio
 
 fn permanent_error_class(outcome: &Settle) -> &'static str {
     match outcome {
-        Settle::SessionInvalid => "session_invalid",
+        Settle::SessionInvalid => LabelerCallError::SessionInvalid.error_class(),
         Settle::Retry(_) => "transient_exhausted",
-        Settle::Permanent(_) => "permanent",
+        Settle::Permanent(_) => LabelerCallError::Permanent(String::new()).error_class(),
         Settle::Delivered | Settle::Revoked => "unknown",
     }
 }

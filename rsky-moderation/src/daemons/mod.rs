@@ -370,6 +370,27 @@ pub struct PushReport {
     pub deferred: usize,
 }
 
+#[cfg(any(feature = "postgres", test))]
+fn log_space_reversal_invalid_row(status_id: i64, tenant_did: &str, err: &ModError) {
+    tracing::error!(
+        status_id,
+        tenant_did = %tenant_did,
+        error_class = err.xrpc_error_name(),
+        "scheduled space reversal skipped invalid row"
+    );
+}
+
+#[cfg(any(feature = "postgres", test))]
+fn log_space_reversal_failure(status_id: i64, tenant_did: &str, action: &str, err: &ModError) {
+    tracing::error!(
+        status_id,
+        tenant_did = %tenant_did,
+        action = action,
+        error_class = err.xrpc_error_name(),
+        "scheduled space reversal failed"
+    );
+}
+
 #[cfg(feature = "postgres")]
 pub use runner::{spawn_daemons, DaemonRunner};
 
@@ -799,7 +820,7 @@ mod runner {
                 client
                     .query(
                         r#"
-SELECT subject_key, subject_type, space_uri, author_did, record_cid,
+SELECT id, subject_key, subject_type, space_uri, author_did, record_cid,
        (takendown AND suspend_until IS NOT NULL AND suspend_until COLLATE "C" <= $2) AS rev_suspend,
        (mute_until IS NOT NULL AND mute_until COLLATE "C" <= $2) AS rev_mute
 FROM rsky_mod.space_subject_status
@@ -817,6 +838,7 @@ LIMIT $3
             };
             let mut reverted = 0;
             for row in &due_rows {
+                let id: i64 = row.try_get("id").map_err(pg_err)?;
                 let subject_key: String = row.try_get("subject_key").map_err(pg_err)?;
                 let subject_type_raw: String = row.try_get("subject_type").map_err(pg_err)?;
                 let space_uri: String = row.try_get("space_uri").map_err(pg_err)?;
@@ -838,11 +860,7 @@ LIMIT $3
                 let subject = match subject_res {
                     Ok(s) => s,
                     Err(e) => {
-                        tracing::error!(
-                            subject_key = %subject_key,
-                            error = %e,
-                            "scheduled space reversal skipped invalid row"
-                        );
+                        super::log_space_reversal_invalid_row(id, &tenant_did, &e);
                         continue;
                     }
                 };
@@ -877,12 +895,9 @@ LIMIT $3
                     .await;
                     match r {
                         Ok(_) => reverted += 1,
-                        Err(e) => tracing::error!(
-                            subject_key = %subject_key,
-                            action = action,
-                            error = %e,
-                            "scheduled space reversal failed"
-                        ),
+                        Err(e) => {
+                            super::log_space_reversal_failure(id, &tenant_did, action, &e);
+                        }
                     }
                 }
             }
@@ -993,6 +1008,80 @@ mod tests {
     #[cfg(feature = "postgres")]
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+
+    #[test]
+    fn space_reversal_logs_redact_private_space_identifiers_and_raw_errors() {
+        use tracing::field::{Field, Visit};
+        use tracing::{Event, Level, Metadata, Subscriber};
+
+        #[derive(Default)]
+        struct FieldCollector(Vec<(String, String)>);
+        impl Visit for FieldCollector {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.push((field.name().to_owned(), format!("{value:?}")));
+            }
+        }
+        #[derive(Default)]
+        struct CaptureSubscriber {
+            events: Mutex<Vec<(Level, Vec<(String, String)>)>>,
+        }
+        impl Subscriber for CaptureSubscriber {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut collector = FieldCollector::default();
+                event.record(&mut collector);
+                if let Ok(mut guard) = self.events.lock() {
+                    guard.push((*event.metadata().level(), collector.0));
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let leaked_err = ModError::Internal(
+            "postgres detail: at:space/did:plc:secretspace00000000001/app.example.space/private/did:plc:secretauthor0000000001/app.bsky.feed.post/1 https://internal-pds.secret.local".to_owned(),
+        );
+        let sub = Arc::new(CaptureSubscriber::default());
+        tracing::subscriber::with_default(Arc::clone(&sub), || {
+            log_space_reversal_invalid_row(101, "did:plc:labeler000000000000001", &leaked_err);
+            log_space_reversal_failure(
+                102,
+                "did:plc:labeler000000000000001",
+                "tools.ozone.moderation.defs#modEventUnmute",
+                &leaked_err,
+            );
+        });
+        let events = sub.events.lock().expect("lock");
+        assert_eq!(events.len(), 2);
+        for (level, fields) in events.iter() {
+            assert_eq!(*level, Level::ERROR);
+            let rendered = format!("{fields:?}");
+            assert!(rendered.contains("status_id"));
+            assert!(rendered.contains("tenant_did"));
+            assert!(rendered.contains("error_class"));
+            for forbidden in [
+                "at:space/",
+                "subject_key",
+                "space_uri",
+                "author_did",
+                "secretspace",
+                "secretauthor",
+                "internal-pds.secret.local",
+            ] {
+                assert!(
+                    !rendered.contains(forbidden),
+                    "leaked `{forbidden}` in {rendered}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn push_body_matches_update_subject_status_input() {

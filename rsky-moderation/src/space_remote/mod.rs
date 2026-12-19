@@ -25,6 +25,19 @@ pub enum LabelerCallError {
     Permanent(String),
 }
 
+impl LabelerCallError {
+    pub fn error_class(&self) -> &'static str {
+        match self {
+            Self::SessionInvalid => "session_invalid",
+            Self::SpaceForbidden => "space_forbidden",
+            Self::AlreadyExists => "already_exists",
+            Self::NotFound => "not_found",
+            Self::Transient(_) => "transient",
+            Self::Permanent(_) => "permanent",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientAttestation {
@@ -313,8 +326,8 @@ impl SpaceReportGate {
             Ok(snapshot) => Ok(snapshot),
             Err(err) => {
                 tracing::warn!(
-                    error = %err,
-                    space = %space,
+                    tenant_did = %labeler_did,
+                    error_class = err.error_class(),
                     "space record hydration failed; proceeding without snapshot"
                 );
                 Ok(None)
@@ -373,5 +386,167 @@ impl SpacesRuntime {
             report_gate,
             outbox_worker,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    #[derive(Default)]
+    struct FieldCollector(Vec<(String, String)>);
+
+    impl Visit for FieldCollector {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.push((field.name().to_owned(), format!("{value:?}")));
+        }
+    }
+
+    #[derive(Default)]
+    struct CaptureSubscriber {
+        events: Mutex<Vec<(Level, Vec<(String, String)>)>>,
+    }
+
+    impl Subscriber for CaptureSubscriber {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut collector = FieldCollector::default();
+            event.record(&mut collector);
+            if let Ok(mut guard) = self.events.lock() {
+                guard.push((*event.metadata().level(), collector.0));
+            }
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    struct AlwaysAllowChecker;
+
+    #[async_trait]
+    impl ReporterAccessChecker for AlwaysAllowChecker {
+        async fn can_report(
+            &self,
+            _reporter: &Did,
+            _subject: &ModSubject,
+            _is_appeal: bool,
+        ) -> Result<bool, ModError> {
+            Ok(true)
+        }
+    }
+
+    struct FailingHydrator(String);
+
+    #[async_trait]
+    impl LabelerXrpcClient for FailingHydrator {
+        async fn get_delegation_token(
+            &self,
+            _: &Did,
+            _: &SpaceRef,
+        ) -> Result<String, LabelerCallError> {
+            Err(LabelerCallError::Transient(self.0.clone()))
+        }
+        async fn get_client_attestation(
+            &self,
+            _: &str,
+        ) -> Result<ClientAttestation, LabelerCallError> {
+            Err(LabelerCallError::Transient(self.0.clone()))
+        }
+        async fn space_create_record(
+            &self,
+            _: &Did,
+            _: SpaceCreateRecord,
+        ) -> Result<CreateRecordOutput, LabelerCallError> {
+            Err(LabelerCallError::Transient(self.0.clone()))
+        }
+        async fn space_delete_record(
+            &self,
+            _: &Did,
+            _: SpaceDeleteRecord,
+        ) -> Result<(), LabelerCallError> {
+            Err(LabelerCallError::Transient(self.0.clone()))
+        }
+        async fn space_get_record(
+            &self,
+            _: &Did,
+            _: SpaceGetRecord,
+        ) -> Result<Option<Value>, LabelerCallError> {
+            Err(LabelerCallError::Transient(self.0.clone()))
+        }
+        async fn space_get_blob(
+            &self,
+            _: &Did,
+            _: SpaceGetBlob,
+        ) -> Result<Option<SpaceBlob>, LabelerCallError> {
+            Err(LabelerCallError::Transient(self.0.clone()))
+        }
+    }
+
+    #[test]
+    fn report_gate_admit_redacts_space_uri_and_upstream_url_from_logs() -> Result<(), ModError> {
+        let labeler_did = Did::parse("did:plc:labelerredact000000001")?;
+        let reporter_did = Did::parse("did:plc:reporterredact00000001")?;
+        let author_did = "did:plc:secretauthor0000000001";
+        let space_uri = "at:space/did:plc:secretspace00000000001/app.example.space/private";
+        let subject_key = format!("{space_uri}/{author_did}/app.bsky.feed.post/3ksecret0001");
+        let subject = ModSubject::parse_record_uri(&subject_key, None)?;
+        let upstream_url =
+            "https://internal-pds.secret.local:8443/xrpc/com.atproto.space.getRecord";
+
+        let gate = SpaceReportGate::new(
+            Arc::new(AlwaysAllowChecker),
+            Some((
+                Arc::new(FailingHydrator(format!(
+                    "GET {upstream_url} failed for {subject_key} by {author_did}"
+                ))),
+                labeler_did.clone(),
+            )),
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        let sub = Arc::new(CaptureSubscriber::default());
+        let snapshot = tracing::subscriber::with_default(Arc::clone(&sub), || {
+            rt.block_on(gate.admit(
+                &reporter_did,
+                &subject,
+                "com.atproto.moderation.defs#reasonSpam",
+            ))
+        })?;
+        assert!(snapshot.is_none());
+
+        let events = sub.events.lock().expect("lock");
+        assert_eq!(events.len(), 1);
+        let (level, fields) = &events[0];
+        assert_eq!(*level, Level::WARN);
+        let rendered = format!("{fields:?}");
+        assert!(rendered.contains("tenant_did"));
+        assert!(rendered.contains("transient"));
+        for forbidden in [
+            "at:space/",
+            space_uri,
+            &subject_key,
+            author_did,
+            upstream_url,
+            "secretspace",
+            "secretauthor",
+            "internal-pds.secret.local",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "leaked forbidden token `{forbidden}` in {rendered}"
+            );
+        }
+        Ok(())
     }
 }

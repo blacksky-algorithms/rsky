@@ -26,6 +26,24 @@ pub(crate) fn space_blob_not_found() -> ModError {
     }
 }
 
+#[cfg(any(feature = "postgres", test))]
+pub(crate) fn map_space_blob_error(err: crate::space_remote::LabelerCallError) -> ModError {
+    match err {
+        crate::space_remote::LabelerCallError::NotFound => space_blob_not_found(),
+        crate::space_remote::LabelerCallError::Transient(_) => {
+            ModError::Unavailable("space blob fetch temporarily unavailable".to_owned())
+        }
+        crate::space_remote::LabelerCallError::SpaceForbidden
+        | crate::space_remote::LabelerCallError::SessionInvalid => {
+            ModError::Unavailable("space blob fetch unauthorized".to_owned())
+        }
+        crate::space_remote::LabelerCallError::AlreadyExists
+        | crate::space_remote::LabelerCallError::Permanent(_) => {
+            ModError::Internal("space blob fetch failed".to_owned())
+        }
+    }
+}
+
 pub(crate) fn space_record_not_found() -> ModError {
     ModError::NotFound {
         code: "RecordNotFound",
@@ -584,15 +602,7 @@ mod pg {
         let blob = labeler_client
             .space_get_blob(labeler_did, req)
             .await
-            .map_err(|e| match e {
-                crate::space_remote::LabelerCallError::NotFound => super::space_blob_not_found(),
-                crate::space_remote::LabelerCallError::Transient(msg) => ModError::Unavailable(msg),
-                crate::space_remote::LabelerCallError::SpaceForbidden
-                | crate::space_remote::LabelerCallError::SessionInvalid => {
-                    ModError::Unavailable("space blob fetch unauthorized".to_owned())
-                }
-                other => ModError::Internal(format!("space blob fetch failed: {other}")),
-            })?
+            .map_err(super::map_space_blob_error)?
             .ok_or_else(super::space_blob_not_found)?;
         super::validate_space_blob(blob)
     }
@@ -670,6 +680,44 @@ mod tests {
             extract_snapshot_blob_cids(&snapshot),
             ["bafkreilinked", "bafkreistring", "bafkreilegacy"]
         );
+    }
+
+    #[test]
+    fn space_blob_error_mapping_redacts_upstream_details_and_space_identifiers() {
+        use crate::space_remote::LabelerCallError;
+
+        let leaked = "https://internal-pds.secret.local/xrpc/com.atproto.space.getBlob failed for at:space/did:plc:secretspace00000000001/app.example.space/private/did:plc:secretauthor0000000001/app.bsky.feed.post/1";
+        for err in [
+            map_space_blob_error(LabelerCallError::Transient(leaked.to_owned())),
+            map_space_blob_error(LabelerCallError::Permanent(leaked.to_owned())),
+            map_space_blob_error(LabelerCallError::AlreadyExists),
+            map_space_blob_error(LabelerCallError::SpaceForbidden),
+            map_space_blob_error(LabelerCallError::SessionInvalid),
+        ] {
+            let client_msg = err.client_message();
+            let debug_msg = format!("{err:?}");
+            for rendered in [client_msg.as_str(), debug_msg.as_str()] {
+                for forbidden in [
+                    "at:space/",
+                    "secretspace",
+                    "secretauthor",
+                    "internal-pds.secret.local",
+                ] {
+                    assert!(
+                        !rendered.contains(forbidden),
+                        "leaked `{forbidden}` in `{rendered}`"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            map_space_blob_error(LabelerCallError::Transient(leaked.to_owned())).client_message(),
+            "space blob fetch temporarily unavailable"
+        );
+        assert!(matches!(
+            map_space_blob_error(LabelerCallError::Permanent(leaked.to_owned())),
+            ModError::Internal(ref m) if m == "space blob fetch failed"
+        ));
     }
 }
 

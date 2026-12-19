@@ -248,12 +248,12 @@ impl ModSubject {
             }
             crate::space_sm::SpaceSubjectType::Member => Ok(Self::SpaceMember {
                 space: SpaceRef::parse(space_uri)
-                    .map_err(|e| ModError::Internal(format!("invalid space_uri: {e}")))?,
+                    .map_err(|_| ModError::Internal("invalid stored space_uri".to_owned()))?,
                 member: Did::parse(author_did)?,
             }),
             crate::space_sm::SpaceSubjectType::Space => {
-                Ok(Self::Space(SpaceRef::parse(space_uri).map_err(|e| {
-                    ModError::Internal(format!("invalid space_uri: {e}"))
+                Ok(Self::Space(SpaceRef::parse(space_uri).map_err(|_| {
+                    ModError::Internal("invalid stored space_uri".to_owned())
                 })?))
             }
         }
