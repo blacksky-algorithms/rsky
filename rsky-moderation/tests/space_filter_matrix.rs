@@ -1386,6 +1386,37 @@ async fn matrix_fixture_merged_reads_succeed() -> Result<()> {
     let all_event_ids = fx.event_ids_ok(&[("limit", "50")]).await?;
     assert_eq!(all_event_ids, fx.all_event_ids_desc());
 
+    // Whole-space subjects render as strongRef with the space URI, never bare repoRef.
+    let expected_space_uri = fx.space_ref.to_string();
+    let (_, statuses_body) = fx
+        .get_statuses(&[("includeMuted", "true"), ("limit", "50")])
+        .await?;
+    let space_status = statuses_body["subjectStatuses"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["id"].as_i64() == Some(s.space_root)))
+        .ok_or_else(|| anyhow!("missing space_root status"))?;
+    assert_eq!(
+        space_status["subject"]["$type"],
+        "com.atproto.repo.strongRef"
+    );
+    assert_eq!(space_status["subject"]["uri"], expected_space_uri);
+    assert!(space_status["subject"].get("did").is_none());
+
+    let (_, events_body) = fx.get_events(&[("limit", "50")]).await?;
+    let space_event = events_body["events"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|r| r["id"].as_i64() == Some(fx.events.ev_s12))
+        })
+        .ok_or_else(|| anyhow!("missing ev_s12 event"))?;
+    assert_eq!(
+        space_event["subject"]["$type"],
+        "com.atproto.repo.strongRef"
+    );
+    assert_eq!(space_event["subject"]["uri"], expected_space_uri);
+    assert!(space_event["subject"].get("did").is_none());
+
     Ok(())
 }
 

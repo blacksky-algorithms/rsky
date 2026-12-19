@@ -234,7 +234,7 @@ mod pg {
     use crate::store::ModerationStorage;
     use rsky_moderation_core::command::{CreateReportCmd, CreateReportOutput, EmitEventCmd};
     use rsky_moderation_core::space_sm::{
-        attach_report_snapshot, compute_space_transition, EVT_REPORT, SUBJECT_TYPE_RECORD,
+        attach_report_snapshot, compute_space_transition, SpaceSubjectType, EVT_REPORT,
     };
     use rsky_moderation_core::views::{
         LabelView, ModSubjectView, RecordViewDetail, RepoModerationView, RepoViewStub,
@@ -413,21 +413,26 @@ mod pg {
         get_space_event_with(&**client, scope, id).await
     }
 
-    fn space_subject_view(
+    pub(super) fn space_subject_view(
         subject_type: &str,
         subject_key: &str,
         author_did: &str,
         record_cid: Option<&str>,
     ) -> ModSubjectView {
-        if subject_type == SUBJECT_TYPE_RECORD {
-            ModSubjectView::StrongRef {
+        match SpaceSubjectType::try_from_str(subject_type) {
+            Ok(SpaceSubjectType::Record) => ModSubjectView::StrongRef {
                 uri: subject_key.to_owned(),
                 cid: record_cid.filter(|c| !c.is_empty()).map(ToOwned::to_owned),
-            }
-        } else {
-            ModSubjectView::RepoRef {
+            },
+            Ok(SpaceSubjectType::Member) => ModSubjectView::RepoRef {
                 did: author_did.to_owned(),
-            }
+            },
+            // Whole-space (and any unknown) rows carry the space URI rather than bare repoRef
+            // so clients never mistake a space report for a report on the owner's public account.
+            Ok(SpaceSubjectType::Space) | Err(_) => ModSubjectView::StrongRef {
+                uri: subject_key.to_owned(),
+                cid: None,
+            },
         }
     }
 
@@ -963,5 +968,63 @@ mod pg_tests {
             })
         );
         Ok(())
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn space_subject_view_renders_whole_space_as_strong_ref_not_repo_ref() {
+        let space_uri = "at:space/did:plc:owner00000000000000000001/com.example.community/skey1";
+        let record_uri =
+            "at:space/did:plc:owner00000000000000000001/com.example.community/skey1/did:plc:author0000000000000000001/app.bsky.feed.post/1";
+        let owner_did = "did:plc:owner00000000000000000001";
+        let author_did = "did:plc:author0000000000000000001";
+
+        let space_json = serde_json::to_value(super::pg::space_subject_view(
+            rsky_moderation_core::space_sm::SUBJECT_TYPE_SPACE,
+            space_uri,
+            owner_did,
+            Some("bafyshouldomit"),
+        ))
+        .expect("serialize space view");
+        assert_eq!(
+            space_json,
+            json!({
+                "$type": "com.atproto.repo.strongRef",
+                "uri": space_uri,
+            })
+        );
+        assert!(space_json.get("did").is_none());
+        assert!(space_json.get("cid").is_none());
+
+        let record_json = serde_json::to_value(super::pg::space_subject_view(
+            rsky_moderation_core::space_sm::SUBJECT_TYPE_RECORD,
+            record_uri,
+            author_did,
+            Some("bafyreipostcid"),
+        ))
+        .expect("serialize record view");
+        assert_eq!(
+            record_json,
+            json!({
+                "$type": "com.atproto.repo.strongRef",
+                "uri": record_uri,
+                "cid": "bafyreipostcid",
+            })
+        );
+
+        let member_json = serde_json::to_value(super::pg::space_subject_view(
+            rsky_moderation_core::space_sm::SUBJECT_TYPE_MEMBER,
+            &format!("{space_uri}#{author_did}"),
+            author_did,
+            None,
+        ))
+        .expect("serialize member view");
+        assert_eq!(
+            member_json,
+            json!({
+                "$type": "com.atproto.admin.defs#repoRef",
+                "did": author_did,
+            })
+        );
     }
 }
