@@ -160,7 +160,7 @@ impl OzoneHost {
                 AuthzDecision::Deny(reason) => return Err(ModError::Forbidden(reason.message())),
             }
         } else {
-            let mut merged_grant: Option<GrantSpec> = None;
+            let mut merged_grant = GrantSpec::default();
             for subject in subjects {
                 match self
                     .authorizer
@@ -173,17 +173,13 @@ impl OzoneHost {
                     )
                     .await?
                 {
-                    AuthzDecision::Allow(g) => {
-                        if merged_grant.is_none() {
-                            merged_grant = Some(g);
-                        }
-                    }
+                    AuthzDecision::Allow(g) => merged_grant = merged_grant.intersect(g)?,
                     AuthzDecision::Deny(reason) => {
                         return Err(ModError::Forbidden(reason.message()));
                     }
                 }
             }
-            merged_grant.unwrap_or_default()
+            merged_grant
         };
 
         let authorized = mint_authorized(cmd, grant);

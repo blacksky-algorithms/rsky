@@ -742,3 +742,99 @@ async fn empty_expected_lxm_fails_closed_for_bearer_but_not_delegated_callers() 
         Ok(VerifiedCaller::DelegatedService { .. })
     ));
 }
+
+struct PerSubjectGrantAuthorizer {
+    grants: Vec<(String, GrantSpec)>,
+}
+
+#[async_trait]
+impl ModerationAuthorizer for PerSubjectGrantAuthorizer {
+    async fn authorize_command(
+        &self,
+        _caller: &VerifiedCaller,
+        _tenant: &TenantView,
+        _action: ActionKind,
+        subject: Option<&ModSubject>,
+        _event_type: Option<&str>,
+    ) -> Result<AuthzDecision, ModError> {
+        let Some(ModSubject::PublicRecord { uri, .. }) = subject else {
+            return Err(ModError::Internal("expected a public record".to_owned()));
+        };
+        self.grants
+            .iter()
+            .find(|(u, _)| u == uri.as_str())
+            .map(|(_, g)| AuthzDecision::Allow(g.clone()))
+            .ok_or_else(|| ModError::Internal("unexpected subject".to_owned()))
+    }
+
+    async fn read_scope(
+        &self,
+        _caller: &VerifiedCaller,
+        _tenant: &TenantView,
+        _action: ActionKind,
+    ) -> Result<ReadDecision, ModError> {
+        Ok(ReadDecision {
+            can_read_public: true,
+            space_access: SpaceReadFilter::None,
+        })
+    }
+}
+
+async fn get_records_with_grants(grants: Vec<GrantSpec>) -> (StatusCode, String) {
+    use http_body_util::BodyExt as _;
+
+    let grants: Vec<(String, GrantSpec)> = ["a", "b", "c"]
+        .iter()
+        .map(|s| {
+            format!("at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2{s}")
+        })
+        .zip(grants)
+        .collect();
+    let query = grants
+        .iter()
+        .map(|(uri, _)| format!("uris={uri}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let app =
+        build_router(state_with(Arc::new(PerSubjectGrantAuthorizer { grants }))).expect("router");
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/xrpc/tools.ozone.moderation.getRecords?{query}"))
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
+        .header(HEADER_MODERATOR_DID, MOD_DID)
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.oneshot(req).await.expect("resp");
+    let status = resp.status();
+    let body = resp.into_body().collect().await.expect("body").to_bytes();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn multi_subject_grants_are_folded_and_conflicting_actors_fail_closed() {
+    let grant = |did: Option<&str>, label: &str| GrantSpec {
+        actor_did: did.map(|d| Did::parse(d).expect("did")),
+        allowed_label_vals: Some(std::collections::BTreeSet::from([label.to_owned()])),
+    };
+
+    let (status, body) = get_records_with_grants(vec![
+        grant(Some(MOD_DID), "spam"),
+        grant(None, "spam"),
+        grant(Some(REPORTER_DID), "spam"),
+    ])
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        body.contains("conflicting actor grants across subjects"),
+        "{body}"
+    );
+
+    let (status, body) = get_records_with_grants(vec![
+        grant(Some(MOD_DID), "spam"),
+        grant(None, "rude"),
+        grant(Some(MOD_DID), "spam"),
+    ])
+    .await;
+    assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_ne!(status, StatusCode::UNAUTHORIZED, "{body}");
+}

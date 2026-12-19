@@ -83,6 +83,30 @@ pub struct GrantSpec {
     pub allowed_label_vals: Option<BTreeSet<String>>,
 }
 
+impl GrantSpec {
+    /// Combines grants from several subjects so the result is no broader than any one of them.
+    /// `GrantSpec::default()` is the identity element.
+    pub fn intersect(self, other: Self) -> Result<Self, crate::error::ModError> {
+        let actor_did = match (self.actor_did, other.actor_did) {
+            (None, did) | (did, None) => did,
+            (Some(a), Some(b)) if a == b => Some(a),
+            (Some(_), Some(_)) => {
+                return Err(crate::error::ModError::Forbidden(
+                    "conflicting actor grants across subjects".to_owned(),
+                ))
+            }
+        };
+        let allowed_label_vals = match (self.allowed_label_vals, other.allowed_label_vals) {
+            (None, vals) | (vals, None) => vals,
+            (Some(a), Some(b)) => Some(a.intersection(&b).cloned().collect()),
+        };
+        Ok(Self {
+            actor_did,
+            allowed_label_vals,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadDecision {
     pub can_read_public: bool,
@@ -180,6 +204,61 @@ pub fn enforce_label_allowlist(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn labels(vals: &[&str]) -> GrantSpec {
+        GrantSpec {
+            actor_did: None,
+            allowed_label_vals: Some(vals.iter().map(|v| (*v).to_owned()).collect()),
+        }
+    }
+
+    fn actor(did: &str) -> Result<GrantSpec, crate::error::ModError> {
+        Ok(GrantSpec {
+            actor_did: Some(Did::parse(did)?),
+            allowed_label_vals: None,
+        })
+    }
+
+    #[test]
+    fn grant_intersect_label_vals() -> Result<(), crate::error::ModError> {
+        let open = GrantSpec::default;
+        for (a, b, expected) in [
+            (open(), open(), open()),
+            (open(), labels(&["spam"]), labels(&["spam"])),
+            (labels(&["spam"]), open(), labels(&["spam"])),
+            (
+                labels(&["spam", "rude"]),
+                labels(&["rude", "porn"]),
+                labels(&["rude"]),
+            ),
+            (labels(&["spam"]), labels(&["porn"]), labels(&[])),
+            (labels(&[]), open(), labels(&[])),
+        ] {
+            assert_eq!(a.intersect(b)?, expected);
+        }
+
+        let disjoint = labels(&["spam"]).intersect(labels(&["porn"]))?;
+        let event = serde_json::json!({ "createLabelVals": ["spam"] });
+        assert!(matches!(
+            enforce_label_allowlist(&event, &disjoint),
+            Err(crate::error::ModError::Forbidden(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn grant_intersect_actor_did() -> Result<(), crate::error::ModError> {
+        let a = || actor("did:plc:actor1");
+        assert_eq!(a()?.intersect(GrantSpec::default())?, a()?);
+        assert_eq!(GrantSpec::default().intersect(a()?)?, a()?);
+        assert_eq!(a()?.intersect(a()?)?, a()?);
+        assert!(matches!(
+            a()?.intersect(actor("did:plc:actor2")?),
+            Err(crate::error::ModError::Forbidden(ref m))
+                if m == "conflicting actor grants across subjects"
+        ));
+        Ok(())
+    }
 
     #[test]
     fn space_read_filter_merge_rules() -> Result<(), crate::error::ModError> {
