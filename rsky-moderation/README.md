@@ -4,7 +4,7 @@ An AT Protocol / Ozone 0.10.9 compatible moderation engine and permissioned-spac
 
 `rsky-moderation` can be embedded as a library (with pluggable external authorizers) or run as a standalone HTTP/WebSocket server (`rsky-ozone`, built with `--features cli`) backed by an Ozone 0.10.9 PostgreSQL schema plus the `rsky_mod` schema for permissioned spaces.
 
-> **Compatibility scope:** `rsky-moderation` implements the core moderation, labeling, team, safelink, communication template, verification, inbox-notification, and read-only set/setting endpoints compatible with Ozone `0.10.9`. It does **not** implement the full `tools.ozone.*` surface; see the route matrix and unimplemented route families below.
+> **Compatibility scope:** `rsky-moderation` implements the core moderation, labeling, team, safelink, communication template, verification, inbox-notification, `tools.ozone.setting.listOptions`, and `tools.ozone.set.querySets` endpoints compatible with Ozone `0.10.9`. It does **not** implement the full `tools.ozone.*` surface; see the route matrix and unimplemented route families below.
 
 ## Features
 
@@ -35,8 +35,8 @@ An AT Protocol / Ozone 0.10.9 compatible moderation engine and permissioned-spac
 | `tools.ozone.moderation` | `GET /xrpc/tools.ozone.moderation.getEvent` | `ModCommand` | |
 | `tools.ozone.moderation` | `GET /xrpc/tools.ozone.moderation.getRepo` | `ModCommand` | Stub hydration (see below) |
 | `tools.ozone.moderation` | `GET /xrpc/tools.ozone.moderation.getRepos` | `ModCommand` | Stub hydration (see below) |
-| `tools.ozone.moderation` | `GET /xrpc/tools.ozone.moderation.getRecord` | `ModCommand` | Stub hydration (see below) |
-| `tools.ozone.moderation` | `GET /xrpc/tools.ozone.moderation.getRecords` | `ModCommand` | Stub hydration (see below) |
+| `tools.ozone.moderation` | `GET /xrpc/tools.ozone.moderation.getRecord` | `ModCommand` | Public stub / space snapshot hydration (see below) |
+| `tools.ozone.moderation` | `GET /xrpc/tools.ozone.moderation.getRecords` | `ModCommand` | Public stub / space snapshot hydration (see below) |
 | `tools.ozone.moderation` | `GET /xrpc/tools.ozone.moderation.searchRepos` | `ModCommand` | |
 | `tools.ozone.server` | `GET /xrpc/tools.ozone.server.getConfig` | `ModCommand` | |
 | `tools.ozone.team` | `GET /xrpc/tools.ozone.team.listMembers` | `ModCommand` | |
@@ -72,16 +72,20 @@ The following Ozone `0.10.9` routes are not implemented in `rsky-moderation`:
 - **`tools.ozone.report.*` (14):** `queryReports`, `getReport`, `getLatestReport`, `closeReports`, `assignModerator`, `unassignModerator`, `getAssignments`, `reassignQueue`, `createActivity`, `listActivities`, `queryActivities`, `getHistoricalStats`, `getLiveStats`, `refreshStats`.
 - **`tools.ozone.queue.*` (8):** `listQueues`, `createQueue`, `updateQueue`, `deleteQueue`, `assignModerator`, `unassignModerator`, `getAssignments`, `routeReports`.
 - **`tools.ozone.inbox.*` (remaining 8):** `getReport`, `listReports`, `getAccountStatus`, `getActionedSubject`, `listActionedSubjects`, `appealActionedSubject`, `getNotificationPreferences`, `putNotificationPreferences`.
-- **`tools.ozone.set.*` writes (5):** `upsertSet`, `deleteSet`, `getValues`, `addValues`, `deleteValues`.
+- **`tools.ozone.set.*` (remaining 5):** 4 writes (`upsertSet`, `deleteSet`, `addValues`, `deleteValues`) and 1 `GET` read (`getValues`).
 - **`tools.ozone.setting.*` writes (2):** `upsertOption`, `removeOptions`.
 - **`tools.ozone.safelink.syncSource` (1).**
 - **`chat.bsky.moderation.*` (5):** `getConvo`, `getConvos`, `getConvoMembers`, `getMessageContext`, `getActorMetadata`.
-- **Misc (3):** `tools.ozone.server.getCapabilities`, `com.atproto.temp.fetchLabels`, `/.well-known/did.json`.
-- **Proxied AppView / upstream reads (~19):** `app.bsky.actor.getProfile`, `app.bsky.actor.searchActorsTypeahead`, `app.bsky.feed.getPostThread`, `app.bsky.feed.getLikes`, `app.bsky.feed.getRepostedBy`, `app.bsky.feed.searchPosts`, `app.bsky.feed.getFeedGenerator`, `app.bsky.graph.*` (7 routes), `com.atproto.admin.searchAccounts`, `com.atproto.temp.revokeAccountCredentials`, `tools.ozone.hosting.getAccountHistory`, `tools.ozone.signature.*` (3 routes).
+- **Misc (5):** `tools.ozone.server.getCapabilities`, `com.atproto.temp.fetchLabels`, `GET /.well-known/did.json`, `GET /.well-known/ozone-metadata.json`, `GET /robots.txt`.
+- **Proxied AppView / upstream routes (20):** `app.bsky.actor.getProfile`, `app.bsky.actor.searchActorsTypeahead`, `app.bsky.feed.getPostThread`, `app.bsky.feed.getLikes`, `app.bsky.feed.getRepostedBy`, `app.bsky.feed.searchPosts`, `app.bsky.feed.getFeedGenerator`, `app.bsky.graph.*` (7 routes), `com.atproto.admin.searchAccounts`, `com.atproto.temp.revokeAccountCredentials` (mutating `POST` procedure, not a read), `tools.ozone.hosting.getAccountHistory`, `tools.ozone.signature.*` (3 routes).
 
 ## Known Behavioral Differences & Residuals
 
-- **Stub public hydration in `getRecord` / `getRepo`:** Public repo/record detail views populate `labels` and `moderation.subjectStatus`, while returning stub hydration fields (`handle: "handle.invalid"`, `value: {}`, `relatedRecords: []`). Downstream operator UIs that hydrate content directly from an AppView or PDS are unaffected.
+- **Public vs. space hydration in `getRepo` / `getRepos` / `getRecord` / `getRecords`:** Permissioned-space `getRecord` and `getRecords` hydrate `value`, `cid`, and `blobCids` from the stored `snapshot_json`. Public repo/record detail views populate `labels` and `moderation.subjectStatus`, while returning stub hydration fields (`handle: "handle.invalid"`, `value: {}`, `blobs: []`, `relatedRecords: []`), and never return `RepoNotFound`, `RecordNotFound`, `*ViewNotFound`, or external labeler views. Downstream operator UIs that hydrate public content directly from an AppView or PDS are unaffected.
+- **`getConfig` `viewer.role`:** `tools.ozone.server.getConfig` populates `viewer.role` only for `LegacyBasicAdmin` callers (not `ServiceAuth` or `DelegatedService` callers).
+- **`/xrpc/_health`:** Returns the static crate version without executing a live database `SELECT 1` readiness probe.
+- **`createReport`:** Rejects admin Basic credentials, ignores `modTool`, and skips public `AlreadyAppealed` / `AccountTakedown` pre-checks.
+- **Mixed public + space `queryStatuses` / `queryEvents` filters:** Cross-store merged queries spanning both public and permissioned-space subjects have limited filter pushdown compared to single-store queries (space-side filters are narrower than the full Ozone SQL filter surface).
 - **Scheduled actions (`scheduled_action`):** `scheduled_action` rows are **not** executed (no scheduler routes or executor daemon). At startup, the server fails closed if pending `scheduled_action` rows exist in Postgres; setting `RSKY_MOD_ALLOW_PENDING_SCHEDULED_ACTIONS=1` overrides the boot guard and logs an `ERROR` warning.
 - **`modTool` and `externalId` on `emitEvent`:** Public `emitEvent` parses, persists, and renders `modTool` and deduplicates `externalId`. Permissioned-space moderation events do not carry `modTool` or `externalId`.
 
@@ -127,5 +131,5 @@ The following Ozone `0.10.9` routes are not implemented in `rsky-moderation`:
 All scripts are run from the workspace root and target Rust `1.86`:
 
 - **`./rsky-moderation/scripts/verify-fast.sh`** — Fast offline gate (no Docker): `cargo fmt --check`, 5-way `cargo clippy -D warnings` feature matrix (`rsky-moderation-core`, `--no-default-features`, `postgres`, `http`, `cli`), `cargo-deny` ban checks, `rsky-moderation-core` dependency isolation check, static hygiene checks, and unit/authz-matrix/route-allowlist/label-CBOR-parity tests.
-- **`./rsky-moderation/scripts/verify-integration.sh`** — Starts an ephemeral `postgres:16` Docker container, loads `schema/ozone-0.10.9.sql` and `schema/rsky_mod/0001_init.sql`, builds `rsky-space-host` and `rsky-pds`, and runs Postgres integration tests (`pg_tests`), space isolation tests (`spaces_isolation`), and real PDS space wire E2E tests (`space_wire_e2e`).
+- **`./rsky-moderation/scripts/verify-integration.sh`** — Starts an ephemeral `postgres:16` Docker container, loads `schema/ozone-0.10.9.sql` and `schema/rsky_mod/0001_init.sql`, builds `rsky-pds`, and runs Postgres integration tests (`pg_tests`), space isolation tests (`spaces_isolation`), and real PDS space wire E2E tests (`space_wire_e2e`).
 - **`./rsky-moderation/scripts/verify-oracle.sh`** — Verifies the pinned upstream Ozone `0.10.9` container image is available locally and runs differential compatibility and round-trip suites (`ozone_ts_compat`, `ozone_ts_roundtrip`) against it.
