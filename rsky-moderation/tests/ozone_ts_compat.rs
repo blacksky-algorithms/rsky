@@ -1508,3 +1508,195 @@ async fn oracle_twin_db_mutation_diff() {
     );
     assert_eq!(rsky_muted_state, None);
 }
+
+async fn send_ts(
+    client: &reqwest::Client,
+    base: &str,
+    method: &str,
+    uri: &str,
+    auth: &str,
+    body: Option<&Value>,
+) -> (u16, Value) {
+    let url = format!("{base}{uri}");
+    let mut req = if method == "POST" {
+        client.post(url)
+    } else {
+        client.get(url)
+    }
+    .header("authorization", auth);
+    if let Some(b) = body {
+        req = req.json(b);
+    }
+    let resp = req.send().await.expect("ts response");
+    let status = resp.status().as_u16();
+    (status, resp.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+#[ignore = "requires-oracle"]
+async fn oracle_mod_tool_and_external_id_parity() {
+    const EMIT: &str = "/xrpc/tools.ozone.moderation.emitEvent";
+    let upstreams = FakeUpstreams::start().await;
+    let harness = OracleContainerHarness::start(upstreams.addr.port());
+    let client = reqwest::Client::new();
+    wait_oracle_healthy(&client, &harness.ozone_url).await;
+    let ts = harness.ozone_url.as_str();
+    let (app, _ozone, _pool) = build_rsky_app(&harness.pg_url).await;
+    let auth = basic_admin_header();
+
+    let body = |did: &str, ev: &str, extra: Value| {
+        let mut b = json!({
+            "event": { "$type": format!("tools.ozone.moderation.defs#{ev}"), "comment": "tool" },
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did },
+            "createdBy": LABELER_DID
+        });
+        for (k, v) in extra.as_object().expect("extra object") {
+            b[k] = v.clone();
+        }
+        b
+    };
+
+    // Round-trip: the same modTool written by either server reads back identically from both.
+    let tool =
+        json!({ "name": "automod-x", "meta": { "batchId": "batch-7", "nested": { "n": 3 } } });
+    let rsky_did = "did:plc:synthtoolrsky00000000001";
+    let ts_did = "did:plc:synthtoolts0000000000001";
+    let (st, rsky_ev) = send_json(
+        &app,
+        "POST",
+        EMIT,
+        Some(&auth),
+        Some(body(
+            rsky_did,
+            "modEventComment",
+            json!({ "modTool": tool, "externalId": "ext-1" }),
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rsky_ev}");
+    let (st, ts_ev) = send_ts(
+        &client,
+        ts,
+        "POST",
+        EMIT,
+        &auth,
+        Some(&body(
+            ts_did,
+            "modEventComment",
+            json!({ "modTool": tool, "externalId": "ext-1" }),
+        )),
+    )
+    .await;
+    assert_eq!(st, 200, "{ts_ev}");
+    for ev in [&rsky_ev, &ts_ev] {
+        assert_eq!(ev["modTool"], tool);
+        assert!(ev.get("externalId").is_none());
+        let uri = format!("/xrpc/tools.ozone.moderation.getEvent?id={}", ev["id"]);
+        let (st, via_rsky) = send_json(&app, "GET", &uri, Some(&auth), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, via_ts) = send_ts(&client, ts, "GET", &uri, &auth, None).await;
+        assert_eq!(st, 200);
+        assert_eq!(via_rsky["modTool"], tool);
+        assert_eq!(via_ts["modTool"], tool);
+    }
+
+    // An event without modTool omits the key and is excluded by both filters.
+    let (st, plain) = send_json(
+        &app,
+        "POST",
+        EMIT,
+        Some(&auth),
+        Some(body(rsky_did, "modEventComment", json!({}))),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(plain.get("modTool").is_none());
+    let ids = |page: &Value| -> Vec<i64> {
+        page["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .filter_map(|e| e["id"].as_i64())
+            .collect()
+    };
+    for (filter, expected) in [
+        ("modTool=automod-x", 2),
+        ("batchId=batch-7", 2),
+        ("modTool=other", 0),
+        ("batchId=other", 0),
+    ] {
+        let uri = format!("/xrpc/tools.ozone.moderation.queryEvents?{filter}");
+        let (st, via_rsky) = send_json(&app, "GET", &uri, Some(&auth), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, via_ts) = send_ts(&client, ts, "GET", &uri, &auth, None).await;
+        assert_eq!(st, 200);
+        assert_eq!(ids(&via_rsky).len(), expected, "{filter}");
+        assert_eq!(ids(&via_rsky), ids(&via_ts), "{filter}");
+    }
+
+    // Each server rejects a duplicate that the other one wrote, with the same error.
+    let dup_for_ts = body(
+        rsky_did,
+        "modEventComment",
+        json!({ "externalId": "ext-1" }),
+    );
+    let dup_for_rsky = body(ts_did, "modEventComment", json!({ "externalId": "ext-1" }));
+    let (ts_st, ts_dup) = send_ts(&client, ts, "POST", EMIT, &auth, Some(&dup_for_ts)).await;
+    let (rsky_st, rsky_dup) = send_json(&app, "POST", EMIT, Some(&auth), Some(dup_for_rsky)).await;
+    assert_eq!(ts_st, 400);
+    assert_eq!(rsky_st, StatusCode::BAD_REQUEST);
+    assert_eq!(rsky_dup["error"], "DuplicateExternalId");
+    assert_eq!(rsky_dup["error"], ts_dup["error"]);
+    assert_eq!(rsky_dup["message"], ts_dup["message"]);
+
+    // Same externalId is allowed for another event type or subject; empty string never dedupes.
+    for (did, ev, ext) in [
+        (rsky_did, "modEventAcknowledge", "ext-1"),
+        (
+            "did:plc:synthtoolother0000000001",
+            "modEventComment",
+            "ext-1",
+        ),
+        (rsky_did, "modEventComment", ""),
+        (rsky_did, "modEventComment", ""),
+    ] {
+        let (st, out) = send_json(
+            &app,
+            "POST",
+            EMIT,
+            Some(&auth),
+            Some(body(did, ev, json!({ "externalId": ext }))),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{did} {ev} {ext:?}: {out}");
+    }
+
+    // A repeated takedown reports the subject-state conflict ahead of the duplicate.
+    let td_did = "did:plc:synthtooltd0000000000001";
+    let td = body(
+        td_did,
+        "modEventTakedown",
+        json!({ "externalId": "ext-td" }),
+    );
+    let (st, _) = send_json(&app, "POST", EMIT, Some(&auth), Some(td.clone())).await;
+    assert_eq!(st, StatusCode::OK);
+    let (ts_st, ts_td) = send_ts(&client, ts, "POST", EMIT, &auth, Some(&td)).await;
+    let (rsky_st, rsky_td) = send_json(&app, "POST", EMIT, Some(&auth), Some(td)).await;
+    assert_eq!((ts_st, rsky_st.as_u16()), (400, 400));
+    assert_eq!(rsky_td["message"], ts_td["message"]);
+
+    // Malformed input is rejected by both.
+    for extra in [
+        json!({ "modTool": "automod" }),
+        json!({ "modTool": {} }),
+        json!({ "modTool": { "name": 7 } }),
+        json!({ "modTool": { "name": "x", "meta": "str" } }),
+        json!({ "externalId": 7 }),
+    ] {
+        let bad = body(rsky_did, "modEventComment", extra.clone());
+        let (ts_st, _) = send_ts(&client, ts, "POST", EMIT, &auth, Some(&bad)).await;
+        let (rsky_st, rsky_err) = send_json(&app, "POST", EMIT, Some(&auth), Some(bad)).await;
+        assert_eq!((ts_st, rsky_st.as_u16()), (400, 400), "{extra}");
+        assert_eq!(rsky_err["error"], "InvalidRequest", "{extra}");
+    }
+}

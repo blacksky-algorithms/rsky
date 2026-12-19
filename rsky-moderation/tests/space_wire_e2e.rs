@@ -1267,6 +1267,8 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
             raw_subject: raw_subject.clone(),
             created_by: labeler_did.clone(),
             subject_blob_cids: Vec::new(),
+            mod_tool: None,
+            external_id: None,
         },
     )
     .await?;
@@ -1337,6 +1339,8 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
             raw_subject,
             created_by: labeler_did.clone(),
             subject_blob_cids: Vec::new(),
+            mod_tool: None,
+            external_id: None,
         },
     )
     .await?;

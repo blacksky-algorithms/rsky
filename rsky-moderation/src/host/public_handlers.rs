@@ -58,6 +58,8 @@ pub(crate) async fn do_create_report(
                     event: &event,
                     subject: &parts,
                     subject_blob_cids: &[],
+                    mod_tool: None,
+                    external_id: None,
                     created_by: &reported_by,
                     now_iso: &created_at,
                     has_pds: host.tenant().pds_url.is_some(),
@@ -129,6 +131,8 @@ pub(crate) async fn do_emit_event(
                     event: &cmd.event,
                     subject: &parts,
                     subject_blob_cids: &cmd.subject_blob_cids,
+                    mod_tool: cmd.mod_tool.as_ref(),
+                    external_id: cmd.external_id.as_deref(),
                     created_by: cmd.created_by.as_str(),
                     now_iso: &now_iso,
                     has_pds: host.tenant().pds_url.is_some(),
@@ -985,6 +989,7 @@ mod pg_bridge {
     use rsky_moderation_core::ozone_sm::{
         compute_transition, RepoPushOp, ReviewState, SubjectStatusRecord,
     };
+    use rsky_moderation_core::views::ModTool;
     use rsky_moderation_core::{ModError, ModSubject};
     use serde_json::{Map, Value};
 
@@ -1151,6 +1156,8 @@ mod pg_bridge {
         pub event: &'a Value,
         pub subject: &'a PublicSubjectParts,
         pub subject_blob_cids: &'a [String],
+        pub mod_tool: Option<&'a ModTool>,
+        pub external_id: Option<&'a str>,
         pub created_by: &'a str,
         pub now_iso: &'a str,
         pub has_pds: bool,
@@ -1165,6 +1172,8 @@ mod pg_bridge {
             event,
             subject,
             subject_blob_cids,
+            mod_tool,
+            external_id,
             created_by,
             now_iso,
             has_pds,
@@ -1293,6 +1302,10 @@ mod pg_bridge {
             }
         }
 
+        let mod_tool = mod_tool
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| ModError::Internal(format!("modTool encode failed: {e}")))?;
         let new_event = NewModEvent {
             action: action.clone(),
             subject_type: subject_type.to_owned(),
@@ -1313,8 +1326,8 @@ mod pg_bridge {
             added_tags,
             removed_tags,
             legacy_ref_id: None,
-            mod_tool: None,
-            external_id: None,
+            mod_tool,
+            external_id: external_id.map(ToOwned::to_owned),
             severity_level,
             strike_count,
             strike_expires_at,
@@ -1768,6 +1781,10 @@ mod pg_bridge {
             subject_blob_cids: json_str_vec(row.subject_blob_cids.as_ref()),
             created_by: row.created_by.clone(),
             created_at: row.created_at.clone(),
+            mod_tool: row
+                .mod_tool
+                .as_ref()
+                .and_then(|v| ModTool::parse_value(v).ok()),
         };
         serde_json::to_value(view).unwrap_or(Value::Null)
     }

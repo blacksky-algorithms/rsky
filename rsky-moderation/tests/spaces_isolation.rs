@@ -311,6 +311,8 @@ fn emit(subject: &ModSubject, raw: &Value, event: Value, by: &Did) -> EmitEventC
         raw_subject: raw.clone(),
         created_by: by.clone(),
         subject_blob_cids: Vec::new(),
+        mod_tool: None,
+        external_id: None,
     }
 }
 

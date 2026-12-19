@@ -1,4 +1,6 @@
-use serde::Serialize;
+use crate::error::ModError;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "$type")]
@@ -334,6 +336,39 @@ pub enum ModEventDetail {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModTool {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+impl ModTool {
+    pub fn parse_value(value: &Value) -> Result<Self, ModError> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| ModError::InvalidRequest("modTool must be an object".to_owned()))?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| {
+                ModError::InvalidRequest("modTool.name must be a non-empty string".to_owned())
+            })?
+            .to_owned();
+        let meta = match obj.get("meta") {
+            None | Some(Value::Null) => None,
+            Some(m @ Value::Object(_)) => Some(m.clone()),
+            Some(_) => {
+                return Err(ModError::InvalidRequest(
+                    "modTool.meta must be an object".to_owned(),
+                ))
+            }
+        };
+        Ok(Self { name, meta })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModEventView {
@@ -343,6 +378,8 @@ pub struct ModEventView {
     pub subject_blob_cids: Vec<String>,
     pub created_by: String,
     pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mod_tool: Option<ModTool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -476,8 +513,10 @@ mod tests {
             subject_blob_cids: Vec::new(),
             created_by: "did:plc:mod".to_owned(),
             created_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            mod_tool: None,
         };
         let val = serde_json::to_value(&view).expect("serialize");
+        assert!(val.get("modTool").is_none());
         assert_eq!(
             val["subject"]["$type"],
             json!("chat.bsky.convo.defs#messageRef")
@@ -486,5 +525,55 @@ mod tests {
         assert_eq!(val["subject"]["messageId"], json!("msg-1"));
         assert_eq!(val["event"]["acknowledgeAccountSubjects"], json!(true));
         assert_eq!(val["event"]["strikeCount"], json!(3));
+
+        let with_tool = ModEventView {
+            mod_tool: Some(ModTool {
+                name: "automod".to_owned(),
+                meta: Some(json!({ "batchId": "b-1" })),
+            }),
+            ..view
+        };
+        let val = serde_json::to_value(&with_tool).expect("serialize");
+        assert_eq!(
+            val["modTool"],
+            json!({ "name": "automod", "meta": { "batchId": "b-1" } })
+        );
+    }
+
+    #[test]
+    fn mod_tool_parse_accepts_valid_and_normalizes_meta() {
+        for raw in [
+            json!({ "name": "automod" }),
+            json!({ "name": "automod", "meta": null }),
+        ] {
+            let tool = ModTool::parse_value(&raw).expect("parse");
+            assert_eq!(
+                serde_json::to_value(&tool).expect("serialize"),
+                json!({ "name": "automod" })
+            );
+        }
+        let raw = json!({ "name": "automod", "meta": { "batchId": "b-1", "n": 2 } });
+        let tool = ModTool::parse_value(&raw).expect("parse");
+        assert_eq!(serde_json::to_value(&tool).expect("serialize"), raw);
+    }
+
+    #[test]
+    fn mod_tool_parse_rejects_malformed_values() {
+        for raw in [
+            json!(null),
+            json!("automod"),
+            json!(["automod"]),
+            json!({}),
+            json!({ "name": null }),
+            json!({ "name": 7 }),
+            json!({ "name": "" }),
+            json!({ "name": "automod", "meta": "batch" }),
+            json!({ "name": "automod", "meta": [1] }),
+        ] {
+            assert!(
+                matches!(ModTool::parse_value(&raw), Err(ModError::InvalidRequest(_))),
+                "{raw} must be rejected"
+            );
+        }
     }
 }

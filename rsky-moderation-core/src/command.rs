@@ -1,5 +1,6 @@
 use crate::auth::ActionKind;
 use crate::subject::{Did, ModSubject};
+use crate::views::ModTool;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -57,6 +58,8 @@ pub struct EmitEventCmd {
     pub raw_subject: Value,
     pub created_by: Did,
     pub subject_blob_cids: Vec<String>,
+    pub mod_tool: Option<ModTool>,
+    pub external_id: Option<String>,
 }
 
 impl ModCommand for EmitEventCmd {

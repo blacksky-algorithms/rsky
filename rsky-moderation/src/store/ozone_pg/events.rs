@@ -88,6 +88,12 @@ comment, meta, "createdAt", "createdBy", "reversedAt", "reversedBy", "durationIn
 "severityLevel", "strikeCount", "strikeExpiresAt", "subjectConvoId"
 "#;
 
+pub const SQL_EXTERNAL_ID_EXISTS: &str = r#"
+SELECT 1 FROM public.moderation_event
+WHERE action = $1 AND "externalId" = $2 AND "subjectDid" = $3
+LIMIT 1
+"#;
+
 pub const SQL_UPSERT_REPO_PUSH_EVENT: &str = r#"
 INSERT INTO public.repo_push_event ("eventType", "subjectDid", "takedownRef")
 VALUES ($1, $2, $3)
@@ -1412,6 +1418,23 @@ pub async fn reset_blob_push_events_in_tx(
     .collect()
 }
 
+async fn external_id_exists_in_tx(
+    tx: &Transaction<'_>,
+    event: &NewModEvent,
+) -> Result<bool, ModError> {
+    let Some(external_id) = event.external_id.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    Ok(tx
+        .query_opt(
+            SQL_EXTERNAL_ID_EXISTS,
+            &[&event.action, &external_id, &event.subject_did],
+        )
+        .await
+        .map_err(pg_err)?
+        .is_some())
+}
+
 async fn query_typed<C: GenericClient, T>(
     client: &C,
     sql: &str,
@@ -1454,12 +1477,21 @@ impl OzonePgStore {
         .await
         .map_err(pg_err)?;
 
+        let is_duplicate = external_id_exists_in_tx(&tx, event).await?;
         let event_row = insert_moderation_event_in_tx(&tx, event).await?;
         let current =
             get_subject_status_for_update_in_tx(&tx, &id.did, &id.record_path, &id.convo_id)
                 .await?;
 
         let effects = compute(&event_row, current.as_ref())?;
+        // Upstream reports subject-state conflicts ahead of a duplicate external ID.
+        if is_duplicate {
+            return Err(ModError::Conflict {
+                code: "DuplicateExternalId",
+                msg: "An event with the same external ID already exists for the subject."
+                    .to_owned(),
+            });
+        }
 
         let status = match effects.status {
             Some(upsert) => Some(upsert_subject_status_in_tx(&tx, upsert).await?),

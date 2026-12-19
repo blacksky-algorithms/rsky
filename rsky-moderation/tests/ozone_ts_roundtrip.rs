@@ -505,6 +505,8 @@ async fn oracle_event_pusher_retry_leader_lock_and_rollback() {
             raw_subject: json!({ "$type": "com.atproto.admin.defs#repoRef", "did": target_did }),
             created_by: Did::parse(LABELER_DID).expect("did"),
             subject_blob_cids: Vec::new(),
+            mod_tool: None,
+            external_id: None,
         },
     )
     .await

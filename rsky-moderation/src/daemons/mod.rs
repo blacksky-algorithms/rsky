@@ -703,6 +703,8 @@ mod runner {
                     raw_subject,
                     created_by,
                     subject_blob_cids: Vec::new(),
+                    mod_tool: None,
+                    external_id: None,
                 })
                 .await
                 .map(|_| ())
@@ -1366,6 +1368,8 @@ mod tests {
                             raw_subject: json!({"$type": "com.atproto.admin.defs#repoRef", "did": did}),
                             created_by: Did::parse("did:plc:revmod")?,
                             subject_blob_cids: Vec::new(),
+                            mod_tool: None,
+                            external_id: None,
                         },
                     )
                     .await
@@ -1673,6 +1677,8 @@ VALUES ('tools.ozone.moderation.defs#modEventTakedown', 'com.atproto.admin.defs#
                     raw_subject: raw_subject.clone(),
                     created_by: Did::parse("did:plc:blobmod")?,
                     subject_blob_cids: vec![blob_cid.to_owned()],
+                    mod_tool: None,
+                    external_id: None,
                 },
             )
             .await?;
@@ -1727,6 +1733,8 @@ VALUES ('tools.ozone.moderation.defs#modEventTakedown', 'com.atproto.admin.defs#
                     raw_subject,
                     created_by: Did::parse("did:plc:blobmod")?,
                     subject_blob_cids: vec![blob_cid.to_owned()],
+                    mod_tool: None,
+                    external_id: None,
                 },
             )
             .await?;

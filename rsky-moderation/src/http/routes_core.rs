@@ -401,12 +401,27 @@ async fn emit_event(
                 .collect()
         })
         .unwrap_or_default();
+    let mod_tool = match body.get("modTool") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(rsky_moderation_core::views::ModTool::parse_value(v)?),
+    };
+    let external_id = match body.get("externalId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => (!s.is_empty()).then(|| s.clone()),
+        Some(_) => {
+            return Err(ApiError(ModError::InvalidRequest(
+                "externalId must be a string".to_owned(),
+            )))
+        }
+    };
     let cmd = EmitEventCmd {
         event,
         subject,
         raw_subject,
         created_by,
         subject_blob_cids,
+        mod_tool,
+        external_id,
     };
     let out = state.host.emit_event(&caller, cmd).await?;
     Ok(Json(out))
