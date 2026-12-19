@@ -58,25 +58,35 @@ pub(crate) fn validate_space_blob(blob: SpaceBlob) -> Result<SpaceBlob, ModError
 }
 
 #[cfg(any(feature = "postgres", test))]
-pub(crate) fn snapshot_references_cid(snapshot: &Value, cid: &str) -> bool {
-    match snapshot {
+pub(crate) fn collect_blob_cids(value: &Value, out: &mut Vec<String>) {
+    match value {
         Value::Object(map) => {
             if map.get("$type").and_then(Value::as_str) == Some("blob") {
-                match map.get("ref") {
-                    Some(Value::Object(r))
-                        if r.get("$link").and_then(Value::as_str) == Some(cid) =>
-                    {
-                        return true;
-                    }
-                    Some(Value::String(s)) if s == cid => return true,
-                    _ => {}
-                }
+                let cid = match map.get("ref") {
+                    Some(Value::Object(r)) => r.get("$link").and_then(Value::as_str),
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    _ => None,
+                };
+                out.extend(cid.map(ToOwned::to_owned));
             }
-            map.values().any(|v| snapshot_references_cid(v, cid))
+            for v in map.values() {
+                collect_blob_cids(v, out);
+            }
         }
-        Value::Array(items) => items.iter().any(|v| snapshot_references_cid(v, cid)),
-        _ => false,
+        Value::Array(items) => {
+            for v in items {
+                collect_blob_cids(v, out);
+            }
+        }
+        _ => {}
     }
+}
+
+#[cfg(any(feature = "postgres", test))]
+pub(crate) fn snapshot_references_cid(snapshot: &Value, cid: &str) -> bool {
+    let mut cids = Vec::new();
+    collect_blob_cids(snapshot, &mut cids);
+    cids.iter().any(|c| c == cid)
 }
 
 #[cfg(feature = "postgres")]
@@ -180,7 +190,8 @@ mod pg {
     use crate::host::OzoneHost;
     use crate::store::ozone_pg::OzonePgStore;
     use crate::store::space_pg::{
-        commit_space_transition, get_space_event_with, is_member_banned_with,
+        commit_space_transition, find_active_space_labels, find_latest_space_snapshot,
+        find_space_status, get_space_event_with, is_member_banned_with,
         load_space_report_snapshots_with, query_space_events_with, query_space_statuses_with,
         SpaceEventQuery, SpaceEventRow, SpaceStatusQuery, SpaceStatusRow,
     };
@@ -188,6 +199,10 @@ mod pg {
     use rsky_moderation_core::command::{CreateReportCmd, CreateReportOutput, EmitEventCmd};
     use rsky_moderation_core::space_sm::{
         attach_report_snapshot, compute_space_transition, EVT_REPORT,
+    };
+    use rsky_moderation_core::views::{
+        LabelView, ModSubjectView, RecordViewDetail, RepoModerationView, RepoViewStub,
+        SubjectStatusView,
     };
     use rsky_moderation_core::{Did, ModError, ModSubject};
     use serde_json::{json, Value};
@@ -415,6 +430,119 @@ mod pg {
         Value::Object(obj)
     }
 
+    fn space_record_status_view(row: &SpaceStatusRow) -> SubjectStatusView {
+        let s = &row.status;
+        SubjectStatusView {
+            id: row.id,
+            subject: ModSubjectView::StrongRef {
+                uri: s.subject_key.clone(),
+                cid: s.record_cid.clone(),
+            },
+            subject_blob_cids: Vec::new(),
+            review_state: s.review_state.clone(),
+            takendown: s.takendown,
+            created_at: s.created_at.clone(),
+            updated_at: s.updated_at.clone(),
+            priority_score: s.priority_score,
+            comment: None,
+            mute_until: s.mute_until.clone(),
+            mute_reporting_until: None,
+            last_reviewed_at: s.last_reviewed_at.clone(),
+            last_reviewed_by: s.last_reviewed_by.clone(),
+            last_reported_at: s.last_reported_at.clone(),
+            last_appealed_at: None,
+            suspend_until: s.suspend_until.clone(),
+            appealed: Some(s.appealed),
+            tags: s.tags.clone(),
+            age_assurance_state: None,
+            age_assurance_updated_by: None,
+            subject_repo_handle: Some(s.space_uri.clone()),
+        }
+    }
+
+    /// The caller must already be authorized for `subject`; lookups are scoped to the tenant.
+    pub(crate) async fn do_space_get_record(
+        host: &OzoneHost,
+        subject: &ModSubject,
+        typ: Option<&'static str>,
+    ) -> Result<RecordViewDetail, ModError> {
+        let ModSubject::SpaceRecord {
+            space, author, cid, ..
+        } = subject
+        else {
+            return Err(ModError::InvalidRequest(
+                "a space record subject is required".to_owned(),
+            ));
+        };
+        let tenant_did = host.tenant().labeler_did.as_str();
+        let uri = subject.canonical_key();
+        let client = pg_store(host)?.client().await?;
+        let status = find_space_status(&**client, tenant_did, &uri).await?;
+        let snapshot = find_latest_space_snapshot(&**client, tenant_did, &uri).await?;
+        if status.is_none() && snapshot.is_none() {
+            return Err(ModError::NotFound {
+                code: "RecordNotFound",
+                msg: format!("Could not locate record: {uri}"),
+            });
+        }
+        let record_cid = status.as_ref().and_then(|s| s.status.record_cid.clone());
+        let labels = find_active_space_labels(&**client, tenant_did, &space.to_string(), &uri)
+            .await?
+            .into_iter()
+            .map(|l| LabelView {
+                ver: 1,
+                src: tenant_did.to_owned(),
+                uri: uri.clone(),
+                cid: record_cid.clone(),
+                val: l.val,
+                neg: None,
+                cts: l.created_at,
+                exp: None,
+                sig: None,
+            })
+            .collect();
+        // The snapshot's own CID wins because it identifies the content returned in `value`.
+        let cid = snapshot
+            .as_ref()
+            .and_then(|s| s.get("cid"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or(record_cid)
+            .or_else(|| cid.clone())
+            .unwrap_or_default();
+        let value = snapshot.map_or_else(
+            || json!({}),
+            |snap| match snap.get("value") {
+                Some(v @ Value::Object(_)) => v.clone(),
+                _ => snap,
+            },
+        );
+        let mut blob_cids = Vec::new();
+        super::collect_blob_cids(&value, &mut blob_cids);
+        let now_iso = host.clock().now_iso_ms();
+        Ok(RecordViewDetail {
+            typ,
+            uri,
+            cid,
+            value,
+            blob_cids,
+            indexed_at: status
+                .as_ref()
+                .map_or_else(|| now_iso.clone(), |s| s.status.created_at.clone()),
+            moderation: RepoModerationView {
+                subject_status: status.as_ref().map(space_record_status_view),
+            },
+            repo: RepoViewStub {
+                did: author.to_string(),
+                handle: crate::host::public_handlers::INVALID_HANDLE.to_owned(),
+                related_records: Vec::new(),
+                indexed_at: now_iso,
+                moderation: RepoModerationView::default(),
+            },
+            labels,
+        })
+    }
+
     pub(crate) fn format_space_event_view(row: &SpaceEventRow) -> Value {
         let mut event = serde_json::Map::new();
         event.insert("$type".to_owned(), Value::String(row.action.clone()));
@@ -592,5 +720,249 @@ mod tests {
             &snapshot,
             "bafkreiunreferenced999"
         ));
+    }
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod pg_tests {
+    use crate::authz::ModerationAuthorizer;
+    use crate::clock::FakeClock;
+    use crate::config::{DaemonConfig, PeerModPolicy, ServiceTokens, TenantConfig, TenantView};
+    use crate::host::OzoneHost;
+    use crate::store::ozone_pg::OzonePgStore;
+    use crate::store::space_pg::run_space_migrations;
+    use crate::store::ModerationStorage;
+    use async_trait::async_trait;
+    use chrono::{TimeZone, Utc};
+    use deadpool_postgres::{Config, Pool, Runtime};
+    use rsky_moderation_core::command::{EmitEventCmd, GetRecordCmd, GetRecordsCmd};
+    use rsky_moderation_core::{
+        ActionKind, AuthzDecision, DelegatedServiceKind, Did, GrantSpec, ModError, ModSubject,
+        ReadDecision, SpaceReadFilter, SpaceRef, VerifiedCaller,
+    };
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    use tokio_postgres::NoTls;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    struct AllowAll;
+
+    #[async_trait]
+    impl ModerationAuthorizer for AllowAll {
+        async fn authorize_command(
+            &self,
+            _: &VerifiedCaller,
+            _: &TenantView,
+            _: ActionKind,
+            _: Option<&ModSubject>,
+            _: Option<&str>,
+        ) -> Result<AuthzDecision, ModError> {
+            Ok(AuthzDecision::Allow(GrantSpec::default()))
+        }
+
+        async fn read_scope(
+            &self,
+            _: &VerifiedCaller,
+            _: &TenantView,
+            _: ActionKind,
+        ) -> Result<ReadDecision, ModError> {
+            Ok(ReadDecision {
+                can_read_public: true,
+                space_access: SpaceReadFilter::AllForTenant,
+            })
+        }
+    }
+
+    fn host(pool: &Pool, labeler: &Did) -> Result<OzoneHost, Box<dyn std::error::Error>> {
+        Ok(OzoneHost::new(
+            TenantConfig {
+                labeler_did: labeler.clone(),
+                public_url: "http://localhost".to_owned(),
+                appview_url: None,
+                appview_did: None,
+                pds_url: None,
+                pds_did: None,
+                signing_key_hex: None,
+                service_tokens: ServiceTokens::default(),
+                peer_mod_policy: PeerModPolicy::default(),
+                daemons: DaemonConfig::default(),
+            },
+            Arc::new(AllowAll),
+            Arc::new(FakeClock::new(
+                Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 0)
+                    .single()
+                    .ok_or("time")?,
+            )),
+            ModerationStorage::Postgres {
+                ozone: Arc::new(OzonePgStore::new(pool.clone())),
+            },
+        ))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_space_get_record_hydrates_snapshot_and_active_labels() -> TestResult {
+        let mut cfg = Config::new();
+        cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
+        let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls)?;
+        run_space_migrations(&pool).await?;
+        let p = std::process::id();
+        let labeler = Did::parse(format!("did:plc:spacegetlabeler{p}"))?;
+        let host_a = host(&pool, &labeler)?;
+        let host_b = host(&pool, &Did::parse(format!("did:plc:spacegetother{p}"))?)?;
+
+        let author = format!("did:plc:spacegetauthor{p}");
+        let space = SpaceRef {
+            space_did: format!("did:plc:spacegetspace{p}"),
+            space_type: "app.example.space".to_owned(),
+            skey: "main".to_owned(),
+        };
+        let parse = |rkey: &str, cid: Option<&str>| {
+            ModSubject::parse_record_uri(
+                &format!("{space}/{author}/app.example.post/{rkey}"),
+                cid.map(ToOwned::to_owned),
+            )
+        };
+        let subject = parse("rec1", Some("bafyreistatuscid"))?;
+        let missing = parse("missing1", None)?;
+        let uri = subject.canonical_key();
+        let caller = VerifiedCaller::DelegatedService {
+            service: DelegatedServiceKind::ModeratorApp,
+            acting_did: labeler.clone(),
+        };
+        let get = |host, caller, subject: &ModSubject| {
+            let cmd = GetRecordCmd {
+                subject: subject.clone(),
+            };
+            async move { OzoneHost::get_record(host, caller, cmd).await }
+        };
+
+        for (create, negate) in [
+            (json!(["keep", "drop"]), json!([])),
+            (json!([]), json!(["drop"])),
+        ] {
+            host_a
+                .emit_event(
+                    &caller,
+                    EmitEventCmd {
+                        event: json!({
+                            "$type": "tools.ozone.moderation.defs#modEventLabel",
+                            "createLabelVals": create,
+                            "negateLabelVals": negate,
+                        }),
+                        subject: subject.clone(),
+                        raw_subject: json!({ "uri": uri }),
+                        created_by: labeler.clone(),
+                        subject_blob_cids: Vec::new(),
+                        mod_tool: None,
+                        external_id: None,
+                    },
+                )
+                .await?;
+        }
+
+        let bare = get(&host_a, &caller, &subject).await?;
+        assert_eq!(bare["value"], json!({}));
+        assert_eq!(bare["cid"], "bafyreistatuscid");
+
+        let client = pool.get().await?;
+        for (text, cid, created_at) in [
+            ("old", "bafyreioldcid", "2026-12-18T10:00:00.000Z"),
+            ("latest", "bafyreisnapcid", "2026-12-18T11:00:00.000Z"),
+        ] {
+            let snapshot = json!({
+                "uri": uri,
+                "cid": cid,
+                "value": {
+                    "$type": "app.example.post",
+                    "text": text,
+                    "image": {
+                        "$type": "blob",
+                        "ref": { "$link": format!("bafkrei{text}blob") },
+                        "mimeType": "image/png",
+                        "size": 3
+                    }
+                }
+            });
+            client
+                .execute(
+                    "INSERT INTO rsky_mod.space_report \
+                     (tenant_did, space_did, space_type, space_uri, subject_key, author_did, \
+                      reporter_did, reason_type, event_id, snapshot_json, created_at) \
+                     SELECT tenant_did, space_did, space_type, space_uri, subject_key, author_did, \
+                            'did:plc:reporter', 'spam', id, $3, $4 \
+                     FROM rsky_mod.space_moderation_event \
+                     WHERE tenant_did = $1 AND subject_key = $2 ORDER BY id DESC LIMIT 1",
+                    &[&labeler.as_str(), &uri, &snapshot, &created_at],
+                )
+                .await?;
+        }
+
+        let view = get(&host_a, &caller, &subject).await?;
+        assert!(view.get("$type").is_none());
+        assert_eq!(view["uri"], json!(uri));
+        assert_eq!(view["cid"], "bafyreisnapcid");
+        assert_eq!(view["value"]["text"], "latest");
+        assert_eq!(view["blobCids"], json!(["bafkreilatestblob"]));
+        assert_eq!(view["repo"]["did"], json!(author));
+        assert_eq!(
+            view["moderation"]["subjectStatus"]["subject"]["uri"],
+            json!(uri)
+        );
+        assert!(view["moderation"]["subjectStatus"]["id"]
+            .as_i64()
+            .is_some_and(|id| id < 0));
+        assert_eq!(
+            view["labels"],
+            json!([{
+                "ver": 1,
+                "src": labeler.as_str(),
+                "uri": uri,
+                "cid": "bafyreistatuscid",
+                "val": "keep",
+                "cts": "2026-12-18T12:00:00.000Z",
+            }])
+        );
+
+        for (h, s) in [(&host_a, &missing), (&host_b, &subject)] {
+            let err = get(h, &caller, s).await;
+            assert!(
+                matches!(
+                    err,
+                    Err(ModError::NotFound {
+                        code: "RecordNotFound",
+                        ..
+                    })
+                ),
+                "{err:?}"
+            );
+        }
+        assert!(matches!(
+            get(&host_a, &VerifiedCaller::LegacyBasicAdmin, &subject).await,
+            Err(ModError::Forbidden(_))
+        ));
+
+        let batch: Value = host_a
+            .get_records(
+                &caller,
+                GetRecordsCmd {
+                    subjects: vec![subject, missing.clone()],
+                },
+            )
+            .await?;
+        assert_eq!(
+            batch["records"][0]["$type"],
+            "tools.ozone.moderation.defs#recordViewDetail"
+        );
+        assert_eq!(batch["records"][0]["labels"], view["labels"]);
+        assert_eq!(
+            batch["records"][1],
+            json!({
+                "$type": "tools.ozone.moderation.defs#recordViewNotFound",
+                "uri": missing.canonical_key(),
+            })
+        );
+        Ok(())
     }
 }

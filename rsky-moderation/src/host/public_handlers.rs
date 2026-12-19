@@ -1,15 +1,25 @@
 use crate::authz::{Authorized, ReadScope};
 use crate::config::TenantConfig;
+#[cfg(feature = "postgres")]
+use crate::host::space_handlers::do_space_get_record;
 use crate::host::OzoneHost;
 use crate::store::ModerationStorage;
 use rsky_moderation_core::command::{
     CreateReportCmd, CreateReportOutput, EmitEventCmd, GetConfigCmd, GetEventCmd, GetRecordCmd,
     GetRecordsCmd, GetRepoCmd, GetReposCmd, QueryEventsCmd, QueryStatusesCmd,
 };
+#[cfg(feature = "postgres")]
+use rsky_moderation_core::views::{
+    RecordViewNotFound, RepoViewDetail, RECORD_VIEW_DETAIL, RECORD_VIEW_NOT_FOUND, REPO_VIEW_DETAIL,
+};
+#[cfg(feature = "postgres")]
+use rsky_moderation_core::ModSubject;
 use rsky_moderation_core::{enforce_label_allowlist, GrantSpec, ModError};
 use serde_json::{json, Map, Value};
 
 pub const ROLE_ADMIN: &str = "tools.ozone.team.defs#roleAdmin";
+#[cfg(feature = "postgres")]
+pub(crate) const INVALID_HANDLE: &str = "handle.invalid";
 pub const MAX_BATCH_LOOKUP: usize = 100;
 
 fn store_unavailable(op: &'static str) -> ModError {
@@ -514,28 +524,18 @@ pub(crate) async fn do_get_repo(
         }
         #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone } => {
-            let status = ozone.get_repo_status(cmd.did.as_str()).await?;
-            let mut obj = Map::new();
-            obj.insert("did".to_owned(), Value::String(cmd.did.to_string()));
-            obj.insert(
-                "handle".to_owned(),
-                Value::String("handle.invalid".to_owned()),
-            );
-            obj.insert("relatedRecords".to_owned(), Value::Array(Vec::new()));
-            obj.insert(
-                "indexedAt".to_owned(),
-                Value::String(
-                    status
-                        .as_ref()
-                        .map_or_else(|| host.clock().now_iso_ms(), |s| s.created_at.clone()),
-                ),
-            );
-            let mut mod_obj = Map::new();
-            if let Some(st) = status.as_ref() {
-                mod_obj.insert("subjectStatus".to_owned(), format_status_view(st));
-            }
-            obj.insert("moderation".to_owned(), Value::Object(mod_obj));
-            Ok(Value::Object(obj))
+            let did = cmd.did.to_string();
+            let now_iso = host.clock().now_iso_ms();
+            let status = ozone.get_repo_status(&did).await?;
+            let mut labels = labels_by_uri(ozone, std::slice::from_ref(&did), &now_iso).await?;
+            let labels = labels.remove(&did).unwrap_or_default();
+            to_json(&repo_view_detail(
+                None,
+                did,
+                status.as_ref(),
+                labels,
+                &now_iso,
+            ))
         }
     }
 }
@@ -560,27 +560,24 @@ pub(crate) async fn do_get_repos(
         #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone } => {
             let did_strs: Vec<String> = cmd.dids.iter().map(ToString::to_string).collect();
+            let now_iso = host.clock().now_iso_ms();
             let statuses = ozone.search_repos(&did_strs).await?;
             let by_did: std::collections::HashMap<&str, _> =
                 statuses.iter().map(|s| (s.did.as_str(), s)).collect();
-            let repos: Vec<Value> = did_strs
+            let labels = labels_by_uri(ozone, &did_strs, &now_iso).await?;
+            let repos: Vec<RepoViewDetail> = did_strs
                 .iter()
                 .map(|did| {
-                    let mut mod_obj = Map::new();
-                    if let Some(st) = by_did.get(did.as_str()) {
-                        mod_obj.insert("subjectStatus".to_owned(), format_status_view(st));
-                    }
-                    json!({
-                        "$type": "tools.ozone.moderation.defs#repoViewDetail",
-                        "did": did,
-                        "handle": "handle.invalid",
-                        "relatedRecords": [],
-                        "indexedAt": by_did.get(did.as_str()).map_or_else(|| host.clock().now_iso_ms(), |s| s.created_at.clone()),
-                        "moderation": Value::Object(mod_obj),
-                    })
+                    repo_view_detail(
+                        Some(REPO_VIEW_DETAIL),
+                        did.clone(),
+                        by_did.get(did.as_str()).copied(),
+                        labels.get(did).cloned().unwrap_or_default(),
+                        &now_iso,
+                    )
                 })
                 .collect();
-            Ok(json!({ "repos": repos }))
+            Ok(json!({ "repos": to_json(&repos)? }))
         }
     }
 }
@@ -597,29 +594,15 @@ pub(crate) async fn do_get_record(
         }
         #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone } => {
-            let parts = split_public_subject(&cmd.subject)?;
-            let status = ozone
-                .get_subject_status(&parts.subject_did, &parts.record_path, &parts.convo_id)
-                .await?;
-            let mut mod_obj = Map::new();
-            if let Some(st) = status.as_ref() {
-                mod_obj.insert("subjectStatus".to_owned(), format_status_view(st));
+            if matches!(cmd.subject, ModSubject::SpaceRecord { .. }) {
+                return to_json(&do_space_get_record(host, &cmd.subject, None).await?);
             }
-            Ok(json!({
-                "uri": parts.subject_uri.unwrap_or_default(),
-                "cid": parts.subject_cid.or_else(|| status.as_ref().and_then(|s| s.record_cid.clone())).unwrap_or_default(),
-                "value": {},
-                "blobCids": [],
-                "indexedAt": status.as_ref().map_or_else(|| host.clock().now_iso_ms(), |s| s.created_at.clone()),
-                "moderation": Value::Object(mod_obj),
-                "repo": {
-                    "did": parts.subject_did,
-                    "handle": "handle.invalid",
-                    "relatedRecords": [],
-                    "indexedAt": host.clock().now_iso_ms(),
-                    "moderation": {},
-                }
-            }))
+            let parts = split_public_subject(&cmd.subject)?;
+            let uri = parts.subject_uri.clone().unwrap_or_default();
+            let now_iso = host.clock().now_iso_ms();
+            let mut labels = labels_by_uri(ozone, std::slice::from_ref(&uri), &now_iso).await?;
+            let labels = labels.remove(&uri).unwrap_or_default();
+            to_json(&public_record_view(ozone, None, parts, labels, &now_iso).await?)
         }
     }
 }
@@ -634,32 +617,38 @@ pub(crate) async fn do_get_records(
         ModerationStorage::InMemoryStub => Err(store_unavailable("do_get_records")),
         #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone } => {
+            let now_iso = host.clock().now_iso_ms();
+            let public_uris: Vec<String> = cmd
+                .subjects
+                .iter()
+                .filter(|s| matches!(s, ModSubject::PublicRecord { .. }))
+                .map(ModSubject::canonical_key)
+                .collect();
+            let labels = labels_by_uri(ozone, &public_uris, &now_iso).await?;
             let mut records = Vec::with_capacity(cmd.subjects.len());
             for subject in &cmd.subjects {
-                let parts = split_public_subject(subject)?;
-                let status = ozone
-                    .get_subject_status(&parts.subject_did, &parts.record_path, &parts.convo_id)
-                    .await?;
-                let mut mod_obj = Map::new();
-                if let Some(st) = status.as_ref() {
-                    mod_obj.insert("subjectStatus".to_owned(), format_status_view(st));
+                if matches!(subject, ModSubject::SpaceRecord { .. }) {
+                    records.push(
+                        match do_space_get_record(host, subject, Some(RECORD_VIEW_DETAIL)).await {
+                            Ok(view) => to_json(&view)?,
+                            Err(ModError::NotFound { .. }) => to_json(&RecordViewNotFound {
+                                typ: RECORD_VIEW_NOT_FOUND,
+                                uri: subject.canonical_key(),
+                            })?,
+                            Err(e) => return Err(e),
+                        },
+                    );
+                    continue;
                 }
-                records.push(json!({
-                    "$type": "tools.ozone.moderation.defs#recordViewDetail",
-                    "uri": parts.subject_uri.unwrap_or_default(),
-                    "cid": parts.subject_cid.or_else(|| status.as_ref().and_then(|s| s.record_cid.clone())).unwrap_or_default(),
-                    "value": {},
-                    "blobCids": [],
-                    "indexedAt": status.as_ref().map_or_else(|| host.clock().now_iso_ms(), |s| s.created_at.clone()),
-                    "moderation": Value::Object(mod_obj),
-                    "repo": {
-                        "did": parts.subject_did,
-                        "handle": "handle.invalid",
-                        "relatedRecords": [],
-                        "indexedAt": host.clock().now_iso_ms(),
-                        "moderation": {},
-                    }
-                }));
+                let parts = split_public_subject(subject)?;
+                let labels = labels
+                    .get(&subject.canonical_key())
+                    .cloned()
+                    .unwrap_or_default();
+                records.push(to_json(
+                    &public_record_view(ozone, Some(RECORD_VIEW_DETAIL), parts, labels, &now_iso)
+                        .await?,
+                )?);
             }
             Ok(json!({ "records": records }))
         }
@@ -989,9 +978,13 @@ mod pg_bridge {
     use rsky_moderation_core::ozone_sm::{
         compute_transition, RepoPushOp, ReviewState, SubjectStatusRecord,
     };
-    use rsky_moderation_core::views::ModTool;
+    use rsky_moderation_core::views::{
+        LabelView, ModSubjectView, ModTool, RecordViewDetail, RepoModerationView, RepoViewDetail,
+        RepoViewStub, SubjectStatusView,
+    };
     use rsky_moderation_core::{ModError, ModSubject};
     use serde_json::{Map, Value};
+    use std::collections::HashMap;
 
     pub(super) struct PublicSubjectParts {
         pub subject_type: String,
@@ -1580,7 +1573,7 @@ mod pg_bridge {
     }
 
     pub(super) fn format_event_view(row: &ModEventRow) -> Value {
-        use rsky_moderation_core::views::{ModEventDetail, ModEventView, ModSubjectView};
+        use rsky_moderation_core::views::{ModEventDetail, ModEventView};
 
         let meta = row.meta.as_ref();
         let comment = row.comment.clone();
@@ -1789,9 +1782,86 @@ mod pg_bridge {
         serde_json::to_value(view).unwrap_or(Value::Null)
     }
 
-    pub(super) fn format_status_view(row: &SubjectStatusRow) -> Value {
-        use rsky_moderation_core::views::{ModSubjectView, SubjectStatusView};
+    pub(super) fn to_json<T: serde::Serialize>(view: &T) -> Result<Value, ModError> {
+        serde_json::to_value(view)
+            .map_err(|e| ModError::Internal(format!("view encode failed: {e}")))
+    }
 
+    pub(super) async fn labels_by_uri(
+        ozone: &OzonePgStore,
+        uris: &[String],
+        now_iso: &str,
+    ) -> Result<HashMap<String, Vec<LabelView>>, ModError> {
+        let mut out: HashMap<String, Vec<LabelView>> = HashMap::new();
+        for row in ozone.active_labels_for_uris(uris, now_iso).await? {
+            let view = row.to_label_view();
+            out.entry(row.uri).or_default().push(view);
+        }
+        Ok(out)
+    }
+
+    fn moderation_view(status: Option<&SubjectStatusRow>) -> RepoModerationView {
+        RepoModerationView {
+            subject_status: status.map(status_view),
+        }
+    }
+
+    pub(super) fn repo_view_detail(
+        typ: Option<&'static str>,
+        did: String,
+        status: Option<&SubjectStatusRow>,
+        labels: Vec<LabelView>,
+        now_iso: &str,
+    ) -> RepoViewDetail {
+        RepoViewDetail {
+            typ,
+            did,
+            handle: super::INVALID_HANDLE.to_owned(),
+            related_records: Vec::new(),
+            indexed_at: status.map_or_else(|| now_iso.to_owned(), |s| s.created_at.clone()),
+            moderation: moderation_view(status),
+            labels,
+        }
+    }
+
+    pub(super) async fn public_record_view(
+        ozone: &OzonePgStore,
+        typ: Option<&'static str>,
+        parts: PublicSubjectParts,
+        labels: Vec<LabelView>,
+        now_iso: &str,
+    ) -> Result<RecordViewDetail, ModError> {
+        let status = ozone
+            .get_subject_status(&parts.subject_did, &parts.record_path, &parts.convo_id)
+            .await?;
+        let status = status.as_ref();
+        Ok(RecordViewDetail {
+            typ,
+            uri: parts.subject_uri.unwrap_or_default(),
+            cid: parts
+                .subject_cid
+                .or_else(|| status.and_then(|s| s.record_cid.clone()))
+                .unwrap_or_default(),
+            value: Value::Object(Map::new()),
+            blob_cids: Vec::new(),
+            indexed_at: status.map_or_else(|| now_iso.to_owned(), |s| s.created_at.clone()),
+            moderation: moderation_view(status),
+            repo: RepoViewStub {
+                did: parts.subject_did,
+                handle: super::INVALID_HANDLE.to_owned(),
+                related_records: Vec::new(),
+                indexed_at: now_iso.to_owned(),
+                moderation: RepoModerationView::default(),
+            },
+            labels,
+        })
+    }
+
+    pub(super) fn format_status_view(row: &SubjectStatusRow) -> Value {
+        serde_json::to_value(status_view(row)).unwrap_or(Value::Null)
+    }
+
+    fn status_view(row: &SubjectStatusRow) -> SubjectStatusView {
         let subject = if !row.record_path.is_empty() {
             ModSubjectView::StrongRef {
                 uri: format!("at://{}/{}", row.did, row.record_path),
@@ -1807,8 +1877,8 @@ mod pg_bridge {
                 did: row.did.clone(),
             }
         };
-        let view = SubjectStatusView {
-            id: row.id,
+        SubjectStatusView {
+            id: i64::from(row.id),
             subject,
             subject_blob_cids: json_str_vec(row.blob_cids.as_ref()),
             review_state: row.review_state.clone(),
@@ -1829,8 +1899,8 @@ mod pg_bridge {
             age_assurance_state: (!row.age_assurance_state.is_empty())
                 .then(|| row.age_assurance_state.clone()),
             age_assurance_updated_by: row.age_assurance_updated_by.clone(),
-        };
-        serde_json::to_value(view).unwrap_or(Value::Null)
+            subject_repo_handle: None,
+        }
     }
 
     fn str_opt(v: &Value, k: &str) -> Option<String> {

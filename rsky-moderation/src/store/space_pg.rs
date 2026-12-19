@@ -92,6 +92,21 @@ SELECT EXISTS (
 )
 "#;
 
+pub const SQL_ACTIVE_SPACE_LABELS: &str = r#"
+SELECT val, created_at
+FROM rsky_mod.space_label_record
+WHERE tenant_did = $1 AND space_uri = $2 AND subject_key = $3 AND neg = false
+ORDER BY created_at ASC, val ASC
+"#;
+
+pub const SQL_LATEST_SPACE_SNAPSHOT: &str = r#"
+SELECT snapshot_json
+FROM rsky_mod.space_report
+WHERE tenant_did = $1 AND subject_key = $2 AND snapshot_json IS NOT NULL
+ORDER BY created_at DESC, id DESC
+LIMIT 1
+"#;
+
 const STATUS_COLUMNS: &str = "s.id, s.tenant_did, s.space_did, s.space_type, s.space_uri, \
      s.subject_key, s.subject_type, s.author_did, s.record_cid, s.review_state, s.takendown, \
      s.appealed, s.mute_until, s.suspend_until, s.last_reported_at, s.last_reviewed_at, \
@@ -766,6 +781,69 @@ pub async fn load_space_report_snapshots_with<C: GenericClient>(
         out.push(snap);
     }
     Ok(out)
+}
+
+/// Not scope-filtered: callers must already be authorized for this exact subject.
+pub async fn find_space_status<C: GenericClient>(
+    client: &C,
+    tenant_did: &str,
+    subject_key: &str,
+) -> Result<Option<SpaceStatusRow>, ModError> {
+    let sql = format!(
+        "SELECT {STATUS_COLUMNS} FROM rsky_mod.space_subject_status s \
+         WHERE s.tenant_did = $1 AND s.subject_key = $2"
+    );
+    client
+        .query_opt(&sql, &[&tenant_did, &subject_key])
+        .await
+        .map_err(pg_err)?
+        .as_ref()
+        .map(SpaceStatusRow::from_row)
+        .transpose()
+}
+
+/// Not scope-filtered: callers must already be authorized for this exact subject.
+pub async fn find_latest_space_snapshot<C: GenericClient>(
+    client: &C,
+    tenant_did: &str,
+    subject_key: &str,
+) -> Result<Option<Value>, ModError> {
+    client
+        .query_opt(SQL_LATEST_SPACE_SNAPSHOT, &[&tenant_did, &subject_key])
+        .await
+        .map_err(pg_err)?
+        .map(|r| r.try_get(0).map_err(pg_err))
+        .transpose()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSpaceLabel {
+    pub val: String,
+    pub created_at: String,
+}
+
+/// Not scope-filtered: callers must already be authorized for this exact subject.
+pub async fn find_active_space_labels<C: GenericClient>(
+    client: &C,
+    tenant_did: &str,
+    space_uri: &str,
+    subject_key: &str,
+) -> Result<Vec<ActiveSpaceLabel>, ModError> {
+    client
+        .query(
+            SQL_ACTIVE_SPACE_LABELS,
+            &[&tenant_did, &space_uri, &subject_key],
+        )
+        .await
+        .map_err(pg_err)?
+        .iter()
+        .map(|r| {
+            Ok(ActiveSpaceLabel {
+                val: r.try_get("val").map_err(pg_err)?,
+                created_at: r.try_get("created_at").map_err(pg_err)?,
+            })
+        })
+        .collect()
 }
 
 pub struct PgSpaceModStore {

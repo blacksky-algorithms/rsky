@@ -385,7 +385,7 @@ pub struct ModEventView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubjectStatusView {
-    pub id: i32,
+    pub id: i64,
     pub subject: ModSubjectView,
     pub subject_blob_cids: Vec<String>,
     pub review_state: String,
@@ -416,6 +416,88 @@ pub struct SubjectStatusView {
     pub age_assurance_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub age_assurance_updated_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject_repo_handle: Option<String>,
+}
+
+pub const REPO_VIEW_DETAIL: &str = "tools.ozone.moderation.defs#repoViewDetail";
+pub const RECORD_VIEW_DETAIL: &str = "tools.ozone.moderation.defs#recordViewDetail";
+pub const RECORD_VIEW_NOT_FOUND: &str = "tools.ozone.moderation.defs#recordViewNotFound";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AtprotoBytesView {
+    #[serde(rename = "$bytes")]
+    pub bytes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LabelView {
+    pub ver: i64,
+    pub src: String,
+    pub uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cid: Option<String>,
+    pub val: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub neg: Option<bool>,
+    pub cts: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sig: Option<AtprotoBytesView>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoModerationView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject_status: Option<SubjectStatusView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoViewStub {
+    pub did: String,
+    pub handle: String,
+    pub related_records: Vec<Value>,
+    pub indexed_at: String,
+    pub moderation: RepoModerationView,
+}
+
+/// `typ` is set only inside union lists, where the lexicon requires `$type`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoViewDetail {
+    #[serde(rename = "$type", skip_serializing_if = "Option::is_none")]
+    pub typ: Option<&'static str>,
+    pub did: String,
+    pub handle: String,
+    pub related_records: Vec<Value>,
+    pub indexed_at: String,
+    pub moderation: RepoModerationView,
+    pub labels: Vec<LabelView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordViewDetail {
+    #[serde(rename = "$type", skip_serializing_if = "Option::is_none")]
+    pub typ: Option<&'static str>,
+    pub uri: String,
+    pub cid: String,
+    pub value: Value,
+    pub blob_cids: Vec<String>,
+    pub indexed_at: String,
+    pub moderation: RepoModerationView,
+    pub repo: RepoViewStub,
+    pub labels: Vec<LabelView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecordViewNotFound {
+    #[serde(rename = "$type")]
+    pub typ: &'static str,
+    pub uri: String,
 }
 
 #[cfg(test)]
@@ -483,6 +565,7 @@ mod tests {
             tags: Vec::new(),
             age_assurance_state: None,
             age_assurance_updated_by: None,
+            subject_repo_handle: None,
         };
         let val = serde_json::to_value(view).expect("serialize");
         assert_eq!(val["tags"], json!([]));
@@ -537,6 +620,100 @@ mod tests {
         assert_eq!(
             val["modTool"],
             json!({ "name": "automod", "meta": { "batchId": "b-1" } })
+        );
+    }
+
+    fn repo_stub() -> RepoViewStub {
+        RepoViewStub {
+            did: "did:plc:a".to_owned(),
+            handle: "handle.invalid".to_owned(),
+            related_records: Vec::new(),
+            indexed_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            moderation: RepoModerationView::default(),
+        }
+    }
+
+    #[test]
+    fn detail_views_always_serialize_labels_and_gate_type() {
+        let stub = repo_stub();
+        let repo = RepoViewDetail {
+            typ: None,
+            did: stub.did.clone(),
+            handle: stub.handle.clone(),
+            related_records: Vec::new(),
+            indexed_at: stub.indexed_at.clone(),
+            moderation: RepoModerationView::default(),
+            labels: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(&repo).expect("serialize"),
+            json!({
+                "did": "did:plc:a",
+                "handle": "handle.invalid",
+                "relatedRecords": [],
+                "indexedAt": "2026-01-01T00:00:00.000Z",
+                "moderation": {},
+                "labels": [],
+            })
+        );
+        let record = RecordViewDetail {
+            typ: Some(RECORD_VIEW_DETAIL),
+            uri: "at://did:plc:a/app.bsky.feed.post/1".to_owned(),
+            cid: "bafy".to_owned(),
+            value: json!({}),
+            blob_cids: Vec::new(),
+            indexed_at: stub.indexed_at.clone(),
+            moderation: RepoModerationView::default(),
+            repo: stub,
+            labels: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(&record).expect("serialize"),
+            json!({
+                "$type": "tools.ozone.moderation.defs#recordViewDetail",
+                "uri": "at://did:plc:a/app.bsky.feed.post/1",
+                "cid": "bafy",
+                "value": {},
+                "blobCids": [],
+                "indexedAt": "2026-01-01T00:00:00.000Z",
+                "moderation": {},
+                "repo": {
+                    "did": "did:plc:a",
+                    "handle": "handle.invalid",
+                    "relatedRecords": [],
+                    "indexedAt": "2026-01-01T00:00:00.000Z",
+                    "moderation": {},
+                },
+                "labels": [],
+            })
+        );
+    }
+
+    #[test]
+    fn label_view_encodes_sig_and_omits_absent_fields() {
+        let label = LabelView {
+            ver: 1,
+            src: "did:plc:l".to_owned(),
+            uri: "did:plc:a".to_owned(),
+            cid: None,
+            val: "spam".to_owned(),
+            neg: None,
+            cts: "2026-01-01T00:00:00.000Z".to_owned(),
+            exp: None,
+            sig: Some(AtprotoBytesView {
+                bytes: "AQID".to_owned(),
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&label).expect("serialize"),
+            json!({
+                "ver": 1,
+                "src": "did:plc:l",
+                "uri": "did:plc:a",
+                "val": "spam",
+                "cts": "2026-01-01T00:00:00.000Z",
+                "sig": { "$bytes": "AQID" },
+            })
         );
     }
 

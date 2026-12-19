@@ -1,5 +1,8 @@
-use super::{pg_err, SqlParams};
+use super::{pg_err, OzonePgStore, SqlParams};
+use base64::engine::general_purpose::STANDARD_NO_PAD;
+use base64::Engine;
 use rsky_common::sign::{secret_key_from_hex, sign_dag_cbor};
+use rsky_moderation_core::views::{AtprotoBytesView, LabelView};
 use rsky_moderation_core::{ModError, PublicLabelOp};
 use serde::{Deserialize, Serialize};
 use tokio_postgres::{GenericClient, Row, Transaction};
@@ -67,6 +70,13 @@ FROM public.label
 WHERE uri = $1 AND val = ANY($2) AND neg = false
 "#;
 
+pub const SQL_ACTIVE_LABELS_FOR_URIS: &str = r#"
+SELECT id, src, uri, cid, val, neg, cts, exp, sig, "signingKeyId"
+FROM public.label
+WHERE uri = ANY($1) AND neg = false AND (exp IS NULL OR exp > $2)
+ORDER BY id ASC
+"#;
+
 const LABEL_COLUMNS: &str = r#"id, src, uri, cid, val, neg, cts, exp, sig, "signingKeyId""#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +120,23 @@ impl SignedLabelRow {
             cts: self.cts.clone(),
             exp: self.exp.clone(),
             sig: self.sig.clone(),
+        }
+    }
+
+    pub fn to_label_view(&self) -> LabelView {
+        let wire = self.to_wire();
+        LabelView {
+            ver: wire.ver,
+            src: wire.src,
+            uri: wire.uri,
+            cid: wire.cid,
+            val: wire.val,
+            neg: wire.neg,
+            cts: wire.cts,
+            exp: wire.exp,
+            sig: wire.sig.map(|s| AtprotoBytesView {
+                bytes: STANDARD_NO_PAD.encode(s),
+            }),
         }
     }
 }
@@ -263,6 +290,38 @@ pub async fn active_label_vals_for_uri<C: GenericClient>(
         .iter()
         .map(|r| r.try_get(0).map_err(pg_err))
         .collect()
+}
+
+impl OzonePgStore {
+    pub async fn active_labels_for_uris(
+        &self,
+        uris: &[String],
+        now_iso: &str,
+    ) -> Result<Vec<SignedLabelRow>, ModError> {
+        if uris.is_empty() {
+            return Ok(Vec::new());
+        }
+        let client = self.client().await?;
+        let rows = client
+            .query(SQL_ACTIVE_LABELS_FOR_URIS, &[&uris, &now_iso])
+            .await
+            .map_err(pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut label = SignedLabelRow::from_row(row)?;
+            if let Some(signer) = self.label_signer() {
+                ensure_label_sig(
+                    &**client,
+                    &mut label,
+                    &signer.signing_key_hex,
+                    Some(signer.signing_key_id),
+                )
+                .await?;
+            }
+            out.push(label);
+        }
+        Ok(out)
+    }
 }
 
 pub async fn query_labels<C: GenericClient>(
@@ -488,6 +547,10 @@ mod tests {
         assert_eq!(json["cid"], serde_json::json!("bafyx"));
         assert_eq!(json["ver"], serde_json::json!(1));
         assert!(json.get("exp").is_none());
+
+        let mut labeled = row("bafyx", true, None);
+        labeled.sig = wire.sig.clone();
+        assert_eq!(serde_json::to_value(labeled.to_label_view())?, json);
 
         let back: WireLabel = serde_json::from_value(json)?;
         assert_eq!(back, wire);

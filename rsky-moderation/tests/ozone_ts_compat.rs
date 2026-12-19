@@ -1700,3 +1700,171 @@ async fn oracle_mod_tool_and_external_id_parity() {
         assert_eq!(rsky_err["error"], "InvalidRequest", "{extra}");
     }
 }
+
+/// The detail views need `getAccountInfos` from the appview; everything else is forwarded.
+async fn start_upstreams_with_account_infos(inner: &FakeUpstreams) -> u16 {
+    use axum::extract::RawQuery;
+    use axum::routing::get;
+    use axum::{Json, Router};
+
+    async fn account_infos(RawQuery(q): RawQuery) -> Json<Value> {
+        let infos: Vec<Value> = url::form_urlencoded::parse(q.unwrap_or_default().as_bytes())
+            .filter(|(k, _)| k == "dids")
+            .map(|(_, did)| {
+                json!({
+                    "did": did,
+                    "handle": "synthetic.test",
+                    "indexedAt": "2026-12-17T00:00:00.000Z"
+                })
+            })
+            .collect();
+        Json(json!({ "infos": infos }))
+    }
+
+    let base = inner.base_url();
+    let client = reqwest::Client::new();
+    let app = Router::new()
+        .route(
+            "/xrpc/com.atproto.admin.getAccountInfos",
+            get(account_infos),
+        )
+        .fallback(move |uri: axum::http::Uri| {
+            let (client, url) = (client.clone(), format!("{base}{uri}"));
+            async move {
+                let resp = client.get(url).send().await.expect("forward");
+                let status = resp.status();
+                (status, Json(resp.json().await.unwrap_or(Value::Null)))
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    port
+}
+
+fn sorted_labels(view: &Value) -> Vec<Value> {
+    let mut labels = view["labels"]
+        .as_array()
+        .unwrap_or_else(|| panic!("labels must be an array: {view}"))
+        .clone();
+    labels.sort_by_key(|l| l["val"].as_str().unwrap_or_default().to_owned());
+    labels
+}
+
+#[tokio::test]
+#[ignore = "requires-oracle"]
+async fn oracle_detail_view_labels_parity() {
+    let inner = FakeUpstreams::start().await;
+    let port = start_upstreams_with_account_infos(&inner).await;
+    let harness = OracleContainerHarness::start(port);
+    let client = reqwest::Client::new();
+    wait_oracle_healthy(&client, &harness.ozone_url).await;
+    let ts = harness.ozone_url.as_str();
+    let (app, _ozone, pool) = build_rsky_app(&harness.pg_url).await;
+    let auth = basic_admin_header();
+
+    let plain_did = "did:plc:synthnolabels00000000001";
+    let record_uri = format!("at://{SUBJECT_DID}/app.bsky.feed.post/3k2yihcrp6f2c");
+    let plain_uri = format!("at://{SUBJECT_DID}/app.bsky.feed.post/3k2yihcrp6f2d");
+    let cid = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+    let repo_subject = json!({ "$type": "com.atproto.admin.defs#repoRef", "did": SUBJECT_DID });
+    let record_subject =
+        json!({ "$type": "com.atproto.repo.strongRef", "uri": record_uri, "cid": cid });
+    for subject in [&repo_subject, &record_subject] {
+        for (create, negate) in [
+            (json!(["spam", "rude"]), json!([])),
+            (json!([]), json!(["rude"])),
+        ] {
+            let (st, out) = send_json(
+                &app,
+                "POST",
+                "/xrpc/tools.ozone.moderation.emitEvent",
+                Some(&auth),
+                Some(json!({
+                    "event": {
+                        "$type": "tools.ozone.moderation.defs#modEventLabel",
+                        "createLabelVals": create,
+                        "negateLabelVals": negate
+                    },
+                    "subject": subject,
+                    "createdBy": LABELER_DID
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{out}");
+        }
+    }
+    let pg = pool.get().await.expect("pg");
+    for uri in [SUBJECT_DID, record_uri.as_str()] {
+        for (val, exp) in [
+            ("expired", "2020-01-01T00:00:00.000Z"),
+            ("unsigned", "2099-01-01T00:00:00.000Z"),
+        ] {
+            pg.execute(
+                "INSERT INTO public.label (src, uri, cid, val, neg, cts, exp) \
+                 VALUES ($1, $2, '', $3, false, '2019-01-01T00:00:00.000Z', $4)",
+                &[&LABELER_DID, &uri, &val, &exp],
+            )
+            .await
+            .expect("insert label");
+        }
+    }
+
+    let enc = |uri: &str| uri.replace(':', "%3A").replace('/', "%2F");
+    let get_both = |path: String| {
+        let (app, client, auth) = (&app, &client, &auth);
+        async move {
+            let uri = format!("/xrpc/tools.ozone.moderation.{path}");
+            let (st, rsky) = send_json(app, "GET", &uri, Some(auth), None).await;
+            assert_eq!(st, StatusCode::OK, "{uri}: {rsky}");
+            let (st, ts_out) = send_ts(client, ts, "GET", &uri, auth, None).await;
+            assert_eq!(st, 200, "{uri}: {ts_out}");
+            (rsky, ts_out)
+        }
+    };
+    let check = |rsky: &Value, ts_view: &Value, vals: &[&str]| {
+        let labels = sorted_labels(rsky);
+        assert_eq!(labels, sorted_labels(ts_view));
+        let got: Vec<&str> = labels.iter().filter_map(|l| l["val"].as_str()).collect();
+        assert_eq!(got, vals);
+        assert!(labels.iter().all(|l| l["sig"]["$bytes"].is_string()));
+        assert_eq!(rsky.get("$type"), ts_view.get("$type"));
+        assert_eq!(
+            rsky["moderation"]["subjectStatus"]["id"],
+            ts_view["moderation"]["subjectStatus"]["id"]
+        );
+    };
+    let active = ["spam", "unsigned"];
+
+    let (r, t) = get_both(format!("getRepo?did={SUBJECT_DID}")).await;
+    check(&r, &t, &active);
+    assert!(r.get("$type").is_none());
+    let (r, t) = get_both(format!("getRepos?dids={SUBJECT_DID}&dids={plain_did}")).await;
+    check(&r["repos"][0], &t["repos"][0], &active);
+    check(&r["repos"][1], &t["repos"][1], &[]);
+    assert_eq!(
+        r["repos"][0]["$type"],
+        "tools.ozone.moderation.defs#repoViewDetail"
+    );
+    assert_eq!(r["repos"][1]["moderation"], json!({}));
+
+    let (r, t) = get_both(format!("getRecord?uri={}", enc(&record_uri))).await;
+    check(&r, &t, &active);
+    assert!(r.get("$type").is_none());
+    let (r, t) = get_both(format!(
+        "getRecords?uris={}&uris={}",
+        enc(&record_uri),
+        enc(&plain_uri)
+    ))
+    .await;
+    check(&r["records"][0], &t["records"][0], &active);
+    check(&r["records"][1], &t["records"][1], &[]);
+    assert_eq!(
+        r["records"][0]["$type"],
+        "tools.ozone.moderation.defs#recordViewDetail"
+    );
+}
