@@ -6,6 +6,7 @@ use axum::response::Response;
 use axum::routing::MethodRouter;
 use axum::Router;
 use rsky_moderation_core::{ModError, VerifiedCaller};
+use std::sync::Arc;
 use std::time::Duration;
 use tower_http::cors::CorsLayer;
 
@@ -105,16 +106,54 @@ impl TypedRouter {
         self.mount(path, RouteClass::ServiceAuth, sub)
     }
 
+    /// Registers an `/xrpc/{nsid}` route whose service-auth JWT `lxm` must equal `{nsid}`.
+    pub fn mod_command(
+        self,
+        path: &str,
+        handler: MethodRouter<AppState>,
+    ) -> Result<Self, ModError> {
+        let lxm = path.strip_prefix(XRPC_PREFIX).ok_or_else(|| {
+            ModError::InvalidRequest(format!(
+                "route {path} is not under {XRPC_PREFIX} and needs an explicit lxm"
+            ))
+        })?;
+        self.mount_mod_command(path, lxm, handler)
+    }
+
+    /// Registers a route outside the XRPC namespace, bound to an explicit service-auth `lxm`.
+    pub fn mod_command_with_lxm(
+        self,
+        path: &str,
+        expected_lxm: &'static str,
+        handler: MethodRouter<AppState>,
+    ) -> Result<Self, ModError> {
+        self.mount_mod_command(path, expected_lxm, handler)
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "TypedRouter is the single sanctioned axum::Router route registration boundary"
     )]
-    pub fn mod_command(self, path: &str, handler: MethodRouter<AppState>) -> Self {
+    fn mount_mod_command(
+        self,
+        path: &str,
+        expected_lxm: &str,
+        handler: MethodRouter<AppState>,
+    ) -> Result<Self, ModError> {
+        if expected_lxm.trim().is_empty() {
+            return Err(ModError::InvalidRequest(format!(
+                "route {path} has an empty lxm"
+            )));
+        }
         let state = self.state.clone();
+        let expected_lxm: Arc<str> = Arc::from(expected_lxm);
         let sub = Router::new()
             .route(path, handler)
-            .layer(middleware::from_fn_with_state(state, require_mod_command));
-        self.mount(path, RouteClass::ModCommand, sub)
+            .layer(middleware::from_fn_with_state(
+                state,
+                move |st, req, next| require_mod_command(st, Arc::clone(&expected_lxm), req, next),
+            ));
+        Ok(self.mount(path, RouteClass::ModCommand, sub))
     }
 
     #[expect(
@@ -147,16 +186,11 @@ async fn require_service_auth(
 
 async fn require_mod_command(
     State(state): State<AppState>,
+    expected_lxm: Arc<str>,
     mut req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let lxm = req
-        .uri()
-        .path()
-        .strip_prefix("/xrpc/")
-        .unwrap_or_default()
-        .to_owned();
-    let caller = extract_mod_command_caller(&state, req.headers(), &lxm).await?;
+    let caller = extract_mod_command_caller(&state, req.headers(), &expected_lxm).await?;
     req.extensions_mut().insert(caller);
     Ok(next.run(req).await)
 }

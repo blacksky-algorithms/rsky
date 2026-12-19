@@ -34,38 +34,42 @@ pub fn register_core_routes(mut router: TypedRouter) -> Result<TypedRouter, ModE
     );
 
     router = router
-        .mod_command("/xrpc/tools.ozone.moderation.emitEvent", post(emit_event))
+        .mod_command("/xrpc/tools.ozone.moderation.emitEvent", post(emit_event))?
         .mod_command(
             "/xrpc/tools.ozone.moderation.queryStatuses",
             get(query_statuses),
-        )
+        )?
         .mod_command(
             "/xrpc/tools.ozone.moderation.queryEvents",
             get(query_events),
-        )
-        .mod_command("/xrpc/tools.ozone.moderation.getEvent", get(get_event))
-        .mod_command("/xrpc/tools.ozone.moderation.getRepo", get(get_repo))
-        .mod_command("/xrpc/tools.ozone.moderation.getRepos", get(get_repos))
-        .mod_command("/xrpc/tools.ozone.moderation.getRecord", get(get_record))
-        .mod_command("/xrpc/tools.ozone.moderation.getRecords", get(get_records))
+        )?
+        .mod_command("/xrpc/tools.ozone.moderation.getEvent", get(get_event))?
+        .mod_command("/xrpc/tools.ozone.moderation.getRepo", get(get_repo))?
+        .mod_command("/xrpc/tools.ozone.moderation.getRepos", get(get_repos))?
+        .mod_command("/xrpc/tools.ozone.moderation.getRecord", get(get_record))?
+        .mod_command("/xrpc/tools.ozone.moderation.getRecords", get(get_records))?
         .mod_command(
             "/xrpc/tools.ozone.moderation.searchRepos",
             get(search_repos),
-        )
-        .mod_command("/xrpc/tools.ozone.server.getConfig", get(get_config))
-        .mod_command("/xrpc/tools.ozone.team.listMembers", get(team_read))
-        .mod_command("/xrpc/tools.ozone.team.addMember", post(team_add_member))
+        )?
+        .mod_command("/xrpc/tools.ozone.server.getConfig", get(get_config))?
+        .mod_command("/xrpc/tools.ozone.team.listMembers", get(team_read))?
+        .mod_command("/xrpc/tools.ozone.team.addMember", post(team_add_member))?
         .mod_command(
             "/xrpc/tools.ozone.team.updateMember",
             post(team_update_member),
-        )
+        )?
         .mod_command(
             "/xrpc/tools.ozone.team.deleteMember",
             post(team_delete_member),
-        )
-        .mod_command("/xrpc/app.bsky.actor.getProfiles", get(appview_proxy))
-        .mod_command("/xrpc/app.bsky.feed.getAuthorFeed", get(appview_proxy))
-        .mod_command("/internal/space/blob", get(get_space_blob));
+        )?
+        .mod_command("/xrpc/app.bsky.actor.getProfiles", get(appview_proxy))?
+        .mod_command("/xrpc/app.bsky.feed.getAuthorFeed", get(appview_proxy))?
+        .mod_command_with_lxm(
+            "/internal/space/blob",
+            "tools.ozone.moderation.getRecord",
+            get(get_space_blob),
+        )?;
 
     Ok(router)
 }

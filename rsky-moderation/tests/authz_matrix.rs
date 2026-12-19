@@ -17,7 +17,7 @@ use rsky_moderation::config::{
 };
 use rsky_moderation::host::OzoneHost;
 use rsky_moderation::http::auth_extract::{
-    HEADER_MODERATOR_DID, HEADER_MOD_SERVICE_TOKEN, HEADER_PEER_MOD_DID,
+    extract_mod_command_caller, HEADER_MODERATOR_DID, HEADER_MOD_SERVICE_TOKEN, HEADER_PEER_MOD_DID,
 };
 use rsky_moderation::http::{build_router, AppState};
 use rsky_moderation::store::ModerationStorage;
@@ -647,4 +647,98 @@ async fn cross_actor_inbox_read_gated_by_authorizer() {
             .load(std::sync::atomic::Ordering::SeqCst),
         "cross-actor inbox read must invoke ModerationAuthorizer with ActionKind::InboxReadOther"
     );
+}
+
+const SPACE_BLOB_URI: &str = "/internal/space/blob?subjectUri=at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c&cid=bafkreitest";
+
+fn state_with(authorizer: Arc<dyn ModerationAuthorizer>) -> AppState {
+    AppState {
+        host: Arc::new(OzoneHost::new(
+            test_tenant(),
+            authorizer,
+            test_clock(),
+            ModerationStorage::InMemoryStub,
+        )),
+        key_resolver: Arc::new(StaticKeyResolver::new(test_did_key())),
+        sequencer: None,
+    }
+}
+
+async fn get_space_blob_status(headers: &[(&str, &str)]) -> (StatusCode, usize) {
+    let deny = Arc::new(DenyAllAuthorizer::new());
+    let app = build_router(state_with(deny.clone())).expect("router");
+    let mut req = Request::builder().method("GET").uri(SPACE_BLOB_URI);
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let resp = app
+        .oneshot(req.body(Body::empty()).expect("req"))
+        .await
+        .expect("resp");
+    (resp.status(), deny.call_count())
+}
+
+#[tokio::test]
+async fn internal_space_blob_bearer_is_bound_to_get_record_lxm() {
+    let wrong = format!(
+        "Bearer {}",
+        make_jwt(MOD_DID, LABELER_DID, "com.atproto.moderation.createReport")
+    );
+    assert_eq!(
+        get_space_blob_status(&[("authorization", &wrong)]).await,
+        (StatusCode::UNAUTHORIZED, 0),
+        "a JWT minted for another method must fail before authorization"
+    );
+
+    let right = format!(
+        "Bearer {}",
+        make_jwt(MOD_DID, LABELER_DID, "tools.ozone.moderation.getRecord")
+    );
+    let (status, authz_calls) = get_space_blob_status(&[("authorization", &right)]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(authz_calls >= 1, "getRecord JWT must reach the authorizer");
+
+    let (status, authz_calls) = get_space_blob_status(&[
+        (HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN),
+        (HEADER_MODERATOR_DID, MOD_DID),
+    ])
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        authz_calls >= 1,
+        "delegated caller must reach the authorizer"
+    );
+}
+
+#[tokio::test]
+async fn empty_expected_lxm_fails_closed_for_bearer_but_not_delegated_callers() {
+    let state = state_with(Arc::new(AllowEverythingAuthorizer));
+    let jwt = make_jwt(MOD_DID, LABELER_DID, "tools.ozone.moderation.getRecord");
+    let mut bearer = axum::http::HeaderMap::new();
+    bearer.insert(
+        "authorization",
+        format!("Bearer {jwt}").parse().expect("header"),
+    );
+    for lxm in ["", "  "] {
+        let err = extract_mod_command_caller(&state, &bearer, lxm)
+            .await
+            .expect_err("empty lxm must fail closed");
+        assert!(matches!(err, ModError::AuthRequired(ref m) if m == "missing expected lxm"));
+    }
+    assert!(
+        extract_mod_command_caller(&state, &bearer, "tools.ozone.moderation.getRecord")
+            .await
+            .is_ok()
+    );
+
+    let mut delegated = axum::http::HeaderMap::new();
+    delegated.insert(
+        HEADER_MOD_SERVICE_TOKEN,
+        MOD_APP_TOKEN.parse().expect("header"),
+    );
+    delegated.insert(HEADER_MODERATOR_DID, MOD_DID.parse().expect("header"));
+    assert!(matches!(
+        extract_mod_command_caller(&state, &delegated, "").await,
+        Ok(VerifiedCaller::DelegatedService { .. })
+    ));
 }

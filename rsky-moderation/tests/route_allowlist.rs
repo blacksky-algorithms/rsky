@@ -319,3 +319,32 @@ async fn cors_is_excluded_from_internal_routes() {
     assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(header(&unknown, "access-control-allow-origin"), None);
 }
+
+#[test]
+fn mod_command_registration_requires_a_bound_lxm() {
+    let handler = || get(|| async { "nope" });
+    for path in ["/internal/foo", "/xrpc/", "/xrpc/ ", "/xrpc", ""] {
+        let err = TypedRouter::new(test_state())
+            .mod_command(path, handler())
+            .err()
+            .expect("mod_command must reject a path without an NSID");
+        assert!(matches!(err, ModError::InvalidRequest(_)), "path {path:?}");
+    }
+    for lxm in ["", "  "] {
+        let err = TypedRouter::new(test_state())
+            .mod_command_with_lxm("/internal/foo", lxm, handler())
+            .err()
+            .expect("mod_command_with_lxm must reject an empty lxm");
+        assert!(matches!(err, ModError::InvalidRequest(_)), "lxm {lxm:?}");
+    }
+
+    let router = TypedRouter::new(test_state())
+        .mod_command_with_lxm(
+            "/internal/foo",
+            "tools.ozone.moderation.getRecord",
+            handler(),
+        )
+        .expect("explicit lxm is accepted");
+    assert_eq!(router.manifest().len(), 1);
+    assert_eq!(router.manifest()[0].class, RouteClass::ModCommand);
+}

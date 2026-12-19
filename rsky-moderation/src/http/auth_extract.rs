@@ -74,7 +74,7 @@ pub async fn extract_service_auth_caller(
         ));
     }
 
-    verify_bearer_service_jwt(state, jwt, Some(expected_lxm)).await
+    verify_bearer_service_jwt(state, jwt, expected_lxm).await
 }
 
 pub async fn extract_mod_command_caller(
@@ -155,12 +155,7 @@ pub async fn extract_mod_command_caller(
                 "X-Mod-Service-Token must not be passed in Authorization: Bearer".to_owned(),
             ));
         }
-        let lxm_opt = if expected_lxm.is_empty() {
-            None
-        } else {
-            Some(expected_lxm)
-        };
-        return verify_bearer_service_jwt(state, jwt, lxm_opt).await;
+        return verify_bearer_service_jwt(state, jwt, expected_lxm).await;
     }
 
     Err(ModError::AuthRequired(
@@ -171,8 +166,11 @@ pub async fn extract_mod_command_caller(
 async fn verify_bearer_service_jwt(
     state: &AppState,
     jwt: &str,
-    expected_lxm: Option<&str>,
+    expected_lxm: &str,
 ) -> Result<VerifiedCaller, ModError> {
+    if expected_lxm.trim().is_empty() {
+        return Err(ModError::AuthRequired("missing expected lxm".to_owned()));
+    }
     let labeler_did = state.host.tenant().labeler_did.as_str();
     let labeler_service_aud = format!("{labeler_did}#atproto_labeler");
     let allowed_auds = [labeler_did, labeler_service_aud.as_str()];
@@ -181,7 +179,7 @@ async fn verify_bearer_service_jwt(
     let payload = verify_service_jwt_with_audiences(
         jwt,
         Some(&allowed_auds),
-        expected_lxm,
+        Some(expected_lxm),
         now_secs,
         state.key_resolver.as_ref(),
     )
@@ -196,7 +194,6 @@ async fn verify_bearer_service_jwt(
         .map_err(|_| ModError::AuthRequired("invalid jwt iss DID".to_owned()))?;
     let lxm_str = payload
         .lxm
-        .or_else(|| expected_lxm.map(ToOwned::to_owned))
         .ok_or_else(|| ModError::AuthRequired("missing jwt lxm".to_owned()))?;
     let lxm =
         Nsid::parse(lxm_str).map_err(|_| ModError::AuthRequired("invalid jwt lxm".to_owned()))?;

@@ -144,7 +144,7 @@ pub fn register_aux_routes(mut router: TypedRouter) -> Result<TypedRouter, ModEr
             Some(spec) => query_route(op, spec),
             None => procedure_route(op),
         };
-        router = router.mod_command(path, handler);
+        router = router.mod_command(path, handler)?;
     }
     Ok(router)
 }
