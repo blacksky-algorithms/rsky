@@ -877,3 +877,109 @@ async fn space_emit_event_rejects_mod_tool_and_external_id() {
         );
     }
 }
+
+struct SpaceReadOnlyAuthorizer {
+    allowed_space_uri: String,
+    command_subjects: std::sync::Mutex<Vec<Option<String>>>,
+}
+
+#[async_trait]
+impl ModerationAuthorizer for SpaceReadOnlyAuthorizer {
+    async fn authorize_command(
+        &self,
+        _caller: &VerifiedCaller,
+        _tenant: &TenantView,
+        _action: ActionKind,
+        subject: Option<&ModSubject>,
+        _event_type: Option<&str>,
+    ) -> Result<AuthzDecision, ModError> {
+        if let Ok(mut g) = self.command_subjects.lock() {
+            g.push(subject.map(ModSubject::canonical_key));
+        }
+        if subject.is_some_and(ModSubject::is_space) {
+            return Ok(AuthzDecision::Deny(
+                rsky_moderation_core::DenyReason::NotSpaceModerator,
+            ));
+        }
+        Ok(AuthzDecision::Allow(GrantSpec::default()))
+    }
+
+    async fn read_scope(
+        &self,
+        _caller: &VerifiedCaller,
+        _tenant: &TenantView,
+        _action: ActionKind,
+    ) -> Result<ReadDecision, ModError> {
+        Ok(ReadDecision {
+            can_read_public: true,
+            space_access: SpaceReadFilter::Allow {
+                allowed_authority_types: Vec::new(),
+                allowed_space_uris: vec![self.allowed_space_uri.clone()],
+            },
+        })
+    }
+}
+
+#[tokio::test]
+async fn space_get_record_anti_oracle_and_mixed_get_records_route_via_read_scope() {
+    use http_body_util::BodyExt as _;
+
+    let allowed_space = "at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1";
+    let forbidden_uri = "at:space/did:plc:otherauth000000000000001/app.bsky.feed.post/skey2/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c";
+    let public_uri = "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2a";
+    let authz = Arc::new(SpaceReadOnlyAuthorizer {
+        allowed_space_uri: allowed_space.to_owned(),
+        command_subjects: std::sync::Mutex::new(Vec::new()),
+    });
+    let app = build_router(state_with(authz.clone())).expect("router");
+
+    // Out-of-scope space getRecord returns 400 RecordNotFound (never 403) without calling authorize_command.
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/xrpc/tools.ozone.moderation.getRecord?uri={forbidden_uri}"
+        ))
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
+        .header(HEADER_MODERATOR_DID, MOD_DID)
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let err: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(err["error"], "RecordNotFound");
+    assert!(
+        authz.command_subjects.lock().expect("lock").is_empty(),
+        "authorize_command must not be called for space getRecord"
+    );
+
+    // Mixed getRecords calls authorize_command only for public_uri.
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/xrpc/tools.ozone.moderation.getRecords?uris={forbidden_uri}&uris={public_uri}"
+        ))
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
+        .header(HEADER_MODERATOR_DID, MOD_DID)
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_ne!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        *authz.command_subjects.lock().expect("lock"),
+        vec![Some(public_uri.to_owned())]
+    );
+
+    // LegacyBasicAdmin still gets 403 on space getRecord.
+    let basic = STANDARD.encode(format!("admin:{ADMIN_PASS}"));
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/xrpc/tools.ozone.moderation.getRecord?uri={forbidden_uri}"
+        ))
+        .header("authorization", format!("Basic {basic}"))
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}

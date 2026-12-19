@@ -141,6 +141,19 @@ impl OzoneHost {
                 "basic admin cannot access spaces".to_owned(),
             ));
         }
+        if cmd.touches_spaces()
+            && matches!(
+                cmd.action_kind(),
+                ActionKind::GetRecord
+                    | ActionKind::GetEvent
+                    | ActionKind::QueryStatuses
+                    | ActionKind::QueryEvents
+            )
+        {
+            return Err(ModError::Internal(
+                "space reads must authorize via authorize_read".to_owned(),
+            ));
+        }
 
         let tenant_view = self.tenant.view();
         let subjects = cmd.target_subjects();
@@ -215,19 +228,6 @@ impl OzoneHost {
             decision.can_read_public,
             space_access,
         ))
-    }
-
-    async fn space_read_scope<C: ModCommand>(
-        &self,
-        caller: &VerifiedCaller,
-        cmd: &C,
-    ) -> Result<Option<ReadScope>, ModError> {
-        if !cmd.touches_spaces() {
-            return Ok(None);
-        }
-        self.authorize_read(caller, ActionKind::GetRecord)
-            .await
-            .map(Some)
     }
 
     pub async fn create_report(
@@ -352,9 +352,38 @@ impl OzoneHost {
         caller: &VerifiedCaller,
         cmd: rsky_moderation_core::command::GetRecordCmd,
     ) -> Result<serde_json::Value, ModError> {
-        let scope = self.space_read_scope(caller, &cmd).await?;
+        if cmd.subject.is_space() {
+            if matches!(caller, VerifiedCaller::LegacyBasicAdmin) {
+                return Err(ModError::Forbidden(
+                    "basic admin cannot access spaces".to_owned(),
+                ));
+            }
+            let scope = self.authorize_read(caller, ActionKind::GetRecord).await?;
+            #[cfg(feature = "postgres")]
+            {
+                let view =
+                    space_handlers::do_space_get_record(self, Some(&scope), &cmd.subject, None)
+                        .await?;
+                return serde_json::to_value(&view)
+                    .map_err(|e| ModError::Internal(format!("view encode failed: {e}")));
+            }
+            #[cfg(not(feature = "postgres"))]
+            {
+                let ModSubject::SpaceRecord { space, .. } = &cmd.subject else {
+                    return Err(ModError::InvalidRequest(
+                        "a space record subject is required".to_owned(),
+                    ));
+                };
+                if !scope.space_access().allows_space(space) {
+                    return Err(space_handlers::space_record_not_found());
+                }
+                return Err(ModError::Unavailable(
+                    "moderation storage is not configured for do_get_record".to_owned(),
+                ));
+            }
+        }
         self.execute(caller, cmd, |h, auth| {
-            public_handlers::do_get_record(h, auth, scope.as_ref())
+            public_handlers::do_get_record(h, auth, None)
         })
         .await
     }
@@ -364,11 +393,59 @@ impl OzoneHost {
         caller: &VerifiedCaller,
         cmd: rsky_moderation_core::command::GetRecordsCmd,
     ) -> Result<serde_json::Value, ModError> {
-        let scope = self.space_read_scope(caller, &cmd).await?;
-        self.execute(caller, cmd, |h, auth| {
-            public_handlers::do_get_records(h, auth, scope.as_ref())
-        })
-        .await
+        let touches_spaces = cmd.touches_spaces();
+        if touches_spaces && matches!(caller, VerifiedCaller::LegacyBasicAdmin) {
+            return Err(ModError::Forbidden(
+                "basic admin cannot access spaces".to_owned(),
+            ));
+        }
+        let scope = if touches_spaces {
+            Some(self.authorize_read(caller, ActionKind::GetRecord).await?)
+        } else {
+            None
+        };
+        let public_subjects: Vec<&ModSubject> =
+            cmd.subjects.iter().filter(|s| !s.is_space()).collect();
+        let tenant_view = self.tenant.view();
+        let merged_grant = if public_subjects.is_empty() {
+            if touches_spaces {
+                GrantSpec::default()
+            } else {
+                match self
+                    .authorizer
+                    .authorize_command(caller, &tenant_view, ActionKind::GetRecord, None, None)
+                    .await?
+                {
+                    AuthzDecision::Allow(g) => g,
+                    AuthzDecision::Deny(reason) => {
+                        return Err(ModError::Forbidden(reason.message()));
+                    }
+                }
+            }
+        } else {
+            let mut grant = GrantSpec::default();
+            for subject in public_subjects {
+                match self
+                    .authorizer
+                    .authorize_command(
+                        caller,
+                        &tenant_view,
+                        ActionKind::GetRecord,
+                        Some(subject),
+                        None,
+                    )
+                    .await?
+                {
+                    AuthzDecision::Allow(g) => grant = grant.intersect(g)?,
+                    AuthzDecision::Deny(reason) => {
+                        return Err(ModError::Forbidden(reason.message()));
+                    }
+                }
+            }
+            grant
+        };
+        let authorized = mint_authorized(cmd, merged_grant);
+        public_handlers::do_get_records(self, authorized, scope.as_ref()).await
     }
 
     pub async fn get_space_blob(
@@ -593,6 +670,219 @@ mod tests {
             result,
             Err(ModError::Forbidden(ref m)) if m == "conflicting actor grants across subjects"
         ));
+        Ok(())
+    }
+
+    struct StrictSpaceReadAuthorizer {
+        allowed_space_uri: String,
+        command_calls: std::sync::Mutex<Vec<Option<String>>>,
+    }
+
+    impl StrictSpaceReadAuthorizer {
+        fn new(allowed_space_uri: &str) -> Self {
+            Self {
+                allowed_space_uri: allowed_space_uri.to_owned(),
+                command_calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn recorded_calls(&self) -> Vec<Option<String>> {
+            self.command_calls
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    #[async_trait]
+    impl ModerationAuthorizer for StrictSpaceReadAuthorizer {
+        async fn authorize_command(
+            &self,
+            _caller: &VerifiedCaller,
+            _tenant: &TenantView,
+            _action: ActionKind,
+            subject: Option<&ModSubject>,
+            _event_type: Option<&str>,
+        ) -> Result<AuthzDecision, ModError> {
+            if let Ok(mut guard) = self.command_calls.lock() {
+                guard.push(subject.map(ModSubject::canonical_key));
+            }
+            if subject.is_some_and(ModSubject::is_space) {
+                return Ok(AuthzDecision::Deny(
+                    rsky_moderation_core::DenyReason::NotSpaceModerator,
+                ));
+            }
+            Ok(AuthzDecision::Allow(GrantSpec::default()))
+        }
+
+        async fn read_scope(
+            &self,
+            _caller: &VerifiedCaller,
+            _tenant: &TenantView,
+            _action: ActionKind,
+        ) -> Result<ReadDecision, ModError> {
+            Ok(ReadDecision {
+                can_read_public: true,
+                space_access: SpaceReadFilter::Allow {
+                    allowed_authority_types: Vec::new(),
+                    allowed_space_uris: vec![self.allowed_space_uri.clone()],
+                },
+            })
+        }
+    }
+
+    fn host_with(authorizer: Arc<dyn ModerationAuthorizer>) -> Result<OzoneHost, ModError> {
+        Ok(OzoneHost::new(
+            TenantConfig {
+                labeler_did: Did::parse("did:plc:synthlabeler000000000001")?,
+                public_url: "https://mod.example.test".to_owned(),
+                appview_url: None,
+                appview_did: None,
+                pds_url: None,
+                pds_did: None,
+                signing_key_hex: None,
+                service_tokens: ServiceTokens::default(),
+                peer_mod_policy: PeerModPolicy::default(),
+                daemons: DaemonConfig::default(),
+            },
+            authorizer,
+            Arc::new(SystemClock),
+            ModerationStorage::InMemoryStub,
+        ))
+    }
+
+    #[tokio::test]
+    async fn space_get_record_and_get_records_never_call_authorize_command_for_spaces(
+    ) -> Result<(), ModError> {
+        use rsky_moderation_core::command::{GetRecordCmd, GetRecordsCmd};
+        use rsky_moderation_core::DelegatedServiceKind;
+
+        let allowed_space = "at:space/did:plc:spaceauth00000000000001/app.example.space/alpha";
+        let forbidden_space = "at:space/did:plc:spaceauth00000000000002/app.example.space/beta";
+        let allowed_rec = ModSubject::parse_record_uri(
+            &format!("{allowed_space}/did:plc:author000000000000001/app.bsky.feed.post/1"),
+            None,
+        )?;
+        let forbidden_rec = ModSubject::parse_record_uri(
+            &format!("{forbidden_space}/did:plc:author000000000000001/app.bsky.feed.post/2"),
+            None,
+        )?;
+        let public_rec = ModSubject::parse_record_uri(
+            "at://did:plc:author000000000000001/app.bsky.feed.post/3",
+            None,
+        )?;
+
+        let authz = Arc::new(StrictSpaceReadAuthorizer::new(allowed_space));
+        let host = host_with(authz.clone())?;
+        let caller = VerifiedCaller::DelegatedService {
+            service: DelegatedServiceKind::ModeratorApp,
+            acting_did: Did::parse("did:plc:moduser11111111111111111")?,
+        };
+
+        // 1. Out-of-scope space get_record returns RecordNotFound (400), NOT 403, and never calls authorize_command.
+        let err = host
+            .get_record(
+                &caller,
+                GetRecordCmd {
+                    subject: forbidden_rec.clone(),
+                },
+            )
+            .await
+            .expect_err("out-of-scope space get_record must return NotFound");
+        assert!(
+            matches!(
+                err,
+                ModError::NotFound {
+                    code: "RecordNotFound",
+                    ..
+                }
+            ),
+            "expected RecordNotFound, got {err:?}"
+        );
+        assert!(
+            authz.recorded_calls().is_empty(),
+            "authorize_command must not be called for space get_record"
+        );
+
+        // 2. Space-only get_records never calls authorize_command.
+        let res = host
+            .get_records(
+                &caller,
+                GetRecordsCmd {
+                    subjects: vec![allowed_rec.clone(), forbidden_rec.clone()],
+                },
+            )
+            .await;
+        assert!(
+            matches!(res, Err(ModError::Unavailable(_))),
+            "expected storage unavailable on InMemoryStub, got {res:?}"
+        );
+        assert!(
+            authz.recorded_calls().is_empty(),
+            "authorize_command must not be called for space-only get_records"
+        );
+
+        // 3. Mixed get_records calls authorize_command ONLY for public subjects.
+        let res = host
+            .get_records(
+                &caller,
+                GetRecordsCmd {
+                    subjects: vec![
+                        allowed_rec.clone(),
+                        forbidden_rec.clone(),
+                        public_rec.clone(),
+                    ],
+                },
+            )
+            .await;
+        assert!(
+            matches!(res, Err(ModError::Unavailable(_))),
+            "expected storage unavailable on InMemoryStub, got {res:?}"
+        );
+        assert_eq!(
+            authz.recorded_calls(),
+            vec![Some(public_rec.canonical_key())],
+            "authorize_command must be called only for public subjects in mixed get_records"
+        );
+
+        // 4. LegacyBasicAdmin still gets 403 on space get_record and mixed get_records.
+        let err = host
+            .get_record(
+                &VerifiedCaller::LegacyBasicAdmin,
+                GetRecordCmd {
+                    subject: allowed_rec.clone(),
+                },
+            )
+            .await
+            .expect_err("LegacyBasicAdmin must be forbidden on space get_record");
+        assert!(matches!(err, ModError::Forbidden(_)));
+
+        let err = host
+            .get_records(
+                &VerifiedCaller::LegacyBasicAdmin,
+                GetRecordsCmd {
+                    subjects: vec![public_rec, forbidden_rec],
+                },
+            )
+            .await
+            .expect_err("LegacyBasicAdmin must be forbidden on mixed get_records");
+        assert!(matches!(err, ModError::Forbidden(_)));
+
+        // 5. Mechanical ratchet: calling execute() directly with a space read command fails closed with Internal.
+        let err = host
+            .execute(
+                &caller,
+                GetRecordCmd {
+                    subject: allowed_rec,
+                },
+                |_, _| async { Ok(serde_json::json!({})) },
+            )
+            .await
+            .expect_err("execute() must reject space read commands");
+        assert!(
+            matches!(err, ModError::Internal(ref m) if m == "space reads must authorize via authorize_read"),
+            "expected Internal ratchet error, got {err:?}"
+        );
         Ok(())
     }
 }

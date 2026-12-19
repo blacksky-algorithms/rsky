@@ -26,8 +26,7 @@ pub(crate) fn space_blob_not_found() -> ModError {
     }
 }
 
-#[cfg(feature = "postgres")]
-fn space_record_not_found() -> ModError {
+pub(crate) fn space_record_not_found() -> ModError {
     ModError::NotFound {
         code: "RecordNotFound",
         msg: "record not found".to_owned(),

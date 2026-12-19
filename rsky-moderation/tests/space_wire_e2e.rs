@@ -63,8 +63,8 @@ use rsky_moderation_core::space_sm::{
     REVIEW_ESCALATED, SPACE_LABEL_COLLECTION, TAKEDOWN_LABEL_VAL,
 };
 use rsky_moderation_core::{
-    ActionKind, AuthzDecision, DelegatedServiceKind, Did, GrantSpec, ModError, ModSubject, Nsid,
-    ReadDecision, SpaceReadFilter, SpaceRef, VerifiedCaller,
+    ActionKind, AuthzDecision, DelegatedServiceKind, DenyReason, Did, GrantSpec, ModError,
+    ModSubject, Nsid, ReadDecision, SpaceReadFilter, SpaceRef, VerifiedCaller,
 };
 use rsky_oauth::jwk::{EcCurve, Jwk};
 use rsky_oauth::jwt::{sign as sign_jwt, JwtClaims, JwtHeader};
@@ -964,8 +964,8 @@ impl ModerationAuthorizer for ScopedSpaceAuthorizer {
         &self,
         caller: &VerifiedCaller,
         _tenant: &TenantView,
-        _action: ActionKind,
-        _subject: Option<&ModSubject>,
+        action: ActionKind,
+        subject: Option<&ModSubject>,
         _event_type: Option<&str>,
     ) -> Result<AuthzDecision, ModError> {
         let actor_did = match caller {
@@ -973,8 +973,38 @@ impl ModerationAuthorizer for ScopedSpaceAuthorizer {
             VerifiedCaller::ServiceAuth { did, .. } => Some(did.clone()),
             VerifiedCaller::LegacyBasicAdmin | VerifiedCaller::Public => None,
         };
+        if action == ActionKind::CreateReport {
+            return match actor_did {
+                Some(did) => Ok(AuthzDecision::Allow(GrantSpec {
+                    actor_did: Some(did),
+                    allowed_label_vals: None,
+                })),
+                None => Ok(AuthzDecision::Deny(DenyReason::Unauthenticated)),
+            };
+        }
+        let Some(acting_did) = actor_did else {
+            return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
+        };
+        if acting_did != self.authorized_mod_did {
+            return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
+        }
+        if let Some(subj) = subject {
+            let space_uri = match subj {
+                ModSubject::SpaceRecord { space, .. }
+                | ModSubject::SpaceMember { space, .. }
+                | ModSubject::Space(space) => Some(space.to_string()),
+                ModSubject::Account(_)
+                | ModSubject::PublicRecord { .. }
+                | ModSubject::ChatMessage { .. } => None,
+            };
+            if let Some(uri) = space_uri {
+                if uri != self.allowed_space_uri {
+                    return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
+                }
+            }
+        }
         Ok(AuthzDecision::Allow(GrantSpec {
-            actor_did,
+            actor_did: Some(acting_did),
             allowed_label_vals: None,
         }))
     }
@@ -2070,6 +2100,79 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
         not_found_bodies.push(body);
     }
     assert_eq!(not_found_bodies[0], not_found_bodies[1]);
+
+    // Negative (f): outsider emitEvent is rejected with 403 Forbidden under strict authorizer.
+    let outsider_emit_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/tools.ozone.moderation.emitEvent")
+                .header("content-type", "application/json")
+                .header("x-mod-service-token", mod_service_token)
+                .header("x-moderator-did", outsider_did.as_str())
+                .body(Body::from(
+                    json!({
+                        "event": { "$type": EVT_ACKNOWLEDGE, "comment": "outsider attempt" },
+                        "subject": raw_subject,
+                        "createdBy": outsider_did.as_str(),
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(outsider_emit_resp.status(), StatusCode::FORBIDDEN);
+
+    // Mixed getRecords batch: allowed space URI + forbidden space URI + public URI returns 200
+    // with recordViewNotFound for the out-of-scope space URI without poisoning the batch.
+    let forbidden_space_uri = format!(
+        "at:space/did:plc:forbiddenspace0000000001/app.bsky.feed.post/other/{author_did_str}/app.bsky.feed.post/3kforbid0001"
+    );
+    let mixed_query = [&subject_uri, &forbidden_space_uri, &public_post_uri]
+        .iter()
+        .map(|u| {
+            format!(
+                "uris={}",
+                url::form_urlencoded::byte_serialize(u.as_bytes()).collect::<String>()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    let mixed_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/xrpc/tools.ozone.moderation.getRecords?{mixed_query}"
+                ))
+                .header("x-mod-service-token", mod_service_token)
+                .header("x-moderator-did", moderator_did.as_str())
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(mixed_resp.status(), StatusCode::OK);
+    let mixed_body: Value =
+        serde_json::from_slice(&mixed_resp.into_body().collect().await?.to_bytes())?;
+    let mixed_records = mixed_body["records"]
+        .as_array()
+        .ok_or_else(|| anyhow!("expected records array in mixed getRecords: {mixed_body}"))?;
+    assert_eq!(mixed_records.len(), 3, "mixed getRecords: {mixed_body}");
+    assert_eq!(
+        mixed_records[0]["$type"],
+        "tools.ozone.moderation.defs#recordViewDetail"
+    );
+    assert_eq!(mixed_records[0]["uri"], subject_uri);
+    assert_eq!(
+        mixed_records[1]["$type"],
+        "tools.ozone.moderation.defs#recordViewNotFound"
+    );
+    assert_eq!(mixed_records[1]["uri"], forbidden_space_uri);
+    assert_eq!(
+        mixed_records[2]["$type"],
+        "tools.ozone.moderation.defs#recordViewDetail"
+    );
+    assert_eq!(mixed_records[2]["uri"], public_post_uri);
 
     // 4. Full action matrix across SpaceRecord, SpaceMember, and Space + on-PDS label verification.
     let mod_caller = VerifiedCaller::DelegatedService {
