@@ -92,21 +92,6 @@ SELECT EXISTS (
 )
 "#;
 
-pub const SQL_ACTIVE_SPACE_LABELS: &str = r#"
-SELECT val, created_at
-FROM rsky_mod.space_label_record
-WHERE tenant_did = $1 AND space_uri = $2 AND subject_key = $3 AND neg = false
-ORDER BY created_at ASC, val ASC
-"#;
-
-pub const SQL_LATEST_SPACE_SNAPSHOT: &str = r#"
-SELECT snapshot_json
-FROM rsky_mod.space_report
-WHERE tenant_did = $1 AND subject_key = $2 AND snapshot_json IS NOT NULL
-ORDER BY created_at DESC, id DESC
-LIMIT 1
-"#;
-
 const STATUS_COLUMNS: &str = "s.id, s.tenant_did, s.space_did, s.space_type, s.space_uri, \
      s.subject_key, s.subject_type, s.author_did, s.record_cid, s.review_state, s.takendown, \
      s.appealed, s.mute_until, s.suspend_until, s.last_reported_at, s.last_reviewed_at, \
@@ -365,7 +350,7 @@ fn bounded(limit: i64) -> Result<i64, ModError> {
     Ok(limit)
 }
 
-pub async fn load_space_status_for_update<C: GenericClient>(
+pub(crate) async fn load_space_status_for_update<C: GenericClient>(
     client: &C,
     tenant_did: &str,
     subject_key: &str,
@@ -540,7 +525,7 @@ pub async fn get_space_status_with<C: GenericClient>(
     row.as_ref().map(SpaceStatusRow::from_row).transpose()
 }
 
-pub async fn is_member_banned_with<C: GenericClient>(
+pub(crate) async fn is_member_banned_with<C: GenericClient>(
     client: &C,
     tenant_did: &str,
     space_uri: &str,
@@ -783,57 +768,33 @@ pub async fn load_space_report_snapshots_with<C: GenericClient>(
     Ok(out)
 }
 
-/// Not scope-filtered: callers must already be authorized for this exact subject.
-pub async fn find_space_status<C: GenericClient>(
-    client: &C,
-    tenant_did: &str,
-    subject_key: &str,
-) -> Result<Option<SpaceStatusRow>, ModError> {
-    let sql = format!(
-        "SELECT {STATUS_COLUMNS} FROM rsky_mod.space_subject_status s \
-         WHERE s.tenant_did = $1 AND s.subject_key = $2"
-    );
-    client
-        .query_opt(&sql, &[&tenant_did, &subject_key])
-        .await
-        .map_err(pg_err)?
-        .as_ref()
-        .map(SpaceStatusRow::from_row)
-        .transpose()
-}
-
-/// Not scope-filtered: callers must already be authorized for this exact subject.
-pub async fn find_latest_space_snapshot<C: GenericClient>(
-    client: &C,
-    tenant_did: &str,
-    subject_key: &str,
-) -> Result<Option<Value>, ModError> {
-    client
-        .query_opt(SQL_LATEST_SPACE_SNAPSHOT, &[&tenant_did, &subject_key])
-        .await
-        .map_err(pg_err)?
-        .map(|r| r.try_get(0).map_err(pg_err))
-        .transpose()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveSpaceLabel {
     pub val: String,
     pub created_at: String,
 }
 
-/// Not scope-filtered: callers must already be authorized for this exact subject.
-pub async fn find_active_space_labels<C: GenericClient>(
+pub async fn list_active_space_labels_with<C: GenericClient>(
     client: &C,
-    tenant_did: &str,
-    space_uri: &str,
+    scope: &ReadScope,
     subject_key: &str,
 ) -> Result<Vec<ActiveSpaceLabel>, ModError> {
+    let mut params = Params::default();
+    let Some(scope_sql) = scope_predicate(scope, &mut params) else {
+        return Ok(Vec::new());
+    };
+    let subj = params.bind(subject_key.to_owned());
+    let sql = format!(
+        "SELECT l.val, l.created_at \
+         FROM rsky_mod.space_label_record l \
+         JOIN rsky_mod.space_subject_status s \
+           ON s.tenant_did = l.tenant_did AND s.space_uri = l.space_uri \
+          AND s.subject_key = l.subject_key \
+         WHERE {scope_sql} AND s.subject_key = {subj} AND l.neg = false \
+         ORDER BY l.created_at ASC, l.val ASC"
+    );
     client
-        .query(
-            SQL_ACTIVE_SPACE_LABELS,
-            &[&tenant_did, &space_uri, &subject_key],
-        )
+        .query(&sql, &params.refs())
         .await
         .map_err(pg_err)?
         .iter()
@@ -933,7 +894,7 @@ pub async fn run_space_migrations(pool: &Pool) -> Result<(), ModError> {
     Ok(())
 }
 
-pub async fn commit_space_transition<F>(
+pub(crate) async fn commit_space_transition<F>(
     pool: &Pool,
     tenant_did: &str,
     subject: &ModSubject,

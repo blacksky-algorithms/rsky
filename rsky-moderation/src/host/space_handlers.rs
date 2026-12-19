@@ -26,6 +26,14 @@ pub(crate) fn space_blob_not_found() -> ModError {
     }
 }
 
+#[cfg(feature = "postgres")]
+fn space_record_not_found() -> ModError {
+    ModError::NotFound {
+        code: "RecordNotFound",
+        msg: "record not found".to_owned(),
+    }
+}
+
 #[cfg(any(feature = "postgres", test))]
 pub(crate) fn normalize_and_validate_blob_mime(raw: &str) -> Result<String, ModError> {
     let base = raw
@@ -190,10 +198,10 @@ mod pg {
     use crate::host::OzoneHost;
     use crate::store::ozone_pg::OzonePgStore;
     use crate::store::space_pg::{
-        commit_space_transition, find_active_space_labels, find_latest_space_snapshot,
-        find_space_status, get_space_event_with, is_member_banned_with,
-        load_space_report_snapshots_with, query_space_events_with, query_space_statuses_with,
-        SpaceEventQuery, SpaceEventRow, SpaceStatusQuery, SpaceStatusRow,
+        commit_space_transition, get_space_event_with, get_space_status_with,
+        is_member_banned_with, list_active_space_labels_with, load_space_report_snapshots_with,
+        query_space_events_with, query_space_statuses_with, SpaceEventQuery, SpaceEventRow,
+        SpaceStatusQuery, SpaceStatusRow,
     };
     use crate::store::ModerationStorage;
     use rsky_moderation_core::command::{CreateReportCmd, CreateReportOutput, EmitEventCmd};
@@ -460,9 +468,9 @@ mod pg {
         }
     }
 
-    /// The caller must already be authorized for `subject`; lookups are scoped to the tenant.
     pub(crate) async fn do_space_get_record(
         host: &OzoneHost,
+        scope: Option<&ReadScope>,
         subject: &ModSubject,
         typ: Option<&'static str>,
     ) -> Result<RecordViewDetail, ModError> {
@@ -474,19 +482,21 @@ mod pg {
                 "a space record subject is required".to_owned(),
             ));
         };
-        let tenant_did = host.tenant().labeler_did.as_str();
+        let Some(scope) = scope.filter(|s| s.space_access().allows_space(space)) else {
+            return Err(super::space_record_not_found());
+        };
+        let tenant_did = scope.tenant_did().as_str();
         let uri = subject.canonical_key();
         let client = pg_store(host)?.client().await?;
-        let status = find_space_status(&**client, tenant_did, &uri).await?;
-        let snapshot = find_latest_space_snapshot(&**client, tenant_did, &uri).await?;
-        if status.is_none() && snapshot.is_none() {
-            return Err(ModError::NotFound {
-                code: "RecordNotFound",
-                msg: format!("Could not locate record: {uri}"),
-            });
-        }
-        let record_cid = status.as_ref().and_then(|s| s.status.record_cid.clone());
-        let labels = find_active_space_labels(&**client, tenant_did, &space.to_string(), &uri)
+        let Some(status) = get_space_status_with(&**client, scope, &uri).await? else {
+            return Err(super::space_record_not_found());
+        };
+        let snapshot = load_space_report_snapshots_with(&**client, scope, &uri)
+            .await?
+            .into_iter()
+            .next();
+        let record_cid = status.status.record_cid.clone();
+        let labels = list_active_space_labels_with(&**client, scope, &uri)
             .await?
             .into_iter()
             .map(|l| LabelView {
@@ -526,11 +536,9 @@ mod pg {
             cid,
             value,
             blob_cids,
-            indexed_at: status
-                .as_ref()
-                .map_or_else(|| now_iso.clone(), |s| s.status.created_at.clone()),
+            indexed_at: status.status.created_at.clone(),
             moderation: RepoModerationView {
-                subject_status: status.as_ref().map(space_record_status_view),
+                subject_status: Some(space_record_status_view(&status)),
             },
             repo: RepoViewStub {
                 did: author.to_string(),

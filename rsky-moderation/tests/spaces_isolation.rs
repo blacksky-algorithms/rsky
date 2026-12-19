@@ -36,7 +36,8 @@ use rsky_moderation::store::space_pg::{
 };
 use rsky_moderation::store::ModerationStorage;
 use rsky_moderation_core::command::{
-    CreateReportCmd, EmitEventCmd, GetEventCmd, QueryEventsCmd, QueryStatusesCmd,
+    CreateReportCmd, EmitEventCmd, GetEventCmd, GetRecordCmd, GetRecordsCmd, QueryEventsCmd,
+    QueryStatusesCmd,
 };
 use rsky_moderation_core::space_sm::{
     compute_space_transition, deterministic_label_rkey, merge_sorted_pages, DescNullsLastKey,
@@ -63,6 +64,22 @@ fn test_pool() -> Pool {
     cfg.url = Some(url);
     cfg.create_pool(Some(Runtime::Tokio1), NoTls)
         .expect("create pg pool")
+}
+
+/// Migration DDL deadlocks with writes from tests running in parallel, so it runs up front,
+/// once per binary. The second pass proves it is idempotent.
+async fn migrate_once(pool: &Pool) {
+    static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    MIGRATED
+        .get_or_init(|| async {
+            for _ in 0..2 {
+                PgSpaceModStore::new(pool.clone())
+                    .run_migrations()
+                    .await
+                    .expect("rsky_mod migrations must be idempotent");
+            }
+        })
+        .await;
 }
 
 fn did(s: &str) -> Did {
@@ -256,7 +273,7 @@ async fn fixture(
     policy: PeerModPolicy,
 ) -> Fixture {
     let spaces = Arc::new(PgSpaceModStore::new(pool.clone()));
-    spaces.run_migrations().await.expect("migrations");
+    migrate_once(pool).await;
     let base = OzonePgStore::new(pool.clone());
     let key_id = base
         .ensure_signing_key("did:key:test-signer")
@@ -343,11 +360,7 @@ async fn pg_schema_fingerprint_and_prepare_all_sql_constants() {
         .await
         .expect("public schema fingerprint must match ozone 0.10.9");
 
-    let space_store = PgSpaceModStore::new(pool.clone());
-    space_store
-        .run_migrations()
-        .await
-        .expect("rsky_mod migrations must be idempotent");
+    migrate_once(&pool).await;
 
     let client = pool.get().await.expect("pg client");
     for (name, sql) in [
@@ -954,6 +967,103 @@ async fn pg_zero_public_leak_and_anti_oracle() {
     assert_eq!(public_canary_hits(&pool, &canary).await, Vec::new());
 }
 
+#[tokio::test]
+#[ignore = "requires-postgres"]
+async fn pg_record_and_blob_reads_enforce_read_scope_even_when_command_is_allowed() {
+    let pool = test_pool();
+    let p = pid();
+    let labeler = did(&format!("did:plc:rscopelabeler{p}"));
+    let admin = did(&format!("did:plc:rscopeadmin{p}"));
+    let space_did = format!("did:plc:rscopespace{p}");
+    let space_a = space_ref(&space_did, SPACE_TYPE, "alpha");
+    let space_b = space_ref(&space_did, SPACE_TYPE, "beta");
+    let only = |space: &SpaceRef| SpaceReadFilter::Allow {
+        allowed_authority_types: Vec::new(),
+        allowed_space_uris: vec![space.to_string()],
+    };
+    let in_scope = fixture(
+        &pool,
+        &labeler,
+        &admin,
+        only(&space_a),
+        PeerModPolicy::default(),
+    )
+    .await;
+    let out_of_scope = fixture(
+        &pool,
+        &labeler,
+        &admin,
+        only(&space_b),
+        PeerModPolicy::default(),
+    )
+    .await;
+    let caller = app(&admin);
+    let author = format!("did:plc:rscopeauthor{p}");
+    let (existing, raw) = space_record(&space_a, &author, "3k2yihcrp6f2c");
+    let (missing, _) = space_record(&space_a, &author, "3zzzzzzzzzzzz");
+
+    // The write succeeds, which proves the authorizer allows commands on space A.
+    out_of_scope
+        .host
+        .emit_event(
+            &caller,
+            emit(
+                &existing,
+                &raw,
+                json!({"$type": EVT_LABEL, "createLabelVals": ["scoped"]}),
+                &admin,
+            ),
+        )
+        .await
+        .expect("command on space A is allowed");
+
+    let get = |host, subject: &ModSubject| {
+        let cmd = GetRecordCmd {
+            subject: subject.clone(),
+        };
+        let caller = &caller;
+        async move { OzoneHost::get_record(host, caller, cmd).await }
+    };
+    let visible = get(&in_scope.host, &existing).await.expect("in scope");
+    assert_eq!(visible["labels"][0]["val"], "scoped");
+
+    let hidden = get(&out_of_scope.host, &existing)
+        .await
+        .expect_err("out of scope");
+    assert_eq!(hidden.xrpc_error_name(), "RecordNotFound");
+    for (host, subject) in [(&out_of_scope.host, &missing), (&in_scope.host, &missing)] {
+        let absent = get(host, subject).await.expect_err("missing record");
+        assert_eq!(err_shape(&hidden), err_shape(&absent));
+    }
+
+    let batch = out_of_scope
+        .host
+        .get_records(
+            &caller,
+            GetRecordsCmd {
+                subjects: vec![existing.clone(), missing.clone()],
+            },
+        )
+        .await
+        .expect("batch");
+    for (i, subject) in [&existing, &missing].into_iter().enumerate() {
+        assert_eq!(
+            batch["records"][i],
+            json!({
+                "$type": "tools.ozone.moderation.defs#recordViewNotFound",
+                "uri": subject.canonical_key(),
+            })
+        );
+    }
+
+    let blob = out_of_scope
+        .host
+        .get_space_blob(&caller, existing, "bafkreiblob")
+        .await
+        .expect_err("out of scope blob");
+    assert_eq!(blob.http_status_code(), 404);
+}
+
 struct Lcg(u64);
 
 impl Lcg {
@@ -1397,8 +1507,7 @@ async fn pg_outbox_fifo_and_idempotency() {
     let tenant = format!("did:plc:f3outboxlabeler{p}");
     let space_did = format!("did:plc:f3outboxspace{p}");
     let space = space_ref(&space_did, SPACE_TYPE, "outbox");
-    let store = PgSpaceModStore::new(pool.clone());
-    store.run_migrations().await.expect("migrations");
+    migrate_once(&pool).await;
     let now_iso = "2026-12-18T12:00:00.000Z";
 
     let subj = |rkey: &str| space_record(&space, &format!("did:plc:f3outboxauthor{p}"), rkey).0;

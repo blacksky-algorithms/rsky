@@ -217,6 +217,19 @@ impl OzoneHost {
         ))
     }
 
+    async fn space_read_scope<C: ModCommand>(
+        &self,
+        caller: &VerifiedCaller,
+        cmd: &C,
+    ) -> Result<Option<ReadScope>, ModError> {
+        if !cmd.touches_spaces() {
+            return Ok(None);
+        }
+        self.authorize_read(caller, ActionKind::GetRecord)
+            .await
+            .map(Some)
+    }
+
     pub async fn create_report(
         &self,
         caller: &VerifiedCaller,
@@ -339,8 +352,11 @@ impl OzoneHost {
         caller: &VerifiedCaller,
         cmd: rsky_moderation_core::command::GetRecordCmd,
     ) -> Result<serde_json::Value, ModError> {
-        self.execute(caller, cmd, public_handlers::do_get_record)
-            .await
+        let scope = self.space_read_scope(caller, &cmd).await?;
+        self.execute(caller, cmd, |h, auth| {
+            public_handlers::do_get_record(h, auth, scope.as_ref())
+        })
+        .await
     }
 
     pub async fn get_records(
@@ -348,8 +364,11 @@ impl OzoneHost {
         caller: &VerifiedCaller,
         cmd: rsky_moderation_core::command::GetRecordsCmd,
     ) -> Result<serde_json::Value, ModError> {
-        self.execute(caller, cmd, public_handlers::do_get_records)
-            .await
+        let scope = self.space_read_scope(caller, &cmd).await?;
+        self.execute(caller, cmd, |h, auth| {
+            public_handlers::do_get_records(h, auth, scope.as_ref())
+        })
+        .await
     }
 
     pub async fn get_space_blob(

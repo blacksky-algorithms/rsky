@@ -70,6 +70,25 @@ if grep -rnE "(public\.member|FROM member)" rsky-moderation/src/host/; then
   echo "ERROR: direct public.member queries are forbidden in rsky-moderation/src/host/ (route via ModerationAuthorizer)"
   exit 1
 fi
+python3 - rsky-moderation/src/store/space_pg.rs <<'PY'
+import re
+import sys
+
+path = sys.argv[1]
+src = re.sub(r"//[^\n]*", "", open(path, encoding="utf-8").read())
+reads = re.findall(
+    r"\bpub(?:\s*\([^)]*\))?\s+async\s+fn\s+((?:find|get|load|query|list)_\w+)([^{;]*)", src
+)
+if not reads:
+    sys.exit(f"ERROR: no space read functions matched in {path}; the ReadScope ratchet is stale")
+bad = [
+    name
+    for name, sig in reads
+    if not re.search(r"\bReadScope\b", sig) and not name.endswith("_for_update")
+]
+if bad:
+    sys.exit(f"ERROR: space reads without a ReadScope parameter in {path}: {', '.join(bad)}")
+PY
 
 echo "=== [verify-fast] unit tests + authz, route allowlist & label CBOR parity ==="
 rustup run 1.86 cargo test -p rsky-moderation-core

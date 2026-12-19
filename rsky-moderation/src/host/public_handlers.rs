@@ -585,17 +585,18 @@ pub(crate) async fn do_get_repos(
 pub(crate) async fn do_get_record(
     host: &OzoneHost,
     authorized: Authorized<GetRecordCmd>,
+    scope: Option<&ReadScope>,
 ) -> Result<Value, ModError> {
     let (cmd, _grant) = authorized.into_parts();
     match host.storage() {
         ModerationStorage::InMemoryStub => {
-            let _ = cmd;
+            let _ = (cmd, scope);
             Err(store_unavailable("do_get_record"))
         }
         #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone } => {
             if matches!(cmd.subject, ModSubject::SpaceRecord { .. }) {
-                return to_json(&do_space_get_record(host, &cmd.subject, None).await?);
+                return to_json(&do_space_get_record(host, scope, &cmd.subject, None).await?);
             }
             let parts = split_public_subject(&cmd.subject)?;
             let uri = parts.subject_uri.clone().unwrap_or_default();
@@ -610,11 +611,15 @@ pub(crate) async fn do_get_record(
 pub(crate) async fn do_get_records(
     host: &OzoneHost,
     authorized: Authorized<GetRecordsCmd>,
+    scope: Option<&ReadScope>,
 ) -> Result<Value, ModError> {
     let (cmd, _grant) = authorized.into_parts();
     check_batch_len(cmd.subjects.len(), "uris")?;
     match host.storage() {
-        ModerationStorage::InMemoryStub => Err(store_unavailable("do_get_records")),
+        ModerationStorage::InMemoryStub => {
+            let _ = scope;
+            Err(store_unavailable("do_get_records"))
+        }
         #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone } => {
             let now_iso = host.clock().now_iso_ms();
@@ -629,7 +634,9 @@ pub(crate) async fn do_get_records(
             for subject in &cmd.subjects {
                 if matches!(subject, ModSubject::SpaceRecord { .. }) {
                     records.push(
-                        match do_space_get_record(host, subject, Some(RECORD_VIEW_DETAIL)).await {
+                        match do_space_get_record(host, scope, subject, Some(RECORD_VIEW_DETAIL))
+                            .await
+                        {
                             Ok(view) => to_json(&view)?,
                             Err(ModError::NotFound { .. }) => to_json(&RecordViewNotFound {
                                 typ: RECORD_VIEW_NOT_FOUND,
