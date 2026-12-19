@@ -234,10 +234,8 @@ fn subject_scope(
     subject_type: Option<SubjectTypeFilter>,
     collections: &[String],
 ) -> Option<SubjectScope> {
-    if subject_type == Some(SubjectTypeFilter::Conversation) {
-        return None;
-    }
     let subject = match non_empty(subject) {
+        None if subject_type == Some(SubjectTypeFilter::Conversation) => return None,
         None => None,
         Some(s) if include_all_user_records => Some(SpaceSubjectMatch::Author(subject_author(s)?)),
         Some(s) => Some(SpaceSubjectMatch::Key(s.to_owned())),
@@ -690,6 +688,32 @@ mod tests {
             ev!(subject: s(AUTHOR), subject_type: Some(SubjectTypeFilter::Record)),
             ev_ok!(subject: Some(SpaceSubjectMatch::Key(AUTHOR.into())))
         );
+    }
+
+    #[test]
+    fn subject_overrides_the_conversation_subject_type() {
+        let conversation = Some(SubjectTypeFilter::Conversation);
+        for subject in [AUTHOR.to_owned(), format!("{SPACE}#{AUTHOR}")] {
+            let key = Some(SpaceSubjectMatch::Key(subject.clone()));
+            assert_eq!(
+                st!(subject: Some(subject.clone()), subject_type: conversation),
+                st_ok!(subject: key.clone())
+            );
+            assert_eq!(
+                ev!(subject: Some(subject), subject_type: conversation),
+                ev_ok!(subject: key)
+            );
+        }
+        for subject in [None, s("")] {
+            assert_eq!(
+                st!(subject: subject.clone(), subject_type: conversation),
+                SpaceQueryPlan::ExcludeSpaces
+            );
+            assert_eq!(
+                ev!(subject: subject, subject_type: conversation),
+                SpaceQueryPlan::ExcludeSpaces
+            );
+        }
     }
 
     #[test]

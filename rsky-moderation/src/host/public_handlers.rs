@@ -866,6 +866,32 @@ mod tests {
         assert_eq!(ok.cursor, Some(7));
     }
 
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn subject_type_accepts_every_public_value() {
+        use rsky_moderation_core::SubjectTypeFilter;
+        for (raw, parsed) in [
+            ("account", SubjectTypeFilter::Account),
+            ("record", SubjectTypeFilter::Record),
+            ("conversation", SubjectTypeFilter::Conversation),
+        ] {
+            let params = json!({ "subjectType": raw });
+            let events = parse_query_events_filter(&params, 50).unwrap();
+            let statuses = parse_query_statuses_filter(&params, 50, String::new()).unwrap();
+            assert_eq!(events.subject_type, Some(parsed));
+            assert_eq!(statuses.subject_type, Some(parsed));
+        }
+        let params = json!({ "subjectType": "space" });
+        assert!(matches!(
+            parse_query_events_filter(&params, 50),
+            Err(ModError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            parse_query_statuses_filter(&params, 50, String::new()),
+            Err(ModError::InvalidRequest(_))
+        ));
+    }
+
     #[test]
     fn label_allowlist_is_enforced() {
         let grant = GrantSpec {
@@ -1875,21 +1901,21 @@ mod pg_bridge {
             .unwrap_or_default()
     }
 
+    fn parse_subject_type(params: &Value) -> Result<Option<SubjectTypeFilter>, ModError> {
+        str_opt(params, "subjectType")
+            .map(|raw| {
+                SubjectTypeFilter::parse(&raw)
+                    .ok_or_else(|| ModError::InvalidRequest(format!("invalid subjectType: {raw}")))
+            })
+            .transpose()
+    }
+
     pub(super) fn parse_query_events_filter(
         params: &Value,
         limit: i64,
     ) -> Result<QueryEventsFilter, ModError> {
         let sort_direction = SortDirection::parse(str_opt(params, "sortDirection").as_deref())?;
-        let subject_type = match str_opt(params, "subjectType").as_deref() {
-            None => None,
-            Some("account") => Some(SubjectTypeFilter::Account),
-            Some("record") => Some(SubjectTypeFilter::Record),
-            Some(other) => {
-                return Err(ModError::InvalidRequest(format!(
-                    "invalid subjectType: {other}"
-                )))
-            }
-        };
+        let subject_type = parse_subject_type(params)?;
         Ok(QueryEventsFilter {
             types: str_vec(params, "types"),
             created_by: str_opt(params, "createdBy"),
@@ -1924,16 +1950,7 @@ mod pg_bridge {
     ) -> Result<QueryStatusesFilter, ModError> {
         let sort_direction = SortDirection::parse(str_opt(params, "sortDirection").as_deref())?;
         let sort_field = StatusSortField::parse(str_opt(params, "sortField").as_deref())?;
-        let subject_type = match str_opt(params, "subjectType").as_deref() {
-            None => None,
-            Some("account") => Some(SubjectTypeFilter::Account),
-            Some("record") => Some(SubjectTypeFilter::Record),
-            Some(other) => {
-                return Err(ModError::InvalidRequest(format!(
-                    "invalid subjectType: {other}"
-                )))
-            }
-        };
+        let subject_type = parse_subject_type(params)?;
         Ok(QueryStatusesFilter {
             now_iso,
             subject: str_opt(params, "subject"),
