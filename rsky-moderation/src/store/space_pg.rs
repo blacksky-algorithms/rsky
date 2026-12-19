@@ -298,14 +298,29 @@ fn cursor_predicate(
     }
 }
 
+/// Plain text columns that may be substring-matched. JSON expressions are not
+/// representable here; match those with `@>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextColumn {
+    Comment,
+}
+
+impl TextColumn {
+    fn sql_expr(self) -> &'static str {
+        match self {
+            Self::Comment => "s.comment",
+        }
+    }
+}
+
 /// Case-insensitive substring match with LIKE wildcards taken literally.
-fn contains_predicate(expr: &str, needle: &str, params: &mut Params) -> String {
+fn contains_predicate(column: TextColumn, needle: &str, params: &mut Params) -> String {
     let escaped = needle
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_");
     let p = params.bind(format!("%{escaped}%"));
-    format!("{expr} ILIKE {p} ESCAPE '\\'")
+    format!("{} ILIKE {p} ESCAPE '\\'", column.sql_expr())
 }
 
 fn subject_predicates(
@@ -523,32 +538,20 @@ pub async fn query_space_events_with<C: GenericClient>(
         let ors: Vec<String> = filter
             .comment_keywords
             .iter()
-            .map(|k| contains_predicate("s.comment", k, &mut params))
+            .map(|k| contains_predicate(TextColumn::Comment, k, &mut params))
             .collect();
         wheres.push(format!("({})", ors.join(" OR ")));
     }
-    for label in &filter.added_labels {
-        wheres.push(contains_predicate(
-            "s.meta->>'createLabelVals'",
-            label,
-            &mut params,
-        ));
-    }
-    for label in &filter.removed_labels {
-        wheres.push(contains_predicate(
-            "s.meta->>'negateLabelVals'",
-            label,
-            &mut params,
-        ));
-    }
-    for (key, tags) in [
+    for (key, values) in [
+        ("createLabelVals", &filter.added_labels),
+        ("negateLabelVals", &filter.removed_labels),
         ("add", &filter.added_tags),
         ("remove", &filter.removed_tags),
     ] {
-        if !tags.is_empty() {
+        if !values.is_empty() {
             wheres.push(format!(
                 "s.meta->'{key}' @> {}::jsonb",
-                params.bind(Value::from(tags.clone()))
+                params.bind(Value::from(values.clone()))
             ));
         }
     }
@@ -1050,12 +1053,106 @@ mod pg_tests {
         items.iter().map(|i| (*i).to_owned()).collect()
     }
 
+    fn test_pool() -> Result<Pool, Box<dyn std::error::Error>> {
+        let mut cfg = Config::new();
+        cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
+        Ok(cfg.create_pool(Some(Runtime::Tokio1), NoTls)?)
+    }
+
+    async fn insert_event(
+        tx: &tokio_postgres::Transaction<'_>,
+        tenant: &str,
+        comment: Option<&str>,
+        meta: Value,
+        created_at: &str,
+    ) -> Result<i64, tokio_postgres::Error> {
+        let space_uri = format!("at:space/{SPACE_DID}/{POST}/skey");
+        tx.query_one(
+            SQL_INSERT_SPACE_EVENT,
+            &[
+                &tenant,
+                &SPACE_DID,
+                &POST,
+                &space_uri,
+                &space_uri,
+                &"space",
+                &SPACE_DID,
+                &None::<String>,
+                &"action",
+                &AUTHOR,
+                &comment,
+                &meta,
+                &created_at,
+            ],
+        )
+        .await?
+        .try_get(0)
+    }
+
+    async fn event_ids(
+        tx: &tokio_postgres::Transaction<'_>,
+        scope: &ReadScope,
+        filter: &SpaceEventQuery,
+    ) -> Result<Vec<i64>, ModError> {
+        let rows = query_space_events_with(tx, scope, filter).await?;
+        Ok(rows.iter().map(|r| r.id).collect())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_space_event_labels_match_exact_array_elements() -> TestResult {
+        let pool = test_pool()?;
+        let mut client = pool.get().await?;
+        let tx = client.transaction().await?;
+        let tenant = format!("did:plc:labeltenant{}", std::process::id());
+        let scope = mint_read_scope(
+            Did::parse(tenant.as_str())?,
+            false,
+            SpaceReadFilter::AllForTenant,
+        );
+        let mut ids = Vec::new();
+        for meta in [
+            json!({"createLabelVals": [], "negateLabelVals": []}),
+            json!({"createLabelVals": ["a_b"], "negateLabelVals": []}),
+            json!({"createLabelVals": [], "negateLabelVals": ["a_b"]}),
+        ] {
+            ids.push(insert_event(&tx, &tenant, None, meta, "2026-01-01T00:00:00.000Z").await?);
+        }
+        for (label, added, removed) in [
+            ("[", vec![], vec![]),
+            ("\"", vec![], vec![]),
+            ("", vec![], vec![]),
+            ("a", vec![], vec![]),
+            ("a_b", vec![ids[1]], vec![ids[2]]),
+        ] {
+            let by_added = SpaceEventQuery {
+                limit: 10,
+                added_labels: strings(&[label]),
+                ..Default::default()
+            };
+            let by_removed = SpaceEventQuery {
+                limit: 10,
+                removed_labels: strings(&[label]),
+                ..Default::default()
+            };
+            assert_eq!(
+                event_ids(&tx, &scope, &by_added).await?,
+                added,
+                "added {label:?}"
+            );
+            assert_eq!(
+                event_ids(&tx, &scope, &by_removed).await?,
+                removed,
+                "removed {label:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires-postgres"]
     async fn pg_space_filters_match_literally() -> TestResult {
-        let mut cfg = Config::new();
-        cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
-        let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls)?;
+        let pool = test_pool()?;
         let mut client = pool.get().await?;
         // Rolled back on drop, so other suites never see these rows.
         let tx = client.transaction().await?;
@@ -1183,27 +1280,7 @@ mod pg_tests {
             (None, json!({"add": ["x"]})),
         ] {
             let created_at = format!("2026-01-01T00:00:0{}.000Z", events.len());
-            let id: i64 = tx
-                .query_one(
-                    SQL_INSERT_SPACE_EVENT,
-                    &[
-                        &tenant,
-                        &SPACE_DID,
-                        &POST,
-                        &space_uri,
-                        &space_uri,
-                        &"space",
-                        &SPACE_DID,
-                        &None::<String>,
-                        &"action",
-                        &AUTHOR,
-                        &comment,
-                        &meta,
-                        &created_at,
-                    ],
-                )
-                .await?
-                .get(0);
+            let id = insert_event(&tx, &tenant, comment, meta, &created_at).await?;
             events.push(id);
         }
         let base = || SpaceEventQuery {
@@ -1234,12 +1311,11 @@ mod pg_tests {
                 vec![events[2]],
             ),
         ] {
-            let ids: Vec<i64> = query_space_events_with(&*tx, &scope, &filter)
-                .await?
-                .iter()
-                .map(|r| r.id)
-                .collect();
-            assert_eq!(ids, expected, "{filter:?}");
+            assert_eq!(
+                event_ids(&tx, &scope, &filter).await?,
+                expected,
+                "{filter:?}"
+            );
         }
         Ok(())
     }
