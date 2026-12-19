@@ -14,7 +14,8 @@ use rsky_moderation::host::OzoneHost;
 use rsky_moderation::space_remote::outbox_worker::{OutboxWorkerConfig, SpaceLabelOutboxWorker};
 use rsky_moderation::space_remote::{
     ClientAttestation, CreateRecordOutput, LabelerCallError, LabelerXrpcClient,
-    ReporterAccessChecker, SpaceCreateRecord, SpaceDeleteRecord, SpaceGetRecord, SpaceReportGate,
+    ReporterAccessChecker, ReporterStanding, SpaceCreateRecord, SpaceDeleteRecord, SpaceGetRecord,
+    SpaceReportGate,
 };
 use rsky_moderation::store::ozone_pg::aux::{
     SQL_LIST_COMMUNICATION_TEMPLATES, SQL_LIST_MEMBERS, SQL_QUERY_SAFELINK_EVENTS,
@@ -200,9 +201,18 @@ struct FakeReporterAccess {
 
 #[async_trait]
 impl ReporterAccessChecker for FakeReporterAccess {
-    async fn can_report(&self, _: &Did, _: &ModSubject, _: bool) -> Result<bool, ModError> {
+    async fn can_report(
+        &self,
+        _: &Did,
+        _: &ModSubject,
+        _: bool,
+    ) -> Result<ReporterStanding, ModError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(self.allow)
+        Ok(if self.allow {
+            ReporterStanding::Verified
+        } else {
+            ReporterStanding::Denied
+        })
     }
 }
 
@@ -1802,8 +1812,8 @@ async fn pg_all_for_tenant_isolation_and_basic_admin_ban() {
             _reporter: &Did,
             _subject: &ModSubject,
             _is_appeal: bool,
-        ) -> Result<bool, ModError> {
-            Ok(true)
+        ) -> Result<ReporterStanding, ModError> {
+            Ok(ReporterStanding::Verified)
         }
     }
     let gate = Arc::new(SpaceReportGate::new(Arc::new(AllowAllReporters), None));

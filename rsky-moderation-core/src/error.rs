@@ -18,6 +18,8 @@ pub enum ModError {
     NotImplemented(&'static str),
     #[error("service unavailable: {0}")]
     Unavailable(String),
+    #[error("rate limit exceeded: {0}")]
+    RateLimited(String),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -33,6 +35,7 @@ impl ModError {
             Self::Conflict { .. } => 400,
             Self::NotImplemented(_) => 501,
             Self::Unavailable(_) => 503,
+            Self::RateLimited(_) => 429,
             Self::Internal(_) => 500,
         }
     }
@@ -46,6 +49,7 @@ impl ModError {
             Self::Conflict { code, .. } => code,
             Self::NotImplemented(_) => "NotImplemented",
             Self::Unavailable(_) => "ServiceUnavailable",
+            Self::RateLimited(_) => "RateLimitExceeded",
             Self::Internal(_) => "InternalServerError",
         }
     }
@@ -55,7 +59,8 @@ impl ModError {
             Self::InvalidRequest(m)
             | Self::AuthRequired(m)
             | Self::Forbidden(m)
-            | Self::Unavailable(m) => m.clone(),
+            | Self::Unavailable(m)
+            | Self::RateLimited(m) => m.clone(),
             Self::NotFound { msg, .. }
             | Self::HttpNotFound { msg, .. }
             | Self::Conflict { msg, .. } => msg.clone(),

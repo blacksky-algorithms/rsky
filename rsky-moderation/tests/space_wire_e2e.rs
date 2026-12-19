@@ -55,8 +55,8 @@ use rsky_moderation::space_remote::outbox_worker::{
 };
 use rsky_moderation::space_remote::{
     ClientAttestation, CreateRecordOutput, LabelerCallError, LabelerXrpcClient,
-    ReporterAccessChecker, SpaceBlob, SpaceCreateRecord, SpaceDeleteRecord, SpaceGetBlob,
-    SpaceGetRecord, SpacesRuntime, SpacesRuntimeConfig,
+    ReporterAccessChecker, ReporterStanding, SpaceBlob, SpaceCreateRecord, SpaceDeleteRecord,
+    SpaceGetBlob, SpaceGetRecord, SpaceReportGate, SpacesRuntime, SpacesRuntimeConfig,
 };
 use rsky_moderation::store::ozone_pg::{LabelSigner, OzonePgStore};
 use rsky_moderation::store::ModerationStorage;
@@ -706,8 +706,26 @@ impl ReporterAccessChecker for AllowMemberReporter {
         reporter: &Did,
         _subject: &ModSubject,
         _is_appeal: bool,
-    ) -> Result<bool, ModError> {
-        Ok(reporter == &self.allowed_did)
+    ) -> Result<ReporterStanding, ModError> {
+        Ok(if reporter == &self.allowed_did {
+            ReporterStanding::Verified
+        } else {
+            ReporterStanding::Denied
+        })
+    }
+}
+
+struct CidCapabilityReporter;
+
+#[async_trait]
+impl ReporterAccessChecker for CidCapabilityReporter {
+    async fn can_report(
+        &self,
+        _reporter: &Did,
+        _subject: &ModSubject,
+        _is_appeal: bool,
+    ) -> Result<ReporterStanding, ModError> {
+        Ok(ReporterStanding::CidCapabilityRequired)
     }
 }
 
@@ -2307,6 +2325,94 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
     assert!(
         repo_labels_after.is_empty(),
         "expected empty labels on getRepo after negate, got: {repo_labels_after:?}"
+    );
+
+    // 10. Tiered ReporterStanding::CidCapabilityRequired against real rsky-pds.
+    let cid_cap_gate = Arc::new(SpaceReportGate::new(
+        Arc::new(CidCapabilityReporter),
+        Some((wire_client.clone(), labeler_did.clone())),
+    ));
+    let cid_cap_host = OzoneHost::new(
+        host.tenant().clone(),
+        runtime.authorizer.clone(),
+        Arc::new(SystemClock),
+        ModerationStorage::Postgres {
+            ozone: Arc::new(OzonePgStore::new(pool.clone())),
+        },
+    )
+    .with_space_report_gate(cid_cap_gate);
+    let cidless_subject = ModSubject::parse_record_uri(&subject_uri, None)?;
+    let wrong_cid_subject =
+        ModSubject::parse_record_uri(&subject_uri, Some("bafyreiwrongwirecid00000001".to_owned()))?;
+    let missing_cid_subject = ModSubject::parse_record_uri(&missing_uri, Some(post_cid.clone()))?;
+    let mut cap_denials = Vec::new();
+    for (denied_subject, denied_raw) in [
+        (
+            cidless_subject,
+            json!({ "$type": "com.atproto.repo.strongRef", "uri": subject_uri }),
+        ),
+        (space_subject.clone(), raw_space_subject.clone()),
+        (
+            wrong_cid_subject,
+            json!({ "$type": "com.atproto.repo.strongRef", "uri": subject_uri, "cid": "bafyreiwrongwirecid00000001" }),
+        ),
+        (
+            missing_cid_subject,
+            json!({ "$type": "com.atproto.repo.strongRef", "uri": missing_uri, "cid": post_cid }),
+        ),
+    ] {
+        let err = cid_cap_host
+            .create_report(
+                &outsider_caller,
+                CreateReportCmd {
+                    subject: denied_subject,
+                    raw_subject: denied_raw,
+                    reason_type: "com.atproto.moderation.defs#reasonSpam".to_owned(),
+                    reason: Some("cid cap denial".to_owned()),
+                },
+            )
+            .await
+            .expect_err("CID-capability fallback must fail closed");
+        assert!(matches!(err, ModError::Forbidden(_)), "{err:?}");
+        cap_denials.push(err.client_message());
+    }
+    assert!(
+        cap_denials.windows(2).all(|w| w[0] == w[1]),
+        "all CID-capability denials must be byte-identical: {cap_denials:?}"
+    );
+
+    let cap_ok = cid_cap_host
+        .create_report(
+            &outsider_caller,
+            CreateReportCmd {
+                subject: subject.clone(),
+                raw_subject: raw_subject.clone(),
+                reason_type: "com.atproto.moderation.defs#reasonSpam".to_owned(),
+                reason: Some("cid cap ok".to_owned()),
+            },
+        )
+        .await?;
+    let cap_ok_json = serde_json::to_value(&cap_ok)?;
+    assert!(
+        !cap_ok_json
+            .to_string()
+            .contains("hello real permissioned space wire"),
+        "createReport response must never leak hydrated record content: {cap_ok_json}"
+    );
+    let cap_snap: Option<Value> = pg
+        .query_one(
+            "SELECT snapshot_json FROM rsky_mod.space_report \
+             WHERE tenant_did = $1 AND subject_key = $2 ORDER BY id DESC LIMIT 1",
+            &[&labeler_did.as_str(), &subject.canonical_key()],
+        )
+        .await?
+        .get(0);
+    assert_eq!(
+        cap_snap
+            .as_ref()
+            .and_then(|v| v.pointer("/cid"))
+            .and_then(Value::as_str),
+        Some(post_cid.as_str())
     );
 
     Ok(())
