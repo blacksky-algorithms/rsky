@@ -6,6 +6,11 @@ use axum::response::Response;
 use axum::routing::MethodRouter;
 use axum::Router;
 use rsky_moderation_core::{ModError, VerifiedCaller};
+use std::time::Duration;
+use tower_http::cors::CorsLayer;
+
+const XRPC_PREFIX: &str = "/xrpc/";
+const CORS_MAX_AGE: Duration = Duration::from_secs(86_400);
 
 pub const PUBLIC_ROUTE_ALLOWLIST: &[&str] = &[
     "/xrpc/_health",
@@ -28,7 +33,8 @@ pub struct RegisteredRoute {
 
 pub struct TypedRouter {
     state: AppState,
-    inner: Router<AppState>,
+    xrpc_inner: Router<AppState>,
+    internal_inner: Router<AppState>,
     manifest: Vec<RegisteredRoute>,
 }
 
@@ -36,7 +42,8 @@ impl TypedRouter {
     pub fn new(state: AppState) -> Self {
         Self {
             state,
-            inner: Router::new(),
+            xrpc_inner: Router::new(),
+            internal_inner: Router::new(),
             manifest: Vec::new(),
         }
     }
@@ -49,7 +56,24 @@ impl TypedRouter {
         clippy::disallowed_methods,
         reason = "TypedRouter is the single sanctioned axum::Router route registration boundary"
     )]
-    pub fn public(mut self, path: &str, handler: MethodRouter<AppState>) -> Result<Self, ModError> {
+    fn mount(mut self, path: &str, class: RouteClass, sub: Router<AppState>) -> Self {
+        if path.starts_with(XRPC_PREFIX) {
+            self.xrpc_inner = self.xrpc_inner.merge(sub);
+        } else {
+            self.internal_inner = self.internal_inner.merge(sub);
+        }
+        self.manifest.push(RegisteredRoute {
+            path: path.to_owned(),
+            class,
+        });
+        self
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "TypedRouter is the single sanctioned axum::Router route registration boundary"
+    )]
+    pub fn public(self, path: &str, handler: MethodRouter<AppState>) -> Result<Self, ModError> {
         if !PUBLIC_ROUTE_ALLOWLIST.contains(&path) {
             return Err(ModError::Forbidden(format!(
                 "route {path} is not in PUBLIC_ROUTE_ALLOWLIST"
@@ -58,12 +82,7 @@ impl TypedRouter {
         let sub = Router::new()
             .route(path, handler)
             .layer(middleware::from_fn(inject_public_caller));
-        self.inner = self.inner.merge(sub);
-        self.manifest.push(RegisteredRoute {
-            path: path.to_owned(),
-            class: RouteClass::Public,
-        });
-        Ok(self)
+        Ok(self.mount(path, RouteClass::Public, sub))
     }
 
     #[expect(
@@ -71,7 +90,7 @@ impl TypedRouter {
         reason = "TypedRouter is the single sanctioned axum::Router route registration boundary"
     )]
     pub fn service_auth(
-        mut self,
+        self,
         path: &str,
         expected_lxm: &'static str,
         handler: MethodRouter<AppState>,
@@ -83,33 +102,30 @@ impl TypedRouter {
                 state,
                 move |st, req, next| require_service_auth(st, expected_lxm, req, next),
             ));
-        self.inner = self.inner.merge(sub);
-        self.manifest.push(RegisteredRoute {
-            path: path.to_owned(),
-            class: RouteClass::ServiceAuth,
-        });
-        self
+        self.mount(path, RouteClass::ServiceAuth, sub)
     }
 
     #[expect(
         clippy::disallowed_methods,
         reason = "TypedRouter is the single sanctioned axum::Router route registration boundary"
     )]
-    pub fn mod_command(mut self, path: &str, handler: MethodRouter<AppState>) -> Self {
+    pub fn mod_command(self, path: &str, handler: MethodRouter<AppState>) -> Self {
         let state = self.state.clone();
         let sub = Router::new()
             .route(path, handler)
             .layer(middleware::from_fn_with_state(state, require_mod_command));
-        self.inner = self.inner.merge(sub);
-        self.manifest.push(RegisteredRoute {
-            path: path.to_owned(),
-            class: RouteClass::ModCommand,
-        });
-        self
+        self.mount(path, RouteClass::ModCommand, sub)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "TypedRouter is the single sanctioned axum::Router route registration boundary"
+    )]
     pub fn into_axum_router(self) -> Router {
-        self.inner.with_state(self.state)
+        let xrpc = self
+            .xrpc_inner
+            .layer(CorsLayer::very_permissive().max_age(CORS_MAX_AGE));
+        xrpc.merge(self.internal_inner).with_state(self.state)
     }
 }
 

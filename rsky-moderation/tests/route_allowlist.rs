@@ -201,3 +201,121 @@ async fn legacy_basic_admin_is_rejected_on_internal_space_blob() {
         .expect("resp");
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
+
+const CORS_ORIGIN: &str = "https://ozone.example.test";
+const SPACE_BLOB_URI: &str = "/internal/space/blob?subjectUri=at:space/did:plc:auth00000000000000000001/community/did:plc:author000000000000000001/app.bsky.feed.post/1&cid=bafkreitest";
+
+async fn send_preflight(uri: &str, method: &str, headers: &str) -> axum::response::Response {
+    build_router(test_state())
+        .expect("router")
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri(uri)
+                .header("origin", CORS_ORIGIN)
+                .header("access-control-request-method", method)
+                .header("access-control-request-headers", headers)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp")
+}
+
+async fn send_cross_origin(method: &str, uri: &str) -> axum::response::Response {
+    build_router(test_state())
+        .expect("router")
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("origin", CORS_ORIGIN)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp")
+}
+
+fn header<'a>(resp: &'a axum::response::Response, name: &str) -> Option<&'a str> {
+    resp.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
+#[tokio::test]
+async fn cors_preflight_succeeds_on_every_xrpc_route_class_without_auth() {
+    let requested = "authorization,content-type,atproto-proxy,atproto-accept-labelers,x-mod-service-token,x-moderator-did";
+    for (uri, method, headers) in [
+        (
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            "POST",
+            "authorization,content-type",
+        ),
+        (
+            "/xrpc/com.atproto.label.queryLabels",
+            "POST",
+            "authorization,content-type",
+        ),
+        ("/xrpc/tools.ozone.moderation.emitEvent", "POST", requested),
+        (
+            "/xrpc/com.atproto.moderation.createReport",
+            "POST",
+            requested,
+        ),
+        ("/xrpc/tools.ozone.set.querySets", "GET", requested),
+    ] {
+        let resp = send_preflight(uri, method, headers).await;
+        assert!(
+            matches!(resp.status(), StatusCode::OK | StatusCode::NO_CONTENT),
+            "preflight {uri} returned {}",
+            resp.status()
+        );
+        assert_eq!(
+            header(&resp, "access-control-allow-origin"),
+            Some(CORS_ORIGIN)
+        );
+        assert_eq!(header(&resp, "access-control-max-age"), Some("86400"));
+        assert_eq!(header(&resp, "access-control-allow-methods"), Some(method));
+        assert_eq!(header(&resp, "access-control-allow-headers"), Some(headers));
+    }
+}
+
+#[tokio::test]
+async fn cors_headers_present_on_xrpc_responses_including_auth_errors() {
+    let health = send_cross_origin("GET", "/xrpc/_health").await;
+    assert_eq!(health.status(), StatusCode::OK);
+    assert_eq!(
+        header(&health, "access-control-allow-origin"),
+        Some(CORS_ORIGIN)
+    );
+
+    let denied = send_cross_origin("GET", "/xrpc/tools.ozone.moderation.queryStatuses").await;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        header(&denied, "access-control-allow-origin"),
+        Some(CORS_ORIGIN)
+    );
+}
+
+#[tokio::test]
+async fn cors_is_excluded_from_internal_routes() {
+    let responses = [
+        send_preflight(SPACE_BLOB_URI, "GET", "authorization").await,
+        send_cross_origin("GET", SPACE_BLOB_URI).await,
+    ];
+    for resp in responses {
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        for name in [
+            "access-control-allow-origin",
+            "access-control-allow-credentials",
+            "access-control-allow-headers",
+            "access-control-allow-methods",
+            "access-control-max-age",
+        ] {
+            assert_eq!(header(&resp, name), None, "{name} leaked on /internal");
+        }
+    }
+
+    let unknown = send_cross_origin("GET", "/internal/unregistered").await;
+    assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(header(&unknown, "access-control-allow-origin"), None);
+}
