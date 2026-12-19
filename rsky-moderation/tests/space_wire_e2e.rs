@@ -1,3 +1,21 @@
+//! Wire-level end-to-end test for permissioned space moderation against a real
+//! `rsky-pds` process acting as both repo host and space host.
+//!
+//! # Authorization Fidelity Ladder
+//!
+//! 1. **Full OAuth `space:` scopes** (proposal §OAuth-scopes: `getDelegationToken`
+//!    requires a covering `read` grant) — highest fidelity, not yet exercised here
+//!    because it requires an OAuth client/consent flow.
+//! 2. **Dev-mode account sessions (active in this test):** the labeler authenticates
+//!    to `com.atproto.space.getDelegationToken` using a standard `createAccount`
+//!    `accessJwt` bearer session, which `rsky-pds` accepts for full account sessions.
+//!    *Known gap:* this does not exercise OAuth `space:` scope attenuation or
+//!    rejection of under-scoped OAuth tokens.
+//! 3. **Env-pinned standalone space host (removed):** previously pinned space keys
+//!    and members via environment variables; replaced by real lexicon provisioning
+//!    (`com.atproto.space.createSpace` + `com.atproto.memberspace.putMember`) on
+//!    `rsky-pds`.
+
 #![cfg(feature = "cli")]
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -11,8 +29,6 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use deadpool_postgres::{Config, Pool, Runtime};
 use http_body_util::BodyExt as _;
-use rsky_common::sign::{public_key_from_secret, secret_key_from_hex};
-use rsky_crypto::utils::encode_did_key;
 use rsky_moderation::authz::ozone_member::OzoneMemberAuthorizer;
 use rsky_moderation::authz::ModerationAuthorizer;
 use rsky_moderation::clock::SystemClock;
@@ -46,7 +62,6 @@ use rsky_space::space_id::SpaceId;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path as FsPath, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -56,8 +71,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_postgres::NoTls;
 use tower::ServiceExt as _;
 
-const AUTHORITY_DID: &str = "did:plc:spaceauthwire00000000001";
-const AUTHORITY_KEY_HEX: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 const PDS_ADMIN_PASS: &str = "wire-e2e-pds-admin-pass";
 const DPOP_KEY_BYTES: [u8; 32] = [0x53u8; 32];
 const PNG_ATTACHED: &[u8] = &[
@@ -133,26 +146,22 @@ fn find_workspace_binary(env_var: &str, bin_name: &str) -> Result<PathBuf> {
     bail!("binary `{bin_name}` not found (set {env_var} or build with `cargo build -p {bin_name}`)")
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct FakePlcState {
+    pds_url: String,
     docs: Arc<Mutex<HashMap<String, Value>>>,
 }
 
 impl FakePlcState {
-    fn register_doc(&self, did: &str, did_key: &str, pds_url: &str, space_host_url: Option<&str>) {
-        let multibase = did_key.strip_prefix("did:key:").unwrap_or(did_key);
-        let mut services = vec![json!({
-            "id": "#atproto_pds",
-            "type": "AtprotoPersonalDataServer",
-            "serviceEndpoint": pds_url,
-        })];
-        if let Some(sh_url) = space_host_url {
-            services.push(json!({
-                "id": "#atproto_space_host",
-                "type": "AtprotoSpaceHost",
-                "serviceEndpoint": sh_url,
-            }));
+    fn new(pds_url: String) -> Self {
+        Self {
+            pds_url,
+            docs: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn register_doc(&self, did: &str, did_key: &str, pds_url: &str) {
+        let multibase = did_key.strip_prefix("did:key:").unwrap_or(did_key);
         let doc = json!({
             "id": did,
             "alsoKnownAs": [format!("at://{did}.test")],
@@ -162,11 +171,40 @@ impl FakePlcState {
                 "controller": did,
                 "publicKeyMultibase": multibase,
             }],
-            "service": services,
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": pds_url,
+            }],
         });
         if let Ok(mut guard) = self.docs.lock() {
             guard.insert(did.to_owned(), doc);
         }
+    }
+
+    fn verify_registered_did_key(&self, did: &str, expected_pds_endpoint: &str) -> Result<String> {
+        let guard = self
+            .docs
+            .lock()
+            .map_err(|_| anyhow!("fake PLC lock poisoned"))?;
+        let doc = guard
+            .get(did)
+            .ok_or_else(|| anyhow!("DID {did} not registered in fake PLC"))?;
+        let endpoint = doc
+            .pointer("/service/0/serviceEndpoint")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("missing #atproto_pds serviceEndpoint for {did}"))?;
+        if endpoint != expected_pds_endpoint {
+            bail!(
+                "unexpected #atproto_pds endpoint for {did}: got {endpoint}, expected {expected_pds_endpoint}"
+            );
+        }
+        let multibase = doc
+            .pointer("/verificationMethod/0/publicKeyMultibase")
+            .and_then(Value::as_str)
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| anyhow!("missing #atproto publicKeyMultibase for {did}"))?;
+        Ok(format!("did:key:{multibase}"))
     }
 }
 
@@ -194,12 +232,8 @@ async fn plc_post_op(
         .pointer("/verificationMethods/atproto")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let pds_endpoint = op
-        .pointer("/services/atproto_pds/endpoint")
-        .and_then(Value::as_str)
-        .unwrap_or("http://127.0.0.1:1");
     if !atproto_key.is_empty() {
-        state.register_doc(&did, atproto_key, pds_endpoint, None);
+        state.register_doc(&did, atproto_key, &state.pds_url);
     }
     Ok(Json(json!({})))
 }
@@ -286,82 +320,6 @@ fn spawn_pds(bin: &FsPath, dir: &FsPath, port: u16, plc_url: &str) -> Result<Chi
     Ok(ChildGuard { child })
 }
 
-fn spawn_space_host(
-    bin: &FsPath,
-    dir: &FsPath,
-    port: u16,
-    plc_url: &str,
-    members_csv: &str,
-) -> Result<(ChildGuard, String)> {
-    std::fs::create_dir_all(dir)?;
-    let mut cmd = Command::new(bin);
-    cmd.env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("RUST_LOG", "info")
-        .env("NO_COLOR", "1")
-        .env("SPACEHOST_AUTHORITY_DID", AUTHORITY_DID)
-        .env("SPACEHOST_SIGNING_KEY_HEX", AUTHORITY_KEY_HEX)
-        .env("SPACEHOST_POLICY", "memberspace")
-        .env("SPACEHOST_MEMBERS", members_csv)
-        .env("SPACEHOST_DB_PATH", dir.join("space_host.db"))
-        .env("SPACEHOST_PLC_URL", plc_url)
-        .env("SPACEHOST_BIND", format!("127.0.0.1:{port}"))
-        .env("SPACEHOST_PUBLIC_URL", format!("http://127.0.0.1:{port}"))
-        .env("SPACEHOST_DEV_MODE", "true")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().context("spawn rsky-space-host")?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("rsky-space-host stdout missing"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| anyhow!("rsky-space-host stderr missing"))?;
-
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    let err_buf = Arc::new(Mutex::new(String::new()));
-    let err_buf_clone = Arc::clone(&err_buf);
-    std::thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines().map_while(std::result::Result::ok) {
-            if let Ok(mut buf) = err_buf_clone.lock() {
-                buf.push_str(&line);
-                buf.push('\n');
-            }
-        }
-    });
-    std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(std::result::Result::ok) {
-            if let Some(pos) = line.find("space=") {
-                let tail = &line[pos + "space=".len()..];
-                let uri = tail
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or_default()
-                    .trim_matches('"')
-                    .to_owned();
-                if !uri.is_empty() {
-                    let _ = tx.send(uri);
-                }
-            }
-        }
-    });
-
-    let space_alpha_uri = match rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(uri) => uri,
-        Err(e) => {
-            let err_text = err_buf.lock().map(|g| g.clone()).unwrap_or_default();
-            bail!("read startup space URI from rsky-space-host failed ({e}); stderr: {err_text}");
-        }
-    };
-
-    Ok((ChildGuard { child }, space_alpha_uri))
-}
-
 async fn create_pds_account(
     http: &reqwest::Client,
     pds_url: &str,
@@ -418,7 +376,6 @@ struct RealSpaceWireClient {
     http: reqwest::Client,
     pds_url: String,
     pds_public_url: String,
-    space_host_url: String,
     authority_did_key: String,
     labeler_access_jwt: String,
     dpop_key: Jwk,
@@ -431,7 +388,6 @@ impl RealSpaceWireClient {
         http: reqwest::Client,
         pds_url: String,
         pds_public_url: String,
-        space_host_url: String,
         authority_did_key: String,
         labeler_access_jwt: String,
     ) -> Result<Self> {
@@ -441,7 +397,6 @@ impl RealSpaceWireClient {
             http,
             pds_url,
             pds_public_url,
-            space_host_url,
             authority_did_key,
             labeler_access_jwt,
             dpop_key,
@@ -496,26 +451,27 @@ impl RealSpaceWireClient {
             .map_err(|e| LabelerCallError::Permanent(format!("invalid space ref: {e}")))?;
         let alpha_space_uri = space_id.uri();
         let path = "/xrpc/com.atproto.space.getSpaceCredential";
-        let htu = format!("{}{path}", self.space_host_url);
+        let htu = format!("{}{path}", self.pds_public_url);
         let proof = self
             .sign_dpop("POST", &htu, None)
             .map_err(|e| LabelerCallError::Permanent(e.to_string()))?;
 
         let resp = self
             .http
-            .post(&htu)
+            .post(format!("{}{path}", self.pds_url))
             .header("Authorization", format!("Bearer {delegation}"))
             .header("DPoP", proof)
             .json(&json!({ "space": alpha_space_uri }))
             .send()
             .await
-            .map_err(|e| LabelerCallError::Transient(format!("space-host request failed: {e}")))?;
+            .map_err(|e| {
+                LabelerCallError::Transient(format!("pds getSpaceCredential failed: {e}"))
+            })?;
 
         let status = resp.status();
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| LabelerCallError::Transient(format!("bad space-host json: {e}")))?;
+        let body: Value = resp.json().await.map_err(|e| {
+            LabelerCallError::Transient(format!("bad getSpaceCredential json: {e}"))
+        })?;
         if !status.is_success() {
             return Err(if status == StatusCode::FORBIDDEN {
                 LabelerCallError::SpaceForbidden
@@ -531,7 +487,7 @@ impl RealSpaceWireClient {
             .ok_or_else(|| LabelerCallError::Permanent("missing credential field".to_owned()))?
             .to_owned();
 
-        // Cryptographically verify the credential minted by rsky-space-host
+        // Cryptographically verify the credential minted by rsky-pds
         // using rsky_space::credential against the authority's did:key.
         let decoded = decode_space_cred(&cred)
             .map_err(|e| LabelerCallError::Permanent(format!("decode credential failed: {e}")))?;
@@ -887,22 +843,14 @@ fn pg_pool() -> Result<Pool> {
 #[ignore = "requires-postgres-and-space-binaries"]
 async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
     let pds_bin = find_workspace_binary("RSKY_PDS_BIN", "rsky-pds")?;
-    let sh_bin = find_workspace_binary("RSKY_SPACE_HOST_BIN", "rsky-space-host")?;
 
     let tmp = TempDirGuard::create("rsky-mod-space-wire")?;
     let pds_port = free_port()?;
-    let sh_port = free_port()?;
     let pds_url = format!("http://127.0.0.1:{pds_port}");
     let pds_public_url = format!("http://localhost:{pds_port}");
-    let sh_url = format!("http://127.0.0.1:{sh_port}");
 
-    let authority_sk = secret_key_from_hex(AUTHORITY_KEY_HEX)?;
-    let authority_pk = public_key_from_secret(&authority_sk);
-    let authority_did_key = encode_did_key(&authority_pk);
-
-    let plc_state = FakePlcState::default();
-    plc_state.register_doc(AUTHORITY_DID, &authority_did_key, &pds_url, Some(&sh_url));
-    let plc_port = start_fake_plc(plc_state).await?;
+    let plc_state = FakePlcState::new(pds_url.clone());
+    let plc_port = start_fake_plc(plc_state.clone()).await?;
     let plc_url = format!("http://127.0.0.1:{plc_port}");
 
     let _pds_guard = spawn_pds(&pds_bin, &tmp.path().join("pds"), pds_port, &plc_url)?;
@@ -911,25 +859,93 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
         .build()?;
     wait_for_health(&http, &pds_url, "rsky-pds").await?;
 
+    // 0. Create 4 accounts on rsky-pds (space authority, author, labeler, moderator)
+    // and confirm each is registered in fake PLC with #atproto_pds and #atproto key.
+    let (authority_did_str, authority_jwt) =
+        create_pds_account(&http, &pds_url, "authority").await?;
     let (author_did_str, author_jwt) = create_pds_account(&http, &pds_url, "author").await?;
     let (labeler_did_str, labeler_jwt) = create_pds_account(&http, &pds_url, "labeler").await?;
+    let (moderator_did_str, _moderator_jwt) =
+        create_pds_account(&http, &pds_url, "moderator").await?;
+
+    let authority_did_key = plc_state.verify_registered_did_key(&authority_did_str, &pds_url)?;
+    let _ = plc_state.verify_registered_did_key(&author_did_str, &pds_url)?;
+    let _ = plc_state.verify_registered_did_key(&labeler_did_str, &pds_url)?;
+    let _ = plc_state.verify_registered_did_key(&moderator_did_str, &pds_url)?;
+
     let labeler_did = Did::parse(labeler_did_str.clone())?;
     let reporter_did = Did::parse(author_did_str.clone())?;
+    let moderator_did = Did::parse(moderator_did_str.clone())?;
 
-    let members_csv = format!("{author_did_str},{labeler_did_str}");
-    let (_sh_guard, space_alpha_uri) = spawn_space_host(
-        &sh_bin,
-        &tmp.path().join("space-host"),
-        sh_port,
-        &plc_url,
-        &members_csv,
-    )?;
-    wait_for_health(&http, &sh_url, "rsky-space-host").await?;
+    // 0b. Space authority provisions a real memberspace via com.atproto.space.createSpace.
+    let space_type = "com.example.community";
+    let create_space_resp = http
+        .post(format!("{pds_url}/xrpc/com.atproto.space.createSpace"))
+        .header("Authorization", format!("Bearer {authority_jwt}"))
+        .json(&json!({
+            "spaceType": space_type,
+            "policy": {
+                "$type": "com.atproto.memberspace.policy",
+                "publishPolicy": true,
+                "publishMembers": true,
+            }
+        }))
+        .send()
+        .await?;
+    if !create_space_resp.status().is_success() {
+        let body = create_space_resp.text().await.unwrap_or_default();
+        bail!("com.atproto.space.createSpace failed: {body}");
+    }
+    let create_space_body: Value = create_space_resp.json().await?;
+    let space_alpha_uri = create_space_body["uri"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing uri in createSpace response: {create_space_body}"))?
+        .to_owned();
+    let space_beta_ref = create_space_body["space"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing space in createSpace response: {create_space_body}"))?
+        .to_owned();
 
-    let space_id = SpaceId::parse(&space_alpha_uri)
-        .map_err(|e| anyhow!("invalid space uri from rsky-space-host: {e}"))?;
+    let space_id = SpaceId::parse(&space_beta_ref)
+        .map_err(|e| anyhow!("invalid space ref from createSpace: {e}"))?;
+    assert!(!space_id.skey.is_empty());
+    assert_eq!(space_id.authority, authority_did_str);
+    assert_eq!(space_id.space_type, space_type);
+    assert_eq!(
+        space_alpha_uri,
+        format!(
+            "at://{authority_did_str}/space/{space_type}/{}",
+            space_id.skey
+        )
+    );
+    assert_eq!(
+        space_beta_ref,
+        format!(
+            "at:space/{authority_did_str}/{space_type}/{}",
+            space_id.skey
+        )
+    );
     let space_ref =
-        SpaceRef::parse(&space_id.space_ref()).map_err(|e| anyhow!("invalid space ref: {e}"))?;
+        SpaceRef::parse(&space_beta_ref).map_err(|e| anyhow!("invalid space ref: {e}"))?;
+
+    // 0c. Space authority grants author and labeler read+write access via memberspace.putMember.
+    for member_did in [&author_did_str, &labeler_did_str] {
+        let put_resp = http
+            .post(format!("{pds_url}/xrpc/com.atproto.memberspace.putMember"))
+            .header("Authorization", format!("Bearer {authority_jwt}"))
+            .json(&json!({
+                "space": space_beta_ref,
+                "did": member_did,
+                "read": true,
+                "write": true,
+            }))
+            .send()
+            .await?;
+        if !put_resp.status().is_success() {
+            let body = put_resp.text().await.unwrap_or_default();
+            bail!("memberspace.putMember for {member_did} failed: {body}");
+        }
+    }
 
     // 1. Author uploads two real PNG blobs to rsky-pds and writes a space post referencing ONLY blob_attached.
     let upload_blob = |bytes: &'static [u8]| {
@@ -1026,24 +1042,56 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
         bail!("author second space createRecord failed: {body}");
     }
 
+    // Also create a public post by the same author via com.atproto.repo.createRecord on the same PDS.
+    let public_post_rkey = "3kpublicpost01";
+    let public_post_resp = http
+        .post(format!("{pds_url}/xrpc/com.atproto.repo.createRecord"))
+        .header("Authorization", format!("Bearer {author_jwt}"))
+        .json(&json!({
+            "repo": author_did_str,
+            "collection": "app.bsky.feed.post",
+            "rkey": public_post_rkey,
+            "record": {
+                "$type": "app.bsky.feed.post",
+                "text": "hello public post alongside permissioned space",
+                "createdAt": "2026-12-18T12:00:02.000Z",
+            }
+        }))
+        .send()
+        .await?;
+    if !public_post_resp.status().is_success() {
+        let body = public_post_resp.text().await.unwrap_or_default();
+        bail!("author public repo createRecord failed: {body}");
+    }
+    let public_post_body: Value = public_post_resp.json().await?;
+    assert_eq!(
+        public_post_body["uri"].as_str(),
+        Some(format!("at://{author_did_str}/app.bsky.feed.post/{public_post_rkey}").as_str())
+    );
+    assert!(
+        public_post_body["cid"]
+            .as_str()
+            .is_some_and(|c| !c.is_empty()),
+        "expected non-empty cid in public repo createRecord response"
+    );
+
     // 2. Wire real HTTP LabelerXrpcClient + SpacesRuntime + OzoneHost against Postgres.
     let wire_client = Arc::new(RealSpaceWireClient::new(
         http.clone(),
         pds_url.clone(),
         pds_public_url,
-        sh_url,
         authority_did_key,
         labeler_jwt,
     )?);
 
-    // 2a. Explicitly verify credential issuance & cryptographic verification against rsky-space-host.
+    // 2a. Explicitly verify credential issuance & cryptographic verification against rsky-pds.
     let cred = wire_client
         .fetch_and_verify_space_credential(&labeler_did, &space_ref)
         .await
         .map_err(|e| anyhow!("credential issuance failed: {e}"))?;
     let decoded_cred =
         decode_space_cred(&cred).map_err(|e| anyhow!("decode minted credential failed: {e}"))?;
-    assert_eq!(decoded_cred.claims.iss, AUTHORITY_DID);
+    assert_eq!(decoded_cred.claims.iss, authority_did_str);
     assert_eq!(decoded_cred.claims.sub, space_alpha_uri);
     assert!(decoded_cred.claims.cnf.is_some());
 
@@ -1057,7 +1105,7 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
         clock: Arc::clone(&clock),
         public_authorizer: Arc::new(OzoneMemberAuthorizer::with_store(Arc::clone(&ozone_store))),
         delegated_authorizer: Arc::new(ScopedSpaceAuthorizer {
-            authorized_mod_did: labeler_did.clone(),
+            authorized_mod_did: moderator_did.clone(),
             allowed_space_uri: space_ref.to_string(),
         }),
         peer_mod_policy: PeerModPolicy::default(),
@@ -1160,7 +1208,7 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
                 .method("GET")
                 .uri(blob_url(&blob_attached_cid))
                 .header("x-mod-service-token", mod_service_token)
-                .header("x-moderator-did", labeler_did.as_str())
+                .header("x-moderator-did", moderator_did.as_str())
                 .body(Body::empty())?,
         )
         .await?;
@@ -1204,7 +1252,7 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
                 .method("GET")
                 .uri(blob_url(&blob_unreferenced_cid))
                 .header("x-mod-service-token", mod_service_token)
-                .header("x-moderator-did", labeler_did.as_str())
+                .header("x-moderator-did", moderator_did.as_str())
                 .body(Body::empty())?,
         )
         .await?;
@@ -1254,7 +1302,7 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
     // 4. modEventTakedown -> SpaceLabelOutboxWorker -> real rsky-pds com.atproto.space.createRecord.
     let mod_caller = VerifiedCaller::DelegatedService {
         service: DelegatedServiceKind::ModeratorApp,
-        acting_did: labeler_did.clone(),
+        acting_did: moderator_did.clone(),
     };
     host.emit_event(
         &mod_caller,
@@ -1265,7 +1313,7 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
                 "comment": "wire e2e takedown"
             }),
             raw_subject: raw_subject.clone(),
-            created_by: labeler_did.clone(),
+            created_by: moderator_did.clone(),
             subject_blob_cids: Vec::new(),
             mod_tool: None,
             external_id: None,
@@ -1337,7 +1385,7 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
                 "comment": "wire e2e reverse takedown"
             }),
             raw_subject,
-            created_by: labeler_did.clone(),
+            created_by: moderator_did,
             subject_blob_cids: Vec::new(),
             mod_tool: None,
             external_id: None,
