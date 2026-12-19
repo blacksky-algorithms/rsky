@@ -273,6 +273,8 @@ jobs:
   rsky-moderation-fast:
     needs: determine-workspace-members
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     timeout-minutes: 30
     if: |
       contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-moderation') ||
