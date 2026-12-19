@@ -1797,7 +1797,14 @@ mod pg_bridge {
             mod_tool: row
                 .mod_tool
                 .as_ref()
-                .and_then(|v| ModTool::parse_value(v).ok()),
+                .filter(|v| !v.is_null())
+                .and_then(|v| {
+                    ModTool::from_stored_value(v)
+                        .inspect_err(|e| {
+                            tracing::warn!(event_id = row.id, error = %e, "stored modTool is malformed");
+                        })
+                        .ok()
+                }),
         }
     }
 

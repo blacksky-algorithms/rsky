@@ -1,6 +1,6 @@
 use crate::error::ModError;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "$type")]
@@ -343,29 +343,83 @@ pub struct ModTool {
     pub meta: Option<Value>,
 }
 
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
+
+/// Mirrors JavaScript's `Number.isSafeInteger`, under which `1.0` is the integer `1`.
+fn safe_integer(n: &Number) -> Option<i64> {
+    n.as_i64()
+        .or_else(|| {
+            n.as_f64()
+                .filter(|f| n.is_f64() && f.fract() == 0.0 && f.abs() <= MAX_SAFE_INTEGER_F64)
+                .map(|f| f as i64)
+        })
+        .filter(|i| (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(i))
+}
+
+fn is_lex_value(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => safe_integer(n).is_some(),
+        Value::Array(items) => items.iter().all(is_lex_value),
+        Value::Object(map) => map.values().all(is_lex_value),
+        Value::Null | Value::Bool(_) | Value::String(_) => true,
+    }
+}
+
+fn sanitize_unsafe_integers(value: &Value) -> Value {
+    match value {
+        Value::Number(n) => {
+            safe_integer(n).map_or_else(|| Value::String(n.to_string()), Value::from)
+        }
+        Value::Array(items) => items.iter().map(sanitize_unsafe_integers).collect(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| (k.clone(), sanitize_unsafe_integers(v)))
+            .collect(),
+        Value::Null | Value::Bool(_) | Value::String(_) => value.clone(),
+    }
+}
+
 impl ModTool {
     pub fn parse_value(value: &Value) -> Result<Self, ModError> {
+        let (name, meta) = Self::split(value)?;
+        if let Some(meta) = meta {
+            if !meta.is_object() {
+                return Err(ModError::InvalidRequest(
+                    "modTool.meta must be an object".to_owned(),
+                ));
+            }
+            if !is_lex_value(meta) {
+                return Err(ModError::InvalidRequest(
+                    "modTool.meta numbers must be safe integers".to_owned(),
+                ));
+            }
+        }
+        Ok(Self {
+            name,
+            meta: meta.cloned(),
+        })
+    }
+
+    /// Lenient counterpart of `parse_value` for rows that predate input validation.
+    pub fn from_stored_value(value: &Value) -> Result<Self, ModError> {
+        let (name, meta) = Self::split(value)?;
+        Ok(Self {
+            name,
+            meta: meta.map(sanitize_unsafe_integers),
+        })
+    }
+
+    fn split(value: &Value) -> Result<(String, Option<&Value>), ModError> {
         let obj = value
             .as_object()
             .ok_or_else(|| ModError::InvalidRequest("modTool must be an object".to_owned()))?;
         let name = obj
             .get("name")
             .and_then(Value::as_str)
-            .filter(|n| !n.is_empty())
-            .ok_or_else(|| {
-                ModError::InvalidRequest("modTool.name must be a non-empty string".to_owned())
-            })?
+            .ok_or_else(|| ModError::InvalidRequest("modTool.name must be a string".to_owned()))?
             .to_owned();
-        let meta = match obj.get("meta") {
-            None | Some(Value::Null) => None,
-            Some(m @ Value::Object(_)) => Some(m.clone()),
-            Some(_) => {
-                return Err(ModError::InvalidRequest(
-                    "modTool.meta must be an object".to_owned(),
-                ))
-            }
-        };
-        Ok(Self { name, meta })
+        Ok((name, obj.get("meta").filter(|m| !m.is_null())))
     }
 }
 
@@ -841,14 +895,62 @@ mod tests {
             json!({}),
             json!({ "name": null }),
             json!({ "name": 7 }),
-            json!({ "name": "" }),
             json!({ "name": "automod", "meta": "batch" }),
             json!({ "name": "automod", "meta": [1] }),
+            json!({ "name": "automod", "meta": { "n": 1.5 } }),
+            json!({ "name": "automod", "meta": { "a": [{ "n": 9_007_199_254_740_992_i64 }] } }),
+            json!({ "name": "automod", "meta": { "n": -9_007_199_254_740_992_i64 } }),
+            json!({ "name": "automod", "meta": { "n": u64::MAX } }),
         ] {
             assert!(
                 matches!(ModTool::parse_value(&raw), Err(ModError::InvalidRequest(_))),
                 "{raw} must be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn mod_tool_parse_accepts_empty_name_and_safe_integer_bounds() {
+        for raw in [
+            json!({ "name": "" }),
+            json!({ "name": "", "meta": {
+                "max": 9_007_199_254_740_991_i64,
+                "min": -9_007_199_254_740_991_i64,
+                "nested": [true, null, "x", { "n": 1.0 }],
+            } }),
+        ] {
+            let tool = ModTool::parse_value(&raw).expect("parse");
+            assert_eq!(serde_json::to_value(&tool).expect("serialize"), raw);
+        }
+    }
+
+    #[test]
+    fn mod_tool_stored_value_sanitizes_unsafe_numbers_without_rejecting() {
+        let stored = json!({ "name": "", "meta": {
+            "safe": 9_007_199_254_740_991_i64,
+            "over": 9_007_199_254_740_992_i64,
+            "under": -9_007_199_254_740_992_i64,
+            "unsigned": u64::MAX,
+            "nested": [{ "float": 1.5, "integral": 2.0 }],
+        } });
+        let tool = ModTool::from_stored_value(&stored).expect("stored");
+        assert_eq!(
+            serde_json::to_value(&tool).expect("serialize"),
+            json!({ "name": "", "meta": {
+                "safe": 9_007_199_254_740_991_i64,
+                "over": "9007199254740992",
+                "under": "-9007199254740992",
+                "unsigned": "18446744073709551615",
+                "nested": [{ "float": "1.5", "integral": 2 }],
+            } })
+        );
+        for meta in [json!("legacy"), json!([1, 2])] {
+            let tool = ModTool::from_stored_value(&json!({ "name": "t", "meta": meta }))
+                .expect("non-object meta");
+            assert_eq!(tool.meta, Some(meta));
+        }
+        for raw in [json!("automod"), json!({}), json!({ "name": 7 })] {
+            assert!(ModTool::from_stored_value(&raw).is_err(), "{raw}");
         }
     }
 }

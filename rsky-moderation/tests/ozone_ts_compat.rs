@@ -1541,7 +1541,7 @@ async fn oracle_mod_tool_and_external_id_parity() {
     let client = reqwest::Client::new();
     wait_oracle_healthy(&client, &harness.ozone_url).await;
     let ts = harness.ozone_url.as_str();
-    let (app, _ozone, _pool) = build_rsky_app(&harness.pg_url).await;
+    let (app, _ozone, pool) = build_rsky_app(&harness.pg_url).await;
     let auth = basic_admin_header();
 
     let body = |did: &str, ev: &str, extra: Value| {
@@ -1598,6 +1598,62 @@ async fn oracle_mod_tool_and_external_id_parity() {
         assert_eq!(st, 200);
         assert_eq!(via_rsky["modTool"], tool);
         assert_eq!(via_ts["modTool"], tool);
+    }
+
+    // An empty name is valid, and both servers echo it with its meta.
+    let unnamed = json!({ "name": "", "meta": { "n": 9_007_199_254_740_991_i64 } });
+    let unnamed_rsky = body(
+        "did:plc:synthtoolemptyrsky000001",
+        "modEventComment",
+        json!({ "modTool": unnamed }),
+    );
+    let unnamed_ts = body(
+        "did:plc:synthtoolemptyts00000001",
+        "modEventComment",
+        json!({ "modTool": unnamed }),
+    );
+    let (st, via_rsky) = send_json(&app, "POST", EMIT, Some(&auth), Some(unnamed_rsky)).await;
+    assert_eq!(st, StatusCode::OK, "{via_rsky}");
+    let (st, via_ts) = send_ts(&client, ts, "POST", EMIT, &auth, Some(&unnamed_ts)).await;
+    assert_eq!(st, 200, "{via_ts}");
+    assert_eq!(via_rsky["modTool"], unnamed);
+    assert_eq!(via_ts["modTool"], unnamed);
+
+    // Rows stored before input validation read back identically from both servers.
+    let pg = pool.get().await.expect("pg");
+    let uri = format!(
+        "/xrpc/tools.ozone.moderation.getEvent?id={}",
+        via_rsky["id"]
+    );
+    for (stored, expected) in [
+        (
+            json!({ "name": "", "meta": {
+                "big": 9_007_199_254_740_992_i64,
+                "nested": [{ "neg": -9_007_199_254_740_992_i64, "ok": 7, "float": 1.5 }]
+            } }),
+            json!({ "name": "", "meta": {
+                "big": "9007199254740992",
+                "nested": [{ "neg": "-9007199254740992", "ok": 7, "float": "1.5" }]
+            } }),
+        ),
+        (
+            json!({ "name": "legacy", "meta": "free text" }),
+            json!({ "name": "legacy", "meta": "free text" }),
+        ),
+    ] {
+        let id = i32::try_from(via_rsky["id"].as_i64().expect("id")).expect("i32 id");
+        pg.execute(
+            r#"UPDATE public.moderation_event SET "modTool" = $1 WHERE id = $2"#,
+            &[&stored, &id],
+        )
+        .await
+        .expect("seed modTool");
+        let (st, via_rsky) = send_json(&app, "GET", &uri, Some(&auth), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, via_ts) = send_ts(&client, ts, "GET", &uri, &auth, None).await;
+        assert_eq!(st, 200, "{via_ts}");
+        assert_eq!(via_ts["modTool"], expected);
+        assert_eq!(via_rsky["modTool"], expected);
     }
 
     // An event without modTool omits the key and is excluded by both filters.
@@ -1691,6 +1747,7 @@ async fn oracle_mod_tool_and_external_id_parity() {
         json!({ "modTool": {} }),
         json!({ "modTool": { "name": 7 } }),
         json!({ "modTool": { "name": "x", "meta": "str" } }),
+        json!({ "modTool": { "name": "x", "meta": { "n": 1.5 } } }),
         json!({ "externalId": 7 }),
     ] {
         let bad = body(rsky_did, "modEventComment", extra.clone());
@@ -1699,6 +1756,16 @@ async fn oracle_mod_tool_and_external_id_parity() {
         assert_eq!((ts_st, rsky_st.as_u16()), (400, 400), "{extra}");
         assert_eq!(rsky_err["error"], "InvalidRequest", "{extra}");
     }
+
+    // Deliberately stricter than 0.10.9, which accepts integers JavaScript cannot represent.
+    let unsafe_int = body(
+        rsky_did,
+        "modEventComment",
+        json!({ "modTool": { "name": "x", "meta": { "a": [9_007_199_254_740_992_i64] } } }),
+    );
+    let (ts_st, _) = send_ts(&client, ts, "POST", EMIT, &auth, Some(&unsafe_int)).await;
+    let (rsky_st, _) = send_json(&app, "POST", EMIT, Some(&auth), Some(unsafe_int)).await;
+    assert_eq!((ts_st, rsky_st.as_u16()), (200, 400));
 }
 
 /// The detail views need `getAccountInfos` from the appview; everything else is forwarded.

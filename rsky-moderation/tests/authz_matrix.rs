@@ -838,3 +838,42 @@ async fn multi_subject_grants_are_folded_and_conflicting_actors_fail_closed() {
     assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
     assert_ne!(status, StatusCode::UNAUTHORIZED, "{body}");
 }
+
+#[tokio::test]
+async fn space_emit_event_rejects_mod_tool_and_external_id() {
+    use http_body_util::BodyExt as _;
+
+    let app = build_router(state_with(Arc::new(AllowEverythingAuthorizer))).expect("router");
+    for (key, value) in [
+        ("modTool", json!({ "name": "automod" })),
+        ("externalId", json!("ext-1")),
+    ] {
+        let mut body = json!({
+            "event": { "$type": "tools.ozone.moderation.defs#modEventAcknowledge" },
+            "subject": {
+                "$type": "com.atproto.repo.strongRef",
+                "uri": "at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c",
+                "cid": "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+            },
+            "createdBy": MOD_DID
+        });
+        body[key] = value;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/xrpc/tools.ozone.moderation.emitEvent")
+            .header("content-type", "application/json")
+            .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
+            .header(HEADER_MODERATOR_DID, MOD_DID)
+            .body(Body::from(body.to_string()))
+            .expect("req");
+        let resp = app.clone().oneshot(req).await.expect("resp");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{key}");
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        let err: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(err["error"], "InvalidRequest");
+        assert_eq!(
+            err["message"],
+            "modTool and externalId are not supported on space subjects"
+        );
+    }
+}

@@ -142,6 +142,11 @@ pub(crate) async fn do_space_emit_event(
     authorized: Authorized<EmitEventCmd>,
 ) -> Result<Value, ModError> {
     let (cmd, grant) = authorized.into_parts();
+    if cmd.mod_tool.is_some() || cmd.external_id.is_some() {
+        return Err(ModError::InvalidRequest(
+            "modTool and externalId are not supported on space subjects".to_owned(),
+        ));
+    }
     enforce_label_allowlist(&cmd.event, &grant)?;
     match host.storage() {
         ModerationStorage::InMemoryStub => {
