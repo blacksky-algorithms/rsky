@@ -16,4 +16,5 @@ disallowed-methods = [
     { path = "axum::Router::nest_service", reason = "Register routes only through TypedRouter" },
     { path = "axum::Router::merge", reason = "Register routes only through TypedRouter" },
     { path = "axum::Router::fallback", reason = "Register routes only through TypedRouter" },
+    { path = "axum::Router::layer", reason = "Use route_layer for per-route middleware; Router::layer wraps fallbacks" },
 ]

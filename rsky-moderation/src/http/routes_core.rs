@@ -31,7 +31,7 @@ pub fn register_core_routes(mut router: TypedRouter) -> Result<TypedRouter, ModE
         "/xrpc/com.atproto.moderation.createReport",
         "com.atproto.moderation.createReport",
         post(create_report),
-    );
+    )?;
 
     router = router
         .mod_command("/xrpc/tools.ozone.moderation.emitEvent", post(emit_event))?

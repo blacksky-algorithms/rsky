@@ -1,12 +1,13 @@
 use crate::http::auth_extract::{extract_mod_command_caller, extract_service_auth_caller};
 use crate::http::{ApiError, AppState};
 use axum::extract::{Request, State};
-use axum::http::Method;
+use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::Response;
-use axum::routing::MethodRouter;
-use axum::Router;
-use rsky_moderation_core::{ModError, VerifiedCaller};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, MethodRouter};
+use axum::{Json, Router};
+use rsky_moderation_core::{ModError, Nsid, VerifiedCaller};
+use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use tower_http::cors::{AllowHeaders, Any, CorsLayer};
@@ -83,7 +84,7 @@ impl TypedRouter {
         }
         let sub = Router::new()
             .route(path, handler)
-            .layer(middleware::from_fn(inject_public_caller));
+            .route_layer(middleware::from_fn(inject_public_caller));
         Ok(self.mount(path, RouteClass::Public, sub))
     }
 
@@ -96,15 +97,18 @@ impl TypedRouter {
         path: &str,
         expected_lxm: &'static str,
         handler: MethodRouter<AppState>,
-    ) -> Self {
+    ) -> Result<Self, ModError> {
+        let _ = Nsid::parse(expected_lxm).map_err(|_| {
+            ModError::InvalidRequest(format!("route {path} has invalid lxm NSID: {expected_lxm}"))
+        })?;
         let state = self.state.clone();
         let sub = Router::new()
             .route(path, handler)
-            .layer(middleware::from_fn_with_state(
+            .route_layer(middleware::from_fn_with_state(
                 state,
                 move |st, req, next| require_service_auth(st, expected_lxm, req, next),
             ));
-        self.mount(path, RouteClass::ServiceAuth, sub)
+        Ok(self.mount(path, RouteClass::ServiceAuth, sub))
     }
 
     /// Registers an `/xrpc/{nsid}` route whose service-auth JWT `lxm` must equal `{nsid}`.
@@ -128,6 +132,11 @@ impl TypedRouter {
         expected_lxm: &'static str,
         handler: MethodRouter<AppState>,
     ) -> Result<Self, ModError> {
+        if path.starts_with(XRPC_PREFIX) {
+            return Err(ModError::InvalidRequest(format!(
+                "route {path} is under {XRPC_PREFIX} and must use mod_command"
+            )));
+        }
         self.mount_mod_command(path, expected_lxm, handler)
     }
 
@@ -141,16 +150,14 @@ impl TypedRouter {
         expected_lxm: &str,
         handler: MethodRouter<AppState>,
     ) -> Result<Self, ModError> {
-        if expected_lxm.trim().is_empty() {
-            return Err(ModError::InvalidRequest(format!(
-                "route {path} has an empty lxm"
-            )));
-        }
+        let _ = Nsid::parse(expected_lxm).map_err(|_| {
+            ModError::InvalidRequest(format!("route {path} has invalid lxm NSID: {expected_lxm}"))
+        })?;
         let state = self.state.clone();
         let expected_lxm: Arc<str> = Arc::from(expected_lxm);
         let sub = Router::new()
             .route(path, handler)
-            .layer(middleware::from_fn_with_state(
+            .route_layer(middleware::from_fn_with_state(
                 state,
                 move |st, req, next| require_mod_command(st, Arc::clone(&expected_lxm), req, next),
             ));
@@ -159,7 +166,7 @@ impl TypedRouter {
 
     #[expect(
         clippy::disallowed_methods,
-        reason = "TypedRouter is the single sanctioned axum::Router route registration boundary"
+        reason = "TypedRouter is the single sanctioned axum::Router route registration and XRPC CORS boundary"
     )]
     pub fn into_axum_router(self) -> Router {
         let cors = CorsLayer::new()
@@ -175,9 +182,23 @@ impl TypedRouter {
             ])
             .allow_headers(AllowHeaders::mirror_request())
             .max_age(CORS_MAX_AGE);
-        let xrpc = self.xrpc_inner.layer(cors);
+        let xrpc = self
+            .xrpc_inner
+            .route("/xrpc/{*rest}", any(xrpc_method_not_implemented))
+            .layer(cors);
         xrpc.merge(self.internal_inner).with_state(self.state)
     }
+}
+
+async fn xrpc_method_not_implemented() -> Response {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "error": "MethodNotImplemented",
+            "message": "Method Not Implemented",
+        })),
+    )
+        .into_response()
 }
 
 async fn inject_public_caller(mut req: Request, next: Next) -> Response {

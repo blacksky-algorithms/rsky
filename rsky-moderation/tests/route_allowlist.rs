@@ -315,8 +315,95 @@ async fn cors_is_excluded_from_internal_routes() {
     }
 
     let unknown = send_cross_origin("GET", "/internal/unregistered").await;
-    assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(header(&unknown, "access-control-allow-origin"), None);
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    for name in [
+        "access-control-allow-origin",
+        "access-control-allow-credentials",
+        "access-control-allow-headers",
+        "access-control-allow-methods",
+        "access-control-max-age",
+    ] {
+        assert_eq!(
+            header(&unknown, name),
+            None,
+            "{name} leaked on /internal/unregistered"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unregistered_xrpc_returns_501_with_cors_and_preflight_succeeds() {
+    use http_body_util::BodyExt as _;
+
+    let path = "/xrpc/tools.ozone.queue.listQueues";
+    let preflight = send_preflight(path, "GET", "authorization").await;
+    assert!(
+        matches!(preflight.status(), StatusCode::OK | StatusCode::NO_CONTENT),
+        "preflight {path} returned {}",
+        preflight.status()
+    );
+    assert_eq!(header(&preflight, "access-control-allow-origin"), Some("*"));
+    assert_eq!(header(&preflight, "access-control-max-age"), Some("86400"));
+    assert_eq!(header(&preflight, "access-control-allow-credentials"), None);
+
+    let unauth = send_cross_origin("GET", path).await;
+    assert_eq!(unauth.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(header(&unauth, "access-control-allow-origin"), Some("*"));
+    assert_eq!(header(&unauth, "access-control-allow-credentials"), None);
+    let body_bytes = unauth.into_body().collect().await.expect("body").to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body_bytes).expect("json");
+    assert_eq!(json["error"], "MethodNotImplemented");
+
+    let sk = rsky_common::sign::secret_key_from_hex(
+        "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+    )
+    .expect("sk");
+    let jwt = rsky_oauth::service_jwt::create_service_jwt(
+        &rsky_oauth::service_jwt::ServiceJwtPayload {
+            iss: "did:plc:synthmod0000000000000001".to_owned(),
+            aud: "did:plc:synthlabeler000000000001".to_owned(),
+            exp: 1_900_000_600,
+            iat: Some(1_900_000_000),
+            lxm: Some("tools.ozone.queue.listQueues".to_owned()),
+            jti: Some("jti-unregistered".to_owned()),
+        },
+        rsky_crypto::constants::SECP256K1_JWT_ALG,
+        |msg| {
+            rsky_common::sign::sign_sha256_bytes(msg, &sk)
+                .map(|sig| sig.to_vec())
+                .map_err(|_| ServiceJwtError::BadJwtSignature)
+        },
+    )
+    .expect("jwt");
+    let authed = build_router(test_state())
+        .expect("router")
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(path)
+                .header("origin", CORS_ORIGIN)
+                .header("authorization", format!("Bearer {jwt}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(authed.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(header(&authed, "access-control-allow-origin"), Some("*"));
+    let body_bytes = authed.into_body().collect().await.expect("body").to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body_bytes).expect("json");
+    assert_eq!(json["error"], "MethodNotImplemented");
+}
+
+#[tokio::test]
+async fn verify_xrpc_routes_take_precedence_over_fallback() {
+    let health = send_cross_origin("GET", "/xrpc/_health").await;
+    assert_eq!(health.status(), StatusCode::OK);
+    assert_eq!(header(&health, "access-control-allow-origin"), Some("*"));
+
+    let emit = send_cross_origin("POST", "/xrpc/tools.ozone.moderation.emitEvent").await;
+    assert_eq!(emit.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(header(&emit, "access-control-allow-origin"), Some("*"));
 }
 
 #[test]
@@ -329,13 +416,29 @@ fn mod_command_registration_requires_a_bound_lxm() {
             .expect("mod_command must reject a path without an NSID");
         assert!(matches!(err, ModError::InvalidRequest(_)), "path {path:?}");
     }
-    for lxm in ["", "  "] {
+    for lxm in ["", "  ", "not-an-nsid", "tools.ozone"] {
         let err = TypedRouter::new(test_state())
             .mod_command_with_lxm("/internal/foo", lxm, handler())
             .err()
-            .expect("mod_command_with_lxm must reject an empty lxm");
+            .expect("mod_command_with_lxm must reject an invalid lxm NSID");
+        assert!(matches!(err, ModError::InvalidRequest(_)), "lxm {lxm:?}");
+
+        let err = TypedRouter::new(test_state())
+            .service_auth("/xrpc/tools.ozone.moderation.emitEvent", lxm, handler())
+            .err()
+            .expect("service_auth must reject an invalid lxm NSID");
         assert!(matches!(err, ModError::InvalidRequest(_)), "lxm {lxm:?}");
     }
+
+    let err = TypedRouter::new(test_state())
+        .mod_command_with_lxm(
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            "tools.ozone.moderation.getRecord",
+            handler(),
+        )
+        .err()
+        .expect("mod_command_with_lxm must reject /xrpc/ paths");
+    assert!(matches!(err, ModError::InvalidRequest(_)));
 
     let router = TypedRouter::new(test_state())
         .mod_command_with_lxm(
