@@ -127,6 +127,93 @@ fn pg_err(e: tokio_postgres::Error) -> ModError {
     ModError::Internal(format!("postgres error: {e}"))
 }
 
+fn backoff_duration(config: &OutboxWorkerConfig, attempts: i32) -> ChronoDuration {
+    let exp = u32::try_from(attempts.saturating_sub(1).clamp(0, 30)).unwrap_or(30);
+    let ms = config
+        .base_backoff_ms
+        .saturating_mul(1_i64 << exp)
+        .min(config.max_backoff_ms);
+    ChronoDuration::try_milliseconds(ms).unwrap_or(ChronoDuration::zero())
+}
+
+fn resolve_settlement(
+    metrics: &OutboxMetrics,
+    config: &OutboxWorkerConfig,
+    item: &Claimed,
+    outcome: Settle,
+    now: DateTime<Utc>,
+) -> (&'static str, DateTime<Utc>, Option<String>) {
+    let (status, next, err): (&'static str, DateTime<Utc>, Option<String>) = match outcome {
+        Settle::Delivered => {
+            metrics.delivered_total.fetch_add(1, Ordering::Relaxed);
+            (STATUS_DELIVERED, now, None)
+        }
+        Settle::SessionInvalid => {
+            metrics
+                .session_invalid_total
+                .fetch_add(1, Ordering::Relaxed);
+            let msg = LabelerCallError::SessionInvalid.to_string();
+            if item.attempts >= config.max_attempts {
+                metrics
+                    .failed_permanent_total
+                    .fetch_add(1, Ordering::Relaxed);
+                (STATUS_FAILED_PERMANENT, now, Some(msg))
+            } else {
+                (
+                    STATUS_PENDING,
+                    now + backoff_duration(config, item.attempts),
+                    Some(msg),
+                )
+            }
+        }
+        Settle::Revoked => {
+            metrics
+                .revoked_by_space_total
+                .fetch_add(1, Ordering::Relaxed);
+            (
+                STATUS_REVOKED_BY_SPACE,
+                now,
+                Some(LabelerCallError::SpaceForbidden.to_string()),
+            )
+        }
+        Settle::Retry(m) => {
+            metrics
+                .transient_retry_total
+                .fetch_add(1, Ordering::Relaxed);
+            if item.attempts >= config.max_attempts {
+                metrics
+                    .failed_permanent_total
+                    .fetch_add(1, Ordering::Relaxed);
+                (STATUS_FAILED_PERMANENT, now, Some(m))
+            } else {
+                (
+                    STATUS_PENDING,
+                    now + backoff_duration(config, item.attempts),
+                    Some(m),
+                )
+            }
+        }
+        Settle::Permanent(m) => {
+            metrics
+                .failed_permanent_total
+                .fetch_add(1, Ordering::Relaxed);
+            (STATUS_FAILED_PERMANENT, now, Some(m))
+        }
+    };
+    if status == STATUS_FAILED_PERMANENT {
+        let reason = err.as_deref().unwrap_or("unknown");
+        tracing::error!(
+            outbox_id = item.id,
+            tenant_did = %item.tenant_did,
+            op = %item.op,
+            attempts = item.attempts,
+            reason = %reason,
+            "space label outbox item failed permanently"
+        );
+    }
+    (status, next, err)
+}
+
 impl SpaceLabelOutboxWorker {
     pub fn new(
         pool: Pool,
@@ -151,16 +238,6 @@ impl SpaceLabelOutboxWorker {
 
     pub fn notify(&self) {
         self.wakeup.notify_one();
-    }
-
-    fn backoff(&self, attempts: i32) -> ChronoDuration {
-        let exp = u32::try_from(attempts.saturating_sub(1).clamp(0, 30)).unwrap_or(30);
-        let ms = self
-            .config
-            .base_backoff_ms
-            .saturating_mul(1_i64 << exp)
-            .min(self.config.max_backoff_ms);
-        ChronoDuration::try_milliseconds(ms).unwrap_or(ChronoDuration::zero())
     }
 
     async fn deliver(&self, item: &Claimed) -> Settle {
@@ -213,55 +290,8 @@ impl SpaceLabelOutboxWorker {
         outcome: Settle,
         now: DateTime<Utc>,
     ) -> Result<(), ModError> {
-        let (status, next, err): (&str, DateTime<Utc>, Option<String>) = match outcome {
-            Settle::Delivered => {
-                self.metrics.delivered_total.fetch_add(1, Ordering::Relaxed);
-                (STATUS_DELIVERED, now, None)
-            }
-            Settle::SessionInvalid => {
-                self.metrics
-                    .session_invalid_total
-                    .fetch_add(1, Ordering::Relaxed);
-                let msg = LabelerCallError::SessionInvalid.to_string();
-                if item.attempts >= self.config.max_attempts {
-                    self.metrics
-                        .failed_permanent_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    (STATUS_FAILED_PERMANENT, now, Some(msg))
-                } else {
-                    (STATUS_PENDING, now + self.backoff(item.attempts), Some(msg))
-                }
-            }
-            Settle::Revoked => {
-                self.metrics
-                    .revoked_by_space_total
-                    .fetch_add(1, Ordering::Relaxed);
-                (
-                    STATUS_REVOKED_BY_SPACE,
-                    now,
-                    Some(LabelerCallError::SpaceForbidden.to_string()),
-                )
-            }
-            Settle::Retry(m) => {
-                self.metrics
-                    .transient_retry_total
-                    .fetch_add(1, Ordering::Relaxed);
-                if item.attempts >= self.config.max_attempts {
-                    self.metrics
-                        .failed_permanent_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    (STATUS_FAILED_PERMANENT, now, Some(m))
-                } else {
-                    (STATUS_PENDING, now + self.backoff(item.attempts), Some(m))
-                }
-            }
-            Settle::Permanent(m) => {
-                self.metrics
-                    .failed_permanent_total
-                    .fetch_add(1, Ordering::Relaxed);
-                (STATUS_FAILED_PERMANENT, now, Some(m))
-            }
-        };
+        let (status, next, err) =
+            resolve_settlement(&self.metrics, &self.config, item, outcome, now);
         client
             .execute(
                 SQL_SETTLE_OUTBOX_ITEM,
@@ -362,5 +392,166 @@ impl SpaceLabelOutboxWorker {
                 () = tokio::time::sleep(wait) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    #[derive(Default)]
+    struct FieldCollector(Vec<(String, String)>);
+
+    impl Visit for FieldCollector {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.push((field.name().to_owned(), format!("{value:?}")));
+        }
+    }
+
+    #[derive(Default)]
+    struct CaptureSubscriber {
+        events: Mutex<Vec<(Level, Vec<(String, String)>)>>,
+    }
+
+    impl Subscriber for CaptureSubscriber {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut collector = FieldCollector::default();
+            event.record(&mut collector);
+            if let Ok(mut guard) = self.events.lock() {
+                guard.push((*event.metadata().level(), collector.0));
+            }
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    fn sample_item(attempts: i32) -> Claimed {
+        Claimed {
+            id: 42,
+            tenant_did: "did:plc:labeler0001".to_owned(),
+            op: OUTBOX_OP_CREATE.to_owned(),
+            payload: serde_json::json!({
+                "space": "at:space/did:plc:secret-space/rkey",
+                "subject_key": "secret-subject-key",
+                "author_did": "did:plc:secret-author",
+            }),
+            attempts,
+        }
+    }
+
+    #[test]
+    fn permanent_failures_emit_error_log_across_all_three_paths_without_private_fields() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).expect("valid ts");
+        let cfg = OutboxWorkerConfig {
+            max_attempts: 3,
+            ..OutboxWorkerConfig::default()
+        };
+        let cases = vec![
+            (
+                "session_invalid_exhausted",
+                sample_item(3),
+                Settle::SessionInvalid,
+            ),
+            (
+                "retry_exhausted",
+                sample_item(3),
+                Settle::Retry("upstream 503".to_owned()),
+            ),
+            (
+                "permanent_immediate",
+                sample_item(1),
+                Settle::Permanent("bad payload".to_owned()),
+            ),
+        ];
+
+        for (label, item, outcome) in cases {
+            let sub = Arc::new(CaptureSubscriber::default());
+            let metrics = OutboxMetrics::default();
+            let (status, _, _) = tracing::subscriber::with_default(Arc::clone(&sub), || {
+                resolve_settlement(&metrics, &cfg, &item, outcome, now)
+            });
+            assert_eq!(status, STATUS_FAILED_PERMANENT, "{label}");
+            assert_eq!(
+                OutboxMetrics::get(&metrics.failed_permanent_total),
+                1,
+                "{label}"
+            );
+
+            let events = sub.events.lock().expect("lock");
+            assert_eq!(events.len(), 1, "expected 1 error event for {label}");
+            let (level, fields) = &events[0];
+            assert_eq!(*level, Level::ERROR, "{label}");
+
+            let field_names: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+            for required in ["outbox_id", "tenant_did", "op", "attempts", "reason"] {
+                assert!(
+                    field_names.contains(&required),
+                    "{label}: missing field {required} in {fields:?}"
+                );
+            }
+            let rendered = format!("{fields:?}");
+            for forbidden in [
+                "space_uri",
+                "subject_key",
+                "author_did",
+                "secret-space",
+                "secret-subject",
+                "secret-author",
+            ] {
+                assert!(
+                    !rendered.contains(forbidden),
+                    "{label}: leaked forbidden token {forbidden} in {rendered}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_permanent_settlements_do_not_emit_error_log() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).expect("valid ts");
+        let cfg = OutboxWorkerConfig {
+            max_attempts: 3,
+            ..OutboxWorkerConfig::default()
+        };
+        let sub = Arc::new(CaptureSubscriber::default());
+        let metrics = OutboxMetrics::default();
+
+        tracing::subscriber::with_default(Arc::clone(&sub), || {
+            let (s1, _, _) =
+                resolve_settlement(&metrics, &cfg, &sample_item(1), Settle::Delivered, now);
+            assert_eq!(s1, STATUS_DELIVERED);
+            let (s2, _, _) =
+                resolve_settlement(&metrics, &cfg, &sample_item(1), Settle::SessionInvalid, now);
+            assert_eq!(s2, STATUS_PENDING);
+            let (s3, _, _) = resolve_settlement(
+                &metrics,
+                &cfg,
+                &sample_item(2),
+                Settle::Retry("502".to_owned()),
+                now,
+            );
+            assert_eq!(s3, STATUS_PENDING);
+            let (s4, _, _) =
+                resolve_settlement(&metrics, &cfg, &sample_item(1), Settle::Revoked, now);
+            assert_eq!(s4, STATUS_REVOKED_BY_SPACE);
+        });
+
+        assert_eq!(OutboxMetrics::get(&metrics.failed_permanent_total), 0);
+        let events = sub.events.lock().expect("lock");
+        assert!(
+            events.is_empty(),
+            "expected no error events, got {events:?}"
+        );
     }
 }
