@@ -388,7 +388,7 @@ impl SpaceReportGate {
             ));
         }
         self.check_rate_limit(reporter)?;
-        let is_appeal = reason_type.ends_with("#reasonAppeal");
+        let is_appeal = rsky_moderation_core::ozone_sm::is_appeal_report(Some(reason_type));
         let standing = self
             .checker
             .can_report(reporter, subject, is_appeal)

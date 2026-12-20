@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS rsky_mod.space_label_record (
     val                TEXT NOT NULL,
     rkey               TEXT NOT NULL,
     neg                BOOLEAN NOT NULL DEFAULT FALSE,
+    exp                TEXT,
     applied_by         TEXT NOT NULL,
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL,

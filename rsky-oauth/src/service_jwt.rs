@@ -152,7 +152,7 @@ pub async fn verify_service_jwt_with_audiences(
     let payload: ServiceJwtPayload =
         serde_json::from_slice(&payload_bytes).map_err(|_| ServiceJwtError::BadJwt)?;
 
-    if now_secs > payload.exp {
+    if now_secs >= payload.exp {
         return Err(ServiceJwtError::JwtExpired);
     }
 
@@ -364,6 +364,13 @@ mod tests {
         })
         .expect("jwt");
 
+        assert_eq!(
+            verify_service_jwt(&jwt, None, None, 2000, &resolver).await,
+            Err(ServiceJwtError::JwtExpired)
+        );
+        assert!(verify_service_jwt(&jwt, None, None, 1999, &resolver)
+            .await
+            .is_ok());
         assert_eq!(
             verify_service_jwt(&jwt, None, None, 2001, &resolver).await,
             Err(ServiceJwtError::JwtExpired)

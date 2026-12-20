@@ -21,6 +21,8 @@ pub struct OutboxItem {
     pub rkey: String,
     pub op: String,
     pub payload_json: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]

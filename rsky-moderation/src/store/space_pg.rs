@@ -60,11 +60,12 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 
 pub const SQL_UPSERT_SPACE_LABEL_RECORD: &str = r#"
 INSERT INTO rsky_mod.space_label_record
-    (tenant_did, space_uri, subject_key, val, rkey, neg, applied_by, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+    (tenant_did, space_uri, subject_key, val, rkey, neg, exp, applied_by, created_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
 ON CONFLICT (tenant_did, space_uri, subject_key, val) DO UPDATE SET
     rkey = EXCLUDED.rkey,
     neg = EXCLUDED.neg,
+    exp = EXCLUDED.exp,
     applied_by = EXCLUDED.applied_by,
     updated_at = EXCLUDED.updated_at
 "#;
@@ -842,6 +843,7 @@ pub async fn apply_space_plan(
                 &item.val,
                 &item.rkey,
                 &neg,
+                &item.exp,
                 &ev.created_by,
                 &ev.created_at,
             ],
@@ -947,25 +949,29 @@ pub async fn load_space_report_snapshots_with<C: GenericClient>(
 pub struct ActiveSpaceLabel {
     pub val: String,
     pub created_at: String,
+    pub exp: Option<String>,
 }
 
 pub async fn list_active_space_labels_with<C: GenericClient>(
     client: &C,
     scope: &ReadScope,
     subject_key: &str,
+    now_iso: &str,
 ) -> Result<Vec<ActiveSpaceLabel>, ModError> {
     let mut params = Params::default();
     let Some(scope_sql) = scope_predicate(scope, &mut params) else {
         return Ok(Vec::new());
     };
     let subj = params.bind(subject_key.to_owned());
+    let now = params.bind(now_iso.to_owned());
     let sql = format!(
-        "SELECT l.val, l.created_at \
+        "SELECT l.val, l.created_at, l.exp \
          FROM rsky_mod.space_label_record l \
          JOIN rsky_mod.space_subject_status s \
            ON s.tenant_did = l.tenant_did AND s.space_uri = l.space_uri \
           AND s.subject_key = l.subject_key \
          WHERE {scope_sql} AND s.subject_key = {subj} AND l.neg = false \
+           AND (l.exp IS NULL OR l.exp COLLATE \"C\" > {now}) \
          ORDER BY l.created_at ASC, l.val ASC"
     );
     client
@@ -977,6 +983,7 @@ pub async fn list_active_space_labels_with<C: GenericClient>(
             Ok(ActiveSpaceLabel {
                 val: r.try_get("val").map_err(pg_err)?,
                 created_at: r.try_get("created_at").map_err(pg_err)?,
+                exp: r.try_get("exp").map_err(pg_err)?,
             })
         })
         .collect()

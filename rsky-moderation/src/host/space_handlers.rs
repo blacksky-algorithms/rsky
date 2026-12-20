@@ -271,7 +271,7 @@ mod pg {
     ) -> Result<CreateReportOutput, ModError> {
         let tenant_did = host.tenant().labeler_did.to_string();
         let now_iso = host.clock().now_iso_ms();
-        let is_appeal = cmd.reason_type.ends_with("#reasonAppeal");
+        let is_appeal = rsky_moderation_core::ozone_sm::is_appeal_report(Some(&cmd.reason_type));
         let own_appeal = is_appeal && author_of(&cmd.subject) == Some(&reporter);
         let space_uri = space_of(&cmd.subject);
         // Fast pre-check before record hydration so banned members never trigger an upstream fetch.
@@ -503,7 +503,8 @@ mod pg {
             .or(status.status.record_cid.as_deref())
             .filter(|c| !c.is_empty())
             .map(ToOwned::to_owned);
-        let labels = list_active_space_labels_with(&**client, scope, &uri)
+        let now_iso = host.clock().now_iso_ms();
+        let labels = list_active_space_labels_with(&**client, scope, &uri, &now_iso)
             .await?
             .into_iter()
             .map(|l| LabelView {
@@ -514,7 +515,7 @@ mod pg {
                 val: l.val,
                 neg: None,
                 cts: l.created_at,
-                exp: None,
+                exp: l.exp,
                 sig: None,
             })
             .collect();
@@ -527,7 +528,6 @@ mod pg {
             },
         );
         let blob_cids = super::extract_snapshot_blob_cids(&value);
-        let now_iso = host.clock().now_iso_ms();
         Ok(RecordViewDetail {
             typ,
             uri,
@@ -967,6 +967,118 @@ mod pg_tests {
                 "uri": missing.canonical_key(),
             })
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_timed_space_label_expires_at_boundary() -> TestResult {
+        let mut cfg = Config::new();
+        cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
+        let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls)?;
+        run_space_migrations(&pool).await?;
+        let p = std::process::id();
+        let labeler = Did::parse(format!("did:plc:spacetimedlbl{p}"))?;
+        let author = format!("did:plc:spacetimedauth{p}");
+        let space = SpaceRef {
+            space_did: format!("did:plc:spacetimedspc{p}"),
+            space_type: "app.example.space".to_owned(),
+            skey: "main".to_owned(),
+        };
+        let subject = ModSubject::parse_record_uri(
+            &format!("{space}/{author}/app.example.post/timed1"),
+            Some("bafyreitimedcid".to_owned()),
+        )?;
+        let uri = subject.canonical_key();
+        let caller = VerifiedCaller::DelegatedService {
+            service: DelegatedServiceKind::ModeratorApp,
+            acting_did: labeler.clone(),
+        };
+        let host_at = |hour: u32| -> Result<OzoneHost, Box<dyn std::error::Error>> {
+            Ok(OzoneHost::new(
+                TenantConfig {
+                    labeler_did: labeler.clone(),
+                    public_url: "http://localhost".to_owned(),
+                    appview_url: None,
+                    appview_did: None,
+                    pds_url: None,
+                    pds_did: None,
+                    signing_key_hex: None,
+                    service_tokens: ServiceTokens::default(),
+                    peer_mod_policy: PeerModPolicy::default(),
+                    daemons: DaemonConfig::default(),
+                },
+                Arc::new(AllowAll),
+                Arc::new(FakeClock::new(
+                    Utc.with_ymd_and_hms(2026, 12, 18, hour, 0, 0)
+                        .single()
+                        .ok_or("time")?,
+                )),
+                ModerationStorage::Postgres {
+                    ozone: Arc::new(OzonePgStore::new(pool.clone())),
+                },
+            ))
+        };
+
+        let host_t0 = host_at(12)?;
+        host_t0
+            .emit_event(
+                &caller,
+                EmitEventCmd {
+                    event: json!({
+                        "$type": "tools.ozone.moderation.defs#modEventLabel",
+                        "createLabelVals": ["temp-label"],
+                        "durationInHours": 2,
+                    }),
+                    subject: subject.clone(),
+                    raw_subject: json!({ "uri": uri }),
+                    created_by: labeler.clone(),
+                    subject_blob_cids: Vec::new(),
+                    mod_tool: None,
+                    external_id: None,
+                },
+            )
+            .await?;
+
+        let client = pool.get().await?;
+        let exp: Option<String> = client
+            .query_one(
+                "SELECT exp FROM rsky_mod.space_label_record \
+                 WHERE tenant_did = $1 AND subject_key = $2 AND val = 'temp-label'",
+                &[&labeler.as_str(), &uri],
+            )
+            .await?
+            .get(0);
+        assert_eq!(exp.as_deref(), Some("2026-12-18T14:00:00.000Z"));
+        let outbox_exp: Option<String> = client
+            .query_one(
+                "SELECT payload_json->'record'->>'exp' FROM rsky_mod.space_label_outbox \
+                 WHERE tenant_did = $1 AND subject_key = $2 AND val = 'temp-label' \
+                 ORDER BY id DESC LIMIT 1",
+                &[&labeler.as_str(), &uri],
+            )
+            .await?
+            .get(0);
+        assert_eq!(outbox_exp.as_deref(), Some("2026-12-18T14:00:00.000Z"));
+
+        let before = host_at(13)?
+            .get_record(
+                &caller,
+                GetRecordCmd {
+                    subject: subject.clone(),
+                },
+            )
+            .await?;
+        assert_eq!(before["labels"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            before["labels"][0]["exp"].as_str(),
+            Some("2026-12-18T14:00:00.000Z")
+        );
+
+        let at_exp = host_at(14)?
+            .get_record(&caller, GetRecordCmd { subject })
+            .await?;
+        assert_eq!(at_exp["labels"], json!([]));
         Ok(())
     }
 

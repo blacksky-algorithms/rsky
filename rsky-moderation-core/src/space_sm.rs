@@ -278,6 +278,11 @@ fn duration_hours(event: &Value, required: bool) -> Result<Option<i64>, ModError
                     "durationInHours must be positive".to_owned(),
                 ));
             }
+            if i32::try_from(hours).is_err() {
+                return Err(ModError::InvalidRequest(
+                    "durationInHours out of range".to_owned(),
+                ));
+            }
             Ok(Some(hours))
         }
     }
@@ -311,7 +316,7 @@ fn string_list(event: &Value, key: &str) -> Result<Vec<String>, ModError> {
 }
 
 fn is_appeal_reason(reason_type: &str) -> bool {
-    reason_type.ends_with("#reasonAppeal")
+    crate::ozone_sm::is_appeal_report(Some(reason_type))
 }
 
 fn fresh_status(tenant_did: &str, parts: &SubjectParts, now_iso: &str) -> SpaceStatusRecord {
@@ -351,8 +356,14 @@ fn label_outbox_item(
     val: &str,
     op: &str,
     now_iso: &str,
+    exp: Option<&str>,
 ) -> Result<OutboxItem, ModError> {
     let rkey = deterministic_label_rkey(&parts.space_uri, &parts.subject_key, val);
+    let item_exp = if op == OUTBOX_OP_CREATE {
+        exp.map(ToOwned::to_owned)
+    } else {
+        None
+    };
     let payload_json = if op == OUTBOX_OP_CREATE {
         let record = serde_json::to_value(SpaceLabelRecord {
             typ: SPACE_LABEL_COLLECTION.to_owned(),
@@ -360,7 +371,7 @@ fn label_outbox_item(
             cid: parts.record_cid.clone().filter(|c| !c.is_empty()),
             val: val.to_owned(),
             cts: now_iso.to_owned(),
-            exp: None,
+            exp: item_exp.clone(),
         })
         .map_err(|e| ModError::Internal(format!("label record encode failed: {e}")))?;
         json!({
@@ -384,6 +395,7 @@ fn label_outbox_item(
         rkey,
         op: op.to_owned(),
         payload_json,
+        exp: item_exp,
     })
 }
 
@@ -506,6 +518,7 @@ pub fn compute_space_transition(
                 TAKEDOWN_LABEL_VAL,
                 OUTBOX_OP_CREATE,
                 now_iso,
+                None,
             )?);
             if let Some(member_did) = &parts.member_did {
                 ban_op = Some(SpaceBanOp::Ban {
@@ -530,6 +543,7 @@ pub fn compute_space_transition(
                 TAKEDOWN_LABEL_VAL,
                 OUTBOX_OP_DELETE,
                 now_iso,
+                None,
             )?);
             if let Some(member_did) = &parts.member_did {
                 ban_op = Some(SpaceBanOp::Unban {
@@ -552,6 +566,8 @@ pub fn compute_space_transition(
                     "a label value cannot be both created and negated".to_owned(),
                 ));
             }
+            let hours = duration_hours(event, false)?;
+            let exp = hours.map(|h| iso_plus_hours(now_iso, h)).transpose()?;
             status.review_state = REVIEW_CLOSED.to_owned();
             mark_reviewed(&mut status, created_by, now_iso);
             for val in &create {
@@ -561,6 +577,7 @@ pub fn compute_space_transition(
                     val,
                     OUTBOX_OP_CREATE,
                     now_iso,
+                    exp.as_deref(),
                 )?);
             }
             for val in &negate {
@@ -570,7 +587,11 @@ pub fn compute_space_transition(
                     val,
                     OUTBOX_OP_DELETE,
                     now_iso,
+                    None,
                 )?);
+            }
+            if let Some(h) = hours {
+                meta.insert("durationInHours".to_owned(), json!(h));
             }
             meta.insert("createLabelVals".to_owned(), json!(create));
             meta.insert("negateLabelVals".to_owned(), json!(negate));
@@ -942,6 +963,102 @@ mod tests {
             NOW
         )
         .is_err());
+    }
+
+    #[test]
+    fn timed_space_label_sets_exp_and_validates_duration() {
+        let p = compute_space_transition(
+            None,
+            TENANT,
+            &record(),
+            &json!({
+                "$type": EVT_LABEL,
+                "createLabelVals": ["nudity"],
+                "negateLabelVals": ["spam"],
+                "durationInHours": 24,
+            }),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("plan");
+        assert_eq!(p.outbox_items.len(), 2);
+        let created = &p.outbox_items[0];
+        let negated = &p.outbox_items[1];
+        assert_eq!(created.exp.as_deref(), Some("2026-12-19T12:00:00.000Z"));
+        assert_eq!(
+            created.payload_json["record"]["exp"].as_str(),
+            Some("2026-12-19T12:00:00.000Z")
+        );
+        let typed: SpaceLabelRecord =
+            serde_json::from_value(created.payload_json["record"].clone()).expect("typed");
+        assert_eq!(typed.exp.as_deref(), Some("2026-12-19T12:00:00.000Z"));
+        assert_eq!(negated.exp, None);
+        assert_eq!(
+            p.event.as_ref().expect("event").meta["durationInHours"],
+            json!(24)
+        );
+
+        let perm = compute_space_transition(
+            None,
+            TENANT,
+            &record(),
+            &json!({"$type": EVT_LABEL, "createLabelVals": ["spam"]}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("perm plan");
+        assert_eq!(perm.outbox_items[0].exp, None);
+        assert!(perm.outbox_items[0].payload_json["record"]
+            .get("exp")
+            .is_none());
+
+        for bad in [json!(0), json!(-1), json!("24"), json!(i64::MAX)] {
+            assert!(
+                compute_space_transition(
+                    None,
+                    TENANT,
+                    &record(),
+                    &json!({"$type": EVT_LABEL, "createLabelVals": ["spam"], "durationInHours": bad}),
+                    "did:plc:mod",
+                    NOW,
+                )
+                .is_err(),
+                "expected invalid duration for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn appeal_detection_matches_exact_two_nsids() {
+        for valid in [
+            "com.atproto.moderation.defs#reasonAppeal",
+            "tools.ozone.report.defs#reasonAppeal",
+        ] {
+            let p = compute_space_transition(
+                None,
+                TENANT,
+                &record(),
+                &json!({"$type": EVT_REPORT, "reportType": valid}),
+                "did:plc:author",
+                NOW,
+            )
+            .expect("plan");
+            let s = status_of(&p);
+            assert!(s.appealed, "{valid} must appeal");
+            assert_eq!(s.review_state, REVIEW_ESCALATED);
+        }
+        let custom = compute_space_transition(
+            None,
+            TENANT,
+            &record(),
+            &json!({"$type": EVT_REPORT, "reportType": "com.anything.custom#reasonAppeal"}),
+            "did:plc:author",
+            NOW,
+        )
+        .expect("plan");
+        let s = status_of(&custom);
+        assert!(!s.appealed);
+        assert_eq!(s.review_state, REVIEW_OPEN);
     }
 
     #[test]
