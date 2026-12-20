@@ -1588,6 +1588,40 @@ ON CONFLICT (did) DO UPDATE SET
     Ok(())
 }
 
+#[derive(Debug, PartialEq)]
+struct AutoResolveSubject {
+    subject_type: String,
+    subject_uri: Option<String>,
+    subject_cid: Option<String>,
+    subject_convo_id: Option<String>,
+    subject_blob_cids: Option<Value>,
+    meta: Option<Value>,
+}
+
+fn build_auto_resolve_subject(child: &SubjectStatusRow) -> AutoResolveSubject {
+    if !child.record_path.is_empty() {
+        AutoResolveSubject {
+            subject_type: "com.atproto.repo.strongRef".to_owned(),
+            subject_uri: Some(format!("at://{}/{}", child.did, child.record_path)),
+            subject_cid: child.record_cid.clone(),
+            subject_convo_id: None,
+            subject_blob_cids: child.blob_cids.clone(),
+            meta: None,
+        }
+    } else {
+        let meta =
+            (!child.convo_id.is_empty()).then(|| serde_json::json!({ "convoId": child.convo_id }));
+        AutoResolveSubject {
+            subject_type: "chat.bsky.convo.defs#convoRef".to_owned(),
+            subject_uri: None,
+            subject_cid: None,
+            subject_convo_id: Some(child.convo_id.clone()),
+            subject_blob_cids: None,
+            meta,
+        }
+    }
+}
+
 async fn resolve_subjects_for_account_in_tx(
     tx: &Transaction<'_>,
     account_event: &ModEventRow,
@@ -1622,39 +1656,22 @@ FOR UPDATE"#,
     }
 
     for child in children {
-        let (subject_type, subject_uri, subject_cid, subject_convo_id, subject_blob_cids) =
-            if !child.record_path.is_empty() {
-                (
-                    "com.atproto.repo.strongRef".to_owned(),
-                    Some(format!("at://{}/{}", child.did, child.record_path)),
-                    child.record_cid.clone(),
-                    None,
-                    child.blob_cids.clone(),
-                )
-            } else {
-                (
-                    "chat.bsky.convo.defs#convoRef".to_owned(),
-                    None,
-                    None,
-                    Some(child.convo_id.clone()),
-                    None,
-                )
-            };
+        let subj = build_auto_resolve_subject(&child);
 
         if child.appealed == Some(true) {
             let appeal_ev = NewModEvent {
                 action: "tools.ozone.moderation.defs#modEventResolveAppeal".to_owned(),
-                subject_type: subject_type.clone(),
+                subject_type: subj.subject_type.clone(),
                 subject_did: child.did.clone(),
-                subject_uri: subject_uri.clone(),
-                subject_cid: subject_cid.clone(),
-                subject_blob_cids: subject_blob_cids.clone(),
+                subject_uri: subj.subject_uri.clone(),
+                subject_cid: subj.subject_cid.clone(),
+                subject_blob_cids: subj.subject_blob_cids.clone(),
                 subject_message_id: None,
-                subject_convo_id: subject_convo_id.clone(),
+                subject_convo_id: subj.subject_convo_id.clone(),
                 comment: Some(format!(
                     "[AUTO_RESOLVE_ON_ACCOUNT_ACTION]: Automatically resolving all appealed content due to account level action | {account_event_info}"
                 )),
-                meta: None,
+                meta: subj.meta.clone(),
                 created_at: account_event.created_at.clone(),
                 created_by: account_event.created_by.clone(),
                 duration_in_hours: None,
@@ -1675,17 +1692,17 @@ FOR UPDATE"#,
 
         let ack_ev = NewModEvent {
             action: "tools.ozone.moderation.defs#modEventAcknowledge".to_owned(),
-            subject_type,
+            subject_type: subj.subject_type,
             subject_did: child.did.clone(),
-            subject_uri,
-            subject_cid,
-            subject_blob_cids,
+            subject_uri: subj.subject_uri,
+            subject_cid: subj.subject_cid,
+            subject_blob_cids: subj.subject_blob_cids,
             subject_message_id: None,
-            subject_convo_id,
+            subject_convo_id: subj.subject_convo_id,
             comment: Some(format!(
                 "[AUTO_RESOLVE_ON_ACCOUNT_ACTION]: Automatically resolving all reported content due to account level action | {account_event_info}"
             )),
-            meta: None,
+            meta: subj.meta,
             created_at: account_event.created_at.clone(),
             created_by: account_event.created_by.clone(),
             duration_in_hours: None,
@@ -1974,6 +1991,62 @@ mod tests {
     use super::*;
     use rsky_moderation_core::filters::{parse_comment_keywords, parse_tag_groups, FilterList};
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn auto_resolve_subject_sets_convo_meta_only_for_convo_children() {
+        let base = |record_path: &str, convo_id: &str| SubjectStatusRow {
+            id: 1,
+            did: "did:plc:abc".to_owned(),
+            record_path: record_path.to_owned(),
+            blob_cids: None,
+            record_cid: Some("bafyreicid".to_owned()),
+            review_state: "tools.ozone.moderation.defs#reviewOpen".to_owned(),
+            comment: None,
+            mute_until: None,
+            last_reviewed_at: None,
+            last_reviewed_by: None,
+            last_reported_at: None,
+            last_appealed_at: None,
+            takendown: false,
+            suspend_until: None,
+            appealed: Some(true),
+            created_at: "2026-12-18T12:00:00.000Z".to_owned(),
+            updated_at: "2026-12-18T12:00:00.000Z".to_owned(),
+            tags: None,
+            mute_reporting_until: None,
+            hosting_status: "unknown".to_owned(),
+            hosting_deleted_at: None,
+            hosting_updated_at: None,
+            hosting_created_at: None,
+            hosting_deactivated_at: None,
+            hosting_reactivated_at: None,
+            priority_score: 0,
+            age_assurance_state: "unknown".to_owned(),
+            age_assurance_updated_by: None,
+            convo_id: convo_id.to_owned(),
+        };
+
+        let rec = build_auto_resolve_subject(&base("app.bsky.feed.post/3k", ""));
+        assert_eq!(rec.subject_type, "com.atproto.repo.strongRef");
+        assert_eq!(
+            rec.subject_uri.as_deref(),
+            Some("at://did:plc:abc/app.bsky.feed.post/3k")
+        );
+        assert_eq!(rec.subject_convo_id, None);
+        assert_eq!(rec.meta, None);
+
+        let convo = build_auto_resolve_subject(&base("", "convo-123"));
+        assert_eq!(convo.subject_type, "chat.bsky.convo.defs#convoRef");
+        assert_eq!(convo.subject_uri, None);
+        assert_eq!(convo.subject_convo_id.as_deref(), Some("convo-123"));
+        assert_eq!(
+            convo.meta,
+            Some(serde_json::json!({ "convoId": "convo-123" }))
+        );
+
+        let empty_convo = build_auto_resolve_subject(&base("", ""));
+        assert_eq!(empty_convo.meta, None);
+    }
 
     #[test]
     fn status_identifier_matches_ozone() -> TestResult {
@@ -2765,9 +2838,10 @@ mod pg_tests {
             strike_count: None,
             strike_expires_at: None,
         };
-        let msg_fields = vec![StatusField::ReviewState(
-            "tools.ozone.moderation.defs#reviewOpen".to_owned(),
-        )];
+        let msg_fields = vec![
+            StatusField::ReviewState("tools.ozone.moderation.defs#reviewOpen".to_owned()),
+            StatusField::Appealed(Some(true)),
+        ];
         let msg_commit = s
             .insert_event_and_update_status_tx(&msg_event, |_, _| {
                 Ok(EventSideEffects {
@@ -2858,8 +2932,50 @@ mod pg_tests {
             convo_st.review_state,
             "tools.ozone.moderation.defs#reviewClosed"
         );
+        assert_eq!(convo_st.appealed, Some(false));
 
         let client = s.client().await?;
+        let auto_rows = client
+            .query(
+                r#"SELECT action, "subjectType", "subjectConvoId", meta
+FROM public.moderation_event
+WHERE "subjectDid" = $1 AND comment LIKE '[AUTO_RESOLVE_ON_ACCOUNT_ACTION]%'
+ORDER BY id ASC"#,
+                &[&did],
+            )
+            .await?;
+        let got: Vec<(String, String, Option<String>, Option<Value>)> = auto_rows
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+            .collect();
+        let expected = vec![
+            (
+                "tools.ozone.moderation.defs#modEventResolveAppeal".to_owned(),
+                "com.atproto.repo.strongRef".to_owned(),
+                None,
+                None,
+            ),
+            (
+                "tools.ozone.moderation.defs#modEventAcknowledge".to_owned(),
+                "com.atproto.repo.strongRef".to_owned(),
+                None,
+                None,
+            ),
+            (
+                "tools.ozone.moderation.defs#modEventResolveAppeal".to_owned(),
+                "chat.bsky.convo.defs#convoRef".to_owned(),
+                Some("convo-456".to_owned()),
+                Some(serde_json::json!({ "convoId": "convo-456" })),
+            ),
+            (
+                "tools.ozone.moderation.defs#modEventAcknowledge".to_owned(),
+                "chat.bsky.convo.defs#convoRef".to_owned(),
+                Some("convo-456".to_owned()),
+                Some(serde_json::json!({ "convoId": "convo-456" })),
+            ),
+        ];
+        assert_eq!(got, expected);
+
         let strike_row = client
             .query_one(
                 r#"SELECT "activeStrikeCount", "totalStrikeCount" FROM public.account_strike WHERE did = $1"#,
