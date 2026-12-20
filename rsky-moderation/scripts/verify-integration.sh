@@ -47,7 +47,7 @@ rustup run 1.86 cargo build -p rsky-space-host -p rsky-pds
 
 echo "=== [verify-integration] running Postgres integration & PREPARE tests ==="
 rustup run 1.86 cargo test -p rsky-moderation --features cli --lib pg_tests -- --ignored --nocapture
-rustup run 1.86 cargo test -p rsky-moderation --features cli --test spaces_isolation -- --ignored --skip red_ --nocapture
+rustup run 1.86 cargo test -p rsky-moderation --features cli --test spaces_isolation -- --ignored --nocapture
 rustup run 1.86 cargo test -p rsky-moderation --features cli --test space_wire_e2e -- --ignored --nocapture
 rustup run 1.86 cargo test -p rsky-moderation --features cli --test space_filter_matrix -- --ignored --nocapture
 

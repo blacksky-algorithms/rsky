@@ -20,9 +20,8 @@ fi
 export RSKY_MOD_REQUIRE_ORACLE=1
 export RSKY_MOD_ORACLE_IMAGE="$PINNED_OZONE_IMAGE"
 
-RED_COUNT="$({ grep -rn '#\[ignore = "red:' rsky-moderation/tests/ || true; } | wc -l | tr -d ' ')"
-echo "=== [verify-oracle] pinned image verified; red-first ignored tests: ${RED_COUNT} ==="
+echo "=== [verify-oracle] pinned image verified ==="
 
-rustup run 1.86 cargo test -p rsky-moderation --features cli --test ozone_ts_compat --test ozone_ts_roundtrip -- --ignored --skip red_ --nocapture
+rustup run 1.86 cargo test -p rsky-moderation --features cli --test ozone_ts_compat --test ozone_ts_roundtrip -- --ignored --nocapture
 
 echo "=== [verify-oracle] PASS ==="

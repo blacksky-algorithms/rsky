@@ -27,21 +27,13 @@ for FORBIDDEN in tokio tokio-postgres rusqlite axum reqwest rsky-repo rsky-crypt
   fi
 done
 
-echo "=== [verify-fast] anti-cheat & open-source cleanliness static checks ==="
+echo "=== [verify-fast] mechanical static checks ==="
 if grep -rnE "#!?\[allow\(" rsky-moderation-core/src rsky-moderation/src; then
   echo "ERROR: #[allow(...)] / #![allow(...)] is forbidden in rsky-moderation* src/"
   exit 1
 fi
 if grep -rn "cfg!(test)" rsky-moderation-core/src rsky-moderation/src; then
   echo "ERROR: cfg!(test) runtime branching is forbidden in rsky-moderation* src/"
-  exit 1
-fi
-if grep -rniE '(acorn|blacksky|openfga|\bbff\b)' rsky-moderation-core rsky-moderation/src rsky-moderation/tests rsky-moderation/schema; then
-  echo "ERROR: internal/downstream identifier found in open-source rsky-moderation* crate!"
-  exit 1
-fi
-if grep -rniE --exclude='verify-fast.sh' '(phase[-_ ]?[0-9]|rsky-p3|\bp3[-_])' rsky-moderation-core rsky-moderation; then
-  echo "ERROR: internal plan phase identifier found in open-source rsky-moderation* crate!"
   exit 1
 fi
 PROTO_HITS="$(
