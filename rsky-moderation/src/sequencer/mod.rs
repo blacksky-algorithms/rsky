@@ -823,15 +823,18 @@ mod tests {
     }
 
     fn decode_seq(frame: &[u8]) -> i64 {
-        match decode_frame::<WireMsg>(frame).unwrap() {
-            DecodedFrame::Message { t, body } => {
-                assert_eq!(t.as_deref(), Some(LABELS_FRAME_TYPE));
-                assert_eq!(body.labels.len(), 1);
-                assert_eq!(body.labels[0].val, format!("v{}", body.seq));
-                body.seq
-            }
-            DecodedFrame::Error(e) => panic!("unexpected error frame {e:?}"),
-        }
+        let decoded = decode_frame::<WireMsg>(frame).unwrap();
+        assert!(
+            matches!(decoded, DecodedFrame::Message { .. }),
+            "unexpected error frame {decoded:?}"
+        );
+        let DecodedFrame::Message { t, body } = decoded else {
+            return -1;
+        };
+        assert_eq!(t.as_deref(), Some(LABELS_FRAME_TYPE));
+        assert_eq!(body.labels.len(), 1);
+        assert_eq!(body.labels[0].val, format!("v{}", body.seq));
+        body.seq
     }
 
     #[test]
@@ -844,14 +847,16 @@ mod tests {
         };
         let frame = encode_labels_frame(42, vec![l]).unwrap();
         assert_eq!(to_hex(&frame), GOLDEN_CASE3_FRAME);
-        match decode_frame::<WireMsg>(&frame).unwrap() {
-            DecodedFrame::Message { t, body } => {
-                assert_eq!(t.as_deref(), Some("#labels"));
-                assert_eq!(body.seq, 42);
-                assert_eq!(body.labels[0].val, "!takedown");
-                assert_eq!(body.labels[0].sig, Some(from_hex(GOLDEN_CASE2_SIG)));
-            }
-            DecodedFrame::Error(e) => panic!("unexpected {e:?}"),
+        let decoded = decode_frame::<WireMsg>(&frame).unwrap();
+        assert!(
+            matches!(decoded, DecodedFrame::Message { .. }),
+            "unexpected {decoded:?}"
+        );
+        if let DecodedFrame::Message { t, body } = decoded {
+            assert_eq!(t.as_deref(), Some("#labels"));
+            assert_eq!(body.seq, 42);
+            assert_eq!(body.labels[0].val, "!takedown");
+            assert_eq!(body.labels[0].sig, Some(from_hex(GOLDEN_CASE2_SIG)));
         }
     }
 
@@ -862,29 +867,33 @@ mod tests {
         assert_eq!(to_hex(&frame), GOLDEN_CASE4_FRAME);
         for code in ["OutdatedCursor", "ConsumerTooSlow"] {
             let frame = encode_stream_error_frame(code, None).unwrap();
-            match decode_frame::<WireMsg>(&frame).unwrap() {
-                DecodedFrame::Error(e) => {
-                    assert_eq!(e.error, code);
-                    assert_eq!(e.message, None);
-                }
-                DecodedFrame::Message { .. } => panic!("expected error frame"),
+            let decoded = decode_frame::<WireMsg>(&frame).unwrap();
+            assert!(
+                matches!(decoded, DecodedFrame::Error(_)),
+                "expected error frame, got {decoded:?}"
+            );
+            if let DecodedFrame::Error(e) = decoded {
+                assert_eq!(e.error, code);
+                assert_eq!(e.message, None);
             }
         }
     }
 
     #[test]
     fn info_frame_uses_info_type() {
-        #[derive(Deserialize)]
+        #[derive(Debug, Deserialize)]
         struct Info {
             name: String,
         }
         let frame = encode_info_frame("OutdatedCursor", Some("x")).unwrap();
-        match decode_frame::<Info>(&frame).unwrap() {
-            DecodedFrame::Message { t, body } => {
-                assert_eq!(t.as_deref(), Some("#info"));
-                assert_eq!(body.name, "OutdatedCursor");
-            }
-            DecodedFrame::Error(e) => panic!("unexpected {e:?}"),
+        let decoded = decode_frame::<Info>(&frame).unwrap();
+        assert!(
+            matches!(decoded, DecodedFrame::Message { .. }),
+            "unexpected {decoded:?}"
+        );
+        if let DecodedFrame::Message { t, body } = decoded {
+            assert_eq!(t.as_deref(), Some("#info"));
+            assert_eq!(body.name, "OutdatedCursor");
         }
     }
 
@@ -912,9 +921,13 @@ mod tests {
         }
         assert_eq!(seqs, vec![1, 2]);
         let bytes = closed_with.expect("ConsumerTooSlow frame");
-        match decode_frame::<WireMsg>(&bytes).unwrap() {
-            DecodedFrame::Error(e) => assert_eq!(e.error, "ConsumerTooSlow"),
-            DecodedFrame::Message { .. } => panic!("expected error frame"),
+        let decoded = decode_frame::<WireMsg>(&bytes).unwrap();
+        assert!(
+            matches!(decoded, DecodedFrame::Error(_)),
+            "expected error frame, got {decoded:?}"
+        );
+        if let DecodedFrame::Error(e) = decoded {
+            assert_eq!(e.error, "ConsumerTooSlow");
         }
     }
 
@@ -1052,16 +1065,18 @@ mod tests {
 
         let mut stream = seq.open_stream(Some(0)).await.unwrap().unwrap();
         let first = stream.next_frame().await.unwrap().unwrap();
-        #[derive(Deserialize)]
+        #[derive(Debug, Deserialize)]
         struct Info {
             name: String,
         }
-        match decode_frame::<Info>(&first).unwrap() {
-            DecodedFrame::Message { t, body } => {
-                assert_eq!(t.as_deref(), Some("#info"));
-                assert_eq!(body.name, "OutdatedCursor");
-            }
-            DecodedFrame::Error(e) => panic!("unexpected {e:?}"),
+        let decoded = decode_frame::<Info>(&first).unwrap();
+        assert!(
+            matches!(decoded, DecodedFrame::Message { .. }),
+            "unexpected {decoded:?}"
+        );
+        if let DecodedFrame::Message { t, body } = decoded {
+            assert_eq!(t.as_deref(), Some("#info"));
+            assert_eq!(body.name, "OutdatedCursor");
         }
         assert_eq!(collect_until(&mut stream, 5).await, vec![3, 4, 5]);
     }
@@ -1140,6 +1155,14 @@ mod tests {
         seq.shutdown();
         assert!(backfill.next_frame().await.unwrap().is_none());
         assert!(catch_up.next_frame().await.unwrap().is_none());
-        assert!(seq.open_stream(None).await.unwrap().unwrap().next_frame().await.unwrap().is_none());
+        assert!(seq
+            .open_stream(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .next_frame()
+            .await
+            .unwrap()
+            .is_none());
     }
 }

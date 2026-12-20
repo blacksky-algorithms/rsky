@@ -531,7 +531,12 @@ mod tests {
             (OzoneEventType::Account, false, true, true),
             (OzoneEventType::Record, false, true, true),
             (OzoneEventType::Identity, false, true, true),
-            (OzoneEventType::RevokeAccountCredentials, false, false, false),
+            (
+                OzoneEventType::RevokeAccountCredentials,
+                false,
+                false,
+                false,
+            ),
         ];
         assert_eq!(all_events.len(), 25);
         for &(kind, staff_ok, mod_post_ok, mod_feed_ok) in all_events {

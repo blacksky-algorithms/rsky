@@ -289,9 +289,7 @@ impl SpaceLabelOutboxWorker {
                 e @ (LabelerCallError::AlreadyExists
                 | LabelerCallError::NotFound
                 | LabelerCallError::TooLarge),
-            ) => {
-                Settle::Permanent(e.to_string())
-            }
+            ) => Settle::Permanent(e.to_string()),
             Err(LabelerCallError::Permanent(m)) => Settle::Permanent(m),
         }
     }
@@ -424,9 +422,10 @@ mod tests {
         }
     }
 
+    type CapturedEvent = (Level, Vec<(String, String)>);
     #[derive(Default)]
     struct CaptureSubscriber {
-        events: Mutex<Vec<(Level, Vec<(String, String)>)>>,
+        events: Mutex<Vec<CapturedEvent>>,
     }
 
     impl Subscriber for CaptureSubscriber {
@@ -597,10 +596,7 @@ mod tests {
 
         assert_eq!(OutboxMetrics::get(&metrics.failed_permanent_total), 0);
         let events = sub.events.lock().expect("lock");
-        assert!(
-            events.is_empty(),
-            "unexpected non-empty events: {events:?}"
-        );
+        assert!(events.is_empty(), "unexpected non-empty events: {events:?}");
     }
 
     #[tokio::test]
@@ -660,7 +656,10 @@ mod tests {
         let mut cfg = deadpool_postgres::Config::new();
         cfg.url = Some("postgres://127.0.0.1:1/unused".to_owned());
         let pool = cfg
-            .create_pool(Some(deadpool_postgres::Runtime::Tokio1), tokio_postgres::NoTls)
+            .create_pool(
+                Some(deadpool_postgres::Runtime::Tokio1),
+                tokio_postgres::NoTls,
+            )
             .expect("pool");
         let worker = SpaceLabelOutboxWorker::new(
             pool,
@@ -683,5 +682,340 @@ mod tests {
             .await
             .expect("worker must exit promptly when shutdown sender drops")
             .expect("task join");
+    }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use deadpool_postgres::{Config, Runtime};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
+    use tokio_postgres::NoTls;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    fn uniq(prefix: &str) -> String {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        format!("{prefix}{n:0>4}x{}", std::process::id())
+    }
+
+    struct FixedClock(DateTime<Utc>);
+    impl Clock for FixedClock {
+        fn now(&self) -> DateTime<Utc> {
+            self.0
+        }
+    }
+
+    struct ScriptedClient {
+        outcomes: Mutex<Vec<Result<(), LabelerCallError>>>,
+        delivered: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LabelerXrpcClient for ScriptedClient {
+        async fn get_delegation_token(
+            &self,
+            _: &Did,
+            _: &rsky_moderation_core::SpaceRef,
+        ) -> Result<String, LabelerCallError> {
+            Err(LabelerCallError::Permanent("unused".to_owned()))
+        }
+        async fn get_client_attestation(
+            &self,
+            _: &str,
+        ) -> Result<crate::space_remote::ClientAttestation, LabelerCallError> {
+            Err(LabelerCallError::Permanent("unused".to_owned()))
+        }
+        async fn space_create_record(
+            &self,
+            _: &Did,
+            req: SpaceCreateRecord,
+        ) -> Result<crate::space_remote::CreateRecordOutput, LabelerCallError> {
+            let next = self
+                .outcomes
+                .lock()
+                .map_err(|_| LabelerCallError::Permanent("poisoned".to_owned()))?
+                .drain(..1)
+                .next()
+                .unwrap_or(Ok(()));
+            match next {
+                Ok(()) => {
+                    self.delivered
+                        .lock()
+                        .map_err(|_| LabelerCallError::Permanent("poisoned".to_owned()))?
+                        .push(req.rkey);
+                    Ok(crate::space_remote::CreateRecordOutput {
+                        uri: "at://ok".to_owned(),
+                        cid: "bafy".to_owned(),
+                    })
+                }
+                Err(e) => Err(e),
+            }
+        }
+        async fn space_delete_record(
+            &self,
+            _: &Did,
+            _: SpaceDeleteRecord,
+        ) -> Result<(), LabelerCallError> {
+            Ok(())
+        }
+        async fn space_get_record(
+            &self,
+            _: &Did,
+            _: crate::space_remote::SpaceGetRecord,
+        ) -> Result<Option<Value>, LabelerCallError> {
+            Ok(None)
+        }
+        async fn space_get_blob(
+            &self,
+            _: &Did,
+            _: crate::space_remote::SpaceGetBlob,
+        ) -> Result<Option<crate::space_remote::SpaceBlob>, LabelerCallError> {
+            Ok(None)
+        }
+    }
+
+    fn pool() -> Result<Pool, Box<dyn std::error::Error>> {
+        let mut cfg = Config::new();
+        cfg.url = Some(crate::config::test_database_url()?);
+        Ok(cfg.create_pool(Some(Runtime::Tokio1), NoTls)?)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test fixture row builder matching space_label_outbox columns"
+    )]
+    async fn insert_item(
+        client: &deadpool_postgres::Object,
+        tenant: &str,
+        subject_key: &str,
+        rkey: &str,
+        status: &str,
+        attempts: i32,
+        now: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+    ) -> Result<i64, tokio_postgres::Error> {
+        let payload = json!({
+            "space": "at:space/did:plc:auth/app.bsky.feed.post/s1",
+            "collection": "com.atproto.label.record",
+            "rkey": rkey,
+            "record": { "$type": "com.atproto.label.record" },
+        });
+        let row = client
+            .query_one(
+                r#"INSERT INTO rsky_mod.space_label_outbox
+(tenant_did, space_uri, subject_key, val, rkey, op, payload_json, status, attempts, next_attempt_at, created_at, updated_at)
+VALUES ($1, 'at:space/did:plc:auth/app.bsky.feed.post/s1', $2, 'spam', $3, $4, $5, $6, $7, $8, $8, $9)
+RETURNING id"#,
+                &[&tenant, &subject_key, &rkey, &OUTBOX_OP_CREATE, &payload, &status, &attempts, &now, &updated_at],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_outbox_reclaim_stale_in_flight_reclaims_stale_and_keeps_fresh() -> TestResult {
+        let pool = pool()?;
+        let pg = pool.get().await?;
+        let now = DateTime::from_timestamp(1_800_000_000, 0).ok_or("ts")?;
+        let stale_at = now - ChronoDuration::seconds(600);
+        let fresh_at = now - ChronoDuration::seconds(30);
+        let lease_cutoff = now - ChronoDuration::seconds(300);
+        let tenant = format!("did:plc:{}", uniq("obxrec"));
+
+        let stale_id = insert_item(
+            &pg,
+            &tenant,
+            "subj-stale",
+            "rk-stale",
+            STATUS_IN_FLIGHT,
+            1,
+            now,
+            stale_at,
+        )
+        .await?;
+        let fresh_id = insert_item(
+            &pg,
+            &tenant,
+            "subj-fresh",
+            "rk-fresh",
+            STATUS_IN_FLIGHT,
+            1,
+            now,
+            fresh_at,
+        )
+        .await?;
+
+        pg.execute(
+            SQL_RECLAIM_STALE_IN_FLIGHT,
+            &[&now, &lease_cutoff, &Some(vec![tenant])],
+        )
+        .await?;
+
+        let stale_status: String = pg
+            .query_one(
+                "SELECT status FROM rsky_mod.space_label_outbox WHERE id = $1",
+                &[&stale_id],
+            )
+            .await?
+            .get(0);
+        let fresh_status: String = pg
+            .query_one(
+                "SELECT status FROM rsky_mod.space_label_outbox WHERE id = $1",
+                &[&fresh_id],
+            )
+            .await?
+            .get(0);
+        assert_eq!(stale_status, STATUS_PENDING);
+        assert_eq!(fresh_status, STATUS_IN_FLIGHT);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_outbox_dead_letters_after_max_attempts_and_unblocks_next_subject_item() -> TestResult
+    {
+        let pool = pool()?;
+        let pg = pool.get().await?;
+        let now = DateTime::from_timestamp(1_800_000_000, 0).ok_or("ts")?;
+
+        for (tag, err) in [
+            (
+                "trans",
+                LabelerCallError::Transient("upstream 503".to_owned()),
+            ),
+            ("sess", LabelerCallError::SessionInvalid),
+        ] {
+            let tenant = format!("did:plc:{}", uniq(tag));
+            let subj = format!("subj-{tag}");
+            let first_id =
+                insert_item(&pg, &tenant, &subj, "rk-1", STATUS_PENDING, 1, now, now).await?;
+            let second_id =
+                insert_item(&pg, &tenant, &subj, "rk-2", STATUS_PENDING, 0, now, now).await?;
+
+            let client = Arc::new(ScriptedClient {
+                outcomes: Mutex::new(vec![Err(err), Ok(())]),
+                delivered: Mutex::new(Vec::new()),
+            });
+            let worker = SpaceLabelOutboxWorker::new(
+                pool.clone(),
+                client.clone(),
+                Arc::new(FixedClock(now)),
+                Arc::new(Notify::new()),
+                OutboxWorkerConfig {
+                    max_attempts: 2,
+                    tenant_dids: Some(vec![tenant.clone()]),
+                    ..OutboxWorkerConfig::default()
+                },
+            );
+
+            // First drain claims only head-of-line (rk-1), hits max_attempts=2 -> failed_permanent.
+            assert_eq!(worker.drain_once().await?, 1);
+            let s1: String = pg
+                .query_one(
+                    "SELECT status FROM rsky_mod.space_label_outbox WHERE id = $1",
+                    &[&first_id],
+                )
+                .await?
+                .get(0);
+            let s2_mid: String = pg
+                .query_one(
+                    "SELECT status FROM rsky_mod.space_label_outbox WHERE id = $1",
+                    &[&second_id],
+                )
+                .await?
+                .get(0);
+            assert_eq!(s1, STATUS_FAILED_PERMANENT, "{tag}");
+            assert_eq!(s2_mid, STATUS_PENDING, "{tag}");
+            assert_eq!(
+                OutboxMetrics::get(&worker.metrics().failed_permanent_total),
+                1
+            );
+
+            // Second drain is unblocked and delivers rk-2.
+            assert_eq!(worker.drain_once().await?, 1);
+            let s2_after: String = pg
+                .query_one(
+                    "SELECT status FROM rsky_mod.space_label_outbox WHERE id = $1",
+                    &[&second_id],
+                )
+                .await?
+                .get(0);
+            assert_eq!(s2_after, STATUS_DELIVERED, "{tag}");
+            let delivered = client.delivered.lock().map_err(|_| "poisoned")?.clone();
+            assert_eq!(delivered, vec!["rk-2".to_owned()]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_outbox_tenant_dids_isolation() -> TestResult {
+        let pool = pool()?;
+        let pg = pool.get().await?;
+        let now = DateTime::from_timestamp(1_800_000_000, 0).ok_or("ts")?;
+        let tenant_a = format!("did:plc:{}", uniq("obxa"));
+        let tenant_b = format!("did:plc:{}", uniq("obxb"));
+        let id_a = insert_item(
+            &pg,
+            &tenant_a,
+            "subj-a",
+            "rk-a",
+            STATUS_PENDING,
+            0,
+            now,
+            now,
+        )
+        .await?;
+        let id_b = insert_item(
+            &pg,
+            &tenant_b,
+            "subj-b",
+            "rk-b",
+            STATUS_PENDING,
+            0,
+            now,
+            now,
+        )
+        .await?;
+
+        let client = Arc::new(ScriptedClient {
+            outcomes: Mutex::new(vec![Ok(())]),
+            delivered: Mutex::new(Vec::new()),
+        });
+        let worker = SpaceLabelOutboxWorker::new(
+            pool,
+            client.clone(),
+            Arc::new(FixedClock(now)),
+            Arc::new(Notify::new()),
+            OutboxWorkerConfig {
+                tenant_dids: Some(vec![tenant_a]),
+                ..OutboxWorkerConfig::default()
+            },
+        );
+        assert_eq!(worker.drain_once().await?, 1);
+        let sa: String = pg
+            .query_one(
+                "SELECT status FROM rsky_mod.space_label_outbox WHERE id = $1",
+                &[&id_a],
+            )
+            .await?
+            .get(0);
+        let sb: String = pg
+            .query_one(
+                "SELECT status FROM rsky_mod.space_label_outbox WHERE id = $1",
+                &[&id_b],
+            )
+            .await?
+            .get(0);
+        assert_eq!(sa, STATUS_DELIVERED);
+        assert_eq!(sb, STATUS_PENDING);
+        let delivered = client.delivered.lock().map_err(|_| "poisoned")?.clone();
+        assert_eq!(delivered, vec!["rk-a".to_owned()]);
+        Ok(())
     }
 }

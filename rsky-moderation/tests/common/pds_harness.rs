@@ -1,4 +1,8 @@
 #![allow(dead_code)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration test rsky-pds and fake PLC harness"
+)]
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;

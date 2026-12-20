@@ -1,4 +1,10 @@
 #![cfg(feature = "cli")]
+#![expect(
+    clippy::disallowed_methods,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "differential oracle roundtrip integration test against pinned TS Ozone container"
+)]
 
 mod common;
 
@@ -657,6 +663,7 @@ async fn oracle_real_rsky_ozone_binary_ws_consumer_too_slow_and_sigterm() {
     drop(probe);
 
     let mut child = TokioCommand::new(env!("CARGO_BIN_EXE_rsky-ozone"))
+        .kill_on_drop(true)
         .env("OZONE_SERVER_DID", LABELER_DID)
         .env("OZONE_PUBLIC_URL", format!("http://127.0.0.1:{port}"))
         .env("OZONE_PORT", port.to_string())

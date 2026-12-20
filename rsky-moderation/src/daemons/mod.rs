@@ -907,12 +907,11 @@ LIMIT $3
                         None,
                         |current| {
                             let still_due = match action {
-                                "tools.ozone.moderation.defs#modEventReverseTakedown" => {
-                                    current.is_some_and(|c| {
+                                "tools.ozone.moderation.defs#modEventReverseTakedown" => current
+                                    .is_some_and(|c| {
                                         c.takendown
                                             && c.suspend_until.as_deref().is_some_and(|t| t <= now)
-                                    })
-                                }
+                                    }),
                                 "tools.ozone.moderation.defs#modEventUnmute" => current
                                     .is_some_and(|c| {
                                         c.mute_until.as_deref().is_some_and(|t| t <= now)
@@ -1063,9 +1062,10 @@ mod tests {
                 self.0.push((field.name().to_owned(), format!("{value:?}")));
             }
         }
+        type CapturedEvent = (Level, Vec<(String, String)>);
         #[derive(Default)]
         struct CaptureSubscriber {
-            events: Mutex<Vec<(Level, Vec<(String, String)>)>>,
+            events: Mutex<Vec<CapturedEvent>>,
         }
         impl Subscriber for CaptureSubscriber {
             fn enabled(&self, _: &Metadata<'_>) -> bool {
@@ -1355,7 +1355,7 @@ mod tests {
 
         fn pool() -> Result<Pool, Box<dyn std::error::Error>> {
             let mut cfg = Config::new();
-            cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
+            cfg.url = Some(crate::config::test_database_url()?);
             Ok(cfg.create_pool(Some(Runtime::Tokio1), NoTls)?)
         }
 
@@ -1716,17 +1716,22 @@ VALUES ('tools.ozone.moderation.defs#modEventTakedown', 'com.atproto.admin.defs#
                     StatusCode::OK,
                     StatusCode::OK,
                 ])));
+            type MockState = (
+                Arc<Mutex<Vec<Value>>>,
+                Arc<Mutex<VecDeque<StatusCode>>>,
+                String,
+            );
             let target_did = did.clone();
-            let state = (Arc::clone(&received), Arc::clone(&responses), target_did);
+            let state: MockState = (Arc::clone(&received), Arc::clone(&responses), target_did);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "in-process mock PDS HTTP server in unit test"
+            )]
             let app = Router::new()
                 .route(
                     "/xrpc/com.atproto.admin.updateSubjectStatus",
                     post(
-                        |State((rec, resps, want_did)): State<(
-                            Arc<Mutex<Vec<Value>>>,
-                            Arc<Mutex<VecDeque<StatusCode>>>,
-                            String,
-                        )>,
+                        |State((rec, resps, want_did)): State<MockState>,
                          Json(body): Json<Value>| async move {
                             let is_ours = body.pointer("/subject/$type").and_then(Value::as_str)
                                 == Some("com.atproto.admin.defs#repoBlobRef")
@@ -2140,8 +2145,8 @@ VALUES ('appview_takedown', $1, $3, 'BSKY-TAKEDOWN-3'),
             let _guard = REVERSER_TEST_LOCK.lock().await;
             let pool = pool()?;
             let clock = Arc::new(FakeClock::new(t0()?));
-            let h = host_with_pds(&pool, clock.clone(), Some("http://127.0.0.1:0".to_owned()))
-                .await?;
+            let h =
+                host_with_pds(&pool, clock.clone(), Some("http://127.0.0.1:0".to_owned())).await?;
             let did = uniq("timedblob");
             let uri = format!("at://{did}/app.bsky.feed.post/timed1");
             let cid = "bafyreitimedblobrec0000000000000000000000000000000000000001";
@@ -2274,7 +2279,10 @@ VALUES ('appview_takedown', $1, $3, 'BSKY-TAKEDOWN-3'),
             });
             let outcome = commit_space_transition_opt(&pool, &tenant, &subject, None, |cur| {
                 let still_due = cur.is_some_and(|c| {
-                    c.takendown && c.suspend_until.as_deref().is_some_and(|t| t <= now.as_str())
+                    c.takendown
+                        && c.suspend_until
+                            .as_deref()
+                            .is_some_and(|t| t <= now.as_str())
                 });
                 if !still_due {
                     return Ok(None);
@@ -2396,7 +2404,10 @@ RETURNING id"#,
                 )
                 .await?
                 .get(0);
-            assert!(frozen_ok, "frozen xmin=2 must always compare older than snapshot xmin");
+            assert!(
+                frozen_ok,
+                "frozen xmin=2 must always compare older than snapshot xmin"
+            );
 
             let now = t0()?.to_rfc3339();
             let base_id: i32 = client
@@ -2431,7 +2442,10 @@ RETURNING id"#,
                 )
                 .await?
                 .get(0);
-            assert!(exists, "frozen report event {event_id} must be materialized");
+            assert!(
+                exists,
+                "frozen report event {event_id} must be materialized"
+            );
             Ok(())
         }
     }

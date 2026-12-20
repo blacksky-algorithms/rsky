@@ -2238,7 +2238,7 @@ mod pg_tests {
     ) -> Result<OzonePgStore, Box<dyn std::error::Error>> {
         let mut cfg = Config::new();
         cfg.options = options.map(ToOwned::to_owned);
-        cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
+        cfg.url = Some(crate::config::test_database_url()?);
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls)?;
         let s = OzonePgStore::new(pool);
         let id = s.ensure_signing_key("did:key:test-signer").await?;

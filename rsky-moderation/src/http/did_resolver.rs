@@ -274,6 +274,10 @@ mod tests {
         let docs = Arc::new(docs);
         let docs_web = Arc::clone(&docs);
         let hits_web = Arc::clone(&hits);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "in-process mock DID server in unit test"
+        )]
         let app = Router::new()
             .route(
                 "/.well-known/did.json",
@@ -413,6 +417,10 @@ mod tests {
                 "publicKeyMultibase": multikey,
             }]
         });
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "in-process mock did:web server in unit test"
+        )]
         let app = Router::new().route(
             "/.well-known/did.json",
             get(move || {

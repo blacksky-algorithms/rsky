@@ -566,9 +566,10 @@ mod tests {
         }
     }
 
+    type CapturedEvent = (Level, Vec<(String, String)>);
     #[derive(Default)]
     struct CaptureSubscriber {
-        events: Mutex<Vec<(Level, Vec<(String, String)>)>>,
+        events: Mutex<Vec<CapturedEvent>>,
     }
 
     impl Subscriber for CaptureSubscriber {

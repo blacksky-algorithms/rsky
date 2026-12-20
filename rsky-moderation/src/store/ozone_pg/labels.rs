@@ -330,16 +330,7 @@ pub async fn query_labels<C: GenericClient>(
     cursor: Option<i64>,
     signer: Option<&LabelSigner>,
 ) -> Result<(Vec<SignedLabelRow>, Option<String>), ModError> {
-    query_labels_with_options(
-        client,
-        uri_patterns,
-        sources,
-        limit,
-        cursor,
-        signer,
-        false,
-    )
-    .await
+    query_labels_with_options(client, uri_patterns, sources, limit, cursor, signer, false).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -597,18 +588,27 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use deadpool_postgres::{Config, Runtime};
+    use tokio_postgres::NoTls;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    const PRIV_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
     #[tokio::test]
     #[ignore = "requires-postgres"]
     async fn pg_query_labels_skips_resigning_foreign_src() -> TestResult {
-        use deadpool_postgres::{Config, Runtime};
-        use tokio_postgres::NoTls;
-
         let mut cfg = Config::new();
-        cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
+        cfg.url = Some(crate::config::test_database_url()?);
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls)?;
         let raw = OzonePgStore::new(pool);
-        let signing_key_id = raw.ensure_signing_key("did:key:label-foreign-guard").await?;
+        let signing_key_id = raw
+            .ensure_signing_key("did:key:label-foreign-guard")
+            .await?;
         let local_src = format!("did:plc:localsrc{}", std::process::id());
         let foreign_src = format!("did:plc:foreignsrc{}", std::process::id());
         let store = raw.with_label_signer(LabelSigner {
@@ -616,8 +616,14 @@ mod tests {
             signing_key_hex: PRIV_HEX.to_owned(),
             signing_key_id,
         });
-        let local_uri = format!("at://did:plc:subjlocal{}/app.bsky.feed.post/1", std::process::id());
-        let foreign_uri = format!("at://did:plc:subjforeign{}/app.bsky.feed.post/1", std::process::id());
+        let local_uri = format!(
+            "at://did:plc:subjlocal{}/app.bsky.feed.post/1",
+            std::process::id()
+        );
+        let foreign_uri = format!(
+            "at://did:plc:subjforeign{}/app.bsky.feed.post/1",
+            std::process::id()
+        );
         let client = store.client().await?;
         for (src, uri) in [(&local_src, &local_uri), (&foreign_src, &foreign_uri)] {
             client
@@ -653,7 +659,10 @@ ON CONFLICT (src, uri, cid, val) DO UPDATE SET sig = NULL, "signingKeyId" = NULL
             )
             .await?;
         assert!(persisted_local.get::<_, Option<Vec<u8>>>(0).is_some());
-        assert_eq!(persisted_local.get::<_, Option<i32>>(1), Some(signing_key_id));
+        assert_eq!(
+            persisted_local.get::<_, Option<i32>>(1),
+            Some(signing_key_id)
+        );
 
         let persisted_foreign = client
             .query_one(

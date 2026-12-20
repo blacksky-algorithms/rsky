@@ -10,7 +10,7 @@ use rsky_moderation::config::{DaemonConfig, PeerModPolicy, ServiceTokens, Tenant
 use rsky_moderation::host::OzoneHost;
 use rsky_moderation::http::routes_aux::register_aux_routes;
 use rsky_moderation::http::routes_core::register_core_routes;
-use rsky_moderation::http::typed_router::{RouteClass, TypedRouter, PUBLIC_ROUTE_ALLOWLIST};
+use rsky_moderation::http::typed_router::{RouteClass, TypedRouter};
 use rsky_moderation::http::{build_router, AppState};
 use rsky_moderation::store::ModerationStorage;
 use rsky_moderation_core::{Did, ModError};
@@ -32,6 +32,10 @@ impl SigningKeyResolver for DummyResolver {
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "test fixture builder for route allowlist tests"
+)]
 fn test_state() -> AppState {
     let tenant = TenantConfig {
         labeler_did: Did::parse("did:plc:synthlabeler000000000001").expect("did"),
@@ -100,6 +104,137 @@ fn typed_router_rejects_non_allowlisted_public_route() {
     assert!(matches!(err, ModError::Forbidden(_)));
 }
 
+const GOLDEN_PUBLIC_ROUTES: &[&str] = &[
+    "/xrpc/_health",
+    "/xrpc/com.atproto.label.queryLabels",
+    "/xrpc/com.atproto.label.subscribeLabels",
+];
+
+const GOLDEN_MANIFEST: &[(&str, RouteClass)] = &[
+    ("/xrpc/_health", RouteClass::Public),
+    ("/xrpc/com.atproto.label.queryLabels", RouteClass::Public),
+    (
+        "/xrpc/com.atproto.label.subscribeLabels",
+        RouteClass::Public,
+    ),
+    (
+        "/xrpc/com.atproto.moderation.createReport",
+        RouteClass::ServiceAuth,
+    ),
+    (
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.moderation.queryStatuses",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.moderation.queryEvents",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.moderation.getEvent",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.moderation.getRepo",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.moderation.getRepos",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.moderation.getRecord",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.moderation.getRecords",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.moderation.searchRepos",
+        RouteClass::ModCommand,
+    ),
+    ("/xrpc/tools.ozone.server.getConfig", RouteClass::ModCommand),
+    ("/xrpc/tools.ozone.team.listMembers", RouteClass::ModCommand),
+    ("/xrpc/tools.ozone.team.addMember", RouteClass::ModCommand),
+    (
+        "/xrpc/tools.ozone.team.updateMember",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.team.deleteMember",
+        RouteClass::ModCommand,
+    ),
+    ("/xrpc/app.bsky.actor.getProfiles", RouteClass::ModCommand),
+    ("/xrpc/app.bsky.feed.getAuthorFeed", RouteClass::ModCommand),
+    (
+        "/xrpc/community.blacksky.moderation.getSpaceBlob",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.safelink.queryEvents",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.safelink.queryRules",
+        RouteClass::ModCommand,
+    ),
+    ("/xrpc/tools.ozone.safelink.addRule", RouteClass::ModCommand),
+    (
+        "/xrpc/tools.ozone.safelink.updateRule",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.safelink.removeRule",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.inbox.getUnreadCount",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.inbox.listNotifications",
+        RouteClass::ModCommand,
+    ),
+    ("/xrpc/tools.ozone.inbox.updateSeen", RouteClass::ModCommand),
+    (
+        "/xrpc/tools.ozone.communication.listTemplates",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.communication.createTemplate",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.communication.updateTemplate",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.communication.deleteTemplate",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.verification.listVerifications",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.verification.grantVerifications",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.verification.revokeVerifications",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/tools.ozone.setting.listOptions",
+        RouteClass::ModCommand,
+    ),
+    ("/xrpc/tools.ozone.set.querySets", RouteClass::ModCommand),
+];
+
 #[test]
 fn registered_public_routes_match_exact_golden_allowlist() {
     let mut router = TypedRouter::new(test_state());
@@ -112,9 +247,25 @@ fn registered_public_routes_match_exact_golden_allowlist() {
         .filter(|r| r.class == RouteClass::Public)
         .map(|r| r.path.as_str())
         .collect();
+    let expected_public: BTreeSet<&str> = GOLDEN_PUBLIC_ROUTES.iter().copied().collect();
+    assert_eq!(public_paths, expected_public);
 
-    let expected: BTreeSet<&str> = PUBLIC_ROUTE_ALLOWLIST.iter().copied().collect();
-    assert_eq!(public_paths, expected);
+    let class_name = |c: RouteClass| match c {
+        RouteClass::Public => "public",
+        RouteClass::ServiceAuth => "service_auth",
+        RouteClass::ModCommand => "mod_command",
+    };
+    let actual_manifest: BTreeSet<(&str, &str)> = router
+        .manifest()
+        .iter()
+        .map(|r| (r.path.as_str(), class_name(r.class)))
+        .collect();
+    let expected_manifest: BTreeSet<(&str, &str)> = GOLDEN_MANIFEST
+        .iter()
+        .map(|(path, class)| (*path, class_name(*class)))
+        .collect();
+    assert_eq!(GOLDEN_MANIFEST.len(), 38);
+    assert_eq!(actual_manifest, expected_manifest);
 }
 
 #[tokio::test]
@@ -134,24 +285,70 @@ async fn unauthenticated_requests_rejected_on_protected_routes_and_allowed_on_he
         .expect("resp");
     assert_eq!(health.status(), StatusCode::OK);
 
-    for (method, path) in [
+    let protected: &[(&str, &str)] = &[
         ("POST", "/xrpc/com.atproto.moderation.createReport"),
         ("POST", "/xrpc/tools.ozone.moderation.emitEvent"),
         ("GET", "/xrpc/tools.ozone.moderation.queryStatuses"),
         ("GET", "/xrpc/tools.ozone.moderation.queryEvents"),
-        ("POST", "/xrpc/tools.ozone.safelink.queryEvents"),
-        ("GET", "/xrpc/tools.ozone.inbox.getUnreadCount"),
+        ("GET", "/xrpc/tools.ozone.moderation.getEvent?id=1"),
         (
             "GET",
-            "/xrpc/community.blacksky.moderation.getSpaceBlob?subjectUri=at:space/did:plc:auth00000000000000000001/community/did:plc:author000000000000000001/app.bsky.feed.post/1&cid=bafkreitest",
+            "/xrpc/tools.ozone.moderation.getRepo?did=did:plc:ewvi7nxzyoun6zhxrhs64oiz",
         ),
-    ] {
+        (
+            "GET",
+            "/xrpc/tools.ozone.moderation.getRepos?dids=did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+        ),
+        (
+            "GET",
+            "/xrpc/tools.ozone.moderation.getRecord?uri=at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c",
+        ),
+        (
+            "GET",
+            "/xrpc/tools.ozone.moderation.getRecords?uris=at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c",
+        ),
+        ("GET", "/xrpc/tools.ozone.moderation.searchRepos"),
+        ("GET", "/xrpc/tools.ozone.server.getConfig"),
+        ("GET", "/xrpc/tools.ozone.team.listMembers"),
+        ("POST", "/xrpc/tools.ozone.team.addMember"),
+        ("POST", "/xrpc/tools.ozone.team.updateMember"),
+        ("POST", "/xrpc/tools.ozone.team.deleteMember"),
+        (
+            "GET",
+            "/xrpc/app.bsky.actor.getProfiles?actors=did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+        ),
+        (
+            "GET",
+            "/xrpc/app.bsky.feed.getAuthorFeed?actor=did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+        ),
+        ("GET", SPACE_BLOB_URI),
+        ("POST", "/xrpc/tools.ozone.safelink.queryEvents"),
+        ("POST", "/xrpc/tools.ozone.safelink.queryRules"),
+        ("POST", "/xrpc/tools.ozone.safelink.addRule"),
+        ("POST", "/xrpc/tools.ozone.safelink.updateRule"),
+        ("POST", "/xrpc/tools.ozone.safelink.removeRule"),
+        ("GET", "/xrpc/tools.ozone.inbox.getUnreadCount"),
+        ("GET", "/xrpc/tools.ozone.inbox.listNotifications"),
+        ("POST", "/xrpc/tools.ozone.inbox.updateSeen"),
+        ("GET", "/xrpc/tools.ozone.communication.listTemplates"),
+        ("POST", "/xrpc/tools.ozone.communication.createTemplate"),
+        ("POST", "/xrpc/tools.ozone.communication.updateTemplate"),
+        ("POST", "/xrpc/tools.ozone.communication.deleteTemplate"),
+        ("GET", "/xrpc/tools.ozone.verification.listVerifications"),
+        ("POST", "/xrpc/tools.ozone.verification.grantVerifications"),
+        ("POST", "/xrpc/tools.ozone.verification.revokeVerifications"),
+        ("GET", "/xrpc/tools.ozone.setting.listOptions"),
+        ("GET", "/xrpc/tools.ozone.set.querySets"),
+    ];
+    assert_eq!(protected.len(), 35);
+
+    for (method, path) in protected {
         let resp = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .method(method)
-                    .uri(path)
+                    .method(*method)
+                    .uri(*path)
                     .body(Body::empty())
                     .expect("req"),
             )
@@ -217,6 +414,7 @@ async fn legacy_basic_admin_is_rejected_on_get_space_blob() {
 const CORS_ORIGIN: &str = "https://ozone.example.test";
 const SPACE_BLOB_URI: &str = "/xrpc/community.blacksky.moderation.getSpaceBlob?subjectUri=at:space/did:plc:auth00000000000000000001/community/did:plc:author000000000000000001/app.bsky.feed.post/1&cid=bafkreitest";
 
+#[expect(clippy::expect_used, reason = "test HTTP preflight helper")]
 async fn send_preflight(uri: &str, method: &str, headers: &str) -> axum::response::Response {
     build_router(test_state())
         .expect("router")
@@ -234,6 +432,7 @@ async fn send_preflight(uri: &str, method: &str, headers: &str) -> axum::respons
         .expect("resp")
 }
 
+#[expect(clippy::expect_used, reason = "test HTTP cross-origin helper")]
 async fn send_cross_origin(method: &str, uri: &str) -> axum::response::Response {
     build_router(test_state())
         .expect("router")

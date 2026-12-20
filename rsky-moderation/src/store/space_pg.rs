@@ -1150,7 +1150,7 @@ mod pg_tests {
 
     fn test_pool() -> Result<Pool, Box<dyn std::error::Error>> {
         let mut cfg = Config::new();
-        cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
+        cfg.url = Some(crate::config::test_database_url()?);
         Ok(cfg.create_pool(Some(Runtime::Tokio1), NoTls)?)
     }
 

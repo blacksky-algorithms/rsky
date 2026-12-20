@@ -21,6 +21,10 @@
 //!    `rsky-pds`.
 
 #![cfg(feature = "cli")]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "space wire E2E integration test client and mock server"
+)]
 
 mod common;
 
@@ -28,6 +32,7 @@ use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
+use axum::routing::get;
 use axum::Router;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -2801,5 +2806,270 @@ async fn pg_space_outbox_permanent_failure_e2e() -> Result<()> {
         before + 1
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires-postgres-and-space-binaries"]
+async fn space_get_blob_aborts_streaming_oversize_body_without_buffering() -> Result<()> {
+    use std::sync::atomic::AtomicUsize;
+
+    let chunks_sent = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&chunks_sent);
+    let app = Router::new().route(
+        "/xrpc/com.atproto.space.getBlob",
+        get(move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                let stream = futures::stream::unfold((0usize, counter), |(i, c)| async move {
+                    if i >= 64 {
+                        return None;
+                    }
+                    c.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let chunk: Result<Vec<u8>, std::io::Error> = Ok(vec![0xab; 1024]);
+                    Some((chunk, (i + 1, c)))
+                });
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "image/png")
+                    .body(axum::body::Body::from_stream(stream))
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let wire = RealSpaceWireClient::new(
+        reqwest::Client::new(),
+        base.clone(),
+        base,
+        "did:key:unused".to_owned(),
+        "unused".to_owned(),
+    )?;
+    let far_future = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_secs()
+        .saturating_add(3600);
+    if let Ok(mut guard) = wire.cached_cred.lock() {
+        *guard = Some(("dummy-cred".to_owned(), far_future));
+    }
+
+    let labeler = Did::parse("did:plc:labeleroversize00000001")?;
+    let err = wire
+        .space_get_blob(
+            &labeler,
+            SpaceGetBlob {
+                space: "at:space/did:plc:authoversize00000000001/app.bsky.feed.post/s1".to_owned(),
+                repo: "did:plc:authoroversize000000001".to_owned(),
+                cid: "bafkreioversize".to_owned(),
+                max_bytes: 1024,
+            },
+        )
+        .await
+        .err()
+        .ok_or_else(|| anyhow!("expected TooLarge error"))?;
+    server.abort();
+    assert!(matches!(err, LabelerCallError::TooLarge), "got {err:?}");
+    let sent = chunks_sent.load(Ordering::SeqCst);
+    assert!(
+        sent < 16,
+        "expected stream to abort well before all 64 chunks, sent {sent}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires-postgres-and-space-binaries"]
+async fn space_report_http_returns_429_when_rate_limit_exceeded() -> Result<()> {
+    use chrono::TimeZone;
+    use rsky_common::sign::{public_key_from_secret, secret_key_from_hex};
+    use rsky_crypto::constants::SECP256K1_JWT_ALG;
+    use rsky_crypto::did::format_did_key;
+    use rsky_moderation::space_remote::{
+        ReportRateLimit, ReporterAccessChecker, ReporterStanding, SpaceReportGate,
+    };
+    use rsky_oauth::service_jwt::{
+        create_service_jwt, ServiceJwtError, ServiceJwtPayload, SigningKeyResolver,
+    };
+    use tower::ServiceExt as _;
+
+    const LABELER_DID: &str = "did:plc:rl429labeler0000000001";
+    const REPORTER_DID: &str = "did:plc:rl429reporter000000001";
+    const SK_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+    struct AllowReporter;
+    #[async_trait]
+    impl ReporterAccessChecker for AllowReporter {
+        async fn can_report(
+            &self,
+            _reporter: &Did,
+            _subject: &ModSubject,
+            _is_appeal: bool,
+        ) -> Result<ReporterStanding, ModError> {
+            Ok(ReporterStanding::Verified)
+        }
+    }
+
+    struct AllowWithActor;
+    #[async_trait]
+    impl ModerationAuthorizer for AllowWithActor {
+        async fn authorize_command(
+            &self,
+            caller: &VerifiedCaller,
+            _tenant: &TenantView,
+            _action: ActionKind,
+            _subject: Option<&ModSubject>,
+            _event_type: Option<&str>,
+        ) -> Result<AuthzDecision, ModError> {
+            let actor_did = match caller {
+                VerifiedCaller::ServiceAuth { did, .. } => Some(did.clone()),
+                VerifiedCaller::DelegatedService { acting_did, .. } => Some(acting_did.clone()),
+                _ => None,
+            };
+            Ok(AuthzDecision::Allow(GrantSpec {
+                actor_did,
+                allowed_label_vals: None,
+            }))
+        }
+
+        async fn read_scope(
+            &self,
+            _caller: &VerifiedCaller,
+            _tenant: &TenantView,
+            _action: ActionKind,
+        ) -> Result<ReadDecision, ModError> {
+            Ok(ReadDecision {
+                can_read_public: true,
+                space_access: SpaceReadFilter::AllForTenant,
+            })
+        }
+    }
+
+    struct StaticKey(String);
+    #[async_trait]
+    impl SigningKeyResolver for StaticKey {
+        async fn resolve_signing_key(
+            &self,
+            _iss: &str,
+            _force_refresh: bool,
+        ) -> Result<String, ServiceJwtError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let db_mutex = db_test_lock();
+    let _lock = db_mutex.lock().await;
+    let pool = pg_pool()?;
+    rsky_moderation::store::space_pg::run_space_migrations(&pool).await?;
+    let ozone = Arc::new(OzonePgStore::new(pool));
+    let clock = Arc::new(FakeClock::new(
+        chrono::Utc
+            .timestamp_opt(1_800_000_050, 0)
+            .single()
+            .ok_or_else(|| anyhow!("invalid ts"))?,
+    ));
+    let gate = Arc::new(SpaceReportGate::with_clock_and_rate_limit(
+        Arc::new(AllowReporter),
+        None,
+        clock.clone(),
+        ReportRateLimit {
+            max_requests: 1,
+            window_secs: 60,
+            max_tracked_reporters: 16,
+        },
+    ));
+    let tenant = TenantConfig {
+        labeler_did: Did::parse(LABELER_DID)?,
+        public_url: "https://mod.example.test".to_owned(),
+        appview_url: None,
+        appview_did: None,
+        pds_url: None,
+        pds_did: None,
+        signing_key_hex: None,
+        service_tokens: ServiceTokens::default(),
+        peer_mod_policy: PeerModPolicy::default(),
+        daemons: DaemonConfig::default(),
+    };
+    let host = Arc::new(
+        OzoneHost::new(
+            tenant,
+            Arc::new(AllowWithActor),
+            clock,
+            ModerationStorage::Postgres { ozone },
+        )
+        .with_space_report_gate(gate),
+    );
+    let sk = secret_key_from_hex(SK_HEX).map_err(|e| anyhow!("{e}"))?;
+    let pk = public_key_from_secret(&sk);
+    let did_key = format_did_key(
+        SECP256K1_JWT_ALG.to_owned(),
+        pk.serialize_uncompressed().to_vec(),
+    )
+    .map_err(|e| anyhow!("{e}"))?;
+    let jwt = create_service_jwt(
+        &ServiceJwtPayload {
+            iss: REPORTER_DID.to_owned(),
+            aud: LABELER_DID.to_owned(),
+            exp: 1_800_000_600,
+            iat: Some(1_800_000_000),
+            lxm: Some("com.atproto.moderation.createReport".to_owned()),
+            jti: Some("rl429-jti".to_owned()),
+        },
+        SECP256K1_JWT_ALG,
+        |msg| {
+            rsky_common::sign::sign_sha256_bytes(msg, &sk)
+                .map(|sig| sig.to_vec())
+                .map_err(|_| ServiceJwtError::BadJwtSignature)
+        },
+    )
+    .map_err(|e| anyhow!("{e}"))?;
+    let app = build_router(AppState {
+        host,
+        key_resolver: Arc::new(StaticKey(did_key)),
+        sequencer: None,
+    })?;
+    let body = json!({
+        "reasonType": "com.atproto.moderation.defs#reasonSpam",
+        "subject": {
+            "$type": "com.atproto.repo.strongRef",
+            "uri": format!("at:space/did:plc:rl429auth000000000000001/app.bsky.feed.post/s1/did:plc:rl429author00000000001/app.bsky.feed.post/p{}", std::process::id()),
+            "cid": "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+        }
+    })
+    .to_string();
+
+    let first = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.moderation.createReport")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {jwt}"))
+                .body(Body::from(body.clone()))?,
+        )
+        .await?;
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let second = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.moderation.createReport")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {jwt}"))
+                .body(Body::from(body))?,
+        )
+        .await?;
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    let bytes = second.into_body().collect().await?.to_bytes();
+    let err: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(err["error"], "RateLimitExceeded");
     Ok(())
 }

@@ -1,4 +1,9 @@
 #![allow(dead_code)]
+#![expect(
+    clippy::disallowed_methods,
+    clippy::expect_used,
+    reason = "integration test oracle container and fake upstream harness"
+)]
 
 #[cfg(feature = "cli")]
 pub mod pds_harness;
@@ -17,6 +22,25 @@ use tokio::net::TcpListener;
 
 pub const PINNED_OZONE_IMAGE: &str =
     "ghcr.io/bluesky-social/ozone@sha256:4d88c2f12c0e48125411d1647c30a19a4211f89ee0e44f102cabb990829b3fc4";
+pub const TEST_SK_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+pub fn upstream_bind_addr() -> String {
+    std::env::var("RSKY_MOD_ORACLE_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:0".to_owned())
+}
+
+pub fn test_public_key_multibase() -> String {
+    let sk = rsky_common::sign::secret_key_from_hex(TEST_SK_HEX).expect("test sk");
+    let pk = rsky_common::sign::public_key_from_secret(&sk);
+    let did_key = rsky_crypto::did::format_did_key(
+        rsky_crypto::constants::SECP256K1_JWT_ALG.to_owned(),
+        pk.serialize_uncompressed().to_vec(),
+    )
+    .expect("test did:key");
+    did_key
+        .strip_prefix("did:key:")
+        .expect("did:key prefix")
+        .to_owned()
+}
 
 #[derive(Clone, Default)]
 pub struct FakeUpstreamState {
@@ -36,7 +60,7 @@ pub struct FakeUpstreams {
 impl FakeUpstreams {
     pub async fn start() -> Self {
         let state = FakeUpstreamState::default();
-        let listener = TcpListener::bind("127.0.0.1:0")
+        let listener = TcpListener::bind(upstream_bind_addr())
             .await
             .expect("bind fake upstreams");
         let addr = listener.local_addr().expect("local addr");
@@ -120,7 +144,7 @@ async fn fake_plc_doc(
             "id": format!("{did}#atproto"),
             "type": "Multikey",
             "controller": did,
-            "publicKeyMultibase": "zQ3shjyJXUaRJC2GC43mX8aPrUhoTdoiongXhZjsdTzPKYZUM"
+            "publicKeyMultibase": test_public_key_multibase()
         }],
         "service": [
             {

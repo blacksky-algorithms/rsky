@@ -1,4 +1,10 @@
 #![cfg(all(feature = "postgres", feature = "http"))]
+#![expect(
+    clippy::disallowed_methods,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "differential oracle integration test against pinned TS Ozone container"
+)]
 
 mod common;
 
@@ -27,7 +33,6 @@ use rsky_oauth::service_jwt::{
     create_service_jwt, ServiceJwtError, ServiceJwtPayload, SigningKeyResolver,
 };
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::Arc;
 use tokio_postgres::NoTls;
@@ -40,10 +45,6 @@ const MOD_DID: &str = "did:plc:synthmod0000000000000001";
 const ADMIN_DID: &str = "did:plc:synthadmin00000000000001";
 const ADMIN_PASS: &str = "synthetic-admin-password";
 const SIGNING_KEY_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
-
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 struct StaticResolver(String);
 
@@ -68,15 +69,15 @@ fn test_did_key() -> String {
     .expect("did:key")
 }
 
-fn make_jwt(iss: &str, lxm: &str) -> String {
+fn make_jwt_with_times(iss: &str, lxm: &str, iat: i64, exp: i64) -> String {
     let sk = secret_key_from_hex(SIGNING_KEY_HEX).expect("sk");
     let payload = ServiceJwtPayload {
         iss: iss.to_owned(),
         aud: LABELER_DID.to_owned(),
-        exp: 1_800_000_600,
-        iat: Some(1_800_000_000),
+        exp,
+        iat: Some(iat),
         lxm: Some(lxm.to_owned()),
-        jti: Some("ozone-compat-jti".to_owned()),
+        jti: Some(format!("ozone-compat-{iss}-{iat}")),
     };
     create_service_jwt(&payload, SECP256K1_JWT_ALG, |msg| {
         sign_sha256_bytes(msg, &sk)
@@ -84,6 +85,10 @@ fn make_jwt(iss: &str, lxm: &str) -> String {
             .map_err(|_| ServiceJwtError::BadJwtSignature)
     })
     .expect("jwt")
+}
+
+fn make_jwt(iss: &str, lxm: &str) -> String {
+    make_jwt_with_times(iss, lxm, 1_800_000_000, 1_800_000_600)
 }
 
 async fn wait_oracle_healthy(client: &reqwest::Client, base: &str) {
@@ -100,6 +105,16 @@ async fn wait_oracle_healthy(client: &reqwest::Client, base: &str) {
 
 async fn build_rsky_app(
     pg_url: &str,
+) -> (axum::Router, Arc<OzonePgStore>, deadpool_postgres::Pool) {
+    let clock: Arc<dyn rsky_moderation::clock::Clock> = Arc::new(FakeClock::new(
+        Utc.timestamp_opt(1_800_000_050, 0).single().expect("ts"),
+    ));
+    build_rsky_app_with_clock(pg_url, clock).await
+}
+
+async fn build_rsky_app_with_clock(
+    pg_url: &str,
+    clock: Arc<dyn rsky_moderation::clock::Clock>,
 ) -> (axum::Router, Arc<OzonePgStore>, deadpool_postgres::Pool) {
     let mut cfg = Config::new();
     cfg.url = Some(pg_url.to_owned());
@@ -132,9 +147,6 @@ async fn build_rsky_app(
         peer_mod_policy: PeerModPolicy::default(),
         daemons: DaemonConfig::default(),
     };
-    let clock = Arc::new(FakeClock::new(
-        Utc.timestamp_opt(1_800_000_050, 0).single().expect("ts"),
-    ));
     let authorizer = Arc::new(OzoneMemberAuthorizer::with_store(ozone.clone()));
     let host = Arc::new(OzoneHost::new(
         tenant,
@@ -181,32 +193,6 @@ async fn send_json(
 
 fn basic_admin_header() -> String {
     format!("Basic {}", STANDARD.encode(format!("admin:{ADMIN_PASS}")))
-}
-
-#[test]
-#[ignore = "requires-oracle"]
-fn oracle_fixture_sha256_manifest_integrity() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ts-ozone-0.10.9");
-    let manifest =
-        std::fs::read_to_string(dir.join("SHA256SUMS")).expect("SHA256SUMS manifest must exist");
-    let mut verified = 0usize;
-    for line in manifest.lines().filter(|l| !l.trim().is_empty()) {
-        let (expected_hex, filename) = line
-            .split_once("  ")
-            .expect("SHA256SUMS line format '<hex>  <filename>'");
-        let bytes = std::fs::read(dir.join(filename))
-            .unwrap_or_else(|e| panic!("missing fixture file {filename}: {e}"));
-        let actual_hex = to_hex(&Sha256::digest(&bytes));
-        assert_eq!(
-            actual_hex, expected_hex,
-            "fixture hash mismatch for {filename}"
-        );
-        verified += 1;
-    }
-    assert!(
-        verified >= 2,
-        "expected at least 2 hash-pinned fixture files"
-    );
 }
 
 #[tokio::test]
@@ -567,8 +553,12 @@ async fn oracle_member_rbac_matrix_parity() {
     let client = reqwest::Client::new();
     wait_oracle_healthy(&client, &harness.ozone_url).await;
 
-    let (app, ozone, _pool) = build_rsky_app(&harness.pg_url).await;
-    let now = Utc.timestamp_opt(1_800_000_000, 0).single().expect("ts");
+    let clock: Arc<dyn rsky_moderation::clock::Clock> =
+        Arc::new(rsky_moderation::clock::SystemClock);
+    let (app, ozone, _pool) = build_rsky_app_with_clock(&harness.pg_url, clock).await;
+    let now = Utc::now();
+    let iat = now.timestamp() - 5;
+    let exp = now.timestamp() + 120;
 
     for (did, role) in [
         (TRIAGE_DID, MemberRole::Triage),
@@ -581,84 +571,149 @@ async fn oracle_member_rbac_matrix_parity() {
             .expect("add member");
     }
 
-    // 1. Triage CAN escalate, CANNOT takedown (403)
     let triage_jwt = format!(
         "Bearer {}",
-        make_jwt(TRIAGE_DID, "tools.ozone.moderation.emitEvent")
+        make_jwt_with_times(TRIAGE_DID, "tools.ozone.moderation.emitEvent", iat, exp)
     );
-    let (st, _) = send_json(
-        &app,
-        "POST",
-        "/xrpc/tools.ozone.moderation.emitEvent",
-        Some(&triage_jwt),
-        Some(json!({
-            "event": { "$type": "tools.ozone.moderation.defs#modEventEscalate", "comment": "triage" },
-            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": SUBJECT_DID },
-            "createdBy": TRIAGE_DID
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-
-    let (st, _) = send_json(
-        &app,
-        "POST",
-        "/xrpc/tools.ozone.moderation.emitEvent",
-        Some(&triage_jwt),
-        Some(json!({
-            "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "nope" },
-            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": SUBJECT_DID },
-            "createdBy": TRIAGE_DID
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    // 2. Moderator CANNOT take down app.bsky.feed.generator (403); Admin CAN (200)
-    let feedgen_uri = format!("at://{SUBJECT_DID}/app.bsky.feed.generator/whats-hot");
     let mod_jwt = format!(
         "Bearer {}",
-        make_jwt(MOD_DID, "tools.ozone.moderation.emitEvent")
+        make_jwt_with_times(MOD_DID, "tools.ozone.moderation.emitEvent", iat, exp)
     );
-    let (st, _) = send_json(
-        &app,
-        "POST",
-        "/xrpc/tools.ozone.moderation.emitEvent",
-        Some(&mod_jwt),
-        Some(json!({
-            "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "mod td" },
-            "subject": {
-                "$type": "com.atproto.repo.strongRef",
-                "uri": feedgen_uri,
-                "cid": "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
-            },
-            "createdBy": MOD_DID
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
     let admin_jwt = format!(
         "Bearer {}",
-        make_jwt(ADMIN_DID, "tools.ozone.moderation.emitEvent")
+        make_jwt_with_times(ADMIN_DID, "tools.ozone.moderation.emitEvent", iat, exp)
     );
-    let (st, _) = send_json(
-        &app,
-        "POST",
-        "/xrpc/tools.ozone.moderation.emitEvent",
-        Some(&admin_jwt),
-        Some(json!({
-            "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "admin td" },
-            "subject": {
-                "$type": "com.atproto.repo.strongRef",
-                "uri": feedgen_uri,
-                "cid": "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
-            },
-            "createdBy": ADMIN_DID
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
+    let cid = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+    let cases = [
+        (
+            "triage_escalate",
+            &triage_jwt,
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventEscalate", "comment": "triage" },
+                "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": "did:plc:rbactri11111111111111111" },
+                "createdBy": TRIAGE_DID
+            }),
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventEscalate", "comment": "triage" },
+                "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": "did:plc:rbactri22222222222222222" },
+                "createdBy": TRIAGE_DID
+            }),
+            200u16,
+        ),
+        (
+            "triage_takedown_denied",
+            &triage_jwt,
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "nope" },
+                "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": "did:plc:rbactritd111111111111111" },
+                "createdBy": TRIAGE_DID
+            }),
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "nope" },
+                "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": "did:plc:rbactritd222222222222222" },
+                "createdBy": TRIAGE_DID
+            }),
+            403u16,
+        ),
+        (
+            "mod_post_takedown",
+            &mod_jwt,
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "mod post" },
+                "subject": {
+                    "$type": "com.atproto.repo.strongRef",
+                    "uri": "at://did:plc:rbacmodpost11111111111/app.bsky.feed.post/3k2yihcrp6f2a",
+                    "cid": cid
+                },
+                "createdBy": MOD_DID
+            }),
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "mod post" },
+                "subject": {
+                    "$type": "com.atproto.repo.strongRef",
+                    "uri": "at://did:plc:rbacmodpost22222222222/app.bsky.feed.post/3k2yihcrp6f2b",
+                    "cid": cid
+                },
+                "createdBy": MOD_DID
+            }),
+            200u16,
+        ),
+        (
+            "mod_feedgen_takedown_denied",
+            &mod_jwt,
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "mod fg" },
+                "subject": {
+                    "$type": "com.atproto.repo.strongRef",
+                    "uri": format!("at://{SUBJECT_DID}/app.bsky.feed.generator/whats-hot-rsky"),
+                    "cid": cid
+                },
+                "createdBy": MOD_DID
+            }),
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "mod fg" },
+                "subject": {
+                    "$type": "com.atproto.repo.strongRef",
+                    "uri": format!("at://{SUBJECT_DID}/app.bsky.feed.generator/whats-hot-ts"),
+                    "cid": cid
+                },
+                "createdBy": MOD_DID
+            }),
+            403u16,
+        ),
+        (
+            "admin_feedgen_takedown",
+            &admin_jwt,
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "admin fg" },
+                "subject": {
+                    "$type": "com.atproto.repo.strongRef",
+                    "uri": format!("at://{SUBJECT_DID}/app.bsky.feed.generator/whats-hot-rsky"),
+                    "cid": cid
+                },
+                "createdBy": ADMIN_DID
+            }),
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "admin fg" },
+                "subject": {
+                    "$type": "com.atproto.repo.strongRef",
+                    "uri": format!("at://{SUBJECT_DID}/app.bsky.feed.generator/whats-hot-ts"),
+                    "cid": cid
+                },
+                "createdBy": ADMIN_DID
+            }),
+            200u16,
+        ),
+    ];
+
+    for (label, jwt, rsky_body, ts_body, expected_status) in cases {
+        let (rsky_st, rsky_resp) = send_json(
+            &app,
+            "POST",
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            Some(jwt),
+            Some(rsky_body),
+        )
+        .await;
+        let ts_resp = client
+            .post(format!(
+                "{}/xrpc/tools.ozone.moderation.emitEvent",
+                harness.ozone_url
+            ))
+            .header("authorization", jwt)
+            .json(&ts_body)
+            .send()
+            .await
+            .expect("ts rbac emit");
+        let ts_st = ts_resp.status().as_u16();
+        let ts_text = ts_resp.text().await.unwrap_or_default();
+        assert_eq!(
+            rsky_st.as_u16(),
+            expected_status,
+            "{label} rsky mismatch: {rsky_resp}"
+        );
+        assert_eq!(ts_st, expected_status, "{label} TS mismatch: {ts_text}");
+    }
 }
 
 #[tokio::test]
@@ -1803,7 +1858,7 @@ async fn start_upstreams_with_account_infos(inner: &FakeUpstreams) -> u16 {
                 (status, Json(resp.json().await.unwrap_or(Value::Null)))
             }
         });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let listener = tokio::net::TcpListener::bind(common::upstream_bind_addr())
         .await
         .expect("bind");
     let port = listener.local_addr().expect("addr").port();

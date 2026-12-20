@@ -329,7 +329,7 @@ mod pg_tests {
 
     fn test_store() -> Result<OzonePgStore, Box<dyn std::error::Error>> {
         let mut cfg = Config::new();
-        cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
+        cfg.url = Some(crate::config::test_database_url()?);
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls)?;
         Ok(OzonePgStore::new(pool))
     }

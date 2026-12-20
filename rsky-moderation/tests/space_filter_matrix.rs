@@ -9,6 +9,10 @@
 //! `tools.ozone.moderation.queryEvents`.
 
 #![cfg(feature = "cli")]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "C3 filter parity integration test client against local rsky-pds"
+)]
 
 mod common;
 

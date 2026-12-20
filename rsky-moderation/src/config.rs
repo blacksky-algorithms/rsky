@@ -269,6 +269,15 @@ impl TenantConfig {
     }
 }
 
+#[cfg(all(test, feature = "postgres"))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "centralized test database URL lookup"
+)]
+pub(crate) fn test_database_url() -> Result<String, std::env::VarError> {
+    std::env::var("RSKY_MOD_TEST_DATABASE_URL")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

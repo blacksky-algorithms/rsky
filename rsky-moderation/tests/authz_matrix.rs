@@ -106,6 +106,7 @@ impl ModerationAuthorizer for AllowEverythingAuthorizer {
     }
 }
 
+#[expect(clippy::expect_used, reason = "test fixture tenant builder")]
 fn test_tenant() -> TenantConfig {
     TenantConfig {
         labeler_did: Did::parse(LABELER_DID).expect("valid did"),
@@ -125,6 +126,7 @@ fn test_tenant() -> TenantConfig {
     }
 }
 
+#[expect(clippy::expect_used, reason = "test fixture key helper")]
 fn test_did_key() -> String {
     let sk = secret_key_from_hex(TEST_SK_HEX).expect("sk");
     let pk = public_key_from_secret(&sk);
@@ -135,14 +137,15 @@ fn test_did_key() -> String {
     .expect("did:key")
 }
 
-fn make_jwt(iss: &str, aud: &str, lxm: &str) -> String {
-    let sk = secret_key_from_hex(TEST_SK_HEX).expect("sk");
+#[expect(clippy::expect_used, reason = "test fixture JWT signer")]
+fn make_jwt_with(iss: &str, aud: &str, lxm: Option<&str>, exp: i64, sk_hex: &str) -> String {
+    let sk = secret_key_from_hex(sk_hex).expect("sk");
     let payload = ServiceJwtPayload {
         iss: iss.to_owned(),
         aud: aud.to_owned(),
-        exp: 1_800_000_600,
+        exp,
         iat: Some(1_800_000_000),
-        lxm: Some(lxm.to_owned()),
+        lxm: lxm.map(ToOwned::to_owned),
         jti: Some("test-jti".to_owned()),
     };
     create_service_jwt(&payload, SECP256K1_JWT_ALG, |msg| {
@@ -153,6 +156,11 @@ fn make_jwt(iss: &str, aud: &str, lxm: &str) -> String {
     .expect("jwt")
 }
 
+fn make_jwt(iss: &str, aud: &str, lxm: &str) -> String {
+    make_jwt_with(iss, aud, Some(lxm), 1_800_000_600, TEST_SK_HEX)
+}
+
+#[expect(clippy::expect_used, reason = "test fixture clock helper")]
 fn test_clock() -> Arc<FakeClock> {
     Arc::new(FakeClock::new(
         Utc.timestamp_opt(1_800_000_050, 0).single().expect("ts"),
@@ -201,56 +209,103 @@ async fn deny_all_ablation_blocks_all_protected_routes_with_403_and_invocation_c
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(deny.call_count() >= 1);
 
-    // 2. DelegatedService ModeratorApp emitEvent
-    let before = deny.call_count();
-    let req = Request::builder()
-        .method("POST")
-        .uri("/xrpc/tools.ozone.moderation.emitEvent")
-        .header("content-type", "application/json")
-        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
-        .header(HEADER_MODERATOR_DID, MOD_DID)
-        .body(Body::from(
-            json!({
-                "event": { "$type": "tools.ozone.moderation.defs#modEventAcknowledge" },
-                "subject": {
-                    "$type": "com.atproto.admin.defs#repoRef",
-                    "did": REPORTER_DID
-                },
-                "createdBy": MOD_DID
-            })
-            .to_string(),
-        ))
-        .expect("req");
-    let resp = app.clone().oneshot(req).await.expect("resp");
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    assert!(deny.call_count() > before);
+    let emit_body = json!({
+        "event": { "$type": "tools.ozone.moderation.defs#modEventAcknowledge" },
+        "subject": {
+            "$type": "com.atproto.admin.defs#repoRef",
+            "did": REPORTER_DID
+        },
+        "createdBy": MOD_DID
+    })
+    .to_string();
 
-    // 3. DelegatedService ModeratorApp queryStatuses
-    let before = deny.call_count();
-    let req = Request::builder()
-        .method("GET")
-        .uri("/xrpc/tools.ozone.moderation.queryStatuses")
-        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
-        .header(HEADER_MODERATOR_DID, MOD_DID)
-        .body(Body::empty())
-        .expect("req");
-    let resp = app.clone().oneshot(req).await.expect("resp");
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    assert!(deny.call_count() > before);
+    // 2. All 34 ModCommand routes via DelegatedService ModeratorApp headers.
+    let mod_routes: &[(&str, &str, Option<&str>)] = &[
+        ("POST", "/xrpc/tools.ozone.moderation.emitEvent", Some(&emit_body)),
+        ("GET", "/xrpc/tools.ozone.moderation.queryStatuses", None),
+        ("GET", "/xrpc/tools.ozone.moderation.queryEvents", None),
+        ("GET", "/xrpc/tools.ozone.moderation.getEvent?id=1", None),
+        (
+            "GET",
+            "/xrpc/tools.ozone.moderation.getRepo?did=did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+            None,
+        ),
+        (
+            "GET",
+            "/xrpc/tools.ozone.moderation.getRepos?dids=did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+            None,
+        ),
+        (
+            "GET",
+            "/xrpc/tools.ozone.moderation.getRecord?uri=at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c",
+            None,
+        ),
+        (
+            "GET",
+            "/xrpc/tools.ozone.moderation.getRecords?uris=at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c",
+            None,
+        ),
+        ("GET", "/xrpc/tools.ozone.moderation.searchRepos", None),
+        ("GET", "/xrpc/tools.ozone.server.getConfig", None),
+        ("GET", "/xrpc/tools.ozone.team.listMembers", None),
+        ("POST", "/xrpc/tools.ozone.team.addMember", Some("{}")),
+        ("POST", "/xrpc/tools.ozone.team.updateMember", Some("{}")),
+        ("POST", "/xrpc/tools.ozone.team.deleteMember", Some("{}")),
+        (
+            "GET",
+            "/xrpc/app.bsky.actor.getProfiles?actors=did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+            None,
+        ),
+        (
+            "GET",
+            "/xrpc/app.bsky.feed.getAuthorFeed?actor=did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+            None,
+        ),
+        ("GET", SPACE_BLOB_URI, None),
+        ("POST", "/xrpc/tools.ozone.safelink.queryEvents", Some("{}")),
+        ("POST", "/xrpc/tools.ozone.safelink.queryRules", Some("{}")),
+        ("POST", "/xrpc/tools.ozone.safelink.addRule", Some("{}")),
+        ("POST", "/xrpc/tools.ozone.safelink.updateRule", Some("{}")),
+        ("POST", "/xrpc/tools.ozone.safelink.removeRule", Some("{}")),
+        ("GET", "/xrpc/tools.ozone.inbox.getUnreadCount", None),
+        ("GET", "/xrpc/tools.ozone.inbox.listNotifications", None),
+        ("POST", "/xrpc/tools.ozone.inbox.updateSeen", Some("{}")),
+        ("GET", "/xrpc/tools.ozone.communication.listTemplates", None),
+        ("POST", "/xrpc/tools.ozone.communication.createTemplate", Some("{}")),
+        ("POST", "/xrpc/tools.ozone.communication.updateTemplate", Some("{}")),
+        ("POST", "/xrpc/tools.ozone.communication.deleteTemplate", Some("{}")),
+        ("GET", "/xrpc/tools.ozone.verification.listVerifications", None),
+        ("POST", "/xrpc/tools.ozone.verification.grantVerifications", Some("{}")),
+        ("POST", "/xrpc/tools.ozone.verification.revokeVerifications", Some("{}")),
+        ("GET", "/xrpc/tools.ozone.setting.listOptions", None),
+        ("GET", "/xrpc/tools.ozone.set.querySets", None),
+    ];
+    assert_eq!(mod_routes.len(), 34);
 
-    // 4. safelink.queryEvents (authenticated ModCommand!)
-    let before = deny.call_count();
-    let req = Request::builder()
-        .method("POST")
-        .uri("/xrpc/tools.ozone.safelink.queryEvents")
-        .header("content-type", "application/json")
-        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
-        .header(HEADER_MODERATOR_DID, MOD_DID)
-        .body(Body::from("{}"))
-        .expect("req");
-    let resp = app.clone().oneshot(req).await.expect("resp");
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    assert!(deny.call_count() > before);
+    for (method, uri, body_opt) in mod_routes {
+        let before = deny.call_count();
+        let mut builder = Request::builder()
+            .method(*method)
+            .uri(*uri)
+            .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
+            .header(HEADER_MODERATOR_DID, MOD_DID);
+        let req = if let Some(b) = body_opt {
+            builder = builder.header("content-type", "application/json");
+            builder.body(Body::from((*b).to_owned())).expect("req")
+        } else {
+            builder.body(Body::empty()).expect("req")
+        };
+        let resp = app.clone().oneshot(req).await.expect("resp");
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "route {method} {uri} must return 403 under DenyAllAuthorizer"
+        );
+        assert!(
+            deny.call_count() > before,
+            "route {method} {uri} must invoke authorizer"
+        );
+    }
 }
 
 #[tokio::test]
@@ -647,6 +702,39 @@ async fn cross_actor_inbox_read_gated_by_authorizer() {
             .load(std::sync::atomic::Ordering::SeqCst),
         "cross-actor inbox read must invoke ModerationAuthorizer with ActionKind::InboxReadOther"
     );
+
+    let authz2 = Arc::new(DenyCrossActorInboxAuthorizer {
+        saw_inbox_read_other: std::sync::atomic::AtomicBool::new(false),
+    });
+    let app2 = build_router(state_with(authz2.clone())).expect("router");
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/xrpc/tools.ozone.inbox.listNotifications?did={other_did}"
+        ))
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
+        .header(HEADER_MODERATOR_DID, MOD_DID)
+        .body(Body::empty())
+        .expect("req");
+    let resp = app2.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(authz2
+        .saw_inbox_read_other
+        .load(std::sync::atomic::Ordering::SeqCst));
+
+    // updateSeen ignores body.did and always scopes to caller actor_did.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/xrpc/tools.ozone.inbox.updateSeen")
+        .header("content-type", "application/json")
+        .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
+        .header(HEADER_MODERATOR_DID, MOD_DID)
+        .body(Body::from(
+            json!({ "did": other_did, "sections": ["reports"] }).to_string(),
+        ))
+        .expect("req");
+    let resp = app2.oneshot(req).await.expect("resp");
+    assert_ne!(resp.status(), StatusCode::FORBIDDEN);
 }
 
 const SPACE_BLOB_URI: &str = "/xrpc/community.blacksky.moderation.getSpaceBlob?subjectUri=at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c&cid=bafkreitest";
@@ -664,6 +752,7 @@ fn state_with(authorizer: Arc<dyn ModerationAuthorizer>) -> AppState {
     }
 }
 
+#[expect(clippy::expect_used, reason = "test HTTP request helper")]
 async fn get_space_blob_status(headers: &[(&str, &str)]) -> (StatusCode, usize) {
     let deny = Arc::new(DenyAllAuthorizer::new());
     let app = build_router(state_with(deny.clone())).expect("router");
@@ -790,6 +879,7 @@ impl ModerationAuthorizer for PerSubjectGrantAuthorizer {
     }
 }
 
+#[expect(clippy::expect_used, reason = "test HTTP request helper")]
 async fn get_records_with_grants(grants: Vec<GrantSpec>) -> (StatusCode, String) {
     use http_body_util::BodyExt as _;
 
@@ -992,4 +1082,188 @@ async fn space_get_record_anti_oracle_and_mixed_get_records_route_via_read_scope
         .expect("req");
     let resp = app.oneshot(req).await.expect("resp");
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn negative_jwt_auth_cases_and_key_resolution_redaction() {
+    use http_body_util::BodyExt as _;
+
+    struct FailingKeyResolver;
+    #[async_trait]
+    impl SigningKeyResolver for FailingKeyResolver {
+        async fn resolve_signing_key(
+            &self,
+            _iss: &str,
+            _force_refresh: bool,
+        ) -> Result<String, ServiceJwtError> {
+            Err(ServiceJwtError::KeyResolution(
+                "internal-secret-dns-detail".to_owned(),
+            ))
+        }
+    }
+
+    let deny = Arc::new(DenyAllAuthorizer::new());
+    let app = build_router(state_with(deny.clone())).expect("router");
+    let wrong_sk = "2222222222222222222222222222222222222222222222222222222222222222";
+    let report_body = json!({
+        "reasonType": "com.atproto.moderation.defs#reasonSpam",
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": REPORTER_DID }
+    })
+    .to_string();
+    let emit_body = json!({
+        "event": { "$type": "tools.ozone.moderation.defs#modEventAcknowledge" },
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": REPORTER_DID },
+        "createdBy": MOD_DID
+    })
+    .to_string();
+
+    // 1. Expired JWT (now == exp and now > exp) -> 401
+    for exp in [1_800_000_050_i64, 1_800_000_049_i64] {
+        let jwt = make_jwt_with(
+            REPORTER_DID,
+            LABELER_DID,
+            Some("com.atproto.moderation.createReport"),
+            exp,
+            TEST_SK_HEX,
+        );
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/xrpc/com.atproto.moderation.createReport")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {jwt}"))
+                    .body(Body::from(report_body.clone()))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "exp={exp}");
+    }
+
+    // 2. Invalid signature -> 401
+    let bad_sig_jwt = make_jwt_with(
+        REPORTER_DID,
+        LABELER_DID,
+        Some("com.atproto.moderation.createReport"),
+        1_800_000_600,
+        wrong_sk,
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.moderation.createReport")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {bad_sig_jwt}"))
+                .body(Body::from(report_body.clone()))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Missing and wrong lxm on createReport and emitEvent -> 401
+    for (uri, body, lxm) in [
+        (
+            "/xrpc/com.atproto.moderation.createReport",
+            report_body.as_str(),
+            None,
+        ),
+        (
+            "/xrpc/com.atproto.moderation.createReport",
+            report_body.as_str(),
+            Some("tools.ozone.moderation.emitEvent"),
+        ),
+        (
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            emit_body.as_str(),
+            None,
+        ),
+        (
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            emit_body.as_str(),
+            Some("com.atproto.moderation.createReport"),
+        ),
+    ] {
+        let jwt = make_jwt_with(REPORTER_DID, LABELER_DID, lxm, 1_800_000_600, TEST_SK_HEX);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {jwt}"))
+                    .body(Body::from(body.to_owned()))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri} lxm={lxm:?}");
+    }
+
+    // 4. Fragment on JWT iss is stripped and reaches the authorizer (403 from DenyAll, not 401).
+    let before = deny.call_count();
+    let frag_jwt = make_jwt_with(
+        &format!("{REPORTER_DID}#atproto"),
+        LABELER_DID,
+        Some("com.atproto.moderation.createReport"),
+        1_800_000_600,
+        TEST_SK_HEX,
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.moderation.createReport")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {frag_jwt}"))
+                .body(Body::from(report_body.clone()))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(deny.call_count() > before);
+
+    // 5. KeyResolution error details are never leaked to HTTP clients.
+    let redact_app = build_router(AppState {
+        host: Arc::new(OzoneHost::new(
+            test_tenant(),
+            Arc::new(AllowEverythingAuthorizer),
+            test_clock(),
+            ModerationStorage::InMemoryStub,
+        )),
+        key_resolver: Arc::new(FailingKeyResolver),
+        sequencer: None,
+    })
+    .expect("router");
+    let valid_jwt = make_jwt(
+        REPORTER_DID,
+        LABELER_DID,
+        "com.atproto.moderation.createReport",
+    );
+    let resp = redact_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.moderation.createReport")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {valid_jwt}"))
+                .body(Body::from(report_body))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let body_text = String::from_utf8_lossy(&bytes);
+    assert!(
+        !body_text.contains("internal-secret-dns-detail"),
+        "resolver detail leaked: {body_text}"
+    );
 }

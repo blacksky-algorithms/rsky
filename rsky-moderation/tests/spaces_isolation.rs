@@ -1,4 +1,10 @@
 #![cfg(feature = "postgres")]
+#![expect(
+    clippy::disallowed_methods,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "Postgres space isolation integration test harness"
+)]
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};

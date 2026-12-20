@@ -888,59 +888,6 @@ mod tests {
         assert_eq!(no_role["viewer"], json!({}));
     }
 
-    #[cfg(feature = "postgres")]
-    #[tokio::test]
-    #[ignore = "requires-postgres"]
-    async fn pg_get_config_returns_viewer_role_for_service_auth_members_and_basic_admin(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        use crate::authz::ozone_member::OzoneMemberAuthorizer;
-        use crate::clock::SystemClock;
-        use crate::store::ozone_pg::events::MemberRole;
-        use crate::store::ozone_pg::OzonePgStore;
-        use chrono::Utc;
-        use deadpool_postgres::{Config, Runtime};
-        use rsky_moderation_core::VerifiedCaller;
-        use std::sync::Arc;
-        use tokio_postgres::NoTls;
-
-        let mut cfg = Config::new();
-        cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
-        let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls)?;
-        let ozone = Arc::new(OzonePgStore::new(pool));
-        let host = OzoneHost::new(
-            tenant(),
-            Arc::new(OzoneMemberAuthorizer::with_store(ozone.clone())),
-            Arc::new(SystemClock),
-            ModerationStorage::Postgres {
-                ozone: ozone.clone(),
-            },
-        );
-
-        let basic = host.get_config(&VerifiedCaller::LegacyBasicAdmin).await?;
-        assert_eq!(basic["viewer"], json!({ "role": ROLE_ADMIN }));
-
-        let now = Utc::now();
-        let pid = std::process::id();
-        for (tag, role, expected) in [
-            ("adm", MemberRole::Admin, MemberRole::ADMIN),
-            ("mod", MemberRole::Moderator, MemberRole::MODERATOR),
-            ("tri", MemberRole::Triage, MemberRole::TRIAGE),
-            ("ver", MemberRole::Verifier, MemberRole::VERIFIER),
-        ] {
-            let did_str = format!("did:plc:cfg{tag}{pid}");
-            let _ = ozone
-                .add_member(&did_str, role, "did:plc:labeler", now)
-                .await;
-            let caller = VerifiedCaller::ServiceAuth {
-                did: Did::parse(did_str)?,
-                lxm: rsky_moderation_core::Nsid::parse("tools.ozone.server.getConfig")?,
-            };
-            let view = host.get_config(&caller).await?;
-            assert_eq!(view["viewer"], json!({ "role": expected }));
-        }
-        Ok(())
-    }
-
     #[cfg(feature = "http")]
     #[test]
     fn query_labels_params_reject_wildcards_and_bad_input() {
@@ -1016,12 +963,11 @@ mod tests {
                     json!({ *key: vec!["x"; max + 1] }),
                     json!({ *key: ["x".repeat(1025)] }),
                 ] {
-                    match parse(over) {
-                        Err(ModError::InvalidRequest(msg)) => {
-                            assert!(msg.starts_with(key), "{msg}");
-                        }
-                        other => panic!("{key}: {other:?}"),
-                    }
+                    let res = parse(over);
+                    assert!(
+                        matches!(&res, Err(ModError::InvalidRequest(msg)) if msg.starts_with(key)),
+                        "{key}: {res:?}"
+                    );
                 }
             }
         }
@@ -1031,8 +977,9 @@ mod tests {
         ] {
             assert!(matches!(events(params), Err(ModError::InvalidRequest(_))));
         }
+        let eleven_tags = ["t"; 11].join("&&");
         assert!(matches!(
-            statuses(json!({ "tags": [vec!["t"; 11].join("&&")] })),
+            statuses(json!({ "tags": [eleven_tags] })),
             Err(ModError::InvalidRequest(_))
         ));
     }
@@ -2354,5 +2301,76 @@ mod pg_bridge {
             cursor: str_opt(params, "cursor"),
             include_stats: false,
         })
+    }
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod pg_tests {
+    use super::*;
+    use crate::authz::ozone_member::OzoneMemberAuthorizer;
+    use crate::clock::SystemClock;
+    use crate::store::ozone_pg::events::MemberRole;
+    use crate::store::ozone_pg::OzonePgStore;
+    use deadpool_postgres::{Config, Runtime};
+    use rsky_moderation_core::{Did, Nsid, VerifiedCaller};
+    use std::sync::Arc;
+    use tokio_postgres::NoTls;
+
+    fn test_tenant() -> TenantConfig {
+        TenantConfig {
+            labeler_did: Did::parse("did:plc:d2mkddsbmnrgr3domzg5qexf")
+                .unwrap_or_else(|_| unreachable!()),
+            public_url: "https://mod.example.com".to_owned(),
+            appview_url: Some("https://api.example.com".to_owned()),
+            appview_did: None,
+            pds_url: None,
+            pds_did: None,
+            signing_key_hex: None,
+            service_tokens: Default::default(),
+            peer_mod_policy: Default::default(),
+            daemons: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_get_config_returns_viewer_role_for_service_auth_members_and_basic_admin(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = Config::new();
+        cfg.url = Some(crate::config::test_database_url()?);
+        let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls)?;
+        let ozone = Arc::new(OzonePgStore::new(pool));
+        let host = OzoneHost::new(
+            test_tenant(),
+            Arc::new(OzoneMemberAuthorizer::with_store(ozone.clone())),
+            Arc::new(SystemClock),
+            ModerationStorage::Postgres {
+                ozone: ozone.clone(),
+            },
+        );
+
+        let basic = host.get_config(&VerifiedCaller::LegacyBasicAdmin).await?;
+        assert_eq!(basic["viewer"], json!({ "role": ROLE_ADMIN }));
+
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).ok_or("ts")?;
+        let pid = std::process::id();
+        for (tag, role, expected) in [
+            ("adm", MemberRole::Admin, MemberRole::ADMIN),
+            ("mod", MemberRole::Moderator, MemberRole::MODERATOR),
+            ("tri", MemberRole::Triage, MemberRole::TRIAGE),
+            ("ver", MemberRole::Verifier, MemberRole::VERIFIER),
+        ] {
+            let did_str = format!("did:plc:cfg{tag}{pid}");
+            let _ = ozone
+                .add_member(&did_str, role, "did:plc:labeler", now)
+                .await;
+            let caller = VerifiedCaller::ServiceAuth {
+                did: Did::parse(did_str)?,
+                lxm: Nsid::parse("tools.ozone.server.getConfig")?,
+            };
+            let view = host.get_config(&caller).await?;
+            assert_eq!(view["viewer"], json!({ "role": expected }));
+        }
+        Ok(())
     }
 }

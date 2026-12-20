@@ -758,8 +758,8 @@ mod tests {
         use sha2::{Digest, Sha256};
 
         let exact_bytes = vec![0u8; MAX_SPACE_BLOB_BYTES];
-        let exact_cid = rsky_common::ipld::sha256_to_cid(Sha256::digest(&exact_bytes).to_vec())
-            .to_string();
+        let exact_cid =
+            rsky_common::ipld::sha256_to_cid(Sha256::digest(&exact_bytes).to_vec()).to_string();
         let exact = validate_space_blob(
             &exact_cid,
             SpaceBlob {
@@ -945,7 +945,7 @@ mod pg_tests {
     #[ignore = "requires-postgres"]
     async fn pg_space_get_record_hydrates_snapshot_and_active_labels() -> TestResult {
         let mut cfg = Config::new();
-        cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
+        cfg.url = Some(crate::config::test_database_url()?);
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls)?;
         run_space_migrations(&pool).await?;
         let p = std::process::id();
@@ -1112,7 +1112,7 @@ mod pg_tests {
     #[ignore = "requires-postgres"]
     async fn pg_timed_space_label_expires_at_boundary() -> TestResult {
         let mut cfg = Config::new();
-        cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
+        cfg.url = Some(crate::config::test_database_url()?);
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls)?;
         run_space_migrations(&pool).await?;
         let p = std::process::id();
@@ -1286,7 +1286,8 @@ mod pg_tests {
             EVT_LABEL, EVT_MUTE, EVT_REPORT, EVT_TAG, EVT_TAKEDOWN,
         };
 
-        let make = |action: &str, comment: Option<&str>, meta: Value| SpaceEventRow {
+        let make = |action: &str, comment: Option<&str>, meta: Value| {
+            SpaceEventRow {
             id: -7,
             tenant_did: "did:plc:tenant0000000000000001".to_owned(),
             space_did: "did:plc:owner00000000000000001".to_owned(),
@@ -1301,6 +1302,7 @@ mod pg_tests {
             comment: comment.map(ToOwned::to_owned),
             meta,
             created_at: "2026-12-18T12:00:00.000Z".to_owned(),
+        }
         };
 
         let report = super::pg::format_space_event_view(&make(
@@ -1349,8 +1351,11 @@ mod pg_tests {
             json!({ "$type": EVT_TAG, "add": ["a"], "remove": ["b"] })
         );
 
-        let mute =
-            super::pg::format_space_event_view(&make(EVT_MUTE, None, json!({ "durationInHours": 6 })));
+        let mute = super::pg::format_space_event_view(&make(
+            EVT_MUTE,
+            None,
+            json!({ "durationInHours": 6 }),
+        ));
         assert_eq!(
             mute["event"],
             json!({ "$type": EVT_MUTE, "durationInHours": 6 })
