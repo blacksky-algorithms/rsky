@@ -2,7 +2,7 @@
 
 An AT Protocol / Ozone 0.10.9 compatible moderation engine and permissioned-space moderation runtime written in Rust.
 
-`rsky-moderation` can be embedded as a library (with pluggable external authorizers) or run as a standalone HTTP/WebSocket server (`rsky-ozone`, built with `--features cli`) backed by an Ozone 0.10.9 PostgreSQL schema plus the `rsky_mod` schema for permissioned spaces.
+`rsky-moderation` can be embedded as a library (with pluggable external authorizers, `SpacesRuntime`, `CompositeAuthorizer`, and delegated service tokens for permissioned spaces) or run as a standalone HTTP/WebSocket server (`rsky-ozone`, built with `--features cli`) backed by an Ozone 0.10.9 PostgreSQL schema. The standalone `rsky-ozone` binary uses `OzoneMemberAuthorizer` and serves public Ozone moderation only; permissioned-space runtime wiring is library-embedded.
 
 > **Compatibility scope:** `rsky-moderation` implements the core moderation, labeling, team, safelink, communication template, verification, inbox-notification, `tools.ozone.setting.listOptions`, and `tools.ozone.set.querySets` endpoints compatible with Ozone `0.10.9`. It does **not** implement the full `tools.ozone.*` surface; see the route matrix and unimplemented route families below.
 
@@ -56,8 +56,8 @@ An AT Protocol / Ozone 0.10.9 compatible moderation engine and permissioned-spac
 | `tools.ozone.communication` | `POST /xrpc/tools.ozone.communication.updateTemplate` | `ModCommand` | |
 | `tools.ozone.communication` | `POST /xrpc/tools.ozone.communication.deleteTemplate` | `ModCommand` | |
 | `tools.ozone.verification` | `GET /xrpc/tools.ozone.verification.listVerifications` | `ModCommand` | |
-| `tools.ozone.verification` | `POST /xrpc/tools.ozone.verification.grantVerifications` | `ModCommand` | |
-| `tools.ozone.verification` | `POST /xrpc/tools.ozone.verification.revokeVerifications` | `ModCommand` | |
+| `tools.ozone.verification` | `POST /xrpc/tools.ozone.verification.grantVerifications` | `ModCommand` | Returns `400 InvalidRequest("Verifier not configured")` |
+| `tools.ozone.verification` | `POST /xrpc/tools.ozone.verification.revokeVerifications` | `ModCommand` | Returns `400 InvalidRequest("Verifier not configured")` |
 | `tools.ozone.setting` | `GET /xrpc/tools.ozone.setting.listOptions` | `ModCommand` | Read-only |
 | `tools.ozone.set` | `GET /xrpc/tools.ozone.set.querySets` | `ModCommand` | Read-only |
 | `app.bsky` (AppView proxy) | `GET /xrpc/app.bsky.actor.getProfiles` | `ModCommand` | Proxied to configured AppView |
@@ -81,7 +81,7 @@ The following Ozone `0.10.9` routes are not implemented in `rsky-moderation`. Un
 
 ## Known Behavioral Differences & Residuals
 
-- **`tools.ozone.server.getConfig` `viewer.role`:** Populated only for `LegacyBasicAdmin` callers (omitted for `ServiceAuth` and `DelegatedService` callers). Stock Ozone UI renders `"Unauthorized"` for non-Basic callers unless mediated by an external operator UI.
+- **`tools.ozone.server.getConfig` `viewer.role`:** Populated for `LegacyBasicAdmin` (`tools.ozone.team.defs#roleAdmin`) and for `ServiceAuth` Ozone team members (looked up from `public.member`). Omitted for `DelegatedService` callers.
 - **`GET /.well-known/ozone-metadata.json`:** Not implemented; returns `404` without CORS headers because CORS is applied only to `/xrpc/*` routes. This stalls stock Ozone UI metadata discovery unless served externally or via a reverse proxy.
 - **View hydration gaps (public subjects):**
   - `queryStatuses`: omits `subjectRepoHandle`, `accountStats`, `recordsStats`, and `hosting`.
@@ -107,11 +107,11 @@ The following Ozone `0.10.9` routes are not implemented in `rsky-moderation`. Un
 |---|---|---|---|
 | `OZONE_DB_POSTGRES_URL` | Yes* | — | PostgreSQL connection URL (falls back to `DATABASE_URL`). |
 | `DATABASE_URL` | Yes* | — | Fallback PostgreSQL connection URL if `OZONE_DB_POSTGRES_URL` is unset. |
-| `OZONE_DB_SSL_MODE` | No | — | PostgreSQL TLS mode. |
-| `OZONE_DB_CA_CERT_PATH` | No | — | Path to CA certificate for PostgreSQL TLS (falls back to `PGSSLROOTCERT`). |
+| `OZONE_DB_SSL_MODE` | No | `disable` | PostgreSQL TLS mode (falls back to URL `sslmode=` param when unset). |
+| `OZONE_DB_CA_CERT_PATH` | No | — | Path to CA certificate PEM for PostgreSQL TLS (falls back to `PGSSLROOTCERT`). Pins strictly to the provided CA PEM and excludes public WebPKI roots. |
 | `OZONE_PORT` | No | `3000` | HTTP listen port (`u16`). |
 | `OZONE_DID_PLC_URL` | No | `https://plc.directory` | PLC directory base URL for DID resolution. |
-| `RSKY_MOD_SEQ_SUBSCRIBER_BUFFER` | No | `256` | Per-subscriber buffer size for `subscribeLabels` (minimum `2`). |
+| `RSKY_MOD_SEQ_SUBSCRIBER_BUFFER` | No | `1024` | Per-subscriber buffer size for `subscribeLabels` (minimum `2`). |
 | `RSKY_MOD_ALLOW_LOOPBACK_HTTP` | No | `false` | Allow loopback HTTP upstream URLs (local dev/testing). |
 | `RSKY_MOD_ALLOW_PENDING_SCHEDULED_ACTIONS` | No | `false` | Set to `1`/`true` to bypass the fail-closed boot guard when pending `scheduled_action` rows exist (logs `ERROR`). |
 
@@ -141,5 +141,5 @@ The following Ozone `0.10.9` routes are not implemented in `rsky-moderation`. Un
 All scripts are run from the workspace root and target Rust `1.86`:
 
 - **`./rsky-moderation/scripts/verify-fast.sh`** — Fast offline gate (no Docker): `cargo fmt --check`, 5-way `cargo clippy -D warnings` feature matrix (`rsky-moderation-core`, `--no-default-features`, `postgres`, `http`, `cli`), `cargo-deny` ban checks, `rsky-moderation-core` dependency isolation check, static hygiene checks, and unit/authz-matrix/route-allowlist/label-CBOR-parity tests.
-- **`./rsky-moderation/scripts/verify-integration.sh`** — Starts an ephemeral `postgres:16` Docker container, loads `schema/ozone-0.10.9.sql` and `schema/rsky_mod/0001_init.sql`, builds `rsky-pds`, and runs Postgres integration tests (`pg_tests`), space isolation tests (`spaces_isolation`), and real PDS space wire E2E tests (`space_wire_e2e`).
+- **`./rsky-moderation/scripts/verify-integration.sh`** — Starts an ephemeral `postgres:16` Docker container, loads `schema/ozone-0.10.9.sql` and `schema/rsky_mod/0001_init.sql`, builds `rsky-pds`, and runs Postgres integration tests (`pg_tests`), space isolation tests (`spaces_isolation`), real PDS space wire E2E tests (`space_wire_e2e`), and C3 merged-read filter parity matrix tests (`space_filter_matrix`).
 - **`./rsky-moderation/scripts/verify-oracle.sh`** — Verifies the pinned upstream Ozone `0.10.9` container image is available locally and runs differential compatibility and round-trip suites (`ozone_ts_compat`, `ozone_ts_roundtrip`) against it.
