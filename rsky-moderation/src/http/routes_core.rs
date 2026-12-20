@@ -66,7 +66,7 @@ pub fn register_core_routes(mut router: TypedRouter) -> Result<TypedRouter, ModE
         .mod_command("/xrpc/app.bsky.actor.getProfiles", get(appview_proxy))?
         .mod_command("/xrpc/app.bsky.feed.getAuthorFeed", get(appview_proxy))?
         .mod_command(
-            "/xrpc/tools.ozone.moderation.getSpaceBlob",
+            "/xrpc/community.blacksky.moderation.getSpaceBlob",
             get(get_space_blob),
         )?;
 

@@ -90,11 +90,13 @@ fn typed_router_rejects_non_allowlisted_public_route() {
     let router = TypedRouter::new(test_state());
     let err = router
         .public(
-            "/xrpc/tools.ozone.moderation.getSpaceBlob",
+            "/xrpc/community.blacksky.moderation.getSpaceBlob",
             get(|| async { "nope" }),
         )
         .err()
-        .expect("/xrpc/tools.ozone.moderation.getSpaceBlob must not be registered as public");
+        .expect(
+            "/xrpc/community.blacksky.moderation.getSpaceBlob must not be registered as public",
+        );
     assert!(matches!(err, ModError::Forbidden(_)));
 }
 
@@ -141,7 +143,7 @@ async fn unauthenticated_requests_rejected_on_protected_routes_and_allowed_on_he
         ("GET", "/xrpc/tools.ozone.inbox.getUnreadCount"),
         (
             "GET",
-            "/xrpc/tools.ozone.moderation.getSpaceBlob?subjectUri=at:space/did:plc:auth00000000000000000001/community/did:plc:author000000000000000001/app.bsky.feed.post/1&cid=bafkreitest",
+            "/xrpc/community.blacksky.moderation.getSpaceBlob?subjectUri=at:space/did:plc:auth00000000000000000001/community/did:plc:author000000000000000001/app.bsky.feed.post/1&cid=bafkreitest",
         ),
     ] {
         let resp = app
@@ -213,7 +215,7 @@ async fn legacy_basic_admin_is_rejected_on_get_space_blob() {
 }
 
 const CORS_ORIGIN: &str = "https://ozone.example.test";
-const SPACE_BLOB_URI: &str = "/xrpc/tools.ozone.moderation.getSpaceBlob?subjectUri=at:space/did:plc:auth00000000000000000001/community/did:plc:author000000000000000001/app.bsky.feed.post/1&cid=bafkreitest";
+const SPACE_BLOB_URI: &str = "/xrpc/community.blacksky.moderation.getSpaceBlob?subjectUri=at:space/did:plc:auth00000000000000000001/community/did:plc:author000000000000000001/app.bsky.feed.post/1&cid=bafkreitest";
 
 async fn send_preflight(uri: &str, method: &str, headers: &str) -> axum::response::Response {
     build_router(test_state())

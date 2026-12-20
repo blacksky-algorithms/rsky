@@ -649,7 +649,7 @@ async fn cross_actor_inbox_read_gated_by_authorizer() {
     );
 }
 
-const SPACE_BLOB_URI: &str = "/xrpc/tools.ozone.moderation.getSpaceBlob?subjectUri=at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c&cid=bafkreitest";
+const SPACE_BLOB_URI: &str = "/xrpc/community.blacksky.moderation.getSpaceBlob?subjectUri=at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c&cid=bafkreitest";
 
 fn state_with(authorizer: Arc<dyn ModerationAuthorizer>) -> AppState {
     AppState {
@@ -683,6 +683,7 @@ async fn get_space_blob_bearer_is_bound_to_get_space_blob_lxm() {
     for wrong_lxm in [
         "com.atproto.moderation.createReport",
         "tools.ozone.moderation.getRecord",
+        "tools.ozone.moderation.getSpaceBlob",
     ] {
         let wrong = format!("Bearer {}", make_jwt(MOD_DID, LABELER_DID, wrong_lxm));
         assert_eq!(
@@ -694,7 +695,11 @@ async fn get_space_blob_bearer_is_bound_to_get_space_blob_lxm() {
 
     let right = format!(
         "Bearer {}",
-        make_jwt(MOD_DID, LABELER_DID, "tools.ozone.moderation.getSpaceBlob")
+        make_jwt(
+            MOD_DID,
+            LABELER_DID,
+            "community.blacksky.moderation.getSpaceBlob",
+        )
     );
     let (status, authz_calls) = get_space_blob_status(&[("authorization", &right)]).await;
     assert_eq!(status, StatusCode::FORBIDDEN);

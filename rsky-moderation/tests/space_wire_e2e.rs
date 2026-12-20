@@ -7,7 +7,7 @@
 //!    requires a covering `read` grant) — highest fidelity, not yet exercised here
 //!    because it requires an OAuth client/consent flow.
 //! 2. **Real `getServiceAuth` Bearer JWTs + dev-mode account sessions (active here):**
-//!    - Moderator HTTP calls (`tools.ozone.moderation.getSpaceBlob`, `tools.ozone.moderation.getRecord`,
+//!    - Moderator HTTP calls (`community.blacksky.moderation.getSpaceBlob`, `tools.ozone.moderation.getRecord`,
 //!      `tools.ozone.moderation.getRepo`) authenticate with real service JWTs minted by
 //!      `rsky-pds` via `com.atproto.server.getServiceAuth` and verified against the
 //!      `FakePlcState`-backed `SigningKeyResolver` (checking both valid and wrong `lxm`).
@@ -88,7 +88,7 @@ const DPOP_KEY_BYTES: [u8; 32] = [0x53u8; 32];
 const LABELER_SIGNING_KEY_HEX: &str =
     "1111111111111111111111111111111111111111111111111111111111111111";
 const LXM_GET_RECORD: &str = "tools.ozone.moderation.getRecord";
-const LXM_GET_SPACE_BLOB: &str = "tools.ozone.moderation.getSpaceBlob";
+const LXM_GET_SPACE_BLOB: &str = "community.blacksky.moderation.getSpaceBlob";
 const LXM_GET_REPO: &str = "tools.ozone.moderation.getRepo";
 const LXM_EMIT_EVENT: &str = "tools.ozone.moderation.emitEvent";
 const LXM_CREATE_REPORT: &str = "com.atproto.moderation.createReport";
@@ -1573,10 +1573,10 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
         Some("hello real permissioned space wire")
     );
 
-    // 3b. /xrpc/tools.ozone.moderation.getSpaceBlob auth & binding matrix against real rsky-pds.
+    // 3b. /xrpc/community.blacksky.moderation.getSpaceBlob auth & binding matrix against real rsky-pds.
     let blob_url = |cid: &str| {
         format!(
-            "/xrpc/tools.ozone.moderation.getSpaceBlob?subjectUri={}&cid={cid}",
+            "/xrpc/community.blacksky.moderation.getSpaceBlob?subjectUri={}&cid={cid}",
             url::form_urlencoded::byte_serialize(subject_uri.as_bytes()).collect::<String>()
         )
     };
