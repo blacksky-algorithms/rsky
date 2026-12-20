@@ -113,6 +113,9 @@ impl ModerationAuthorizer for CompositeAuthorizer {
                     return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
                 }
                 if let Some(ev) = event_type {
+                    if action != ActionKind::EmitEvent {
+                        return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
+                    }
                     if ev != EVT_LABEL && ev != EVT_COMMENT {
                         return Ok(AuthzDecision::Deny(DenyReason::PolicyDenied(
                             "event type not allowed by peer moderation policy".to_owned(),

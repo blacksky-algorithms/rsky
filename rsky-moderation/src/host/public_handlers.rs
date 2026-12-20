@@ -855,7 +855,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "postgres")]
+    #[cfg(feature = "http")]
     #[test]
     fn query_labels_params_reject_wildcards_and_bad_input() {
         assert!(QueryLabelsParams::new(vec!["*".into()], vec![], None, None).is_err());

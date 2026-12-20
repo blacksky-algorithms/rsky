@@ -3,6 +3,7 @@ use crate::config::TenantView;
 #[cfg(feature = "postgres")]
 use crate::store::ozone_pg::OzonePgStore;
 use async_trait::async_trait;
+use rsky_moderation_core::ozone_sm::OzoneEventType;
 use rsky_moderation_core::{
     ActionKind, AuthzDecision, DenyReason, Did, GrantSpec, ModError, ModSubject, ReadDecision,
     SpaceReadFilter, VerifiedCaller,
@@ -16,12 +17,6 @@ pub const ROLE_MODERATOR: &str = "tools.ozone.team.defs#roleModerator";
 pub const ROLE_TRIAGE: &str = "tools.ozone.team.defs#roleTriage";
 pub const ROLE_VERIFIER: &str = "tools.ozone.team.defs#roleVerifier";
 
-const EVT_TAKEDOWN: &str = "tools.ozone.moderation.defs#modEventTakedown";
-const EVT_REVERSE_TAKEDOWN: &str = "tools.ozone.moderation.defs#modEventReverseTakedown";
-const EVT_LABEL: &str = "tools.ozone.moderation.defs#modEventLabel";
-const EVT_REVOKE_CREDENTIALS: &str = "tools.ozone.moderation.defs#revokeAccountCredentialsEvent";
-const EVT_AGE_ASSURANCE_OVERRIDE: &str = "tools.ozone.moderation.defs#ageAssuranceOverrideEvent";
-const EVT_AGE_ASSURANCE_PURGE: &str = "tools.ozone.moderation.defs#ageAssurancePurgeEvent";
 const FEED_GENERATOR_COLLECTION: &str = "app.bsky.feed.generator";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -140,27 +135,78 @@ pub fn check_emit_event(
     if !flags.is_staff() {
         return deny("not a moderator account");
     }
-    match event_type {
-        EVT_TAKEDOWN | EVT_REVERSE_TAKEDOWN => {
+    let kind = OzoneEventType::parse(event_type)
+        .map_err(|_| DenyReason::PolicyDenied("unsupported event type".to_owned()))?;
+    match kind {
+        OzoneEventType::Acknowledge
+        | OzoneEventType::Escalate
+        | OzoneEventType::Comment
+        | OzoneEventType::Tag
+        | OzoneEventType::Report
+        | OzoneEventType::PriorityScore => Ok(()),
+        OzoneEventType::Takedown | OzoneEventType::ReverseTakedown | OzoneEventType::Divert => {
             if !flags.is_moderator {
                 return deny("Must be a full moderator to take this type of action");
             }
             if !flags.is_admin && is_feed_generator(subject) {
                 return deny("Must be a full admin to take this type of action on feed generators");
             }
+            Ok(())
         }
-        EVT_LABEL if !flags.is_moderator => {
-            return deny("Must be a full moderator to label content");
+        OzoneEventType::Label => {
+            if !flags.is_moderator {
+                return deny("Must be a full moderator to label content");
+            }
+            Ok(())
         }
-        EVT_REVOKE_CREDENTIALS if !flags.is_admin => {
-            return deny("Must be an admin to revoke account credentials");
+        OzoneEventType::Email => {
+            if !flags.is_moderator {
+                return deny("Must be a full moderator to send emails");
+            }
+            Ok(())
         }
-        EVT_AGE_ASSURANCE_OVERRIDE | EVT_AGE_ASSURANCE_PURGE if !flags.is_moderator => {
-            return deny("Must be a full moderator to override age assurance");
+        OzoneEventType::ResolveAppeal => {
+            if !flags.is_moderator {
+                return deny("Must be a full moderator to resolve appeals");
+            }
+            Ok(())
         }
-        _ => {}
+        OzoneEventType::Mute
+        | OzoneEventType::Unmute
+        | OzoneEventType::MuteReporter
+        | OzoneEventType::UnmuteReporter => {
+            if !flags.is_moderator {
+                return deny("Must be a full moderator to mute or unmute subjects");
+            }
+            Ok(())
+        }
+        OzoneEventType::ScheduleTakedown | OzoneEventType::CancelScheduledTakedown => {
+            if !flags.is_moderator {
+                return deny("Must be a full moderator to manage scheduled actions");
+            }
+            Ok(())
+        }
+        OzoneEventType::AgeAssurance
+        | OzoneEventType::AgeAssuranceOverride
+        | OzoneEventType::AgeAssurancePurge => {
+            if !flags.is_moderator {
+                return deny("Must be a full moderator to manage age assurance");
+            }
+            Ok(())
+        }
+        OzoneEventType::Account | OzoneEventType::Record | OzoneEventType::Identity => {
+            if !flags.is_moderator {
+                return deny("Must be a full moderator to emit lifecycle events");
+            }
+            Ok(())
+        }
+        OzoneEventType::RevokeAccountCredentials => {
+            if !flags.is_admin {
+                return deny("Must be an admin to revoke account credentials");
+            }
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 #[derive(Clone, Default)]
@@ -459,74 +505,76 @@ mod tests {
         let a = authz()?;
         let post = record("app.bsky.feed.post")?;
         let feed = record(FEED_GENERATOR_COLLECTION)?;
-        let cases: &[(&str, &str, &ModSubject, bool)] = &[
-            (
-                TRIAGE,
-                "tools.ozone.moderation.defs#modEventAcknowledge",
-                &post,
-                true,
-            ),
-            (
-                TRIAGE,
-                "tools.ozone.moderation.defs#modEventEscalate",
-                &post,
-                true,
-            ),
-            (
-                TRIAGE,
-                "tools.ozone.moderation.defs#modEventComment",
-                &post,
-                true,
-            ),
-            (
-                TRIAGE,
-                "tools.ozone.moderation.defs#modEventTag",
-                &post,
-                true,
-            ),
-            (
-                TRIAGE,
-                "tools.ozone.moderation.defs#modEventReport",
-                &post,
-                true,
-            ),
-            (TRIAGE, EVT_TAKEDOWN, &post, false),
-            (TRIAGE, EVT_REVERSE_TAKEDOWN, &post, false),
-            (TRIAGE, EVT_LABEL, &post, false),
-            (MODERATOR, EVT_TAKEDOWN, &post, true),
-            (MODERATOR, EVT_LABEL, &post, true),
-            (MODERATOR, EVT_TAKEDOWN, &feed, false),
-            (MODERATOR, EVT_REVERSE_TAKEDOWN, &feed, false),
-            (MODERATOR, EVT_REVOKE_CREDENTIALS, &post, false),
-            (ADMIN, EVT_TAKEDOWN, &feed, true),
-            (ADMIN, EVT_REVOKE_CREDENTIALS, &post, true),
-            (
-                DISABLED,
-                "tools.ozone.moderation.defs#modEventAcknowledge",
-                &post,
-                false,
-            ),
-            (
-                STRANGER,
-                "tools.ozone.moderation.defs#modEventAcknowledge",
-                &post,
-                false,
-            ),
+        let all_events: &[(OzoneEventType, bool, bool, bool)] = &[
+            // (event_type, triage_or_verifier_post, mod_post, mod_feed)
+            (OzoneEventType::Acknowledge, true, true, true),
+            (OzoneEventType::Escalate, true, true, true),
+            (OzoneEventType::Comment, true, true, true),
+            (OzoneEventType::Tag, true, true, true),
+            (OzoneEventType::Report, true, true, true),
+            (OzoneEventType::PriorityScore, true, true, true),
+            (OzoneEventType::Takedown, false, true, false),
+            (OzoneEventType::ReverseTakedown, false, true, false),
+            (OzoneEventType::Divert, false, true, false),
+            (OzoneEventType::Label, false, true, true),
+            (OzoneEventType::Email, false, true, true),
+            (OzoneEventType::ResolveAppeal, false, true, true),
+            (OzoneEventType::Mute, false, true, true),
+            (OzoneEventType::Unmute, false, true, true),
+            (OzoneEventType::MuteReporter, false, true, true),
+            (OzoneEventType::UnmuteReporter, false, true, true),
+            (OzoneEventType::ScheduleTakedown, false, true, true),
+            (OzoneEventType::CancelScheduledTakedown, false, true, true),
+            (OzoneEventType::AgeAssurance, false, true, true),
+            (OzoneEventType::AgeAssuranceOverride, false, true, true),
+            (OzoneEventType::AgeAssurancePurge, false, true, true),
+            (OzoneEventType::Account, false, true, true),
+            (OzoneEventType::Record, false, true, true),
+            (OzoneEventType::Identity, false, true, true),
+            (OzoneEventType::RevokeAccountCredentials, false, false, false),
         ];
-        for (who, evt, subject, expect) in cases {
-            let d = a
-                .authorize_emit_event(&svc(who)?, evt, Some(subject))
-                .await?;
-            assert_eq!(allowed(d.clone()), *expect, "{who} {evt} -> {d:?}");
-            if !expect {
-                assert!(matches!(
-                    d,
-                    AuthzDecision::Deny(DenyReason::InsufficientRole(_))
-                ));
+        assert_eq!(all_events.len(), 25);
+        for &(kind, staff_ok, mod_post_ok, mod_feed_ok) in all_events {
+            let evt = kind.as_str();
+            for (who, subject, expect) in [
+                (TRIAGE, &post, staff_ok),
+                (VERIFIER, &post, staff_ok),
+                (MODERATOR, &post, mod_post_ok),
+                (MODERATOR, &feed, mod_feed_ok),
+                (ADMIN, &post, true),
+                (ADMIN, &feed, true),
+                (DISABLED, &post, false),
+                (STRANGER, &post, false),
+            ] {
+                let d = a
+                    .authorize_emit_event(&svc(who)?, evt, Some(subject))
+                    .await?;
+                assert_eq!(allowed(d.clone()), expect, "{who} {evt} -> {d:?}");
+                if !expect {
+                    assert!(matches!(
+                        d,
+                        AuthzDecision::Deny(DenyReason::InsufficientRole(_))
+                    ));
+                }
             }
         }
+        let unknown = a
+            .authorize_emit_event(
+                &svc(ADMIN)?,
+                "tools.ozone.moderation.defs#unknownFutureEvent",
+                Some(&post),
+            )
+            .await?;
+        assert!(matches!(
+            unknown,
+            AuthzDecision::Deny(DenyReason::PolicyDenied(_))
+        ));
         let admin_token = a
-            .authorize_emit_event(&VerifiedCaller::LegacyBasicAdmin, EVT_TAKEDOWN, Some(&feed))
+            .authorize_emit_event(
+                &VerifiedCaller::LegacyBasicAdmin,
+                OzoneEventType::Takedown.as_str(),
+                Some(&feed),
+            )
             .await?;
         assert!(allowed(admin_token));
         Ok(())

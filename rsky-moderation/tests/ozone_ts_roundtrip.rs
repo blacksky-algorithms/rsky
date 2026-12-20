@@ -1,4 +1,4 @@
-#![cfg(all(feature = "postgres", feature = "http"))]
+#![cfg(feature = "cli")]
 
 mod common;
 
