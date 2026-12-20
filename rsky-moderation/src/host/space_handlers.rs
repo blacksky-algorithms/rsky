@@ -192,7 +192,7 @@ pub(crate) async fn do_space_get_event_view(
                 msg: format!("moderation event {id} not found"),
             })?;
         crate::host::public_handlers::to_json(&rsky_moderation_core::views::ModEventViewDetail {
-            event_view: pg::format_space_event_view(&row),
+            event_view: pg::space_event_view(&row),
             subject_blobs: Vec::new(),
         })
     }
@@ -234,11 +234,13 @@ mod pg {
     use crate::store::ModerationStorage;
     use rsky_moderation_core::command::{CreateReportCmd, CreateReportOutput, EmitEventCmd};
     use rsky_moderation_core::space_sm::{
-        attach_report_snapshot, compute_space_transition, SpaceSubjectType, EVT_REPORT,
+        attach_report_snapshot, compute_space_transition, SpaceSubjectType, EVT_ACKNOWLEDGE,
+        EVT_COMMENT, EVT_ESCALATE, EVT_LABEL, EVT_MUTE, EVT_REPORT, EVT_RESOLVE_APPEAL,
+        EVT_REVERSE_TAKEDOWN, EVT_TAG, EVT_TAKEDOWN, EVT_UNMUTE,
     };
     use rsky_moderation_core::views::{
-        LabelView, ModSubjectView, RecordViewDetail, RepoModerationView, RepoViewStub,
-        SubjectStatusView,
+        LabelView, ModEventDetail, ModEventView, ModSubjectView, RecordViewDetail,
+        RepoModerationView, RepoViewStub, SubjectStatusView,
     };
     use rsky_moderation_core::{Did, ModError, ModSubject};
     use serde_json::{json, Value};
@@ -550,26 +552,112 @@ mod pg {
         })
     }
 
-    pub(crate) fn format_space_event_view(row: &SpaceEventRow) -> Value {
-        let mut event = serde_json::Map::new();
-        event.insert("$type".to_owned(), Value::String(row.action.clone()));
-        if let Some(comment) = &row.comment {
-            event.insert("comment".to_owned(), Value::String(comment.clone()));
-        }
+    fn meta_str(meta: &Value, key: &str) -> Option<String> {
+        meta.get(key).and_then(Value::as_str).map(ToOwned::to_owned)
+    }
+
+    fn meta_i32(meta: &Value, key: &str) -> Option<i32> {
+        meta.get(key)
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+    }
+
+    fn meta_str_vec(meta: &Value, key: &str) -> Vec<String> {
+        meta.get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn space_event_view(row: &SpaceEventRow) -> ModEventView<i64> {
+        let comment = row.comment.clone();
+        let meta = &row.meta;
+        let detail = match row.action.as_str() {
+            EVT_REPORT => ModEventDetail::Report {
+                comment,
+                is_reporter_muted: false,
+                report_type: meta_str(meta, "reportType"),
+            },
+            EVT_LABEL => ModEventDetail::Label {
+                comment,
+                duration_in_hours: meta_i32(meta, "durationInHours"),
+                create_label_vals: meta_str_vec(meta, "createLabelVals"),
+                negate_label_vals: meta_str_vec(meta, "negateLabelVals"),
+            },
+            EVT_TAG => ModEventDetail::Tag {
+                comment,
+                add: meta_str_vec(meta, "add"),
+                remove: meta_str_vec(meta, "remove"),
+            },
+            EVT_MUTE => ModEventDetail::Mute {
+                comment,
+                duration_in_hours: meta_i32(meta, "durationInHours"),
+            },
+            EVT_UNMUTE => ModEventDetail::Unmute { comment },
+            EVT_TAKEDOWN => ModEventDetail::Takedown {
+                comment,
+                duration_in_hours: meta_i32(meta, "durationInHours"),
+                acknowledge_account_subjects: None,
+                policies: None,
+                target_services: None,
+                severity_level: None,
+                strike_count: None,
+                strike_expires_at: None,
+                create_label_vals: None,
+                negate_label_vals: None,
+            },
+            EVT_REVERSE_TAKEDOWN => ModEventDetail::ReverseTakedown {
+                comment,
+                policies: None,
+                severity_level: None,
+                strike_count: None,
+            },
+            EVT_ACKNOWLEDGE => ModEventDetail::Acknowledge {
+                comment,
+                acknowledge_account_subjects: None,
+                create_label_vals: None,
+                negate_label_vals: None,
+            },
+            EVT_ESCALATE => ModEventDetail::Escalate {
+                comment,
+                create_label_vals: None,
+                negate_label_vals: None,
+            },
+            EVT_RESOLVE_APPEAL => ModEventDetail::ResolveAppeal { comment },
+            EVT_COMMENT => ModEventDetail::Comment {
+                comment,
+                sticky: None,
+            },
+            _ => ModEventDetail::Comment {
+                comment,
+                sticky: None,
+            },
+        };
         let subject = space_subject_view(
             &row.subject_type,
             &row.subject_key,
             &row.author_did,
             row.record_cid.as_deref(),
         );
-        json!({
-            "id": row.id,
-            "event": Value::Object(event),
-            "subject": subject,
-            "subjectBlobCids": [],
-            "createdBy": row.created_by,
-            "createdAt": row.created_at,
-        })
+        ModEventView {
+            id: row.id,
+            event: detail,
+            subject,
+            subject_blob_cids: Vec::new(),
+            created_by: row.created_by.clone(),
+            created_at: row.created_at.clone(),
+            mod_tool: None,
+        }
+    }
+
+    pub(crate) fn format_space_event_view(row: &SpaceEventRow) -> Value {
+        serde_json::to_value(space_event_view(row)).unwrap_or(Value::Null)
     }
 
     pub(super) async fn get_space_blob(
@@ -1137,6 +1225,95 @@ mod pg_tests {
                 "$type": "com.atproto.admin.defs#repoRef",
                 "did": author_did,
             })
+        );
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn space_event_view_projects_meta_fields_for_every_action() {
+        use crate::store::space_pg::SpaceEventRow;
+        use rsky_moderation_core::space_sm::{
+            EVT_LABEL, EVT_MUTE, EVT_REPORT, EVT_TAG, EVT_TAKEDOWN,
+        };
+
+        let make = |action: &str, comment: Option<&str>, meta: Value| SpaceEventRow {
+            id: -7,
+            tenant_did: "did:plc:tenant0000000000000001".to_owned(),
+            space_did: "did:plc:owner00000000000000001".to_owned(),
+            space_type: "com.example.space".to_owned(),
+            space_uri: "at:space/did:plc:owner00000000000000001/com.example.space/s1".to_owned(),
+            subject_key: "at:space/did:plc:owner00000000000000001/com.example.space/s1/did:plc:author0000000000000001/app.bsky.feed.post/1".to_owned(),
+            subject_type: rsky_moderation_core::space_sm::SUBJECT_TYPE_RECORD.to_owned(),
+            author_did: "did:plc:author0000000000000001".to_owned(),
+            record_cid: Some("bafyreirecord".to_owned()),
+            action: action.to_owned(),
+            created_by: "did:plc:mod000000000000000001".to_owned(),
+            comment: comment.map(ToOwned::to_owned),
+            meta,
+            created_at: "2026-12-18T12:00:00.000Z".to_owned(),
+        };
+
+        let report = super::pg::format_space_event_view(&make(
+            EVT_REPORT,
+            Some("bad"),
+            json!({ "reportType": "com.atproto.moderation.defs#reasonSpam" }),
+        ));
+        assert_eq!(report["id"], json!(-7));
+        assert_eq!(
+            report["event"],
+            json!({
+                "$type": EVT_REPORT,
+                "comment": "bad",
+                "isReporterMuted": false,
+                "reportType": "com.atproto.moderation.defs#reasonSpam",
+            })
+        );
+        assert!(report.get("modTool").is_none());
+
+        let label = super::pg::format_space_event_view(&make(
+            EVT_LABEL,
+            None,
+            json!({
+                "createLabelVals": ["spam"],
+                "negateLabelVals": ["nsfw"],
+                "durationInHours": 24,
+            }),
+        ));
+        assert_eq!(
+            label["event"],
+            json!({
+                "$type": EVT_LABEL,
+                "durationInHours": 24,
+                "createLabelVals": ["spam"],
+                "negateLabelVals": ["nsfw"],
+            })
+        );
+
+        let tag = super::pg::format_space_event_view(&make(
+            EVT_TAG,
+            None,
+            json!({ "add": ["a"], "remove": ["b"] }),
+        ));
+        assert_eq!(
+            tag["event"],
+            json!({ "$type": EVT_TAG, "add": ["a"], "remove": ["b"] })
+        );
+
+        let mute =
+            super::pg::format_space_event_view(&make(EVT_MUTE, None, json!({ "durationInHours": 6 })));
+        assert_eq!(
+            mute["event"],
+            json!({ "$type": EVT_MUTE, "durationInHours": 6 })
+        );
+
+        let takedown = super::pg::format_space_event_view(&make(
+            EVT_TAKEDOWN,
+            Some("td"),
+            json!({ "durationInHours": 48 }),
+        ));
+        assert_eq!(
+            takedown["event"],
+            json!({ "$type": EVT_TAKEDOWN, "comment": "td", "durationInHours": 48 })
         );
     }
 }

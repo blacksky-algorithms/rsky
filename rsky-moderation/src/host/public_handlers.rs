@@ -610,10 +610,10 @@ fn url_obj(url: Option<&str>) -> Value {
 }
 
 /// Mirrors @atproto/ozone 0.10.9 getConfig; absent URLs serialize as `{}` like the TS output.
-pub(crate) fn build_config_view(tenant: &TenantConfig, grant: &GrantSpec) -> Value {
+pub(crate) fn build_config_view(tenant: &TenantConfig, viewer_role: Option<&str>) -> Value {
     let mut viewer = Map::new();
-    if grant.actor_did.is_none() {
-        viewer.insert("role".to_owned(), Value::String(ROLE_ADMIN.to_owned()));
+    if let Some(role) = viewer_role {
+        viewer.insert("role".to_owned(), Value::String(role.to_owned()));
     }
     json!({
         "appview": url_obj(tenant.appview_url.as_deref()),
@@ -629,7 +629,22 @@ pub(crate) async fn do_get_config(
     authorized: Authorized<GetConfigCmd>,
 ) -> Result<Value, ModError> {
     let (_cmd, grant) = authorized.into_parts();
-    Ok(build_config_view(host.tenant(), &grant))
+    let viewer_role = match grant.actor_did.as_ref() {
+        None => Some(ROLE_ADMIN.to_owned()),
+        Some(actor_did) => match host.storage() {
+            ModerationStorage::InMemoryStub => {
+                let _ = actor_did;
+                None
+            }
+            #[cfg(feature = "postgres")]
+            ModerationStorage::Postgres { ozone } => ozone
+                .get_member(actor_did.as_str())
+                .await?
+                .filter(|m| !m.disabled)
+                .map(|m| m.role),
+        },
+    };
+    Ok(build_config_view(host.tenant(), viewer_role.as_deref()))
 }
 
 #[cfg(feature = "http")]
@@ -842,7 +857,7 @@ mod tests {
 
     #[test]
     fn config_view_matches_ozone_shape() {
-        let view = build_config_view(&tenant(), &GrantSpec::default());
+        let view = build_config_view(&tenant(), Some(ROLE_ADMIN));
         assert_eq!(
             view,
             json!({
@@ -853,6 +868,13 @@ mod tests {
                 "viewer": { "role": ROLE_ADMIN },
             })
         );
+        let mod_view = build_config_view(&tenant(), Some("tools.ozone.team.defs#roleModerator"));
+        assert_eq!(
+            mod_view["viewer"],
+            json!({ "role": "tools.ozone.team.defs#roleModerator" })
+        );
+        let no_role = build_config_view(&tenant(), None);
+        assert_eq!(no_role["viewer"], json!({}));
     }
 
     #[cfg(feature = "http")]
@@ -1001,6 +1023,162 @@ mod tests {
                 "cts": "2026-01-01T00:00:00.000Z", "sig": { "$bytes": "AQID" }
             })
         );
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn extract_event_meta_round_trips_all_event_view_fields() {
+        use crate::store::ozone_pg::events::ModEventRow;
+
+        let cases = [
+            (
+                "tools.ozone.moderation.defs#accountEvent",
+                json!({
+                    "$type": "tools.ozone.moderation.defs#accountEvent",
+                    "active": true,
+                    "timestamp": "2026-12-18T12:00:00.000Z",
+                    "status": "deactivated",
+                }),
+                json!({
+                    "$type": "tools.ozone.moderation.defs#accountEvent",
+                    "active": true,
+                    "timestamp": "2026-12-18T12:00:00.000Z",
+                    "status": "deactivated",
+                }),
+            ),
+            (
+                "tools.ozone.moderation.defs#identityEvent",
+                json!({
+                    "$type": "tools.ozone.moderation.defs#identityEvent",
+                    "handle": "alice.test",
+                    "pdsHost": "https://pds.example.test",
+                    "tombstone": true,
+                    "timestamp": "2026-12-18T12:00:00.000Z",
+                }),
+                json!({
+                    "$type": "tools.ozone.moderation.defs#identityEvent",
+                    "handle": "alice.test",
+                    "pdsHost": "https://pds.example.test",
+                    "tombstone": true,
+                    "timestamp": "2026-12-18T12:00:00.000Z",
+                }),
+            ),
+            (
+                "tools.ozone.moderation.defs#recordEvent",
+                json!({
+                    "$type": "tools.ozone.moderation.defs#recordEvent",
+                    "op": "update",
+                    "cid": "bafyreirecordcid",
+                    "timestamp": "2026-12-18T12:00:00.000Z",
+                }),
+                json!({
+                    "$type": "tools.ozone.moderation.defs#recordEvent",
+                    "op": "update",
+                    "cid": "bafyreirecordcid",
+                    "timestamp": "2026-12-18T12:00:00.000Z",
+                }),
+            ),
+            (
+                "tools.ozone.moderation.defs#ageAssuranceEvent",
+                json!({
+                    "$type": "tools.ozone.moderation.defs#ageAssuranceEvent",
+                    "status": "assured",
+                    "access": "full",
+                    "createdAt": "2026-12-18T12:00:00.000Z",
+                    "attemptId": "attempt-1",
+                    "initIp": "192.0.2.1",
+                    "initUa": "ua-init",
+                    "completeIp": "192.0.2.2",
+                    "completeUa": "ua-complete",
+                }),
+                json!({
+                    "$type": "tools.ozone.moderation.defs#ageAssuranceEvent",
+                    "status": "assured",
+                    "access": "full",
+                    "createdAt": "2026-12-18T12:00:00.000Z",
+                    "attemptId": "attempt-1",
+                    "initIp": "192.0.2.1",
+                    "initUa": "ua-init",
+                    "completeIp": "192.0.2.2",
+                    "completeUa": "ua-complete",
+                }),
+            ),
+            (
+                "tools.ozone.moderation.defs#ageAssuranceOverrideEvent",
+                json!({
+                    "$type": "tools.ozone.moderation.defs#ageAssuranceOverrideEvent",
+                    "status": "assured",
+                    "access": "safe",
+                }),
+                json!({
+                    "$type": "tools.ozone.moderation.defs#ageAssuranceOverrideEvent",
+                    "status": "assured",
+                    "access": "safe",
+                }),
+            ),
+            (
+                "tools.ozone.moderation.defs#scheduleTakedownEvent",
+                json!({
+                    "$type": "tools.ozone.moderation.defs#scheduleTakedownEvent",
+                    "executeAt": "2026-12-20T00:00:00.000Z",
+                    "executeAfter": "2026-12-19T00:00:00.000Z",
+                    "executeUntil": "2026-12-21T00:00:00.000Z",
+                }),
+                json!({
+                    "$type": "tools.ozone.moderation.defs#scheduleTakedownEvent",
+                    "executeAt": "2026-12-20T00:00:00.000Z",
+                    "executeAfter": "2026-12-19T00:00:00.000Z",
+                    "executeUntil": "2026-12-21T00:00:00.000Z",
+                }),
+            ),
+            (
+                "tools.ozone.moderation.defs#modEventPriorityScore",
+                json!({
+                    "$type": "tools.ozone.moderation.defs#modEventPriorityScore",
+                    "score": 85,
+                }),
+                json!({
+                    "$type": "tools.ozone.moderation.defs#modEventPriorityScore",
+                    "score": 85,
+                }),
+            ),
+        ];
+
+        for (action, input, expected_event) in cases {
+            let meta = pg_bridge::extract_event_meta(&input);
+            let row = ModEventRow {
+                id: 1,
+                action: action.to_owned(),
+                subject_type: "com.atproto.admin.defs#repoRef".to_owned(),
+                subject_did: "did:plc:subject00000000000001".to_owned(),
+                subject_uri: None,
+                subject_cid: None,
+                comment: None,
+                meta,
+                created_at: "2026-12-18T12:00:00.000Z".to_owned(),
+                created_by: "did:plc:mod000000000000000001".to_owned(),
+                reversed_at: None,
+                reversed_by: None,
+                duration_in_hours: None,
+                expires_at: None,
+                reversed_reason: None,
+                create_label_vals: None,
+                negate_label_vals: None,
+                legacy_ref_id: None,
+                subject_blob_cids: None,
+                added_tags: None,
+                removed_tags: None,
+                subject_message_id: None,
+                mod_tool: None,
+                external_id: None,
+                severity_level: None,
+                strike_count: None,
+                strike_expires_at: None,
+                subject_convo_id: None,
+            };
+            let rendered = pg_bridge::format_event_view(&row);
+            assert_eq!(rendered["event"], expected_event, "{action}");
+        }
     }
 }
 
@@ -1546,7 +1724,7 @@ mod pg_bridge {
         }
     }
 
-    fn extract_event_meta(event: &Value) -> Option<Value> {
+    pub(super) fn extract_event_meta(event: &Value) -> Option<Value> {
         let mut meta = Map::new();
         for key in [
             "reportType",
@@ -1558,9 +1736,30 @@ mod pg_bridge {
             "subjectLine",
             "content",
             "isDelivered",
+            "active",
+            "handle",
+            "pdsHost",
+            "tombstone",
+            "op",
+            "cid",
+            "access",
+            "createdAt",
+            "attemptId",
+            "initIp",
+            "initUa",
+            "completeIp",
+            "completeUa",
+            "executeAt",
+            "executeAfter",
+            "executeUntil",
         ] {
             if let Some(v) = event.get(key) {
                 meta.insert(key.to_owned(), v.clone());
+            }
+        }
+        if !meta.contains_key("priorityScore") {
+            if let Some(score) = event.get("score") {
+                meta.insert("priorityScore".to_owned(), score.clone());
             }
         }
         // Upstream TS views.ts expects comma-joined strings for policies and targetServices.

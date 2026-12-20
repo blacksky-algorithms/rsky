@@ -425,8 +425,8 @@ impl ModTool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ModEventView {
-    pub id: i32,
+pub struct ModEventView<Id = i32> {
+    pub id: Id,
     pub event: ModEventDetail,
     pub subject: ModSubjectView,
     pub subject_blob_cids: Vec<String>,

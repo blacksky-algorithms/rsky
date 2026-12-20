@@ -293,6 +293,20 @@ mod ozone_aux {
             })
     }
 
+    pub(super) fn template_actor(
+        p: &Value,
+        actor: Option<&str>,
+        field: &str,
+    ) -> Result<String, ModError> {
+        if let Some(a) = actor {
+            return Ok(a.to_owned());
+        }
+        let raw = str_opt(p, field).ok_or_else(|| bad(&format!("{field} field is required")))?;
+        rsky_moderation_core::Did::parse(raw)
+            .map(|d| d.to_string())
+            .map_err(|_| bad(&format!("{field} must be a valid DID")))
+    }
+
     pub(super) fn normalize_seen_at(
         requested: Option<&str>,
         now: chrono::DateTime<chrono::Utc>,
@@ -481,8 +495,7 @@ mod ozone_aux {
                 )
             }
             AuxOp::CommunicationCreateTemplate => {
-                let created_by =
-                    str_opt(p, "createdBy").ok_or_else(|| bad("createdBy field is required"))?;
+                let created_by = template_actor(p, actor, "createdBy")?;
                 let t = ozone
                     .create_communication_template(&NewCommunicationTemplate {
                         name: str_req(p, "name")?,
@@ -497,8 +510,7 @@ mod ozone_aux {
             }
             AuxOp::CommunicationUpdateTemplate => {
                 let id = template_id(p)?;
-                let updated_by =
-                    str_opt(p, "updatedBy").ok_or_else(|| bad("updatedBy field is required"))?;
+                let updated_by = template_actor(p, actor, "updatedBy")?;
                 let update = CommunicationTemplateUpdate {
                     name: str_opt(p, "name"),
                     content_markdown: str_opt(p, "contentMarkdown"),
@@ -602,7 +614,7 @@ mod ozone_aux {
 
 #[cfg(all(test, feature = "postgres"))]
 mod tests {
-    use super::ozone_aux::{limit, normalize_seen_at, sort_desc, str_list};
+    use super::ozone_aux::{limit, normalize_seen_at, sort_desc, str_list, template_actor};
     use serde_json::json;
 
     #[test]
@@ -649,5 +661,25 @@ mod tests {
         assert_eq!(normalize_seen_at(None, now)?, "2026-01-01T00:00:00.000Z");
         assert!(normalize_seen_at(Some("yesterday"), now).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn template_actor_prefers_authenticated_caller_and_validates_admin_did() {
+        let auth_did = "did:plc:authmod00000000000000001";
+        let spoofed = json!({"createdBy": "did:plc:spoofed0000000000000001"});
+        assert_eq!(
+            template_actor(&spoofed, Some(auth_did), "createdBy").ok(),
+            Some(auth_did.to_owned())
+        );
+        assert_eq!(
+            template_actor(&json!({}), Some(auth_did), "updatedBy").ok(),
+            Some(auth_did.to_owned())
+        );
+        assert_eq!(
+            template_actor(&spoofed, None, "createdBy").ok(),
+            Some("did:plc:spoofed0000000000000001".to_owned())
+        );
+        assert!(template_actor(&json!({}), None, "createdBy").is_err());
+        assert!(template_actor(&json!({"createdBy": "not-a-did"}), None, "createdBy").is_err());
     }
 }
