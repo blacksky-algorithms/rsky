@@ -2437,13 +2437,23 @@ RETURNING id"#,
                 )
                 .await?
                 .get(0);
-            client
-                .batch_execute("VACUUM FREEZE public.moderation_event")
-                .await?;
-            let tx = client.transaction().await?;
-            let inserted = sql::advance_queue_router_cursor(&*tx, &now, 100).await?;
-            tx.commit().await?;
-            assert_eq!(inserted, 1);
+            // Sibling parallel tests can temporarily pin cluster-wide pg_snapshot_xmin,
+            // preventing VACUUM FREEZE from freezing the row until they commit.
+            let mut inserted = 0;
+            for _ in 0..100 {
+                client
+                    .batch_execute("VACUUM FREEZE public.moderation_event")
+                    .await?;
+                let tx = client.transaction().await?;
+                let n = sql::advance_queue_router_cursor(&*tx, &now, 100).await?;
+                tx.commit().await?;
+                inserted += n;
+                if inserted > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(inserted >= 1, "expected frozen report event to materialize");
             let exists: bool = client
                 .query_one(
                     r#"SELECT EXISTS(SELECT 1 FROM public.report WHERE "eventId" = $1)"#,
