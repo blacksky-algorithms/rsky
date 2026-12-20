@@ -106,11 +106,22 @@ async fn subscribe_labels(
     Ok(ws.on_upgrade(move |socket| serve_label_socket(socket, sequencer, cursor)))
 }
 
+const WS_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const WS_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 async fn send_frame(socket: &mut WebSocket, frame: &[u8]) -> bool {
-    socket
-        .send(Message::Binary(frame.to_vec().into()))
-        .await
-        .is_ok()
+    matches!(
+        tokio::time::timeout(
+            WS_SEND_TIMEOUT,
+            socket.send(Message::Binary(frame.to_vec().into())),
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+
+async fn close_socket(socket: &mut WebSocket) {
+    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, socket.send(Message::Close(None))).await;
 }
 
 async fn serve_label_socket(
@@ -124,7 +135,7 @@ async fn serve_label_socket(
             if let Ok(frame) = rejection.error_frame() {
                 send_frame(&mut socket, &frame).await;
             }
-            let _ = socket.send(Message::Close(None)).await;
+            close_socket(&mut socket).await;
             return;
         }
         Err(e) => {
@@ -132,7 +143,7 @@ async fn serve_label_socket(
             if let Ok(frame) = encode_stream_error_frame("InternalServerError", None) {
                 send_frame(&mut socket, &frame).await;
             }
-            let _ = socket.send(Message::Close(None)).await;
+            close_socket(&mut socket).await;
             return;
         }
     };
@@ -159,7 +170,7 @@ async fn serve_label_socket(
             },
         }
     }
-    let _ = socket.send(Message::Close(None)).await;
+    close_socket(&mut socket).await;
 }
 
 /// Lexicon-typed query-string parsing that keeps repeated keys (`a=1&a=2`).

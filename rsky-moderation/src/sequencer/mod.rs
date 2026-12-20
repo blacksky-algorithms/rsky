@@ -21,7 +21,7 @@ pub struct SequencerConfig {
 impl Default for SequencerConfig {
     fn default() -> Self {
         Self {
-            channel_capacity: 500,
+            channel_capacity: 1024,
             backfill_batch_size: 500,
             poll_fallback_ms: 5_000,
             min_cursor: 0,
@@ -134,6 +134,14 @@ impl LiveHub {
 
     pub fn subscriber_count(&self) -> usize {
         self.lock().subscribers.len()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
+    pub fn is_subscribed(&self, id: u64) -> bool {
+        self.lock().subscribers.contains_key(&id)
     }
 
     /// The reserved slot (capacity + 1) guarantees the ConsumerTooSlow frame always fits.
@@ -270,6 +278,15 @@ impl LabelSequencer {
         self: &Arc<Self>,
         cursor: Option<i64>,
     ) -> Result<Result<LabelStream, StreamRejection>, ModError> {
+        if self.hub.is_closed() {
+            return Ok(Ok(LabelStream::new(
+                self.clone(),
+                0,
+                Phase::Done,
+                None,
+                VecDeque::new(),
+            )));
+        }
         let Some(cursor) = cursor else {
             let (id, rx) = self.hub.subscribe();
             let head = self.hub.head().unwrap_or(0);
@@ -418,9 +435,24 @@ impl LabelStream {
         Ok(len)
     }
 
+    fn catch_up_threshold(&self) -> i64 {
+        i64::try_from((self.sequencer.config.channel_capacity / 2).max(1)).unwrap_or(1)
+    }
+
+    fn sub_was_evicted(&self) -> bool {
+        self.sub
+            .as_ref()
+            .is_some_and(|(id, _)| !self.sequencer.hub.is_subscribed(*id))
+    }
+
     /// Cancel-safe: state only changes after each await completes.
     pub async fn next_frame(&mut self) -> Result<Option<Arc<[u8]>>, ModError> {
         loop {
+            if self.sequencer.hub.is_closed() {
+                self.pending.clear();
+                self.phase = Phase::Done;
+                return Ok(None);
+            }
             if let Some(frame) = self.pending.pop_front() {
                 return Ok(Some(frame));
             }
@@ -428,7 +460,7 @@ impl LabelStream {
                 Phase::Done => return Ok(None),
                 Phase::Backfill => {
                     let head = self.sequencer.hub.head().unwrap_or(0);
-                    if head.saturating_sub(self.last_sent) <= self.sequencer.batch() {
+                    if head.saturating_sub(self.last_sent) <= self.catch_up_threshold() {
                         self.subscribe();
                         continue;
                     }
@@ -437,8 +469,18 @@ impl LabelStream {
                     }
                 }
                 Phase::CatchUp => {
-                    let batch = self.sequencer.batch();
-                    if (self.fetch_page().await? as i64) < batch {
+                    if self.sub_was_evicted() {
+                        self.sub = None;
+                        self.phase = Phase::Backfill;
+                        continue;
+                    }
+                    let fetched = self.fetch_page().await?;
+                    if self.sub_was_evicted() {
+                        self.sub = None;
+                        self.phase = Phase::Backfill;
+                        continue;
+                    }
+                    if fetched == 0 {
                         self.phase = Phase::Live;
                     }
                 }
@@ -692,7 +734,16 @@ LIMIT $2::bigint
             if *shutdown.borrow() {
                 break;
             }
-            match connect_listener(&config, &tls_mode).await {
+            let conn_result = tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = connect_listener(&config, &tls_mode) => res,
+            };
+            match conn_result {
                 Ok((client, wake, driver)) => {
                     let exit = sequencer.run_with_wakeups(wake, &mut shutdown).await;
                     driver.abort();
@@ -705,7 +756,11 @@ LIMIT $2::bigint
                 Err(e) => tracing::warn!(error = %e, "label listener unavailable"),
             }
             tokio::select! {
-                _ = shutdown.changed() => {}
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
                 _ = tokio::time::sleep(fallback) => {}
             }
             if *shutdown.borrow() {
@@ -1022,5 +1077,68 @@ mod tests {
         let mut stream = seq.open_stream(None).await.unwrap().unwrap();
         seq.poll_once().await.unwrap();
         assert_eq!(collect_until(&mut stream, 4).await, vec![4]);
+    }
+
+    #[tokio::test]
+    async fn catch_up_burst_exceeding_channel_capacity_recovers_without_eviction() {
+        let source = Arc::new(RacingSource {
+            rows: Mutex::new((1..=6).map(label).collect()),
+            hub: Mutex::new(None),
+            max_seq: 31,
+        });
+        let config = SequencerConfig {
+            channel_capacity: 4,
+            backfill_batch_size: 8,
+            ..SequencerConfig::default()
+        };
+        let seq = Arc::new(LabelSequencer::new(config, source.clone()).unwrap());
+        seq.init_head().await.unwrap();
+        *source.hub.lock().unwrap() = Some(seq.hub().clone());
+
+        let mut stream = seq.open_stream(Some(4)).await.unwrap().unwrap();
+        // Advance into CatchUp by pulling one frame, then flood well past channel_capacity.
+        let first = stream.next_frame().await.unwrap().expect("seq 5");
+        assert_eq!(decode_seq(&first), 5);
+        for _ in 0..20 {
+            source.grow_and_publish();
+        }
+        let mut seqs = vec![5];
+        seqs.extend(collect_until(&mut stream, 30).await);
+        // Pull one more frame so Backfill completes its transition back into Live.
+        seqs.push(decode_seq(
+            &tokio::time::timeout(std::time::Duration::from_secs(2), stream.next_frame())
+                .await
+                .expect("transition to live")
+                .unwrap()
+                .expect("seq 31"),
+        ));
+        assert_eq!(seqs, (5..=31).collect::<Vec<_>>());
+        assert_eq!(seq.hub().subscriber_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_terminates_backfill_and_catch_up_streams_immediately() {
+        let source = Arc::new(RacingSource {
+            rows: Mutex::new((1..=100).map(label).collect()),
+            hub: Mutex::new(None),
+            max_seq: 100,
+        });
+        let config = SequencerConfig {
+            channel_capacity: 4,
+            backfill_batch_size: 2,
+            ..SequencerConfig::default()
+        };
+        let seq = Arc::new(LabelSequencer::new(config, source).unwrap());
+        seq.init_head().await.unwrap();
+
+        let mut backfill = seq.open_stream(Some(0)).await.unwrap().unwrap();
+        let _ = backfill.next_frame().await.unwrap().expect("frame");
+        let mut catch_up = seq.open_stream(Some(99)).await.unwrap().unwrap();
+        let _ = catch_up.next_frame().await.unwrap().expect("frame");
+
+        seq.shutdown();
+        assert!(backfill.next_frame().await.unwrap().is_none());
+        assert!(catch_up.next_frame().await.unwrap().is_none());
+        assert!(seq.open_stream(None).await.unwrap().unwrap().next_frame().await.unwrap().is_none());
     }
 }

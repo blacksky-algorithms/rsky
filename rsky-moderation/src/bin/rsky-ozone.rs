@@ -175,19 +175,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(%addr, "rsky-ozone listening");
 
     let shutdown_tx_for_server = shutdown_tx.clone();
+    let sequencer_for_shutdown = Arc::clone(&sequencer);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             tracing::info!("shutdown signal received; draining rsky-ozone");
+            sequencer_for_shutdown.shutdown();
             let _ = shutdown_tx_for_server.send(true);
         })
         .await?;
 
+    sequencer.shutdown();
     let _ = shutdown_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), listener_task).await;
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
+        let _ = listener_task.await;
+    });
     for handle in daemon_handles {
-        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        tasks.spawn(async move {
+            let _ = handle.await;
+        });
     }
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
     tracing::info!("rsky-ozone exited cleanly");
     Ok(())
 }

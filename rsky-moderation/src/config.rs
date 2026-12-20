@@ -199,8 +199,8 @@ impl RuntimeConfig {
             .transpose()?
             .unwrap_or(3000);
         let sequencer_subscriber_buffer =
-            usize::try_from(parse_u64_env("RSKY_MOD_SEQ_SUBSCRIBER_BUFFER", 256))
-                .unwrap_or(256)
+            usize::try_from(parse_u64_env("RSKY_MOD_SEQ_SUBSCRIBER_BUFFER", 1024))
+                .unwrap_or(1024)
                 .max(2);
         Ok(Self {
             database_url,
