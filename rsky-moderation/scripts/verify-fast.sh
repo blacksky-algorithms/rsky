@@ -9,10 +9,10 @@ rustup run 1.86 cargo fmt --check -p rsky-moderation-core -p rsky-moderation
 
 echo "=== [verify-fast] clippy feature matrix (Rust 1.86) ==="
 rustup run 1.86 cargo clippy --no-deps -p rsky-moderation-core --all-targets -- -D warnings
-rustup run 1.86 cargo clippy --no-deps -p rsky-moderation --no-default-features -- -D warnings
-rustup run 1.86 cargo clippy --no-deps -p rsky-moderation --features postgres -- -D warnings
-rustup run 1.86 cargo clippy --no-deps -p rsky-moderation --features http -- -D warnings
-rustup run 1.86 cargo clippy --no-deps -p rsky-moderation --features cli -- -D warnings
+rustup run 1.86 cargo clippy --no-deps -p rsky-moderation --no-default-features --all-targets -- -D warnings
+rustup run 1.86 cargo clippy --no-deps -p rsky-moderation --features postgres --all-targets -- -D warnings
+rustup run 1.86 cargo clippy --no-deps -p rsky-moderation --features http --all-targets -- -D warnings
+rustup run 1.86 cargo clippy --no-deps -p rsky-moderation --features cli --all-targets -- -D warnings
 
 echo "=== [verify-fast] cargo-deny (rsky-moderation* graph) ==="
 cargo deny --manifest-path rsky-moderation/Cargo.toml --config rsky-moderation/deny.toml check bans --hide-inclusion-graph
@@ -133,6 +133,9 @@ PY
 echo "=== [verify-fast] unit tests + authz, route allowlist & label CBOR parity ==="
 rustup run 1.86 cargo test -p rsky-moderation-core
 rustup run 1.86 cargo test -p rsky-moderation
+rustup run 1.86 cargo test -p rsky-moderation --features postgres --lib
+rustup run 1.86 cargo test -p rsky-moderation --features http --lib
+rustup run 1.86 cargo test -p rsky-moderation --features http --test authz_matrix --test route_allowlist
 rustup run 1.86 cargo test -p rsky-moderation --features cli --lib
 rustup run 1.86 cargo test -p rsky-moderation --features cli --test authz_matrix --test route_allowlist --test label_cbor_parity
 

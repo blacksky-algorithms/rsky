@@ -278,7 +278,10 @@ jobs:
     timeout-minutes: 30
     if: |
       contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-moderation') ||
-      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-moderation-core')
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-moderation-core') ||
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-common') ||
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-oauth') ||
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-space')
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -297,6 +300,62 @@ jobs:
         run: ./rsky-moderation/scripts/verify-fast.sh
       - name: Build rsky-moderation CLI binary
         run: rustup run 1.86 cargo build -p rsky-moderation --features cli
+
+  rsky-moderation-integration:
+    needs: determine-workspace-members
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    if: |
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-moderation') ||
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-moderation-core') ||
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-common') ||
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-oauth') ||
+      contains(fromJson(needs.determine-workspace-members.outputs.workspace_members), 'rsky-space')
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ozone
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d ozone"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+    env:
+      RSKY_MOD_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/ozone
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Install Rust 1.86
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.86"
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rsky-moderation-integration
+      - name: Install postgresql-client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Load Ozone 0.10.9 and rsky_mod schemas
+        run: |
+          psql "$RSKY_MOD_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c "DROP SCHEMA IF EXISTS public CASCADE;"
+          psql "$RSKY_MOD_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 < rsky-moderation/schema/ozone-0.10.9.sql
+          psql "$RSKY_MOD_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 < rsky-moderation/schema/rsky_mod/0001_init.sql
+      - name: Build rsky-pds for space wire E2E
+        run: rustup run 1.86 cargo build -p rsky-pds
+      - name: Run rsky-moderation Postgres integration suites
+        run: |
+          export RSKY_PDS_BIN="$PWD/target/debug/rsky-pds"
+          rustup run 1.86 cargo test -p rsky-moderation --features cli --lib pg_tests -- --ignored --nocapture
+          rustup run 1.86 cargo test -p rsky-moderation --features cli --test spaces_isolation -- --ignored --nocapture
+          rustup run 1.86 cargo test -p rsky-moderation --features cli --test space_wire_e2e -- --ignored --nocapture
+          rustup run 1.86 cargo test -p rsky-moderation --features cli --test space_filter_matrix -- --ignored --nocapture
 
   # Coverage gate for the sqlite PDS stack. Standalone so a coverage
   # failure never blocks CI for unrelated crates.
@@ -481,7 +540,7 @@ jobs:
   # Optional: Add a final job that depends on all tests to signal success
   ci-success:
     runs-on: ubuntu-latest
-    needs: [check, build-and-test, space-interop, rsky-moderation-fast, coverage-pds, formatting, determine-dockerfiles]
+    needs: [check, build-and-test, space-interop, rsky-moderation-fast, rsky-moderation-integration, coverage-pds, formatting, determine-dockerfiles]
     if: always()
     steps:
       - name: Check if docker-build should run
@@ -508,7 +567,9 @@ jobs:
           (!contains(needs.space-interop.result, 'failure') || needs.space-interop.result == 'skipped') &&
           (!contains(needs.space-interop.result, 'cancelled') || needs.space-interop.result == 'skipped') &&
           (!contains(needs.rsky-moderation-fast.result, 'failure') || needs.rsky-moderation-fast.result == 'skipped') &&
-          (!contains(needs.rsky-moderation-fast.result, 'cancelled') || needs.rsky-moderation-fast.result == 'skipped')
+          (!contains(needs.rsky-moderation-fast.result, 'cancelled') || needs.rsky-moderation-fast.result == 'skipped') &&
+          (!contains(needs.rsky-moderation-integration.result, 'failure') || needs.rsky-moderation-integration.result == 'skipped') &&
+          (!contains(needs.rsky-moderation-integration.result, 'cancelled') || needs.rsky-moderation-integration.result == 'skipped')
         run: echo "All CI jobs passed! (Docker build not needed)"
 
       - name: CI Success (with docker build)
@@ -526,6 +587,8 @@ jobs:
           (!contains(needs.space-interop.result, 'cancelled') || needs.space-interop.result == 'skipped') &&
           (!contains(needs.rsky-moderation-fast.result, 'failure') || needs.rsky-moderation-fast.result == 'skipped') &&
           (!contains(needs.rsky-moderation-fast.result, 'cancelled') || needs.rsky-moderation-fast.result == 'skipped') &&
+          (!contains(needs.rsky-moderation-integration.result, 'failure') || needs.rsky-moderation-integration.result == 'skipped') &&
+          (!contains(needs.rsky-moderation-integration.result, 'cancelled') || needs.rsky-moderation-integration.result == 'skipped') &&
           (!contains(needs.docker-build.result, 'failure') || needs.docker-build.result == 'skipped') &&
           (!contains(needs.docker-build.result, 'cancelled') || needs.docker-build.result == 'skipped')
         run: echo "All CI jobs passed! (Including Docker build)"
@@ -544,6 +607,8 @@ jobs:
           (contains(needs.space-interop.result, 'cancelled') && needs.space-interop.result != 'skipped') ||
           (contains(needs.rsky-moderation-fast.result, 'failure') && needs.rsky-moderation-fast.result != 'skipped') ||
           (contains(needs.rsky-moderation-fast.result, 'cancelled') && needs.rsky-moderation-fast.result != 'skipped') ||
+          (contains(needs.rsky-moderation-integration.result, 'failure') && needs.rsky-moderation-integration.result != 'skipped') ||
+          (contains(needs.rsky-moderation-integration.result, 'cancelled') && needs.rsky-moderation-integration.result != 'skipped') ||
           (steps.should-docker-build.outputs.docker_build_needed == 'true' && 
            ((contains(needs.docker-build.result, 'failure') && needs.docker-build.result != 'skipped') || 
             (contains(needs.docker-build.result, 'cancelled') && needs.docker-build.result != 'skipped')))
