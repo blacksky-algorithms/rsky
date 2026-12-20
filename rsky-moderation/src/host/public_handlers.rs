@@ -1592,13 +1592,19 @@ mod pg_bridge {
                     }
                 }
                 if !blob_cids_owned.is_empty() {
-                    let blobs = transition
-                        .next_status
-                        .blob_cids
-                        .get_or_insert_with(Vec::new);
-                    for c in &blob_cids_owned {
-                        if !blobs.contains(c) {
-                            blobs.push(c.clone());
+                    if is_reverse_takedown {
+                        if let Some(blobs) = transition.next_status.blob_cids.as_mut() {
+                            blobs.retain(|c| !blob_cids_owned.contains(c));
+                        }
+                    } else {
+                        let blobs = transition
+                            .next_status
+                            .blob_cids
+                            .get_or_insert_with(Vec::new);
+                        for c in &blob_cids_owned {
+                            if !blobs.contains(c) {
+                                blobs.push(c.clone());
+                            }
                         }
                     }
                 }

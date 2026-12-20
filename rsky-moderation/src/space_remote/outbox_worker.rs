@@ -396,8 +396,8 @@ impl SpaceLabelOutboxWorker {
                 self.config.poll_interval
             };
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
                         return;
                     }
                 }
@@ -599,7 +599,89 @@ mod tests {
         let events = sub.events.lock().expect("lock");
         assert!(
             events.is_empty(),
-            "expected no error events, got {events:?}"
+            "unexpected non-empty events: {events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn run_exits_when_shutdown_sender_is_dropped() {
+        struct FixedClock(DateTime<Utc>);
+        impl Clock for FixedClock {
+            fn now(&self) -> DateTime<Utc> {
+                self.0
+            }
+        }
+        struct UnusedClient;
+        #[async_trait::async_trait]
+        impl LabelerXrpcClient for UnusedClient {
+            async fn get_delegation_token(
+                &self,
+                _: &Did,
+                _: &rsky_moderation_core::SpaceRef,
+            ) -> Result<String, LabelerCallError> {
+                Err(LabelerCallError::Permanent("unused".to_owned()))
+            }
+            async fn get_client_attestation(
+                &self,
+                _: &str,
+            ) -> Result<crate::space_remote::ClientAttestation, LabelerCallError> {
+                Err(LabelerCallError::Permanent("unused".to_owned()))
+            }
+            async fn space_create_record(
+                &self,
+                _: &Did,
+                _: SpaceCreateRecord,
+            ) -> Result<crate::space_remote::CreateRecordOutput, LabelerCallError> {
+                Err(LabelerCallError::Permanent("unused".to_owned()))
+            }
+            async fn space_delete_record(
+                &self,
+                _: &Did,
+                _: SpaceDeleteRecord,
+            ) -> Result<(), LabelerCallError> {
+                Err(LabelerCallError::Permanent("unused".to_owned()))
+            }
+            async fn space_get_record(
+                &self,
+                _: &Did,
+                _: crate::space_remote::SpaceGetRecord,
+            ) -> Result<Option<Value>, LabelerCallError> {
+                Err(LabelerCallError::Permanent("unused".to_owned()))
+            }
+            async fn space_get_blob(
+                &self,
+                _: &Did,
+                _: crate::space_remote::SpaceGetBlob,
+            ) -> Result<Option<crate::space_remote::SpaceBlob>, LabelerCallError> {
+                Err(LabelerCallError::Permanent("unused".to_owned()))
+            }
+        }
+
+        let mut cfg = deadpool_postgres::Config::new();
+        cfg.url = Some("postgres://127.0.0.1:1/unused".to_owned());
+        let pool = cfg
+            .create_pool(Some(deadpool_postgres::Runtime::Tokio1), tokio_postgres::NoTls)
+            .expect("pool");
+        let worker = SpaceLabelOutboxWorker::new(
+            pool,
+            Arc::new(UnusedClient),
+            Arc::new(FixedClock(
+                DateTime::from_timestamp(1_800_000_000, 0).expect("ts"),
+            )),
+            Arc::new(Notify::new()),
+            OutboxWorkerConfig {
+                poll_interval: Duration::from_secs(60),
+                ..OutboxWorkerConfig::default()
+            },
+        );
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(async move {
+            worker.run(rx).await;
+        });
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("worker must exit promptly when shutdown sender drops")
+            .expect("task join");
     }
 }

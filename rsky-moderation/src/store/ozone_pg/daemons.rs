@@ -281,15 +281,27 @@ pub struct ExpiredSubject {
     pub record_path: String,
     pub record_cid: Option<String>,
     pub last_reviewed_by: Option<String>,
+    pub blob_cids: Vec<String>,
 }
 
 impl ExpiredSubject {
     fn from_row(row: &Row) -> Result<Self, ModError> {
+        let raw_blobs: Option<serde_json::Value> = row.try_get("blobCids").map_err(pg_err)?;
+        let blob_cids = raw_blobs
+            .and_then(|v| v.as_array().cloned())
+            .map(|items| {
+                items
+                    .into_iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Self {
             did: row.try_get("did").map_err(pg_err)?,
             record_path: row.try_get("recordPath").map_err(pg_err)?,
             record_cid: row.try_get("recordCid").map_err(pg_err)?,
             last_reviewed_by: row.try_get("lastReviewedBy").map_err(pg_err)?,
+            blob_cids,
         })
     }
 }
@@ -301,7 +313,7 @@ async fn find_expired<C: GenericClient>(
     limit: i64,
 ) -> Result<Vec<ExpiredSubject>, ModError> {
     let sql = format!(
-        r#"SELECT did, "recordPath", "recordCid", "lastReviewedBy"
+        r#"SELECT did, "recordPath", "recordCid", "lastReviewedBy", "blobCids"
 FROM public.moderation_subject_status
 WHERE {predicate} AND "convoId" = ''
 ORDER BY id ASC

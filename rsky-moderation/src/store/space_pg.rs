@@ -1070,15 +1070,15 @@ pub async fn run_space_migrations(pool: &Pool) -> Result<(), ModError> {
     Ok(())
 }
 
-pub(crate) async fn commit_space_transition<F>(
+pub(crate) async fn commit_space_transition_opt<F>(
     pool: &Pool,
     tenant_did: &str,
     subject: &ModSubject,
     ban_guard: Option<(&str, &str, &str)>,
     build: F,
-) -> Result<SpaceCommitOutcome, ModError>
+) -> Result<Option<SpaceCommitOutcome>, ModError>
 where
-    F: FnOnce(Option<&SpaceStatusRecord>) -> Result<SpaceWritePlan, ModError>,
+    F: FnOnce(Option<&SpaceStatusRecord>) -> Result<Option<SpaceWritePlan>, ModError>,
 {
     let subject_key = subject.canonical_key();
     let mut client = pool.get().await.map_err(pool_err)?;
@@ -1097,10 +1097,30 @@ where
         }
     }
     let current = load_space_status_for_update(&*tx, tenant_did, &subject_key).await?;
-    let plan = build(current.as_ref())?;
+    let Some(plan) = build(current.as_ref())? else {
+        tx.commit().await.map_err(pg_err)?;
+        return Ok(None);
+    };
     let outcome = apply_space_plan(&tx, &plan).await?;
     tx.commit().await.map_err(pg_err)?;
-    Ok(outcome)
+    Ok(Some(outcome))
+}
+
+pub(crate) async fn commit_space_transition<F>(
+    pool: &Pool,
+    tenant_did: &str,
+    subject: &ModSubject,
+    ban_guard: Option<(&str, &str, &str)>,
+    build: F,
+) -> Result<SpaceCommitOutcome, ModError>
+where
+    F: FnOnce(Option<&SpaceStatusRecord>) -> Result<SpaceWritePlan, ModError>,
+{
+    commit_space_transition_opt(pool, tenant_did, subject, ban_guard, |current| {
+        build(current).map(Some)
+    })
+    .await?
+    .ok_or_else(|| ModError::Internal("space transition returned no plan".to_owned()))
 }
 
 #[cfg(test)]
