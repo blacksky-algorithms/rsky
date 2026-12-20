@@ -598,7 +598,7 @@ async fn oracle_member_rbac_matrix_parity() {
                 "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": "did:plc:rbactri22222222222222222" },
                 "createdBy": TRIAGE_DID
             }),
-            200u16,
+            (200u16, 200u16, None),
         ),
         (
             "triage_takedown_denied",
@@ -613,7 +613,7 @@ async fn oracle_member_rbac_matrix_parity() {
                 "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": "did:plc:rbactritd222222222222222" },
                 "createdBy": TRIAGE_DID
             }),
-            403u16,
+            (403u16, 401u16, Some("full moderator")),
         ),
         (
             "mod_post_takedown",
@@ -636,7 +636,7 @@ async fn oracle_member_rbac_matrix_parity() {
                 },
                 "createdBy": MOD_DID
             }),
-            200u16,
+            (200u16, 200u16, None),
         ),
         (
             "mod_feedgen_takedown_denied",
@@ -659,7 +659,7 @@ async fn oracle_member_rbac_matrix_parity() {
                 },
                 "createdBy": MOD_DID
             }),
-            403u16,
+            (403u16, 401u16, Some("feed generators")),
         ),
         (
             "admin_feedgen_takedown",
@@ -682,11 +682,11 @@ async fn oracle_member_rbac_matrix_parity() {
                 },
                 "createdBy": ADMIN_DID
             }),
-            200u16,
+            (200u16, 200u16, None),
         ),
     ];
 
-    for (label, jwt, rsky_body, ts_body, expected_status) in cases {
+    for (label, jwt, rsky_body, ts_body, (expected_rsky, expected_ts, expected_ts_msg)) in cases {
         let (rsky_st, rsky_resp) = send_json(
             &app,
             "POST",
@@ -709,10 +709,22 @@ async fn oracle_member_rbac_matrix_parity() {
         let ts_text = ts_resp.text().await.unwrap_or_default();
         assert_eq!(
             rsky_st.as_u16(),
-            expected_status,
+            expected_rsky,
             "{label} rsky mismatch: {rsky_resp}"
         );
-        assert_eq!(ts_st, expected_status, "{label} TS mismatch: {ts_text}");
+        assert_eq!(ts_st, expected_ts, "{label} TS mismatch: {ts_text}");
+        if let Some(needle) = expected_ts_msg {
+            let err: Value = serde_json::from_str(&ts_text).expect("ts error json");
+            assert_eq!(
+                err["error"].as_str(),
+                Some("AuthenticationRequired"),
+                "{label} TS error code mismatch: {ts_text}"
+            );
+            assert!(
+                err["message"].as_str().is_some_and(|m| m.contains(needle)),
+                "{label} TS error message missing {needle:?}: {ts_text}"
+            );
+        }
     }
 }
 
