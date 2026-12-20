@@ -439,7 +439,7 @@ async fn lock_job_cursor<C: GenericClient>(
         .map_err(pg_err)
 }
 
-async fn set_job_cursor<C: GenericClient>(
+pub(crate) async fn set_job_cursor<C: GenericClient>(
     client: &C,
     job: &str,
     cursor: &str,
@@ -554,7 +554,7 @@ pub async fn advance_queue_router_cursor<C: GenericClient>(
     FROM public.moderation_event
     WHERE action = $1
       AND ($2::int IS NULL OR id > $2::int)
-      AND xmin::text::bigint < txid_snapshot_xmin(txid_current_snapshot())
+      AND age(xmin) > age(((pg_snapshot_xmin(pg_current_snapshot())::text::bigint) & 4294967295)::text::xid)
     ORDER BY id ASC
     LIMIT $3
 ), ins AS (

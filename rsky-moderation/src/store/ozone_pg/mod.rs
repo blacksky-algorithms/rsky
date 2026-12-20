@@ -185,15 +185,13 @@ impl OzonePgStore {
         cursor: Option<i64>,
     ) -> Result<(Vec<labels::SignedLabelRow>, Option<String>), ModError> {
         let client = self.client().await?;
-        let signer = self.label_signer.as_ref();
         labels::query_labels_with_options(
             &**client,
             uri_patterns,
             sources,
             limit,
             cursor,
-            signer.map(|s| s.signing_key_hex.as_str()),
-            signer.map(|s| s.signing_key_id),
+            self.label_signer.as_ref(),
             self.label_query_wildcards_enabled,
         )
         .await

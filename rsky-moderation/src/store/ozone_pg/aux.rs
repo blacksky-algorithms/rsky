@@ -995,8 +995,8 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)"#,
         )
         .await?;
         tx.execute(
-            r#"UPDATE public.safelink_rule SET action = $1, reason = $2, "createdBy" = $3, comment = $4 WHERE id = $5"#,
-            &[&w.action, &w.reason, &w.created_by, &w.comment, &existing.id],
+            r#"UPDATE public.safelink_rule SET action = $1, reason = $2, "createdBy" = $3, comment = $4, "updatedAt" = $5 WHERE id = $6"#,
+            &[&w.action, &w.reason, &w.created_by, &w.comment, &w.now, &existing.id],
         )
         .await
         .map_err(pg_err)?;
@@ -1607,6 +1607,7 @@ mod pg_tests {
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].action, "whitelist");
         assert_eq!(rules[0].created_at, "2026-01-01T00:00:00.000Z");
+        assert_eq!(rules[0].updated_at, "2026-01-01T00:00:02.000Z");
 
         let mut foreign = rule(&url, "block", "2026-01-01T00:00:03.000Z");
         foreign.source = "other/source".to_owned();

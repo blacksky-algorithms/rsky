@@ -888,6 +888,59 @@ mod tests {
         assert_eq!(no_role["viewer"], json!({}));
     }
 
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_get_config_returns_viewer_role_for_service_auth_members_and_basic_admin(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::authz::ozone_member::OzoneMemberAuthorizer;
+        use crate::clock::SystemClock;
+        use crate::store::ozone_pg::events::MemberRole;
+        use crate::store::ozone_pg::OzonePgStore;
+        use chrono::Utc;
+        use deadpool_postgres::{Config, Runtime};
+        use rsky_moderation_core::VerifiedCaller;
+        use std::sync::Arc;
+        use tokio_postgres::NoTls;
+
+        let mut cfg = Config::new();
+        cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
+        let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls)?;
+        let ozone = Arc::new(OzonePgStore::new(pool));
+        let host = OzoneHost::new(
+            tenant(),
+            Arc::new(OzoneMemberAuthorizer::with_store(ozone.clone())),
+            Arc::new(SystemClock),
+            ModerationStorage::Postgres {
+                ozone: ozone.clone(),
+            },
+        );
+
+        let basic = host.get_config(&VerifiedCaller::LegacyBasicAdmin).await?;
+        assert_eq!(basic["viewer"], json!({ "role": ROLE_ADMIN }));
+
+        let now = Utc::now();
+        let pid = std::process::id();
+        for (tag, role, expected) in [
+            ("adm", MemberRole::Admin, MemberRole::ADMIN),
+            ("mod", MemberRole::Moderator, MemberRole::MODERATOR),
+            ("tri", MemberRole::Triage, MemberRole::TRIAGE),
+            ("ver", MemberRole::Verifier, MemberRole::VERIFIER),
+        ] {
+            let did_str = format!("did:plc:cfg{tag}{pid}");
+            let _ = ozone
+                .add_member(&did_str, role, "did:plc:labeler", now)
+                .await;
+            let caller = VerifiedCaller::ServiceAuth {
+                did: Did::parse(did_str)?,
+                lxm: rsky_moderation_core::Nsid::parse("tools.ozone.server.getConfig")?,
+            };
+            let view = host.get_config(&caller).await?;
+            assert_eq!(view["viewer"], json!({ "role": expected }));
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "http")]
     #[test]
     fn query_labels_params_reject_wildcards_and_bad_input() {

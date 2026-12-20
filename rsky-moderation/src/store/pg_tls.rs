@@ -81,20 +81,34 @@ pub fn parse_pg_config(
     Ok(cfg)
 }
 
-pub fn build_rustls_connector(ca_cert_pem: Option<&str>) -> Result<MakeRustlsConnect, ModError> {
+pub(crate) fn build_root_cert_store(ca_cert_pem: Option<&str>) -> Result<RootCertStore, ModError> {
     let mut root_store = RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(pem) = ca_cert_pem {
-        let mut reader = BufReader::new(pem.as_bytes());
-        let certs = rustls_pemfile::certs(&mut reader)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| ModError::InvalidRequest(format!("invalid Postgres CA PEM: {e}")))?;
-        for cert in certs {
-            root_store
-                .add(cert)
-                .map_err(|e| ModError::InvalidRequest(format!("invalid Postgres CA cert: {e}")))?;
+    match ca_cert_pem {
+        Some(pem) => {
+            let mut reader = BufReader::new(pem.as_bytes());
+            let certs = rustls_pemfile::certs(&mut reader)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| ModError::InvalidRequest(format!("invalid Postgres CA PEM: {e}")))?;
+            if certs.is_empty() {
+                return Err(ModError::InvalidRequest(
+                    "Postgres CA PEM contains no certificates".to_owned(),
+                ));
+            }
+            for cert in certs {
+                root_store.add(cert).map_err(|e| {
+                    ModError::InvalidRequest(format!("invalid Postgres CA cert: {e}"))
+                })?;
+            }
+        }
+        None => {
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         }
     }
+    Ok(root_store)
+}
+
+pub fn build_rustls_connector(ca_cert_pem: Option<&str>) -> Result<MakeRustlsConnect, ModError> {
+    let root_store = build_root_cert_store(ca_cert_pem)?;
     let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -191,5 +205,43 @@ mod tests {
         let pool =
             create_pg_pool("postgres://u:p@localhost:5432/db", &PgTlsMode::Disable).expect("pool");
         assert!(pool.timeouts().wait.is_some());
+    }
+
+    #[test]
+    fn root_cert_store_pins_strictly_to_custom_ca_and_rejects_empty_pem() {
+        const TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIC9jCCAd6gAwIBAgIUf88aFgKzMXS3cyDvZoEVZFAp0JswDQYJKoZIhvcNAQEL
+BQAwGzEZMBcGA1UEAwwQcnNreS1tb2QtdGVzdC1jYTAeFw0yNjEyMjAyMDI1NTZa
+Fw0zNjEyMTcyMDI1NTZaMBsxGTAXBgNVBAMMEHJza3ktbW9kLXRlc3QtY2EwggEi
+MA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQChz2nhtdwVn+M7TibkCZvun4cz
+iOFKwSsTXbqpE5NfUcxwXxnMJKSzMQYPPJFlYXEfi12BKvePDZhOBjWCGiiEAScd
+eynQ9lW9vnG82+B6wOcBgN1N1IQZN7fEsCw0eCAq31jjQ4M2fXVvum2DaEFEFD2r
+/lEqokoUXTZQJRePbTNzuWGw4ohFhlxDcEogStJrzTjBnpEcUfpaBEVmX2f4M1fC
+h4t1v39LQwozNgOqUkqxDB50FhRnTzzzygtrfZxuM1DoH3v2JeHN+22K/PUHZyl2
+XeIklRvX4c6Paq5Ml1eVotkp003d1rAR+QVaNo+0pmxZc53bGer8Bcsg2VHFAgMB
+AAGjMjAwMB0GA1UdDgQWBBRRtfkBXaldk6LXepKkLgYOZIeiEDAPBgNVHRMBAf8E
+BTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQBehJOsRAr5N4XXPRQaeqFvRZiAX1kf
+qXZnDQLr17l4elaNBUnacOzcvoqMhvGIgx0couas7Vmn2jVO1Sj0tze8oOa/4rY+
+LbgcLpZyJHhj1EIvpZ8NE4DHc1G4ekdp8fzzWW3j9gWCMxPNLVae3t3zoELGdDZI
+jJJsQWonVXCv9Xmj+cn1HmyhCP39XJftjGxzJ4dUE2X9q2NJTdIeDfdC9Wh1agST
+qH8Dp0Zgjzxs8SHMNk7qj7xO8VfoR/4GGMNipuwnTWPCBO2OU4hjrbdQnlcDJHfk
+Gj0RkXIHWMChPHyr+i4Iw4xxMczkUhFwXP+rI6q/JqZolXmHvHw+a/60
+-----END CERTIFICATE-----
+";
+
+        let default_store = build_root_cert_store(None).expect("default webpki roots");
+        assert!(default_store.len() > 10);
+
+        for empty in ["", "# comment only\n   \n"] {
+            assert!(matches!(
+                build_root_cert_store(Some(empty)),
+                Err(ModError::InvalidRequest(ref m)) if m.contains("no certificates")
+            ));
+        }
+
+        let pinned = build_root_cert_store(Some(TEST_CA_PEM)).expect("custom ca store");
+        assert_eq!(pinned.len(), 1);
+        assert!(build_rustls_connector(Some(TEST_CA_PEM)).is_ok());
     }
 }

@@ -1363,6 +1363,14 @@ mod tests {
             pool: &Pool,
             clock: Arc<FakeClock>,
         ) -> Result<Arc<OzoneHost>, Box<dyn std::error::Error>> {
+            host_with_pds(pool, clock, None).await
+        }
+
+        async fn host_with_pds(
+            pool: &Pool,
+            clock: Arc<FakeClock>,
+            pds_url: Option<String>,
+        ) -> Result<Arc<OzoneHost>, Box<dyn std::error::Error>> {
             let raw = OzonePgStore::new(pool.clone());
             let signing_key_id = raw.ensure_signing_key("did:key:daemon-test-signer").await?;
             let ozone = Arc::new(raw.with_label_signer(LabelSigner {
@@ -1375,7 +1383,7 @@ mod tests {
                 public_url: "http://127.0.0.1:0".to_owned(),
                 appview_url: None,
                 appview_did: None,
-                pds_url: None,
+                pds_url,
                 pds_did: None,
                 signing_key_hex: None,
                 service_tokens: ServiceTokens::default(),
@@ -1390,9 +1398,12 @@ mod tests {
             )))
         }
 
+        static QUEUE_ROUTER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
         #[tokio::test]
         #[ignore = "requires-postgres"]
         async fn pg_leader_lock_excludes_second_session() -> TestResult {
+            let _guard = QUEUE_ROUTER_TEST_LOCK.lock().await;
             let pool = pool()?;
             let runner = DaemonRunner::new(
                 DaemonConfig::default(),
@@ -2126,9 +2137,11 @@ VALUES ('appview_takedown', $1, $3, 'BSKY-TAKEDOWN-3'),
         #[tokio::test]
         #[ignore = "requires-postgres"]
         async fn pg_event_reverser_reverses_timed_record_blob_takedowns() -> TestResult {
+            let _guard = REVERSER_TEST_LOCK.lock().await;
             let pool = pool()?;
             let clock = Arc::new(FakeClock::new(t0()?));
-            let h = host(&pool, clock.clone()).await?;
+            let h = host_with_pds(&pool, clock.clone(), Some("http://127.0.0.1:0".to_owned()))
+                .await?;
             let did = uniq("timedblob");
             let uri = format!("at://{did}/app.bsky.feed.post/timed1");
             let cid = "bafyreitimedblobrec0000000000000000000000000000000000000001";
@@ -2227,6 +2240,7 @@ VALUES ('appview_takedown', $1, $3, 'BSKY-TAKEDOWN-3'),
         #[tokio::test]
         #[ignore = "requires-postgres"]
         async fn pg_event_reverser_skips_escalated_permanent_space_ban() -> TestResult {
+            let _guard = REVERSER_TEST_LOCK.lock().await;
             use crate::store::space_pg::{commit_space_transition_opt, run_space_migrations};
             use rsky_moderation_core::space_sm::{compute_space_transition, EVT_REVERSE_TAKEDOWN};
 
@@ -2280,6 +2294,144 @@ VALUES ('appview_takedown', $1, $3, 'BSKY-TAKEDOWN-3'),
                 .await?
                 .get(0);
             assert!(takendown, "permanent ban must remain active");
+            Ok(())
+        }
+
+        #[tokio::test]
+        #[ignore = "requires-postgres"]
+        async fn pg_queue_router_waits_for_in_flight_tx_and_materializes_after_commit() -> TestResult
+        {
+            let _guard = QUEUE_ROUTER_TEST_LOCK.lock().await;
+            let pool = pool()?;
+            let mut conn_a = pool.get().await?;
+            let conn_b = pool.get().await?;
+            let mut conn_c = pool.get().await?;
+            let now = t0()?.to_rfc3339();
+
+            let base_id: i32 = conn_b
+                .query_one(
+                    "SELECT COALESCE(max(id), 0) FROM public.moderation_event",
+                    &[],
+                )
+                .await?
+                .get(0);
+            sql::set_job_cursor(&**conn_b, sql::QUEUE_ROUTER_JOB, &base_id.to_string()).await?;
+
+            // Conn A starts a transaction and inserts an uncommitted report event (id = N).
+            let tx_a = conn_a.transaction().await?;
+            let did_a = uniq("qrtxa");
+            let id_a: i32 = tx_a
+                .query_one(
+                    r#"INSERT INTO public.moderation_event (action, "subjectType", "subjectDid", "createdAt", "createdBy", meta)
+VALUES ('tools.ozone.moderation.defs#modEventReport', 'com.atproto.admin.defs#repoRef', $1, $2, 'did:plc:reportera', '{"reportType":"com.atproto.moderation.defs#reasonSpam"}'::jsonb)
+RETURNING id"#,
+                    &[&did_a, &now],
+                )
+                .await?
+                .get(0);
+
+            // Conn B inserts and commits a higher-id report event (id = N + 1) while A is in flight.
+            let did_b = uniq("qrtxb");
+            let id_b: i32 = conn_b
+                .query_one(
+                    r#"INSERT INTO public.moderation_event (action, "subjectType", "subjectDid", "createdAt", "createdBy", meta)
+VALUES ('tools.ozone.moderation.defs#modEventReport', 'com.atproto.admin.defs#repoRef', $1, $2, 'did:plc:reporterb', '{"reportType":"com.atproto.moderation.defs#reasonSpam"}'::jsonb)
+RETURNING id"#,
+                    &[&did_b, &now],
+                )
+                .await?
+                .get(0);
+            assert!(id_b > id_a);
+
+            // Queue router must NOT materialize N+1 or jump cursor past N while tx_a is uncommitted.
+            let tx_c1 = conn_c.transaction().await?;
+            let inserted1 = sql::advance_queue_router_cursor(&*tx_c1, &now, 100).await?;
+            tx_c1.commit().await?;
+            assert_eq!(inserted1, 0);
+            let cursor_mid = sql::get_job_cursor(&**conn_b, sql::QUEUE_ROUTER_JOB)
+                .await?
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
+            assert!(
+                cursor_mid < id_a,
+                "cursor {cursor_mid} must stay behind in-flight event {id_a}"
+            );
+            let seen_mid: i64 = conn_b
+                .query_one(
+                    r#"SELECT count(*) FROM public.report WHERE "eventId" = ANY($1)"#,
+                    &[&vec![id_a, id_b]],
+                )
+                .await?
+                .get(0);
+            assert_eq!(seen_mid, 0);
+
+            // Commit tx_a; next run materializes BOTH N and N+1.
+            tx_a.commit().await?;
+            let tx_c2 = conn_c.transaction().await?;
+            let inserted2 = sql::advance_queue_router_cursor(&*tx_c2, &now, 100).await?;
+            tx_c2.commit().await?;
+            assert_eq!(inserted2, 2);
+            let seen_after: i64 = conn_b
+                .query_one(
+                    r#"SELECT count(*) FROM public.report WHERE "eventId" = ANY($1)"#,
+                    &[&vec![id_a, id_b]],
+                )
+                .await?
+                .get(0);
+            assert_eq!(seen_after, 2);
+            Ok(())
+        }
+
+        #[tokio::test]
+        #[ignore = "requires-postgres"]
+        async fn pg_queue_router_materializes_frozen_tuple_with_wraparound_safe_xmin() -> TestResult
+        {
+            let _guard = QUEUE_ROUTER_TEST_LOCK.lock().await;
+            let pool = pool()?;
+            let mut client = pool.get().await?;
+            let frozen_ok: bool = client
+                .query_one(
+                    "SELECT age('2'::xid) > age(((pg_snapshot_xmin(pg_current_snapshot())::text::bigint) & 4294967295)::text::xid)",
+                    &[],
+                )
+                .await?
+                .get(0);
+            assert!(frozen_ok, "frozen xmin=2 must always compare older than snapshot xmin");
+
+            let now = t0()?.to_rfc3339();
+            let base_id: i32 = client
+                .query_one(
+                    "SELECT COALESCE(max(id), 0) FROM public.moderation_event",
+                    &[],
+                )
+                .await?
+                .get(0);
+            sql::set_job_cursor(&**client, sql::QUEUE_ROUTER_JOB, &base_id.to_string()).await?;
+            let did = uniq("qrfrozen");
+            let event_id: i32 = client
+                .query_one(
+                    r#"INSERT INTO public.moderation_event (action, "subjectType", "subjectDid", "createdAt", "createdBy", meta)
+VALUES ('tools.ozone.moderation.defs#modEventReport', 'com.atproto.admin.defs#repoRef', $1, $2, 'did:plc:reporterf', '{"reportType":"com.atproto.moderation.defs#reasonSpam"}'::jsonb)
+RETURNING id"#,
+                    &[&did, &now],
+                )
+                .await?
+                .get(0);
+            client
+                .batch_execute("VACUUM FREEZE public.moderation_event")
+                .await?;
+            let tx = client.transaction().await?;
+            let inserted = sql::advance_queue_router_cursor(&*tx, &now, 100).await?;
+            tx.commit().await?;
+            assert_eq!(inserted, 1);
+            let exists: bool = client
+                .query_one(
+                    r#"SELECT EXISTS(SELECT 1 FROM public.report WHERE "eventId" = $1)"#,
+                    &[&event_id],
+                )
+                .await?
+                .get(0);
+            assert!(exists, "frozen report event {event_id} must be materialized");
             Ok(())
         }
     }

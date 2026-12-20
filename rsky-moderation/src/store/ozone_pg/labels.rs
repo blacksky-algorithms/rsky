@@ -1,5 +1,5 @@
 use super::events::TxError;
-use super::{pg_err, OzonePgStore, SqlParams};
+use super::{pg_err, LabelSigner, OzonePgStore, SqlParams};
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine;
 use rsky_common::sign::{secret_key_from_hex, sign_dag_cbor};
@@ -310,6 +310,7 @@ impl OzonePgStore {
                 ensure_label_sig(
                     &**client,
                     &mut label,
+                    &signer.src,
                     &signer.signing_key_hex,
                     Some(signer.signing_key_id),
                 )
@@ -327,8 +328,7 @@ pub async fn query_labels<C: GenericClient>(
     sources: &[String],
     limit: i64,
     cursor: Option<i64>,
-    signing_key_hex: Option<&str>,
-    signing_key_id: Option<i32>,
+    signer: Option<&LabelSigner>,
 ) -> Result<(Vec<SignedLabelRow>, Option<String>), ModError> {
     query_labels_with_options(
         client,
@@ -336,8 +336,7 @@ pub async fn query_labels<C: GenericClient>(
         sources,
         limit,
         cursor,
-        signing_key_hex,
-        signing_key_id,
+        signer,
         false,
     )
     .await
@@ -376,18 +375,13 @@ fn parse_uri_patterns(
         .map(Some)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors com.atproto.label.queryLabels params plus signing config"
-)]
 pub async fn query_labels_with_options<C: GenericClient>(
     client: &C,
     uri_patterns: &[String],
     sources: &[String],
     limit: i64,
     cursor: Option<i64>,
-    signing_key_hex: Option<&str>,
-    signing_key_id: Option<i32>,
+    signer: Option<&LabelSigner>,
     wildcards_enabled: bool,
 ) -> Result<(Vec<SignedLabelRow>, Option<String>), ModError> {
     let matches = parse_uri_patterns(uri_patterns, wildcards_enabled)?;
@@ -431,8 +425,15 @@ pub async fn query_labels_with_options<C: GenericClient>(
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
         let mut label = SignedLabelRow::from_row(row)?;
-        if let Some(hex) = signing_key_hex {
-            ensure_label_sig(client, &mut label, hex, signing_key_id).await?;
+        if let Some(signer) = signer {
+            ensure_label_sig(
+                client,
+                &mut label,
+                &signer.src,
+                &signer.signing_key_hex,
+                Some(signer.signing_key_id),
+            )
+            .await?;
         }
         out.push(label);
     }
@@ -443,9 +444,13 @@ pub async fn query_labels_with_options<C: GenericClient>(
 pub(crate) async fn ensure_label_sig<C: GenericClient>(
     client: &C,
     label: &mut SignedLabelRow,
+    signer_src: &str,
     signing_key_hex: &str,
     signing_key_id: Option<i32>,
 ) -> Result<(), ModError> {
+    if label.src != signer_src {
+        return Ok(());
+    }
     let stale_key = signing_key_id.is_some() && label.signing_key_id != signing_key_id;
     if label.sig.is_some() && !stale_key {
         return Ok(());
@@ -590,6 +595,74 @@ mod tests {
             parse_uri_patterns(&exact, false)?,
             Some(vec![UriMatch::Exact("did:plc:abc".to_owned())])
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_query_labels_skips_resigning_foreign_src() -> TestResult {
+        use deadpool_postgres::{Config, Runtime};
+        use tokio_postgres::NoTls;
+
+        let mut cfg = Config::new();
+        cfg.url = Some(std::env::var("RSKY_MOD_TEST_DATABASE_URL")?);
+        let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls)?;
+        let raw = OzonePgStore::new(pool);
+        let signing_key_id = raw.ensure_signing_key("did:key:label-foreign-guard").await?;
+        let local_src = format!("did:plc:localsrc{}", std::process::id());
+        let foreign_src = format!("did:plc:foreignsrc{}", std::process::id());
+        let store = raw.with_label_signer(LabelSigner {
+            src: local_src.clone(),
+            signing_key_hex: PRIV_HEX.to_owned(),
+            signing_key_id,
+        });
+        let local_uri = format!("at://did:plc:subjlocal{}/app.bsky.feed.post/1", std::process::id());
+        let foreign_uri = format!("at://did:plc:subjforeign{}/app.bsky.feed.post/1", std::process::id());
+        let client = store.client().await?;
+        for (src, uri) in [(&local_src, &local_uri), (&foreign_src, &foreign_uri)] {
+            client
+                .execute(
+                    r#"INSERT INTO public.label (src, uri, cid, val, neg, cts, exp, sig, "signingKeyId")
+VALUES ($1, $2, '', 'spam', false, '2026-12-17T00:00:00.000Z', NULL, NULL, NULL)
+ON CONFLICT (src, uri, cid, val) DO UPDATE SET sig = NULL, "signingKeyId" = NULL"#,
+                    &[src, uri],
+                )
+                .await?;
+        }
+
+        let (rows, _) = store
+            .query_labels(&[local_uri.clone(), foreign_uri.clone()], &[], 10, None)
+            .await?;
+        let local_row = rows
+            .iter()
+            .find(|r| r.uri == local_uri)
+            .ok_or("missing local label")?;
+        let foreign_row = rows
+            .iter()
+            .find(|r| r.uri == foreign_uri)
+            .ok_or("missing foreign label")?;
+        assert!(local_row.sig.is_some());
+        assert_eq!(local_row.signing_key_id, Some(signing_key_id));
+        assert!(foreign_row.sig.is_none());
+        assert_eq!(foreign_row.signing_key_id, None);
+
+        let persisted_local = client
+            .query_one(
+                r#"SELECT sig, "signingKeyId" FROM public.label WHERE src = $1 AND uri = $2"#,
+                &[&local_src, &local_uri],
+            )
+            .await?;
+        assert!(persisted_local.get::<_, Option<Vec<u8>>>(0).is_some());
+        assert_eq!(persisted_local.get::<_, Option<i32>>(1), Some(signing_key_id));
+
+        let persisted_foreign = client
+            .query_one(
+                r#"SELECT sig, "signingKeyId" FROM public.label WHERE src = $1 AND uri = $2"#,
+                &[&foreign_src, &foreign_uri],
+            )
+            .await?;
+        assert!(persisted_foreign.get::<_, Option<Vec<u8>>>(0).is_none());
+        assert_eq!(persisted_foreign.get::<_, Option<i32>>(1), None);
         Ok(())
     }
 }

@@ -611,6 +611,7 @@ LIMIT $2::bigint
                     crate::store::ozone_pg::labels::ensure_label_sig(
                         &**client,
                         &mut signed_row,
+                        &signer.src,
                         &signer.signing_key_hex,
                         Some(signer.signing_key_id),
                     )
