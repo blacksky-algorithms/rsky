@@ -2373,11 +2373,20 @@ RETURNING id"#,
                 .get(0);
             assert_eq!(seen_mid, 0);
 
-            // Commit tx_a; next run materializes BOTH N and N+1.
+            // Commit tx_a; sibling parallel tests can temporarily pin cluster-wide
+            // pg_snapshot_xmin, so poll briefly until the snapshot advances past tx_a/tx_b.
             tx_a.commit().await?;
-            let tx_c2 = conn_c.transaction().await?;
-            let inserted2 = sql::advance_queue_router_cursor(&*tx_c2, &now, 100).await?;
-            tx_c2.commit().await?;
+            let mut inserted2 = 0;
+            for _ in 0..100 {
+                let tx_c2 = conn_c.transaction().await?;
+                let n = sql::advance_queue_router_cursor(&*tx_c2, &now, 100).await?;
+                tx_c2.commit().await?;
+                inserted2 += n;
+                if inserted2 > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
             assert_eq!(inserted2, 2);
             let seen_after: i64 = conn_b
                 .query_one(
