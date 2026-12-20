@@ -184,7 +184,13 @@ async fn verify_bearer_service_jwt(
         state.key_resolver.as_ref(),
     )
     .await
-    .map_err(|e| ModError::AuthRequired(e.to_string()))?;
+    .map_err(|e| match e {
+        rsky_oauth::service_jwt::ServiceJwtError::KeyResolution(ref msg) => {
+            tracing::warn!(error = %msg, "service JWT signing key resolution failed");
+            ModError::AuthRequired("unable to verify service JWT signing key".to_owned())
+        }
+        other => ModError::AuthRequired(other.to_string()),
+    })?;
 
     let iss_did_part = payload
         .iss

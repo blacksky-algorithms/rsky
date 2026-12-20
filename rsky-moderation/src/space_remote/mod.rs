@@ -20,6 +20,8 @@ pub enum LabelerCallError {
     AlreadyExists,
     #[error("record not found")]
     NotFound,
+    #[error("upstream blob exceeds size limit")]
+    TooLarge,
     #[error("transient upstream error: {0}")]
     Transient(String),
     #[error("permanent upstream error: {0}")]
@@ -33,6 +35,7 @@ impl LabelerCallError {
             Self::SpaceForbidden => "space_forbidden",
             Self::AlreadyExists => "already_exists",
             Self::NotFound => "not_found",
+            Self::TooLarge => "too_large",
             Self::Transient(_) => "transient",
             Self::Permanent(_) => "permanent",
         }
@@ -78,6 +81,8 @@ pub struct SpaceGetBlob {
     pub space: String,
     pub repo: String,
     pub cid: String,
+    #[serde(default)]
+    pub max_bytes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -674,6 +679,7 @@ mod tests {
                 Err(LabelerCallError::SpaceForbidden) => Err(LabelerCallError::SpaceForbidden),
                 Err(LabelerCallError::AlreadyExists) => Err(LabelerCallError::AlreadyExists),
                 Err(LabelerCallError::NotFound) => Err(LabelerCallError::NotFound),
+                Err(LabelerCallError::TooLarge) => Err(LabelerCallError::TooLarge),
                 Err(LabelerCallError::Transient(m)) => Err(LabelerCallError::Transient(m.clone())),
                 Err(LabelerCallError::Permanent(m)) => Err(LabelerCallError::Permanent(m.clone())),
             }

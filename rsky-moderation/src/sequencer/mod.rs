@@ -517,7 +517,7 @@ LIMIT $2::bigint
             self.pool
                 .get()
                 .await
-                .map_err(|e| ModError::Unavailable(format!("postgres pool error: {e}")))
+                .map_err(crate::store::ozone_pg::pool_err)
         }
     }
 

@@ -755,8 +755,9 @@ mod http_facing {
         client: SafeClient,
     }
 
-    fn fetch_err(e: FetchError) -> ModError {
-        ModError::Unavailable(format!("appview request failed: {e}"))
+    pub(super) fn fetch_err(e: FetchError) -> ModError {
+        tracing::warn!(error = %e, "appview proxy request failed");
+        ModError::Unavailable("appview request failed".to_owned())
     }
 
     impl AppViewProxy {
@@ -853,6 +854,16 @@ mod tests {
             peer_mod_policy: Default::default(),
             daemons: Default::default(),
         }
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn appview_fetch_err_redacts_internal_details() {
+        let err = http_facing::fetch_err(rsky_identity::safe_fetch::FetchError::InvalidUrl(
+            "http://internal-appview.secret.local:9000/xrpc".to_owned(),
+        ));
+        assert_eq!(err.client_message(), "appview request failed");
+        assert!(!err.client_message().contains("internal-appview"));
     }
 
     #[test]

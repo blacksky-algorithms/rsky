@@ -285,7 +285,11 @@ impl SpaceLabelOutboxWorker {
             Err(LabelerCallError::SessionInvalid) => Settle::SessionInvalid,
             Err(LabelerCallError::SpaceForbidden) => Settle::Revoked,
             Err(LabelerCallError::Transient(m)) => Settle::Retry(m),
-            Err(e @ (LabelerCallError::AlreadyExists | LabelerCallError::NotFound)) => {
+            Err(
+                e @ (LabelerCallError::AlreadyExists
+                | LabelerCallError::NotFound
+                | LabelerCallError::TooLarge),
+            ) => {
                 Settle::Permanent(e.to_string())
             }
             Err(LabelerCallError::Permanent(m)) => Settle::Permanent(m),
@@ -318,7 +322,7 @@ impl SpaceLabelOutboxWorker {
                 .pool
                 .get()
                 .await
-                .map_err(|e| ModError::Unavailable(format!("postgres pool error: {e}")))?;
+                .map_err(crate::store::ozone_pg::pool_err)?;
             let now = self.clock.now();
             let lease = ChronoDuration::try_seconds(self.config.in_flight_lease_secs)
                 .unwrap_or(ChronoDuration::zero());
@@ -356,7 +360,7 @@ impl SpaceLabelOutboxWorker {
                 .pool
                 .get()
                 .await
-                .map_err(|e| ModError::Unavailable(format!("postgres pool error: {e}")))?;
+                .map_err(crate::store::ozone_pg::pool_err)?;
             if let Err(e) = self.settle(&client, item, outcome, self.clock.now()).await {
                 tracing::warn!(
                     outbox_id = item.id,

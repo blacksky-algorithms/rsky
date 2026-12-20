@@ -30,6 +30,9 @@ pub(crate) fn space_blob_not_found() -> ModError {
 pub(crate) fn map_space_blob_error(err: crate::space_remote::LabelerCallError) -> ModError {
     match err {
         crate::space_remote::LabelerCallError::NotFound => space_blob_not_found(),
+        crate::space_remote::LabelerCallError::TooLarge => {
+            ModError::BadGateway("space blob exceeds maximum size".to_owned())
+        }
         crate::space_remote::LabelerCallError::Transient(_) => {
             ModError::Unavailable("space blob fetch temporarily unavailable".to_owned())
         }
@@ -62,20 +65,32 @@ pub(crate) fn normalize_and_validate_blob_mime(raw: &str) -> Result<String, ModE
     if SAFE_BLOB_MIME_ALLOWLIST.contains(&base.as_str()) {
         Ok(base)
     } else {
-        Err(ModError::InvalidRequest(
+        Err(ModError::UnsupportedMediaType(
             "unsupported space blob content type".to_owned(),
         ))
     }
 }
 
 #[cfg(any(feature = "postgres", test))]
-pub(crate) fn validate_space_blob(blob: SpaceBlob) -> Result<SpaceBlob, ModError> {
+pub(crate) fn validate_space_blob(
+    expected_cid: &str,
+    blob: SpaceBlob,
+) -> Result<SpaceBlob, ModError> {
     if blob.bytes.len() > MAX_SPACE_BLOB_BYTES {
-        return Err(ModError::InvalidRequest(
+        return Err(ModError::BadGateway(
             "space blob exceeds maximum size".to_owned(),
         ));
     }
     let content_type = normalize_and_validate_blob_mime(&blob.content_type)?;
+    if rsky_common::ipld::verify_cid_sha256(expected_cid, &blob.bytes).is_err() {
+        tracing::warn!(
+            error_class = "cid_mismatch",
+            "space blob failed CID digest verification"
+        );
+        return Err(ModError::BadGateway(
+            "space blob failed integrity verification".to_owned(),
+        ));
+    }
     Ok(SpaceBlob {
         bytes: blob.bytes,
         content_type,
@@ -691,13 +706,14 @@ mod pg {
             space: space.to_string(),
             repo: author.to_string(),
             cid: cid.to_owned(),
+            max_bytes: super::MAX_SPACE_BLOB_BYTES,
         };
         let blob = labeler_client
             .space_get_blob(labeler_did, req)
             .await
             .map_err(super::map_space_blob_error)?
             .ok_or_else(super::space_blob_not_found)?;
-        super::validate_space_blob(blob)
+        super::validate_space_blob(cid, blob)
     }
 }
 
@@ -731,25 +747,59 @@ mod tests {
         ] {
             let err = normalize_and_validate_blob_mime(unsafe_mime);
             assert!(
-                matches!(err, Err(ModError::InvalidRequest(_))),
-                "mime `{unsafe_mime}` must be rejected"
+                matches!(err, Err(ModError::UnsupportedMediaType(_))),
+                "mime `{unsafe_mime}` must be rejected with 415"
             );
         }
     }
 
     #[test]
-    fn blob_size_cap_rejects_over_10_mib() {
-        let exact = validate_space_blob(SpaceBlob {
-            bytes: vec![0u8; MAX_SPACE_BLOB_BYTES],
-            content_type: "image/png".to_owned(),
-        });
+    fn blob_size_cap_and_cid_integrity_validation() {
+        use sha2::{Digest, Sha256};
+
+        let exact_bytes = vec![0u8; MAX_SPACE_BLOB_BYTES];
+        let exact_cid = rsky_common::ipld::sha256_to_cid(Sha256::digest(&exact_bytes).to_vec())
+            .to_string();
+        let exact = validate_space_blob(
+            &exact_cid,
+            SpaceBlob {
+                bytes: exact_bytes,
+                content_type: "image/png".to_owned(),
+            },
+        );
         assert!(exact.is_ok());
 
-        let too_large = validate_space_blob(SpaceBlob {
-            bytes: vec![0u8; MAX_SPACE_BLOB_BYTES + 1],
-            content_type: "image/png".to_owned(),
-        });
-        assert!(matches!(too_large, Err(ModError::InvalidRequest(_))));
+        let too_large = validate_space_blob(
+            &exact_cid,
+            SpaceBlob {
+                bytes: vec![0u8; MAX_SPACE_BLOB_BYTES + 1],
+                content_type: "image/png".to_owned(),
+            },
+        );
+        assert!(matches!(too_large, Err(ModError::BadGateway(_))));
+
+        let corrupted = validate_space_blob(
+            &exact_cid,
+            SpaceBlob {
+                bytes: b"corrupted".to_vec(),
+                content_type: "image/png".to_owned(),
+            },
+        );
+        assert!(matches!(corrupted, Err(ModError::BadGateway(_))));
+
+        let bad_cid = validate_space_blob(
+            "not-a-cid",
+            SpaceBlob {
+                bytes: b"hello".to_vec(),
+                content_type: "image/png".to_owned(),
+            },
+        );
+        assert!(matches!(bad_cid, Err(ModError::BadGateway(_))));
+
+        assert!(matches!(
+            map_space_blob_error(crate::space_remote::LabelerCallError::TooLarge),
+            ModError::BadGateway(_)
+        ));
     }
 
     #[test]

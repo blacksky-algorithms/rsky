@@ -506,10 +506,29 @@ impl LabelerXrpcClient for RealSpaceWireClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_owned();
-        let bytes = resp
-            .bytes()
+        let max_bytes = if req.max_bytes == 0 {
+            usize::MAX
+        } else {
+            req.max_bytes
+        };
+        if resp
+            .content_length()
+            .is_some_and(|len| len > max_bytes as u64)
+        {
+            return Err(LabelerCallError::TooLarge);
+        }
+        let mut resp = resp;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| LabelerCallError::Transient(format!("pds getBlob body failed: {e}")))?;
+            .map_err(|e| LabelerCallError::Transient(format!("pds getBlob body failed: {e}")))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(LabelerCallError::TooLarge);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         if status == StatusCode::BAD_REQUEST {
             if let Ok(err_json) = serde_json::from_slice::<Value>(&bytes) {
                 if err_json["error"].as_str() == Some("BlobNotFound") {
@@ -524,7 +543,7 @@ impl LabelerXrpcClient for RealSpaceWireClient {
             )));
         }
         Ok(Some(SpaceBlob {
-            bytes: bytes.to_vec(),
+            bytes,
             content_type,
         }))
     }

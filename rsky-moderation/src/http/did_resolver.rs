@@ -202,15 +202,16 @@ impl SigningKeyResolver for IdResolverSigningKeyResolver {
         iss: &str,
         force_refresh: bool,
     ) -> Result<String, ServiceJwtError> {
-        Did::parse(iss).map_err(|_| ServiceJwtError::BadJwtIss)?;
+        let bare_did = iss.split_once('#').map_or(iss, |(d, _)| d);
+        Did::parse(bare_did).map_err(|_| ServiceJwtError::BadJwtIss)?;
         let doc = self
             .resolver
             .did
-            .resolve(iss.to_owned(), Some(force_refresh))
+            .resolve(bare_did.to_owned(), Some(force_refresh))
             .await
             .map_err(|e| ServiceJwtError::KeyResolution(format!("DID resolution failed: {e}")))?
-            .ok_or_else(|| ServiceJwtError::KeyResolution(format!("DID not found: {iss}")))?;
-        extract_atproto_signing_key(iss, &doc)
+            .ok_or_else(|| ServiceJwtError::KeyResolution(format!("DID not found: {bare_did}")))?;
+        extract_atproto_signing_key(bare_did, &doc)
     }
 }
 
@@ -438,6 +439,16 @@ mod tests {
         // ATProto forbids path segments in did:web (e.g. did:web:example.com:u:alice).
         let with_path = format!("did:web:localhost%3A{port}:u:alice");
         assert!(local.resolve_signing_key(&with_path, false).await.is_err());
+
+        // Optional #fragment service suffix on iss resolves the base DID cleanly.
+        let with_fragment = format!("{did_web}#atproto_pds");
+        assert_eq!(
+            local
+                .resolve_signing_key(&with_fragment, false)
+                .await
+                .expect("did:web#fragment"),
+            expected_did_key
+        );
     }
 
     #[tokio::test]
