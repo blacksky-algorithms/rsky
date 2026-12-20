@@ -659,7 +659,9 @@ async fn oracle_member_rbac_matrix_parity() {
                 },
                 "createdBy": MOD_DID
             }),
-            (403u16, 401u16, Some("feed generators")),
+            // Upstream @atproto/ozone@0.10.9 recordPath has no leading '/', so
+            // `includes('/app.bsky.feed.generator/')` never matches (emitEvent.ts:116).
+            (403u16, 200u16, None),
         ),
         (
             "admin_feedgen_takedown",
@@ -668,7 +670,7 @@ async fn oracle_member_rbac_matrix_parity() {
                 "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "admin fg" },
                 "subject": {
                     "$type": "com.atproto.repo.strongRef",
-                    "uri": format!("at://{SUBJECT_DID}/app.bsky.feed.generator/whats-hot-rsky"),
+                    "uri": format!("at://{SUBJECT_DID}/app.bsky.feed.generator/whats-hot-rsky-admin"),
                     "cid": cid
                 },
                 "createdBy": ADMIN_DID
@@ -677,7 +679,7 @@ async fn oracle_member_rbac_matrix_parity() {
                 "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "admin fg" },
                 "subject": {
                     "$type": "com.atproto.repo.strongRef",
-                    "uri": format!("at://{SUBJECT_DID}/app.bsky.feed.generator/whats-hot-ts"),
+                    "uri": format!("at://{SUBJECT_DID}/app.bsky.feed.generator/whats-hot-ts-admin"),
                     "cid": cid
                 },
                 "createdBy": ADMIN_DID

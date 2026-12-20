@@ -83,6 +83,7 @@ The following Ozone `0.10.9` routes are not implemented in `rsky-moderation`. Un
 
 - **`tools.ozone.server.getConfig` `viewer.role`:** Populated for `LegacyBasicAdmin` (`tools.ozone.team.defs#roleAdmin`) and for `ServiceAuth` Ozone team members (looked up from `public.member`). Omitted for `DelegatedService` callers.
 - **Authenticated RBAC denial status (`403` vs `401`):** `rsky-moderation` returns `403 Forbidden` for all authenticated role and policy denials (including `emitEvent`), whereas upstream Ozone `0.10.9` throws `401 AuthenticationRequired` on several `emitEvent` role checks (such as non-moderator takedowns, non-admin feed-generator actions, and non-moderator labels).
+- **Admin-only `app.bsky.feed.generator` takedowns/reversals:** `rsky-moderation` enforces admin-only `app.bsky.feed.generator` takedowns and reversals (`403 Forbidden` for non-admin moderators), fixing an upstream Ozone `0.10.9` bug where `subject.recordPath` has no leading `/` so `recordPath.includes('/app.bsky.feed.generator/')` never matched.
 - **`GET /.well-known/ozone-metadata.json`:** Not implemented; returns `404` without CORS headers because CORS is applied only to `/xrpc/*` routes. This stalls stock Ozone UI metadata discovery unless served externally or via a reverse proxy.
 - **View hydration gaps (public subjects):**
   - `queryStatuses`: omits `subjectRepoHandle`, `accountStats`, `recordsStats`, and `hosting`.
