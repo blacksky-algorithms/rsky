@@ -13,6 +13,7 @@ use serde_json::Value;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::time::Instant;
+use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 
@@ -31,6 +32,24 @@ const POSTGATE: &str = "app.bsky.feed.postgate";
 const LABEL: &str = "com.atproto.label.record";
 const MAX_LABEL_VALUE_BYTES: usize = 128;
 const DISABLE_RULE: &str = "app.bsky.feed.postgate#disableRule";
+const LIST_RULE: &str = "app.bsky.feed.threadgate#listRule";
+/// The most rules read from one threadgate, which is as many as its lexicon allows.
+const MAX_ALLOW_RULES: usize = 5;
+/// How long a notification is kept for a record that a resend has not brought back.
+const RESEND_WAIT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// How often a stream deletes the notifications whose wait is over.
+const SETTLE_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Takes the duplicate of `$1` with the smallest URI out of the duplicates, points the others at it, and returns its record.
+const PROMOTE: &str = "\
+WITH next AS (SELECT d.uri FROM wintermute.space_duplicate d \
+    JOIN space_record r ON r.uri = d.uri \
+    WHERE d.duplicate_of = $1 ORDER BY d.uri COLLATE \"C\" LIMIT 1) \
+, moved AS (DELETE FROM wintermute.space_duplicate d USING next WHERE d.uri = next.uri) \
+, rest AS (UPDATE wintermute.space_duplicate d SET duplicate_of = next.uri FROM next \
+    WHERE d.duplicate_of = $1 AND d.uri <> next.uri) \
+SELECT r.uri, r.cid, r.\"spaceUri\", r.did, r.collection, r.rkey, r.rev, r.json, r.\"indexedAt\" \
+FROM space_record r JOIN next ON next.uri = r.uri";
 
 /// Deletes the derived rows of the records in `gone` and clears the gate flags of posts whose gate record is in `gone`.
 const PURGE_REST: &str = "\
@@ -38,6 +57,7 @@ const PURGE_REST: &str = "\
 , liked AS (DELETE FROM space_like WHERE uri IN (SELECT uri FROM gone)) \
 , reposted AS (DELETE FROM space_repost WHERE uri IN (SELECT uri FROM gone)) \
 , labelled AS (DELETE FROM space_label WHERE uri IN (SELECT uri FROM gone)) \
+, duplicated AS (DELETE FROM wintermute.space_duplicate WHERE uri IN (SELECT uri FROM gone)) \
 , ungated AS (UPDATE space_post p SET \
     \"hasThreadGate\" = p.\"hasThreadGate\" AND NOT g.thread, \
     \"hasPostGate\" = p.\"hasPostGate\" AND NOT g.post \
@@ -51,6 +71,13 @@ const PURGE_REST: &str = "\
 /// Deletes the notifications of the records in `gone`.
 const PURGE_TOLD: &str =
     ", told AS (DELETE FROM notification WHERE \"recordUri\" IN (SELECT uri FROM gone)) ";
+
+/// Keeps the notifications of the records in `gone` and notes those records as awaited, so that a record that never returns loses them later.
+const PURGE_AWAITED: &str = "\
+, awaited AS (INSERT INTO wintermute.space_awaited (uri, \"spaceUri\", did, source) \
+  SELECT g.uri, g.\"spaceUri\", g.did, g.source FROM gone g \
+  WHERE EXISTS (SELECT 1 FROM notification n WHERE n.\"recordUri\" = g.uri) \
+  ON CONFLICT (uri) DO NOTHING) ";
 
 fn text<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
     value.pointer(pointer).and_then(Value::as_str)
@@ -234,6 +261,8 @@ pub struct Stream {
     tells: bool,
     /// When the connection last ran a statement.
     used: Instant,
+    /// When notifications whose wait was over were last deleted.
+    settled: Option<Instant>,
 }
 
 impl Stream {
@@ -251,6 +280,7 @@ impl Stream {
             cursor: 0,
             tells: false,
             used: Instant::now(),
+            settled: None,
         }))
     }
 
@@ -261,11 +291,31 @@ impl Stream {
 
     /// Runs a statement if none ran for `quiet`, so that the database does not close the connection as idle.
     pub async fn keep(&mut self, quiet: Duration) -> Result<(), WintermuteError> {
+        if self.settled.is_none_or(|at| at.elapsed() >= SETTLE_EVERY) {
+            self.settle(RESEND_WAIT).await?;
+            self.settled = Some(Instant::now());
+        }
         if self.used.elapsed() >= quiet {
             self.client.batch_execute("SELECT 1").await?;
             self.used = Instant::now();
         }
         Ok(())
+    }
+
+    /// Deletes the notifications kept for records that no resend has brought back for `wait`.
+    pub async fn settle(&mut self, wait: Duration) -> Result<(), WintermuteError> {
+        let (source, wait) = (self.source.clone(), wait.as_secs_f64());
+        let late = "source = $1 AND since <= now() - make_interval(secs => $2)";
+        loop {
+            unless_stopping()?;
+            let txn = self.client.transaction().await?;
+            let gone = forget_awaited(&txn, late, &[&source, &wait]).await?;
+            txn.commit().await?;
+            self.used = Instant::now();
+            if gone < PURGE_ROWS {
+                return Ok(());
+            }
+        }
     }
 
     /// The `seq` of the last message stored, or 0 if none is.
@@ -336,7 +386,8 @@ impl Stream {
         let txn = self.client.transaction().await?;
         take_turn(&txn).await?;
         // The new archive resends these records, so their notifications stay and nobody is notified twice.
-        let gone = purge(&txn, "source = $1", &[&self.source], false).await?;
+        let (gone, orphans) = purge(&txn, "source = $1", &[&self.source], false).await?;
+        promote_all(&txn, &orphans, self.tells).await?;
         txn.commit().await?;
         Ok(gone)
     }
@@ -402,7 +453,7 @@ impl Stream {
         forgets: bool,
         limit: Duration,
     ) -> Result<(), WintermuteError> {
-        let source = self.source.clone();
+        let (source, tells) = (self.source.clone(), self.tells);
         let mut params: Vec<&(dyn ToSql + Sync)> = Vec::new();
         params.extend(named.iter().map(|name| *name as &(dyn ToSql + Sync)));
         params.push(&source);
@@ -414,7 +465,14 @@ impl Stream {
                 if seq <= stored(&txn, &source).await? {
                     return Ok::<_, WintermuteError>(0);
                 }
-                let gone = purge(&txn, filter, &params, forgets).await?;
+                let (gone, orphans) = purge(&txn, filter, &params, forgets).await?;
+                promote_all(&txn, &orphans, tells).await?;
+                let late = if forgets {
+                    forget_awaited(&txn, filter, &params).await?
+                } else {
+                    0
+                };
+                let gone = gone.max(late);
                 if gone < PURGE_ROWS {
                     save(&txn, &source, seq).await?;
                 }
@@ -448,7 +506,7 @@ impl Change {
     }
 }
 
-/// Makes the transactions of all syncers run one at a time, because one syncer's record can reply to or remove another's.
+/// Makes the transactions of all syncers run one at a time: storing a like, repost or reply reads rows that another syncer may be writing.
 async fn take_turn(txn: &Transaction<'_>) -> Result<(), WintermuteError> {
     let statement = txn
         .prepare_cached("SELECT pg_advisory_xact_lock($1, 0)")
@@ -482,22 +540,83 @@ async fn save(txn: &Transaction<'_>, source: &str, cursor: i64) -> Result<(), Wi
     Ok(())
 }
 
-/// Removes up to `PURGE_ROWS` of the records `filter` matches, with their derived rows and, if `forgets`, their notifications; returns how many.
+/// Removes up to `PURGE_ROWS` of the records `filter` matches, with their derived rows; their notifications go if `forgets` and otherwise wait for a resend. Returns how many, and the removed likes and reposts that leave a duplicate behind.
 async fn purge(
     txn: &Transaction<'_>,
     filter: &str,
     params: &[&(dyn ToSql + Sync)],
     forgets: bool,
-) -> Result<i64, WintermuteError> {
-    let told = if forgets { PURGE_TOLD } else { "" };
+) -> Result<(i64, Vec<String>), WintermuteError> {
+    let told = if forgets { PURGE_TOLD } else { PURGE_AWAITED };
     let statement = format!(
         "WITH gone AS (DELETE FROM space_record WHERE uri IN \
          (SELECT uri FROM space_record WHERE {filter} LIMIT {PURGE_ROWS}) AND {filter} \
-         RETURNING uri, \"spaceUri\", did, collection, rkey){PURGE_REST}{told}\
-         SELECT count(*) FROM gone"
+         RETURNING uri, \"spaceUri\", did, collection, rkey, source){PURGE_REST}{told}\
+         SELECT (SELECT count(*) FROM gone), ARRAY(SELECT DISTINCT d.duplicate_of \
+           FROM wintermute.space_duplicate d WHERE d.duplicate_of IN (SELECT uri FROM gone) \
+           AND NOT EXISTS (SELECT 1 FROM space_record WHERE uri = d.uri AND {filter}))"
+    );
+    let statement = txn.prepare_cached(&statement).await?;
+    let row = txn.query_one(&statement, params).await?;
+    Ok((row.get(0), row.get(1)))
+}
+
+/// Deletes up to `PURGE_ROWS` awaited records that `filter` matches, with the notifications kept for them; returns how many.
+async fn forget_awaited(
+    txn: &Transaction<'_>,
+    filter: &str,
+    params: &[&(dyn ToSql + Sync)],
+) -> Result<i64, WintermuteError> {
+    let statement = format!(
+        "WITH late AS (DELETE FROM wintermute.space_awaited WHERE uri IN \
+         (SELECT uri FROM wintermute.space_awaited WHERE {filter} LIMIT {PURGE_ROWS}) \
+         RETURNING uri) \
+         , told AS (DELETE FROM notification n USING late WHERE n.\"recordUri\" = late.uri \
+           AND NOT EXISTS (SELECT 1 FROM space_record r WHERE r.uri = late.uri)) \
+         SELECT count(*) FROM late"
     );
     let statement = txn.prepare_cached(&statement).await?;
     Ok(txn.query_one(&statement, params).await?.get(0))
+}
+
+/// The record stored in a `space_record` row.
+fn record_of(row: &Row) -> Option<Record> {
+    Some(Record {
+        at: Address {
+            space: SpaceRef::parse(row.get("spaceUri")).ok()?,
+            did: row.get("did"),
+            collection: row.get("collection"),
+            rkey: row.get("rkey"),
+            uri: row.get("uri"),
+        },
+        cid: row.get("cid"),
+        rev: row.get("rev"),
+        time: row.get("indexedAt"),
+        value: serde_json::from_str(row.get("json")).ok()?,
+    })
+}
+
+/// Stores the duplicate with the smallest URI in place of the removed like or repost `gone`, and notifies of it if `tells`.
+async fn promote(txn: &Transaction<'_>, gone: &str, tells: bool) -> Result<(), WintermuteError> {
+    let statement = txn.prepare_cached(PROMOTE).await?;
+    let next = txn.query_opt(&statement, &[&gone]).await?;
+    let next = next.as_ref().and_then(record_of);
+    let next = next.map(|record| (kind(&record), record));
+    let Some((Ok(Kind::Subject(subject)), record)) = next else {
+        return Ok(());
+    };
+    hold(txn, &record, &subject, tells).await
+}
+
+async fn promote_all(
+    txn: &Transaction<'_>,
+    gone: &[String],
+    tells: bool,
+) -> Result<(), WintermuteError> {
+    for gone in gone {
+        promote(txn, gone, tells).await?;
+    }
+    Ok(())
 }
 
 async fn apply(
@@ -517,10 +636,10 @@ async fn apply(
                 metrics::SPACE_STREAM_ERRORS_TOTAL
                     .with_label_values(&["invalid"])
                     .inc();
-                ("invalid", delete(txn, source, &record.at).await)
+                ("invalid", delete(txn, source, &record.at, tells).await)
             }
         },
-        Change::Delete(at) => ("delete", delete(txn, source, at).await),
+        Change::Delete(at) => ("delete", delete(txn, source, at, tells).await),
         _ => ("other", Ok(())),
     };
     metrics::SPACE_STREAM_MESSAGES_TOTAL
@@ -538,7 +657,8 @@ async fn put_or_remove(
     tells: bool,
 ) -> Result<(), WintermuteError> {
     let attempt = txn.transaction().await?;
-    let refused = match put(&attempt, source, record, kind, tells).await {
+    // Boxed so that the future of a stream that stores records stays small.
+    let refused = match Box::pin(put(&attempt, source, record, kind, tells)).await {
         Ok(()) => return Ok(attempt.commit().await?),
         Err(error) if is_refused(&error) => error,
         Err(error) => return Err(error),
@@ -548,13 +668,179 @@ async fn put_or_remove(
     metrics::SPACE_STREAM_ERRORS_TOTAL
         .with_label_values(&["refused"])
         .inc();
-    delete(txn, source, &record.at).await
+    delete(txn, source, &record.at, tells).await
 }
 
-async fn delete(txn: &Transaction<'_>, source: &str, at: &Address) -> Result<(), WintermuteError> {
-    purge(txn, "uri = $1 AND source = $2", &[&at.uri, &source], false).await?;
+async fn delete(
+    txn: &Transaction<'_>,
+    source: &str,
+    at: &Address,
+    tells: bool,
+) -> Result<(), WintermuteError> {
+    let own = "uri = $1 AND source = $2";
+    let (_, orphans) = purge(txn, own, &[&at.uri, &source], true).await?;
     // A resend keeps a record's notifications while the record is absent, so a delete removes them here.
-    notify::forget_gone(txn, &at.uri).await
+    notify::forget_gone(txn, &at.uri).await?;
+    promote_all(txn, &orphans, tells).await
+}
+
+/// Whether the threadgate of the thread that starts at `root` stops `replier` from replying, by the rules the reference appview applies when it indexes a reply.
+async fn violates_gate(
+    txn: &Transaction<'_>,
+    replier: &str,
+    root: &str,
+) -> Result<bool, WintermuteError> {
+    let Some(owner) = notify::author(root).filter(|owner| owner != replier) else {
+        return Ok(false);
+    };
+    let statement = txn
+        .prepare_cached(
+            "SELECT (SELECT json FROM space_record WHERE uri = $1), \
+               (SELECT json FROM space_record WHERE uri = $2)",
+        )
+        .await?;
+    let gate = notify::thread_gate(root);
+    let row = txn.query_one(&statement, &[&root, &gate]).await?;
+    let read = |at: usize| {
+        let json = row.get::<_, Option<&str>>(at);
+        json.and_then(|json| serde_json::from_str::<Value>(json).ok())
+    };
+    let (post, gate) = (read(0), read(1));
+    let Some(allow) = gate.as_ref().and_then(|gate| gate["allow"].as_array()) else {
+        return Ok(false);
+    };
+    let allow = &allow[..allow.len().min(MAX_ALLOW_RULES)];
+    let has = |rule: &str| {
+        let rule = format!("{THREADGATE}#{rule}");
+        allow
+            .iter()
+            .any(|allowed| allowed["$type"] == rule.as_str())
+    };
+    let mut mentioned = post.iter().flat_map(notify::mentions);
+    if has("mentionRule") && mentioned.any(|did| did == replier) {
+        return Ok(false);
+    }
+    let lists = allow.iter().filter(|allowed| allowed["$type"] == LIST_RULE);
+    let lists = lists.filter_map(|allowed| allowed["list"].as_str());
+    let lists: Vec<&str> = lists.filter(|list| !list.contains('\0')).collect();
+    let (follower, following) = (has("followerRule"), has("followingRule"));
+    if !follower && !following && lists.is_empty() {
+        return Ok(true);
+    }
+    let statement = txn
+        .prepare_cached(
+            "SELECT ($3 AND EXISTS (SELECT 1 FROM follow \
+                 WHERE creator = $1 AND \"subjectDid\" = $2)) \
+               OR ($4 AND EXISTS (SELECT 1 FROM follow \
+                 WHERE creator = $2 AND \"subjectDid\" = $1)) \
+               OR EXISTS (SELECT 1 FROM list_item \
+                 WHERE \"subjectDid\" = $1 AND \"listUri\" = ANY($5))",
+        )
+        .await?;
+    let params: [&(dyn ToSql + Sync); 5] = [&replier, &owner, &follower, &following, &lists];
+    let allowed: bool = txn.query_one(&statement, &params).await?.get(0);
+    Ok(!allowed)
+}
+
+/// When the record says it was created, or when it was synced if it does not say.
+fn created(record: &Record) -> String {
+    let created = text(&record.value, "/createdAt");
+    created.map_or_else(|| record.time.clone(), normalize_datetime_always)
+}
+
+/// Stores `record` as its creator's like or repost of the subject and, if `tells`, notifies of it.
+async fn hold(
+    txn: &Transaction<'_>,
+    record: &Record,
+    subject: &Subject,
+    tells: bool,
+) -> Result<(), WintermuteError> {
+    let (at, time, created) = (&record.at, &record.time, created(record));
+    let statement = format!(
+        "INSERT INTO {} (uri, cid, \"spaceUri\", creator, subject, \"subjectCid\", \
+           \"createdAt\", \"indexedAt\") VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         ON CONFLICT (uri) DO UPDATE SET cid = EXCLUDED.cid, subject = EXCLUDED.subject, \
+           \"subjectCid\" = EXCLUDED.\"subjectCid\", \"createdAt\" = EXCLUDED.\"createdAt\", \
+           \"indexedAt\" = EXCLUDED.\"indexedAt\"",
+        subject.table
+    );
+    let statement = txn.prepare_cached(&statement).await?;
+    let space = at.space.to_string();
+    txn.execute(
+        &statement,
+        &[
+            &at.uri,
+            &record.cid,
+            &space,
+            &at.did,
+            &subject.uri,
+            &subject.cid,
+            &created,
+            time,
+        ],
+    )
+    .await?;
+    notify::forget(txn, record).await?;
+    if tells {
+        let (of, via) = (&subject.uri, subject.via.as_deref());
+        let sort_at = created.as_str().min(time.as_str());
+        notify::subject(txn, record, subject.told, of, via, sort_at).await?;
+    }
+    Ok(())
+}
+
+/// Stores a like or repost. One creator's records of one subject count once, as in the reference appview: the record with the smallest URI is stored, and the others are noted as its duplicates and notify no one.
+async fn put_subject(
+    txn: &Transaction<'_>,
+    record: &Record,
+    subject: &Subject,
+    tells: bool,
+) -> Result<(), WintermuteError> {
+    let (uri, table) = (&record.at.uri, subject.table);
+    let statement = format!(
+        "WITH was AS (DELETE FROM wintermute.space_duplicate WHERE uri = $1) \
+         SELECT (SELECT subject FROM {table} WHERE uri = $1), \
+           (SELECT uri FROM {table} WHERE subject = $2 AND creator = $3 AND uri <> $1 \
+            ORDER BY uri COLLATE \"C\" LIMIT 1)"
+    );
+    let statement = txn.prepare_cached(&statement).await?;
+    let row = txn
+        .query_one(&statement, &[uri, &subject.uri, &record.at.did])
+        .await?;
+    let (held, holder): (Option<String>, Option<String>) = (row.get(0), row.get(1));
+    let stays = held.as_deref() == Some(subject.uri.as_str());
+    if held.is_some() && !stays {
+        let statement = format!("DELETE FROM {table} WHERE uri = $1");
+        let statement = txn.prepare_cached(&statement).await?;
+        txn.execute(&statement, &[uri]).await?;
+        promote(txn, uri, tells).await?;
+    }
+    match holder.filter(|_| !stays) {
+        Some(holder) if holder < *uri => {
+            let statement = txn
+                .prepare_cached(
+                    "INSERT INTO wintermute.space_duplicate (uri, duplicate_of) VALUES ($1, $2)",
+                )
+                .await?;
+            txn.execute(&statement, &[uri, &holder]).await?;
+            notify::forget_all(txn, uri).await
+        }
+        larger => {
+            if let Some(larger) = larger {
+                // The larger record and its duplicates become duplicates of this one, and its notifications go.
+                let statement = format!(
+                    "WITH held AS (DELETE FROM {table} WHERE uri = $1) \
+                     , told AS (DELETE FROM notification WHERE \"recordUri\" = $1) \
+                     , rest AS (UPDATE wintermute.space_duplicate SET duplicate_of = $2 \
+                       WHERE duplicate_of = $1) \
+                     INSERT INTO wintermute.space_duplicate (uri, duplicate_of) VALUES ($1, $2)"
+                );
+                let statement = txn.prepare_cached(&statement).await?;
+                txn.execute(&statement, &[&larger, uri]).await?;
+            }
+            hold(txn, record, subject, tells).await
+        }
+    }
 }
 
 /// Whether the public post `quoted` has a postgate that stops anyone but its author from quoting it.
@@ -587,12 +873,10 @@ async fn put(
 ) -> Result<(), WintermuteError> {
     let (at, space) = (&record.at, record.at.space.to_string());
     let (uri, cid, time) = (&at.uri, &record.cid, &record.time);
-    let created = text(&record.value, "/createdAt");
-    let created = created.map_or_else(|| time.clone(), normalize_datetime_always);
-    let sort_at = created.as_str().min(time.as_str());
     let statement = txn
         .prepare_cached(
-            "INSERT INTO space_record \
+            "WITH back AS (DELETE FROM wintermute.space_awaited WHERE uri = $1) \
+             INSERT INTO space_record \
              (uri, cid, \"spaceUri\", did, collection, rkey, rev, json, source, \"indexedAt\") \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              ON CONFLICT (uri) DO UPDATE SET cid = EXCLUDED.cid, rev = EXCLUDED.rev, \
@@ -630,17 +914,23 @@ async fn put(
                 (of.map(|of| of.0.clone()), of.and_then(|of| of.1.clone()))
             };
             let (root, parent, quote) = (part(&root), part(&parent), part(&post.quote));
+            let gated = match &root.0 {
+                Some(root) => violates_gate(txn, &at.did, root).await?.then_some(true),
+                None => None,
+            };
+            let created = created(record);
             let gate = |collection| format!("{space}/{}/{collection}/{}", at.did, at.rkey);
             let statement = txn
                 .prepare_cached(
                     "INSERT INTO space_post (uri, cid, \"spaceUri\", creator, \"replyRoot\", \
                        \"replyRootCid\", \"replyParent\", \"replyParentCid\", \"quoteUri\", \
                        \"quoteCid\", \"violatesEmbeddingRules\", \"hasThreadGate\", \
-                       \"hasPostGate\", \"createdAt\", \"indexedAt\") \
+                       \"hasPostGate\", \"createdAt\", \"indexedAt\", \"violatesThreadGate\") \
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, \
                        EXISTS (SELECT 1 FROM space_record WHERE uri = $12), \
-                       EXISTS (SELECT 1 FROM space_record WHERE uri = $13), $14, $15) \
+                       EXISTS (SELECT 1 FROM space_record WHERE uri = $13), $14, $15, $16) \
                      ON CONFLICT (uri) DO UPDATE SET cid = EXCLUDED.cid, \
+                       \"violatesThreadGate\" = EXCLUDED.\"violatesThreadGate\", \
                        \"replyRoot\" = EXCLUDED.\"replyRoot\", \
                        \"replyRootCid\" = EXCLUDED.\"replyRootCid\", \
                        \"replyParent\" = EXCLUDED.\"replyParent\", \
@@ -671,45 +961,18 @@ async fn put(
                     &gate(POSTGATE),
                     &created,
                     time,
+                    &gated,
                 ],
             )
             .await?;
             notify::forget(txn, record).await?;
             if tells {
                 let allowed = quote.0.as_deref().filter(|_| post.violates != Some(true));
+                let sort_at = created.as_str().min(time.as_str());
                 notify::post(txn, record, root.0.as_deref(), allowed, sort_at).await?;
             }
         }
-        Kind::Subject(subject) => {
-            let statement = format!(
-                "INSERT INTO {} (uri, cid, \"spaceUri\", creator, subject, \"subjectCid\", \
-                   \"createdAt\", \"indexedAt\") VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-                 ON CONFLICT (uri) DO UPDATE SET cid = EXCLUDED.cid, subject = EXCLUDED.subject, \
-                   \"subjectCid\" = EXCLUDED.\"subjectCid\", \"createdAt\" = EXCLUDED.\"createdAt\", \
-                   \"indexedAt\" = EXCLUDED.\"indexedAt\"",
-                subject.table
-            );
-            let statement = txn.prepare_cached(&statement).await?;
-            txn.execute(
-                &statement,
-                &[
-                    uri,
-                    cid,
-                    &space,
-                    &at.did,
-                    &subject.uri,
-                    &subject.cid,
-                    &created,
-                    time,
-                ],
-            )
-            .await?;
-            notify::forget(txn, record).await?;
-            if tells {
-                let (of, via) = (&subject.uri, subject.via.as_deref());
-                notify::subject(txn, record, subject.told, of, via, sort_at).await?;
-            }
-        }
+        Kind::Subject(subject) => put_subject(txn, record, &subject, tells).await?,
         Kind::Label(label) => {
             let statement = txn
                 .prepare_cached(

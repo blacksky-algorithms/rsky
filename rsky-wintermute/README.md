@@ -308,6 +308,10 @@ transaction as its `seq`, which is saved in `wintermute.space_source`. A
 stream resumed from the saved `seq` repeats nothing already stored and skips
 nothing.
 
+When several syncers are followed, their transactions run one at a time.
+Storing a like, repost or reply reads rows that another syncer may be
+writing.
+
 A `seq` only has meaning inside one syncer archive. wintermute reads the
 syncer's `archiveId` before every connection and again once connected. If it
 differs from the saved one, wintermute removes everything stored from that
@@ -333,8 +337,23 @@ these checks:
 A record that fails a check is stored in no table. If an edit makes a stored
 record fail a check, the record is removed. A post that quotes a space post
 is marked as violating embedding rules. So is a post that quotes a public
-post whose postgate disables quotes. wintermute does not compute whether a
-reply violates a threadgate, for space posts or for public posts.
+post whose postgate disables quotes.
+
+A reply is checked against the threadgate of its thread when it is stored,
+by the rules the reference appview applies. The author of the root post may
+always reply. Anyone may reply when the thread has no threadgate or the gate
+has no `allow` list. Otherwise a reply needs one of the gate's first five
+rules to let its author in: the root post mentions them, they follow the
+root's author, the root's author follows them, or they are on a named list.
+Follows and lists are read from the public graph. A reply that fails is
+marked as violating the threadgate. A gate that arrives later leaves stored
+replies as they are.
+
+One person's likes of one post count once, and so do their reposts. The
+record with the smallest record key gets the row in `space_like` or
+`space_repost`. The others are listed in `wintermute.space_duplicate`. When
+the stored record is deleted or changes its subject, the smallest of them
+takes the row.
 
 #### Removal
 
@@ -351,6 +370,8 @@ of a public record: the accounts a post mentions, the author of a quoted
 public post, the authors of the four posts above a reply, the author of a
 liked or reposted post, and the author of the repost a like or repost came
 through. A recipient gets one row per record and none for their own record.
+A reply marked as violating its threadgate notifies only the accounts it
+mentions. A duplicate like or repost notifies no one.
 
 wintermute does not check whether a recipient may see the record. The appview
 checks when it reads the row and before it sends a push. Leave this setting
@@ -362,6 +383,12 @@ start writes no new rows, and neither does a syncer that resends an author's
 records. A new version of a record replaces the rows of the previous version.
 Rows are deleted with their record, a removed writer, a deleted space or a
 deleted account, whether or not the setting is on.
+
+A resend, or a new archive, removes records that are expected to come back.
+Their rows are kept meanwhile, and the records are listed in
+`wintermute.space_awaited`. A record that has not come back after 30 days
+loses its rows. So does one whose writer, space or account is removed before
+it comes back.
 
 ### Backpressure
 

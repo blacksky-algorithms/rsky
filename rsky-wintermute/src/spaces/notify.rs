@@ -44,13 +44,23 @@ WHERE a.creator <> b.creator AND b.allowed AND (b.depth = 0 OR a.height = 0 OR N
 ORDER BY a.creator, b.uri, a.height \
 ON CONFLICT (did, \"recordUri\", reason) DO NOTHING";
 
-/// Deletes the notifications for `uri` if no record is stored there any more.
+/// Deletes the notifications for `uri` if no record is stored there any more, and stops waiting for a resend of it.
 pub async fn forget_gone(txn: &Transaction<'_>, uri: &str) -> Result<(), WintermuteError> {
     let statement = txn
         .prepare_cached(
-            "DELETE FROM notification WHERE \"recordUri\" = $1 \
+            "WITH late AS (DELETE FROM wintermute.space_awaited WHERE uri = $1) \
+             DELETE FROM notification WHERE \"recordUri\" = $1 \
              AND NOT EXISTS (SELECT 1 FROM space_record WHERE uri = $1)",
         )
+        .await?;
+    txn.execute(&statement, &[&uri]).await?;
+    Ok(())
+}
+
+/// Deletes every notification for `uri`.
+pub async fn forget_all(txn: &Transaction<'_>, uri: &str) -> Result<(), WintermuteError> {
+    let statement = txn
+        .prepare_cached("DELETE FROM notification WHERE \"recordUri\" = $1")
         .await?;
     txn.execute(&statement, &[&uri]).await?;
     Ok(())
@@ -59,21 +69,33 @@ pub async fn forget_gone(txn: &Transaction<'_>, uri: &str) -> Result<(), Winterm
 /// A recipient's DID, the notification reason, and the reason subject.
 type Told = (String, &'static str, Option<String>);
 
-fn author(uri: &str) -> Option<String> {
+pub(super) fn author(uri: &str) -> Option<String> {
     AtUri::new(uri.to_owned(), None).ok()?.get_author_did()
 }
 
-/// The recipients a post names: each mentioned DID, then the quoted post's author; no one twice and never the post's own author.
-fn named(record: &Record, quoted: Option<&str>) -> Vec<Told> {
-    let facets = record.value["facets"].as_array();
+/// The URI of the threadgate for the thread that starts at the post `root`.
+pub(super) fn thread_gate(root: &str) -> String {
+    let (post, rkey) = root.rsplit_once('/').unwrap_or_default();
+    let (author, _) = post.rsplit_once('/').unwrap_or_default();
+    format!("{author}/{THREADGATE}/{rkey}")
+}
+
+/// The DIDs a post's facets mention.
+pub(super) fn mentions(post: &Value) -> impl Iterator<Item = &str> {
+    let facets = post["facets"].as_array();
     let features = facets
         .into_iter()
         .flatten()
         .filter_map(|facet| facet["features"].as_array())
         .flatten();
-    let mentioned = features
+    features
         .filter(|feature| feature["$type"] == MENTION)
         .filter_map(|feature| feature["did"].as_str())
+}
+
+/// The recipients a post names: each mentioned DID, then the quoted post's author; no one twice and never the post's own author.
+fn named(record: &Record, quoted: Option<&str>) -> Vec<Told> {
+    let mentioned = mentions(&record.value)
         .filter(|did| did.len() <= MAX_URI_BYTES && ensure_valid_did(*did).is_ok())
         .map(|did| (did.to_owned(), "mention", None));
     let quoted = quoted.and_then(|uri| Some((author(uri)?, "quote", Some(uri.to_owned()))));
@@ -138,13 +160,10 @@ async fn tell(
 
 /// The reply URIs hidden by the threadgate of the thread that starts at `root`.
 async fn hidden(txn: &Transaction<'_>, root: &str) -> Result<Vec<String>, WintermuteError> {
-    let (post, rkey) = root.rsplit_once('/').unwrap_or_default();
-    let (author, _) = post.rsplit_once('/').unwrap_or_default();
-    let gate = format!("{author}/{THREADGATE}/{rkey}");
     let statement = txn
         .prepare_cached("SELECT json FROM space_record WHERE uri = $1")
         .await?;
-    let gate = txn.query_opt(&statement, &[&gate]).await?;
+    let gate = txn.query_opt(&statement, &[&thread_gate(root)]).await?;
     let gate = gate.and_then(|row| serde_json::from_str::<Value>(row.get(0)).ok());
     let hidden = gate
         .as_ref()
