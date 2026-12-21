@@ -1649,10 +1649,13 @@ async fn removed_writers_are_collected_after_72_hours() {
 ///
 /// Both answer `RepoNotFound` now. None of the seven read lexicons declares
 /// `SpaceDeleted`, so the gate raises the declared name rather than leaving
-/// each handler to translate. The write path still raises `SpaceDeleted` --
-/// `authorizeSpaceSync` is the one method whose lexicon declares it -- and
-/// the write assertion below is what pins that, reading the same
-/// `space_def` flag through `require_not_deleted`.
+/// each handler to translate.
+///
+/// The write path still raises `SpaceDeleted` *at this level*, through
+/// `require_not_deleted`, and the assertion below pins that. It is not what a
+/// write answers on the wire: `open_to_write` resolves the definition first
+/// and maps with `deleted_as_not_found`, so the caller sees `SpaceNotFound`,
+/// which is what the write lexicons declare.
 ///
 /// Raised by `anarres-llm` on #391.
 #[tokio::test]
@@ -1686,10 +1689,11 @@ async fn an_unwritten_space_is_deleted_to_both_read_gates() {
         );
     }
 
-    // The write path keeps the deleted-specific name: `applyWrites` does not
-    // go through the read gate, and `authorizeSpaceSync` -- the one method
-    // whose lexicon declares `SpaceDeleted` -- is how a space's retirement is
-    // announced.
+    // The store keeps the deleted-specific name on the write path: this does
+    // not go through the read gate, so `require_not_deleted` raises
+    // `SpaceDeleted` unchanged. The handler renames it before it reaches a
+    // caller -- see `open_to_write` -- so this is the store's name, not the
+    // wire's.
     let err = store
         .apply_writes(
             &space,

@@ -769,13 +769,19 @@ impl SpaceStore {
     /// the record of the deletion the beta has the authority keep. Blobs that
     /// nothing else references are released.
     ///
-    /// The read methods answer `RepoNotFound` for a space deleted this way --
-    /// `SpaceDeleted` is a name only `authorizeSpaceSync` declares, and the
-    /// read gate in [`readable_repo_state_in`] raises the declared one. A
-    /// caller holding a space credential is the exception: `space_auth.rs`
-    /// refuses in the request guard, before any handler runs, and still says
-    /// `SpaceDeleted`. So do the write paths, through `require_not_deleted`
-    /// and `apply_writes_tx`.
+    /// `SpaceDeleted` is this store's own name for the condition, and only
+    /// `authorizeSpaceSync`'s lexicon declares it on the wire. Each caller
+    /// therefore renames it to something its own lexicon allows:
+    ///
+    /// - the seven read methods get `RepoNotFound`, raised directly by the
+    ///   read gate in [`readable_repo_state_in`];
+    /// - the write methods get `SpaceNotFound`, because `open_to_write`
+    ///   resolves the definition first and maps with `deleted_as_not_found`,
+    ///   so a caller never reaches `require_not_deleted`'s `SpaceDeleted`.
+    ///
+    /// The exception is a caller holding a space credential: `space_auth.rs`
+    /// refuses in the request guard, before any handler runs, and does answer
+    /// `SpaceDeleted`.
     ///
     /// Together, because `deleteSpace` answers a retry from the tombstone
     /// alone. Were the two separate, a delete that stopped between them would
