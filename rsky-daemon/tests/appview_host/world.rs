@@ -202,8 +202,8 @@ pub struct World {
     services: Arc<Mutex<Services>>,
     url: String,
     repos: Mutex<HashMap<String, RepoData>>,
-    /// What hosts said of accounts on the relay that no daemon has heard yet,
-    /// and how many events there were.
+    /// The account events PDSes sent on the relay that no daemon has read
+    /// yet, and the number of events so far.
     said: Mutex<(i64, Vec<SubscribeReposAccount>)>,
 }
 
@@ -264,7 +264,7 @@ impl World {
         Url::parse(&format!("{}/other", self.url)).unwrap()
     }
 
-    /// A host says on the relay how an account is.
+    /// A PDS announces an account's status on the relay.
     pub fn tell(&self, did: &str, is_active: bool, reason: Option<&str>) {
         let mut said = self.said.lock().unwrap();
         said.0 += 1;
@@ -332,7 +332,7 @@ impl World {
         Host::open(config, self.clock.clone()).await.unwrap()
     }
 
-    /// A host that authorities can reach at the URL returned.
+    /// A daemon that authorities can reach at the URL returned.
     pub async fn reachable_host(&self, more: &[&str]) -> (Arc<Host>, String) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());

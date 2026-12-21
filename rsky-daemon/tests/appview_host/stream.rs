@@ -36,7 +36,7 @@ fn indexer() -> ServiceIdentity {
     ServiceIdentity::new(INDEXER, &"0a".repeat(32)).unwrap()
 }
 
-/// A host that serves its stream, until it is dropped.
+/// A daemon that serves its stream until it is dropped.
 struct Served {
     host: Arc<Host>,
     address: String,
@@ -220,8 +220,8 @@ fn held(world: &World) -> Vec<(String, String, String, String)> {
     rows.unwrap().collect::<Result<_, _>>().unwrap()
 }
 
-/// What the host of an account answers about it from now on, without a word
-/// on the relay.
+/// Set what an account's PDS answers about it from now on, with no event on
+/// the relay.
 fn answer(world: &World, did: &str, status: Option<Value>) {
     let statuses = &mut world.pds.state.write().unwrap().account_statuses;
     match status {
@@ -230,8 +230,8 @@ fn answer(world: &World, did: &str, status: Option<Value>) {
     };
 }
 
-/// The state of an account changes: its host says so on the relay, and
-/// answers the same.
+/// Change an account's status: its PDS announces it on the relay and answers
+/// the same when asked.
 fn say(world: &World, did: &str, status: Option<Value>) {
     match &status {
         None => world.tell(did, true, None),
@@ -241,7 +241,7 @@ fn say(world: &World, did: &str, status: Option<Value>) {
     answer(world, did, status);
 }
 
-/// Have the host hear what was said on the relay since.
+/// Have the daemon read the relay events sent since its last read.
 async fn hear(world: &World, host: &Host) {
     for account in world.said() {
         let (Heard::Account(account), _) = read_frame(&account_frame(&account)).unwrap() else {
@@ -263,7 +263,7 @@ fn restore_account(world: &World, did: &str) {
     say(world, did, None);
 }
 
-/// Have the relay heard, and the hosts asked that are to be.
+/// Have the daemon read the relay, then ask every PDS that is due a check.
 async fn check_accounts(world: &World, host: &Arc<Host>) {
     hear(world, host).await;
     while host.check_accounts().await.unwrap() > 0 {}
@@ -818,7 +818,7 @@ async fn a_reader_that_compares_the_archive_id_notices_a_new_database() {
 }
 
 #[tokio::test]
-async fn an_account_is_deleted_when_its_host_says_so_on_the_relay() {
+async fn an_account_is_deleted_when_its_pds_says_so_on_the_relay() {
     let world = World::new().await;
     world.post(ALICE, 1, "a", "text");
     world.post(BOB, 2, "b", "text");
@@ -828,13 +828,14 @@ async fn an_account_is_deleted_when_its_host_says_so_on_the_relay() {
     let inactive =
         |did: &str, status: &str| json!({ "did": did, "active": false, "status": status });
 
-    // No host is asked about an account without a reason.
+    // No PDS is asked about an account without a reason.
     world.advance(30 * 86_400);
     assert_eq!(host.check_accounts().await.unwrap(), 0);
     let asked = world.pds.state.read().unwrap().status_requests.clone();
     assert_eq!(asked, [] as [&str; 0]);
 
-    // A host that is to be asked and cannot say is asked again an hour later.
+    // A PDS that is due a check and fails to answer is asked again an hour
+    // later.
     answer(&world, BOB, Some(json!(500)));
     let ask_now = format!("UPDATE accounts SET ask_at = 0 WHERE did = '{BOB}'");
     world.database().execute_batch(&ask_now).unwrap();
@@ -849,7 +850,8 @@ async fn an_account_is_deleted_when_its_host_says_so_on_the_relay() {
     assert_eq!(host.check_accounts().await.unwrap(), 0);
     assert_eq!((world.count(RECORDS), told(&world)), (2, String::new()));
 
-    // One that its directory has lost is left as it is, as one its host has.
+    // An account the DID directory has lost is left unchanged, like one its
+    // PDS has lost.
     let lost = world.services().documents.remove(BOB).unwrap();
     world.database().execute_batch(&ask_now).unwrap();
     assert_eq!(host.check_accounts().await.unwrap(), 1);
@@ -858,8 +860,8 @@ async fn an_account_is_deleted_when_its_host_says_so_on_the_relay() {
     assert_eq!((world.count(RECORDS), told(&world)), (2, String::new()));
     world.services().documents.insert(BOB.into(), lost);
 
-    // A relay also passes on what a former host says. The one it is at now is
-    // asked, and that has the account.
+    // A relay also passes on events from a PDS the account has left. The
+    // daemon asks the current PDS, which has the account.
     delete_account(&world, BOB);
     let elsewhere = World::new().await;
     let there = elsewhere.services().documents[BOB].clone();
@@ -877,11 +879,11 @@ async fn an_account_is_deleted_when_its_host_says_so_on_the_relay() {
     check_accounts(&world, host).await;
     assert_eq!((world.count(RECORDS), told(&world)), (2, "active".into()));
 
-    // What its host answers counts for more than what was said on the relay.
+    // The PDS's answer outranks what the relay said.
     world.tell(BOB, false, Some("deactivated"));
     check_accounts(&world, host).await;
     assert_eq!(told(&world), "active");
-    // Where the host does not answer, what was said stands.
+    // When the PDS does not answer, the status the relay gave is used.
     answer(&world, BOB, Some(json!(500)));
     world.tell(BOB, false, Some("takendown"));
     check_accounts(&world, host).await;
@@ -892,7 +894,8 @@ async fn an_account_is_deleted_when_its_host_says_so_on_the_relay() {
     say(&world, BOB, None);
     check_accounts(&world, host).await;
 
-    // That it is deleted does not stand so: its host is asked until it says.
+    // The exception is "deleted": the account is kept and asked about until
+    // an answer comes.
     let asked_again = || {
         let next = world.clock.now().timestamp() + 3600;
         let held = format!("did = '{BOB}' AND heard = 'deleted' AND ask_at = {next}");
@@ -926,8 +929,8 @@ async fn an_account_is_deleted_when_its_host_says_so_on_the_relay() {
         check_accounts(&world, host).await;
         assert_eq!(asked_again(), 0, "{cannot_say}");
     }
-    // An account whose document names no host is as it was, if no relay
-    // said anything of it.
+    // An account whose DID document names no PDS is left unchanged if no
+    // relay said anything about it.
     world
         .services()
         .documents
@@ -935,7 +938,7 @@ async fn an_account_is_deleted_when_its_host_says_so_on_the_relay() {
     say(&world, BOB, None);
     check_accounts(&world, host).await;
     assert_eq!((world.count(RECORDS), told(&world)), (2, "active".into()));
-    // What else was said stands also where the host is not found.
+    // A relay status other than "deleted" is also used when no PDS is found.
     world.tell(BOB, false, Some("suspended"));
     check_accounts(&world, host).await;
     assert_eq!(told(&world), "suspended");
@@ -948,7 +951,7 @@ async fn an_account_is_deleted_when_its_host_says_so_on_the_relay() {
     check_accounts(&world, host).await;
     assert_eq!((world.count(RECORDS), told(&world)), (1, "deleted".into()));
 
-    // Its host may also answer so in as many words.
+    // The PDS may also answer "deleted" explicitly.
     restore_account(&world, BOB);
     check_accounts(&world, host).await;
     catch_up(host).await;
@@ -958,7 +961,8 @@ async fn an_account_is_deleted_when_its_host_says_so_on_the_relay() {
     check_accounts(&world, host).await;
     assert_eq!((world.count(RECORDS), told(&world)), (1, "deleted".into()));
 
-    // So it is where a relay says it is deleted and its document names no host.
+    // The account is also deleted when a relay says so and its DID document
+    // names no PDS.
     restore_account(&world, BOB);
     check_accounts(&world, host).await;
     world.advance(86_400);
@@ -1112,8 +1116,8 @@ async fn what_was_fetched_before_an_account_ceased_is_not_stored() {
         syncing.await.unwrap().unwrap();
         assert_eq!((world.count(RECORDS), told(&world)), (held, status.into()));
 
-        // A deleted account stays that, though its host still serves the repo.
-        // The records of one that is only inactive are stored.
+        // A deleted account stays deleted, though its PDS still serves the
+        // repo. The records of an account that is only inactive are stored.
         world.post(BOB, 3, "d", "text");
         world.advance(300);
         catch_up(&host).await;
@@ -1161,8 +1165,8 @@ async fn a_doubt_raised_during_a_check_leads_to_another() {
     assert_eq!(host.check_accounts().await.unwrap(), 0);
 }
 
-/// Bob's repo is listed with a change, and his host says there is none, when
-/// asked for its operations or, if those cannot be had, for all of it.
+/// Bob's repo is listed with a change, but his PDS says it has no such repo
+/// when asked for its operations or, if those are unavailable, for all of it.
 async fn lose_repo(world: &World, host: &Arc<Host>, has_operations: bool) {
     world.post(BOB, 1, "b", "text");
     catch_up(host).await;
@@ -1180,7 +1184,7 @@ async fn lose_repo(world: &World, host: &Arc<Host>, has_operations: bool) {
 }
 
 #[tokio::test]
-async fn a_repo_is_emptied_if_its_host_has_the_account() {
+async fn a_repo_is_emptied_if_its_pds_has_the_account() {
     for has_operations in [true, false] {
         let world = World::new().await;
         let Served { host, .. } = serve(&world).await;
@@ -1196,17 +1200,17 @@ async fn a_repo_is_emptied_if_its_host_has_the_account() {
 }
 
 #[tokio::test]
-async fn an_account_its_host_has_lost_is_kept() {
+async fn an_account_its_pds_has_lost_is_kept() {
     for has_operations in [true, false] {
         let world = World::new().await;
         let Served { host, .. } = serve(&world).await;
         lose_repo(&world, &host, has_operations).await;
-        // What a former host once said on the relay is no longer of account.
+        // An old relay event from a PDS the account has left no longer counts.
         world.tell(BOB, false, Some("deleted"));
         check_accounts(&world, &host).await;
         answer(&world, BOB, Some(Value::Null));
-        // Its host says there is no such account, and said nothing on the
-        // relay, as one that deletes an account does.
+        // Bob's PDS says it has no such account, but sent no relay event,
+        // which a PDS that deletes an account would send.
         for _ in 0..2 {
             catch_up(&host).await;
             assert_eq!(host.check_accounts().await.unwrap(), 1);
@@ -1233,7 +1237,8 @@ async fn an_account_its_host_has_lost_is_kept() {
     }
 }
 
-/// Wait until the host has made its answer, change something, and let it go.
+/// Wait until the PDS has prepared its answer, make a change, then release
+/// the answer.
 async fn at_gate(gate: &Gate, change: impl FnOnce()) {
     gate.reached.notified().await;
     change();
@@ -1241,7 +1246,7 @@ async fn at_gate(gate: &Gate, change: impl FnOnce()) {
 }
 
 #[tokio::test]
-async fn a_writer_that_moves_is_synced_from_the_new_host() {
+async fn a_writer_that_moves_is_synced_from_the_new_pds() {
     for (has_operations, event) in [
         (true, "moves"),
         (false, "moves"),
@@ -1277,7 +1282,7 @@ async fn a_writer_that_moves_is_synced_from_the_new_host() {
             let host = host.clone();
             tokio::spawn(async move { host.sync_due().await })
         };
-        // It has not moved yet when the host is asked again for that reason.
+        // Bob has not moved yet when his PDS is asked again for that reason.
         at_gate(&old, || ()).await;
         at_gate(&old, || match event {
             "is unknown" => drop(world.services().documents.remove(BOB)),
@@ -1327,7 +1332,7 @@ fn host_at(world: &World, pds: &MockPds) {
 }
 
 #[tokio::test]
-async fn what_the_host_a_writer_moved_to_lacks_is_kept() {
+async fn what_the_pds_a_writer_moved_to_lacks_is_kept() {
     for has_operations in [true, false] {
         let world = World::new().await;
         let Served { host, .. } = serve(&world).await;
@@ -1362,7 +1367,7 @@ async fn what_the_host_a_writer_moved_to_lacks_is_kept() {
         assert_eq!((records(&world), told(&world)), (held, String::new()));
         assert_eq!(writer_status(&world, BOB), "active");
 
-        // What that host lacks from now on is deleted.
+        // From now on, whatever that PDS lacks is deleted.
         world.start_over(BOB);
         world.post(BOB, 4, "e", "text");
         host_at(&world, &new_host);
@@ -1375,7 +1380,7 @@ async fn what_the_host_a_writer_moved_to_lacks_is_kept() {
         );
         assert_eq!((records(&world), told(&world)), (held, String::new()));
 
-        // A repo emptied there takes along what that host had.
+        // Emptying the repo there deletes the records that PDS had.
         world.start_over(BOB);
         world.write(BOB, 5, |_, _| ());
         world.pds.state.write().unwrap().repos.remove(BOB);
@@ -1418,7 +1423,7 @@ async fn what_the_host_a_writer_moved_to_lacks_is_kept() {
 }
 
 #[tokio::test]
-async fn a_notice_of_an_emptied_repo_leaves_what_an_earlier_host_had() {
+async fn a_notice_of_an_emptied_repo_leaves_what_an_earlier_pds_had() {
     let world = World::new().await;
     let more = ["--notify-secret", "secret"];
     let (host, url) = world.reachable_host(&[&STREAM[..], &more].concat()).await;
@@ -1461,7 +1466,7 @@ async fn a_notice_of_an_emptied_repo_leaves_what_an_earlier_host_had() {
 }
 
 #[tokio::test]
-async fn what_the_host_a_space_moved_to_does_not_list_is_kept() {
+async fn what_the_pds_a_space_moved_to_does_not_list_is_kept() {
     let world = World::new().await;
     world.post(ALICE, 1, "a", "text");
     world.post(BOB, 2, "b", "text");
@@ -1489,7 +1494,7 @@ async fn what_the_host_a_space_moved_to_does_not_list_is_kept() {
         assert_eq!(writer_status(&world, BOB), "unlisted");
     }
 
-    // Bob writes to it, from the host he always had.
+    // Bob writes to it from the PDS he has always had.
     world.post(BOB, 4, "c", "text");
     let repo = world.write(BOB, 4, |repo, _| repo.clone());
     new_host.add_writer(BOB, repo, &rev(4));
@@ -1498,7 +1503,7 @@ async fn what_the_host_a_space_moved_to_does_not_list_is_kept() {
     assert_eq!(records(&world).0, "a b c n");
     assert_eq!(writer_status(&world, BOB), "active");
 
-    // From now on that host says who is in the space.
+    // From now on that PDS decides who is in the space.
     new_host.state.write().unwrap().writers.retain(|writer| {
         !matches!(writer, rsky_lexicon::com::atproto::space::WriterEntry::RepoWrite { repo, .. } if repo == BOB)
     });
@@ -1517,7 +1522,7 @@ async fn what_the_host_a_space_moved_to_does_not_list_is_kept() {
 }
 
 #[tokio::test]
-async fn a_daemon_without_a_stream_holds_what_the_hosts_have() {
+async fn a_daemon_without_a_stream_holds_what_each_pds_has() {
     let world = World::new().await;
     world.post(BOB, 1, "b", "text");
     let host = world.host(&[]).await;
@@ -1540,7 +1545,7 @@ async fn a_daemon_without_a_stream_holds_what_the_hosts_have() {
     };
     assert_eq!(held(), "c");
 
-    // And of those that the host of its space lists.
+    // The same goes for the writers the space's PDS lists.
     let new_host = MockPds::start(ALICE, ALICE, space(), world.clock.clone()).await;
     world.start_over(ALICE);
     world.post(ALICE, 3, "n", "new");
@@ -1668,7 +1673,7 @@ async fn the_newest_message_is_measured() {
 }
 
 #[tokio::test]
-async fn a_repo_is_kept_while_its_host_cannot_say_why_it_is_gone() {
+async fn a_repo_is_kept_while_its_pds_cannot_say_why_it_is_gone() {
     let world = World::new().await;
     let Served { host, .. } = serve(&world).await;
     lose_repo(&world, &host, true).await;
@@ -1688,14 +1693,15 @@ async fn a_repo_is_kept_while_its_host_cannot_say_why_it_is_gone() {
         assert_eq!((world.count(RECORDS), told(&world)), (1, status.into()));
     }
 
-    // The account active again, its host can tell.
+    // Once the account is active again, its PDS can confirm it.
     answer(&world, BOB, None);
     world.advance(6 * 3600);
     catch_up(&host).await;
     assert_eq!(world.count(RECORDS), 0);
 }
 
-/// A host on a database that keeps the stream, which it may not serve.
+/// A daemon on a database that keeps the stream, whether or not it serves
+/// it.
 async fn open(world: &World, more: &[&str], is_served: bool) -> Arc<Host> {
     let served = serve_with(world, more).await;
     if is_served {
@@ -1908,7 +1914,8 @@ async fn a_refused_repo_has_its_account_checked_at_once() {
         assert_eq!(host.check_accounts().await.unwrap(), 1);
         assert_eq!(told(&world), "takendown");
 
-        // Its repo served again, it is active only once its host says so.
+        // With its repo served again, the account is active only once its
+        // PDS says so.
         world.fault(|faults| faults.writer_errors.clear());
         world.post(BOB, 3, "d", "text");
         world.advance(300);
@@ -1921,7 +1928,7 @@ async fn a_refused_repo_has_its_account_checked_at_once() {
 }
 
 #[tokio::test]
-async fn the_host_checks_accounts_while_it_runs() {
+async fn the_daemon_checks_accounts_while_it_runs() {
     let world = World::new().await;
     world.post(ALICE, 1, "a", "text");
     let before = world.host(&[]).await;
@@ -1963,8 +1970,8 @@ async fn a_relay_is_heard_from_where_it_was_left() {
     catch_up(&host).await;
     let relay = world.relay();
 
-    // Of all that a relay sends, only what is said of an account that is held
-    // has a host asked.
+    // Of everything a relay sends, only an event about an account the daemon
+    // holds causes a PDS to be asked.
     world.tell("did:plc:carol00000000000000000001", false, Some("deleted"));
     delete_account(&world, BOB);
     let mut frames = vec![
@@ -2032,7 +2039,7 @@ async fn every_relay_named_is_heard_at_the_same_time() {
     while host.check_accounts().await.unwrap() > 0 {}
     assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
 
-    // Only the other relay carries what the host of Bob says of him.
+    // Only the other relay carries what Bob's PDS says about him.
     delete_account(&world, BOB);
     world.services().relayed = vec![commit(5)];
     world.services().other_relayed = world.said().iter().map(account_frame).collect();
@@ -2183,7 +2190,7 @@ async fn an_account_event_that_is_not_understood_is_not_lost() {
 }
 
 /// Start asking about the accounts that are to be asked about, and return
-/// once Bob's host has made its answer and not yet given it.
+/// once Bob's PDS has prepared its answer but not yet sent it.
 async fn ask_until_answered(
     world: &World,
     host: &Arc<Host>,
@@ -2209,8 +2216,8 @@ async fn an_answer_awaited_while_more_is_heard_of_the_account_is_not_taken() {
     host.listen(&relay, SILENCE).await.unwrap();
     while host.check_accounts().await.unwrap() > 0 {}
 
-    // Bob's host has no such account when asked, after a relay said that he
-    // is deleted. Before its answer is in, the relay says that he is active.
+    // Bob's PDS has no such account when asked, after a relay said he is
+    // deleted. Before the answer arrives, the relay says he is active.
     delete_account(&world, BOB);
     hear(&world, &host).await;
     let (gate, asking) = ask_until_answered(&world, &host).await;
@@ -2224,7 +2231,7 @@ async fn an_answer_awaited_while_more_is_heard_of_the_account_is_not_taken() {
     assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
     assert_eq!(to_be_asked(&world), (0, 2));
 
-    // The same when his identity changes meanwhile, as the host that was
+    // The same when his identity changes meanwhile, because the PDS that was
     // asked may no longer be his.
     delete_account(&world, BOB);
     hear(&world, &host).await;
@@ -2287,7 +2294,8 @@ async fn a_relay_not_heard_throughout_has_every_account_asked_about() {
     // Twice it was heard with no cursor, and once it was behind the cursor.
     assert!(metrics.contains("daemon_relay_gaps_total 3"), "{metrics}");
 
-    // What was said of an account whose host could not be asked stands then.
+    // The status a relay gave is kept through that when the account's PDS
+    // could not be asked.
     answer(&world, BOB, Some(json!(500)));
     world.tell(BOB, false, Some("deleted"));
     check_accounts(&world, &host).await;
@@ -2335,7 +2343,7 @@ async fn an_account_whose_identity_changed_is_resolved_anew() {
         world.post(BOB, 1, "b", "text");
         catch_up(&host).await;
 
-        // Bob moves. His former host goes on serving what it had.
+        // Bob moves. His former PDS keeps serving what it had.
         let former = world.pds.state.read().unwrap().repos[BOB].clone();
         let new_host = MockPds::start(BOB, ALICE, space(), world.clock.clone()).await;
         world.move_account(BOB, &new_host);

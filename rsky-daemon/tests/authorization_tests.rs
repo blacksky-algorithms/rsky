@@ -1,4 +1,4 @@
-//! What the syncer does when an authority or a writer's host refuses it.
+//! What the syncer does when an authority or a writer's PDS refuses it.
 
 use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -36,7 +36,7 @@ struct World {
 }
 
 impl World {
-    /// An authority whose space Alice, on the same host, has written to once.
+    /// An authority whose space Alice, on the same PDS, has written to once.
     async fn new() -> (World, RepoData) {
         let clock = Arc::new(MockClock::new(Utc::now()));
         let pds = MockPds::start(AUTHORITY, AUTHORITY, space(), clock.clone()).await;
@@ -120,7 +120,7 @@ fn unreachable_endpoint() -> NotifyConfig {
 }
 
 #[tokio::test]
-async fn a_credential_a_writers_host_rejects_is_replaced_once() {
+async fn a_credential_a_writers_pds_rejects_is_replaced_once() {
     let (world, _) = World::new().await;
     let (syncer, store) = world.syncer(None);
     syncer.authorize().await.unwrap();
@@ -148,8 +148,8 @@ async fn a_credential_the_authority_rejects_is_replaced() {
     assert_eq!(store.repo_records(&alice()).len(), 1);
 }
 
-/// The host a writer left answers that it has no such repo. That is not the
-/// writer's word that the repo is empty.
+/// The PDS a writer left answers that it has no such repo. That does not
+/// mean the writer emptied the repo.
 #[tokio::test]
 async fn a_writer_that_moved_is_looked_up_again_not_removed() {
     let (world, mut repo) = World::new().await;
@@ -175,7 +175,7 @@ async fn a_writer_that_moved_is_looked_up_again_not_removed() {
 }
 
 #[tokio::test]
-async fn a_writers_host_that_says_the_space_is_unknown_removes_nothing() {
+async fn a_writers_pds_that_says_the_space_is_unknown_removes_nothing() {
     let (world, _) = World::new().await;
     let (syncer, store) = world.syncer(None);
     syncer.sweep().await.unwrap();

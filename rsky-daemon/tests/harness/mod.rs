@@ -104,7 +104,7 @@ impl MockIdentityResolver {
         }
     }
 
-    /// Moves the DID to another host, which a cached document does not show yet.
+    /// Moves the DID to another PDS, which a cached document does not show yet.
     pub fn move_pds(&self, did: &str, new_pds_url: Url) {
         if let Some(doc) = self.live.write().unwrap().get_mut(did) {
             doc.pds_url = new_pds_url;

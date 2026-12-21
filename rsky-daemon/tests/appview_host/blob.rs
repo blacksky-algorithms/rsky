@@ -26,7 +26,7 @@ fn viewer(key: &str) -> ServiceIdentity {
     ServiceIdentity::new(VIEWER, &key.repeat(32)).unwrap()
 }
 
-/// A host that follows Alice's space, in which she keeps one image.
+/// A daemon that syncs Alice's space, in which she keeps one image.
 async fn serve(more: &[&str]) -> Served {
     serve_with(IMAGE.to_vec(), more).await
 }
@@ -94,7 +94,7 @@ impl Served {
 }
 
 #[tokio::test]
-async fn a_blob_is_passed_on_from_its_writers_host_and_not_kept() {
+async fn a_blob_is_passed_on_from_its_writers_pds_and_not_kept() {
     for more in [
         &["--blob-issuer", VIEWER][..],
         &[&["--blob-issuer", VIEWER][..], &STREAM].concat(),
@@ -195,7 +195,7 @@ async fn a_blob_that_cannot_be_had_is_not_made_up() {
 }
 
 #[tokio::test]
-async fn a_slow_host_holds_two_turns_and_no_more() {
+async fn a_slow_pds_holds_two_turns_and_no_more() {
     let served = Arc::new(serve(&["--blob-issuer", VIEWER]).await);
     let gate = Arc::new(Gate::default());
     let held = (format!("blob of {ALICE}"), gate.clone());
