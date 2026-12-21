@@ -1,5 +1,5 @@
-//! What a subscriber asks for. A request that is not understood is refused,
-//! never answered with more than was asked for.
+//! Parses a subscriber's query. A query that is not understood is refused, so
+//! a subscriber never gets more than it asked for.
 
 use super::log::{Kind, Message};
 use crate::types::{Did, Nsid};
@@ -22,7 +22,7 @@ fn invalid(message: impl Into<String>) -> Refused {
     }
 }
 
-/// Which messages a subscriber wants. An empty set leaves out nothing.
+/// The messages a subscriber wants. An empty set matches everything.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Filter {
     kinds: Vec<String>,
@@ -136,7 +136,8 @@ impl Filter {
         if !self.kinds.is_empty() && !self.kinds.iter().any(|wanted| wanted == kind) {
             return false;
         }
-        // The end of a whole space matters to a reader of any author.
+        // A message with no author, such as a deleted space, passes any
+        // author filter.
         if let (false, Some(did)) = (self.dids.is_empty(), &message.did) {
             if !self.dids.contains(did) {
                 return false;

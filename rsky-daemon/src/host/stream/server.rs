@@ -33,13 +33,13 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const GOODBYE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_INBOUND_BYTES: usize = 4096;
 
-/// Whether an address can be reached from a private network only.
+/// Whether an address is reachable only from a private network.
 #[must_use]
 pub fn is_private(ip: IpAddr) -> bool {
     !ip.is_unspecified() && !NetworkPolicy::PUBLIC.permits(ip)
 }
 
-/// Wait until every subscriber has been told goodbye, but not for long.
+/// Wait until every subscription has closed, for at most `patience`.
 async fn farewell(closed: &mut mpsc::Receiver<()>, patience: Duration) {
     let all_told = tokio::time::timeout(patience, closed.recv()).await;
     if all_told.is_err() {
@@ -47,7 +47,7 @@ async fn farewell(closed: &mut mpsc::Receiver<()>, patience: Duration) {
     }
 }
 
-/// What a subscriber is reached through.
+/// The connection to a subscriber.
 trait Socket {
     async fn recv(&mut self) -> Option<Result<Message, axum::Error>>;
     async fn send(&mut self, message: Message) -> Result<(), axum::Error>;
@@ -67,7 +67,7 @@ impl Socket for WebSocket {
 struct Serving {
     host: Arc<Host>,
     stop: CancellationToken,
-    /// Held by each subscriber until it has been told goodbye.
+    /// Each subscription holds a clone until it has closed.
     _open: mpsc::Sender<()>,
 }
 
@@ -154,8 +154,9 @@ struct Feed<'a, S> {
 }
 
 impl<S: Socket> Feed<'_, S> {
-    /// Send from `next` on, whether stored long ago or just now, until either
-    /// side ends it. Returns what ended it.
+    /// Send messages from `next` on, first the stored ones and then new ones
+    /// as they are written, until either side ends the subscription. Returns
+    /// the reason it ended.
     async fn run(&mut self, info: Option<String>) -> &'static str {
         let host = &self.serving.host;
         if let Some(info) = info {
@@ -164,7 +165,8 @@ impl<S: Socket> Feed<'_, S> {
             }
         }
         loop {
-            // Asked for before reading, so no write after the page is missed.
+            // Registered before the read, so a write that lands after the
+            // page is read still wakes this loop.
             let written = host.written.notified();
             let from = self.next;
             let page = match host.db.read(move |tx| log::read(tx, from, PAGE)).await {
@@ -248,8 +250,8 @@ impl<S: Socket> Feed<'_, S> {
 
 const MAX_SOURCES: i64 = 1000;
 
-/// What is synced, and which database it is synced to: numbers mean nothing in
-/// another.
+/// Report what is synced and the id of the database it is synced to. A
+/// cursor is only valid for the database it came from.
 async fn status(
     State(serving): State<Serving>,
     RawQuery(raw): RawQuery,
@@ -284,8 +286,8 @@ async fn status(
     }
 }
 
-/// The relays as the one feed of accounts that the status has: connected if
-/// any of them is, and at the place of the first that is.
+/// The status has one `account` entry, so it summarizes every relay:
+/// connected if any relay is, with the cursor of the first connected one.
 fn account(tx: &rusqlite::Transaction<'_>, relays: &[(Url, bool)]) -> Result<Value, DaemonError> {
     let heard = relays.iter().find(|(_, is_connected)| *is_connected);
     let of = heard.or(relays.first()).map(|(relay, _)| cursor_key(relay));
@@ -360,12 +362,12 @@ mod tests {
     use clap::Parser;
     use std::future::Future;
 
-    /// A subscriber of whom nothing is heard, and who takes so many messages
-    /// and no more.
+    /// A subscriber that sends nothing and accepts `takes` messages, then
+    /// refuses the next.
     struct Silent {
         takes: usize,
         took: Vec<Message>,
-        /// Asked to stop as soon as the first message is taken.
+        /// Cancelled as soon as the first message is taken.
         stop: Option<CancellationToken>,
     }
 
@@ -384,8 +386,8 @@ mod tests {
         }
     }
 
-    /// What a subscription to two messages ends with, and which message it
-    /// would go on from.
+    /// Run a subscription over a stream of two messages. Returns why it
+    /// ended, the sequence number it would resume from, and what was taken.
     async fn fed(
         takes: usize,
         info: Option<&str>,
@@ -439,7 +441,8 @@ mod tests {
         let (ended, _, took) = fed(1, None, false).await;
         assert_eq!((ended, took.len()), ("could not write", 1));
 
-        // All is taken, but not the ping that follows when no more is written.
+        // Every message is taken. The ping sent once nothing more is written
+        // is not.
         let (ended, _, took) = fed(2, None, false).await;
         assert_eq!((ended, took.len()), ("could not write", 2));
         let (ended, _, took) = fed(3, None, false).await;

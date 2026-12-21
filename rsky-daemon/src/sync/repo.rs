@@ -129,14 +129,15 @@ struct WriterRetry {
     refreshed: bool,
     reauthorized: bool,
     moved: bool,
-    /// The host the repo was last read from, if that is known.
+    /// The PDS the repo was last read from, if known.
     read_from: Option<url::Url>,
 }
 
 impl<S: SpaceStore> SpaceSyncer<S> {
-    /// Whether a failed call to a writer's host is worth repeating. A rejected
-    /// credential is replaced. A host that has no such repo, or whose MAC does
-    /// not verify, may be one the writer has left, so the DID is resolved anew.
+    /// Whether a failed call to a writer's PDS should be retried. A rejected
+    /// credential is replaced. A PDS that has no such repo, or whose MAC does
+    /// not verify, may be one the writer has left, so the DID is resolved
+    /// again.
     async fn retry_writer(
         &self,
         retry: &mut WriterRetry,
@@ -159,11 +160,13 @@ impl<S: SpaceStore> SpaceSyncer<S> {
         moved && !std::mem::replace(&mut retry.refreshed, true)
     }
 
-    /// What an error means for the writer's records, or none if the writer has
-    /// moved and the new host is to be asked. A host answers the same for a
-    /// repo that was emptied, for an account it no longer has, and when it has
-    /// lost everything. Only the first is the writer's wish, and only a host
-    /// that has the account can tell.
+    /// What an error means for the writer's records. Returns `None` when the
+    /// writer has moved and the new PDS should be asked instead.
+    ///
+    /// A PDS gives the same answer for a repo that was emptied, for an account
+    /// it no longer has, and when it has lost its data. Only the first is the
+    /// writer's choice, and only a PDS that still has the account can confirm
+    /// it.
     async fn why_gone(
         &self,
         retry: &mut WriterRetry,
@@ -176,7 +179,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
         }
         let (space, did) = (self.config.space.space_ref(), repo.as_str());
         let unsure = |error: DaemonError| {
-            tracing::warn!(space, did, pds = %asked, %error, "keeping the records of a repo that its host no longer has");
+            tracing::warn!(space, did, pds = %asked, %error, "keeping the records of a repo that its PDS no longer has");
             DaemonError::Identity(format!(
                 "cannot tell whether {did} emptied its repo: {error}"
             ))
@@ -194,21 +197,23 @@ impl<S: SpaceStore> SpaceSyncer<S> {
         }
         match status_at_pds(&self.resources.safe_http, &current, repo).await {
             Ok(answer) if answer.active => {
-                // A repo that was not carried over is not one that was emptied.
+                // The account moved and the new PDS has no repo for it. That
+                // is not the writer emptying the repo.
                 if retry
                     .read_from
                     .as_ref()
                     .is_some_and(|host| *host != current)
                 {
-                    tracing::warn!(space, did, pds = %current, "keeping the records of a repo that the host its account moved to does not have");
+                    tracing::warn!(space, did, pds = %current, "keeping the records of a repo that the PDS its account moved to does not have");
                     return Some(DaemonError::RepoMissing);
                 }
                 tracing::info!(space, did, "a writer has emptied its repo");
                 Some(err)
             }
-            // The state of the account decides, which is checked by itself.
+            // The account's status decides this. A separate account check
+            // reads it.
             Ok(_) | Err(DaemonError::RepoNotFound) => {
-                tracing::warn!(space, did, pds = %current, "keeping the records of a repo whose account is not active at its host");
+                tracing::warn!(space, did, pds = %current, "keeping the records of a repo whose account is not active at its PDS");
                 Some(DaemonError::RepoDeactivated)
             }
             Err(error) => Some(unsure(error)),

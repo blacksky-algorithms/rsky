@@ -87,7 +87,7 @@ pub enum DaemonError {
     #[error("repo deactivated")]
     RepoDeactivated,
 
-    #[error("no repo at the host its account moved to")]
+    #[error("no repo at the PDS its account moved to")]
     RepoMissing,
 
     #[error("repo suspended")]

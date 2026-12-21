@@ -3,12 +3,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use url::Url;
 
-/// What says which spaces to sync.
+/// Where the list of spaces to sync comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SourceKind {
     /// The services behind community feeds.
     Community,
-    /// An appview, for the spaces of the people who use it.
+    /// An appview, which lists the spaces of its users.
     Appview,
 }
 
@@ -52,7 +52,7 @@ pub struct HostConfig {
     #[arg(long, env = "DAEMON_SPACE_URI")]
     pub space: Option<String>,
 
-    /// What says which spaces to sync.
+    /// Where the list of spaces to sync comes from.
     #[arg(long, env = "DAEMON_SPACE_SOURCE", value_enum, default_value_t = SourceKind::Community)]
     pub space_source: SourceKind,
 
@@ -85,8 +85,8 @@ pub struct HostConfig {
     )]
     pub space_type: String,
 
-    /// Service that gives what a space's authority asks for to let this syncer
-    /// read it.
+    /// URL of the service that supplies the credentials a space's PDS
+    /// requires before this syncer may read the space.
     #[arg(long, env = "DAEMON_AUTH_URL")]
     pub auth_url: Option<String>,
 
@@ -98,8 +98,8 @@ pub struct HostConfig {
     )]
     pub auth_key: String,
 
-    /// Which of that service's applications this syncer belongs to, if it
-    /// serves more than one.
+    /// The application this syncer belongs to at that service, if the
+    /// service serves more than one.
     #[arg(long, env = "DAEMON_AUTH_PROFILE")]
     pub auth_profile: Option<String>,
 
@@ -119,11 +119,12 @@ pub struct HostConfig {
     #[arg(long, env = "DAEMON_REFRESH_ISSUER_DID")]
     pub refresh_issuer: Option<String>,
 
-    /// The only service that may ask for a blob of a space.
+    /// DID of the only service that may request a space's blobs.
     #[arg(long, env = "DAEMON_BLOB_ISSUER_DID")]
     pub blob_issuer: Option<String>,
 
-    /// How many blobs are passed on at once. More are told to try again.
+    /// How many blob requests are served at once. Requests beyond that are
+    /// told to retry.
     #[arg(long, env = "DAEMON_BLOBS_AT_ONCE", default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..))]
     pub blobs_at_once: u16,
 
@@ -138,14 +139,13 @@ pub struct HostConfig {
     #[arg(long, env = "DAEMON_COLD_SWEEP_HOURS", default_value_t = 6, value_parser = clap::value_parser!(i64).range(1..))]
     pub cold_sweep_hours: i64,
 
-    /// Address to serve the stream of what is held on, which must be one of a
-    /// private network. The stream is kept from the first time this is set,
-    /// also while it is not.
+    /// Address to serve the stream on. It must be on a private network. Once
+    /// this has been set, the database keeps the stream from then on, even
+    /// while this is unset.
     #[arg(long, env = "DAEMON_STREAM_BIND")]
     pub stream_bind: Option<SocketAddr>,
 
-    /// Port on which only `/metrics` and `/_health` are served, on every
-    /// interface.
+    /// Port that serves only `/metrics` and `/_health`, on every interface.
     #[arg(long, env = "DAEMON_METRICS_PORT")]
     pub metrics_port: Option<u16>,
 
@@ -153,13 +153,13 @@ pub struct HostConfig {
     #[arg(long, env = "DAEMON_STREAM_SUBSCRIBER_DIDS", value_delimiter = ',')]
     pub stream_subscribers: Vec<String>,
 
-    /// The relays on which the hosts of accounts say when one is deactivated,
-    /// taken down or deleted, for the stream. All are heard at the same time.
+    /// The relays to read account and identity events from, for the stream.
+    /// All are read at the same time.
     #[arg(long = "relay-url", env = "DAEMON_RELAY_URLS", value_delimiter = ',')]
     pub relay_urls: Vec<Url>,
 
     /// How long a space may be missing from the list before its copy is
-    /// deleted. An appview source keeps it.
+    /// deleted. With an appview source the copy is kept regardless.
     #[arg(long, env = "DAEMON_ABSENT_GRACE_SECS", default_value_t = 259_200)]
     pub absent_grace_secs: i64,
 

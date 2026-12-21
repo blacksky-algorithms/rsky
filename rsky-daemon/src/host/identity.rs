@@ -102,7 +102,7 @@ fn claims(token: &str) -> Option<Claims> {
     serde_json::from_slice(&claims).ok()
 }
 
-/// Who `token` says has made it, which its signature is yet to prove.
+/// The issuer `token` claims. The signature has not been verified yet.
 #[must_use]
 pub fn claimed_issuer(token: &str) -> Option<String> {
     claims(token).map(|claims| claims.iss)

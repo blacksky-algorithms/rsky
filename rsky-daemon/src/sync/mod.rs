@@ -320,7 +320,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
         self.fetch_blob_from(&id.pds_url, repo, cid).await
     }
 
-    /// As [`Self::fetch_blob`], from a host the caller has resolved.
+    /// As [`Self::fetch_blob`], from a PDS the caller has already resolved.
     pub async fn fetch_blob_from(
         &self,
         host: &Url,

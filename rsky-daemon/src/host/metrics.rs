@@ -4,7 +4,7 @@ use crate::metrics::SyncMetrics;
 use prometheus::{Encoder, IntCounter, IntCounterVec, IntGaugeVec, Opts, Registry, TextEncoder};
 use url::Url;
 
-/// A relay as its measures name it.
+/// The label value for a relay in metrics.
 fn name_of(relay: &Url) -> String {
     format!(
         "{}{}",

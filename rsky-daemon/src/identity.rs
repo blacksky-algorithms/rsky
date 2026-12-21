@@ -80,8 +80,9 @@ impl RskyIdentityResolver {
             .ok_or_else(|| DaemonError::Identity(format!("{} has no #atproto key", did.as_str())))
     }
 
-    /// The PDS of `did` as of now, whatever was resolved before. None if
-    /// its directory has no such DID, or its document names no PDS.
+    /// The current PDS of `did`, resolved again and not read from the cache.
+    /// `None` if the DID directory has no such DID or the DID document names
+    /// no PDS.
     pub async fn current_pds(&self, did: &Did) -> Result<Option<Url>, DaemonError> {
         let found = self
             .inner
@@ -106,7 +107,8 @@ impl RskyIdentityResolver {
             .map_err(|e| DaemonError::Identity(format!("invalid #atproto_pds url: {e}")))
     }
 
-    /// Have `did` resolved anew the next time, as its document has changed.
+    /// Drop the cached DID document of `did`, so the next lookup resolves it
+    /// again.
     pub async fn forget(&self, did: &str) -> Result<(), DaemonError> {
         let cleared = self.documents.clear_entry(did.to_string()).await;
         cleared.map_err(|error| DaemonError::Identity(error.to_string()))

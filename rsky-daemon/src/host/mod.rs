@@ -51,7 +51,7 @@ const LEASE_SECS: i64 = 900;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_WAIT: Duration = Duration::from_secs(1);
 const ACCOUNTS_WAIT: Duration = Duration::from_secs(60);
-/// One slow host then cannot hold all the room there is.
+/// Blob fetches allowed per PDS at once, so one slow PDS cannot use them all.
 const BLOBS_PER_HOST: usize = 2;
 
 const STATIC: i64 = 1;
@@ -71,25 +71,26 @@ pub struct Host {
     resolver: Arc<RskyIdentityResolver>,
     metrics: Arc<HostMetrics>,
     destinations: Vec<Arc<Destination>>,
-    /// Whether the database keeps the stream, served or not.
+    /// Whether the database keeps the stream, whether or not it is served.
     keeps_stream: bool,
     /// The syncers of the spaces in use, with their credentials.
     live: Mutex<HashMap<i64, Arc<Syncer>>>,
-    /// Room for the blobs being passed on, each kept until it is sent.
+    /// Limits how many blobs are in memory at once. A permit is held until
+    /// its blob is sent.
     blob_room: Arc<Semaphore>,
-    /// How many blobs each host is being asked for.
+    /// Blob fetches in progress, per PDS.
     blob_turns: Mutex<HashMap<String, usize>>,
     running: Mutex<HashSet<i64>>,
     /// Whether the spaces were listed since the start.
     listed: AtomicBool,
     due: Notify,
-    /// A relay told of an account that is held.
+    /// Notified when a relay event names an account the daemon holds.
     doubted: Notify,
     rediscover: Arc<Notify>,
     written: Arc<Notify>,
 }
 
-/// What became of a request for a blob.
+/// The outcome of a blob request.
 pub(crate) enum Blob {
     Found(Bytes),
     Missing,
@@ -118,7 +119,7 @@ impl Drop for Running<'_> {
     }
 }
 
-/// One of the few blobs a host is asked for at once.
+/// One blob fetch in progress at a PDS, counted until it is dropped.
 struct Turn<'a>(&'a Mutex<HashMap<String, usize>>, String);
 
 impl<'a> Turn<'a> {
@@ -144,7 +145,7 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// A blob and the room it takes, which is given back once it is sent.
+/// A blob with its permit, which is released once the blob is sent.
 struct Kept {
     blob: Bytes,
     _room: OwnedSemaphorePermit,
@@ -179,7 +180,8 @@ impl Host {
         ));
         let resources = SyncerResources {
             recovery_limiter: Arc::new(Semaphore::new(2)),
-            // No more are let in than there is room for, so none waits here.
+            // Sized like `blob_room`, so a fetch that was let in never waits
+            // here.
             blob_transfer_limiter: Arc::new(Semaphore::new(config.blobs_at_once.into())),
             safe_http: SafeClient::new(policy, HTTP_TIMEOUT)?,
             resolver: resolver.clone(),
@@ -420,8 +422,8 @@ impl Host {
         }
     }
 
-    /// List the spaces, take up the new ones and let go of those withdrawn,
-    /// if the source is one that ends spaces.
+    /// List the spaces from the source and start syncing the new ones. If the
+    /// source can end spaces, also stop syncing those it withdrew.
     /// A listing that fails changes nothing.
     pub async fn discover(&self) -> Result<(), DaemonError> {
         let listing = self.source.list().await;
@@ -601,7 +603,8 @@ impl Host {
     async fn sync(&self, job: Job) {
         let _running = Running(&self.running, job.id);
         if job.wake == Wake::Deleted && self.keeps_stream {
-            // It may have been made anew since, so all its writers are listed.
+            // The space may have been recreated since. Dropping its syncer
+            // makes the next sync list all its writers again.
             lock(&self.live).remove(&job.id);
         }
         let syncer = self.syncer(job.id, &job.space, job.generation, job.life);
@@ -611,8 +614,8 @@ impl Host {
         }
     }
 
-    /// A blob of a writer in a space in use, from the host that keeps it.
-    /// Nothing of it is stored here.
+    /// Fetch a writer's blob in a synced space from the writer's PDS. The
+    /// daemon stores none of it.
     pub(crate) async fn blob(
         &self,
         space: &SpaceId,
@@ -637,7 +640,7 @@ impl Host {
         }
     }
 
-    /// The id, generation and life of a space that is being synced.
+    /// The id, generation and life of a space, if it is being synced.
     async fn in_use(&self, space: &SpaceId) -> Result<Option<(i64, i64, i64)>, DaemonError> {
         let (space, time) = (space.space_ref(), self.clock.now());
         self.db
@@ -738,7 +741,8 @@ impl Host {
                 tracing::info!(space, ?report, "swept");
                 (Some(next.max(now + 1)), None)
             }
-            // Bound or opened anew meanwhile, and due already.
+            // The space was bound again or reopened meanwhile, and its next
+            // sync is already due.
             Err(DaemonError::LeaseLost(_)) => return Ok(()),
             Err(error) => {
                 self.resources.metrics.record_error(error.disposition());

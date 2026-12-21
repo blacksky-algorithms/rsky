@@ -1,8 +1,9 @@
-//! Whether the accounts whose records or spaces are held still exist. An
-//! account's host says on a relay when that changes, as it does for public
-//! repos, and is then asked itself: a relay also passes on what a former host
-//! says. It is asked as well after it refuses to serve a repo, which is about
-//! one space only, and after a relay could not be heard from where it was left.
+//! Checks whether the accounts whose records or spaces the daemon holds still
+//! exist. An account's PDS announces a status change on a relay, as it does
+//! for public repos. The daemon then asks that PDS directly, because a relay
+//! also passes on events from a PDS the account has left. The daemon also
+//! asks the PDS after it refuses to serve a repo for a space, and after the
+//! daemon loses its position on a relay.
 
 use crate::client::account::status_at_pds;
 use crate::error::DaemonError;
@@ -21,11 +22,11 @@ use tokio::task::JoinSet;
 const AT_ONCE: usize = 16;
 
 impl Host {
-    /// Ask about the accounts there is reason to ask about, some at a time.
-    /// Returns how many.
+    /// Ask the PDS of each account that is due for a check, one batch per
+    /// call. Returns how many accounts were due.
     pub async fn check_accounts(self: &Arc<Self>) -> Result<usize, DaemonError> {
         let now = self.now();
-        // When it is asked about again, unless this check succeeds.
+        // The next check, unless this one succeeds.
         let pending = now + HOUR_SECS;
         let due: Vec<(String, Option<String>)> = self
             .db
@@ -83,8 +84,8 @@ impl Host {
         Ok(())
     }
 
-    /// Note the state of an account, if any was learnt. Returns whether the
-    /// account has come back.
+    /// Store the account's status, if the check learnt one. Returns whether
+    /// the account became active again or was undeleted.
     async fn note_account(
         &self,
         did: &str,
@@ -98,8 +99,8 @@ impl Host {
                 let Some(log) = Log::of(tx, now)? else {
                     return Ok(false);
                 };
-                // An answer awaited while there came reason to ask again says
-                // nothing of the account as it now is.
+                // A newer event arrived while this answer was awaited, so the
+                // answer may be stale. The account is checked again.
                 let is_asked_anew = tx
                     .query_row(
                         "SELECT ask_at IS NOT ?2 FROM accounts WHERE did = ?1",
@@ -143,8 +144,8 @@ impl Host {
             .await
     }
 
-    /// Sync the spaces of an account that has come back. What was refused of
-    /// it meanwhile is found by listing all their writers.
+    /// Sync the spaces of an account that is back. A full writer listing
+    /// finds the repos its PDS refused to serve while it was away.
     async fn welcome_back(&self, did: &str) -> Result<(), DaemonError> {
         let (did, now) = (did.to_string(), self.now());
         let spaces: Vec<i64> = self
@@ -173,12 +174,15 @@ impl Host {
         Ok(())
     }
 
-    /// What the account's present host says of it. Where it has no such
-    /// account, its directory no such DID, or its document names no host,
-    /// what a relay said stands, and nothing changes if no relay said
-    /// anything: the host may have lost it.
-    /// Where it cannot be asked, what a relay said stands unless that is that
-    /// the account is deleted, which no failure may bring about.
+    /// The account's status according to its current PDS.
+    ///
+    /// The account counts as not found when the PDS has no such account, the
+    /// DID directory has no such DID, or the DID document names no PDS. The
+    /// status a relay gave is then used. Without one nothing changes, because
+    /// the PDS may have lost the account.
+    ///
+    /// When the PDS cannot be asked, the status a relay gave is used unless it
+    /// is "deleted". A failure never deletes an account.
     async fn account_state(
         &self,
         did: &Did,
@@ -207,7 +211,7 @@ impl Host {
     }
 }
 
-/// The state of an account as its host or a relay gives it.
+/// The status of an account as its PDS or a relay gives it.
 pub(crate) fn state_of(is_active: bool, reason: &impl Serialize) -> String {
     if is_active {
         return ACTIVE.into();

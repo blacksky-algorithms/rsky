@@ -161,8 +161,8 @@ impl<S: SpaceStore> SpaceSyncer<S> {
         }
 
         // On a full resweep, drop any locally stored repo missing from the live
-        // writer set, unless it is the first one from a host the space moved to:
-        // a space that was not carried over lists nobody.
+        // writer set. The exception is the first listing from a PDS the space
+        // moved to: a space that was not carried over lists no writers.
         if full_resweep {
             let is_moved = self.config.confirms_empty
                 && (meta.listed_pds.as_ref()).is_some_and(|from| *from != authority_id.pds_url);
@@ -176,7 +176,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
                 }
                 if is_moved {
                     let (space, did) = (self.config.space.space_ref(), local_repo.as_str());
-                    tracing::warn!(space, did, pds = %authority_id.pds_url, "keeping the records of a writer that the host the space moved to does not list");
+                    tracing::warn!(space, did, pds = %authority_id.pds_url, "keeping the records of a writer that the PDS the space moved to does not list");
                     let unlisted = WriterStatus::Unlisted;
                     self.store.set_writer_status(&local_repo, unlisted).await?;
                     report.writers_unavailable += 1;
@@ -494,7 +494,7 @@ mod tests {
         let listed_from = store3.space_meta().await.unwrap().listed_pds;
         assert_eq!(listed_from, Some(url.clone()));
 
-        // Only a full listing says which host all writers were listed from.
+        // Only a full listing records which PDS all writers were listed from.
         let partly = Arc::new(InMemoryStore::new(space.clone()));
         let before = Url::parse("https://before.example").unwrap();
         let mut meta = partly.space_meta().await.unwrap();

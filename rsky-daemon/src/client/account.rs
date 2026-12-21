@@ -1,4 +1,4 @@
-//! `com.atproto.sync.getRepoStatus`: what a host says of an account.
+//! `com.atproto.sync.getRepoStatus`: an account's status according to a PDS.
 
 use crate::client::{parse_xrpc_error, send_bounded, xrpc_url, MAX_JSON_RESPONSE_BYTES};
 use crate::error::DaemonError;

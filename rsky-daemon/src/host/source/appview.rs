@@ -1,5 +1,5 @@
-//! Spaces of the people who use an appview. It lists them in pages, and
-//! another service proves which application this is.
+//! The spaces of an appview's users. The appview lists them in pages, and
+//! another service proves which application this syncer belongs to.
 
 use super::{base, json_of, Binding, SpaceSource, Stage, Tools, ACTIVE};
 use crate::auth::{SyncAssertions, SyncAuthProvider};
@@ -17,7 +17,7 @@ use std::sync::Arc;
 pub const LIST_SPACES: &str = "community.blacksky.audience.listSpaces";
 const PAGE_LIMIT: &str = "1000";
 
-/// The URL of a service and what goes with it, both of which must be set.
+/// A service's base URL and the value configured with it. Both must be set.
 fn service(needed: &str, url: Option<&str>, with: &str) -> Result<(String, String), DaemonError> {
     match url {
         Some(url) if !with.is_empty() => Ok((base(url), with.to_string())),
@@ -133,7 +133,7 @@ impl SpaceSource for Appview {
     }
 }
 
-/// Asks for proof of which application this is.
+/// Asks a service for proof of which application this syncer belongs to.
 struct Vouched {
     tools: Arc<Tools>,
     url: String,
@@ -187,7 +187,7 @@ mod tests {
         let key = hex::encode([7u8; 32]);
         let mut arguments = vec!["rsky-daemon", "--service-did", "did:web:daemon.test"];
         arguments.extend(["--signing-key", &key, "--space-source", "appview"]);
-        // Nothing answers at either address.
+        // Nothing listens at either address.
         arguments.extend([
             "--spaces-url",
             "http://127.0.0.1:1",

@@ -6,9 +6,9 @@ use rsky_space::star::canonical_cbor_to_json;
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
-/// The version of a database that keeps the stream. A daemon that does not
-/// know the stream would change records without a message, so it may not open
-/// one.
+/// The schema version of a database that keeps the stream. An older daemon
+/// would change records without writing stream messages, so it must refuse to
+/// open such a database.
 pub const STREAM_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
@@ -42,25 +42,27 @@ CREATE INDEX repo_heads_repo ON repo_heads (repo);
 ALTER TABLE spaces ADD COLUMN life INTEGER NOT NULL DEFAULT 0;
 ";
 
-/// Cursors from here on are times in microseconds.
+/// A cursor at or above this value is a time in microseconds. A lower one is
+/// a sequence number.
 pub const FIRST_TIME_CURSOR: i64 = 1_000_000_000_000_000;
-/// The revision given where none is known. No record has an earlier one.
+/// The revision sent when a repo's revision is unknown. No record has an
+/// earlier one.
 const EARLIEST_REV: &str = "2222222222222";
 const PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 pub const ACTIVE: &str = "active";
 pub const DELETED: &str = "deleted";
-/// Not active, for a reason its host does not give.
+/// Not active, for a reason its PDS does not give.
 pub const INACTIVE: &str = "inactive";
 
-/// Why the records of a space are gone.
+/// Why a space's records were removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
     /// The authority has deleted the space.
     Authority,
     /// The authority no longer lists the author.
     Inventory,
-    /// The space is no longer one to sync.
+    /// The daemon's source no longer lists the space for syncing.
     Catalogue,
 }
 
@@ -74,14 +76,16 @@ impl Cause {
     }
 }
 
-/// Writes messages in the transaction that makes the changes they tell of.
+/// Writes stream messages in the same transaction as the changes they
+/// describe.
 #[derive(Clone, Copy)]
 pub struct Log<'a> {
     tx: &'a Transaction<'a>,
     now: DateTime<Utc>,
 }
 
-/// What a message is of: an author, a space, or both, and perhaps a record.
+/// The subject of a message: an author, a space, or both, and optionally one
+/// record.
 #[derive(Default)]
 struct Subject<'a> {
     repo: Option<&'a str>,
@@ -90,7 +94,7 @@ struct Subject<'a> {
 }
 
 impl<'a> Log<'a> {
-    /// The stream of a database, if it keeps one.
+    /// The stream log of a database, or `None` if it does not keep a stream.
     pub fn of(tx: &'a Transaction<'a>, now: DateTime<Utc>) -> Result<Option<Self>, DaemonError> {
         let version: i64 = tx
             .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -98,21 +102,22 @@ impl<'a> Log<'a> {
         Ok((version >= STREAM_VERSION).then_some(Self { tx, now }))
     }
 
-    /// Have the database keep the stream from now on, and fill it with all
-    /// that is held. Returns the number of records it then tells of.
+    /// Make the database keep the stream from now on, and write a message for
+    /// every record already stored. Returns how many messages were written.
     pub fn create(tx: &'a Transaction<'a>, now: DateTime<Utc>) -> Result<usize, DaemonError> {
         if Self::of(tx, now)?.is_some() {
             return Ok(0);
         }
         tx.execute_batch(SCHEMA).map_err(db_err)?;
-        // A client that takes 0 for the live end can then ask for all from 1.
+        // Messages start at 2, so a client that treats cursor 0 as the live
+        // end can read everything by asking from 1.
         tx.execute_batch(
             "INSERT INTO sqlite_sequence (name, seq) VALUES ('messages', 1);
              INSERT INTO meta (key, value) VALUES ('archive', random()), ('stream_at', 0);",
         )
         .map_err(db_err)?;
         let at = Self { tx, now }.time()?;
-        // Records that are only named have no value to send yet.
+        // A record stored with an empty CID has no value to send yet.
         let filled = tx
             .execute(
                 "INSERT INTO messages (at, kind, repo, space_id, collection, rkey, rev)
@@ -133,8 +138,9 @@ impl<'a> Log<'a> {
         Ok(filled)
     }
 
-    /// The time of the next message. It never goes back, whatever the clock
-    /// does and whichever messages are left, as it may be a reader's cursor.
+    /// The timestamp for the next message. It never decreases, even if the
+    /// clock goes back or messages are deleted, because a reader may use it as
+    /// a cursor.
     fn time(&self) -> Result<i64, DaemonError> {
         self.tx
             .query_row(
@@ -195,8 +201,8 @@ impl<'a> Log<'a> {
         self.append(operation, &of, Some(rev), None)
     }
 
-    /// Nothing of `repo` is held in a space any more. Says nothing if no
-    /// record of it was told of since it last was so.
+    /// Write the message that no records of `repo` remain in a space. Writes
+    /// nothing if the stream holds no record message for that repo and space.
     pub fn repo_removed(
         &self,
         space_id: i64,
@@ -230,8 +236,8 @@ impl<'a> Log<'a> {
         self.append("repoRemoved", &of, last_rev, Some(cause.name()))
     }
 
-    /// How often a space has ended. What was fetched in an earlier life of it
-    /// may not be stored.
+    /// The number of times a space has ended. Records fetched before the
+    /// space last ended must not be stored.
     pub fn life(&self, space_id: i64) -> Result<i64, DaemonError> {
         self.tx
             .query_row("SELECT life FROM spaces WHERE id = ?1", [space_id], |row| {
@@ -240,7 +246,8 @@ impl<'a> Log<'a> {
             .map_err(db_err)
     }
 
-    /// Nothing of a space is held any more.
+    /// Write the message that nothing of a space is stored any more, and
+    /// count the space as ended once more.
     pub fn space_gone(&self, space_id: i64, cause: Cause) -> Result<(), DaemonError> {
         self.tx
             .execute(
@@ -287,7 +294,8 @@ impl<'a> Log<'a> {
         self.append("spaceDeleted", &of, None, Some(cause.name()))
     }
 
-    /// Note an author, of whose account a relay may tell.
+    /// Add an author to the accounts table, so relay events about the account
+    /// are acted on.
     pub fn author(&self, did: &str) -> Result<(), DaemonError> {
         self.tx
             .execute(
@@ -298,7 +306,7 @@ impl<'a> Log<'a> {
         Ok(())
     }
 
-    /// Have the host of an author's account asked about it.
+    /// Mark an author's account for a check with its PDS.
     pub fn doubt(&self, did: &str) -> Result<(), DaemonError> {
         self.tx
             .execute(
@@ -310,7 +318,8 @@ impl<'a> Log<'a> {
         Ok(())
     }
 
-    /// The state of an account and how often it has ceased to be active.
+    /// An account's status and its epoch, the number of times it has stopped
+    /// being active. An unknown account is active at epoch 0.
     pub fn standing(&self, did: &str) -> Result<(String, i64), DaemonError> {
         let known = self
             .tx
@@ -324,10 +333,12 @@ impl<'a> Log<'a> {
         Ok(known.unwrap_or_else(|| (ACTIVE.into(), 0)))
     }
 
-    /// Note the state of an account, and tell of it if it changed. Once it is
-    /// deleted, the one message covers all that was told of the author. That
-    /// message stays when the account comes back: a reader may still hold what
-    /// it covers.
+    /// Store an account's status and write a message if it changed. Returns
+    /// whether it changed.
+    ///
+    /// When the account is deleted, one message replaces every message about
+    /// the author. That message stays if the account comes back, because a
+    /// reader may still hold the records it covers.
     pub fn account(&self, did: &str, status: &str) -> Result<bool, DaemonError> {
         self.author(did)?;
         let changed = self
@@ -398,11 +409,12 @@ pub fn info_frame(name: &str, message: &str) -> String {
     }))
 }
 
-/// The messages from a number on, as of one moment.
+/// One page of messages starting at a sequence number, read in one
+/// transaction.
 #[derive(Debug, Default)]
 pub struct Page {
     pub messages: Vec<Message>,
-    /// The number to read from next.
+    /// The sequence number to read from next.
     pub next: i64,
     pub is_last: bool,
 }
@@ -506,7 +518,7 @@ fn message(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, usize, Option<Mess
     Ok((seq, size, Some(message)))
 }
 
-/// The number the next message will have.
+/// The sequence number the next message will get.
 pub fn next_seq(tx: &Transaction<'_>) -> Result<i64, DaemonError> {
     tx.query_row(
         "SELECT seq + 1 FROM sqlite_sequence WHERE name = 'messages'",
@@ -516,7 +528,8 @@ pub fn next_seq(tx: &Transaction<'_>) -> Result<i64, DaemonError> {
     .map_err(db_err)
 }
 
-/// Names this database among all that ever served the stream.
+/// The random id of this database. A reader compares it to detect that its
+/// cursor belongs to a different database.
 pub fn archive_id(tx: &Transaction<'_>) -> Result<String, DaemonError> {
     let number: i64 = tx
         .query_row("SELECT value FROM meta WHERE key = 'archive'", [], |row| {
@@ -526,9 +539,10 @@ pub fn archive_id(tx: &Transaction<'_>) -> Result<String, DaemonError> {
     Ok(format!("{number:016x}"))
 }
 
-/// Where to start reading for `cursor`, and what to tell the reader first when
-/// that is not where it asked to. A reader ahead of the stream starts at its
-/// live end and is told nothing, so it has to compare the archiveId.
+/// The sequence number to start reading from for `cursor`, and an info frame
+/// to send first when that is not where the reader asked to start. A reader
+/// whose cursor is ahead of the stream starts at the live end and gets no
+/// info frame, so it has to compare the archive id itself.
 pub fn start(
     tx: &Transaction<'_>,
     cursor: Option<i64>,
@@ -590,7 +604,8 @@ mod tests {
             assert!(Log::of(tx, now)?.is_none());
             assert_eq!(Log::create(tx, now)?, 3);
             assert_eq!(Log::create(tx, now)?, 0);
-            // What cannot be read cannot be sent, and holds up nothing.
+            // A record that cannot be read is skipped, and does not block the
+            // messages after it.
             assert_eq!(kinds(tx), ["create did:plc:a -", "create did:plc:a -"]);
             assert_eq!(read(tx, 0, 10)?.next, 5);
 

@@ -1,4 +1,4 @@
-//! One space's part of the host's database.
+//! One space's part of the daemon's database.
 
 use crate::error::DaemonError;
 use crate::host::db::{self, Db};
@@ -20,36 +20,40 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use url::Url;
 
-/// A space as one binding of it sees the database. What is written is put in
-/// the outbox in the same transaction, so a destination misses nothing that is
-/// stored. Once the space is bound anew, or has ended and is opened anew, this
-/// handle no longer writes.
+/// A handle to one space's rows, tied to one binding of the space. Each write
+/// also goes to the outbox in the same transaction, so a destination misses
+/// nothing that is stored. The handle stops writing once the space is bound
+/// again, or has ended and been reopened.
 #[derive(Clone)]
 pub struct SpaceHandle {
     pub(crate) db: Db,
     pub(crate) id: i64,
     pub(crate) generation: i64,
-    /// How often the space had ended when this handle was made.
+    /// The number of times the space had ended when this handle was made.
     pub(crate) life: i64,
     pub(crate) space: SpaceId,
     pub(crate) projectors: Arc<[Projector]>,
     pub(crate) written: Arc<Notify>,
     pub(crate) clock: Arc<dyn Clock>,
-    /// For each author, the epoch of the account when its head was last read.
+    /// Per author, the account's epoch when its repo head was last read. The
+    /// epoch counts how many times the account has stopped being active.
     pub(crate) epochs: Arc<Mutex<HashMap<String, i64>>>,
 }
 
-/// The spaces being synced of the owner `?1`. `0` is what follows `/`.
+/// SQL filter: the spaces owned by `?1` that are being synced. `0` is the
+/// character after `/`, so the range covers every space of that owner.
 pub(crate) const OWNED: &str = "status = 'wanted' AND space > 'at:space/' || ?1 || '/'
      AND space < 'at:space/' || ?1 || '0'";
 
-/// Records that their repo had when it was last read.
+/// SQL filter: records the repo had the last time it was read.
 const UNKEPT: &str = "AND kept = 0";
 
-/// Records that their repo had at an earlier host and not at its present one.
+/// SQL filter: records a repo had at an earlier PDS and lacks at its current
+/// one.
 const KEPT: &str = "AND kept = 1";
 
-/// Those that were, until the owner's account was deleted.
+/// SQL filter: the spaces owned by `?1` that were synced until the owner's
+/// account was deleted.
 const LEFT: &str = "status = 'left' AND space > 'at:space/' || ?1 || '/'
      AND space < 'at:space/' || ?1 || '0'";
 
@@ -106,7 +110,8 @@ impl Scope<'_> {
         self.discard(repo, collection, rkey, rev)
     }
 
-    /// Delete a record whose end is told of with that of others.
+    /// Delete a record without a stream message of its own. The caller writes
+    /// one message that covers it together with other records.
     fn discard(
         &self,
         repo: &Did,
@@ -155,7 +160,8 @@ impl Scope<'_> {
             .map_err(db_err)
     }
 
-    /// Forget all that is held of `repo`. Returns its last revision.
+    /// Delete every record and the head stored for `repo` in this space.
+    /// Returns the repo's last stored revision.
     fn forget(&self, repo: &Did) -> Result<Option<Tid>, DaemonError> {
         let last = self.stored_rev(repo)?;
         let rev = last.as_ref().map_or("", Tid::as_str);
@@ -171,7 +177,8 @@ impl Scope<'_> {
         Ok(last)
     }
 
-    /// Forget `repo` and say so.
+    /// Delete what is stored for `repo`, write the stream message for it, and
+    /// mark the account for a check with its PDS.
     fn withdraw(&self, repo: &Did) -> Result<(), DaemonError> {
         let last = self.forget(repo)?;
         if let Some(log) = self.log {
@@ -182,8 +189,9 @@ impl Scope<'_> {
         Ok(())
     }
 
-    /// Forget what `repo` had at its host, if records are kept that this host
-    /// never had: those stay. Returns whether there are such.
+    /// Remove the records `repo` had at its current PDS, but only when the
+    /// repo also has kept records that this PDS never had. The kept records
+    /// stay. Returns whether there are any.
     fn empty(&self, repo: &Did) -> Result<bool, DaemonError> {
         if self.held(repo, KEPT)?.is_empty() {
             return Ok(false);
@@ -209,7 +217,8 @@ impl Scope<'_> {
         Ok(true)
     }
 
-    /// The path and CID of every record held of `repo` that is also `which`.
+    /// The path and CID of every stored record of `repo` that matches the SQL
+    /// filter `which`.
     fn held(
         &self,
         repo: &Did,
@@ -230,9 +239,9 @@ impl Scope<'_> {
         rows.collect::<Result<_, _>>().map_err(db_err)
     }
 
-    /// Whether `host` is one the repo was not read from before. What such a
-    /// host lacks may not have been carried over, so it is not taken to be
-    /// deleted. Later it is.
+    /// Whether the repo has never been read from the PDS at `host` before.
+    /// On that first read, records the PDS lacks are kept, because the move
+    /// may not have carried them over. On later reads they count as deleted.
     fn is_new_host(&self, repo: &Did, host: Option<&Url>) -> Result<bool, DaemonError> {
         if self.log.is_none() {
             return Ok(false);
@@ -250,7 +259,7 @@ impl Scope<'_> {
         Ok(known.is_some_and(|(before, host)| before != host.as_str()))
     }
 
-    /// Hold on to a record that its repo no longer has.
+    /// Mark a record as kept, because its repo at the current PDS lacks it.
     fn keep(&self, repo: &Did, collection: &str, rkey: &str) -> Result<(), DaemonError> {
         self.tx
             .execute(
@@ -295,8 +304,8 @@ impl Scope<'_> {
             )
             .map_err(db_err)?;
         match self.log {
-            // A host may still serve what it knows of an account that has left,
-            // so only a check finds that the account is active again.
+            // A PDS may still serve the repo of an account that has left it,
+            // so only an account check shows the account is active again.
             Some(log) if head.rev.is_some() && log.standing(repo.as_str())?.0 == ACTIVE => {
                 log.author(repo.as_str())
             }
@@ -305,8 +314,9 @@ impl Scope<'_> {
         }
     }
 
-    /// Refuse what was fetched of an account that has ceased to be active since
-    /// `epoch`. Returns whether anything of it may be stored.
+    /// Whether records fetched for `repo` may be stored. A deleted account's
+    /// records may not. It is an error if the account stopped being active
+    /// after `epoch`, which was read before the fetch.
     fn admits(&self, repo: &Did, epoch: Option<i64>) -> Result<bool, DaemonError> {
         let Some(log) = self.log else {
             return Ok(true);
@@ -377,7 +387,7 @@ impl SpaceHandle {
     }
 }
 
-/// Forget all that is held of an author, in every space.
+/// Delete everything stored for an author, in every space.
 pub(crate) fn forget_author(
     tx: &Transaction<'_>,
     did: &str,
@@ -407,7 +417,8 @@ pub(crate) fn forget_author(
     Ok(())
 }
 
-/// Forget the spaces of an owner. Returns them.
+/// Delete what is stored for every space an owner has, and stop syncing them.
+/// Returns their ids.
 pub(crate) fn forget_owner(
     tx: &Transaction<'_>,
     log: Log<'_>,
@@ -428,7 +439,8 @@ pub(crate) fn forget_owner(
     Ok(owned)
 }
 
-/// Sync what an owner left behind again, whether or not it is still listed.
+/// Start syncing again the spaces that stopped when their owner's account was
+/// deleted, whether or not the source still lists them.
 pub(crate) fn recall_owner(tx: &Transaction<'_>, did: &str, now: i64) -> Result<(), DaemonError> {
     tx.execute(
         &format!("UPDATE spaces SET status = 'wanted', due_at = ?2 WHERE {LEFT}"),
@@ -549,8 +561,8 @@ impl SpaceStore for SpaceHandle {
                     return Ok(true);
                 }
                 let rev = delta.final_rev.as_str();
-                // Without a head to go on from, the changes are all there ever
-                // were, and what they do not leave is gone.
+                // With no stored head, the ops are the repo's full history, so
+                // any stored record they do not leave in place is gone.
                 let mut gone = match stored {
                     Some(_) => HashMap::new(),
                     None => scope.held(&repo, UNKEPT)?,
@@ -617,7 +629,7 @@ impl SpaceStore for SpaceHandle {
                     }
                 }
                 if is_new_host && !gone.is_empty() {
-                    tracing::warn!(repo = repo.as_str(), host = ?head.host, kept = gone.len(), "keeping the records that a repo lacks at the host its account moved to");
+                    tracing::warn!(repo = repo.as_str(), host = ?head.host, kept = gone.len(), "keeping the records that a repo lacks at the PDS its account moved to");
                 }
                 for (collection, rkey) in gone.keys() {
                     match is_new_host {
@@ -675,7 +687,8 @@ impl SpaceStore for SpaceHandle {
                 )
                 .map_err(db_err)?;
             if changed > 0 {
-                // Said of a repo in one space. The account is asked about by itself.
+                // This status is for the repo in one space. The account's own
+                // status comes from a separate check with its PDS.
                 return match scope.log {
                     Some(log) => log.doubt(repo.as_str()),
                     None => Ok(()),
@@ -738,7 +751,7 @@ mod tests {
         }
     }
 
-    /// What each kind of write to a space comes to.
+    /// The result of each kind of write to a space.
     async fn write_all(to: &SpaceHandle) -> Vec<Result<(), DaemonError>> {
         let bob = Did::parse("did:plc:b").unwrap();
         let rev = Tid::parse("2222222222223").unwrap();

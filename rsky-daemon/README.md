@@ -21,26 +21,35 @@ What is held can be served as `network.bsky.jetstream.spaces.subscribeEvents`.
   network. The database keeps the stream from the first time this is set, also
   while it is not served.
 - `DAEMON_STREAM_SUBSCRIBER_DIDS`: DIDs that may subscribe.
-- `DAEMON_RELAY_URLS`: the relays whose account and identity events are heard,
-  separated by commas, of which a daemon that serves the stream needs at least
-  one. All are heard at the same time, each from where it was left, so what
-  one relay does not carry is still heard on another. An account's host says there
-  when the account is deactivated, taken down, deleted or active again, and is
-  then asked itself. An account is deleted, and its records with it, when a
-  relay says so and its host answers the same or has no such account, or its
-  DID document names no host. While
-  its host cannot be asked, it is kept and asked about again every hour. A host
-  that merely lacks an account it said nothing of on the relay may have lost
-  it, so its records are kept. An identity event has the account's DID
-  document resolved anew and its host asked. An answer that was awaited while
-  more was heard of the account is not taken, and its host is asked again.
-  When a relay cannot be heard from where it was left, or an account event
-  cannot be read, the host of every account is asked once.
+- `DAEMON_RELAY_URLS`: the relays to read account and identity events from,
+  separated by commas. A daemon that serves the stream needs at least one. The
+  daemon reads all of them at the same time and saves a cursor for each, so an
+  event one relay does not carry is still read from another.
 
-A daemon that keeps the stream also keeps what an account's move leaves behind:
-records that the new host of a writer lacks, or writers that the new host of a
-space does not list, the first time that host is read. After that, what the
-host lacks is deleted, except what was kept before. A deleted record, space or account, or a writer removed
-from the space, is deleted as always.
+How the daemon uses those events:
+
+- An account's PDS announces on a relay when the account is deactivated, taken
+  down, deleted or active again. The daemon then asks that PDS directly for
+  the account's status.
+- An account and its records are deleted when a relay says the account is
+  deleted and one of these also holds: its PDS says the same, its PDS has no
+  such account, or its DID document names no PDS.
+- While the PDS cannot be reached, the account is kept and checked again every
+  hour.
+- A PDS that lacks an account, with no relay event saying why, may have lost
+  it. The account's records are kept.
+- On an identity event, the daemon resolves the account's DID document again
+  and asks its PDS.
+- If a newer event arrives while the daemon waits for a PDS to answer, the
+  answer is discarded and the PDS is asked again.
+- When the daemon cannot resume a relay from its saved cursor, or cannot parse
+  an account event, it asks the PDS of every account once.
+
+A daemon that keeps the stream also keeps records an account's move leaves
+behind. The first time it reads from the new PDS, it keeps the records that PDS
+lacks for a writer, and the writers that PDS does not list for a space. On
+later reads, whatever that PDS lacks is deleted, except what was kept on the
+first read. A deleted record, space or account, or a writer removed from the
+space, is deleted as always.
 
 Do not restore this database from a backup; start with an empty one.

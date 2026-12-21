@@ -295,16 +295,16 @@ pub enum WriterStatus {
     Takendown,
     Deactivated,
     Suspended,
-    /// Its account moved to a host that has no repo of it. What was read
-    /// before is kept.
+    /// The writer's account moved to a PDS that has no repo for it. Records
+    /// read before the move are kept.
     Missing,
-    /// The space moved to a host that does not list it. What was read before
-    /// is kept.
+    /// The space moved to a PDS that does not list this writer. Records read
+    /// before the move are kept.
     Unlisted,
 }
 
 impl WriterStatus {
-    /// What a writer is while `err` keeps its repo from being read.
+    /// The status of a writer whose repo cannot be read because of `err`.
     pub(crate) const fn of(err: &DaemonError) -> Self {
         match err {
             DaemonError::RepoTakendown => Self::Takendown,
@@ -323,7 +323,7 @@ pub struct RepoHead {
     pub data: [u8; 32],
     pub lthash_state: [u8; 2048],
     pub status: WriterStatus,
-    /// The host it was last read from, in a store that keeps that.
+    /// The PDS the repo was last read from, in a store that tracks it.
     pub host: Option<Url>,
 }
 
@@ -334,7 +334,7 @@ pub struct SpaceMeta {
     pub space_rev: Option<Tid>,
     pub last_synced_at: Option<DateTime<Utc>>,
     pub authority_pds: Option<Url>,
-    /// The host all writers were last listed from, in a store that keeps that.
+    /// The PDS all writers were last listed from, in a store that tracks it.
     pub listed_pds: Option<Url>,
 }
 
@@ -365,13 +365,14 @@ pub struct SpaceSyncerConfig {
     pub space: SpaceId,
     pub notify: Option<NotifyConfig>,
     pub clock: Arc<dyn Clock>,
-    /// How old the last listing of every writer may be, the first sweep being
-    /// one. A space made anew does not say who wrote to the one before it.
-    /// Unset, all are listed only after three days without a sweep.
+    /// The maximum age of the last full listing of writers before another is
+    /// made. The first sweep is a full listing. Full listings repeat because
+    /// a recreated space does not say who wrote to the one before it. When
+    /// unset, a full listing is made only after three days without a sweep.
     pub relist_after: Option<chrono::Duration>,
-    /// Whether the host of a writer without a repo must also say that it has
-    /// the account, before the repo is taken to be emptied, and whether what
-    /// is missing at a host that was not read from before is kept.
+    /// Whether a PDS that has no repo for a writer must also confirm it has
+    /// the account before the repo counts as emptied. Also whether records
+    /// missing at a PDS on its first read are kept.
     pub confirms_empty: bool,
 }
 

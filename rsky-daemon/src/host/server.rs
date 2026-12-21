@@ -64,7 +64,7 @@ impl Host {
             .with_state(self.clone())
     }
 
-    /// What a scraper may read, and nothing else.
+    /// The routes a metrics scraper may read, and nothing else.
     pub fn metrics_router(self: &Arc<Self>) -> Router {
         Router::new()
             .route("/_health", get(ready))
@@ -90,7 +90,8 @@ impl Host {
             .await
     }
 
-    /// Which of `callers` a request to `method` is from, proven by its token.
+    /// The entry of `callers` that sent a request to `method`, as its token
+    /// proves.
     pub(crate) async fn caller(
         &self,
         headers: &HeaderMap,

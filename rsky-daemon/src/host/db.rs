@@ -1,4 +1,4 @@
-//! The one database a host keeps every space in.
+//! The one database the daemon keeps every space in.
 
 use crate::error::DaemonError;
 use crate::host::stream::log::{Cause, Log, STREAM_VERSION};
@@ -76,7 +76,8 @@ CREATE TABLE IF NOT EXISTS ledger (
 
 const SCHEMA_VERSION: i64 = 1;
 
-/// Columns added since. An older daemon neither reads nor writes them.
+/// Columns added after the first schema. An older daemon neither reads nor
+/// writes them.
 const ADDED: [(&str, &str, &str); 3] = [
     ("spaces", "listed_from", "TEXT"),
     ("repo_heads", "host", "TEXT"),

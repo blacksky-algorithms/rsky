@@ -1,5 +1,5 @@
-//! What says which spaces to sync, and gets permission to read them. The
-//! protocol leaves both to the application a syncer belongs to.
+//! A space source lists the spaces to sync and gets permission to read them.
+//! The protocol leaves both to the application a syncer belongs to.
 
 mod appview;
 mod community;
@@ -21,11 +21,11 @@ use tokio::sync::Notify;
 /// The space is registered, and waits for a syncer to hold its records.
 pub const REGISTERED: &str = "host_registered";
 pub const ACTIVE: &str = "active";
-/// The space waits for its syncers to have deleted their copies.
+/// The space waits for its syncers to delete their copies.
 pub const DELETING: &str = "deleting";
 
-/// A space as its source knows it. Its generation is higher each time the
-/// source binds the space to something anew.
+/// A space as its source lists it. The generation increases each time the
+/// source binds the space again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
     pub space: SpaceId,
@@ -33,7 +33,7 @@ pub struct Binding {
     pub state: String,
 }
 
-/// How far this syncer is with a space.
+/// The stage this syncer has reached with a space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     Observed,
@@ -42,10 +42,10 @@ pub enum Stage {
 
 #[async_trait]
 pub trait SpaceSource: Send + Sync {
-    /// Every space to sync, or `None` when nothing lists them.
+    /// Every space to sync, or `None` when the source has no list.
     async fn list(&self) -> Result<Option<Vec<Binding>>, DaemonError>;
 
-    /// Tell the source how far this syncer is with a space.
+    /// Tell the source which stage this syncer has reached with a space.
     async fn acknowledge(
         &self,
         stage: Stage,
@@ -53,20 +53,20 @@ pub trait SpaceSource: Send + Sync {
         generation: i64,
     ) -> Result<(), DaemonError>;
 
-    /// What authorizes this syncer for a space bound at `generation`.
+    /// The auth provider for this syncer in a space bound at `generation`.
     fn auth_provider(&self, generation: i64) -> Arc<dyn SyncAuthProvider>;
 
-    /// Whether a space that is listed no more is at its end. If not, a list only
-    /// adds: a space is synced until its authority says it is deleted.
+    /// Whether a space that drops off the list has ended. If not, the list
+    /// only adds spaces: one is synced until its authority says it is deleted.
     fn ends_spaces(&self) -> bool;
 }
 
-/// What every source works with.
+/// The dependencies every source shares.
 pub struct Tools {
     pub http: reqwest::Client,
     pub identity: Arc<ServiceIdentity>,
     pub clock: Arc<dyn Clock>,
-    /// Has the spaces listed anew.
+    /// Notified to list the spaces again.
     pub rediscover: Arc<Notify>,
 }
 

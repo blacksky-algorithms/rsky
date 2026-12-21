@@ -1,6 +1,6 @@
-//! The account and identity events of a relay. There the host of an account
-//! says when it is deactivated, taken down, deleted or active again, and when
-//! its DID document has changed, as for public repos.
+//! Reads account and identity events from a relay. An account's PDS announces
+//! there when the account is deactivated, taken down, deleted or active
+//! again, and when its DID document changes, as it does for public repos.
 
 use crate::client::xrpc_url;
 use crate::error::DaemonError;
@@ -25,9 +25,9 @@ const INFO: &str = "#info";
 const OUTDATED_CURSOR: &str = "OutdatedCursor";
 const FUTURE_CURSOR: &str = "FutureCursor";
 const RECONNECT_WAIT: Duration = Duration::from_secs(5);
-/// The place on a relay is noted at least once in this many events.
+/// The relay cursor is saved at least once per this many events.
 pub const PLACE_EVERY: u32 = 1000;
-/// A relay that sends nothing for this long is taken to be gone.
+/// A relay that sends nothing for this long is treated as disconnected.
 pub const SILENCE: Duration = Duration::from_secs(120);
 
 #[derive(Deserialize)]
@@ -46,8 +46,7 @@ struct Numbered {
     seq: i64,
 }
 
-/// An account event. Its status may be one that is not yet known of, and is
-/// then still that of an account that is not active.
+/// An account event. An unknown status still means the account is inactive.
 #[derive(Debug, Deserialize)]
 pub struct Account {
     pub did: String,
@@ -56,18 +55,18 @@ pub struct Account {
     pub status: Option<String>,
 }
 
-/// What a frame of a relay holds, as far as it is of use here.
+/// The part of a relay frame the daemon uses.
 #[derive(Debug)]
 pub enum Heard {
     Account(Account),
-    /// An account event that cannot be read, so of an account unknown.
+    /// An account event that could not be parsed, so its account is unknown.
     Unread,
-    /// The DID whose document has changed.
+    /// The DID whose document changed.
     Identity(String),
-    /// The relay no longer has what follows the cursor, and goes on from the
-    /// oldest that it has.
+    /// The relay no longer has the events after the cursor and continues
+    /// from its oldest event.
     Behind,
-    /// The relay sends no more on this connection.
+    /// The relay returned an error and ends the connection.
     Refused(serde_json::Value),
     Other,
 }
@@ -84,7 +83,7 @@ fn unheard(error: impl std::fmt::Display) -> DaemonError {
     }
 }
 
-/// What a frame holds, and the number of its event if it has one.
+/// Parse a relay frame. Returns its content and its `seq`, if it has one.
 pub fn read_frame(frame: &[u8]) -> Result<(Heard, Option<i64>), DaemonError> {
     let mut reader = Cursor::new(frame);
     let header: Header = ciborium::de::from_reader(&mut reader).map_err(unreadable)?;
@@ -116,14 +115,14 @@ pub fn read_frame(frame: &[u8]) -> Result<(Heard, Option<i64>), DaemonError> {
     Ok((heard, seq))
 }
 
-/// Where the number of the last event heard from `relay` is kept.
+/// The `meta` key under which the cursor for `relay` is saved.
 pub(crate) fn cursor_key(relay: &Url) -> String {
     format!("relay:{relay}")
 }
 
 impl Host {
-    /// Note what a relay says of an account, for its host to be asked. Returns
-    /// whether records or spaces of the account are held.
+    /// Store the status a relay gave for an account and mark its PDS to be
+    /// asked. Returns whether the daemon holds records or spaces of it.
     pub async fn hear(&self, relay: &Url, account: Account) -> Result<bool, DaemonError> {
         let said = state_of(account.active, &account.status);
         let (key, did, seq) = (cursor_key(relay), account.did, account.seq);
@@ -155,12 +154,13 @@ impl Host {
         Ok(is_held)
     }
 
-    /// Have the host of an account asked, as it may be another than it was.
+    /// Handle an identity event: drop the cached DID document and mark the
+    /// account's PDS to be asked, because the account may have moved.
     async fn hear_moved(&self, did: String) -> Result<(), DaemonError> {
         self.resolver.forget(&did).await?;
         self.metrics.relay_identity();
-        // Most of what a relay says is of accounts that are not held, and
-        // is not worth a write.
+        // Most events are for accounts the daemon does not hold. Those need
+        // no write.
         let known = did.clone();
         let held = "SELECT EXISTS (SELECT 1 FROM accounts WHERE did = ?1)";
         let is_held: bool = self
@@ -181,7 +181,7 @@ impl Host {
         Ok(())
     }
 
-    /// Note how far a relay was heard, to go on from there the next time.
+    /// Save the relay cursor, so the next connection resumes from it.
     async fn keep_place(&self, relay: &Url, seq: i64) -> Result<(), DaemonError> {
         let key = cursor_key(relay);
         self.db
@@ -198,8 +198,8 @@ impl Host {
         Ok(())
     }
 
-    /// Have the host of every account asked, as what a relay said of some may
-    /// not have been heard.
+    /// Mark the PDS of every account to be asked, because the daemon may have
+    /// missed relay events.
     async fn ask_all(&self, relay: &Url, reason: &str) -> Result<(), DaemonError> {
         let count = self
             .db
@@ -214,8 +214,7 @@ impl Host {
         Ok(())
     }
 
-    /// Hear a relay until it closes the connection, from where it was last
-    /// heard.
+    /// Read a relay from the saved cursor until the connection closes.
     pub async fn listen(&self, relay: &Url, silence: Duration) -> Result<(), DaemonError> {
         let key = cursor_key(relay);
         let known = key.clone();
@@ -276,7 +275,7 @@ impl Host {
                 }
                 Heard::Other => {}
                 Heard::Refused(refusal) => {
-                    // A cursor ahead of the relay is of no use the next time.
+                    // A cursor ahead of the relay is useless, so it is dropped.
                     if refusal["error"] == FUTURE_CURSOR {
                         self.db
                             .write(move |tx| {
@@ -288,9 +287,9 @@ impl Host {
                     return Err(unheard(refusal));
                 }
             }
-            // An account event is noted together with its place. The place of
-            // the others is noted now and then, as going back over them is
-            // only work.
+            // An account event is stored together with its cursor. For other
+            // events the cursor is saved every `PLACE_EVERY` events, because
+            // replaying them is harmless.
             let Some(seq) = seq else { continue };
             since += 1;
             if !has_place || since >= PLACE_EVERY {
