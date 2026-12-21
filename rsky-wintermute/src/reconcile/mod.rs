@@ -95,6 +95,11 @@ CREATE TABLE IF NOT EXISTS wintermute.audience_refresh (
     author boolean NOT NULL,
     next_at timestamptz NOT NULL
 );
+CREATE TABLE IF NOT EXISTS wintermute.space_source (
+    source text PRIMARY KEY,
+    archive text,
+    cursor bigint NOT NULL DEFAULT 0
+);
 COMMIT;";
 
 /// Where a job's data was obtained, captured before the data itself.

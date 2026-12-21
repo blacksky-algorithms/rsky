@@ -1968,3 +1968,182 @@ ALTER TABLE ONLY moderation_report_resolution
 
 ALTER TABLE ONLY moderation_report_resolution
     ADD CONSTRAINT "moderation_report_resolution_reportId_fkey" FOREIGN KEY ("reportId") REFERENCES moderation_report(id);
+
+--
+-- The tables of migration _20261217T120000000Z: records of spaces, and audiences
+--
+
+CREATE TABLE space_record (
+    uri character varying NOT NULL,
+    cid character varying NOT NULL,
+    "spaceUri" character varying NOT NULL,
+    did character varying NOT NULL,
+    collection character varying NOT NULL,
+    rkey character varying NOT NULL,
+    rev character varying NOT NULL,
+    json text NOT NULL,
+    source character varying NOT NULL,
+    "indexedAt" character varying NOT NULL
+);
+
+CREATE TABLE space_post (
+    uri character varying NOT NULL,
+    cid character varying NOT NULL,
+    "spaceUri" character varying NOT NULL,
+    creator character varying NOT NULL,
+    "replyRoot" character varying,
+    "replyRootCid" character varying,
+    "replyParent" character varying,
+    "replyParentCid" character varying,
+    "quoteUri" character varying,
+    "quoteCid" character varying,
+    "invalidReplyRoot" boolean,
+    "violatesThreadGate" boolean,
+    "violatesEmbeddingRules" boolean,
+    "hasThreadGate" boolean,
+    "hasPostGate" boolean,
+    "createdAt" character varying NOT NULL,
+    "indexedAt" character varying NOT NULL,
+    "sortAt" character varying GENERATED ALWAYS AS (LEAST("createdAt", "indexedAt")) STORED NOT NULL
+);
+
+CREATE TABLE space_like (
+    uri character varying NOT NULL,
+    cid character varying NOT NULL,
+    "spaceUri" character varying NOT NULL,
+    creator character varying NOT NULL,
+    subject character varying NOT NULL,
+    "subjectCid" character varying NOT NULL,
+    "createdAt" character varying NOT NULL,
+    "indexedAt" character varying NOT NULL,
+    "sortAt" character varying GENERATED ALWAYS AS (LEAST("createdAt", "indexedAt")) STORED NOT NULL
+);
+
+CREATE TABLE space_repost (
+    uri character varying NOT NULL,
+    cid character varying NOT NULL,
+    "spaceUri" character varying NOT NULL,
+    creator character varying NOT NULL,
+    subject character varying NOT NULL,
+    "subjectCid" character varying NOT NULL,
+    "createdAt" character varying NOT NULL,
+    "indexedAt" character varying NOT NULL,
+    "sortAt" character varying GENERATED ALWAYS AS (LEAST("createdAt", "indexedAt")) STORED NOT NULL
+);
+
+CREATE TABLE space_label (
+    uri character varying NOT NULL,
+    "spaceUri" character varying NOT NULL,
+    src character varying NOT NULL,
+    subject character varying NOT NULL,
+    "subjectCid" character varying,
+    val character varying NOT NULL,
+    cts character varying NOT NULL,
+    exp character varying,
+    "indexedAt" character varying NOT NULL
+);
+
+CREATE TABLE space_takedown (
+    uri character varying NOT NULL,
+    "takedownRef" character varying NOT NULL,
+    "createdAt" character varying NOT NULL
+);
+
+CREATE TABLE audience_space (
+    uri character varying NOT NULL,
+    did character varying NOT NULL,
+    audience character varying NOT NULL,
+    "managingApp" character varying NOT NULL,
+    active boolean DEFAULT true NOT NULL,
+    "createdAt" character varying NOT NULL,
+    "updatedAt" character varying NOT NULL
+);
+
+CREATE TABLE audience_writer (
+    "spaceUri" character varying NOT NULL,
+    did character varying NOT NULL,
+    "createdAt" character varying NOT NULL
+);
+
+CREATE TABLE audience_app_request (
+    "spaceUri" character varying NOT NULL,
+    "clientId" character varying NOT NULL,
+    allowed boolean NOT NULL,
+    "firstAskedAt" character varying NOT NULL,
+    "lastAskedAt" character varying NOT NULL
+);
+
+CREATE TABLE detached_quote (
+    "postUri" character varying NOT NULL,
+    "quoteUri" character varying NOT NULL,
+    did character varying NOT NULL,
+    "createdAt" character varying NOT NULL
+);
+
+ALTER TABLE ONLY space_record
+    ADD CONSTRAINT space_record_pkey PRIMARY KEY (uri);
+
+ALTER TABLE ONLY space_post
+    ADD CONSTRAINT space_post_pkey PRIMARY KEY (uri);
+
+ALTER TABLE ONLY space_like
+    ADD CONSTRAINT space_like_pkey PRIMARY KEY (uri);
+
+ALTER TABLE ONLY space_repost
+    ADD CONSTRAINT space_repost_pkey PRIMARY KEY (uri);
+
+ALTER TABLE ONLY space_label
+    ADD CONSTRAINT space_label_pkey PRIMARY KEY (uri);
+
+ALTER TABLE ONLY space_takedown
+    ADD CONSTRAINT space_takedown_pkey PRIMARY KEY (uri);
+
+ALTER TABLE ONLY audience_space
+    ADD CONSTRAINT audience_space_pkey PRIMARY KEY (uri);
+
+ALTER TABLE ONLY audience_writer
+    ADD CONSTRAINT audience_writer_pkey PRIMARY KEY ("spaceUri", did);
+
+ALTER TABLE ONLY audience_app_request
+    ADD CONSTRAINT audience_app_request_pkey PRIMARY KEY ("spaceUri", "clientId");
+
+ALTER TABLE ONLY detached_quote
+    ADD CONSTRAINT detached_quote_pkey PRIMARY KEY ("postUri");
+
+CREATE INDEX space_record_space_did_idx ON space_record USING btree ("spaceUri", did, collection, rkey);
+
+CREATE INDEX space_record_did_idx ON space_record USING btree (did);
+
+CREATE INDEX space_record_source_idx ON space_record USING btree (source);
+
+CREATE INDEX space_post_space_sort_at_idx ON space_post USING btree ("spaceUri", "sortAt", uri);
+
+CREATE INDEX space_post_creator_sort_at_idx ON space_post USING btree (creator, "sortAt", uri);
+
+CREATE INDEX space_post_reply_root_idx ON space_post USING btree ("replyRoot") WHERE ("replyRoot" IS NOT NULL);
+
+CREATE INDEX space_post_reply_parent_idx ON space_post USING btree ("replyParent") WHERE ("replyParent" IS NOT NULL);
+
+CREATE INDEX space_post_quote_uri_idx ON space_post USING btree ("quoteUri", "sortAt") WHERE ("quoteUri" IS NOT NULL);
+
+CREATE INDEX space_like_subject_creator_idx ON space_like USING btree (subject, creator);
+
+CREATE INDEX space_like_creator_sort_at_idx ON space_like USING btree (creator, "sortAt");
+
+CREATE INDEX space_like_space_sort_at_idx ON space_like USING btree ("spaceUri", "sortAt", uri);
+
+CREATE INDEX space_repost_subject_creator_idx ON space_repost USING btree (subject, creator);
+
+CREATE INDEX space_repost_creator_sort_at_idx ON space_repost USING btree (creator, "sortAt");
+
+CREATE INDEX space_repost_space_sort_at_idx ON space_repost USING btree ("spaceUri", "sortAt", uri);
+
+CREATE INDEX space_label_subject_idx ON space_label USING btree (subject);
+
+CREATE INDEX space_label_space_idx ON space_label USING btree ("spaceUri");
+
+CREATE UNIQUE INDEX audience_space_did_audience_active_idx ON audience_space USING btree (did, audience) WHERE (active IS TRUE);
+
+CREATE INDEX audience_writer_did_idx ON audience_writer USING btree (did);
+
+CREATE INDEX detached_quote_did_idx ON detached_quote USING btree (did);

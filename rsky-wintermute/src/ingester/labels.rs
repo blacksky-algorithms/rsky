@@ -76,7 +76,7 @@ pub(crate) async fn follow(storage: &Storage, labeler_host: &str, pool: &Pool, l
 }
 
 /// Ends `work` with an error if it takes longer than `limit`.
-async fn within<T, E: Into<WintermuteError>>(
+pub(crate) async fn within<T, E: Into<WintermuteError>>(
     limit: Duration,
     what: &str,
     work: impl Future<Output = Result<T, E>>,
@@ -92,26 +92,25 @@ async fn within<T, E: Into<WintermuteError>>(
 }
 
 /// The limit on database work for when the database does not even report a statement timeout.
-fn database_limit(limits: &Limits) -> Duration {
+pub(crate) fn database_limit(limits: &Limits) -> Duration {
     limits.statement * 2
 }
 
-/// Waits, holding nothing, until no other instance stores the labels of `service`; `None` at shutdown.
-async fn claim(
-    pool: &Pool,
-    service: &str,
+/// Waits, holding nothing, until `attempt` finds that no other instance stores `what`; `None` at shutdown.
+pub(crate) async fn claim_when_free<T, F, Fut>(
+    what: &str,
     limits: &Limits,
-) -> Result<Option<Stream>, WintermuteError> {
-    let attempt = || {
-        within(
-            database_limit(limits),
-            "claiming a label stream",
-            Stream::claim(pool, service, limits),
-        )
-    };
+    attempt: F,
+) -> Result<Option<T>, WintermuteError>
+where
+    T: Send,
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = Result<Option<T>, WintermuteError>> + Send,
+{
+    let attempt = || within(database_limit(limits), "claiming a stream", attempt());
     let mut claimed = attempt().await?;
     if claimed.is_none() {
-        tracing::info!("another instance stores {service}, waiting");
+        tracing::info!("another instance stores {what}, waiting");
     }
     while claimed.is_none() && !SHUTDOWN.load(Ordering::Relaxed) {
         tokio::time::sleep(limits.claim_again).await;
@@ -156,7 +155,8 @@ pub(crate) async fn connect_and_stream(
 ) -> Result<(), WintermuteError> {
     let mut url = label_stream_url(labeler_host)?;
     let service = label_service(&url);
-    let Some(mut stream) = claim(pool, &service, limits).await? else {
+    let claim = || Stream::claim(pool, &service, limits);
+    let Some(mut stream) = claim_when_free(&service, limits, claim).await? else {
         return Ok(());
     };
     within(

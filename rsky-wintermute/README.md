@@ -95,6 +95,9 @@ RUST_LOG=info \
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `LABELER_HOSTS` | (empty) | Comma-separated labeler hosts for label subscription |
+| `SPACE_STREAM_HOSTS` | (empty) | Comma-separated syncers whose space streams to follow, each written `did@host` |
+| `SPACE_STREAM_DID` | (none) | The DID wintermute subscribes as; required with `SPACE_STREAM_HOSTS` |
+| `SPACE_STREAM_SIGNING_KEY` | (none) | The k256 signing key of that DID, in hex; required with `SPACE_STREAM_HOSTS` |
 | `METRICS_PORT` | `9090` | Port for Prometheus metrics endpoint |
 | `PLC_URL` | `https://plc.directory` | PLC directory used to resolve DID documents |
 | `RUST_LOG` | (none) | Log level (`error`, `warn`, `info`, `debug`, `trace`) |
@@ -201,6 +204,10 @@ Prometheus metrics are exposed at `http://localhost:9090/metrics`:
 - `ingester_label_live_length` - Current label_live queue size
 - `audience_refresh_total` - Repositories compared for limited audiences, by outcome (`ok`, `incomplete`, `rolled_back`, `failed`)
 - `ingester_websocket_connections` - Active WebSocket connections
+- `space_stream_messages_total` - Space stream messages applied, by kind (`put`, `delete`, `invalid`, `removal`, `other`)
+- `space_stream_errors_total` - Space stream messages not stored (`not_understood`, `invalid`, `refused`) and failures (`store`, `connection`)
+- `space_stream_cursor` - `seq` of the last message stored, by syncer
+- `space_stream_last_stored_seconds` - Unix time a message was last stored, by syncer
 - `ingester_errors_total` - Ingestion errors by type
 - `indexer_records_processed_total` - Total records processed
 - `indexer_records_failed_total` - Failed record indexing
@@ -259,6 +266,71 @@ what is indexed. Such an export is not applied; the account is added to
 its host catches up or the reconciliation completes. Of several instances on
 one database, one compares at a time. Without the `audience_space` table
 nothing runs.
+
+### Space streams
+
+Records in permissioned spaces are not on the firehose. A syncer such as
+`rsky-daemon` collects them from each writer's PDS and serves them as one
+ordered stream, `network.bsky.jetstream.spaces.subscribeEvents`, to the
+services it admits. When `SPACE_STREAM_HOSTS` is set, wintermute subscribes to
+each listed syncer and stores its records in the appview's `space_record`,
+`space_post`, `space_like`, `space_repost` and `space_label` tables. When it
+is not set, nothing runs and those tables need not exist.
+
+#### Configuration
+
+Each entry is the syncer's DID and its hostname, for example
+`did:web:syncer.example@syncer.example`. wintermute addresses its service
+tokens to that DID and records it as the source of every row. The connection
+uses TLS unless the entry gives a private-network address with `http://` or
+`ws://`. Every request carries a service token signed with
+`SPACE_STREAM_SIGNING_KEY`. The syncer must be able to resolve
+`SPACE_STREAM_DID` to the matching public key, and must list that DID among
+its subscribers.
+
+#### Ordering and resuming
+
+Only one wintermute instance stores a syncer's stream at a time. The instance
+holds an advisory lock on its database connection, the same way label streams
+work. Messages are applied in order. Each message commits in the same
+transaction as its `seq`, which is saved in `wintermute.space_source`. A
+stream resumed from the saved `seq` repeats nothing already stored and skips
+nothing.
+
+A `seq` only has meaning inside one syncer archive. wintermute reads the
+syncer's `archiveId` before every connection and again once connected. If it
+differs from the saved one, wintermute removes everything stored from that
+syncer and reads the stream from its start.
+
+#### Limits
+
+wintermute asks the syncer to leave out messages larger than 4 MiB, so a
+larger record is not stored. A space should be served by one syncer. If two
+syncers send the same record, the row belongs to whichever sent it last, and
+only a delete from that syncer removes it.
+
+#### What is stored
+
+Every record is stored as written in `space_record`, whatever its collection.
+A post, like, repost or label also gets a row in its own table when it passes
+these checks:
+
+- In a `community.blacksky.audience` space, only the owner writes top-level posts.
+- A reply's root and parent, the subject of a like or repost, and the subject of a label are records in the same space.
+- A threadgate or postgate belongs to its author's post with the same record key in the same space.
+
+A record that fails a check is stored in no table. If an edit makes a stored
+record fail a check, the record is removed. A post that quotes a space post
+is marked as violating embedding rules. So is a post that quotes a public
+post whose postgate disables quotes. wintermute does not compute whether a
+reply violates a threadgate, for space posts or for public posts.
+
+#### Removal
+
+Only the syncer that sent a record removes it. That happens when the record
+is deleted, the writer is removed from the space, the space is deleted, or
+the account is deleted. An unreachable syncer removes nothing, and neither
+does a space that a syncer stops listing.
 
 ### Backpressure
 
@@ -382,6 +454,10 @@ lines, the `SET ...`/`SELECT pg_catalog.set_config(...)` preamble and
 `CREATE EXTENSION IF NOT EXISTS pg_trgm;` for the trigram indexes; keep the
 provenance header up to date; and do not include any rows (in particular the
 `kysely_migration` rows). Verify with the docker commands above before committing.
+
+The space-record and audience tables at the end of that file come from
+migration `_20261217T120000000Z`. They were added by hand and stay that way
+until a dump includes them.
 
 ## License
 

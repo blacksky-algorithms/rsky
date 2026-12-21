@@ -43,7 +43,7 @@ impl Default for Limits {
 }
 
 /// Changes settings for this session only; returns those the server is too old to have.
-pub(super) async fn configure(
+pub(crate) async fn configure(
     client: &ClientWrapper,
     settings: &[(&'static str, String)],
 ) -> Result<Vec<&'static str>, WintermuteError> {
@@ -67,6 +67,49 @@ pub(super) async fn configure(
         .map(|(name, _)| *name)
         .filter(|name| !known.iter().any(|known| known == name))
         .collect())
+}
+
+/// Takes the advisory lock `name` of `class` on a connection removed from the pool, so that closing it ends the claim; `None` if another session holds the lock.
+pub(crate) async fn session(
+    pool: &Pool,
+    class: i32,
+    name: &str,
+    limits: &Limits,
+) -> Result<Option<ClientWrapper>, WintermuteError> {
+    let client = Object::take(pool.get().await?);
+    let idle = limits.idle.as_millis().to_string();
+    let unknown = configure(
+        &client,
+        &[
+            ("tcp_keepalives_idle", "30".to_owned()),
+            ("tcp_keepalives_interval", "10".to_owned()),
+            ("tcp_keepalives_count", "3".to_owned()),
+            (
+                "statement_timeout",
+                limits.statement.as_millis().to_string(),
+            ),
+            ("idle_in_transaction_session_timeout", idle.clone()),
+            ("idle_session_timeout", idle),
+        ],
+    )
+    .await?;
+    let claimed: bool = client
+        .query_one(
+            "SELECT pg_try_advisory_lock($1, hashtext($2))",
+            &[&class, &name],
+        )
+        .await?
+        .get(0);
+    if !claimed {
+        return Ok(None);
+    }
+    if !unknown.is_empty() {
+        tracing::warn!(
+            "the database does not support {unknown:?}: should this subscriber to \
+             {name} stop responding, no other can take over until it is ended"
+        );
+    }
+    Ok(Some(client))
 }
 
 /// `(src, uri, cid, val)`.
@@ -149,45 +192,15 @@ pub struct Stream {
 }
 
 impl Stream {
-    /// Claims the stream `service` unless another subscriber has it, on a connection taken out of the pool so that closing it ends the claim.
+    /// Claims the stream `service` unless another subscriber has it.
     pub async fn claim(
         pool: &Pool,
         service: &str,
         limits: &Limits,
     ) -> Result<Option<Self>, WintermuteError> {
-        let client = Object::take(pool.get().await?);
-        let idle = limits.idle.as_millis().to_string();
-        let unknown = configure(
-            &client,
-            &[
-                ("tcp_keepalives_idle", "30".to_owned()),
-                ("tcp_keepalives_interval", "10".to_owned()),
-                ("tcp_keepalives_count", "3".to_owned()),
-                (
-                    "statement_timeout",
-                    limits.statement.as_millis().to_string(),
-                ),
-                ("idle_in_transaction_session_timeout", idle.clone()),
-                ("idle_session_timeout", idle),
-            ],
-        )
-        .await?;
-        let claimed: bool = client
-            .query_one(
-                "SELECT pg_try_advisory_lock($1, hashtext($2))",
-                &[&STREAM_LOCK_CLASS, &service],
-            )
-            .await?
-            .get(0);
-        if !claimed {
+        let Some(client) = session(pool, STREAM_LOCK_CLASS, service, limits).await? else {
             return Ok(None);
-        }
-        if !unknown.is_empty() {
-            tracing::warn!(
-                "the database does not support {unknown:?}: should this subscriber to \
-                 {service} stop responding, no other can take over until it is ended"
-            );
-        }
+        };
         let cursor = client
             .query_opt(
                 "SELECT cursor FROM sub_state WHERE service = $1",
