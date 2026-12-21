@@ -122,6 +122,43 @@ fn count(kind: &str, told: u64) {
         .inc_by(told);
 }
 
+/// The recipients, reasons and reason subjects of `told`, each as a column.
+fn columns(told: &[Told]) -> (Vec<&str>, Vec<&str>, Vec<Option<&str>>) {
+    let dids = told.iter().map(|one| one.0.as_str()).collect();
+    let reasons = told.iter().map(|one| one.1).collect();
+    let subjects = told.iter().map(|one| one.2.as_deref()).collect();
+    (dids, reasons, subjects)
+}
+
+/// Gives `record` the notifications of `from` that it would write itself and deletes the others; a row changes in place, so that no one is notified again.
+async fn pass(
+    txn: &Transaction<'_>,
+    from: &str,
+    record: &Record,
+    sort_at: &str,
+    told: &[Told],
+) -> Result<(), WintermuteError> {
+    let (dids, reasons, subjects) = columns(told);
+    let statement = txn
+        .prepare_cached(
+            "UPDATE notification n SET \"recordUri\" = $2::varchar, \"recordCid\" = $3, \
+               \"sortAt\" = $4, \"reasonSubject\" = told.subject \
+             FROM UNNEST($5::varchar[], $6::varchar[], $7::varchar[]) \
+               AS told(did, reason, subject) \
+             WHERE n.\"recordUri\" = $1 AND n.did = told.did AND n.reason = told.reason \
+               AND NOT EXISTS (SELECT 1 FROM notification m \
+                               WHERE m.did = n.did AND m.\"recordUri\" = $2)",
+        )
+        .await?;
+    let (to, cid) = (&record.at.uri, &record.cid);
+    txn.execute(
+        &statement,
+        &[&from, to, cid, &sort_at, &dids, &reasons, &subjects],
+    )
+    .await?;
+    forget_all(txn, from).await
+}
+
 async fn tell(
     txn: &Transaction<'_>,
     record: &Record,
@@ -132,9 +169,7 @@ async fn tell(
     if told.is_empty() {
         return Ok(());
     }
-    let dids: Vec<&str> = told.iter().map(|one| one.0.as_str()).collect();
-    let reasons: Vec<&str> = told.iter().map(|one| one.1).collect();
-    let subjects: Vec<Option<&str>> = told.iter().map(|one| one.2.as_deref()).collect();
+    let (dids, reasons, subjects) = columns(told);
     let statement = txn
         .prepare_cached(
             "INSERT INTO notification \
@@ -196,7 +231,7 @@ pub async fn post(
     Ok(())
 }
 
-/// Notifies the subject's author of a like or repost with `reasons[0]` and the author of the `via` repost with `reasons[1]`; never the actor, and one person only once.
+/// Notifies the subject's author of a like or repost with `reasons[0]` and the author of the `via` repost with `reasons[1]`; never the actor, one person only once, and no one whom `from`, the like or repost it replaces, already notified.
 pub async fn subject(
     txn: &Transaction<'_>,
     record: &Record,
@@ -204,6 +239,7 @@ pub async fn subject(
     subject: &str,
     via: Option<&str>,
     sort_at: &str,
+    from: Option<&str>,
 ) -> Result<(), WintermuteError> {
     let told = |uri: &str, reason| {
         let did = author(uri).filter(|did| *did != record.at.did)?;
@@ -213,5 +249,8 @@ pub async fn subject(
     let by = via.and_then(|via| told(via, reasons[1]));
     let by = by.filter(|by| of.as_ref().is_some_and(|of| of.0 != by.0));
     let told: Vec<Told> = of.into_iter().chain(by).collect();
+    if let Some(from) = from {
+        pass(txn, from, record, sort_at, &told).await?;
+    }
     tell(txn, record, sort_at, reasons[0], &told).await
 }

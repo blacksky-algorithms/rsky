@@ -1790,27 +1790,31 @@ async fn a_second_like_of_the_same_by_one_person_is_a_duplicate() {
     store_all(&mut stream, &twice).await;
     assert_eq!(w.held().await, ["bob/like/l2 owner/post/p1"]);
     assert_eq!(w.duplicates().await, ["bob/like/l3 of bob/like/l2"]);
-    assert_eq!((w.count().await, w.tellings().await), (2, tellings));
+    assert_eq!((w.count().await, w.tellings().await), (2, tellings.clone()));
 
-    // A like with a smaller URI takes the place of the stored one.
+    // A like with a smaller URI takes the place of the stored one, and its notification with it.
     store_all(&mut stream, &[like(5, "l1", Some(&p1))]).await;
     assert_eq!(w.held().await, ["bob/like/l1 owner/post/p1"]);
     let both = ["bob/like/l2 of bob/like/l1", "bob/like/l3 of bob/like/l1"];
     assert_eq!(w.duplicates().await, both);
     assert_eq!(w.told().await, [told("l1", "p1")]);
+    assert_eq!(w.tellings().await, tellings);
 
     // When the stored like is deleted, the smallest duplicate is stored in its place.
     store_all(&mut stream, &[like(7, "l1", None)]).await;
     assert_eq!(w.held().await, ["bob/like/l2 owner/post/p1"]);
     assert_eq!(w.duplicates().await, ["bob/like/l3 of bob/like/l2"]);
     assert_eq!(w.told().await, [told("l2", "p1")]);
+    assert_eq!(w.tellings().await, tellings);
 
-    // The same happens when the stored like becomes a like of another post.
+    // The same happens when the stored like becomes a like of another post, which is new to that post's author.
     store_all(&mut stream, &[like(8, "l2", Some(&p2))]).await;
     let apart = ["bob/like/l2 owner/post/p2", "bob/like/l3 owner/post/p1"];
     assert_eq!(w.held().await, apart);
     assert_eq!(w.duplicates().await, Vec::<String>::new());
     assert_eq!(w.told().await, [told("l2", "p2"), told("l3", "p1")]);
+    let now = w.tellings().await;
+    assert_eq!((now.len(), now[0]), (2, tellings[0]));
 
     // A stored like that becomes a second like of another post is a duplicate there.
     store_all(&mut stream, &[like(10, "l3", Some(&p2))]).await;
@@ -1847,6 +1851,64 @@ async fn a_second_like_of_the_same_by_one_person_is_a_duplicate() {
         "owner repost carol/repost/x1 owner/post/p2",
     ];
     assert_eq!(w.told().await, all);
+}
+
+/// A like that takes the place of another keeps that like's notifications, and writes only those the other like did not.
+#[tokio::test]
+async fn a_like_that_replaces_another_notifies_no_one_again() {
+    let w = world("passed").await;
+    let limits = Limits::default();
+    let bob = w.did("bob");
+    let p1 = w.uri("owner", "app.bsky.feed.post/p1");
+    let through = w.uri("dana", "app.bsky.feed.repost/rp1");
+    let like = |seq: i64, rkey: &str, record: Option<Value>| {
+        let path = format!("app.bsky.feed.like/{rkey}");
+        commit(seq, &w.space, &bob, &path, record)
+    };
+    let plain = || Some(about("like", &p1));
+    let told = |rkey: &str| format!("owner like bob/like/{rkey} owner/post/p1");
+    let mut stream = w.stream().await.telling(true);
+    let elsewhere = format!("did:web:{}.other.test", w.name);
+    let mut other = w.claimed(&elsewhere).await.telling(true);
+    other.adopt("one", &limits).await.unwrap();
+
+    // The smaller like came through no repost, so the reposter's notification goes with the larger one.
+    let by_repost = Some(by_way_of(about("like", &p1), &through));
+    store_all(&mut stream, &[like(1, "l2", by_repost)]).await;
+    let both = [
+        "dana like-via-repost bob/like/l2 dana/repost/rp1".to_owned(),
+        told("l2"),
+    ];
+    assert_eq!(w.told().await, both);
+    let first = w.tellings().await[..1].to_vec();
+    store_all(&mut stream, &[like(3, "l1", plain())]).await;
+    assert_eq!(
+        (w.told().await, w.tellings().await),
+        (vec![told("l1")], first.clone())
+    );
+
+    // A resend of the stored like hands its notification to another syncer's duplicate, and takes it back.
+    store_all(&mut other, &[like(1, "l3", plain())]).await;
+    let resent = json!({ "$type": "x#sync", "seq": 5, "did": bob, "space": w.space });
+    store_all(&mut stream, &[frame(&resent)]).await;
+    assert_eq!(w.held().await, ["bob/like/l3 owner/post/p1"]);
+    assert_eq!(
+        (w.told().await, w.tellings().await),
+        (vec![told("l3")], first.clone())
+    );
+    assert_eq!(w.awaited().await, Vec::<String>::new());
+    store_all(&mut stream, &[like(7, "l1", plain())]).await;
+    assert_eq!(w.duplicates().await, ["bob/like/l3 of bob/like/l1"]);
+    assert_eq!(
+        (w.told().await, w.tellings().await),
+        (vec![told("l1")], first)
+    );
+
+    // Without notifications, the like that takes the place gets none.
+    let mut stream = stream.telling(false);
+    store_all(&mut stream, &[like(9, "l1", None)]).await;
+    assert_eq!(w.held().await, ["bob/like/l3 owner/post/p1"]);
+    assert_eq!(w.told().await, Vec::<String>::new());
 }
 
 /// A duplicate that another syncer holds is stored when the stored like is removed with its author's records; duplicates removed with it are not.

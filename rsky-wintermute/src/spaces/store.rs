@@ -68,15 +68,17 @@ const PURGE_REST: &str = "\
         GROUP BY 1) g \
   WHERE p.uri = g.uri AND p.uri NOT IN (SELECT uri FROM gone)) ";
 
-/// Deletes the notifications of the records in `gone`.
-const PURGE_TOLD: &str =
-    ", told AS (DELETE FROM notification WHERE \"recordUri\" IN (SELECT uri FROM gone)) ";
+/// Deletes the notifications of the records in `gone`, except of those in `repeated`, whose duplicate takes them over.
+const PURGE_TOLD: &str = "\
+, told AS (DELETE FROM notification WHERE \"recordUri\" IN (SELECT uri FROM gone) \
+  AND \"recordUri\" NOT IN (SELECT uri FROM repeated)) ";
 
-/// Keeps the notifications of the records in `gone` and notes those records as awaited, so that a record that never returns loses them later.
+/// Keeps the notifications of the records in `gone` and notes those records as awaited, so that a record that never returns loses them later; a record in `repeated` is not awaited, because its duplicate takes its notifications over.
 const PURGE_AWAITED: &str = "\
 , awaited AS (INSERT INTO wintermute.space_awaited (uri, \"spaceUri\", did, source) \
   SELECT g.uri, g.\"spaceUri\", g.did, g.source FROM gone g \
   WHERE EXISTS (SELECT 1 FROM notification n WHERE n.\"recordUri\" = g.uri) \
+  AND g.uri NOT IN (SELECT uri FROM repeated) \
   ON CONFLICT (uri) DO NOTHING) ";
 
 fn text<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
@@ -551,10 +553,12 @@ async fn purge(
     let statement = format!(
         "WITH gone AS (DELETE FROM space_record WHERE uri IN \
          (SELECT uri FROM space_record WHERE {filter} LIMIT {PURGE_ROWS}) AND {filter} \
-         RETURNING uri, \"spaceUri\", did, collection, rkey, source){PURGE_REST}{told}\
-         SELECT (SELECT count(*) FROM gone), ARRAY(SELECT DISTINCT d.duplicate_of \
+         RETURNING uri, \"spaceUri\", did, collection, rkey, source) \
+         , repeated AS (SELECT DISTINCT d.duplicate_of AS uri \
            FROM wintermute.space_duplicate d WHERE d.duplicate_of IN (SELECT uri FROM gone) \
-           AND NOT EXISTS (SELECT 1 FROM space_record WHERE uri = d.uri AND {filter}))"
+           AND NOT EXISTS (SELECT 1 FROM space_record WHERE uri = d.uri AND {filter})) \
+         {PURGE_REST}{told}\
+         SELECT (SELECT count(*) FROM gone), ARRAY(SELECT uri FROM repeated)"
     );
     let statement = txn.prepare_cached(&statement).await?;
     let row = txn.query_one(&statement, params).await?;
@@ -596,7 +600,7 @@ fn record_of(row: &Row) -> Option<Record> {
     })
 }
 
-/// Stores the duplicate with the smallest URI in place of the removed like or repost `gone`, and notifies of it if `tells`.
+/// Stores the duplicate with the smallest URI in place of the removed like or repost `gone`, and gives it the notifications of `gone`.
 async fn promote(txn: &Transaction<'_>, gone: &str, tells: bool) -> Result<(), WintermuteError> {
     let statement = txn.prepare_cached(PROMOTE).await?;
     let next = txn.query_opt(&statement, &[&gone]).await?;
@@ -605,7 +609,7 @@ async fn promote(txn: &Transaction<'_>, gone: &str, tells: bool) -> Result<(), W
     let Some((Ok(Kind::Subject(subject)), record)) = next else {
         return Ok(());
     };
-    hold(txn, &record, &subject, tells).await
+    hold(txn, &record, &subject, tells, Some(gone)).await
 }
 
 async fn promote_all(
@@ -679,9 +683,9 @@ async fn delete(
 ) -> Result<(), WintermuteError> {
     let own = "uri = $1 AND source = $2";
     let (_, orphans) = purge(txn, own, &[&at.uri, &source], true).await?;
+    promote_all(txn, &orphans, tells).await?;
     // A resend keeps a record's notifications while the record is absent, so a delete removes them here.
-    notify::forget_gone(txn, &at.uri).await?;
-    promote_all(txn, &orphans, tells).await
+    notify::forget_gone(txn, &at.uri).await
 }
 
 /// Whether the threadgate of the thread that starts at `root` stops `replier` from replying, by the rules the reference appview applies when it indexes a reply.
@@ -748,12 +752,13 @@ fn created(record: &Record) -> String {
     created.map_or_else(|| record.time.clone(), normalize_datetime_always)
 }
 
-/// Stores `record` as its creator's like or repost of the subject and, if `tells`, notifies of it.
+/// Stores `record` as its creator's like or repost of the subject and, if `tells`, notifies of it; the notifications of `from`, the like or repost it replaces, become its own, so that no one is notified again.
 async fn hold(
     txn: &Transaction<'_>,
     record: &Record,
     subject: &Subject,
     tells: bool,
+    from: Option<&str>,
 ) -> Result<(), WintermuteError> {
     let (at, time, created) = (&record.at, &record.time, created(record));
     let statement = format!(
@@ -784,12 +789,14 @@ async fn hold(
     if tells {
         let (of, via) = (&subject.uri, subject.via.as_deref());
         let sort_at = created.as_str().min(time.as_str());
-        notify::subject(txn, record, subject.told, of, via, sort_at).await?;
+        notify::subject(txn, record, subject.told, of, via, sort_at, from).await?;
+    } else if let Some(from) = from {
+        notify::forget_all(txn, from).await?;
     }
     Ok(())
 }
 
-/// Stores a like or repost. One creator's records of one subject count once, as in the reference appview: the record with the smallest URI is stored, and the others are noted as its duplicates and notify no one.
+/// Stores a like or repost. One creator's records of one subject count once: the record with the smallest URI is stored, whatever the order of arrival, and the others are noted as its duplicates and notify no one.
 async fn put_subject(
     txn: &Transaction<'_>,
     record: &Record,
@@ -826,19 +833,18 @@ async fn put_subject(
             notify::forget_all(txn, uri).await
         }
         larger => {
-            if let Some(larger) = larger {
-                // The larger record and its duplicates become duplicates of this one, and its notifications go.
+            if let Some(larger) = &larger {
+                // The larger record and its duplicates become duplicates of this one.
                 let statement = format!(
                     "WITH held AS (DELETE FROM {table} WHERE uri = $1) \
-                     , told AS (DELETE FROM notification WHERE \"recordUri\" = $1) \
                      , rest AS (UPDATE wintermute.space_duplicate SET duplicate_of = $2 \
                        WHERE duplicate_of = $1) \
                      INSERT INTO wintermute.space_duplicate (uri, duplicate_of) VALUES ($1, $2)"
                 );
                 let statement = txn.prepare_cached(&statement).await?;
-                txn.execute(&statement, &[&larger, uri]).await?;
+                txn.execute(&statement, &[larger, uri]).await?;
             }
-            hold(txn, record, subject, tells).await
+            hold(txn, record, subject, tells, larger.as_deref()).await
         }
     }
 }

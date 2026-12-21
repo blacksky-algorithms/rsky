@@ -353,7 +353,8 @@ One person's likes of one post count once, and so do their reposts. The
 record with the smallest record key gets the row in `space_like` or
 `space_repost`. The others are listed in `wintermute.space_duplicate`. When
 the stored record is deleted or changes its subject, the smallest of them
-takes the row.
+takes the row. The reference appview keeps the record it indexed first
+instead; the smallest key gives the same rows in any order of arrival.
 
 #### Removal
 
@@ -371,7 +372,9 @@ public post, the authors of the four posts above a reply, the author of a
 liked or reposted post, and the author of the repost a like or repost came
 through. A recipient gets one row per record and none for their own record.
 A reply marked as violating its threadgate notifies only the accounts it
-mentions. A duplicate like or repost notifies no one.
+mentions. A duplicate like or repost notifies no one. When it takes the
+place of the stored record, that record's rows become its own, so no one is
+notified a second time.
 
 wintermute does not check whether a recipient may see the record. The appview
 checks when it reads the row and before it sends a push. Leave this setting
