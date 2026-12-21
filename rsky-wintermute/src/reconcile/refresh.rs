@@ -12,7 +12,7 @@
 use super::direct::{Options, Rollback, index_repo};
 use crate::SHUTDOWN;
 use crate::types::WintermuteError;
-use deadpool_postgres::Pool;
+use deadpool_postgres::{Object, Pool};
 use rsky_identity::safe_fetch::SafeClient;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -22,6 +22,8 @@ const REFRESH_HOURS: i32 = 24;
 const RETRY_HOURS: i32 = 1;
 /// Actors taken per look at who is due, so that a new author waits for few.
 const BATCH: i64 = 20;
+const REFRESH_LOCK_CLASS: i32 = 6;
+const TURN: &str = "(($1)::int4, hashtext(current_schema()::text))";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Due {
@@ -97,8 +99,23 @@ async fn record_rollback(
     super::request(&client, did, rollback).await
 }
 
-/// Refreshes everyone in one look at who is due, and returns how many.
+/// Refreshes everyone in one look at who is due, and returns how many. Of
+/// several instances on one database, one refreshes at a time.
 pub(crate) async fn refresh_due(pool: &Pool, http: &SafeClient) -> Result<usize, WintermuteError> {
+    // Not of the pool, so that the turn ends with the connection at the latest.
+    let turn = Object::take(pool.get().await?);
+    let claim = format!("SELECT pg_try_advisory_lock{TURN}");
+    let claimed: bool = turn.query_one(&claim, &[&REFRESH_LOCK_CLASS]).await?.get(0);
+    if !claimed {
+        return Ok(0);
+    }
+    let refreshed = refresh_in_turn(pool, http).await;
+    let release = format!("SELECT pg_advisory_unlock{TURN}");
+    turn.execute(&release, &[&REFRESH_LOCK_CLASS]).await?;
+    refreshed
+}
+
+async fn refresh_in_turn(pool: &Pool, http: &SafeClient) -> Result<usize, WintermuteError> {
     let options = Options {
         prune: true,
         missing_only: true,

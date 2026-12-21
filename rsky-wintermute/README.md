@@ -256,8 +256,9 @@ when each is next due: a day after a complete comparison, an hour after one
 that failed, could not read or write a record, or met an export older than
 what is indexed. Such an export is not applied; the account is added to
 `wintermute.reconcile_request` for an operator to reconcile, and removed when
-its host catches up or the reconciliation completes. Without the
-`audience_space` table nothing runs.
+its host catches up or the reconciliation completes. Of several instances on
+one database, one compares at a time. Without the `audience_space` table
+nothing runs.
 
 ### Backpressure
 

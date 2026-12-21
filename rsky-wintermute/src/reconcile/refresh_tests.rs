@@ -606,6 +606,38 @@ async fn a_refresh_that_falls_short_is_tried_again_within_the_hour() {
 }
 
 #[tokio::test]
+#[serial]
+async fn of_two_instances_one_refreshes_at_a_time() {
+    let pool = pool("refresh_turn_test").await;
+    let did = "did:plc:wintermute-refresh-turn";
+    forget(&pool, did).await;
+    register_spaces(&pool, &[(did, true)]).await;
+    let mut server = mockito::Server::new_async().await;
+    serve(&mut server, did, 500, Vec::new()).await;
+    let other = deadpool_postgres::Object::take(pool.get().await.unwrap());
+    let turn = |call: &str| format!("SELECT {call}(6, hashtext(current_schema()::text))");
+    let taken = other.batch_execute(&turn("pg_advisory_lock")).await;
+    taken.unwrap();
+    // SAFETY: serial test; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("PLC_URL", server.url()) };
+    let waiting = refresh_due(&pool, &http()).await;
+    let given = other.batch_execute(&turn("pg_advisory_unlock")).await;
+    let was_scheduled = scheduled(&pool, did).await.is_some();
+    let refreshed = refresh_due(&pool, &http()).await;
+    unsafe { std::env::remove_var("PLC_URL") };
+    given.unwrap();
+    assert_eq!(waiting.unwrap(), 0);
+    assert!(!was_scheduled);
+    assert_eq!(refreshed.unwrap(), 1);
+    assert!(scheduled(&pool, did).await.is_some());
+
+    // The turn ended with the refresh.
+    let free = other.query_one(&turn("pg_try_advisory_lock"), &[]).await;
+    assert!(free.unwrap().get::<_, bool>(0));
+    forget(&pool, did).await;
+}
+
+#[tokio::test]
 async fn without_the_table_there_is_nothing_to_refresh() {
     let pool = pool("refresh_absent_test").await;
     assert_eq!(due(&pool).await.unwrap(), []);
