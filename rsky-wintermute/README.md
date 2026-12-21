@@ -95,10 +95,11 @@ RUST_LOG=info \
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `LABELER_HOSTS` | (empty) | Comma-separated labeler hosts for label subscription |
-| `SPACE_STREAM_HOSTS` | (empty) | Comma-separated syncers whose space streams to follow, each written `did@host` |
-| `SPACE_STREAM_DID` | (none) | The DID wintermute subscribes as; required with `SPACE_STREAM_HOSTS` |
-| `SPACE_STREAM_SIGNING_KEY` | (none) | The k256 signing key of that DID, in hex; required with `SPACE_STREAM_HOSTS` |
+| `SPACE_STREAM_URLS` | (empty) | Comma-separated URLs of the syncers whose space streams to follow |
+| `SPACE_STREAM_DIDS` | (empty) | The DIDs of those syncers, in the same order |
 | `SPACE_STREAM_NOTIFICATIONS` | `false` | `true` to write notifications for space stream records |
+| `SERVICE_DID` | (none) | The DID wintermute signs service tokens as; required with `SPACE_STREAM_URLS` |
+| `SERVICE_SIGNING_KEY` | (none) | The k256 signing key of that DID, in hex; required with `SPACE_STREAM_URLS` |
 | `METRICS_PORT` | `9090` | Port for Prometheus metrics endpoint |
 | `PLC_URL` | `https://plc.directory` | PLC directory used to resolve DID documents |
 | `RUST_LOG` | (none) | Log level (`error`, `warn`, `info`, `debug`, `trace`) |
@@ -274,21 +275,29 @@ nothing runs.
 Records in permissioned spaces are not on the firehose. A syncer such as
 `rsky-daemon` collects them from each writer's PDS and serves them as one
 ordered stream, `network.bsky.jetstream.spaces.subscribeEvents`, to the
-services it admits. When `SPACE_STREAM_HOSTS` is set, wintermute subscribes to
+services it admits. When `SPACE_STREAM_URLS` is set, wintermute subscribes to
 each listed syncer and stores its records in the appview's `space_record`,
 `space_post`, `space_like`, `space_repost` and `space_label` tables. When it
 is not set, nothing runs and those tables need not exist.
 
 #### Configuration
 
-Each entry is the syncer's DID and its hostname, for example
-`did:web:syncer.example@syncer.example`. wintermute addresses its service
-tokens to that DID and records it as the source of every row. The connection
-uses TLS unless the entry gives a private-network address with `http://` or
-`ws://`. Every request carries a service token signed with
-`SPACE_STREAM_SIGNING_KEY`. The syncer must be able to resolve
-`SPACE_STREAM_DID` to the matching public key, and must list that DID among
-its subscribers.
+A syncer is configured by its URL and its DID:
+
+```
+SPACE_STREAM_URLS=https://syncer.example
+SPACE_STREAM_DIDS=did:web:syncer.example
+```
+
+wintermute sends its requests to the URL. It addresses its service tokens to
+the DID and records the DID as the source of every row. For more than one
+syncer, list their URLs and their DIDs in the same order, separated by commas.
+A URL must use `https` unless it is a private-network address, which may use
+`http`.
+
+Every request carries a service token signed with `SERVICE_SIGNING_KEY`. The
+syncer must be able to resolve `SERVICE_DID` to the matching public key, and
+must list that DID among its subscribers.
 
 #### Ordering and resuming
 

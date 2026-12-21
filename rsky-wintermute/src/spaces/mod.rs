@@ -37,25 +37,35 @@ pub struct SpaceStreamManager {
 }
 
 impl SpaceStreamManager {
-    /// Returns `None` when no syncer is configured.
+    /// Pairs each syncer's URL with the DID at the same position; `None` when no syncer is configured.
     pub fn new(
-        hosts: &[String],
+        urls: &[String],
+        dids: &[String],
         did: Option<&str>,
         key: Option<&str>,
         tells: bool,
         database_url: &str,
     ) -> Result<Option<Self>, WintermuteError> {
-        let hosts = hosts.iter().filter(|host| !host.trim().is_empty());
-        let sources: Vec<Source> = hosts
-            .map(|host| Ok(Source::parse(host)?.telling(tells)))
+        let listed = |list: &[String]| -> Vec<String> {
+            let entries = list.iter().filter(|entry| !entry.trim().is_empty());
+            entries.cloned().collect()
+        };
+        let (urls, dids) = (listed(urls), listed(dids));
+        if urls.len() != dids.len() {
+            return Err(WintermuteError::Other(
+                "space stream: SPACE_STREAM_URLS and SPACE_STREAM_DIDS list the same syncers in the same order"
+                    .into(),
+            ));
+        }
+        let sources: Vec<Source> = std::iter::zip(&dids, &urls)
+            .map(|(did, url)| Ok(Source::new(did, url)?.telling(tells)))
             .collect::<Result<_, WintermuteError>>()?;
         if sources.is_empty() {
             return Ok(None);
         }
         let (Some(did), Some(key)) = (did, key) else {
             return Err(WintermuteError::Other(
-                "space stream: SPACE_STREAM_DID and SPACE_STREAM_SIGNING_KEY say who subscribes"
-                    .into(),
+                "space stream: SERVICE_DID and SERVICE_SIGNING_KEY say who subscribes".into(),
             ));
         };
         Ok(Some(Self {
