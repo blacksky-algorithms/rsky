@@ -1,6 +1,6 @@
 [package]
 name = "rsky-daemon"
-version = "1.0.0"
+version = "1.6.0"
 authors = ["Rudy Fraser <him@rudyfraser.com>"]
 description = "Syncer of AT Protocol permissioned spaces, as a library and a service"
 edition = "2021"
@@ -9,7 +9,16 @@ license = "Apache-2.0"
 
 [features]
 default = ["host"]
-host = ["sqlite", "server", "dep:prometheus", "dep:secp256k1"]
+host = [
+    "sqlite",
+    "server",
+    "dep:prometheus",
+    "dep:secp256k1",
+    "dep:tokio-tungstenite",
+    "dep:futures-util",
+    "dep:ciborium",
+    "dep:serde_ipld_dagcbor",
+]
 sqlite = ["dep:rusqlite"]
 server = ["dep:axum", "dep:clap", "dep:tracing-subscriber"]
 test-support = ["dep:axum", "dep:secp256k1"]
@@ -47,15 +56,21 @@ tracing = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 
 rusqlite = { workspace = true, optional = true }
-axum = { version = "0.7", optional = true }
+axum = { version = "0.7", features = ["ws"], optional = true }
 clap = { version = "4", features = ["derive", "env"], optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optional = true }
 secp256k1 = { workspace = true, optional = true }
 prometheus = { version = "0.13", optional = true }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"], optional = true }
+futures-util = { version = "0.3", optional = true }
+ciborium = { version = "0.2", optional = true }
+serde_ipld_dagcbor = { workspace = true, optional = true }
 
 [dev-dependencies]
 rsky-daemon = { path = ".", default-features = false, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 wiremock = "=0.6.3"
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
 tower = { version = "0.4", features = ["util"] }
 tempfile = "3"

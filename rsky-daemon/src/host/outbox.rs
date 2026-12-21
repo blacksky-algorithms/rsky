@@ -478,7 +478,7 @@ mod tests {
                 .unwrap();
                 let record = json!({ "$type": POST, "text": "a".repeat(*length) });
                 tx.execute(
-                    "INSERT INTO records VALUES (?1, 'did:plc:b', ?2, ?3, 'cid', ?4)",
+                    "INSERT INTO records (space_id, repo, collection, rkey, cid, cbor) VALUES (?1, 'did:plc:b', ?2, ?3, 'cid', ?4)",
                     params![
                         space_id,
                         POST,

@@ -1,35 +1,45 @@
 use crate::error::DaemonError;
 use crate::host::db::{self, Wake};
-use crate::host::identity::is_valid_token;
-use crate::host::{Host, HOT_SECS};
+use crate::host::identity::{claimed_issuer, is_valid_token};
+use crate::host::{Blob, Host, HOT_SECS};
 use crate::store::sqlite::db_err;
 use crate::sync::confirm_registration;
 use crate::types::{Did, NotifyToken};
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use lexicon_cid::Cid;
 use rsky_lexicon::com::atproto::space::{
     ConfirmRegistrationInput, NotifySpaceUpdateInput, SpaceUpdateEvent,
 };
 use rsky_space::SpaceId;
 use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const SPACE_REFRESH: &str = "community.blacksky.internal.spaceRefresh";
+const SPACE_BLOB: &str = "community.blacksky.internal.spaceBlob";
 
-fn refuse(status: StatusCode, error: &str, message: &str) -> Response {
+#[derive(Deserialize)]
+struct BlobQuery {
+    space: String,
+    repo: String,
+    cid: String,
+}
+
+pub(crate) fn refuse(status: StatusCode, error: &str, message: &str) -> Response {
     (status, Json(json!({ "error": error, "message": message }))).into_response()
 }
 
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     refuse(StatusCode::UNAUTHORIZED, "InvalidToken", "invalid token")
 }
 
-fn failed(error: &DaemonError) -> Response {
+pub(crate) fn failed(error: &DaemonError) -> Response {
     tracing::error!(%error, "a request could not be served");
     refuse(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -45,11 +55,20 @@ impl Host {
             .route("/xrpc/com.atproto.space.confirmRegistration", post(confirm))
             .route("/xrpc/com.atproto.space.notifySpaceUpdate", post(notice))
             .route("/internal/v1/spaces/refresh", post(refresh))
+            .route("/internal/v1/blob", get(blob))
             .route("/_live", get(|| async { "ok" }))
             .route("/_ready", get(ready))
             .route("/_health", get(ready))
             .route("/metrics", get(metrics))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+            .with_state(self.clone())
+    }
+
+    /// The routes a metrics scraper may read, and nothing else.
+    pub fn metrics_router(self: &Arc<Self>) -> Router {
+        Router::new()
+            .route("/_health", get(ready))
+            .route("/metrics", get(metrics))
             .with_state(self.clone())
     }
 
@@ -69,6 +88,27 @@ impl Host {
                 .map_err(db_err)
             })
             .await
+    }
+
+    /// The entry of `callers` that sent a request to `method`, as its token proves.
+    pub(crate) async fn caller(
+        &self,
+        headers: &HeaderMap,
+        callers: &[String],
+        method: &str,
+    ) -> Option<String> {
+        let token = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+        let token = token.strip_prefix("Bearer ")?;
+        let issuer = claimed_issuer(token).filter(|issuer| callers.contains(issuer))?;
+        let did = Did::parse(&issuer).ok()?;
+        for force in [false, true] {
+            let key = self.resolver.signing_key(&did, force).await;
+            let names = (issuer.as_str(), self.identity.did.as_str(), method);
+            if key.is_ok_and(|key| is_valid_token(token, names, &key, self.now())) {
+                return Some(issuer);
+            }
+        }
+        None
     }
 
     /// Make a space due, and say whether the authority should go on sending
@@ -157,22 +197,67 @@ async fn refresh(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response 
     let Some(issuer) = &host.config.refresh_issuer else {
         return refuse(StatusCode::NOT_FOUND, "NotFound", "refresh is disabled");
     };
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    let (Some(token), Ok(did)) = (token, Did::parse(issuer)) else {
+    let callers = std::slice::from_ref(issuer);
+    if host
+        .caller(&headers, callers, SPACE_REFRESH)
+        .await
+        .is_none()
+    {
         return unauthorized();
-    };
-    let names = (issuer.as_str(), host.identity.did.as_str(), SPACE_REFRESH);
-    for force in [false, true] {
-        let key = host.resolver.signing_key(&did, force).await;
-        if key.is_ok_and(|key| is_valid_token(token, names, &key, host.now())) {
-            host.rediscover.notify_one();
-            return (StatusCode::ACCEPTED, Json(json!({}))).into_response();
-        }
     }
-    unauthorized()
+    host.rediscover.notify_one();
+    (StatusCode::ACCEPTED, Json(json!({}))).into_response()
+}
+
+async fn blob(
+    State(host): State<Arc<Host>>,
+    headers: HeaderMap,
+    Query(query): Query<BlobQuery>,
+) -> Response {
+    let Some(issuer) = &host.config.blob_issuer else {
+        return refuse(StatusCode::NOT_FOUND, "NotFound", "blobs are not served");
+    };
+    let callers = std::slice::from_ref(issuer);
+    if host.caller(&headers, callers, SPACE_BLOB).await.is_none() {
+        return unauthorized();
+    }
+    let (Ok(space), Ok(repo), Ok(cid)) = (
+        SpaceId::parse(&query.space),
+        Did::parse(&query.repo),
+        Cid::try_from(query.cid.as_str()),
+    ) else {
+        return refuse(StatusCode::BAD_REQUEST, "InvalidRequest", "invalid blob");
+    };
+    let (result, response) = match host.blob(&space, &repo, &cid).await {
+        Ok(Blob::Found(bytes)) => {
+            let headers = [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, "no-store"),
+            ];
+            ("found", (headers, bytes).into_response())
+        }
+        Ok(Blob::Missing) => (
+            "missing",
+            refuse(StatusCode::NOT_FOUND, "BlobNotFound", "blob not found"),
+        ),
+        Ok(Blob::Busy) => (
+            "busy",
+            refuse(StatusCode::TOO_MANY_REQUESTS, "Busy", "try again"),
+        ),
+        Err(error) => {
+            tracing::warn!(space = %query.space, repo = %query.repo, cid = %query.cid, %error, "a blob could not be fetched");
+            (
+                "error",
+                refuse(
+                    StatusCode::BAD_GATEWAY,
+                    "UpstreamFailure",
+                    "the blob could not be fetched",
+                ),
+            )
+        }
+    };
+    host.metrics.blob(result);
+    response
 }
 
 async fn ready(State(host): State<Arc<Host>>) -> Response {
