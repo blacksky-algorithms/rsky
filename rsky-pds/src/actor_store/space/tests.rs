@@ -747,11 +747,8 @@ async fn repo_lifecycle_flags_and_listing() {
     // this version writes can produce the shape, since `delete_space` flags
     // `space_def` in the same transaction.
     //
-    // The read gates key on `space_def` alone, so the flag does not refuse a
-    // read. The write path is not so forgiving: `apply_writes_tx` keeps its
-    // own check on the repo row, separate from `require_not_deleted`, and
-    // still refuses with `SpaceDeleted`. Both halves are asserted below,
-    // because they disagree and each is easy to change by accident.
+    // Reads and writes both key on `space_def` now, so the flag refuses
+    // neither: it only drops the space from the listing.
     assert!(store.flag_repo_deleted(&uri).await.unwrap());
     assert!(!store
         .flag_repo_deleted("at://missing/space/x/y")
@@ -764,23 +761,6 @@ async fn repo_lifecycle_flags_and_listing() {
         .await
         .unwrap()
         .is_some());
-    // but a write into that repo is refused, by the repo row alone
-    let err = store
-        .apply_writes(
-            &space,
-            vec![create("b", "no")],
-            vec![],
-            DEFAULT_OPLOG_WINDOW,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            err.downcast_ref::<SpaceStoreError>(),
-            Some(SpaceStoreError::SpaceDeleted(_))
-        ),
-        "{err:?}"
-    );
     assert_eq!(
         uris(store.list_spaces(10, None, None, None).await.unwrap()),
         vec![other.uri(), remote.uri()]
@@ -1669,8 +1649,10 @@ async fn removed_writers_are_collected_after_72_hours() {
 ///
 /// Both answer `RepoNotFound` now. None of the seven read lexicons declares
 /// `SpaceDeleted`, so the gate raises the declared name rather than leaving
-/// each handler to translate. The write paths still raise `SpaceDeleted`,
-/// which `repo_lifecycle_flags_and_listing` pins.
+/// each handler to translate. The write path still raises `SpaceDeleted` --
+/// `authorizeSpaceSync` is the one method whose lexicon declares it -- and
+/// the write assertion below is what pins that, reading the same
+/// `space_def` flag through `require_not_deleted`.
 ///
 /// Raised by `anarres-llm` on #391.
 #[tokio::test]

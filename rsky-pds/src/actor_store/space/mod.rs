@@ -1865,14 +1865,7 @@ fn put_member_row(
 /// Refuse a change to a space its authority has deleted, as part of the
 /// transaction making it.
 fn require_not_deleted(tx: &Transaction, space_uri: &str) -> Result<()> {
-    let deleted: Option<bool> = tx
-        .query_row(
-            "SELECT deleted FROM space_def WHERE space_uri = ?1",
-            [space_uri],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if deleted == Some(true) {
+    if space_is_deleted_in(tx, space_uri)? {
         return Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into());
     }
     Ok(())
@@ -2119,11 +2112,13 @@ fn apply_writes_tx(
 ) -> Result<SpaceCommitResult> {
     let space_uri = space.uri();
     let space_uri = space_uri.as_str();
+    // `space_def` is the only flag consulted, here as in the read gate.
+    // `delete_space` sets `space_repo.deleted` in the same transaction, so a
+    // repo flagged on its own is a state no version writes -- migration 010
+    // clears the one shape that could carry it -- and checking it here as
+    // well only created a split where writes and reads disagreed.
     require_not_deleted(tx, space_uri)?;
     let (prev_rev, mut lthash) = match repo_state_in(tx, space_uri)? {
-        Some(repo) if repo.deleted => {
-            return Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into())
-        }
         Some(repo) => (Some(repo.rev.clone()), repo.lthash()),
         None => (None, LtHash::new()),
     };
