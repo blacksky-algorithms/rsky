@@ -9449,7 +9449,8 @@ async fn a_space_deleted_after_a_write_reads_as_not_found() {
     }
 }
 
-/// Every name a refusal carries is declared by its lexicon.
+/// Sweep the seven space read methods against their vendored lexicons: every
+/// name a refusal carries must be one the method declares.
 ///
 /// The sibling of `responses_carry_the_keys_their_lexicons_declare`, for the
 /// other half of the wire. A client that decodes strictly reads an error body
@@ -9465,8 +9466,17 @@ async fn a_space_deleted_after_a_write_reads_as_not_found() {
 /// seven read methods that do not declare it, then replaced it with
 /// `SpaceNotFound`, which they do declare but which the reference reserves
 /// for a missing host account. Both passed every other test in this file.
+///
+/// **It covers session-authenticated reads only.** Every request below
+/// carries `s.author_token`. A read carrying a *space credential* takes a
+/// different path -- the request guard in `space_auth.rs`, which still
+/// answers `SpaceDeleted`, a name none of these seven declares -- and this
+/// sweep does not reach it. Do not read a pass here as "the wire is
+/// conformant"; read it as "the session path is". Closing the credential
+/// path, and widening this sweep to drive each case twice, is tracked with
+/// the write-side work rather than done here.
 #[tokio::test]
-async fn refusals_carry_the_names_their_lexicons_declare() {
+async fn sweep_session_read_refusals_against_their_lexicons() {
     let s = setup().await;
 
     // A space deleted after it was written to: its repo row survives as a
