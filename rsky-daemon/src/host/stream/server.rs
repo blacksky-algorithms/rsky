@@ -1,6 +1,7 @@
 use super::log::{self, Page};
 use super::query::{Filter, Query};
 use crate::error::DaemonError;
+use crate::host::relay::cursor_key;
 use crate::host::server::{failed, refuse, unauthorized};
 use crate::host::{rows, Host};
 use crate::store::sqlite::db_err;
@@ -13,7 +14,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use rsky_identity::safe_fetch::NetworkPolicy;
 use rsky_space::SpaceId;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -21,6 +22,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 pub const SUBSCRIBE: &str = "network.bsky.jetstream.spaces.subscribeEvents";
 pub const GET_STATUS: &str = "network.bsky.jetstream.spaces.getStatus";
@@ -271,13 +273,45 @@ async fn status(
             return refuse(StatusCode::BAD_REQUEST, "InvalidRequest", &message);
         }
     }
-    match host.db.read(move |tx| describe(tx, limit, &after)).await {
+    let relays = host.config.relay_urls.iter();
+    let relays: Vec<_> = relays
+        .map(|relay| (relay.clone(), host.metrics.is_relay_connected(relay)))
+        .collect();
+    let described = move |tx: &rusqlite::Transaction<'_>| describe(tx, limit, &after, &relays);
+    match host.db.read(described).await {
         Ok(status) => Json(status).into_response(),
         Err(error) => failed(&error),
     }
 }
 
-fn describe(tx: &rusqlite::Transaction<'_>, limit: i64, after: &str) -> Result<Value, DaemonError> {
+/// The relays as the one feed of accounts that the status has: connected if
+/// any of them is, and at the place of the first that is.
+fn account(tx: &rusqlite::Transaction<'_>, relays: &[(Url, bool)]) -> Result<Value, DaemonError> {
+    let heard = relays.iter().find(|(_, is_connected)| *is_connected);
+    let of = heard.or(relays.first()).map(|(relay, _)| cursor_key(relay));
+    let place = "SELECT value FROM meta WHERE key = ?1";
+    let place: Option<i64> = tx
+        .query_row(place, [of], |row| row.get(0))
+        .optional()
+        .map_err(db_err)?;
+    let place = place.map(|seq| seq.to_string()).unwrap_or_default();
+    let mut account = json!({
+        "connected": heard.is_some(), "receivedCursor": place, "appliedCursor": place,
+    });
+    let unheard = relays.iter().filter(|(_, is_connected)| !is_connected);
+    let unheard: Vec<&str> = unheard.map(|(relay, _)| relay.as_str()).collect();
+    if !unheard.is_empty() {
+        account["error"] = format!("not connected: {}", unheard.join(", ")).into();
+    }
+    Ok(account)
+}
+
+fn describe(
+    tx: &rusqlite::Transaction<'_>,
+    limit: i64,
+    after: &str,
+    relays: &[(Url, bool)],
+) -> Result<Value, DaemonError> {
     let (known, completed): (i64, i64) = rows(
         tx,
         "SELECT COUNT(*), COUNT(last_synced_at) FROM spaces
@@ -308,7 +342,7 @@ fn describe(tx: &rusqlite::Transaction<'_>, limit: i64, after: &str) -> Result<V
         "phase": if completed < known { "catchup" } else { "steady" },
         "knownSpaces": known,
         "completedSpaces": completed,
-        "account": { "connected": false, "receivedCursor": "", "appliedCursor": "" },
+        "account": account(tx, relays)?,
     });
     if sources.len() as i64 == limit {
         status["cursor"] = sources[sources.len() - 1]["space"].clone();

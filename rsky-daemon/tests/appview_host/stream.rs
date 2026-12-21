@@ -2045,6 +2045,46 @@ async fn every_relay_named_is_heard_at_the_same_time() {
 }
 
 #[tokio::test]
+async fn the_status_says_how_the_relays_are_heard() {
+    let world = World::new().await;
+    world.post(BOB, 1, "b", "text");
+    let (relay, other) = (world.relay(), world.other_relay());
+    let served = serve_with(&world, &["--relay-url", other.as_str()]).await;
+    catch_up(&served.host).await;
+    let account = || async {
+        let (code, status) = served.status(&world, "").await;
+        assert_eq!(code, 200);
+        assert_output(GET_STATUS, &status);
+        status["account"].clone()
+    };
+    let unheard = format!("not connected: {relay}, {other}");
+    let nowhere = json!({
+        "connected": false, "receivedCursor": "", "appliedCursor": "", "error": unheard,
+    });
+    assert_eq!(account().await, nowhere);
+
+    // What is said of an account that is not held is heard, and no more.
+    let moved = json!({ "seq": 6, "did": "did:plc:carol00000000000000000001", "time": "2027-01-15T08:00:00.000Z" });
+    world.services().other_relayed = vec![frame(&json!({ "op": 1, "t": "#identity" }), &moved)];
+    served.host.listen(&other, SILENCE).await.unwrap();
+    assert_eq!(served.host.check_accounts().await.unwrap(), 2);
+    assert_eq!(to_be_asked(&world), (0, 2));
+    let unheard = format!("not connected: {relay}");
+    let on_other = json!({
+        "connected": true, "receivedCursor": "6", "appliedCursor": "6", "error": unheard,
+    });
+    assert_eq!(account().await, on_other);
+
+    world.services().relayed = vec![frame(
+        &json!({ "op": 1, "t": "#commit" }),
+        &json!({ "seq": 4 }),
+    )];
+    served.host.listen(&relay, SILENCE).await.unwrap();
+    let on_both = json!({ "connected": true, "receivedCursor": "4", "appliedCursor": "4" });
+    assert_eq!(account().await, on_both);
+}
+
+#[tokio::test]
 async fn a_relay_that_says_nothing_of_accounts_is_still_heard_from_where_it_was_left() {
     let world = World::new().await;
     let Served { host, .. } = serve(&world).await;

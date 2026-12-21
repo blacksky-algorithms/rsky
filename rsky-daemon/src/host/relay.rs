@@ -117,7 +117,7 @@ pub fn read_frame(frame: &[u8]) -> Result<(Heard, Option<i64>), DaemonError> {
 }
 
 /// Where the number of the last event heard from `relay` is kept.
-fn cursor_key(relay: &Url) -> String {
+pub(crate) fn cursor_key(relay: &Url) -> String {
     format!("relay:{relay}")
 }
 
@@ -127,7 +127,7 @@ impl Host {
     pub async fn hear(&self, relay: &Url, account: Account) -> Result<bool, DaemonError> {
         let said = state_of(account.active, &account.status);
         let (key, did, seq) = (cursor_key(relay), account.did, account.seq);
-        let is_held = self
+        let is_held: bool = self
             .db
             .write(move |tx| {
                 let held = tx
@@ -158,11 +158,25 @@ impl Host {
     /// Have the host of an account asked, as it may be another than it was.
     async fn hear_moved(&self, did: String) -> Result<(), DaemonError> {
         self.resolver.forget(&did).await?;
+        self.metrics.relay_identity();
+        // Most of what a relay says is of accounts that are not held, and
+        // is not worth a write.
+        let known = did.clone();
+        let held = "SELECT EXISTS (SELECT 1 FROM accounts WHERE did = ?1)";
+        let is_held: bool = self
+            .db
+            .read(move |tx| {
+                tx.query_row(held, [known], |row| row.get(0))
+                    .map_err(db_err)
+            })
+            .await?;
+        if !is_held {
+            return Ok(());
+        }
         let ask = "UPDATE accounts SET ask_at = 0 WHERE did = ?1";
         self.db
             .write(move |tx| tx.execute(ask, [did]).map_err(db_err))
             .await?;
-        self.metrics.relay_identity();
         self.doubted.notify_one();
         Ok(())
     }

@@ -170,6 +170,11 @@ impl HostMetrics {
         self.relay_gaps.with_label_values(&[]).inc();
     }
 
+    pub(crate) fn is_relay_connected(&self, relay: &Url) -> bool {
+        let relay = name_of(relay);
+        self.relay.with_label_values(&[&relay, "connected"]).get() == 1
+    }
+
     pub(crate) fn relay_connected(&self, relay: &Url, is_connected: bool) {
         let (relay, connected) = (name_of(relay), i64::from(is_connected));
         self.relay
