@@ -38,8 +38,7 @@ impl Script {
 }
 
 pub struct Syncer {
-    /// Its `http://` address, usable as the `host` part of `did@host`.
-    pub host: String,
+    pub url: String,
     asked: Arc<Mutex<Vec<String>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -47,7 +46,7 @@ pub struct Syncer {
 impl Syncer {
     pub async fn start(script: Script) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let host = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let asked = Arc::new(Mutex::new(Vec::new()));
         let heads = Arc::clone(&asked);
         let task = tokio::spawn(async move {
@@ -55,7 +54,7 @@ impl Syncer {
                 tokio::spawn(answer(tcp, script.clone(), Arc::clone(&heads)));
             }
         });
-        Self { host, asked, task }
+        Self { url, asked, task }
     }
 
     /// The head of every request so far, in the order they came.

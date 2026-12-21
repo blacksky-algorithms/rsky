@@ -337,8 +337,8 @@ fn an_identity_is_a_did_and_a_key() {
 }
 
 #[test]
-fn a_source_is_written_as_a_did_at_a_host() {
-    let source = Source::parse(" did:web:syncer.test@syncer.example ").unwrap();
+fn a_source_is_a_did_and_a_url() {
+    let source = Source::new(" did:web:syncer.test ", " https://syncer.example ").unwrap();
     assert_eq!(source.did, "did:web:syncer.test");
     assert_eq!(
         source.status_url().as_str(),
@@ -348,30 +348,35 @@ fn a_source_is_written_as_a_did_at_a_host() {
         source.subscribe_url(7).as_str(),
         "wss://syncer.example/xrpc/network.bsky.jetstream.spaces.subscribeEvents?cursor=7&maxMessageSizeBytes=4194304"
     );
-    for (host, stream) in [
+    for (url, stream) in [
         ("http://127.0.0.1:7000/", "ws://127.0.0.1:7000"),
-        ("ws://10.1.2.3", "ws://10.1.2.3"),
+        ("http://10.1.2.3", "ws://10.1.2.3"),
         ("http://[::1]:7000", "ws://[::1]:7000"),
         ("https://8.8.8.8", "wss://8.8.8.8"),
+        ("https://syncer.example:8443", "wss://syncer.example:8443"),
     ] {
-        let source = Source::parse(&format!("did:plc:syncer@{host}")).unwrap();
+        let source = Source::new("did:plc:syncer", url).unwrap();
         let limit = format!("maxMessageSizeBytes={MAX_MESSAGE_BYTES}");
         let expected = format!("{stream}/xrpc/{SUBSCRIBE}?cursor=1&{limit}");
         assert_eq!(source.subscribe_url(1).as_str(), expected);
     }
-    for refused in [
-        "syncer.example",
-        "syncer@syncer.example",
-        "did:web:syncer.test@",
-        "did:web:syncer.test@not a host",
-        "did:web:syncer.test@user@syncer.example",
-        "did:web:syncer.test@syncer.example?x=1",
-        "did:web:syncer.test@syncer.example#x",
-        "did:web:syncer.test@http://syncer.example",
-        "did:web:syncer.test@http://8.8.8.8",
-        "did:web:syncer.test@ws://[2001:4860:4860::8888]",
+    for (did, url) in [
+        ("syncer", "https://syncer.example"),
+        ("", "https://syncer.example"),
+        ("did:web:syncer.test", ""),
+        ("did:web:syncer.test", "syncer.example"),
+        ("did:web:syncer.test", "https://not a host"),
+        ("did:web:syncer.test", "wss://syncer.example"),
+        ("did:web:syncer.test", "https://user@syncer.example"),
+        ("did:web:syncer.test", "https://:secret@syncer.example"),
+        ("did:web:syncer.test", "https://syncer.example/xrpc"),
+        ("did:web:syncer.test", "https://syncer.example?x=1"),
+        ("did:web:syncer.test", "https://syncer.example#x"),
+        ("did:web:syncer.test", "http://syncer.example"),
+        ("did:web:syncer.test", "http://8.8.8.8"),
+        ("did:web:syncer.test", "http://[2001:4860:4860::8888]"),
     ] {
-        assert!(Source::parse(refused).is_err(), "{refused}");
+        assert!(Source::new(did, url).is_err(), "{did} {url}");
     }
 }
 
@@ -1498,25 +1503,33 @@ async fn a_record_that_cannot_be_stored_is_removed_and_a_failure_stops_the_strea
 #[serial_test::serial(shutdown_flag)]
 fn a_manager_follows_the_syncers_it_is_told_of() {
     let url = database_url();
-    let host = "did:web:syncer.test@http://127.0.0.1:9".to_owned();
-    let none = SpaceStreamManager::new(&[], Some(SUBSCRIBER), Some(KEY), &url);
+    let list =
+        |entries: &[&str]| -> Vec<String> { entries.iter().map(ToString::to_string).collect() };
+    let (at, syncer): (&[&str], &[&str]) = (&["http://127.0.0.1:9"], &["did:web:syncer.test"]);
+    let none = SpaceStreamManager::new(&[], &[], Some(SUBSCRIBER), Some(KEY), &url);
     assert!(none.unwrap().is_none());
-    let none = SpaceStreamManager::new(&[String::new(), " ".to_owned()], None, None, &url);
+    let blank = list(&["", " "]);
+    let none = SpaceStreamManager::new(&blank, &blank, None, None, &url);
     assert!(none.unwrap().is_none());
-    for (hosts, did, key) in [
-        (vec![host.clone()], None, Some(KEY)),
-        (vec![host.clone()], Some(SUBSCRIBER), None),
-        (vec![host.clone()], Some(SUBSCRIBER), Some("00")),
-        (
-            vec![host.clone(), "syncer.test".to_owned()],
-            Some(SUBSCRIBER),
-            Some(KEY),
-        ),
+    let unlisted: &[&str] = &[];
+    let not_a_url: &[&str] = &["syncer.test"];
+    for (urls, dids, did, key) in [
+        (at, syncer, None, Some(KEY)),
+        (at, syncer, Some(SUBSCRIBER), None),
+        (at, syncer, Some(SUBSCRIBER), Some("00")),
+        (at, unlisted, Some(SUBSCRIBER), Some(KEY)),
+        (unlisted, syncer, Some(SUBSCRIBER), Some(KEY)),
+        (at, not_a_url, Some(SUBSCRIBER), Some(KEY)),
+        (not_a_url, syncer, Some(SUBSCRIBER), Some(KEY)),
     ] {
-        assert!(SpaceStreamManager::new(&hosts, did, key, &url).is_err());
+        let made = SpaceStreamManager::new(&list(urls), &list(dids), did, key, &url);
+        assert!(made.is_err());
     }
-    let hosts = [host, String::new()];
-    let manager = SpaceStreamManager::new(&hosts, Some(SUBSCRIBER), Some(KEY), &url);
+    let (urls, dids) = (
+        list(&["http://127.0.0.1:9", ""]),
+        list(&[" ", "did:web:syncer.test"]),
+    );
+    let manager = SpaceStreamManager::new(&urls, &dids, Some(SUBSCRIBER), Some(KEY), &url);
     let manager = manager.unwrap().unwrap();
     crate::SHUTDOWN.store(true, Ordering::Relaxed);
     let ran = manager.run();
@@ -1622,7 +1635,7 @@ fn identity() -> Identity {
 }
 
 fn source(w: &World, syncer: &Syncer) -> Source {
-    Source::parse(&format!("{}@{}", w.source, syncer.host)).unwrap()
+    Source::new(&w.source, &syncer.url).unwrap()
 }
 
 /// The claims of the token a request was made with.
@@ -1837,8 +1850,8 @@ async fn a_syncer_is_followed_from_one_connection_to_the_next() {
     );
     let syncer = Syncer::start(Script::of("one", vec![like])).await;
     let from = source(&w, &syncer);
-    let gone = format!("did:web:{}.gone.test@http://127.0.0.1:9", w.name);
-    let gone = Source::parse(&gone).unwrap();
+    let gone = format!("did:web:{}.gone.test", w.name);
+    let gone = Source::new(&gone, "http://127.0.0.1:9").unwrap();
     let identity = identity();
     let before = errors("connection");
     let stop = async {

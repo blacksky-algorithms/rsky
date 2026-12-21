@@ -36,22 +36,31 @@ pub struct Args {
     #[clap(long, env = "LABELER_HOSTS", value_delimiter = ',', default_value = "")]
     labeler_hosts: Vec<String>,
 
-    /// Syncers whose space streams to follow, each written `did@host`.
+    /// URLs of the syncers whose space streams to follow.
     #[clap(
         long,
-        env = "SPACE_STREAM_HOSTS",
+        env = "SPACE_STREAM_URLS",
         value_delimiter = ',',
         default_value = ""
     )]
-    space_stream_hosts: Vec<String>,
+    space_stream_urls: Vec<String>,
 
-    /// The DID that subscribes to those streams.
-    #[clap(long, env = "SPACE_STREAM_DID")]
-    space_stream_did: Option<String>,
+    /// The DIDs of those syncers, in the same order.
+    #[clap(
+        long,
+        env = "SPACE_STREAM_DIDS",
+        value_delimiter = ',',
+        default_value = ""
+    )]
+    space_stream_dids: Vec<String>,
+
+    /// The DID wintermute signs service tokens as.
+    #[clap(long, env = "SERVICE_DID")]
+    service_did: Option<String>,
 
     /// The k256 signing key of that DID, in hex.
-    #[clap(long, env = "SPACE_STREAM_SIGNING_KEY", hide_env_values = true)]
-    space_stream_signing_key: Option<String>,
+    #[clap(long, env = "SERVICE_SIGNING_KEY", hide_env_values = true)]
+    service_signing_key: Option<String>,
 
     #[clap(long, env = "DATABASE_URL")]
     database_url: String,
@@ -109,9 +118,10 @@ fn main() -> Result<()> {
     let backfiller = BackfillerManager::new(Arc::clone(&storage))?.with_generations(generations);
     let indexer = IndexerManager::new(Arc::clone(&storage), &args.database_url)?;
     let spaces = SpaceStreamManager::new(
-        &args.space_stream_hosts,
-        args.space_stream_did.as_deref(),
-        args.space_stream_signing_key.as_deref(),
+        &args.space_stream_urls,
+        &args.space_stream_dids,
+        args.service_did.as_deref(),
+        args.service_signing_key.as_deref(),
         &args.database_url,
     )?;
 
