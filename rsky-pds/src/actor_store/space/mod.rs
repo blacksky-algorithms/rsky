@@ -775,9 +775,18 @@ impl SpaceStore {
     ///
     /// - the seven read methods get `RepoNotFound`, raised directly by the
     ///   read gate in [`readable_repo_state_in`];
-    /// - the write methods get `SpaceNotFound`, because `open_to_write`
+    /// - the *authority's* write gets `SpaceNotFound`: `open_to_write`
     ///   resolves the definition first and maps with `deleted_as_not_found`,
-    ///   so a caller never reaches `require_not_deleted`'s `SpaceDeleted`.
+    ///   so it never reaches `require_not_deleted`'s `SpaceDeleted`.
+    ///
+    /// A *member's* write is a third case and is not refused at all.
+    /// `open_to_write` resolves the definition only when the writer is the
+    /// space's own authority, and `require_not_deleted` then reads
+    /// `space_def` from the member's own store, which has no row for a space
+    /// it does not anchor. So the write succeeds. The beta has a deleted
+    /// space's records stay readable to the member's own account (0016 beta,
+    /// §Space deletion); whether new ones may still be written is not settled
+    /// here, and this is `main`'s behaviour, not this branch's.
     ///
     /// The exception is a caller holding a space credential: `space_auth.rs`
     /// refuses in the request guard, before any handler runs, and does answer
@@ -2047,9 +2056,10 @@ fn space_is_deleted_in(conn: &Connection, space_uri: &str) -> Result<bool> {
 /// have no repo gate at all and answer an empty list or the specific
 /// not-found; rsky refuses all seven, as it did before this change.
 ///
-/// The write paths keep `SpaceDeleted`: `require_not_deleted` and
-/// `apply_writes_tx` raise it, and the request guard in `space_auth.rs`
-/// answers it to a caller holding a space credential before any handler runs.
+/// The write path keeps `SpaceDeleted`, raised by `require_not_deleted` --
+/// `apply_writes_tx` reaches it only through that call, having lost its own
+/// check on the repo row. The request guard in `space_auth.rs` answers the
+/// same name to a caller holding a space credential, before any handler runs.
 fn readable_repo_state_in(conn: &Connection, space_uri: &str) -> Result<Option<SpaceRepoState>> {
     if space_is_deleted_in(conn, space_uri)? {
         return Err(SpaceStoreError::RepoNotFound(space_uri.to_string()).into());
