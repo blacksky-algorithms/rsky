@@ -252,6 +252,7 @@ pub static DB_RECYCLE_TIMEOUT: LazyLock<Option<Duration>> =
     LazyLock::new(|| timeout_from_env("DB_RECYCLE_TIMEOUT_SECS", DEFAULT_DB_RECYCLE_TIMEOUT_SECS));
 
 /// How long a pooled connection may live before it is closed and replaced; `0` disables.
+/// Each connection lives up to a tenth longer than this, by a spread of its own.
 ///
 /// Every connection carries the bulk staging temp tables, and a temp table keeps the
 /// `relfrozenxid` of its last write for as long as its session lives. Autovacuum cannot
@@ -318,8 +319,21 @@ pub fn create_pg_pool(
     Ok(pool)
 }
 
+/// Up to a tenth of `max_age`, so connections opened together do not all reconnect, and
+/// rerun their session setup, in the same moment.
+fn max_age_spread(seed: u64, max_age: Duration) -> Duration {
+    let thousandths = u32::try_from(seed % 1000).unwrap_or_default();
+    max_age / 10 * thousandths / 1000
+}
+
 fn past_max_age(metrics: &deadpool_postgres::Metrics, max_age: Option<Duration>) -> bool {
-    max_age.is_some_and(|max_age| metrics.age() >= max_age)
+    use std::hash::{Hash, Hasher};
+
+    max_age.is_some_and(|max_age| {
+        let mut created = std::hash::DefaultHasher::new();
+        metrics.created.hash(&mut created);
+        metrics.age() >= max_age + max_age_spread(created.finish(), max_age)
+    })
 }
 
 /// Close idle connections past `max_age`. The checkout hook only sees connections that are
@@ -672,8 +686,28 @@ mod tests {
     fn a_connection_is_past_its_maximum_age_only_once_it_has_lived_that_long() {
         let max_age = Duration::from_secs(60);
         assert!(!past_max_age(&metrics_aged(Duration::ZERO), Some(max_age)));
-        assert!(past_max_age(&metrics_aged(max_age), Some(max_age)));
+        assert!(!past_max_age(
+            &metrics_aged(max_age - Duration::from_secs(1)),
+            Some(max_age)
+        ));
+        assert!(past_max_age(
+            &metrics_aged(max_age * 11 / 10),
+            Some(max_age)
+        ));
         assert!(past_max_age(&metrics_aged(max_age * 2), Some(max_age)));
+    }
+
+    #[test]
+    fn the_maximum_age_spread_stays_under_a_tenth() {
+        let max_age = Duration::from_secs(1000);
+        assert_eq!(max_age_spread(0, max_age), Duration::ZERO);
+        assert_eq!(max_age_spread(500, max_age), Duration::from_secs(50));
+        assert_eq!(max_age_spread(999, max_age), Duration::from_millis(99_900));
+        assert_eq!(max_age_spread(1000, max_age), Duration::ZERO);
+        assert_eq!(
+            max_age_spread(u64::MAX, max_age),
+            Duration::from_millis(61_500)
+        );
     }
 
     #[test]
