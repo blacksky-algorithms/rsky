@@ -1,54 +1,57 @@
-//! The services that say which spaces to sync and delegate access to them.
+//! Community spaces, each bound to a feed and read with access that accounts delegate.
 
+use super::{base, json_of, send, Binding, SpaceSource, Stage, Tools};
 use crate::auth::{NoopAuthProvider, SyncAssertions, SyncAuthProvider};
 use crate::error::DaemonError;
-use crate::host::Host;
+use crate::host::config::HostConfig;
 use crate::types::SecretString;
 use async_trait::async_trait;
 use rsky_space::SpaceId;
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
-/// A space as the service listing it knows it. Its generation is higher each
-/// time the space is bound to a feed anew.
-#[derive(Debug, Clone)]
-pub struct Binding {
-    pub space: SpaceId,
-    pub generation: i64,
-    pub state: String,
-}
-
-/// The space is registered, and waits for a syncer to hold its records.
-pub const REGISTERED: &str = "host_registered";
-pub const ACTIVE: &str = "active";
-/// The space waits for its syncers to have deleted their copies.
-pub const DELETING: &str = "deleting";
-
 pub const ACK_OBSERVED: &str = "community.blacksky.space.ackSyncersObserved";
 pub const ACK_DELETED: &str = "community.blacksky.space.ackDeleted";
 
-fn failed(error: reqwest::Error) -> DaemonError {
-    DaemonError::UpstreamHttp {
-        status: error.status().map_or(0, |status| status.as_u16()),
-        error: "RequestFailed".into(),
-        message: error.without_url().to_string(),
+struct Service {
+    url: String,
+    key: SecretString,
+}
+
+pub(super) struct Community {
+    tools: Tools,
+    authority: Option<String>,
+    space_type: String,
+    spaces: Option<Service>,
+    auth: Option<Service>,
+    feeds: Option<(String, String)>,
+}
+
+impl Community {
+    pub(super) fn new(config: &HostConfig, tools: Tools) -> Self {
+        let service = |url: &Option<String>, key: &str| {
+            url.as_deref().map(|url| Service {
+                url: base(url),
+                key: SecretString::new(key),
+            })
+        };
+        let feeds = config.feeds_url.as_deref();
+        Self {
+            tools,
+            authority: config.authority.clone(),
+            space_type: config.space_type.clone(),
+            spaces: service(&config.spaces_url, &config.spaces_key),
+            auth: service(&config.auth_url, &config.auth_key),
+            feeds: feeds.map(|url| (base(url), config.feeds_did.clone())),
+        }
     }
 }
 
-async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, DaemonError> {
-    let response = request.send().await.map_err(failed)?;
-    response.error_for_status().map_err(failed)
-}
-
-async fn json_of<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T, DaemonError> {
-    send(request).await?.json().await.map_err(failed)
-}
-
-impl Host {
-    /// Every space listed, or `None` when no service lists them.
-    pub(crate) async fn list_spaces(&self) -> Result<Option<Vec<Binding>>, DaemonError> {
+#[async_trait]
+impl SpaceSource for Community {
+    async fn list(&self) -> Result<Option<Vec<Binding>>, DaemonError> {
         #[derive(Deserialize)]
         struct Entry {
             space: String,
@@ -59,20 +62,15 @@ impl Host {
         struct Listing {
             spaces: Vec<Entry>,
         }
-        let Some(url) = &self.config.spaces_url else {
+        let Some(service) = &self.spaces else {
             return Ok(None);
         };
         let listing: Listing = json_of(
-            self.http
-                .get(format!("{}/admin/sync-spaces", url.trim_end_matches('/')))
-                .query(
-                    &self
-                        .config
-                        .authority
-                        .as_ref()
-                        .map(|did| [("authority", did)]),
-                )
-                .header("X-RSKY-KEY", &self.config.spaces_key),
+            self.tools
+                .http
+                .get(format!("{}/admin/sync-spaces", service.url))
+                .query(&self.authority.as_ref().map(|did| [("authority", did)]))
+                .header("X-RSKY-KEY", service.key.as_str()),
         )
         .await?;
         let mut spaces = Vec::with_capacity(listing.spaces.len());
@@ -81,9 +79,8 @@ impl Host {
                 tracing::error!(space = entry.space, "a listed space has no valid URI");
                 continue;
             };
-            let wanted = space.space_type == self.config.space_type
+            let wanted = space.space_type == self.space_type
                 && self
-                    .config
                     .authority
                     .as_ref()
                     .is_none_or(|authority| *authority == space.authority);
@@ -98,41 +95,45 @@ impl Host {
         Ok(Some(spaces))
     }
 
-    /// Tell the service listing the spaces how far this syncer is with one.
-    pub(crate) async fn acknowledge(
+    async fn acknowledge(
         &self,
-        method: &str,
+        stage: Stage,
         space: &SpaceId,
         generation: i64,
     ) -> Result<(), DaemonError> {
-        let Some(url) = &self.config.feeds_url else {
+        let Some((url, did)) = &self.feeds else {
             return Ok(());
         };
-        let token = self
-            .identity
-            .mint(&self.config.feeds_did, method, self.now());
+        let method = match stage {
+            Stage::Observed => ACK_OBSERVED,
+            Stage::Deleted => ACK_DELETED,
+        };
         send(
-            self.http
-                .post(format!("{}/xrpc/{method}", url.trim_end_matches('/')))
-                .bearer_auth(token)
+            self.tools
+                .http
+                .post(format!("{url}/xrpc/{method}"))
+                .bearer_auth(self.tools.mint(did, method))
                 .json(&json!({ "space": space.uri(), "generation": generation })),
         )
         .await?;
         Ok(())
     }
 
-    /// What authorizes this syncer for the space bound at `generation`.
-    pub(crate) fn auth_provider(&self, generation: i64) -> Arc<dyn SyncAuthProvider> {
-        match &self.config.auth_url {
-            Some(url) if generation > 0 => Arc::new(Delegated {
-                http: self.http.clone(),
-                url: url.trim_end_matches('/').to_string(),
-                key: SecretString::new(&self.config.auth_key),
+    fn auth_provider(&self, generation: i64) -> Arc<dyn SyncAuthProvider> {
+        match &self.auth {
+            Some(service) if generation > 0 => Arc::new(Delegated {
+                http: self.tools.http.clone(),
+                url: service.url.clone(),
+                key: service.key.clone(),
                 generation,
-                rediscover: self.rediscover.clone(),
+                rediscover: self.tools.rediscover.clone(),
             }),
             _ => Arc::new(NoopAuthProvider),
         }
+    }
+
+    fn ends_spaces(&self) -> bool {
+        true
     }
 }
 

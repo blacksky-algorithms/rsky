@@ -1,0 +1,100 @@
+{
+  "lexicon": 1,
+  "id": "network.bsky.jetstream.spaces.subscribeEvents",
+  "defs": {
+    "main": {
+      "type": "subscription",
+      "description": "Stream every archived and live Jetstream event in seq order, framed per the xrpc.v1.json subprotocol. The kinds, dids, collections, and spaceTypes filters are independent predicates ANDed together; each is match-all when omitted. See the parameter and error descriptions for cursor, filtering, and compression semantics.",
+      "subprotocol": "xrpc.v1.json",
+      "parameters": {
+        "type": "params",
+        "properties": {
+          "cursor": {
+            "type": "integer",
+            "description": "Resume position, inclusive: the server replays events with seq >= cursor and the client dedups the overlap. Values >= 1e15 are interpreted as a unix-microseconds timestamp instead of a seq and translated to the first seq witnessed at or after that instant; a timestamp below the retention floor clamps up to the floor and an #info OutdatedCursor frame is sent. Omitted: start at the live tip."
+          },
+          "kinds": {
+            "type": "array",
+            "maxLength": 5,
+            "items": {
+              "type": "string",
+              "enum": [
+                "commit",
+                "identity",
+                "account",
+                "sync",
+                "scope"
+              ]
+            },
+            "description": "Event kinds to receive; values are the message $type fragment names. Omitted or empty: all kinds, including lifecycle markers. Explicit exclusion of sync, scope, or account excludes the corresponding folding markers. Unknown values are rejected pre-upgrade with HTTP 400 (InvalidRequest)."
+          },
+          "dids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "did"
+            },
+            "maxLength": 10000,
+            "description": "Author DIDs to receive events for. Space-wide deletion markers bypass this filter; repo-specific markers are narrowed by author. Omitted or empty: all authors."
+          },
+          "collections": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxLength": 100,
+            "description": "Collection NSIDs or '<prefix>.*' patterns; constrains which commit events are delivered. Non-commit kinds are unaffected \u2014 combine with kinds=commit for a commits-only collection stream. Rejected pre-upgrade with HTTP 400 (InvalidRequest) when kinds is set and excludes commit, since the filter could never apply. Omitted or empty: all collections."
+          },
+          "spaceTypes": {
+            "type": "array",
+            "maxLength": 100,
+            "items": {
+              "type": "string",
+              "format": "nsid"
+            },
+            "description": "Exact space-type NSIDs across all authorities and space keys. Repeat the parameter to select multiple types. Omitted: all spaces. Empty, invalid, wildcard, and more than 100 values are rejected before upgrade. Scoped events must match a selected type; unscoped account and identity events bypass this selector under their existing kind and author filters. Other unscoped events are excluded."
+          },
+          "maxMessageSizeBytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "default": 0,
+            "description": "Skip events whose uncompressed frame (envelope included) exceeds this many bytes. 0 (default) means no limit."
+          },
+          "zstdDictionary": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Jetstream extension: opt into dict-zstd frame compression with the given zstd dictionary ID (obtained via network.bsky.jetstream.spaces.getZstdDictionary). Frames then arrive as binary websocket messages, each one zstd frame whose decompressed bytes are exactly the xrpc.v1.json text frame. An unknown or retired ID is rejected pre-upgrade with HTTP 400 carrying the current ID."
+          }
+        }
+      },
+      "message": {
+        "schema": {
+          "type": "union",
+          "refs": [
+            "network.bsky.jetstream.subscribeEvents#commit",
+            "network.bsky.jetstream.subscribeEvents#identity",
+            "network.bsky.jetstream.subscribeEvents#account",
+            "network.bsky.jetstream.subscribeEvents#sync",
+            "network.bsky.jetstream.subscribeEvents#scope",
+            "network.bsky.jetstream.subscribeEvents#info"
+          ]
+        }
+      },
+      "errors": [
+        {
+          "name": "ConsumerTooSlow",
+          "description": "The client is far behind the live tip AND reading below the server's floor rate for a sustained window; the server drops adversarially-slow readers. A merely-slow-but-progressing reader is never dropped."
+        },
+        {
+          "name": "CursorTooOld",
+          "description": "Rejected pre-upgrade with HTTP 400, never as a stream error frame: the requested seq cursor is below the server's retention floor. The message carries the floor seq; archive-backfilling clients re-enter backfill from their last durable seq."
+        },
+        {
+          "name": "UnknownZstdDictionary",
+          "description": "Rejected pre-upgrade with HTTP 400, never as a stream error frame: the zstdDictionary ID is unknown or retired. The message carries the current dictionary ID; re-fetch via network.bsky.jetstream.spaces.getZstdDictionary."
+        }
+      ]
+    }
+  }
+}

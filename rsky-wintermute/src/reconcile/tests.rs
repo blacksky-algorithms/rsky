@@ -72,6 +72,13 @@ async fn reset_actor(pool: &Pool, did: &str) {
         "DELETE FROM wintermute.reconcile_fence WHERE did = $1",
         "DELETE FROM wintermute.reconcile_boundary WHERE did = $1",
         "DELETE FROM wintermute.reconcile_journal WHERE did = $1",
+        "DELETE FROM wintermute.reconcile_request WHERE did = $1",
+        "DELETE FROM wintermute.graph_export WHERE did = $1",
+        "DELETE FROM wintermute.graph_revision WHERE strpos(uri, $1) > 0",
+        "DELETE FROM wintermute.graph_duplicate WHERE creator = $1",
+        "DELETE FROM list_block WHERE creator = $1",
+        "DELETE FROM list_item WHERE creator = $1",
+        "DELETE FROM follow WHERE creator = $1",
     ] {
         client.execute(statement, &[&did]).await.unwrap();
     }
@@ -98,7 +105,7 @@ fn note(rkey: &str, text: &str) -> RecordCreateOrUpdateOp {
 }
 
 /// A repository built through the real commit path, exported as a CAR.
-struct TestRepo {
+pub(super) struct TestRepo {
     did: String,
     keypair: Keypair,
     repo: Repo,
@@ -106,7 +113,7 @@ struct TestRepo {
 }
 
 impl TestRepo {
-    async fn create(did: &str, notes: &[(&str, &str)]) -> Self {
+    pub(super) async fn create(did: &str, notes: &[(&str, &str)]) -> Self {
         let keypair = keypair();
         let storage = Arc::new(tokio::sync::RwLock::new(
             MemoryBlockstore::new(None).await.unwrap(),
@@ -124,7 +131,7 @@ impl TestRepo {
         }
     }
 
-    async fn write(&mut self, ops: Vec<RecordWriteOp>) {
+    pub(super) async fn write(&mut self, ops: Vec<RecordWriteOp>) {
         let mut repo = Repo::load(self.storage.clone(), Some(self.repo.cid))
             .await
             .unwrap();
@@ -134,7 +141,7 @@ impl TestRepo {
             .unwrap();
     }
 
-    fn rev(&self) -> String {
+    pub(super) fn rev(&self) -> String {
         self.repo.commit.rev.clone()
     }
 
@@ -142,8 +149,25 @@ impl TestRepo {
         self.repo.cid.to_string()
     }
 
-    async fn car(&self) -> Vec<u8> {
+    pub(super) async fn car(&self) -> Vec<u8> {
         let blocks: BlockMap = self.storage.read().await.blocks.read().await.clone();
+        rsky_repo::car::blocks_to_car_file(Some(&self.repo.cid), blocks)
+            .await
+            .unwrap()
+    }
+
+    /// An export that lacks every block containing `text`.
+    pub(super) async fn car_without(&self, text: &str) -> Vec<u8> {
+        let mut blocks: BlockMap = self.storage.read().await.blocks.read().await.clone();
+        for entry in blocks.entries().unwrap() {
+            if entry
+                .bytes
+                .windows(text.len())
+                .any(|found| found == text.as_bytes())
+            {
+                blocks.delete(entry.cid).unwrap();
+            }
+        }
         rsky_repo::car::blocks_to_car_file(Some(&self.repo.cid), blocks)
             .await
             .unwrap()
@@ -732,6 +756,97 @@ async fn newer_downstream_needs_reset_to_repo() {
     reset_actor(&pool, did).await;
 }
 
+/// Once a reset is confirmed, the boundary and generation refuse older writes, and a revision stored before it must not refuse later ones.
+#[tokio::test]
+async fn a_confirmed_reset_lets_later_graph_events_apply() {
+    let pool = pool().await;
+    let did = "did:plc:wintermute-graph-reset";
+    reset_actor(&pool, did).await;
+    let repo = TestRepo::create(did, &[]).await;
+    let next = |rev: &str| rsky_common::tid::TID::next_str(Some(rev.to_owned())).unwrap();
+    let after_reset = next(&repo.rev());
+    let before_reset = next(&after_reset);
+    let uri = format!("at://{did}/app.bsky.graph.listblock/r");
+    let write = |rev: &str, generation| IndexJob {
+        record: Some(json!({"subject": "at://did:plc:owner/app.bsky.graph.list/l"})),
+        ..job(&uri, "bafy", rev, WriteAction::Update, generation)
+    };
+    IndexerManager::process_job(&pool, &write(&before_reset, None), false)
+        .await
+        .unwrap();
+    let client = pool.get().await.unwrap();
+    // Indexed before progress was kept, so the boundary is lower.
+    client
+        .execute(
+            "DELETE FROM wintermute.did_progress WHERE did = $1",
+            &[&did],
+        )
+        .await
+        .unwrap();
+    let other = format!("at://{did}x/app.bsky.graph.listblock/r");
+    client
+        .execute(
+            "INSERT INTO wintermute.graph_revision (uri, rev) VALUES ($1, 'zzz')",
+            &[&other],
+        )
+        .await
+        .unwrap();
+    let rollback = super::direct::Rollback {
+        export_rev: repo.rev(),
+        known_rev: before_reset.clone(),
+    };
+    super::request(&client, did, &rollback).await.unwrap();
+
+    // Until a reset is confirmed, the kept revision refuses.
+    IndexerManager::process_job(&pool, &write(&after_reset, None), false)
+        .await
+        .unwrap();
+    assert_eq!(stored_revs(&pool, did).await[0].2, before_reset);
+
+    let pds = MockPds::serving(
+        did,
+        repo.car().await,
+        &frontier(did, &repo.root(), &repo.rev(), true),
+    )
+    .await;
+    client
+        .execute(
+            "DELETE FROM wintermute.did_progress WHERE did = $1",
+            &[&did],
+        )
+        .await
+        .unwrap();
+    let reset = ReconcileOptions {
+        reset_to_repo: true,
+        ..options(did)
+    };
+    let report = reconcile(&pool, &pds.client, &reset).await.unwrap();
+    drop(pds);
+    assert_eq!(report.branch, Some(Branch::Ordinary));
+    assert_eq!(report.phantoms_deleted, 1);
+    assert!(stored_revs(&pool, did).await.is_empty());
+    let requests = super::requests(&client).await.unwrap();
+    assert!(requests.iter().all(|(requested, _)| requested != did));
+
+    // Work from before the reset is still refused.
+    let stale = IndexerManager::process_job(&pool, &write(&before_reset, None), false).await;
+    assert!(stale.is_err());
+    IndexerManager::process_job(&pool, &write(&after_reset, report.generation), false)
+        .await
+        .unwrap();
+    assert_eq!(stored_revs(&pool, did).await[0].2, after_reset);
+    let kept: i64 = client
+        .query_one(
+            "SELECT count(*) FROM wintermute.graph_revision WHERE uri = $1",
+            &[&other],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(kept, 1);
+    reset_actor(&pool, did).await;
+}
+
 #[tokio::test]
 async fn an_export_that_does_not_match_the_frontier_is_refused() {
     let pool = pool().await;
@@ -1002,6 +1117,201 @@ async fn a_fence_held_by_another_workflow_is_never_taken_over() {
     assert_eq!(report.branch, Some(Branch::Ordinary));
     drop(pds);
     assert_eq!(fence_holder(&pool, did).await, None);
+    reset_actor(&pool, did).await;
+}
+
+fn graph_op(collection: &str, rkey: &str, record: serde_json::Value) -> RecordWriteOp {
+    let mut record = record;
+    record["$type"] = json!(collection);
+    record["createdAt"] = json!("2026-01-01T00:00:00.000Z");
+    RecordWriteOp::Create(RecordCreateOrUpdateOp {
+        collection: collection.to_owned(),
+        record: serde_json::from_value(record).unwrap(),
+        ..note(rkey, "")
+    })
+}
+
+/// Indexes a graph record, without a `record` row if its collection may skip one.
+async fn index_typed(pool: &Pool, uri: &str, record: serde_json::Value, rev: &str) {
+    let job = IndexJob {
+        record: Some(record),
+        ..job(uri, "bafystale", rev, WriteAction::Create, None)
+    };
+    IndexerManager::process_job(pool, &job, true).await.unwrap();
+}
+
+/// `(rkey, what it points at)` of every graph row and duplicate.
+async fn typed_rows(pool: &Pool, did: &str) -> Vec<(String, String)> {
+    pool.get()
+        .await
+        .unwrap()
+        .query(
+            "SELECT split_part(uri, '/', 5) AS rkey, points_at FROM ( \
+                 SELECT uri, \"subjectDid\" AS points_at, creator FROM follow \
+                 UNION ALL SELECT uri, \"listUri\", creator FROM list_item \
+                 UNION ALL SELECT uri, 'duplicate', creator FROM wintermute.graph_duplicate \
+             ) t WHERE creator = $1 ORDER BY split_part(uri, '/', 5) COLLATE \"C\"",
+            &[&did],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
+/// Graph records indexed without a `record` row must still be found by a reconciliation.
+#[tokio::test]
+async fn graph_rows_without_a_record_are_reconciled() {
+    const FOLLOW: &str = "app.bsky.graph.follow";
+    const ITEM: &str = "app.bsky.graph.listitem";
+    let pool = pool().await;
+    let did = "did:plc:wintermute-typed-only";
+    reset_actor(&pool, did).await;
+    let list = |owner: &str| format!("at://{owner}/app.bsky.graph.list/l");
+    let follow = |subject: &str| json!({"subject": subject});
+    let item = |owner: &str| json!({"subject": "did:plc:a", "list": list(owner)});
+    let uri = |collection: &str, rkey: &str| format!("at://{did}/{collection}/{rkey}");
+
+    // One of the notes is one whose JSON cannot be stored.
+    let mut repo = TestRepo::create(did, &[("aaa", "one"), ("bad", "\\u0000")]).await;
+    repo.write(vec![
+        graph_op(FOLLOW, "changed", follow("did:plc:new")),
+        graph_op(FOLLOW, "missing", follow("did:plc:missing")),
+        graph_op(ITEM, "moved", item("did:plc:another")),
+        graph_op(ITEM, "own", item(did)),
+    ])
+    .await;
+    let rev = repo.rev();
+    let older = "2aaaaaaaaaaaa";
+    index_typed(&pool, &uri(FOLLOW, "changed"), follow("did:plc:old"), older).await;
+    index_typed(&pool, &uri(FOLLOW, "gone"), follow("did:plc:gone"), older).await;
+    index_typed(
+        &pool,
+        &uri(FOLLOW, "gonetoo"),
+        follow("did:plc:gone"),
+        older,
+    )
+    .await;
+    index_typed(&pool, &uri(ITEM, "moved"), item(did), older).await;
+    let client = pool.get().await.unwrap();
+    let held = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+        rows.iter()
+            .map(|(rkey, at)| ((*rkey).to_owned(), (*at).to_owned()))
+            .collect()
+    };
+    let before = held(&[
+        ("changed", "did:plc:old"),
+        ("gone", "did:plc:gone"),
+        ("gonetoo", "duplicate"),
+        ("moved", &list(did)),
+    ]);
+    assert_eq!(typed_rows(&pool, did).await, before);
+    let remember = async |rkey: &str, rev: &str| {
+        client
+            .execute(
+                "INSERT INTO wintermute.graph_revision (uri, rev) VALUES ($1, $2) \
+                 ON CONFLICT (uri) DO UPDATE SET rev = EXCLUDED.rev",
+                &[&uri(FOLLOW, rkey), &rev],
+            )
+            .await
+            .unwrap();
+    };
+    let newer = rsky_common::tid::TID::next_str(Some(rev.clone())).unwrap();
+    let car = repo.car().await;
+    let refused = async |frontier_rev: &str| {
+        let frontier = frontier(did, &repo.root(), frontier_rev, true);
+        let pds = MockPds::serving(did, car.clone(), &frontier).await;
+        let report = reconcile(&pool, &pds.client, &options(did)).await.unwrap();
+        drop(pds);
+        let Some(Refusal::NewerDownstream { uris }) = report.refusal else {
+            panic!("{report:?}");
+        };
+        uris
+    };
+
+    // A row whose own revision is newer than the repository may be right.
+    remember("gone", &newer).await;
+    assert_eq!(refused(&rev).await, [uri(FOLLOW, "gone")]);
+    // Where newer history exists, a row with no known revision may also be newer.
+    let uris = refused(&newer).await;
+    for rkey in ["changed", "gone", "gonetoo"] {
+        assert!(uris.contains(&uri(FOLLOW, rkey)), "{uris:?}");
+    }
+    // An item keeps a record, which tells that this one is older.
+    assert!(!uris.contains(&uri(ITEM, "moved")), "{uris:?}");
+    assert_eq!(typed_rows(&pool, did).await, before);
+
+    // A row that will not go keeps the actor fenced and the revisions kept.
+    client
+        .batch_execute(&format!(
+            "CREATE OR REPLACE FUNCTION wintermute_test_keep() RETURNS trigger AS \
+               $$ BEGIN RETURN NULL; END $$ LANGUAGE plpgsql; \
+             DROP TRIGGER IF EXISTS wintermute_test_keep_follow ON follow; \
+             CREATE TRIGGER wintermute_test_keep_follow BEFORE DELETE ON follow FOR EACH ROW \
+             WHEN (OLD.uri = '{}') EXECUTE FUNCTION wintermute_test_keep();",
+            uri(FOLLOW, "gone")
+        ))
+        .await
+        .unwrap();
+    let rollback = super::direct::Rollback {
+        export_rev: rev.clone(),
+        known_rev: newer.clone(),
+    };
+    super::request(&client, did, &rollback).await.unwrap();
+    let requested = async || {
+        let requests = super::requests(&client).await.unwrap();
+        requests.iter().any(|(requested, _)| requested == did)
+    };
+    let pds = MockPds::serving(did, car.clone(), &frontier(did, &repo.root(), &rev, true)).await;
+    let reset = ReconcileOptions {
+        reset_to_repo: true,
+        ..options(did)
+    };
+    let unfinished = reconcile(&pool, &pds.client, &reset).await;
+    client
+        .batch_execute("DROP TRIGGER wintermute_test_keep_follow ON follow")
+        .await
+        .unwrap();
+    let unfinished = unfinished.unwrap_err().to_string();
+    assert!(
+        unfinished.contains("1 records still differ"),
+        "{unfinished}"
+    );
+    assert!(unfinished.contains(&uri(FOLLOW, "gone")), "{unfinished}");
+    assert_eq!(fence_holder(&pool, did).await.as_deref(), Some("wf-test"));
+    assert!(requested().await);
+
+    // Without this, the newer revision would call for a recovery commit.
+    client
+        .execute(
+            "DELETE FROM wintermute.did_progress WHERE did = $1",
+            &[&did],
+        )
+        .await
+        .unwrap();
+    let report = reconcile(&pool, &pds.client, &reset).await.unwrap();
+    assert_eq!(report.phantoms_deleted, 1);
+    assert_eq!(fence_holder(&pool, did).await, None);
+    assert!(!requested().await);
+    let after = held(&[
+        ("changed", "did:plc:new"),
+        ("missing", "did:plc:missing"),
+        ("own", &list(did)),
+    ]);
+    assert_eq!(typed_rows(&pool, did).await, after);
+    let remembered: i64 = client
+        .query_one(
+            "SELECT count(*) FROM wintermute.graph_revision WHERE strpos(uri, $1) > 0",
+            &[&did],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(remembered, 0);
+    let again = reconcile(&pool, &pds.client, &options(did)).await.unwrap();
+    assert_eq!((again.phantoms_deleted, again.records_overwritten), (0, 0));
+    drop(pds);
     reset_actor(&pool, did).await;
 }
 

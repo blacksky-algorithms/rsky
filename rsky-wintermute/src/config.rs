@@ -185,13 +185,6 @@ pub static LIVE_LIKE_SERIALIZE: LazyLock<bool> = LazyLock::new(|| {
         .unwrap_or(true)
 });
 
-pub static INLINE_CONCURRENCY: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("INLINE_CONCURRENCY")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(100) // Default: 100 concurrent inline indexing tasks (5x pool size)
-});
-
 // Database pool size, applied PER POOL -- and pools are created per relay host and per
 // labeler host, not once globally. The real ceiling is therefore
 //   DB_POOL_SIZE * (relay hosts + labeler hosts)          -- ingester + labels

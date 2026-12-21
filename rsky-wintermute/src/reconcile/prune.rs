@@ -4,8 +4,8 @@
 //! deletes go through the same path the firehose uses.
 
 use super::{Provenance, Source, current_generation};
-use crate::indexer::IndexerManager;
 use crate::indexer::tables::{COLLECTIONS, tables_for, uri_collection};
+use crate::indexer::{IndexerManager, graph};
 use crate::types::{IndexJob, WintermuteError, WriteAction};
 use deadpool_postgres::Pool;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -35,12 +35,14 @@ struct Stored {
 }
 
 /// What a prune found and what it left behind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Pruned {
     /// Indexed records the export lacks.
     pub absent: usize,
     /// Of those, the ones still indexed afterwards.
     pub remaining: usize,
+    /// Items other accounts had put on the actor's lists.
+    pub evicted: usize,
 }
 
 /// How what is indexed differs from an export.
@@ -49,7 +51,7 @@ pub struct Diff {
     /// Export records missing from a table they belong in, or stored with
     /// another CID.
     pub write: HashSet<String>,
-    /// Indexed records the export lacks, in order.
+    /// Indexed records the export lacks or the actor may not have, in order.
     pub delete: Vec<String>,
 }
 
@@ -57,10 +59,12 @@ pub struct Diff {
 #[derive(Debug, Default)]
 pub struct Indexed {
     stored: HashMap<String, Stored>,
-    /// Rows in the collections' own tables.
+    /// Rows in the collections' own tables, or stored as duplicates of one.
     typed: HashMap<String, Stored>,
     /// Rows kept outside the repository, which no export can speak for.
     held: HashSet<String>,
+    /// Items of lists that are not the actor's.
+    disallowed: HashSet<String>,
 }
 
 impl Indexed {
@@ -73,8 +77,9 @@ impl Indexed {
     ) -> Result<Self, WintermuteError> {
         // A like row carrying a space is held outside the repository; the
         // column is read through jsonb so schemas without it match.
-        let mut sql =
-            String::from("SELECT uri, cid, \"indexedAt\", false, false FROM record WHERE did = $1");
+        let mut sql = String::from(
+            "SELECT uri, cid, \"indexedAt\", false, false, false FROM record WHERE did = $1",
+        );
         for tables in COLLECTIONS {
             let listed = own_table(tables.collection).filter(|table| !READ_BY_URI.contains(table));
             let Some(table) = listed else {
@@ -85,18 +90,33 @@ impl Indexed {
             } else {
                 "false"
             };
+            let disallowed = if table == graph::LIST_ITEM.name {
+                format!("NOT {}", graph::owns_list_sql("creator", "\"listUri\""))
+            } else {
+                "false".to_owned()
+            };
             let _ = write!(
                 sql,
-                " UNION ALL SELECT uri, cid, \"indexedAt\", true, {held} \
+                " UNION ALL SELECT uri, cid, \"indexedAt\", true, {held}, {disallowed} \
                  FROM {table} t WHERE creator = $1"
             );
         }
+        let _ = write!(
+            sql,
+            " UNION ALL SELECT uri, cid, indexed_at, true, false, COALESCE(NOT {}, false) \
+             FROM wintermute.graph_duplicate \
+             WHERE uri >= 'at://' || $1 || '/' AND uri < 'at://' || $1 || '0'",
+            graph::owns_list_sql("creator", "list")
+        );
         let client = pool.get().await?;
         let mut indexed = Self::default();
         for row in client.query(&sql, &[&did]).await? {
             let uri: String = row.get(0);
             if row.get(4) {
                 indexed.held.insert(uri.clone());
+            }
+            if row.get(5) {
+                indexed.disallowed.insert(uri.clone());
             }
             let found = Stored {
                 cid: row.get(1),
@@ -169,7 +189,7 @@ impl Indexed {
             .chain(&self.typed)
             .filter(|(uri, row)| {
                 row.indexed_at.as_str() < cutoff
-                    && !present.contains(uri.as_str())
+                    && (!present.contains(uri.as_str()) || self.disallowed.contains(*uri))
                     && !self.held.contains(*uri)
             })
             .map(|(uri, _)| uri.clone())
@@ -197,7 +217,10 @@ async fn still_indexed(pool: &Pool, uris: &[String]) -> Result<usize, Wintermute
         .collect();
     tables.sort_unstable();
     tables.dedup();
-    let mut sql = String::from("SELECT uri FROM record WHERE uri = ANY($1)");
+    let mut sql = String::from(
+        "SELECT uri FROM record WHERE uri = ANY($1) \
+         UNION SELECT uri FROM wintermute.graph_duplicate WHERE uri = ANY($1)",
+    );
     for table in tables {
         let _ = write!(sql, " UNION SELECT uri FROM {table} WHERE uri = ANY($1)");
     }
@@ -205,8 +228,7 @@ async fn still_indexed(pool: &Pool, uris: &[String]) -> Result<usize, Wintermute
     Ok(client.query(&sql, &[&uris]).await?.len())
 }
 
-/// Deletes the records of `did` that a diff against the export at `rev`
-/// found absent.
+/// Deletes the records of `did` absent from the export at `rev`, and the items other accounts put on the actor's lists.
 pub async fn prune(
     pool: &Pool,
     did: &str,
@@ -215,10 +237,11 @@ pub async fn prune(
     cutoff: &str,
     skip_boilerplate: bool,
 ) -> Result<Pruned, WintermuteError> {
+    let evicted = graph::evict_strangers(&mut pool.get().await?, did).await?;
     if absent.is_empty() {
         return Ok(Pruned {
-            absent: 0,
-            remaining: 0,
+            evicted,
+            ..Pruned::default()
         });
     }
     let provenance = Provenance {
@@ -242,5 +265,6 @@ pub async fn prune(
     Ok(Pruned {
         absent: absent.len(),
         remaining: still_indexed(pool, absent).await?,
+        evicted,
     })
 }

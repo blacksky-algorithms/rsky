@@ -408,6 +408,15 @@ pub static INDEXER_ADMISSION_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .unwrap()
 });
 
+pub static AUDIENCE_REFRESH_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "audience_refresh_total",
+        "Repositories compared for limited audiences by outcome: ok, incomplete, rolled_back, failed",
+        &["outcome"]
+    )
+    .unwrap()
+});
+
 pub static INDEXER_STALE_WRITES_SKIPPED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     register_int_counter!(
         "indexer_stale_writes_skipped_total",
