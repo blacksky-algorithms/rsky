@@ -64,6 +64,9 @@ async fn the_binary_stores_what_a_syncer_streams_and_stops_when_told() {
         let clear = format!("DELETE FROM {table} WHERE \"spaceUri\" = $1");
         client.execute(&clear, &[&space]).await.unwrap();
     }
+    let told = "SELECT did, reason FROM notification WHERE \"recordUri\" LIKE $1 || '/%'";
+    let untell = "DELETE FROM notification WHERE \"recordUri\" LIKE $1 || '/%'";
+    client.execute(untell, &[&space]).await.unwrap();
     client
         .batch_execute(&format!(
             "DO $$ BEGIN IF to_regclass('wintermute.space_source') IS NOT NULL THEN \
@@ -105,6 +108,7 @@ async fn the_binary_stores_what_a_syncer_streams_and_stops_when_told() {
         .env("METRICS_PORT", "0")
         .env("SPACE_STREAM_URLS", &syncer.url)
         .env("SPACE_STREAM_DIDS", SOURCE)
+        .env("SPACE_STREAM_NOTIFICATIONS", "true")
         .env("SERVICE_DID", SUBSCRIBER)
         .env("SERVICE_SIGNING_KEY", KEY)
         .stdout(Stdio::null())
@@ -123,6 +127,9 @@ async fn the_binary_stores_what_a_syncer_streams_and_stops_when_told() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(found, expected);
+    let told = client.query(told, &[&space]).await.unwrap();
+    let told: Vec<(String, String)> = told.iter().map(|row| (row.get(0), row.get(1))).collect();
+    assert_eq!(told, [(OWNER.to_owned(), "like".to_owned())]);
     let asked = syncer.asked();
     assert!(asked[0].contains("getStatus"), "{asked:?}");
     assert!(asked[1].contains("subscribeEvents?cursor=1"), "{asked:?}");

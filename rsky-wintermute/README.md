@@ -97,6 +97,7 @@ RUST_LOG=info \
 | `LABELER_HOSTS` | (empty) | Comma-separated labeler hosts for label subscription |
 | `SPACE_STREAM_URLS` | (empty) | Comma-separated URLs of the syncers whose space streams to follow |
 | `SPACE_STREAM_DIDS` | (empty) | The DIDs of those syncers, in the same order |
+| `SPACE_STREAM_NOTIFICATIONS` | `false` | `true` to write notifications for space stream records |
 | `SERVICE_DID` | (none) | The DID wintermute signs service tokens as; required with `SPACE_STREAM_URLS` |
 | `SERVICE_SIGNING_KEY` | (none) | The k256 signing key of that DID, in hex; required with `SPACE_STREAM_URLS` |
 | `METRICS_PORT` | `9090` | Port for Prometheus metrics endpoint |
@@ -207,6 +208,7 @@ Prometheus metrics are exposed at `http://localhost:9090/metrics`:
 - `ingester_websocket_connections` - Active WebSocket connections
 - `space_stream_messages_total` - Space stream messages applied, by kind (`put`, `delete`, `invalid`, `removal`, `other`)
 - `space_stream_errors_total` - Space stream messages not stored (`not_understood`, `invalid`, `refused`) and failures (`store`, `connection`)
+- `space_stream_notifications_total` - Notifications written for space stream records, by kind (`named`, `reply`, `like`, `repost`)
 - `space_stream_cursor` - `seq` of the last message stored, by syncer
 - `space_stream_last_stored_seconds` - Unix time a message was last stored, by syncer
 - `ingester_errors_total` - Ingestion errors by type
@@ -306,6 +308,10 @@ transaction as its `seq`, which is saved in `wintermute.space_source`. A
 stream resumed from the saved `seq` repeats nothing already stored and skips
 nothing.
 
+When several syncers are followed, their transactions run one at a time.
+Storing a like, repost or reply reads rows that another syncer may be
+writing.
+
 A `seq` only has meaning inside one syncer archive. wintermute reads the
 syncer's `archiveId` before every connection and again once connected. If it
 differs from the saved one, wintermute removes everything stored from that
@@ -331,8 +337,24 @@ these checks:
 A record that fails a check is stored in no table. If an edit makes a stored
 record fail a check, the record is removed. A post that quotes a space post
 is marked as violating embedding rules. So is a post that quotes a public
-post whose postgate disables quotes. wintermute does not compute whether a
-reply violates a threadgate, for space posts or for public posts.
+post whose postgate disables quotes.
+
+A reply is checked against the threadgate of its thread when it is stored,
+by the rules the reference appview applies. The author of the root post may
+always reply. Anyone may reply when the thread has no threadgate or the gate
+has no `allow` list. Otherwise a reply needs one of the gate's first five
+rules to let its author in: the root post mentions them, they follow the
+root's author, the root's author follows them, or they are on a named list.
+Follows and lists are read from the public graph. A reply that fails is
+marked as violating the threadgate. A gate that arrives later leaves stored
+replies as they are.
+
+One person's likes of one post count once, and so do their reposts. The
+record with the smallest record key gets the row in `space_like` or
+`space_repost`. The others are listed in `wintermute.space_duplicate`. When
+the stored record is deleted or changes its subject, the smallest of them
+takes the row. The reference appview keeps the record it indexed first
+instead; the smallest key gives the same rows in any order of arrival.
 
 #### Removal
 
@@ -340,6 +362,36 @@ Only the syncer that sent a record removes it. That happens when the record
 is deleted, the writer is removed from the space, the space is deleted, or
 the account is deleted. An unreachable syncer removes nothing, and neither
 does a space that a syncer stops listing.
+
+#### Notifications
+
+With `SPACE_STREAM_NOTIFICATIONS=true`, a stored post, like or repost also
+writes rows to the appview's `notification` table. The recipients match those
+of a public record: the accounts a post mentions, the author of a quoted
+public post, the authors of the four posts above a reply, the author of a
+liked or reposted post, and the author of the repost a like or repost came
+through. A recipient gets one row per record and none for their own record.
+A reply marked as violating its threadgate notifies only the accounts it
+mentions. A duplicate like or repost notifies no one. When it takes the
+place of the stored record, that record's rows become its own, so no one is
+notified a second time.
+
+wintermute does not check whether a recipient may see the record. The appview
+checks when it reads the row and before it sends a push. Leave this setting
+off until the appview does both, because a row triggers a push as soon as it
+is written.
+
+Each version of a record writes its rows once. Replaying a stream from its
+start writes no new rows, and neither does a syncer that resends an author's
+records. A new version of a record replaces the rows of the previous version.
+Rows are deleted with their record, a removed writer, a deleted space or a
+deleted account, whether or not the setting is on.
+
+A resend, or a new archive, removes records that are expected to come back.
+Their rows are kept meanwhile, and the records are listed in
+`wintermute.space_awaited`. A record that has not come back after 30 days
+loses its rows. So does one whose writer, space or account is removed before
+it comes back.
 
 ### Backpressure
 

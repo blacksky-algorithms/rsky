@@ -54,6 +54,10 @@ pub struct Args {
     )]
     space_stream_dids: Vec<String>,
 
+    /// Whether to write notifications for space stream records; `false` unless set to `true`.
+    #[clap(long, env = "SPACE_STREAM_NOTIFICATIONS")]
+    space_stream_notifications: Option<bool>,
+
     /// The DID wintermute signs service tokens as.
     #[clap(long, env = "SERVICE_DID")]
     service_did: Option<String>,
@@ -122,6 +126,7 @@ fn main() -> Result<()> {
         &args.space_stream_dids,
         args.service_did.as_deref(),
         args.service_signing_key.as_deref(),
+        args.space_stream_notifications.unwrap_or_default(),
         &args.database_url,
     )?;
 

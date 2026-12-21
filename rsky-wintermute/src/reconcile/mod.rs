@@ -100,6 +100,31 @@ CREATE TABLE IF NOT EXISTS wintermute.space_source (
     archive text,
     cursor bigint NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS wintermute.space_duplicate (
+    uri text PRIMARY KEY,
+    duplicate_of text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS wintermute.space_awaited (
+    uri text PRIMARY KEY,
+    \"spaceUri\" text NOT NULL,
+    did text NOT NULL,
+    source text NOT NULL,
+    since timestamptz NOT NULL DEFAULT now()
+);
+DO $$ BEGIN
+    IF to_regclass('wintermute.space_duplicate_of') IS NULL THEN
+        CREATE INDEX space_duplicate_of ON wintermute.space_duplicate (duplicate_of);
+    END IF;
+    IF to_regclass('wintermute.space_awaited_author') IS NULL THEN
+        CREATE INDEX space_awaited_author ON wintermute.space_awaited (\"spaceUri\", did);
+    END IF;
+    IF to_regclass('wintermute.space_awaited_did') IS NULL THEN
+        CREATE INDEX space_awaited_did ON wintermute.space_awaited (did);
+    END IF;
+    IF to_regclass('wintermute.space_awaited_source') IS NULL THEN
+        CREATE INDEX space_awaited_source ON wintermute.space_awaited (source, since);
+    END IF;
+END $$;
 COMMIT;";
 
 /// Where a job's data was obtained, captured before the data itself.

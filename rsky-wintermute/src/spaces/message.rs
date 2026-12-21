@@ -34,8 +34,13 @@ pub struct Record {
 pub enum Change {
     Put(Box<Record>),
     Delete(Address),
-    /// An author's records in a space are gone, or are about to be sent again in full.
+    /// The syncer no longer holds any of an author's records in a space.
     RepoRemoved {
+        space: String,
+        did: String,
+    },
+    /// The syncer is about to send all of an author's records in a space again.
+    Resent {
         space: String,
         did: String,
     },
@@ -154,7 +159,7 @@ impl Payload {
             },
             // A sync message without a space is about the author's public repo.
             ("sync", _) if self.space.is_some() => match self.scope()? {
-                (space, Some(did)) => Some(Change::RepoRemoved { space, did }),
+                (space, Some(did)) => Some(Change::Resent { space, did }),
                 _ => None,
             },
             ("account", _) if self.account["status"] == "deleted" => {
