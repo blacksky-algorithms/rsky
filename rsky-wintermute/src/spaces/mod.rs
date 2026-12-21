@@ -46,20 +46,24 @@ impl SpaceStreamManager {
         tells: bool,
         database_url: &str,
     ) -> Result<Option<Self>, WintermuteError> {
-        let listed = |list: &[String]| -> Vec<String> {
-            let entries = list.iter().filter(|entry| !entry.trim().is_empty());
-            entries.cloned().collect()
-        };
-        let (urls, dids) = (listed(urls), listed(dids));
-        if urls.len() != dids.len() {
-            return Err(WintermuteError::Other(
+        let unpaired = || {
+            WintermuteError::Other(
                 "space stream: SPACE_STREAM_URLS and SPACE_STREAM_DIDS list the same syncers in the same order"
                     .into(),
-            ));
+            )
+        };
+        if urls.len() != dids.len() {
+            return Err(unpaired());
         }
-        let sources: Vec<Source> = std::iter::zip(&dids, &urls)
-            .map(|(did, url)| Ok(Source::new(did, url)?.telling(tells)))
-            .collect::<Result<_, WintermuteError>>()?;
+        let mut sources = Vec::new();
+        for (url, did) in std::iter::zip(urls, dids) {
+            // Entries are paired before a blank pair is skipped, so that a stray comma cannot pair a URL with another syncer's DID.
+            match (url.trim().is_empty(), did.trim().is_empty()) {
+                (true, true) => {}
+                (false, false) => sources.push(Source::new(did, url)?.telling(tells)),
+                _ => return Err(unpaired()),
+            }
+        }
         if sources.is_empty() {
             return Ok(None);
         }

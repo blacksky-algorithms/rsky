@@ -2746,7 +2746,19 @@ fn a_manager_follows_the_syncers_it_is_told_of() {
     assert!(none.unwrap().is_none());
     let unlisted: &[&str] = &[];
     let not_a_url: &[&str] = &["syncer.test"];
+    // A blank entry on one side only would pair a URL with another syncer's DID.
+    let gapped: (&[&str], &[&str]) = (
+        &["http://127.0.0.1:9", "", "http://127.0.0.1:10"],
+        &["did:web:syncer.test", "did:web:other.test", ""],
+    );
     for (urls, dids, did, key) in [
+        (gapped.0, gapped.1, Some(SUBSCRIBER), Some(KEY)),
+        (
+            &gapped.0[..2],
+            &[" ", "did:web:syncer.test"],
+            Some(SUBSCRIBER),
+            Some(KEY),
+        ),
         (at, syncer, None, Some(KEY)),
         (at, syncer, Some(SUBSCRIBER), None),
         (at, syncer, Some(SUBSCRIBER), Some("00")),
@@ -2759,7 +2771,7 @@ fn a_manager_follows_the_syncers_it_is_told_of() {
         assert!(made.is_err());
     }
     let (urls, dids) = (
-        list(&["http://127.0.0.1:9", ""]),
+        list(&["", "http://127.0.0.1:9"]),
         list(&[" ", "did:web:syncer.test"]),
     );
     let quiet = SpaceStreamManager::new(&urls, &dids, Some(SUBSCRIBER), Some(KEY), false, &url);
