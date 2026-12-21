@@ -8185,7 +8185,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-common"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "base64ct",
@@ -8820,7 +8820,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-wintermute"
-version = "0.16.3"
+version = "0.17.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",

@@ -99,7 +99,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             name: "follow",
             uri_column: "uri",
         },
-        edit_replaces_own_row: false,
+        edit_replaces_own_row: true,
         dependents: &[],
     },
     CollectionTables {
@@ -108,7 +108,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             name: "actor_block",
             uri_column: "uri",
         },
-        edit_replaces_own_row: false,
+        edit_replaces_own_row: true,
         dependents: &[],
     },
     CollectionTables {
@@ -135,7 +135,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             name: "list_item",
             uri_column: "uri",
         },
-        edit_replaces_own_row: false,
+        edit_replaces_own_row: true,
         dependents: &[],
     },
     CollectionTables {
@@ -144,7 +144,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             name: "list_block",
             uri_column: "uri",
         },
-        edit_replaces_own_row: false,
+        edit_replaces_own_row: true,
         dependents: &[],
     },
     CollectionTables {

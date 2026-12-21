@@ -104,7 +104,6 @@ RUST_LOG=info \
 | `BACKFILLER_BATCH_SIZE` | `1000` | Repos to dequeue per batch |
 | `BACKFILLER_OUTPUT_HIGH_WATER_MARK` | `100000` | Max records in firehose_backfill before backpressure |
 | `BACKFILLER_TIMEOUT_SECS` | `120` | Timeout for fetching repo CAR from PDS |
-| `INLINE_CONCURRENCY` | `100` | Concurrent inline indexing tasks for firehose events |
 | `DB_POOL_SIZE` | `20` | Connections per pool (4 pools: firehose, labels, indexer, backfiller) |
 | `FETCH_ALLOW_PRIVATE` | (unset) | Let repository and status fetches reach private or plain-http hosts (local development only); otherwise only public https hosts are reachable |
 | `RECONCILE_PDS_URL` | (none) | The PDS `reindex_did` reads frontiers and exports from, as a fixed address |
@@ -200,6 +199,7 @@ Prometheus metrics are exposed at `http://localhost:9090/metrics`:
 - `ingester_firehose_live_length` - Current firehose_live queue size
 - `ingester_firehose_backfill_length` - Current firehose_backfill queue size
 - `ingester_label_live_length` - Current label_live queue size
+- `audience_refresh_total` - Repositories compared for limited audiences, by outcome (`ok`, `incomplete`, `rolled_back`, `failed`)
 - `ingester_websocket_connections` - Active WebSocket connections
 - `ingester_errors_total` - Ingestion errors by type
 - `indexer_records_processed_total` - Total records processed
@@ -219,7 +219,46 @@ Prometheus metrics are exposed at `http://localhost:9090/metrics`:
 
 ### Cursor Management
 
-Firehose and label cursors are stored in the PostgreSQL `sub_state` table. On restart, wintermute resumes from the last saved cursor position. Cursors are saved every 20 events.
+Firehose and label cursors are stored in the PostgreSQL `sub_state` table. On restart, wintermute resumes from the last saved cursor position. The firehose cursor is saved every 5 seconds. A label cursor is saved in the same transaction as the labels before it, which are applied in order: a label that cannot be written stops its stream, which reconnects and tries again. One instance at a time follows a labeler, because a labeler may start its numbering over, after which sequences alone do not tell which label is the later. The right to is a lock held by the database connection that stores the labels, so an instance that loses the connection stores nothing more; any other instance waits without connecting to the labeler and, once it has the lock, goes on from the saved cursor. An instance gives the lock up when the labeler cannot be reached within 15 seconds or is not heard from for 60, not even in answer to a ping, and when a write takes too long. If the instance itself stops responding, the database ends its session after 60 seconds; this needs PostgreSQL 14, and on an older server a warning is logged and such an instance has to be stopped by hand.
+
+The lock and the cursor go by the address of the labeler, however `LABELER_HOSTS` has it written. A cursor saved under another spelling is taken over the first time; if there are two, the lower is kept, so that some labels may be repeated but none is missed.
+
+Label services are always reached over TLS, except at a loopback address given with `ws://` or `http://`.
+
+### Edited and deleted follows, blocks and lists
+
+An edit of a follow, block, list item or list block replaces its row, and
+follower counts move only when a row does. `wintermute.graph_revision` keeps
+the revision of the last edit or delete of each address for good, and
+`wintermute.graph_export` the newest repository export applied for each
+actor, so that nothing older is applied: not a create that arrives after its
+delete, and not an old export. A plain create is not remembered, so one whose
+address was deleted and created again can be mistaken if an event in between
+was missed.
+
+The appview holds one row for each relationship, such as one person following
+another. A second record for the same relationship waits in
+`wintermute.graph_duplicate` and takes the row's place when the first is
+deleted or edited away; counts do not move while either remains. Duplicates
+turned away before this table existed are found only when their author is
+indexed again.
+
+A list item belongs to the owner of its list. One in another author's
+repository is not indexed, and an edit that moves an item to such a list
+removes its row. `direct_index --prune` removes rows indexed before this was
+checked, both those of the account and those of others on its lists.
+
+Where the appview has an `audience_space` table, every author in it, and
+every owner of a list such an author blocks, is compared with their
+repository when first seen and daily after that, as by
+`direct_index --missing-only --prune`. `wintermute.audience_refresh` holds
+when each is next due: a day after a complete comparison, an hour after one
+that failed, could not read or write a record, or met an export older than
+what is indexed. Such an export is not applied; the account is added to
+`wintermute.reconcile_request` for an operator to reconcile, and removed when
+its host catches up or the reconciliation completes. Of several instances on
+one database, one compares at a time. Without the `audience_space` table
+nothing runs.
 
 ### Backpressure
 
@@ -256,13 +295,18 @@ reconciliation fetches the export and a fresh, complete frontier from the
 PDS, persists the boundary (the greatest of the previous boundary, the
 frontier, the export's revision, and the PDS's exposed maximum) with a new
 generation before any change, then deletes phantoms, overwrites differing
-records, and inserts missing ones. When the boundary exceeds the export's
+records, and inserts missing ones. What is indexed is read from `record`,
+from the tables of follows, blocks, list items and list blocks, and from
+their remembered duplicates, and read again afterwards: if anything still
+differs, the run fails and the actor stays fenced. When the boundary exceeds the export's
 revision the run ends in the recovery branch: the application fence is
 released so the PDS's recovery commit can be applied, and
 `--verify-recovery` checks that `did_progress.last_commit_cid` names it
 before the PDS mutation fence is released. Otherwise the fence is
-released at once. The `indexer_admission_total{outcome}` metric counts
-gate outcomes.
+released at once. A run with a complete history also clears the actor's
+remembered graph revisions, which the boundary replaces.
+`reindex_did --requested` lists the actors waiting for a reconciliation. The
+`indexer_admission_total{outcome}` metric counts gate outcomes.
 
 ### Recovery
 
