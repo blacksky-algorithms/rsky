@@ -221,7 +221,7 @@ pub struct NotificationRow {
 /// Bulk insert notifications in one statement. Deduped on
 /// `(did, "recordUri", reason)` so replays add nothing.
 pub async fn copy_insert_notifications(
-    client: &deadpool_postgres::Client,
+    client: &impl deadpool_postgres::GenericClient,
     rows: &[NotificationRow],
 ) -> Result<(), WintermuteError> {
     if rows.is_empty() {

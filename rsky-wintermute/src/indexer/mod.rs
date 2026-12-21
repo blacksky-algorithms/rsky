@@ -3110,54 +3110,18 @@ impl IndexerManager {
             let subjects: Vec<&str> = writes.iter().map(|write| write.subject.as_str()).collect();
             Self::ensure_subjects(&client, &subjects).await?;
         }
-        Self::write_graph(&mut client, table, writes, mode, false).await
+        Self::write_graph(&mut client, table, writes, mode).await
     }
 
-    /// Writes graph records and notifies the subjects of follows; a retried batch repeats notifications unless `only_changed` is set.
     async fn write_graph(
         client: &mut deadpool_postgres::Client,
         table: &graph::GraphTable,
         writes: Vec<graph::GraphWrite>,
         mode: graph::Mode,
-        only_changed: bool,
     ) -> Result<(), WintermuteError> {
-        use crate::metrics;
-
-        let mut notifications = if *table == graph::FOLLOW && mode.count {
-            Self::follow_notifications(&writes)
-        } else {
-            Vec::new()
-        };
-        let written = graph::write(client, table, writes, mode).await?;
-        metrics::INDEXER_STALE_WRITES_SKIPPED_TOTAL.inc_by(written.refused.len() as u64);
-        notifications.retain(|row| {
-            !written.refused.contains(&row.record_uri)
-                && (!only_changed || written.changed.contains(&row.record_uri))
-        });
-        if notifications.is_empty() {
-            return Ok(());
-        }
-        bulk::copy_insert_notifications(client, &notifications).await
-    }
-
-    fn follow_notifications(writes: &[graph::GraphWrite]) -> Vec<bulk::NotificationRow> {
-        writes
-            .iter()
-            .filter(|write| !write.subject.is_empty())
-            .map(|write| bulk::NotificationRow {
-                did: write.subject.clone(),
-                author: write.creator.clone(),
-                record_uri: write.uri.clone(),
-                record_cid: write.cid.clone(),
-                reason: "follow",
-                reason_subject: None,
-                sort_at: write
-                    .created_at
-                    .as_str()
-                    .min(write.indexed_at.as_str())
-                    .to_owned(),
-            })
-            .collect()
+        let refused = graph::write(client, table, writes, mode).await?;
+        crate::metrics::INDEXER_STALE_WRITES_SKIPPED_TOTAL.inc_by(refused as u64);
+        Ok(())
     }
 
     /// What a graph record points at: its subject and, for an item, its list.
@@ -3290,7 +3254,7 @@ impl IndexerManager {
             actors.push(&write.subject);
         }
         Self::ensure_subjects(client, &actors).await?;
-        Self::write_graph(client, table, vec![write], mode, true).await
+        Self::write_graph(client, table, vec![write], mode).await
     }
 
     async fn parallel_copy_reposts(

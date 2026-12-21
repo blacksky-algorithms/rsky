@@ -1,5 +1,6 @@
 //! Writes the follow, block, list-item and list-block tables: an edit replaces its row, and a write older than a URI's last edit or delete is refused.
 
+use super::bulk::{self, NotificationRow};
 use crate::types::WintermuteError;
 use deadpool_postgres::{Client, Transaction};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -141,6 +142,18 @@ impl GraphWrite {
             .as_ref()
             .is_none_or(|list| owns_list(&self.creator, list))
     }
+
+    fn follow_notification(&self) -> NotificationRow {
+        NotificationRow {
+            did: self.subject.clone(),
+            author: self.creator.clone(),
+            record_uri: self.uri.clone(),
+            record_cid: self.cid.clone(),
+            reason: "follow",
+            reason_subject: None,
+            sort_at: self.created_at.as_str().min(&self.indexed_at).to_owned(),
+        }
+    }
 }
 
 /// One deleted graph record.
@@ -154,19 +167,10 @@ pub struct GraphDelete {
 /// How a batch is applied.
 #[derive(Debug, Clone, Copy)]
 pub struct Mode {
-    /// Move follower counts with the rows.
+    /// Move follower counts with the rows and notify the subjects of newly indexed follows.
     pub count: bool,
     /// Apply the batch regardless of stored revisions, as a reconciliation needs.
     pub force: bool,
-}
-
-/// The outcome of a batch of writes.
-#[derive(Debug, Default)]
-pub struct Written {
-    /// URIs whose row is new or was replaced.
-    pub changed: HashSet<String>,
-    /// URIs whose stored revision is newer than the write's.
-    pub refused: HashSet<String>,
 }
 
 /// What is stored about a record's URI.
@@ -615,25 +619,25 @@ async fn note_exports(
     Ok(())
 }
 
-/// Applies created and edited records of one collection, all or none.
+/// Applies created and edited records of one collection, all or none, and returns how many it refused as older than what is stored.
 pub async fn write(
     client: &mut Client,
     table: &GraphTable,
     writes: Vec<GraphWrite>,
     mode: Mode,
-) -> Result<Written, WintermuteError> {
+) -> Result<usize, WintermuteError> {
     if writes.is_empty() {
-        return Ok(Written::default());
+        return Ok(0);
     }
     let writes = newest(writes);
     let txn = client.transaction().await?;
     let authors: Vec<String> = writes.iter().map(|write| write.creator.clone()).collect();
     lock_authors(&txn, &authors).await?;
 
-    let mut written = Written::default();
+    let mut refused = 0;
     let mut applied: Vec<&GraphWrite> = Vec::with_capacity(writes.len());
     let mut fresh: Vec<&GraphWrite> = Vec::with_capacity(writes.len());
-    let mut replaced: Vec<String> = Vec::new();
+    let mut rewritten: Vec<String> = Vec::new();
     let mut duplicates: Vec<&str> = Vec::new();
     let mut remembered: Vec<&GraphWrite> = Vec::new();
     let mut unrecorded: Vec<&str> = Vec::new();
@@ -641,7 +645,7 @@ pub async fn write(
     for (write, stored) in writes.iter().zip(stored(&txn, table, &writes).await?) {
         let decision = stored.decide(write, mode.force);
         if decision == Decision::Refuse {
-            written.refused.insert(write.uri.clone());
+            refused += 1;
             continue;
         }
         let belongs = write.belongs();
@@ -657,7 +661,7 @@ pub async fn write(
         if stored.duplicate {
             duplicates.push(&write.uri);
         } else if vacates {
-            replaced.push(write.uri.clone());
+            rewritten.push(write.uri.clone());
         }
         if write.edited || vacates || stored.remembered.is_some() {
             remembered.push(write);
@@ -669,23 +673,23 @@ pub async fn write(
     }
 
     let mut takedowns = Takedowns::new();
-    let replaced = take_replaced(&txn, table, &replaced, &mut takedowns).await?;
+    let replaced = take_replaced(&txn, table, &rewritten, &mut takedowns).await?;
     take_duplicates(&txn, &duplicates, &mut takedowns).await?;
-    written.changed = insert(&txn, table, &fresh).await?;
+    let changed = insert(&txn, table, &fresh).await?;
     let (indexed, duplicates): (Vec<&GraphWrite>, Vec<&GraphWrite>) = fresh
         .into_iter()
-        .partition(|write| written.changed.contains(&write.uri));
+        .partition(|write| changed.contains(&write.uri));
     keep_duplicates(&txn, &duplicates, &takedowns).await?;
-    takedowns.retain(|uri, _| written.changed.contains(uri));
+    takedowns.retain(|uri, _| changed.contains(uri));
     restore_takedowns(&txn, table, &takedowns).await?;
     record(&txn, &applied).await?;
     unrecord(&txn, &unrecorded).await?;
     remember(&txn, &remembered).await?;
     note_exports(&txn, &exports).await?;
 
-    let indexed: Vec<Relationship> = indexed.iter().map(|write| write.relationship()).collect();
+    let held: Vec<Relationship> = indexed.iter().map(|write| write.relationship()).collect();
     let mut vacated: BTreeSet<Relationship> = replaced.iter().cloned().collect();
-    for relationship in &indexed {
+    for relationship in &held {
         vacated.remove(relationship);
     }
     let promoted = promote(&txn, table, &vacated).await?;
@@ -694,13 +698,19 @@ pub async fn write(
         for follow in &replaced {
             counts.follow(follow, -1);
         }
-        for follow in indexed.iter().chain(&promoted) {
+        for follow in held.iter().chain(&promoted) {
             counts.follow(follow, 1);
         }
         counts.apply(&txn).await?;
+        let notifications: Vec<NotificationRow> = indexed
+            .iter()
+            .filter(|follow| !follow.subject.is_empty() && !rewritten.contains(&follow.uri))
+            .map(|follow| follow.follow_notification())
+            .collect();
+        bulk::copy_insert_notifications(&txn, &notifications).await?;
     }
     txn.commit().await?;
-    Ok(written)
+    Ok(refused)
 }
 
 /// Deletes records of one collection, all or none, storing each delete's revision whether or not a row existed.

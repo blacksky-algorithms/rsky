@@ -587,6 +587,33 @@ async fn counts_move_only_when_a_follow_changes() {
 }
 
 #[tokio::test]
+async fn only_a_newly_indexed_follow_notifies_its_subject() {
+    let pool = pool();
+    for path in [Path::Single, Path::Batch] {
+        let author = Author::new(&pool, "notify", path, true).await;
+        let follow = graph::FOLLOW.collection;
+        let [a, c] = ["a", "c"].map(|name| author.target(name));
+
+        author
+            .apply(vec![author.job(Create, follow, "r", "a", "3a")])
+            .await;
+        assert_eq!(author.notified().await, [a.clone()], "{path:?}");
+
+        let edit = author.job(Update, follow, "r", "b", "3b");
+        for delivery in ["first", "repeated"] {
+            author.apply(vec![edit.clone()]).await;
+            assert_eq!(author.notified().await, [a.clone()], "{path:?} {delivery}");
+        }
+
+        // An edit can be the first event indexed for a record.
+        author
+            .apply(vec![author.job(Update, follow, "s", "c", "3c")])
+            .await;
+        assert_eq!(author.notified().await, [a, c], "{path:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_lost_count_row_is_not_created_negative() {
     let pool = pool();
     let author = Author::new(&pool, "negative", Path::Batch, true).await;
@@ -1052,7 +1079,9 @@ async fn a_failed_write_leaves_nothing_behind() {
              CREATE TABLE graph_failed_test.follow (LIKE public.follow INCLUDING ALL, \
                CHECK (\"subjectDid\" NOT LIKE '%-bad')); \
              CREATE TABLE graph_failed_test.actor_block (LIKE public.actor_block INCLUDING ALL, \
-               CHECK (\"subjectDid\" NOT LIKE '%-bad'));",
+               CHECK (\"subjectDid\" NOT LIKE '%-bad')); \
+             CREATE TABLE graph_failed_test.notification (LIKE public.notification INCLUDING ALL, \
+               CHECK (did NOT LIKE '%-unnotified'));",
         )
         .await
         .unwrap();
@@ -1068,6 +1097,12 @@ async fn a_failed_write_leaves_nothing_behind() {
     assert_eq!(author.counts(&author.did).await, None);
 
     let follow = graph::FOLLOW.collection;
+    let unnotified = author.job(Create, follow, "r", "unnotified", "3a");
+    let results = author.try_apply(vec![unnotified], GateMode::Normal).await;
+    assert!(results[0].is_err());
+    author.assert_holds(follow, None).await;
+    assert_eq!(author.counts(&author.did).await, None);
+
     author
         .apply(vec![author.job(Create, follow, "r", "a", "3a")])
         .await;
@@ -1344,10 +1379,10 @@ async fn empty_batches_are_no_work() {
         count: true,
         force: false,
     };
-    let written = graph::write(&mut client, &graph::FOLLOW, Vec::new(), mode)
+    let refused = graph::write(&mut client, &graph::FOLLOW, Vec::new(), mode)
         .await
         .unwrap();
-    assert!(written.changed.is_empty() && written.refused.is_empty());
+    assert_eq!(refused, 0);
     graph::delete(&mut client, &graph::FOLLOW, &[], mode)
         .await
         .unwrap();
