@@ -745,9 +745,13 @@ async fn repo_lifecycle_flags_and_listing() {
     // shape, and migration 010 clears exactly it -- a member's repo marked
     // deleted for another account's space "stay[s] theirs to read". Nothing
     // this version writes can produce the shape, since `delete_space` flags
-    // `space_def` in the same transaction, and the read gates key on
-    // `space_def` alone. So the flag does not refuse the read: it only drops
-    // the space from the listing.
+    // `space_def` in the same transaction.
+    //
+    // The read gates key on `space_def` alone, so the flag does not refuse a
+    // read. The write path is not so forgiving: `apply_writes_tx` keeps its
+    // own check on the repo row, separate from `require_not_deleted`, and
+    // still refuses with `SpaceDeleted`. Both halves are asserted below,
+    // because they disagree and each is easy to change by accident.
     assert!(store.flag_repo_deleted(&uri).await.unwrap());
     assert!(!store
         .flag_repo_deleted("at://missing/space/x/y")
@@ -760,6 +764,23 @@ async fn repo_lifecycle_flags_and_listing() {
         .await
         .unwrap()
         .is_some());
+    // but a write into that repo is refused, by the repo row alone
+    let err = store
+        .apply_writes(
+            &space,
+            vec![create("b", "no")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<SpaceStoreError>(),
+            Some(SpaceStoreError::SpaceDeleted(_))
+        ),
+        "{err:?}"
+    );
     assert_eq!(
         uris(store.list_spaces(10, None, None, None).await.unwrap()),
         vec![other.uri(), remote.uri()]
