@@ -41,7 +41,7 @@ pub struct Pruned {
     pub absent: usize,
     /// Of those, the ones still indexed afterwards.
     pub remaining: usize,
-    /// Items others had put on the actor's lists.
+    /// Items other accounts had put on the actor's lists.
     pub evicted: usize,
 }
 
@@ -59,7 +59,7 @@ pub struct Diff {
 #[derive(Debug, Default)]
 pub struct Indexed {
     stored: HashMap<String, Stored>,
-    /// Rows in the collections' own tables, or remembered as duplicates of one.
+    /// Rows in the collections' own tables, or stored as duplicates of one.
     typed: HashMap<String, Stored>,
     /// Rows kept outside the repository, which no export can speak for.
     held: HashSet<String>,
@@ -228,8 +228,7 @@ async fn still_indexed(pool: &Pool, uris: &[String]) -> Result<usize, Wintermute
     Ok(client.query(&sql, &[&uris]).await?.len())
 }
 
-/// Deletes the records of `did` that a diff against the export at `rev`
-/// found absent, and what others put on the actor's lists.
+/// Deletes the records of `did` absent from the export at `rev`, and the items other accounts put on the actor's lists.
 pub async fn prune(
     pool: &Pool,
     did: &str,

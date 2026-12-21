@@ -113,7 +113,7 @@ mod indexer_tests {
             "calendar_rsvp",
         ];
 
-        // Deletes are remembered, and would refuse the next run's creates.
+        // Stored delete revisions would refuse the next run's creates.
         for (table, column) in [
             ("graph_revision", "uri"),
             ("graph_duplicate", "uri"),
@@ -4333,7 +4333,7 @@ mod indexer_tests {
             .await
             .unwrap();
 
-        // Indexed behind the stale row, the re-created follow is remembered.
+        // The re-created follow is stored as a duplicate while the stale row holds the relationship.
         IndexerManager::process_job(&pool, &recreated, true)
             .await
             .unwrap();
@@ -4489,7 +4489,7 @@ mod indexer_tests {
             IndexerManager::process_job(&pool, job, true).await.unwrap();
         }
 
-        // The re-created item is remembered behind the stale row.
+        // The re-created item is stored as a duplicate while the stale row holds the relationship.
         let repo = vec![(recreated.uri.clone(), recreated.cid.clone())];
         let diff = prune_diff(&pool, did, &repo, PRUNE_CUTOFF).await;
         assert_eq!(diff.delete, [stale.uri.clone()]);

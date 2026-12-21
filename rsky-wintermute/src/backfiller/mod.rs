@@ -17,10 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// The host of an actor's repository.
-///
-/// `PLC_URL` names the PLC directory, as for the ingester, so a network with
-/// its own directory can be indexed; unset, the public one.
+/// The PDS that hosts an actor's repo, resolved through the PLC directory at `PLC_URL` or the public one if unset.
 pub async fn resolve_pds(did: &str) -> Result<String, WintermuteError> {
     let resolver = IdResolver::new(IdentityResolverOpts {
         timeout: None,

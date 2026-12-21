@@ -15,18 +15,17 @@ const STREAM_LOCK_CLASS: i32 = 3;
 /// How long a subscriber may hold a label stream without making progress.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// To reach the service, up to the end of the websocket handshake.
+    /// Time allowed to connect, up to the end of the websocket handshake.
     pub connect: Duration,
-    /// Without a message from the service, or an answer to a ping.
+    /// Time allowed without a message from the labeler or an answer to a ping.
     pub silence: Duration,
-    /// Without a query, after which the database ends the session and with
-    /// it the claim.
+    /// Time without a query before the database ends the session, and with it the claim.
     pub idle: Duration,
-    /// For one statement.
+    /// Time allowed for one statement.
     pub statement: Duration,
-    /// Between attempts to claim a stream another subscriber has.
+    /// Wait between attempts to claim a stream another subscriber holds.
     pub claim_again: Duration,
-    /// Between the end of one connection and the next.
+    /// Wait between the end of one connection and the next.
     pub reconnect: Duration,
 }
 
@@ -43,8 +42,7 @@ impl Default for Limits {
     }
 }
 
-/// Changes settings of one session only, and returns those that the server
-/// is too old to have.
+/// Changes settings for this session only; returns those the server is too old to have.
 pub(super) async fn configure(
     client: &ClientWrapper,
     settings: &[(&'static str, String)],
@@ -99,8 +97,7 @@ impl Outcome {
         outcome
     }
 
-    /// A negation reaches every CID because the appview does not let one row
-    /// cancel another.
+    /// A negation reaches every CID because the appview does not let one row cancel another.
     fn apply(&mut self, label: &Label) {
         let text = |value: &str| value.replace('\0', "");
         let (src, uri, val) = (text(&label.src), text(&label.uri), text(&label.val));
@@ -128,12 +125,7 @@ impl Outcome {
     }
 }
 
-/// The events nobody has stored yet, given what was `received` before them
-/// and the stream's cursor.
-///
-/// A sequence lower than the one before it means that the service started its
-/// numbering over, which another subscriber has already stored if the cursor
-/// is below what was received here.
+/// The events not yet stored, given the last sequence `received` and the cursor; a lower sequence means the labeler restarted its numbering.
 fn unstored(events: &[LabelEvent], mut received: i64, mut cursor: i64) -> Vec<&LabelEvent> {
     let mut unstored = Vec::with_capacity(events.len());
     for event in events {
@@ -147,11 +139,7 @@ fn unstored(events: &[LabelEvent], mut received: i64, mut cursor: i64) -> Vec<&L
     unstored
 }
 
-/// The right to store one label stream, which one subscriber has at a time.
-///
-/// Sequences alone cannot order the events of two subscribers, because a
-/// service may start its numbering over. The right is a lock held by the
-/// connection that stores the labels, so losing one loses the other.
+/// The right to store one label stream, held as a lock on the storing connection so one subscriber stores at a time.
 pub struct Stream {
     pub(super) client: ClientWrapper,
     service: String,
@@ -161,12 +149,7 @@ pub struct Stream {
 }
 
 impl Stream {
-    /// Claims the stream `service`, unless another subscriber has it.
-    ///
-    /// The connection leaves the pool, because only closing it is sure to end
-    /// the claim, and it is closed here if the stream is taken. The database
-    /// closes it too, if the subscriber leaves it idle beyond `limits`: one
-    /// that stopped and then goes on finds that it can store nothing.
+    /// Claims the stream `service` unless another subscriber has it, on a connection taken out of the pool so that closing it ends the claim.
     pub async fn claim(
         pool: &Pool,
         service: &str,
@@ -219,11 +202,7 @@ impl Stream {
         }))
     }
 
-    /// Takes over the cursor saved under another name for the same service.
-    ///
-    /// Of two cursors the lower is kept. Either could be the outdated one,
-    /// and resuming too early only repeats labels, in order, where resuming
-    /// too late would miss some.
+    /// Takes over the cursor saved under another name for the same labeler, keeping the lower because resuming early only repeats labels.
     pub async fn adopt_cursor(&mut self, former: &str) -> Result<(), WintermuteError> {
         if former == self.service {
             return Ok(());
@@ -251,8 +230,7 @@ impl Stream {
         Ok(())
     }
 
-    /// Uses the session if it has not been for `quiet`, so that it is not
-    /// ended as idle.
+    /// Runs a query if the session has been unused for `quiet`, so the database does not end it as idle.
     pub async fn keep(&mut self, quiet: Duration) -> Result<(), WintermuteError> {
         if self.used.elapsed() >= quiet {
             self.client.batch_execute("SELECT 1").await?;
@@ -267,11 +245,7 @@ impl Stream {
         self.received
     }
 
-    /// Applies label events in order, all or none.
-    ///
-    /// The cursor is saved with them, so that a stream resumed from it
-    /// repeats whatever was not stored, and is locked first, so that nothing
-    /// already stored is stored again.
+    /// Applies label events in order, all or none, saving the cursor in the same transaction.
     pub async fn store(&mut self, events: &[LabelEvent]) -> Result<(), WintermuteError> {
         let Some(last) = events.last() else {
             return Ok(());

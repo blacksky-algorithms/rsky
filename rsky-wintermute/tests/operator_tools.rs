@@ -1,5 +1,4 @@
-//! The operator tools, run as programs against a live Postgres
-//! (`DATABASE_URL`) with the PLC directory and the host mocked.
+//! The operator tools, run as programs against a live Postgres (`DATABASE_URL`) with the PLC directory and the PDS mocked.
 
 use mockito::{Matcher, ServerGuard};
 use rsky_repo::repo::Repo;

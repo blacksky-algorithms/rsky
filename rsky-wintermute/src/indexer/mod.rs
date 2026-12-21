@@ -2293,11 +2293,7 @@ impl IndexerManager {
         }
         let actors_ms = actors_start.elapsed().as_millis();
 
-        // Batch 2: Insert records into the record table using COPY. When the
-        // boilerplate skip is on, like/repost jobs bypass the record table
-        // entirely: their typed inserts' ON CONFLICT DO NOTHING absorbs
-        // replays, so they count as applied unconditionally. Graph jobs are
-        // gated and recorded with their own tables.
+        // Batch 2: COPY into the record table, which skipped like/repost jobs bypass and graph jobs write with their own tables.
         let records_start = Instant::now();
         let record_gated: Vec<bool> = parsed_jobs
             .iter()
@@ -3117,10 +3113,7 @@ impl IndexerManager {
         Self::write_graph(&mut client, table, writes, mode, false).await
     }
 
-    /// Writes graph records and tells the subjects of follows.
-    ///
-    /// A retried batch finds its rows already written, so it repeats the
-    /// notifications, which are deduplicated, unless `only_changed` is set.
+    /// Writes graph records and notifies the subjects of follows; a retried batch repeats notifications unless `only_changed` is set.
     async fn write_graph(
         client: &mut deadpool_postgres::Client,
         table: &graph::GraphTable,
@@ -3172,7 +3165,7 @@ impl IndexerManager {
         table: &graph::GraphTable,
         record: &serde_json::Value,
     ) -> Result<(String, Option<String>), WintermuteError> {
-        // Longer than any real one, and than its index would take.
+        // A pointer over the limit is longer than any real one and than its index entry allows.
         let pointer = |name: &str| {
             sanitize_opt(record.get(name).and_then(|v| v.as_str()))
                 .filter(|value| value.len() <= GRAPH_POINTER_MAX)
@@ -3184,8 +3177,7 @@ impl IndexerManager {
         Ok((pointer("subject")?, list))
     }
 
-    /// Whether a record by `did` is one that a graph table would take, which
-    /// any record of another collection is.
+    /// Whether a graph table would take a record by `did`; always true for a record of another collection.
     pub(crate) fn takes_record(did: &str, collection: &str, record: &serde_json::Value) -> bool {
         graph::graph_table(collection).is_none_or(|table| {
             Self::graph_pointers(table, record)

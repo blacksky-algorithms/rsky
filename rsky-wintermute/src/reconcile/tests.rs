@@ -756,8 +756,7 @@ async fn newer_downstream_needs_reset_to_repo() {
     reset_actor(&pool, did).await;
 }
 
-/// Once a reset is confirmed, the boundary and the generation refuse what
-/// is older; a revision kept from before must not refuse what comes next.
+/// Once a reset is confirmed, the boundary and generation refuse older writes, and a revision stored before it must not refuse later ones.
 #[tokio::test]
 async fn a_confirmed_reset_lets_later_graph_events_apply() {
     let pool = pool().await;
@@ -1132,8 +1131,7 @@ fn graph_op(collection: &str, rkey: &str, record: serde_json::Value) -> RecordWr
     })
 }
 
-/// Indexes a graph record, without a `record` row if it is of a kind that may
-/// go without.
+/// Indexes a graph record, without a `record` row if its collection may skip one.
 async fn index_typed(pool: &Pool, uri: &str, record: serde_json::Value, rev: &str) {
     let job = IndexJob {
         record: Some(record),
@@ -1162,8 +1160,7 @@ async fn typed_rows(pool: &Pool, did: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Graph records are indexed without a `record` row where those are not
-/// kept, and a reconciliation must find them all the same.
+/// Graph records indexed without a `record` row must still be found by a reconciliation.
 #[tokio::test]
 async fn graph_rows_without_a_record_are_reconciled() {
     const FOLLOW: &str = "app.bsky.graph.follow";
@@ -1236,7 +1233,7 @@ async fn graph_rows_without_a_record_are_reconciled() {
     // A row whose own revision is newer than the repository may be right.
     remember("gone", &newer).await;
     assert_eq!(refused(&rev).await, [uri(FOLLOW, "gone")]);
-    // Where newer history exists, so may any row of no known revision.
+    // Where newer history exists, a row with no known revision may also be newer.
     let uris = refused(&newer).await;
     for rkey in ["changed", "gone", "gonetoo"] {
         assert!(uris.contains(&uri(FOLLOW, rkey)), "{uris:?}");

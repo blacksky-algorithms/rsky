@@ -1318,8 +1318,7 @@ pub fn relay_http_endpoint(hostname: &str) -> (&'static str, &str) {
 
 const SUBSCRIBE_REPOS: &str = "com.atproto.sync.subscribeRepos";
 
-/// The endpoint of a host's event stream, over the websocket form of the
-/// scheme [`relay_http_endpoint`] chose.
+/// The websocket URL of `method` at `hostname`, using the scheme [`relay_http_endpoint`] chose.
 pub(crate) fn subscribe_url(hostname: &str, method: &str) -> Result<url::Url, url::ParseError> {
     let (scheme, host) = match relay_http_endpoint(hostname) {
         ("http", host) => ("ws", host),

@@ -43,7 +43,7 @@ pub async fn subscribe_labels(
     Ok(())
 }
 
-/// Follows one service from one connection to the next, until shutdown.
+/// Subscribes to one labeler, reconnecting until shutdown.
 pub(crate) async fn follow(storage: &Storage, labeler_host: &str, pool: &Pool, limits: &Limits) {
     loop {
         if SHUTDOWN.load(Ordering::Relaxed) {
@@ -91,14 +91,12 @@ async fn within<T, E: Into<WintermuteError>>(
     )
 }
 
-/// How long work on the database may take, if it does not even answer that a
-/// statement took too long.
+/// The limit on database work for when the database does not even report a statement timeout.
 fn database_limit(limits: &Limits) -> Duration {
     limits.statement * 2
 }
 
-/// Waits until no other instance stores the labels of `service`, holding
-/// nothing meanwhile; `None` at shutdown.
+/// Waits, holding nothing, until no other instance stores the labels of `service`; `None` at shutdown.
 async fn claim(
     pool: &Pool,
     service: &str,
@@ -122,8 +120,7 @@ async fn claim(
     Ok(claimed)
 }
 
-/// Where the label stream of a host is. Only a loopback address can ask to be
-/// reached without encryption.
+/// The URL of a labeler's label stream; only a loopback address may ask to be reached without encryption.
 pub(crate) fn label_stream_url(labeler_host: &str) -> Result<url::Url, WintermuteError> {
     let url_of = |host: &str| {
         subscribe_url(host, SUBSCRIBE_LABELS)
@@ -141,9 +138,7 @@ pub(crate) fn label_stream_url(labeler_host: &str) -> Result<url::Url, Wintermut
     }
 }
 
-/// What the stream at `url` is claimed and its cursor saved as, however the
-/// host was written. One reached over TLS goes by its bare name, which is how
-/// hosts are usually written.
+/// The name the stream at `url` is claimed and its cursor saved under: the bare hostname when reached over TLS.
 pub(crate) fn label_service(url: &url::Url) -> String {
     let endpoint = url.as_str().trim_end_matches(SUBSCRIBE_LABELS);
     let endpoint = endpoint.trim_end_matches("/xrpc/");
@@ -215,9 +210,7 @@ pub(crate) async fn connect_and_stream(
     streamed
 }
 
-/// Stores label events in the order they arrive. The first that cannot be
-/// stored ends the stream, so that none after it is stored ahead of it, and
-/// so does silence, so that another connection or subscriber is tried.
+/// Stores label events in arrival order; the first that cannot be stored ends the stream, and so does silence.
 pub(crate) async fn store_stream<S, E>(
     labeler_host: &str,
     stream: &mut Stream,
@@ -278,8 +271,7 @@ where
     Ok(())
 }
 
-/// A message that cannot be parsed is skipped, because the stream would
-/// otherwise reconnect to it forever.
+/// A message that cannot be parsed is skipped, because the stream would otherwise reconnect to it forever.
 fn parse_or_skip(data: &[u8], labeler_host: &str) -> Option<LabelEvent> {
     parse_label_message(data).unwrap_or_else(|e| {
         tracing::warn!(

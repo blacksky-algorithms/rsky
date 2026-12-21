@@ -104,8 +104,7 @@ pub struct Export {
 }
 
 impl Export {
-    /// Reads and verifies an export: the root loads as a repository signed
-    /// for `did`, and every record is listed from the merkle search tree.
+    /// Reads and verifies an export: the root loads as a repo signed for `did`, and every record is listed from the MST.
     pub async fn open(car_bytes: &[u8], did: &str) -> Result<Self, WintermuteError> {
         let mut reader = iroh_car::CarReader::new(Cursor::new(car_bytes))
             .await
@@ -185,7 +184,7 @@ pub async fn car_contents(car_bytes: &[u8], did: &str) -> Result<CarContents, Wi
     })
 }
 
-/// What is indexed for one address.
+/// What is indexed for one record URI.
 #[derive(Debug, Default)]
 struct Downstream {
     /// CID of its row in the `record` table.
@@ -197,7 +196,7 @@ struct Downstream {
 }
 
 impl Downstream {
-    /// Whether every table that should hold the address holds this version.
+    /// Whether every table that should hold the URI holds this version.
     fn holds(&self, uri: &str, cid: &str) -> bool {
         let is = |held: &Option<String>| held.as_deref() == Some(cid);
         if uri_collection(uri).is_some_and(|collection| graph::graph_table(&collection).is_some()) {
@@ -207,8 +206,7 @@ impl Downstream {
         }
     }
 
-    /// Whether another version than `cid` is held that may be newer than the
-    /// repository.
+    /// Whether a version other than `cid` is held that may be newer than the repo.
     fn overrides(&self, cid: Option<&str>, repo_rev: &str, newer_history: bool) -> bool {
         let differs = [&self.recorded, &self.typed]
             .into_iter()
@@ -255,8 +253,7 @@ async fn downstream_records(
     Ok(downstream)
 }
 
-/// Whether a job can change what is indexed: one of a collection that is not
-/// kept, or whose record cannot be stored, is dropped.
+/// Whether a job can change what is indexed; one whose collection is not kept or whose record cannot be stored is dropped.
 fn takes_effect(job: &IndexJob) -> bool {
     uri_collection(&job.uri)
         .is_some_and(|collection| crate::config::record_collection_allowed(&collection))
@@ -582,7 +579,7 @@ async fn reconcile_fenced(
         contents = car_contents(&pds.repo_car(did).await?, did).await?;
         frontier = pds.frontier(did).await?;
     }
-    // What the appview would not index is, for it, not in the repository.
+    // A record the appview would not index counts as absent from the repo.
     contents.records.retain(|uri, (_, record)| {
         let collection = uri_collection(uri).unwrap_or_default();
         IndexerManager::takes_record(did, &collection, record)

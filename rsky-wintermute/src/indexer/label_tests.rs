@@ -88,7 +88,7 @@ async fn events_stored_together_end_as_they_do_one_by_one() {
     }
 }
 
-/// The stream `service` once whoever had it is gone, which must be soon.
+/// Claims the stream `service` once the subscriber that held it is gone, which must be soon.
 async fn claimed(pool: &Pool, service: &str) -> Stream {
     claimed_within(pool, service, &Limits::default()).await
 }
@@ -203,8 +203,7 @@ async fn a_stream_waits_for_another_to_finish_storing() {
     assert_eq!(saved_cursor(&pool, src).await, 21);
 }
 
-/// Where a service starts its numbering over, only the order in which one
-/// subscriber received the events tells which label is the later.
+/// When a labeler restarts its numbering, only the order one subscriber received the events in tells which label is later.
 #[tokio::test]
 async fn one_subscriber_at_a_time_follows_a_service_that_starts_over() {
     let src = "did:plc:labels-restart";

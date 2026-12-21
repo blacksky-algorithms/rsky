@@ -1,4 +1,4 @@
-//! Indexes one actor's repository straight from its host, without the queues.
+//! Indexes one actor's repo straight from its PDS, without the queues.
 
 use super::prune::{self, Diff, Indexed, Pruned};
 use super::workflow::Export;
@@ -9,8 +9,7 @@ use crate::types::{IndexJob, WintermuteError, WriteAction, path_uri};
 use deadpool_postgres::{Client, Pool};
 use rsky_identity::safe_fetch::{Redirects, SafeClient};
 
-/// How far back an indexed record must date to be pruned: one indexed while
-/// the export was on its way may be newer than it.
+/// How old an indexed record must be to be pruned, because one indexed while the export was in transit may be newer than it.
 const PRUNE_MARGIN_SECONDS: i64 = 60;
 
 const RECOUNT_LOCK_CLASS: i32 = 4;
@@ -31,7 +30,7 @@ pub(crate) struct Known {
     pub generation: Option<i64>,
     /// The newest revision applied.
     pub rev: Option<String>,
-    /// A time no record of the export was indexed before.
+    /// A time before which no record of the export was indexed.
     pub cutoff: String,
 }
 
@@ -74,8 +73,7 @@ impl Report {
     }
 }
 
-/// The revisions that show a host to serve a repository older than one
-/// already indexed, so that only a reconciliation can tell which is right.
+/// The revisions showing that a PDS serves a repo older than the one indexed, which only a reconciliation can settle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rollback {
     pub export_rev: String,
@@ -86,7 +84,7 @@ fn timestamp(at: chrono::DateTime<chrono::Utc>) -> String {
     at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
-/// Fetches the repository of `did` from its host and indexes it.
+/// Fetches the repo of `did` from its PDS and indexes it.
 pub async fn index_repo(
     pool: &Pool,
     http: &SafeClient,
@@ -136,8 +134,7 @@ pub(crate) async fn index_export(
         .collect();
     let mut report = Report {
         records: entries.len(),
-        // Compared with what was known beforehand, because an export is also
-        // older than whatever arrived while it was on its way.
+        // Compared with what was known beforehand, because an export is also older than whatever arrived while it was in transit.
         rollback: known
             .rev
             .as_ref()
@@ -155,8 +152,7 @@ pub(crate) async fn index_export(
         }
     }
 
-    // One read of what is indexed, compared with the repository, decides
-    // both what to delete and what to leave alone.
+    // One read of what is indexed, compared with the repo, decides both what to delete and what to leave alone.
     let diff = if options.prune || options.missing_only {
         let listed: Vec<(String, String)> = entries
             .iter()
@@ -169,8 +165,7 @@ pub(crate) async fn index_export(
         Diff::default()
     };
 
-    // Pruning comes first: a stale row can hold the unique key of a record
-    // the repository re-created, which only indexes once the row is gone.
+    // Pruning comes first, because a stale row can hold the unique key of a record the repo re-created.
     if options.prune && !report.behind {
         report.pruned = Some(
             prune::prune(
@@ -244,9 +239,7 @@ pub async fn recount_profile(pool: &Pool, did: &str) -> Result<(), WintermuteErr
     Ok(())
 }
 
-/// Adds what the follow counts are off by, rather than storing the count, so
-/// that a follow counted meanwhile keeps its effect without anyone waiting
-/// for the count. Only another recount waits, or both would add it.
+/// Adds the difference to the follow counts instead of storing a count, so a follow counted meanwhile keeps its effect.
 async fn recount_follows(client: &mut Client, did: &str) -> Result<(), WintermuteError> {
     let txn = client.transaction().await?;
     txn.execute(

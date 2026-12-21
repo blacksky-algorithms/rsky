@@ -113,10 +113,7 @@ fn escape_copy_field(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// A record's JSON as the `record` table stores it.
-///
-/// `\u0000` is valid JSON per RFC 8259, but Node.js's `JSON.parse()` rejects
-/// it. The column is `text`, so Postgres would not refuse what is left.
+/// A record's JSON as the `record` table stores it, without the `\u0000` that Node.js's `JSON.parse()` rejects.
 pub fn storable_json(record: &serde_json::Value, uri: &str) -> Result<String, WintermuteError> {
     let json = serde_json::to_string(record)
         .map_err(|e| WintermuteError::Serialization(format!("json stringify failed: {e}")))?

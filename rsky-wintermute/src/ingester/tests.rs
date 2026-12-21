@@ -585,8 +585,7 @@ mod ingester_tests {
         assert!(label.neg, "neg should be true for negation labels");
     }
 
-    /// A pool over its own `label` and `sub_state`, where the label `broken`
-    /// cannot be stored.
+    /// A pool with its own `label` and `sub_state` tables, where the label `broken` cannot be stored.
     async fn label_pool(schema: &str) -> deadpool_postgres::Pool {
         let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
             "postgresql://postgres:postgres@localhost:5432/bsky_test".to_owned()
@@ -619,7 +618,7 @@ mod ingester_tests {
         store_stream("labeler", &mut stream, &mut messages, &limits).await
     }
 
-    /// The stream `service` once whoever had it is gone.
+    /// Claims the stream `service` once the subscriber that held it is gone.
     async fn claimed(pool: &deadpool_postgres::Pool, service: &str) -> Stream {
         let claim = async {
             loop {
@@ -736,8 +735,7 @@ mod ingester_tests {
         assert_eq!(query, "SELECT 1");
     }
 
-    /// The session's own limit is long here, as it is to a subscriber the
-    /// database no longer answers.
+    /// The session's own limit is long here, as for a subscriber the database no longer answers.
     #[tokio::test]
     #[serial_test::serial(shutdown_flag)]
     async fn a_label_write_without_an_answer_is_given_up() {
@@ -2320,7 +2318,7 @@ mod ingester_tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let service = format!("labels:ws://127.0.0.1:{port}");
-            // The second has the host written another way.
+            // The second writes the labeler's hostname another way.
             let host = format!("http://127.0.0.1:{port}/");
             let limits = Limits {
                 claim_again: Duration::from_millis(10),
@@ -2380,8 +2378,7 @@ mod ingester_tests {
                 .unwrap();
         }
 
-        /// A service that takes the connection and then does nothing with it,
-        /// before or after the handshake.
+        /// A labeler that accepts the connection and then does nothing, before or after the handshake.
         #[tokio::test]
         #[serial_test::serial(shutdown_flag)]
         async fn a_label_service_that_stalls_is_given_up() {
@@ -2412,8 +2409,7 @@ mod ingester_tests {
             }
         }
 
-        /// The service is asked whether it is there, and one that answers is
-        /// followed however little it has to say.
+        /// The labeler is pinged, and one that answers stays subscribed however few events it sends.
         #[tokio::test]
         #[serial_test::serial(shutdown_flag)]
         async fn a_label_service_that_answers_pings_is_kept() {

@@ -1,5 +1,4 @@
-//! Direct indexing and the audience refresh against a live Postgres
-//! (`DATABASE_URL`), with the PLC directory and the host mocked.
+//! Direct indexing and the audience refresh against a live Postgres (`DATABASE_URL`), with the PLC directory and the PDS mocked.
 
 use super::direct::{Known, Options, Report, Rollback, index_export, index_repo, recount_profile};
 use super::prune::Pruned;
@@ -476,8 +475,7 @@ async fn counts(client: &deadpool_postgres::Client, did: &str) -> (i64, i64) {
     (row.get(0), row.get(1))
 }
 
-/// Two recounts that overlap correct the counts once, and the posts are
-/// counted anew, because a post and its count are not written together.
+/// Two overlapping recounts correct the counts once, and posts are counted anew because a post and its count are not written together.
 #[tokio::test]
 async fn recounts_of_one_actor_take_turns() {
     let shared = pool("recounts_test").await;

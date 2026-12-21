@@ -1,13 +1,4 @@
-//! Keeps the follows and blocks that decide who may read a limited audience
-//! true to the repositories they come from.
-//!
-//! Every author with an audience space, and every owner of a list such an
-//! author blocks, is compared with their repository when first seen and once
-//! a day after that, one at a time. A deployment without the
-//! `audience_space` table has nothing to refresh.
-//!
-//! A repository older than what is indexed is left to a reconciliation,
-//! which alone can tell a reset from a host that is behind.
+//! Compares the follows and blocks that decide who may read a limited audience with their authors' repos, once a day and one actor at a time.
 
 use super::direct::{Options, Rollback, index_repo};
 use crate::SHUTDOWN;
@@ -20,7 +11,7 @@ use std::time::Duration;
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 const REFRESH_HOURS: i32 = 24;
 const RETRY_HOURS: i32 = 1;
-/// Actors taken per look at who is due, so that a new author waits for few.
+/// Actors taken per pass over who is due, kept small so a new author waits for few.
 const BATCH: i64 = 20;
 const REFRESH_LOCK_CLASS: i32 = 6;
 const TURN: &str = "(($1)::int4, hashtext(current_schema()::text))";
@@ -32,7 +23,7 @@ pub(crate) struct Due {
     pub author: bool,
 }
 
-/// Who is due, authors never refreshed as such first.
+/// The actors that are due, starting with authors never yet refreshed as authors.
 pub(crate) async fn due(pool: &Pool) -> Result<Vec<Due>, WintermuteError> {
     let client = pool.get().await?;
     let registered: bool = client
@@ -84,8 +75,7 @@ async fn schedule(pool: &Pool, due: &Due, hours: i32) -> Result<(), WintermuteEr
     Ok(())
 }
 
-/// Hands an actor whose repository went back to a reconciliation, or takes
-/// the request back when it did not.
+/// Requests a reconciliation for an actor whose repo went back to an older revision, or withdraws the request when it did not.
 async fn record_rollback(
     pool: &Pool,
     did: &str,
@@ -99,10 +89,9 @@ async fn record_rollback(
     super::request(&client, did, rollback).await
 }
 
-/// Refreshes everyone in one look at who is due, and returns how many. Of
-/// several instances on one database, one refreshes at a time.
+/// Refreshes everyone due in one pass and returns how many; of several instances on one database, one refreshes at a time.
 pub(crate) async fn refresh_due(pool: &Pool, http: &SafeClient) -> Result<usize, WintermuteError> {
-    // Not of the pool, so that the turn ends with the connection at the latest.
+    // Not from the pool, so the turn ends when the connection does.
     let turn = Object::take(pool.get().await?);
     let claim = format!("SELECT pg_try_advisory_lock{TURN}");
     let claimed: bool = turn.query_one(&claim, &[&REFRESH_LOCK_CLASS]).await?.get(0);
@@ -154,8 +143,7 @@ async fn shutdown_requested() {
     }
 }
 
-/// Refreshes whoever is due until shutdown, which interrupts a refresh: the
-/// actor stays due.
+/// Refreshes whoever is due until shutdown; an actor whose refresh is interrupted stays due.
 pub async fn run(pool: Pool) {
     let refresh = async {
         loop {

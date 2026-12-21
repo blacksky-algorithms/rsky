@@ -1,6 +1,4 @@
-//! Edits, deletes and late arrivals of follows, blocks, list items and list
-//! blocks, against a live Postgres (`DATABASE_URL`), through every path that
-//! writes them.
+//! Edits, deletes and late arrivals of graph records through every path that writes them, against a live Postgres (`DATABASE_URL`).
 
 use super::IndexerManager;
 use super::graph::{self, Mode};
@@ -127,8 +125,7 @@ impl Author {
         }
     }
 
-    /// The create a repository export at `rev` yields for a record whose
-    /// CID is `cid`.
+    /// The create that a repo export at `rev` yields for a record whose CID is `cid`.
     fn export(&self, collection: &str, target: &str, cid: &str, rev: &str) -> IndexJob {
         IndexJob {
             cid: cid.to_owned(),
@@ -245,7 +242,7 @@ impl Author {
             .map(|row| row.get(0))
     }
 
-    /// The rkey and CID of every duplicate remembered.
+    /// The rkey and CID of every stored duplicate.
     async fn duplicates(&self) -> Vec<(String, String)> {
         self.client
             .query(
@@ -260,8 +257,7 @@ impl Author {
             .collect()
     }
 
-    /// Checks which record is indexed for each target and which are only
-    /// remembered, and that a follow is counted once however many say it.
+    /// Checks which record is indexed for each target, which are stored as duplicates, and that a follow is counted once.
     async fn assert_relationships(
         &self,
         collection: &str,
@@ -397,7 +393,7 @@ async fn an_older_edit_is_refused() {
 #[tokio::test]
 async fn a_late_create_does_not_bring_back_a_deleted_record() {
     everywhere("late", async |author, collection| {
-        // The delete can be the first that is heard of the record.
+        // A delete can be the first event seen for a record.
         author
             .apply(vec![author.job(Delete, collection, "r", "a", "3b")])
             .await;
@@ -1141,7 +1137,7 @@ fn item_of(author: &Author, owner: &str, action: WriteAction, rkey: &str, rev: &
     job
 }
 
-/// Everything kept for one address, if anything is.
+/// Everything stored for one record URI, if anything is.
 async fn kept(author: &Author, rkey: &str) -> (bool, bool, bool) {
     let row = author
         .client
@@ -1185,7 +1181,7 @@ async fn an_item_belongs_to_the_owner_of_its_list() {
             .get(0);
         assert_eq!(remembered, 0);
 
-        // An edit that moves an item there removes what it said before.
+        // An edit that moves an item to that list removes the item's previous row.
         for rkey in ["r", "s", "t"] {
             author
                 .apply(vec![author.job(Create, LIST_ITEM, rkey, "a", "3a")])

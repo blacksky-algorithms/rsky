@@ -1,18 +1,4 @@
-//! Writes to the tables that say who follows, blocks and lists whom.
-//!
-//! An edit replaces its row, and nothing older than the last edit or delete
-//! of an address is applied. `wintermute.graph_revision` keeps that revision
-//! for every address edited or deleted.
-//!
-//! Limit: a record only ever created has no revision, so where an address is
-//! deleted and created again, a missed or late event can leave the wrong one.
-//!
-//! One record is indexed per relationship. Others that say the same are kept
-//! in `wintermute.graph_duplicate`, and one takes over when the indexed
-//! record is deleted or edited to say something else.
-//!
-//! A list holds only what its owner put on it: an item in another author's
-//! repository is not indexed.
+//! Writes the follow, block, list-item and list-block tables: an edit replaces its row, and a write older than a URI's last edit or delete is refused.
 
 use crate::types::WintermuteError;
 use deadpool_postgres::{Client, Transaction};
@@ -29,7 +15,7 @@ pub struct GraphTable {
     /// The column that is unique together with the subject.
     holder: &'static str,
     subject: &'static str,
-    /// Columns only this table has, each with the write it is filled from.
+    /// Columns only this table has, each with the SQL expression that fills it.
     extra: &'static [(&'static str, &'static str)],
     /// Whether a row is a follow, which `profile_agg` counts.
     counted: bool,
@@ -74,8 +60,7 @@ pub const LIST_BLOCK: GraphTable = GraphTable {
 pub const TABLES: [&GraphTable; 4] = [&FOLLOW, &BLOCK, &LIST_ITEM, &LIST_BLOCK];
 
 impl GraphTable {
-    /// An insert of the rows of `source`, less any whose relationship another
-    /// record holds.
+    /// SQL that inserts the rows of `source`, skipping any whose relationship another record already holds.
     fn insert_from(&self, source: &str) -> String {
         let mut columns = String::new();
         let mut values = String::new();
@@ -136,8 +121,7 @@ pub struct GraphWrite {
     pub json: Option<String>,
 }
 
-/// What a table has one row for: whom or what the subject is pointed at by,
-/// which is a list for its items and the author for the rest.
+/// The pair a table keeps one row for: a subject and its holder, which is the list for a list item and the author otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Relationship {
     holder: String,
@@ -172,20 +156,20 @@ pub struct GraphDelete {
 pub struct Mode {
     /// Move follower counts with the rows.
     pub count: bool,
-    /// Apply whatever the revisions say, for a reconciliation.
+    /// Apply the batch regardless of stored revisions, as a reconciliation needs.
     pub force: bool,
 }
 
-/// What became of a batch of writes.
+/// The outcome of a batch of writes.
 #[derive(Debug, Default)]
 pub struct Written {
-    /// Addresses whose row is new or was replaced.
+    /// URIs whose row is new or was replaced.
     pub changed: HashSet<String>,
-    /// Addresses already past the revision offered.
+    /// URIs whose stored revision is newer than the write's.
     pub refused: HashSet<String>,
 }
 
-/// What is stored about an address.
+/// What is stored about a record's URI.
 #[derive(Debug, Default)]
 struct Stored {
     cid: Option<String>,
@@ -218,8 +202,7 @@ impl Stored {
             None => Decision::Insert,
             Some(cid) if *cid == write.cid && self.duplicate => Decision::Insert,
             Some(cid) if *cid == write.cid => Decision::Keep,
-            // The row has no revision of its own, but no row is newer than
-            // the newest export unless an edit was remembered for it.
+            // The row has no revision of its own, but only a stored edit can make it newer than the newest export.
             Some(_)
                 if self.remembered.is_none()
                     && self.recorded.is_none()
@@ -232,7 +215,7 @@ impl Stored {
     }
 }
 
-/// The newest write of each address, in address order.
+/// The newest write of each URI, in URI order.
 fn newest(writes: Vec<GraphWrite>) -> Vec<GraphWrite> {
     let mut by_uri: BTreeMap<String, GraphWrite> = BTreeMap::new();
     for mut write in writes {
@@ -254,8 +237,7 @@ fn column<T>(writes: &[&GraphWrite], field: impl Fn(&GraphWrite) -> T) -> Vec<T>
     writes.iter().map(|write| field(write)).collect()
 }
 
-/// Makes every writer of these authors' graph records wait for this
-/// transaction, so that what is read next stays true until it commits.
+/// Locks these authors' graph records against other writers until this transaction commits.
 async fn lock_authors(txn: &Transaction<'_>, authors: &[String]) -> Result<(), WintermuteError> {
     let statement = txn
         .prepare_cached(
@@ -349,11 +331,10 @@ impl Counts {
     }
 }
 
-/// Takedowns by the address of the record taken down.
+/// Takedowns keyed by the URI of the record taken down.
 type Takedowns = BTreeMap<String, String>;
 
-/// Removes the rows about to be replaced, and returns the relationship each
-/// was indexed for.
+/// Removes the rows about to be replaced and returns the relationship each was indexed for.
 async fn take_replaced(
     txn: &Transaction<'_>,
     table: &GraphTable,
@@ -430,7 +411,7 @@ async fn insert(
         .collect())
 }
 
-/// Forgets duplicates that are about to be written again.
+/// Deletes the stored duplicates that are about to be written again.
 async fn take_duplicates(
     txn: &Transaction<'_>,
     uris: &[&str],
@@ -451,7 +432,7 @@ async fn take_duplicates(
     Ok(())
 }
 
-/// Remembers records whose relationship another record is indexed for.
+/// Stores as duplicates the records whose relationship another record already holds.
 async fn keep_duplicates(
     txn: &Transaction<'_>,
     writes: &[&GraphWrite],
@@ -487,8 +468,7 @@ async fn keep_duplicates(
     Ok(())
 }
 
-/// Indexes a remembered duplicate for each relationship that lost its record,
-/// and returns the relationships that had one.
+/// Indexes a stored duplicate for each relationship that lost its record; returns the relationships that had one.
 async fn promote(
     txn: &Transaction<'_>,
     table: &GraphTable,
@@ -723,8 +703,7 @@ pub async fn write(
     Ok(written)
 }
 
-/// Deletes records of one collection, all or none, and keeps the revision of
-/// each delete whether or not there was a row.
+/// Deletes records of one collection, all or none, storing each delete's revision whether or not a row existed.
 pub async fn delete(
     client: &mut Client,
     table: &GraphTable,
@@ -790,8 +769,7 @@ pub async fn delete(
     Ok(())
 }
 
-/// Removes the items others put on an author's lists, for which the author's
-/// own take over, and returns how many there were.
+/// Removes the items other accounts put on an author's lists, promoting the author's own duplicates; returns how many.
 pub async fn evict_strangers(client: &mut Client, owner: &str) -> Result<usize, WintermuteError> {
     let txn = client.transaction().await?;
     lock_authors(&txn, &[owner.to_owned()]).await?;
@@ -814,8 +792,7 @@ pub async fn evict_strangers(client: &mut Client, owner: &str) -> Result<usize, 
     Ok(rows.len())
 }
 
-/// Forgets every revision kept for an author. Only a finished reconciliation
-/// may: its boundary and generation refuse whatever they were kept to refuse.
+/// Deletes every revision stored for an author, which only a finished reconciliation may do.
 pub async fn forget_revisions(client: &Client, did: &str) -> Result<(), WintermuteError> {
     client
         .execute(
