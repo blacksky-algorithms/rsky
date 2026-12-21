@@ -202,8 +202,7 @@ pub struct World {
     services: Arc<Mutex<Services>>,
     url: String,
     repos: Mutex<HashMap<String, RepoData>>,
-    /// The account events PDSes sent on the relay that no daemon has read
-    /// yet, and the number of events so far.
+    /// The account events PDSes sent on the relay that no daemon has read yet, and the number of events so far.
     said: Mutex<(i64, Vec<SubscribeReposAccount>)>,
 }
 

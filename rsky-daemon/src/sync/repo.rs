@@ -134,10 +134,7 @@ struct WriterRetry {
 }
 
 impl<S: SpaceStore> SpaceSyncer<S> {
-    /// Whether a failed call to a writer's PDS should be retried. A rejected
-    /// credential is replaced. A PDS that has no such repo, or whose MAC does
-    /// not verify, may be one the writer has left, so the DID is resolved
-    /// again.
+    /// Whether to retry a failed call to a writer's PDS, after replacing a rejected credential or resolving the DID again.
     async fn retry_writer(
         &self,
         retry: &mut WriterRetry,
@@ -160,13 +157,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
         moved && !std::mem::replace(&mut retry.refreshed, true)
     }
 
-    /// What an error means for the writer's records. Returns `None` when the
-    /// writer has moved and the new PDS should be asked instead.
-    ///
-    /// A PDS gives the same answer for a repo that was emptied, for an account
-    /// it no longer has, and when it has lost its data. Only the first is the
-    /// writer's choice, and only a PDS that still has the account can confirm
-    /// it.
+    /// What an error means for the writer's records, or `None` to ask the PDS the writer moved to; only a PDS that has the account can confirm an emptied repo.
     async fn why_gone(
         &self,
         retry: &mut WriterRetry,
@@ -197,8 +188,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
         }
         match status_at_pds(&self.resources.safe_http, &current, repo).await {
             Ok(answer) if answer.active => {
-                // The account moved and the new PDS has no repo for it. That
-                // is not the writer emptying the repo.
+                // The account moved and the new PDS has no repo for it, which is not the writer emptying it.
                 if retry
                     .read_from
                     .as_ref()
@@ -210,8 +200,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
                 tracing::info!(space, did, "a writer has emptied its repo");
                 Some(err)
             }
-            // The account's status decides this. A separate account check
-            // reads it.
+            // The account's status decides this, and a separate account check reads it.
             Ok(_) | Err(DaemonError::RepoNotFound) => {
                 tracing::warn!(space, did, pds = %current, "keeping the records of a repo whose account is not active at its PDS");
                 Some(DaemonError::RepoDeactivated)

@@ -1,5 +1,4 @@
-//! Parses a subscriber's query. A query that is not understood is refused, so
-//! a subscriber never gets more than it asked for.
+//! Parses a subscriber's query, refusing one it does not understand so no subscriber gets more than it asked for.
 
 use super::log::{Kind, Message};
 use crate::types::{Did, Nsid};
@@ -136,8 +135,7 @@ impl Filter {
         if !self.kinds.is_empty() && !self.kinds.iter().any(|wanted| wanted == kind) {
             return false;
         }
-        // A message with no author, such as a deleted space, passes any
-        // author filter.
+        // A message with no author, such as a deleted space, passes any author filter.
         if let (false, Some(did)) = (self.dids.is_empty(), &message.did) {
             if !self.dids.contains(did) {
                 return false;

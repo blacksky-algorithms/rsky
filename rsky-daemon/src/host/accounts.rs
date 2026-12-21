@@ -1,9 +1,4 @@
-//! Checks whether the accounts whose records or spaces the daemon holds still
-//! exist. An account's PDS announces a status change on a relay, as it does
-//! for public repos. The daemon then asks that PDS directly, because a relay
-//! also passes on events from a PDS the account has left. The daemon also
-//! asks the PDS after it refuses to serve a repo for a space, and after the
-//! daemon loses its position on a relay.
+//! Checks whether held accounts still exist, by asking each account's PDS after a relay event about it.
 
 use crate::client::account::status_at_pds;
 use crate::error::DaemonError;
@@ -22,8 +17,7 @@ use tokio::task::JoinSet;
 const AT_ONCE: usize = 16;
 
 impl Host {
-    /// Ask the PDS of each account that is due for a check, one batch per
-    /// call. Returns how many accounts were due.
+    /// Ask the PDS of each account due for a check, one batch per call; returns how many were due.
     pub async fn check_accounts(self: &Arc<Self>) -> Result<usize, DaemonError> {
         let now = self.now();
         // The next check, unless this one succeeds.
@@ -84,8 +78,7 @@ impl Host {
         Ok(())
     }
 
-    /// Store the account's status, if the check learnt one. Returns whether
-    /// the account became active again or was undeleted.
+    /// Store the status the check learnt, if any; returns whether the account came back.
     async fn note_account(
         &self,
         did: &str,
@@ -99,8 +92,7 @@ impl Host {
                 let Some(log) = Log::of(tx, now)? else {
                     return Ok(false);
                 };
-                // A newer event arrived while this answer was awaited, so the
-                // answer may be stale. The account is checked again.
+                // A newer event arrived while this answer was awaited, so the answer is dropped.
                 let is_asked_anew = tx
                     .query_row(
                         "SELECT ask_at IS NOT ?2 FROM accounts WHERE did = ?1",
@@ -144,8 +136,7 @@ impl Host {
             .await
     }
 
-    /// Sync the spaces of an account that is back. A full writer listing
-    /// finds the repos its PDS refused to serve while it was away.
+    /// Sync the spaces of an account that is back, listing all writers to find repos refused meanwhile.
     async fn welcome_back(&self, did: &str) -> Result<(), DaemonError> {
         let (did, now) = (did.to_string(), self.now());
         let spaces: Vec<i64> = self
@@ -174,15 +165,7 @@ impl Host {
         Ok(())
     }
 
-    /// The account's status according to its current PDS.
-    ///
-    /// The account counts as not found when the PDS has no such account, the
-    /// DID directory has no such DID, or the DID document names no PDS. The
-    /// status a relay gave is then used. Without one nothing changes, because
-    /// the PDS may have lost the account.
-    ///
-    /// When the PDS cannot be asked, the status a relay gave is used unless it
-    /// is "deleted". A failure never deletes an account.
+    /// The account's status from its PDS, else the status a relay gave; an unreachable PDS never confirms "deleted".
     async fn account_state(
         &self,
         did: &Did,

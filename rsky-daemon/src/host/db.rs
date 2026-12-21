@@ -76,8 +76,7 @@ CREATE TABLE IF NOT EXISTS ledger (
 
 const SCHEMA_VERSION: i64 = 1;
 
-/// Columns added after the first schema. An older daemon neither reads nor
-/// writes them.
+/// Columns added after the first schema, which an older daemon neither reads nor writes.
 const ADDED: [(&str, &str, &str); 3] = [
     ("spaces", "listed_from", "TEXT"),
     ("repo_heads", "host", "TEXT"),

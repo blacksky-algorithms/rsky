@@ -1,5 +1,4 @@
-//! The spaces of an appview's users. The appview lists them in pages, and
-//! another service proves which application this syncer belongs to.
+//! The spaces of an appview's users, which the appview lists in pages.
 
 use super::{base, json_of, Binding, SpaceSource, Stage, Tools, ACTIVE};
 use crate::auth::{SyncAssertions, SyncAuthProvider};

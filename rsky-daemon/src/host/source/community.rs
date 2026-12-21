@@ -1,5 +1,4 @@
-//! Community spaces, each bound to a feed. One service lists them, and another
-//! holds the accounts that delegate access.
+//! Community spaces, each bound to a feed and read with access that accounts delegate.
 
 use super::{base, json_of, send, Binding, SpaceSource, Stage, Tools};
 use crate::auth::{NoopAuthProvider, SyncAssertions, SyncAuthProvider};

@@ -1,12 +1,4 @@
-//! One ordered stream of the records the daemon holds, served to the other
-//! services of its application as
-//! `network.bsky.jetstream.spaces.subscribeEvents`.
-//!
-//! Only the newest message for each subject is kept, and it is kept for good,
-//! so a reader that starts from any cursor ends with the current state.
-//! Sequence numbers are assigned in the transaction that makes a change, and
-//! transactions run one after another. So a message replaced while a reader
-//! catches up always has a successor the reader has not reached yet.
+//! Serves the daemon's records as one ordered stream that keeps the newest message per subject, so any cursor ends at the current state.
 
 pub mod log;
 mod query;

@@ -295,11 +295,9 @@ pub enum WriterStatus {
     Takendown,
     Deactivated,
     Suspended,
-    /// The writer's account moved to a PDS that has no repo for it. Records
-    /// read before the move are kept.
+    /// The writer's account moved to a PDS that has no repo for it; records read before the move are kept.
     Missing,
-    /// The space moved to a PDS that does not list this writer. Records read
-    /// before the move are kept.
+    /// The space moved to a PDS that does not list this writer; records read before the move are kept.
     Unlisted,
 }
 
@@ -365,14 +363,9 @@ pub struct SpaceSyncerConfig {
     pub space: SpaceId,
     pub notify: Option<NotifyConfig>,
     pub clock: Arc<dyn Clock>,
-    /// The maximum age of the last full listing of writers before another is
-    /// made. The first sweep is a full listing. Full listings repeat because
-    /// a recreated space does not say who wrote to the one before it. When
-    /// unset, a full listing is made only after three days without a sweep.
+    /// The maximum age of the last full listing of writers before another is made; unset, only after three days without a sweep.
     pub relist_after: Option<chrono::Duration>,
-    /// Whether a PDS that has no repo for a writer must also confirm it has
-    /// the account before the repo counts as emptied. Also whether records
-    /// missing at a PDS on its first read are kept.
+    /// Whether a PDS with no repo for a writer must confirm it has the account, and records missing on a PDS's first read are kept.
     pub confirms_empty: bool,
 }
 

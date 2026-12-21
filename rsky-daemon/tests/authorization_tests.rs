@@ -148,8 +148,7 @@ async fn a_credential_the_authority_rejects_is_replaced() {
     assert_eq!(store.repo_records(&alice()).len(), 1);
 }
 
-/// The PDS a writer left answers that it has no such repo. That does not
-/// mean the writer emptied the repo.
+/// The PDS a writer left answers that it has no such repo, which does not mean the writer emptied it.
 #[tokio::test]
 async fn a_writer_that_moved_is_looked_up_again_not_removed() {
     let (world, mut repo) = World::new().await;

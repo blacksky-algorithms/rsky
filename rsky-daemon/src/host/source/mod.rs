@@ -1,5 +1,4 @@
-//! A space source lists the spaces to sync and gets permission to read them.
-//! The protocol leaves both to the application a syncer belongs to.
+//! A space source lists the spaces to sync and gets permission to read them, both of which the protocol leaves to the application.
 
 mod appview;
 mod community;
@@ -24,8 +23,7 @@ pub const ACTIVE: &str = "active";
 /// The space waits for its syncers to delete their copies.
 pub const DELETING: &str = "deleting";
 
-/// A space as its source lists it. The generation increases each time the
-/// source binds the space again.
+/// A space as its source lists it; the generation increases each time the source binds the space again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
     pub space: SpaceId,
@@ -56,8 +54,7 @@ pub trait SpaceSource: Send + Sync {
     /// The auth provider for this syncer in a space bound at `generation`.
     fn auth_provider(&self, generation: i64) -> Arc<dyn SyncAuthProvider>;
 
-    /// Whether a space that drops off the list has ended. If not, the list
-    /// only adds spaces: one is synced until its authority says it is deleted.
+    /// Whether a space that drops off the list has ended; if not, it is synced until its authority says it is deleted.
     fn ends_spaces(&self) -> bool;
 }
 

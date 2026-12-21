@@ -220,8 +220,7 @@ fn held(world: &World) -> Vec<(String, String, String, String)> {
     rows.unwrap().collect::<Result<_, _>>().unwrap()
 }
 
-/// Set what an account's PDS answers about it from now on, with no event on
-/// the relay.
+/// Set what an account's PDS answers about it from now on, with no event on the relay.
 fn answer(world: &World, did: &str, status: Option<Value>) {
     let statuses = &mut world.pds.state.write().unwrap().account_statuses;
     match status {
@@ -230,8 +229,7 @@ fn answer(world: &World, did: &str, status: Option<Value>) {
     };
 }
 
-/// Change an account's status: its PDS announces it on the relay and answers
-/// the same when asked.
+/// Change an account's status: its PDS announces it on the relay and answers the same when asked.
 fn say(world: &World, did: &str, status: Option<Value>) {
     match &status {
         None => world.tell(did, true, None),
@@ -336,8 +334,7 @@ const STEPS: usize = 11;
 async fn a_reader_misses_nothing_however_far_behind_it_is() {
     let world = World::new().await;
     let Served { host, .. } = serve(&world).await;
-    // Readers that take so many messages a step, and every place that one of
-    // them, or one that began at that step, has ever stopped at.
+    // Readers that take a fixed number of messages per step, and every cursor any reader has stopped at.
     let mut paced = vec![Reader::default(); 8];
     let mut stopped = vec![(0, Reader::default())];
     let mut live = Reader::default();
@@ -834,8 +831,7 @@ async fn an_account_is_deleted_when_its_pds_says_so_on_the_relay() {
     let asked = world.pds.state.read().unwrap().status_requests.clone();
     assert_eq!(asked, [] as [&str; 0]);
 
-    // A PDS that is due a check and fails to answer is asked again an hour
-    // later.
+    // A PDS that is due a check and fails to answer is asked again an hour later.
     answer(&world, BOB, Some(json!(500)));
     let ask_now = format!("UPDATE accounts SET ask_at = 0 WHERE did = '{BOB}'");
     world.database().execute_batch(&ask_now).unwrap();
@@ -850,8 +846,7 @@ async fn an_account_is_deleted_when_its_pds_says_so_on_the_relay() {
     assert_eq!(host.check_accounts().await.unwrap(), 0);
     assert_eq!((world.count(RECORDS), told(&world)), (2, String::new()));
 
-    // An account the DID directory has lost is left unchanged, like one its
-    // PDS has lost.
+    // An account the DID directory has lost is left unchanged, like one its PDS has lost.
     let lost = world.services().documents.remove(BOB).unwrap();
     world.database().execute_batch(&ask_now).unwrap();
     assert_eq!(host.check_accounts().await.unwrap(), 1);
@@ -860,8 +855,7 @@ async fn an_account_is_deleted_when_its_pds_says_so_on_the_relay() {
     assert_eq!((world.count(RECORDS), told(&world)), (2, String::new()));
     world.services().documents.insert(BOB.into(), lost);
 
-    // A relay also passes on events from a PDS the account has left. The
-    // daemon asks the current PDS, which has the account.
+    // A relay also passes on events from a PDS the account has left, so the daemon asks the current PDS.
     delete_account(&world, BOB);
     let elsewhere = World::new().await;
     let there = elsewhere.services().documents[BOB].clone();
@@ -894,8 +888,7 @@ async fn an_account_is_deleted_when_its_pds_says_so_on_the_relay() {
     say(&world, BOB, None);
     check_accounts(&world, host).await;
 
-    // The exception is "deleted": the account is kept and asked about until
-    // an answer comes.
+    // The exception is "deleted": the account is kept and asked about until an answer comes.
     let asked_again = || {
         let next = world.clock.now().timestamp() + 3600;
         let held = format!("did = '{BOB}' AND heard = 'deleted' AND ask_at = {next}");
@@ -929,8 +922,7 @@ async fn an_account_is_deleted_when_its_pds_says_so_on_the_relay() {
         check_accounts(&world, host).await;
         assert_eq!(asked_again(), 0, "{cannot_say}");
     }
-    // An account whose DID document names no PDS is left unchanged if no
-    // relay said anything about it.
+    // An account whose DID document names no PDS is left unchanged if no relay said anything about it.
     world
         .services()
         .documents
@@ -961,8 +953,7 @@ async fn an_account_is_deleted_when_its_pds_says_so_on_the_relay() {
     check_accounts(&world, host).await;
     assert_eq!((world.count(RECORDS), told(&world)), (1, "deleted".into()));
 
-    // The account is also deleted when a relay says so and its DID document
-    // names no PDS.
+    // The account is also deleted when a relay says so and its DID document names no PDS.
     restore_account(&world, BOB);
     check_accounts(&world, host).await;
     world.advance(86_400);
@@ -1116,8 +1107,7 @@ async fn what_was_fetched_before_an_account_ceased_is_not_stored() {
         syncing.await.unwrap().unwrap();
         assert_eq!((world.count(RECORDS), told(&world)), (held, status.into()));
 
-        // A deleted account stays deleted, though its PDS still serves the
-        // repo. The records of an account that is only inactive are stored.
+        // A deleted account stays deleted though its PDS still serves the repo; an inactive one's records are stored.
         world.post(BOB, 3, "d", "text");
         world.advance(300);
         catch_up(&host).await;
@@ -1165,8 +1155,7 @@ async fn a_doubt_raised_during_a_check_leads_to_another() {
     assert_eq!(host.check_accounts().await.unwrap(), 0);
 }
 
-/// Bob's repo is listed with a change, but his PDS says it has no such repo
-/// when asked for its operations or, if those are unavailable, for all of it.
+/// Bob's repo is listed with a change, but his PDS says it has no such repo when asked for its operations or all of it.
 async fn lose_repo(world: &World, host: &Arc<Host>, has_operations: bool) {
     world.post(BOB, 1, "b", "text");
     catch_up(host).await;
@@ -1209,8 +1198,7 @@ async fn an_account_its_pds_has_lost_is_kept() {
         world.tell(BOB, false, Some("deleted"));
         check_accounts(&world, &host).await;
         answer(&world, BOB, Some(Value::Null));
-        // Bob's PDS says it has no such account, but sent no relay event,
-        // which a PDS that deletes an account would send.
+        // Bob's PDS says it has no such account but sent no relay event, which a PDS that deletes an account would.
         for _ in 0..2 {
             catch_up(&host).await;
             assert_eq!(host.check_accounts().await.unwrap(), 1);
@@ -1237,8 +1225,7 @@ async fn an_account_its_pds_has_lost_is_kept() {
     }
 }
 
-/// Wait until the PDS has prepared its answer, make a change, then release
-/// the answer.
+/// Wait until the PDS has prepared its answer, make a change, then release the answer.
 async fn at_gate(gate: &Gate, change: impl FnOnce()) {
     gate.reached.notified().await;
     change();
@@ -1299,8 +1286,7 @@ async fn a_writer_that_moves_is_synced_from_the_new_pds() {
     }
 }
 
-/// The record keys held, and of those the ones kept though their repo lacks
-/// them, and what the stream says of each record.
+/// The record keys held, those kept though their repo lacks them, and the stream's message for each record.
 fn records(world: &World) -> (String, String, String) {
     let list = |query: &str| -> String {
         let query = format!("SELECT COALESCE(GROUP_CONCAT(x, ' '), '') FROM ({query})");
@@ -1700,8 +1686,7 @@ async fn a_repo_is_kept_while_its_pds_cannot_say_why_it_is_gone() {
     assert_eq!(world.count(RECORDS), 0);
 }
 
-/// A daemon on a database that keeps the stream, whether or not it serves
-/// it.
+/// A daemon on a database that keeps the stream, whether or not it serves it.
 async fn open(world: &World, more: &[&str], is_served: bool) -> Arc<Host> {
     let served = serve_with(world, more).await;
     if is_served {
@@ -1914,8 +1899,7 @@ async fn a_refused_repo_has_its_account_checked_at_once() {
         assert_eq!(host.check_accounts().await.unwrap(), 1);
         assert_eq!(told(&world), "takendown");
 
-        // With its repo served again, the account is active only once its
-        // PDS says so.
+        // With its repo served again, the account is active only once its PDS says so.
         world.fault(|faults| faults.writer_errors.clear());
         world.post(BOB, 3, "d", "text");
         world.advance(300);
@@ -1970,8 +1954,7 @@ async fn a_relay_is_heard_from_where_it_was_left() {
     catch_up(&host).await;
     let relay = world.relay();
 
-    // Of everything a relay sends, only an event about an account the daemon
-    // holds causes a PDS to be asked.
+    // Of everything a relay sends, only an event about an account the daemon holds causes a PDS to be asked.
     world.tell("did:plc:carol00000000000000000001", false, Some("deleted"));
     delete_account(&world, BOB);
     let mut frames = vec![
@@ -1993,8 +1976,7 @@ async fn a_relay_is_heard_from_where_it_was_left() {
     world.services().relayed = frames;
     host.listen(&relay, SILENCE).await.unwrap();
     assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
-    // With Bob the owner of the space is asked about, as this relay was not
-    // heard before.
+    // The space's owner is asked about along with Bob, because this relay had no cursor yet.
     assert_eq!(host.check_accounts().await.unwrap(), 2);
     assert_eq!((world.count(RECORDS), told(&world)), (0, "deleted".into()));
 
@@ -2009,8 +1991,7 @@ async fn a_relay_is_heard_from_where_it_was_left() {
         "daemon_relay_account_events_total{held=\"yes\"} 1",
         "daemon_relay_account_events_total{held=\"no\"} 1",
         "daemon_relay_identity_events_total 1",
-        // Once as the relay was not heard before, once for the account event
-        // that could not be read.
+        // Once because the relay had no cursor yet, and once for the account event that could not be parsed.
         "daemon_relay_gaps_total 2",
     ] {
         assert!(metrics.contains(measured), "{measured} in {metrics}");
@@ -2176,8 +2157,7 @@ async fn an_account_event_that_is_not_understood_is_not_lost() {
     assert_eq!(host.check_accounts().await.unwrap(), 1);
     assert_eq!((world.count(RECORDS), told(&world)), (2, "paused".into()));
 
-    // One that cannot be read may be of any account, so each is asked about,
-    // and the relay is heard from after it in time.
+    // An event that cannot be parsed may be about any account, so all are asked about and reading resumes after it.
     let mut events = vec![event("#account", json!({ "seq": 2, "did": 7 }))];
     events.extend((3..=PLACE_EVERY + 1).map(|seq| event("#commit", json!({ "seq": seq }))));
     world.services().relayed = events;
@@ -2189,8 +2169,7 @@ async fn an_account_event_that_is_not_understood_is_not_lost() {
     assert_eq!(cursors, [None, place(0), place(1), place(PLACE_EVERY + 1)]);
 }
 
-/// Start asking about the accounts that are to be asked about, and return
-/// once Bob's PDS has prepared its answer but not yet sent it.
+/// Start checking the accounts that are due, and return once Bob's PDS has prepared its answer but not yet sent it.
 async fn ask_until_answered(
     world: &World,
     host: &Arc<Host>,
@@ -2216,8 +2195,7 @@ async fn an_answer_awaited_while_more_is_heard_of_the_account_is_not_taken() {
     host.listen(&relay, SILENCE).await.unwrap();
     while host.check_accounts().await.unwrap() > 0 {}
 
-    // Bob's PDS has no such account when asked, after a relay said he is
-    // deleted. Before the answer arrives, the relay says he is active.
+    // A relay says Bob is deleted and his PDS has no such account, but before that answer arrives the relay says he is active.
     delete_account(&world, BOB);
     hear(&world, &host).await;
     let (gate, asking) = ask_until_answered(&world, &host).await;
@@ -2231,8 +2209,7 @@ async fn an_answer_awaited_while_more_is_heard_of_the_account_is_not_taken() {
     assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
     assert_eq!(to_be_asked(&world), (0, 2));
 
-    // The same when his identity changes meanwhile, because the PDS that was
-    // asked may no longer be his.
+    // The same when his identity changes meanwhile, because the PDS that was asked may no longer be his.
     delete_account(&world, BOB);
     hear(&world, &host).await;
     let (gate, asking) = ask_until_answered(&world, &host).await;
@@ -2275,8 +2252,7 @@ async fn a_relay_not_heard_throughout_has_every_account_asked_about() {
     let asked = (to_be_asked(&world), told(&world));
     assert_eq!(asked, ((0, 2), "deactivated".into()));
 
-    // He is back by the time the relay has no more of what came after the
-    // cursor. Whatever else it lets know is of no account.
+    // Bob is back by the time the relay no longer has the events after the cursor, and its other messages are ignored.
     world.tell(ALICE, true, None);
     world.services().relayed = world.said().iter().map(account_frame).collect();
     host.listen(&relay, SILENCE).await.unwrap();
@@ -2294,8 +2270,7 @@ async fn a_relay_not_heard_throughout_has_every_account_asked_about() {
     // Twice it was heard with no cursor, and once it was behind the cursor.
     assert!(metrics.contains("daemon_relay_gaps_total 3"), "{metrics}");
 
-    // The status a relay gave is kept through that when the account's PDS
-    // could not be asked.
+    // The status a relay gave is kept through that when the account's PDS could not be asked.
     answer(&world, BOB, Some(json!(500)));
     world.tell(BOB, false, Some("deleted"));
     check_accounts(&world, &host).await;
@@ -2427,8 +2402,7 @@ async fn a_daemon_without_a_relay_keeps_its_stream() {
     assert_eq!(world.services().relay_cursors.len(), 0);
 }
 
-/// `RELAY_URL` is a relay of the network, whose account events are read for
-/// half a minute.
+/// `RELAY_URL` is a relay of the network, whose account events are read for half a minute.
 #[tokio::test]
 #[ignore = "needs a relay of the network"]
 async fn a_relay_of_the_network_is_heard() {
@@ -2453,8 +2427,7 @@ async fn a_relay_of_the_network_is_heard() {
     assert!(world.count(cursor) > 0);
 }
 
-/// `JETSTREAM_READER` is a program on the Go client of Jetstream that takes an
-/// address, a cursor and a count, and prints that many events, one JSON a line.
+/// `JETSTREAM_READER` is a Jetstream Go client program that takes an address, a cursor and a count, and prints that many events as JSON lines.
 #[tokio::test]
 #[ignore = "needs a program built on the Go client of Jetstream"]
 async fn the_go_client_of_jetstream_reads_the_stream() {

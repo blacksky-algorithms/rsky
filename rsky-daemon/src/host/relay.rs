@@ -1,6 +1,4 @@
-//! Reads account and identity events from a relay. An account's PDS announces
-//! there when the account is deactivated, taken down, deleted or active
-//! again, and when its DID document changes, as it does for public repos.
+//! Reads the account and identity events that PDSes announce on a relay.
 
 use crate::client::xrpc_url;
 use crate::error::DaemonError;
@@ -63,8 +61,7 @@ pub enum Heard {
     Unread,
     /// The DID whose document changed.
     Identity(String),
-    /// The relay no longer has the events after the cursor and continues
-    /// from its oldest event.
+    /// The relay no longer has the events after the cursor and continues from its oldest.
     Behind,
     /// The relay returned an error and ends the connection.
     Refused(serde_json::Value),
@@ -121,8 +118,7 @@ pub(crate) fn cursor_key(relay: &Url) -> String {
 }
 
 impl Host {
-    /// Store the status a relay gave for an account and mark its PDS to be
-    /// asked. Returns whether the daemon holds records or spaces of it.
+    /// Store a relay's status for an account and mark its PDS to be asked; returns whether the account is held.
     pub async fn hear(&self, relay: &Url, account: Account) -> Result<bool, DaemonError> {
         let said = state_of(account.active, &account.status);
         let (key, did, seq) = (cursor_key(relay), account.did, account.seq);
@@ -154,13 +150,11 @@ impl Host {
         Ok(is_held)
     }
 
-    /// Handle an identity event: drop the cached DID document and mark the
-    /// account's PDS to be asked, because the account may have moved.
+    /// On an identity event, drop the cached DID document and mark the account's PDS to be asked.
     async fn hear_moved(&self, did: String) -> Result<(), DaemonError> {
         self.resolver.forget(&did).await?;
         self.metrics.relay_identity();
-        // Most events are for accounts the daemon does not hold. Those need
-        // no write.
+        // Most events are for accounts the daemon does not hold, which need no write.
         let known = did.clone();
         let held = "SELECT EXISTS (SELECT 1 FROM accounts WHERE did = ?1)";
         let is_held: bool = self
@@ -198,8 +192,7 @@ impl Host {
         Ok(())
     }
 
-    /// Mark the PDS of every account to be asked, because the daemon may have
-    /// missed relay events.
+    /// Mark the PDS of every account to be asked, because relay events may have been missed.
     async fn ask_all(&self, relay: &Url, reason: &str) -> Result<(), DaemonError> {
         let count = self
             .db
@@ -287,9 +280,7 @@ impl Host {
                     return Err(unheard(refusal));
                 }
             }
-            // An account event is stored together with its cursor. For other
-            // events the cursor is saved every `PLACE_EVERY` events, because
-            // replaying them is harmless.
+            // An account event is stored with its cursor; other events save it every `PLACE_EVERY`.
             let Some(seq) = seq else { continue };
             since += 1;
             if !has_place || since >= PLACE_EVERY {

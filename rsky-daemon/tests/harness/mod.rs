@@ -342,8 +342,7 @@ pub struct MockPdsState {
     pub repos: HashMap<String, RepoData>,
     pub issued_kids: Vec<String>,
     pub authorizations: Vec<AuthorizeSpaceSyncInput>,
-    /// What `getRepoStatus` says of an account, other than that it is active. A
-    /// number is an HTTP status to fail with.
+    /// What `getRepoStatus` says of an account when not active; a number is an HTTP status to fail with.
     pub account_statuses: HashMap<String, Value>,
     pub status_requests: Vec<String>,
     /// Answers about these repos are held back.

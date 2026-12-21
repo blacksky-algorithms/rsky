@@ -85,8 +85,7 @@ pub struct HostConfig {
     )]
     pub space_type: String,
 
-    /// URL of the service that supplies the credentials a space's PDS
-    /// requires before this syncer may read the space.
+    /// URL of the service that supplies the credentials a space's PDS requires of this syncer.
     #[arg(long, env = "DAEMON_AUTH_URL")]
     pub auth_url: Option<String>,
 
@@ -98,8 +97,7 @@ pub struct HostConfig {
     )]
     pub auth_key: String,
 
-    /// The application this syncer belongs to at that service, if the
-    /// service serves more than one.
+    /// The application this syncer belongs to at that service, if it serves more than one.
     #[arg(long, env = "DAEMON_AUTH_PROFILE")]
     pub auth_profile: Option<String>,
 
@@ -123,8 +121,7 @@ pub struct HostConfig {
     #[arg(long, env = "DAEMON_BLOB_ISSUER_DID")]
     pub blob_issuer: Option<String>,
 
-    /// How many blob requests are served at once. Requests beyond that are
-    /// told to retry.
+    /// How many blob requests are served at once; requests beyond that are told to retry.
     #[arg(long, env = "DAEMON_BLOBS_AT_ONCE", default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..))]
     pub blobs_at_once: u16,
 
@@ -139,9 +136,7 @@ pub struct HostConfig {
     #[arg(long, env = "DAEMON_COLD_SWEEP_HOURS", default_value_t = 6, value_parser = clap::value_parser!(i64).range(1..))]
     pub cold_sweep_hours: i64,
 
-    /// Address to serve the stream on. It must be on a private network. Once
-    /// this has been set, the database keeps the stream from then on, even
-    /// while this is unset.
+    /// Private-network address to serve the stream on; once set, the database keeps the stream even if this is later unset.
     #[arg(long, env = "DAEMON_STREAM_BIND")]
     pub stream_bind: Option<SocketAddr>,
 
@@ -153,13 +148,11 @@ pub struct HostConfig {
     #[arg(long, env = "DAEMON_STREAM_SUBSCRIBER_DIDS", value_delimiter = ',')]
     pub stream_subscribers: Vec<String>,
 
-    /// The relays to read account and identity events from, for the stream.
-    /// All are read at the same time.
+    /// The relays to read account and identity events from for the stream, all at the same time.
     #[arg(long = "relay-url", env = "DAEMON_RELAY_URLS", value_delimiter = ',')]
     pub relay_urls: Vec<Url>,
 
-    /// How long a space may be missing from the list before its copy is
-    /// deleted. With an appview source the copy is kept regardless.
+    /// How long a space may be missing from the list before its copy is deleted; an appview source keeps it regardless.
     #[arg(long, env = "DAEMON_ABSENT_GRACE_SECS", default_value_t = 259_200)]
     pub absent_grace_secs: i64,
 

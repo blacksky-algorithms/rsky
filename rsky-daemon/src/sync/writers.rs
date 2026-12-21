@@ -160,9 +160,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             }
         }
 
-        // On a full resweep, drop any locally stored repo missing from the live
-        // writer set. The exception is the first listing from a PDS the space
-        // moved to: a space that was not carried over lists no writers.
+        // A full resweep drops stored repos missing from the live writer set, except on the first listing from a PDS the space moved to.
         if full_resweep {
             let is_moved = self.config.confirms_empty
                 && (meta.listed_pds.as_ref()).is_some_and(|from| *from != authority_id.pds_url);

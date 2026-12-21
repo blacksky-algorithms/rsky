@@ -75,8 +75,7 @@ pub struct Host {
     keeps_stream: bool,
     /// The syncers of the spaces in use, with their credentials.
     live: Mutex<HashMap<i64, Arc<Syncer>>>,
-    /// Limits how many blobs are in memory at once. A permit is held until
-    /// its blob is sent.
+    /// Limits how many blobs are in memory at once; a permit is held until its blob is sent.
     blob_room: Arc<Semaphore>,
     /// Blob fetches in progress, per PDS.
     blob_turns: Mutex<HashMap<String, usize>>,
@@ -180,8 +179,7 @@ impl Host {
         ));
         let resources = SyncerResources {
             recovery_limiter: Arc::new(Semaphore::new(2)),
-            // Sized like `blob_room`, so a fetch that was let in never waits
-            // here.
+            // Sized like `blob_room`, so a fetch that was let in never waits here.
             blob_transfer_limiter: Arc::new(Semaphore::new(config.blobs_at_once.into())),
             safe_http: SafeClient::new(policy, HTTP_TIMEOUT)?,
             resolver: resolver.clone(),
@@ -422,9 +420,7 @@ impl Host {
         }
     }
 
-    /// List the spaces from the source and start syncing the new ones. If the
-    /// source can end spaces, also stop syncing those it withdrew.
-    /// A listing that fails changes nothing.
+    /// Start syncing newly listed spaces, and stop withdrawn ones if the source can end spaces; a failed listing changes nothing.
     pub async fn discover(&self) -> Result<(), DaemonError> {
         let listing = self.source.list().await;
         self.metrics.discovery(listing.is_ok());
@@ -603,8 +599,7 @@ impl Host {
     async fn sync(&self, job: Job) {
         let _running = Running(&self.running, job.id);
         if job.wake == Wake::Deleted && self.keeps_stream {
-            // The space may have been recreated since. Dropping its syncer
-            // makes the next sync list all its writers again.
+            // The space may have been recreated, so its syncer is dropped to list all writers again.
             lock(&self.live).remove(&job.id);
         }
         let syncer = self.syncer(job.id, &job.space, job.generation, job.life);
@@ -614,8 +609,7 @@ impl Host {
         }
     }
 
-    /// Fetch a writer's blob in a synced space from the writer's PDS. The
-    /// daemon stores none of it.
+    /// Fetch a writer's blob in a synced space from the writer's PDS, storing none of it.
     pub(crate) async fn blob(
         &self,
         space: &SpaceId,
@@ -741,8 +735,7 @@ impl Host {
                 tracing::info!(space, ?report, "swept");
                 (Some(next.max(now + 1)), None)
             }
-            // The space was bound again or reopened meanwhile, and its next
-            // sync is already due.
+            // The space was bound again or reopened meanwhile, and its next sync is already due.
             Err(DaemonError::LeaseLost(_)) => return Ok(()),
             Err(error) => {
                 self.resources.metrics.record_error(error.disposition());

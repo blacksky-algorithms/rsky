@@ -90,8 +90,7 @@ impl Host {
             .await
     }
 
-    /// The entry of `callers` that sent a request to `method`, as its token
-    /// proves.
+    /// The entry of `callers` that sent a request to `method`, as its token proves.
     pub(crate) async fn caller(
         &self,
         headers: &HeaderMap,

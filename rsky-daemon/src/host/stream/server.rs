@@ -154,9 +154,7 @@ struct Feed<'a, S> {
 }
 
 impl<S: Socket> Feed<'_, S> {
-    /// Send messages from `next` on, first the stored ones and then new ones
-    /// as they are written, until either side ends the subscription. Returns
-    /// the reason it ended.
+    /// Send stored then new messages from `next` until either side ends the subscription; returns why.
     async fn run(&mut self, info: Option<String>) -> &'static str {
         let host = &self.serving.host;
         if let Some(info) = info {
@@ -165,8 +163,7 @@ impl<S: Socket> Feed<'_, S> {
             }
         }
         loop {
-            // Registered before the read, so a write that lands after the
-            // page is read still wakes this loop.
+            // Registered before the read, so a write that lands after the page is read still wakes this loop.
             let written = host.written.notified();
             let from = self.next;
             let page = match host.db.read(move |tx| log::read(tx, from, PAGE)).await {
@@ -250,8 +247,7 @@ impl<S: Socket> Feed<'_, S> {
 
 const MAX_SOURCES: i64 = 1000;
 
-/// Report what is synced and the id of the database it is synced to. A
-/// cursor is only valid for the database it came from.
+/// Report what is synced and the database's id, since a cursor is only valid for the database it came from.
 async fn status(
     State(serving): State<Serving>,
     RawQuery(raw): RawQuery,
@@ -286,8 +282,7 @@ async fn status(
     }
 }
 
-/// The status has one `account` entry, so it summarizes every relay:
-/// connected if any relay is, with the cursor of the first connected one.
+/// The one `account` entry summarizes every relay: connected if any is, with the first connected one's cursor.
 fn account(tx: &rusqlite::Transaction<'_>, relays: &[(Url, bool)]) -> Result<Value, DaemonError> {
     let heard = relays.iter().find(|(_, is_connected)| *is_connected);
     let of = heard.or(relays.first()).map(|(relay, _)| cursor_key(relay));
@@ -362,8 +357,7 @@ mod tests {
     use clap::Parser;
     use std::future::Future;
 
-    /// A subscriber that sends nothing and accepts `takes` messages, then
-    /// refuses the next.
+    /// A subscriber that sends nothing and accepts `takes` messages, then refuses the next.
     struct Silent {
         takes: usize,
         took: Vec<Message>,
@@ -386,8 +380,7 @@ mod tests {
         }
     }
 
-    /// Run a subscription over a stream of two messages. Returns why it
-    /// ended, the sequence number it would resume from, and what was taken.
+    /// Run a subscription over two messages; returns why it ended, where it would resume, and what was taken.
     async fn fed(
         takes: usize,
         info: Option<&str>,
@@ -441,8 +434,7 @@ mod tests {
         let (ended, _, took) = fed(1, None, false).await;
         assert_eq!((ended, took.len()), ("could not write", 1));
 
-        // Every message is taken. The ping sent once nothing more is written
-        // is not.
+        // Every message is taken, but not the ping sent once nothing more is written.
         let (ended, _, took) = fed(2, None, false).await;
         assert_eq!((ended, took.len()), ("could not write", 2));
         let (ended, _, took) = fed(3, None, false).await;
