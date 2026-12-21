@@ -174,8 +174,9 @@ impl Host {
     }
 
     /// What the account's present host says of it. Where it has no such
-    /// account, or its directory no such DID, what a relay said stands, and
-    /// nothing changes if no relay said anything: the host may have lost it.
+    /// account, its directory no such DID, or its document names no host,
+    /// what a relay said stands, and nothing changes if no relay said
+    /// anything: the host may have lost it.
     /// Where it cannot be asked, what a relay said stands unless that is that
     /// the account is deleted, which no failure may bring about.
     async fn account_state(

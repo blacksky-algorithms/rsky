@@ -901,31 +901,28 @@ async fn an_account_is_deleted_when_its_host_says_so_on_the_relay() {
     let here = world.services().documents[BOB].clone();
     let mut nowhere = here.clone();
     nowhere["service"] = json!([]);
-    for cannot_say in ["its host", "its document"] {
-        match cannot_say {
-            "its host" => answer(&world, BOB, Some(json!(500))),
-            _ => drop(
-                world
-                    .services()
-                    .documents
-                    .insert(BOB.into(), nowhere.clone()),
-            ),
-        }
-        world.tell(BOB, false, Some("deleted"));
-        for _ in 0..2 {
-            check_accounts(&world, host).await;
-            let kept = (2, "active".into());
-            assert_eq!((world.count(RECORDS), told(&world)), kept, "{cannot_say}");
-            assert_eq!(asked_again(), 1, "{cannot_say}");
-            world.advance(3600);
-        }
-        answer(&world, BOB, None);
-        world.services().documents.insert(BOB.into(), here.clone());
+    answer(&world, BOB, Some(json!(500)));
+    world.tell(BOB, false, Some("deleted"));
+    for _ in 0..2 {
         check_accounts(&world, host).await;
-        assert_eq!(asked_again(), 0, "{cannot_say}");
+        let kept = (2, "active".into());
+        assert_eq!((world.count(RECORDS), told(&world)), kept);
+        assert_eq!(asked_again(), 1);
+        world.advance(3600);
     }
+    answer(&world, BOB, None);
+    check_accounts(&world, host).await;
+    assert_eq!(asked_again(), 0);
+    // An account whose document names no host is as it was, if no relay
+    // said anything of it.
+    world
+        .services()
+        .documents
+        .insert(BOB.into(), nowhere.clone());
+    say(&world, BOB, None);
+    check_accounts(&world, host).await;
+    assert_eq!((world.count(RECORDS), told(&world)), (2, "active".into()));
     // What else was said stands also where the host is not found.
-    world.services().documents.insert(BOB.into(), nowhere);
     world.tell(BOB, false, Some("suspended"));
     check_accounts(&world, host).await;
     assert_eq!(told(&world), "suspended");
@@ -945,6 +942,20 @@ async fn an_account_is_deleted_when_its_host_says_so_on_the_relay() {
     let back = (2, "deleted, active".into());
     assert_eq!((world.count(RECORDS), told(&world)), back);
     say(&world, BOB, Some(deleted(BOB)));
+    check_accounts(&world, host).await;
+    assert_eq!((world.count(RECORDS), told(&world)), (1, "deleted".into()));
+
+    // So it is where a relay says it is deleted and its document names no host.
+    restore_account(&world, BOB);
+    check_accounts(&world, host).await;
+    world.advance(86_400);
+    catch_up(host).await;
+    assert_eq!(world.count(RECORDS), 2);
+    let here = world.services().documents[BOB].clone();
+    let mut nowhere = here;
+    nowhere["service"] = json!([]);
+    world.services().documents.insert(BOB.into(), nowhere);
+    world.tell(BOB, false, Some("deleted"));
     check_accounts(&world, host).await;
     assert_eq!((world.count(RECORDS), told(&world)), (1, "deleted".into()));
 

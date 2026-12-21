@@ -27,7 +27,8 @@ What is held can be served as `network.bsky.jetstream.spaces.subscribeEvents`.
   one relay does not carry is still heard on another. An account's host says there
   when the account is deactivated, taken down, deleted or active again, and is
   then asked itself. An account is deleted, and its records with it, when a
-  relay says so and its host answers the same or has no such account. While
+  relay says so and its host answers the same or has no such account, or its
+  DID document names no host. While
   its host cannot be asked, it is kept and asked about again every hour. A host
   that merely lacks an account it said nothing of on the relay may have lost
   it, so its records are kept. An identity event has the account's DID

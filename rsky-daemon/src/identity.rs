@@ -81,17 +81,29 @@ impl RskyIdentityResolver {
     }
 
     /// The PDS of `did` as of now, whatever was resolved before. None if
-    /// its directory has no such DID.
+    /// its directory has no such DID, or its document names no PDS.
     pub async fn current_pds(&self, did: &Did) -> Result<Option<Url>, DaemonError> {
         let found = self
             .inner
             .resolve(did.as_str().to_string(), Some(true))
             .await
             .map_err(|error| DaemonError::Identity(error.to_string()))?;
-        let Some(document) = found else {
+        let Some(named) = found.as_ref().and_then(Self::named_pds) else {
             return Ok(None);
         };
-        Ok(Some(Self::extract_identity(&document)?.pds_url))
+        Self::pds_url(&named).map(Some)
+    }
+
+    fn named_pds(doc: &DidDocument) -> Option<String> {
+        let pds_full_id = format!("{}#atproto_pds", doc.id);
+        let services = doc.service.as_deref().unwrap_or(&[]).iter();
+        let mut named = services.filter(|s| s.id == "#atproto_pds" || s.id == pds_full_id);
+        named.next().map(|s| s.service_endpoint.clone())
+    }
+
+    fn pds_url(named: &str) -> Result<Url, DaemonError> {
+        Url::parse(named)
+            .map_err(|e| DaemonError::Identity(format!("invalid #atproto_pds url: {e}")))
     }
 
     /// Have `did` resolved anew the next time, as its document has changed.
@@ -101,21 +113,11 @@ impl RskyIdentityResolver {
     }
 
     pub(crate) fn extract_identity(doc: &DidDocument) -> Result<ResolvedIdentity, DaemonError> {
-        let pds_full_id = format!("{}#atproto_pds", doc.id);
-        let pds_str = doc
-            .service
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .find(|s| s.id == "#atproto_pds" || s.id == pds_full_id)
-            .map(|s| s.service_endpoint.clone())
-            .ok_or_else(|| {
-                DaemonError::Identity(format!("DID document {} has no #atproto_pds", doc.id))
-            })?;
-        let pds_url = Url::parse(&pds_str)
-            .map_err(|e| DaemonError::Identity(format!("invalid #atproto_pds url: {e}")))?;
+        let named = Self::named_pds(doc).ok_or_else(|| {
+            DaemonError::Identity(format!("DID document {} has no #atproto_pds", doc.id))
+        })?;
         Ok(ResolvedIdentity {
-            pds_url,
+            pds_url: Self::pds_url(&named)?,
             kem_key: Self::extract_key(doc, "#atproto_kem", true),
             signing_key: Self::extract_key(doc, "#atproto", false),
         })
