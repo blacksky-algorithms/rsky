@@ -6,6 +6,7 @@ use crate::storage::Storage;
 use crate::types::{BackfillJob, IndexJob, WintermuteError, WriteAction};
 use dashmap::DashMap;
 use iroh_car::CarReader;
+use rsky_common::{GetServiceEndpointOpts, get_service_endpoint};
 use rsky_identity::IdResolver;
 use rsky_identity::safe_fetch::{Redirects, SafeClient};
 use rsky_identity::types::IdentityResolverOpts;
@@ -30,13 +31,11 @@ pub async fn resolve_pds(did: &str) -> Result<String, WintermuteError> {
             "did resolution failed for: {did}"
         )));
     };
-    doc.service
-        .into_iter()
-        .flatten()
-        .find(|service| {
-            service.r#type == "AtprotoPersonalDataServer" || service.id == "#atproto_pds"
-        })
-        .map(|service| service.service_endpoint)
+    let pds = GetServiceEndpointOpts {
+        id: "#atproto_pds".to_owned(),
+        r#type: Some("AtprotoPersonalDataServer".to_owned()),
+    };
+    get_service_endpoint(doc, pds)
         .ok_or_else(|| WintermuteError::Other(format!("no pds found: {did}")))
 }
 
