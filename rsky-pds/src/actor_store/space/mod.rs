@@ -488,8 +488,8 @@ impl SpaceStore {
     ///
     /// The refusal is called `RepoNotFound` on every one of the seven reads,
     /// not just the three that cannot answer without a repo, so that the two
-    /// read gates cannot give one space two different names. `space_read_error`
-    /// is where that name is chosen, and says why.
+    /// read gates cannot give one space two different names.
+    /// [`readable_repo_state_in`] is where that name is chosen, and says why.
     pub async fn readable_repo_state(&self, space_uri: &str) -> Result<Option<SpaceRepoState>> {
         let space_uri = space_uri.to_string();
         self.db
@@ -771,9 +771,11 @@ impl SpaceStore {
     ///
     /// The read methods answer `RepoNotFound` for a space deleted this way --
     /// `SpaceDeleted` is a name only `authorizeSpaceSync` declares, and the
-    /// rename happens in `space_read_error`. A caller holding a space
-    /// credential is the exception: `space_auth.rs` refuses in the request
-    /// guard, before any handler runs, and still says `SpaceDeleted`.
+    /// read gate in [`readable_repo_state_in`] raises the declared one. A
+    /// caller holding a space credential is the exception: `space_auth.rs`
+    /// refuses in the request guard, before any handler runs, and still says
+    /// `SpaceDeleted`. So do the write paths, through `require_not_deleted`
+    /// and `apply_writes_tx`.
     ///
     /// Together, because `deleteSpace` answers a retry from the tombstone
     /// alone. Were the two separate, a delete that stopped between them would
@@ -2029,9 +2031,29 @@ fn space_is_deleted_in(conn: &Connection, space_uri: &str) -> Result<bool> {
 
 /// Repo state for a read that tolerates a repo with no commit yet. See
 /// [`SpaceStore::readable_repo_state`].
+///
+/// A deleted space is `RepoNotFound`, not `SpaceDeleted`. This is the single
+/// place the seven space read methods can learn a space is gone -- the other
+/// store calls they make (`list_records`, `list_space_blobs`, `get_record`,
+/// `space_references_blob`) never raise it, and `export_repo` and
+/// `list_repo_ops` arrive here through [`live_repo_state_in`] -- so naming the
+/// refusal here names it for all of them at once, and no handler has to
+/// remember to translate.
+///
+/// `SpaceDeleted` is a name only `authorizeSpaceSync`'s lexicon declares;
+/// these seven declare `SpaceNotFound` and `RepoNotFound` and nothing
+/// deleted-specific. `RepoNotFound` is also what the reference answers from
+/// `getRepo`, `getLatestCommit` and `listRepoOps`, whose repo state is gone
+/// once its `deleteSpace` drops the `space_repo` row. Its other four reads
+/// have no repo gate at all and answer an empty list or the specific
+/// not-found; rsky refuses all seven, as it did before this change.
+///
+/// The write paths keep `SpaceDeleted`: `require_not_deleted` and
+/// `apply_writes_tx` raise it, and the request guard in `space_auth.rs`
+/// answers it to a caller holding a space credential before any handler runs.
 fn readable_repo_state_in(conn: &Connection, space_uri: &str) -> Result<Option<SpaceRepoState>> {
     if space_is_deleted_in(conn, space_uri)? {
-        return Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into());
+        return Err(SpaceStoreError::RepoNotFound(space_uri.to_string()).into());
     }
     repo_state_in(conn, space_uri)
 }

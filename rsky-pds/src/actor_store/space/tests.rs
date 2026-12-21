@@ -1637,13 +1637,19 @@ async fn removed_writers_are_collected_after_72_hours() {
     );
 }
 
-/// A space deleted before its first write is deleted to every read gate.
+/// A space deleted before its first write is gone to every read gate, under
+/// the one name its read lexicons declare.
 ///
 /// `delete_space` always flags `space_def`, but its `space_repo` update
 /// touches no row when the authority never wrote to the space. While the two
 /// gates each kept their own deleted check, such a space was `SpaceDeleted` to
 /// `readable_repo_state` and `RepoNotFound` to `live_repo_state` — so
 /// `listRecords` and `getLatestCommit` disagreed about whether it was gone.
+///
+/// Both answer `RepoNotFound` now. None of the seven read lexicons declares
+/// `SpaceDeleted`, so the gate raises the declared name rather than leaving
+/// each handler to translate. The write paths still raise `SpaceDeleted`,
+/// which `repo_lifecycle_flags_and_listing` pins.
 ///
 /// Raised by `anarres-llm` on #391.
 #[tokio::test]
@@ -1671,9 +1677,30 @@ async fn an_unwritten_space_is_deleted_to_both_read_gates() {
         assert!(
             matches!(
                 err.downcast_ref::<SpaceStoreError>(),
-                Some(SpaceStoreError::SpaceDeleted(_))
+                Some(SpaceStoreError::RepoNotFound(_))
             ),
             "{err:?}"
         );
     }
+
+    // The write path keeps the deleted-specific name: `applyWrites` does not
+    // go through the read gate, and `authorizeSpaceSync` -- the one method
+    // whose lexicon declares `SpaceDeleted` -- is how a space's retirement is
+    // announced.
+    let err = store
+        .apply_writes(
+            &space,
+            vec![create("a", "no")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<SpaceStoreError>(),
+            Some(SpaceStoreError::SpaceDeleted(_))
+        ),
+        "{err:?}"
+    );
 }

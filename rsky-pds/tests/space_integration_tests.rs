@@ -9457,9 +9457,9 @@ async fn a_space_deleted_after_a_write_reads_as_not_found() {
 /// unreadable as an undeclared property.
 ///
 /// This is a round trip for the same reason that one is: the name a route
-/// finally sends is chosen deep in shared mappers (`space_error`,
-/// `space_read_error`, `deleted_as_not_found`) and no grep of a handler shows
-/// it. Only a real request does.
+/// finally sends is chosen deep in shared code -- the mappers `space_error`
+/// and `deleted_as_not_found`, and the read gate `readable_repo_state_in` --
+/// and no grep of a handler shows it. Only a real request does.
 ///
 /// It is also the check that was missing. #391 shipped `SpaceDeleted` from
 /// seven read methods that do not declare it, then replaced it with
