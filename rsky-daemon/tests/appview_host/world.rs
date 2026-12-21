@@ -53,6 +53,9 @@ pub struct Services {
     pub relay_cursors: Vec<Option<String>>,
     /// How the relay ends its next connections, which it closes otherwise.
     pub relay_ends: VecDeque<RelayEnd>,
+    /// The same of another relay.
+    pub other_relayed: Vec<Vec<u8>>,
+    pub other_cursors: Vec<Option<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -154,6 +157,24 @@ async fn relay(
     })
 }
 
+async fn other_relay(
+    State((services, _)): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let frames = {
+        let mut services = services.lock().unwrap();
+        services.other_cursors.push(query.get("cursor").cloned());
+        std::mem::take(&mut services.other_relayed)
+    };
+    upgrade.on_upgrade(move |mut socket| async move {
+        for frame in frames {
+            socket.send(Message::Binary(frame)).await.unwrap();
+        }
+        drop(socket.close().await);
+    })
+}
+
 pub fn did_document(did: &str, pds: &str, keys: &[(&str, String)]) -> Value {
     let methods = keys.iter().map(|(id, key)| {
         json!({
@@ -210,6 +231,10 @@ impl World {
             .route(&format!("/appview/xrpc/{LIST_SPACES}"), get(list))
             .route("/app/internal/client-attestation", post(vouch))
             .route("/relay/xrpc/com.atproto.sync.subscribeRepos", get(relay))
+            .route(
+                "/other/xrpc/com.atproto.sync.subscribeRepos",
+                get(other_relay),
+            )
             .with_state((services.clone(), clock.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -233,6 +258,10 @@ impl World {
 
     pub fn relay(&self) -> Url {
         Url::parse(&format!("{}/relay", self.url)).unwrap()
+    }
+
+    pub fn other_relay(&self) -> Url {
+        Url::parse(&format!("{}/other", self.url)).unwrap()
     }
 
     /// A host says on the relay how an account is.

@@ -2,6 +2,16 @@ use crate::error::ErrorDisposition;
 use crate::host::outbox::Projector;
 use crate::metrics::SyncMetrics;
 use prometheus::{Encoder, IntCounter, IntCounterVec, IntGaugeVec, Opts, Registry, TextEncoder};
+use url::Url;
+
+/// A relay as its measures name it.
+fn name_of(relay: &Url) -> String {
+    format!(
+        "{}{}",
+        relay.authority(),
+        relay.path().trim_end_matches('/')
+    )
+}
 
 /// Counts without a label for each space, of which there may be many.
 pub struct HostMetrics {
@@ -102,7 +112,11 @@ impl Default for HostMetrics {
                 "Times every account was to be asked about as the relay was not heard throughout",
                 &[],
             ),
-            relay: gauges("daemon_relay", "State of the relay connection", &["value"]),
+            relay: gauges(
+                "daemon_relay",
+                "State of the connection to a relay",
+                &["relay", "value"],
+            ),
             registry,
         }
     }
@@ -137,14 +151,15 @@ impl HostMetrics {
         self.streamed.with_label_values(&[]).inc_by(messages);
     }
 
-    pub(crate) fn relay_account(&self, is_held: bool, seq: i64) {
+    pub(crate) fn relay_account(&self, relay: &Url, is_held: bool, seq: i64) {
         let held = if is_held { "yes" } else { "no" };
         self.relay_accounts.with_label_values(&[held]).inc();
-        self.relay_seq(seq);
+        self.relay_seq(relay, seq);
     }
 
-    pub(crate) fn relay_seq(&self, seq: i64) {
-        self.relay.with_label_values(&["seq"]).set(seq);
+    pub(crate) fn relay_seq(&self, relay: &Url, seq: i64) {
+        let relay = name_of(relay);
+        self.relay.with_label_values(&[&relay, "seq"]).set(seq);
     }
 
     pub(crate) fn relay_identity(&self) {
@@ -155,9 +170,11 @@ impl HostMetrics {
         self.relay_gaps.with_label_values(&[]).inc();
     }
 
-    pub(crate) fn relay_connected(&self, is_connected: bool) {
-        let connected = i64::from(is_connected);
-        self.relay.with_label_values(&["connected"]).set(connected);
+    pub(crate) fn relay_connected(&self, relay: &Url, is_connected: bool) {
+        let (relay, connected) = (name_of(relay), i64::from(is_connected));
+        self.relay
+            .with_label_values(&[&relay, "connected"])
+            .set(connected);
     }
 
     pub(crate) fn blob(&self, result: &str) {

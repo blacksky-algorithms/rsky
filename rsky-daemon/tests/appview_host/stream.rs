@@ -706,7 +706,7 @@ async fn only_a_known_service_may_subscribe() {
     assert!(matches!(opened.err(), Some(DaemonError::Identity(_))));
     // Nor without a relay, on which it would hear of accounts.
     let mut config = world.config(&STREAM);
-    config.relay_url = None;
+    config.relay_urls.clear();
     let opened = Host::open(config, world.clock.clone()).await;
     assert!(matches!(opened.err(), Some(DaemonError::Identity(_))));
 }
@@ -1971,10 +1971,10 @@ async fn a_relay_is_heard_from_where_it_was_left() {
     host.listen(&relay, SILENCE).await.unwrap();
     let cursors = world.services().relay_cursors.clone();
     assert_eq!(cursors, [None, Some("2".to_string())]);
-    let metrics = metrics(&host).await;
+    let (metrics, named) = (metrics(&host).await, named(&relay));
     for measured in [
-        "daemon_relay{value=\"seq\"} 2",
-        "daemon_relay{value=\"connected\"} 1",
+        &format!("daemon_relay{{relay=\"{named}\",value=\"seq\"}} 2"),
+        &format!("daemon_relay{{relay=\"{named}\",value=\"connected\"}} 1"),
         "daemon_relay_account_events_total{held=\"yes\"} 1",
         "daemon_relay_account_events_total{held=\"no\"} 1",
         "daemon_relay_identity_events_total 1",
@@ -1983,6 +1983,64 @@ async fn a_relay_is_heard_from_where_it_was_left() {
         "daemon_relay_gaps_total 2",
     ] {
         assert!(metrics.contains(measured), "{measured} in {metrics}");
+    }
+}
+
+/// A relay as its measures name it.
+fn named(relay: &Url) -> String {
+    format!("{}{}", relay.authority(), relay.path())
+}
+
+#[tokio::test]
+async fn every_relay_named_is_heard_at_the_same_time() {
+    let world = World::new().await;
+    world.post(BOB, 1, "b", "text");
+    let (relay, other) = (world.relay(), world.other_relay());
+    // A relay named twice is heard once.
+    let twice = ["--relay-url", other.as_str(), "--relay-url", relay.as_str()];
+    let Served { host, .. } = serve_with(&world, &twice).await;
+    catch_up(&host).await;
+    let commit = |seq: i64| frame(&json!({ "op": 1, "t": "#commit" }), &json!({ "seq": seq }));
+    world.services().relayed = vec![commit(4)];
+    world.services().other_relayed = vec![commit(6)];
+    host.listen(&relay, SILENCE).await.unwrap();
+    host.listen(&other, SILENCE).await.unwrap();
+    while host.check_accounts().await.unwrap() > 0 {}
+    assert_eq!((world.count(RECORDS), told(&world)), (1, String::new()));
+
+    // Only the other relay carries what the host of Bob says of him.
+    delete_account(&world, BOB);
+    world.services().relayed = vec![commit(5)];
+    world.services().other_relayed = world.said().iter().map(account_frame).collect();
+    let stop = CancellationToken::new();
+    let running = {
+        let (host, stop) = (host.clone(), stop.clone());
+        tokio::spawn(async move { host.run(stop).await })
+    };
+    let deleted = async {
+        while world.count(RECORDS) > 0 || world.services().relay_cursors.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), deleted)
+        .await
+        .unwrap();
+    stop.cancel();
+    running.await.unwrap();
+    assert_eq!(told(&world), "deleted");
+
+    // Each was asked for what came after its own place, once.
+    let cursors = world.services().relay_cursors.clone();
+    assert_eq!(cursors, [None, Some("4".to_string())]);
+    let cursors = world.services().other_cursors.clone();
+    assert_eq!(cursors, [None, Some("6".to_string())]);
+    let metrics = metrics(&host).await;
+    for (relay, seq) in [(&relay, 4), (&other, 1)] {
+        let measured = format!(
+            "daemon_relay{{relay=\"{}\",value=\"seq\"}} {seq}",
+            named(relay)
+        );
+        assert!(metrics.contains(&measured), "{measured} in {metrics}");
     }
 }
 
@@ -2016,9 +2074,9 @@ async fn a_relay_that_says_nothing_of_accounts_is_still_heard_from_where_it_was_
             Some(place.clone())
         ]
     );
-    let metrics = metrics(&host).await;
+    let (metrics, named) = (metrics(&host).await, named(&relay));
     for measured in [
-        format!("daemon_relay{{value=\"seq\"}} {place}"),
+        format!("daemon_relay{{relay=\"{named}\",value=\"seq\"}} {place}"),
         "daemon_relay_gaps_total 1".into(),
     ] {
         assert!(metrics.contains(&measured), "{measured} in {metrics}");
@@ -2278,7 +2336,7 @@ async fn a_daemon_without_a_relay_keeps_its_stream() {
     let served = serve(&world).await;
     served.stop.cancel();
     let mut config = world.config(&[]);
-    config.relay_url = None;
+    config.relay_urls.clear();
     let host = Host::open(config, world.clock.clone()).await.unwrap();
     let stop = CancellationToken::new();
     let running = {

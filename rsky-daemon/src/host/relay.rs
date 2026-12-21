@@ -148,7 +148,7 @@ impl Host {
                 Ok(held > 0)
             })
             .await?;
-        self.metrics.relay_account(is_held, seq);
+        self.metrics.relay_account(relay, is_held, seq);
         if is_held {
             self.doubted.notify_one();
         }
@@ -180,7 +180,7 @@ impl Host {
                 .map_err(db_err)
             })
             .await?;
-        self.metrics.relay_seq(seq);
+        self.metrics.relay_seq(relay, seq);
         Ok(())
     }
 
@@ -230,7 +230,7 @@ impl Host {
             .await
             .map_err(unheard)?;
         tracing::info!(%relay, cursor, "hearing a relay");
-        self.metrics.relay_connected(true);
+        self.metrics.relay_connected(relay, true);
         if cursor.is_none() {
             self.ask_all(relay, "there is no place to go on from")
                 .await?;
@@ -295,7 +295,7 @@ impl Host {
                     Err(error) => tracing::error!(%relay, %error, "could not hear a relay"),
                 }
             }
-            self.metrics.relay_connected(false);
+            self.metrics.relay_connected(&relay, false);
             tokio::select! {
                 () = stop.cancelled() => {}
                 () = tokio::time::sleep(RECONNECT_WAIT) => {}

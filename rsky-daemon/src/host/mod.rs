@@ -34,7 +34,7 @@ use lexicon_cid::Cid;
 use rsky_identity::safe_fetch::{NetworkPolicy, SafeClient};
 use rsky_space::SpaceId;
 use rusqlite::{params, OptionalExtension};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -223,7 +223,7 @@ impl Host {
                 let message = "the stream has an address but no subscribers";
                 return Err(DaemonError::Identity(message.into()));
             }
-            if config.relay_url.is_none() {
+            if config.relay_urls.is_empty() {
                 let message = "the stream has an address but no relay to hear of accounts on";
                 return Err(DaemonError::Identity(message.into()));
             }
@@ -324,12 +324,13 @@ impl Host {
         if self.keeps_stream {
             let (host, stopped) = (self.clone(), stop.clone());
             loops.spawn(async move { host.keep_checking_accounts(stopped).await });
-            match self.config.relay_url.clone() {
-                Some(relay) => {
-                    let (host, stopped) = (self.clone(), stop.clone());
-                    loops.spawn(async move { host.keep_hearing(relay, stopped).await });
-                }
-                None => tracing::warn!("no relay is named, so no account is known to be deleted"),
+            let relays: BTreeSet<_> = self.config.relay_urls.iter().cloned().collect();
+            if relays.is_empty() {
+                tracing::warn!("no relay is named, so no account is known to be deleted");
+            }
+            for relay in relays {
+                let (host, stopped) = (self.clone(), stop.clone());
+                loops.spawn(async move { host.keep_hearing(relay, stopped).await });
             }
         }
         for destination in &self.destinations {
