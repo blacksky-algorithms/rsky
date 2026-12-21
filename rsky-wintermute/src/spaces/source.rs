@@ -1,6 +1,5 @@
 //! A syncer's stream endpoints and the service identity that subscribes to them.
 
-use crate::ingester::relay_http_endpoint;
 use crate::types::WintermuteError;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -9,7 +8,7 @@ use rsky_syntax::did::ensure_valid_did;
 use secp256k1::{Message, Secp256k1, SecretKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use url::{Host, Url};
+use url::{Host, Position, Url};
 
 pub const SUBSCRIBE: &str = "network.bsky.jetstream.spaces.subscribeEvents";
 pub const GET_STATUS: &str = "network.bsky.jetstream.spaces.getStatus";
@@ -62,7 +61,7 @@ impl Identity {
     }
 }
 
-/// A syncer and the hostname that serves its stream, configured as `did@host`.
+/// A syncer's DID and the URL that serves its stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     /// The syncer's DID, which is the audience of tokens and the source recorded on its rows.
@@ -72,34 +71,34 @@ pub struct Source {
 }
 
 impl Source {
-    /// Parses `did@host`; only an address on a private network may be reached without TLS.
-    pub fn parse(entry: &str) -> Result<Self, WintermuteError> {
-        let (did, host) = entry
-            .trim()
-            .split_once('@')
-            .ok_or_else(|| invalid(format!("{entry:?} is not written did@host")))?;
+    /// Only an address on a private network may be reached without TLS.
+    pub fn new(did: &str, url: &str) -> Result<Self, WintermuteError> {
+        let (did, url) = (did.trim(), url.trim());
         ensure_valid_did(did).map_err(|_| invalid(format!("{did:?} is not a DID")))?;
-        let (scheme, host) = relay_http_endpoint(host);
-        let method = |scheme: &str, method: &str| {
-            Url::parse(&format!("{scheme}://{host}/xrpc/{method}"))
-                .ok()
-                .filter(|url| url.path() == format!("/xrpc/{method}") && url.query().is_none())
-                .filter(|url| url.username().is_empty() && url.fragment().is_none())
-                .ok_or_else(|| invalid(format!("{host:?} is not a host")))
-        };
-        let mut status = method(scheme, GET_STATUS)?;
-        let is_private = match status.host() {
+        let base = Url::parse(url)
+            .ok()
+            .filter(|base| matches!(base.scheme(), "http" | "https") && base.path() == "/")
+            .filter(|base| base.query().is_none() && base.fragment().is_none())
+            .filter(|base| base.username().is_empty() && base.password().is_none())
+            .ok_or_else(|| invalid(format!("{url:?} is not the http or https URL of a host")))?;
+        let is_private = match base.host() {
             Some(Host::Ipv4(ip)) => !NetworkPolicy::PUBLIC.permits(ip.into()),
             Some(Host::Ipv6(ip)) => !NetworkPolicy::PUBLIC.permits(ip.into()),
             _ => false,
         };
-        if scheme == "http" && !is_private {
+        let tls = base.scheme() == "https";
+        if !tls && !is_private {
             return Err(invalid(format!(
-                "{host} is not an address of a private network, and so needs TLS"
+                "{url} is not an address of a private network, and so needs TLS"
             )));
         }
+        let authority = &base[Position::BeforeHost..Position::AfterPort];
+        let method = |scheme: &str, method: &str| {
+            Url::parse(&format!("{scheme}://{authority}/xrpc/{method}")).map_err(invalid)
+        };
+        let mut status = method(base.scheme(), GET_STATUS)?;
         status.query_pairs_mut().append_pair("limit", "1");
-        let stream = method(if scheme == "http" { "ws" } else { "wss" }, SUBSCRIBE)?;
+        let stream = method(if tls { "wss" } else { "ws" }, SUBSCRIBE)?;
         Ok(Self {
             did: did.to_owned(),
             status,
