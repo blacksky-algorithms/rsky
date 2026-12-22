@@ -316,7 +316,7 @@ pub fn create_pg_pool(
 /// rerun their session setup, in the same moment.
 fn max_age_spread(seed: u64, max_age: Duration) -> Duration {
     let thousandths = u32::try_from(seed % 1000).unwrap_or_default();
-    max_age / 10 * thousandths / 1000
+    max_age / 10_000 * thousandths
 }
 
 fn past_max_age(metrics: &deadpool_postgres::Metrics, max_age: Option<Duration>) -> bool {
@@ -325,7 +325,7 @@ fn past_max_age(metrics: &deadpool_postgres::Metrics, max_age: Option<Duration>)
     max_age.is_some_and(|max_age| {
         let mut created = std::hash::DefaultHasher::new();
         metrics.created.hash(&mut created);
-        metrics.age() >= max_age + max_age_spread(created.finish(), max_age)
+        metrics.age() >= max_age.saturating_add(max_age_spread(created.finish(), max_age))
     })
 }
 
@@ -701,6 +701,30 @@ mod tests {
             max_age_spread(u64::MAX, max_age),
             Duration::from_millis(61_500)
         );
+    }
+
+    #[test]
+    fn the_largest_maximum_age_never_expires_a_connection() {
+        assert_eq!(
+            max_age_spread(999, Duration::MAX),
+            Duration::MAX / 10_000 * 999
+        );
+        for max_age in [Duration::MAX, Duration::from_secs(u64::MAX)] {
+            assert!(!past_max_age(
+                &metrics_aged(Duration::from_secs(60)),
+                Some(max_age)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_largest_maximum_age_keeps_connections() {
+        let max_age = Duration::from_secs(u64::MAX);
+        let pool = test_pool(1, Some(max_age));
+        assert_eq!(checkouts_survived(&pool).await, 0);
+        assert_eq!(checkouts_survived(&pool).await, 1);
+        let swept = pool.retain(|_, metrics| !past_max_age(&metrics, Some(max_age)));
+        assert!(swept.removed.is_empty());
     }
 
     #[test]
