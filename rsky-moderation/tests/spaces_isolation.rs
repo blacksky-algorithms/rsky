@@ -1625,42 +1625,56 @@ async fn pg_outbox_fifo_and_idempotency() {
         subj("3dddddddddddd"),
         subj("3eeeeeeeeeeee"),
     );
-    let enqueue = |subject: ModSubject, event: Value| {
+    let enqueue = |prev: Option<rsky_moderation_core::space_sm::SpaceStatusRecord>,
+                   subject: ModSubject,
+                   event: Value| {
         let pool = pool.clone();
         let tenant = tenant.clone();
         async move {
-            let plan =
-                compute_space_transition(None, &tenant, &subject, &event, "did:plc:mod", now_iso)
-                    .expect("plan");
+            let plan = compute_space_transition(
+                prev.as_ref(),
+                &tenant,
+                &subject,
+                &event,
+                "did:plc:mod",
+                now_iso,
+            )
+            .expect("plan");
             let mut client = pool.get().await.expect("client");
             let tx = client.transaction().await.expect("tx");
             apply_space_plan(&tx, &plan).await.expect("apply");
             tx.commit().await.expect("commit");
+            plan.next_status
         }
     };
-    enqueue(a.clone(), json!({"$type": EVT_TAKEDOWN})).await;
-    enqueue(a.clone(), json!({"$type": EVT_REVERSE_TAKEDOWN})).await;
-    enqueue(
+    let a_status = enqueue(None, a.clone(), json!({"$type": EVT_TAKEDOWN})).await;
+    let _ = enqueue(a_status, a.clone(), json!({"$type": EVT_REVERSE_TAKEDOWN})).await;
+    let _ = enqueue(
+        None,
         b.clone(),
         json!({"$type": EVT_LABEL, "createLabelVals": ["b1"]}),
     )
     .await;
-    enqueue(
+    let c_status = enqueue(
+        None,
         c.clone(),
         json!({"$type": EVT_LABEL, "createLabelVals": ["c1"]}),
     )
     .await;
-    enqueue(
+    let _ = enqueue(
+        c_status,
         c.clone(),
         json!({"$type": EVT_LABEL, "negateLabelVals": ["c1"]}),
     )
     .await;
-    enqueue(
+    let _ = enqueue(
+        None,
         d.clone(),
         json!({"$type": EVT_LABEL, "createLabelVals": ["d1"]}),
     )
     .await;
-    enqueue(
+    let _ = enqueue(
+        None,
         e.clone(),
         json!({"$type": EVT_LABEL, "createLabelVals": ["e1"]}),
     )

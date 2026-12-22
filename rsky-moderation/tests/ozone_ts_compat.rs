@@ -2113,6 +2113,9 @@ async fn oracle_pr393_remediation_parity() {
     {
         let mut stdin = load_cmd.stdin.take().expect("psql stdin");
         stdin
+            .write_all(b"DROP SCHEMA IF EXISTS public CASCADE;\n")
+            .expect("write drop schema");
+        stdin
             .write_all(schema_sql.as_bytes())
             .expect("write schema sql");
     }

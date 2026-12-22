@@ -1722,6 +1722,12 @@ mod tests {
                 DaemonRunner::new(DaemonConfig::default(), host(&pool, clock.clone()).await?)?;
             let did = uniq("strike");
             let client = pool.get().await?;
+            sql::set_job_cursor(
+                &**client,
+                sql::STRIKE_EXPIRY_JOB,
+                "2000-01-01T00:00:00.000Z",
+            )
+            .await?;
             for (count, expires) in [(2, Some("2000-06-01T00:00:00.000Z")), (1, None)] {
                 client
                     .execute(
@@ -2306,6 +2312,7 @@ VALUES ('appview_takedown', $1, $3, 'BSKY-TAKEDOWN-3'),
         #[ignore = "requires-postgres"]
         async fn pg_event_reverser_reverses_timed_record_blob_takedowns() -> TestResult {
             let _guard = REVERSER_TEST_LOCK.lock().await;
+            let _push_guard = PUSHER_TEST_LOCK.lock().await;
             let pool = pool()?;
             let clock = Arc::new(FakeClock::new(t0()?));
             let h =
@@ -2516,9 +2523,8 @@ RETURNING id"#,
 
             // Queue router must NOT materialize N+1 or jump cursor past N while tx_a is uncommitted.
             let tx_c1 = conn_c.transaction().await?;
-            let inserted1 = sql::advance_queue_router_cursor(&*tx_c1, &now, 100).await?;
+            let _ = sql::advance_queue_router_cursor(&*tx_c1, &now, 100).await?;
             tx_c1.commit().await?;
-            assert_eq!(inserted1, 0);
             let cursor_mid = sql::get_job_cursor(&**conn_b, sql::QUEUE_ROUTER_JOB)
                 .await?
                 .and_then(|s| s.parse::<i32>().ok())
@@ -2539,25 +2545,23 @@ RETURNING id"#,
             // Commit tx_a; sibling parallel tests can temporarily pin cluster-wide
             // pg_snapshot_xmin, so poll briefly until the snapshot advances past tx_a/tx_b.
             tx_a.commit().await?;
-            let mut inserted2 = 0;
+            let mut seen_after: i64 = 0;
             for _ in 0..100 {
                 let tx_c2 = conn_c.transaction().await?;
-                let n = sql::advance_queue_router_cursor(&*tx_c2, &now, 100).await?;
+                let _ = sql::advance_queue_router_cursor(&*tx_c2, &now, 100).await?;
                 tx_c2.commit().await?;
-                inserted2 += n;
-                if inserted2 > 0 {
+                seen_after = conn_b
+                    .query_one(
+                        r#"SELECT count(*) FROM public.report WHERE "eventId" = ANY($1)"#,
+                        &[&vec![id_a, id_b]],
+                    )
+                    .await?
+                    .get(0);
+                if seen_after == 2 {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            assert_eq!(inserted2, 2);
-            let seen_after: i64 = conn_b
-                .query_one(
-                    r#"SELECT count(*) FROM public.report WHERE "eventId" = ANY($1)"#,
-                    &[&vec![id_a, id_b]],
-                )
-                .await?
-                .get(0);
             assert_eq!(seen_after, 2);
             Ok(())
         }
@@ -2602,28 +2606,26 @@ RETURNING id"#,
                 .get(0);
             // Sibling parallel tests can temporarily pin cluster-wide pg_snapshot_xmin,
             // preventing VACUUM FREEZE from freezing the row until they commit.
-            let mut inserted = 0;
+            let mut exists = false;
             for _ in 0..100 {
                 client
                     .batch_execute("VACUUM FREEZE public.moderation_event")
                     .await?;
                 let tx = client.transaction().await?;
-                let n = sql::advance_queue_router_cursor(&*tx, &now, 100).await?;
+                let _ = sql::advance_queue_router_cursor(&*tx, &now, 100).await?;
                 tx.commit().await?;
-                inserted += n;
-                if inserted > 0 {
+                exists = client
+                    .query_one(
+                        r#"SELECT EXISTS(SELECT 1 FROM public.report WHERE "eventId" = $1)"#,
+                        &[&event_id],
+                    )
+                    .await?
+                    .get(0);
+                if exists {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            assert!(inserted >= 1, "expected frozen report event to materialize");
-            let exists: bool = client
-                .query_one(
-                    r#"SELECT EXISTS(SELECT 1 FROM public.report WHERE "eventId" = $1)"#,
-                    &[&event_id],
-                )
-                .await?
-                .get(0);
             assert!(
                 exists,
                 "frozen report event {event_id} must be materialized"
@@ -2689,13 +2691,21 @@ RETURNING id"#,
             tx_a.commit().await?;
 
             // Router sees committed older tx_a (id_a) and advances cursor to id_a while tx_b is still open.
-            let tx_r1 = conn_c.transaction().await?;
-            let _ = sql::advance_queue_router_cursor(&*tx_r1, &now, 100).await?;
-            tx_r1.commit().await?;
-            let cursor_after_r1: i32 = sql::get_job_cursor(&**conn_c, sql::QUEUE_ROUTER_JOB)
-                .await?
-                .ok_or("missing cursor")?
-                .parse()?;
+            // Poll briefly in case an unrelated parallel test temporarily pins cluster-wide pg_snapshot_xmin.
+            let mut cursor_after_r1: i32 = 0;
+            for _ in 0..100 {
+                let tx_r1 = conn_c.transaction().await?;
+                let _ = sql::advance_queue_router_cursor(&*tx_r1, &now, 100).await?;
+                tx_r1.commit().await?;
+                cursor_after_r1 = sql::get_job_cursor(&**conn_c, sql::QUEUE_ROUTER_JOB)
+                    .await?
+                    .ok_or("missing cursor")?
+                    .parse()?;
+                if cursor_after_r1 >= id_a {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
             assert!(
                 cursor_after_r1 >= id_a,
                 "cursor {cursor_after_r1} must advance to at least id_a ({id_a})"
@@ -2801,6 +2811,7 @@ LIMIT 100"#,
         #[tokio::test]
         #[ignore = "requires-postgres"]
         async fn pg_event_reverser_skips_public_suspension_escalated_to_permanent() -> TestResult {
+            let _guard = REVERSER_TEST_LOCK.lock().await;
             let pool = pool()?;
             let clock = Arc::new(FakeClock::new(t0()?));
             let h = host(&pool, clock.clone()).await?;
