@@ -2652,8 +2652,14 @@ async fn syncers_store_in_turn() {
     let adopted =
         tokio::spawn(async move { stream.adopt("three", &limits).await.map(|()| stream) });
     end(other).await;
-    drop(adopted.await.unwrap().unwrap());
+    let mut stream = adopted.await.unwrap().unwrap();
     assert_eq!(w.count().await, 0);
+
+    // So does deleting the notifications of records that did not come back.
+    let other = storing(&w).await;
+    let settled = tokio::spawn(async move { stream.settle(Duration::ZERO).await });
+    end(other).await;
+    settled.await.unwrap().unwrap();
 }
 
 #[tokio::test]

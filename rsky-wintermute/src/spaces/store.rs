@@ -311,6 +311,7 @@ impl Stream {
         loop {
             unless_stopping()?;
             let txn = self.client.transaction().await?;
+            take_turn(&txn).await?;
             let gone = forget_awaited(&txn, late, &[&source, &wait]).await?;
             txn.commit().await?;
             self.used = Instant::now();
