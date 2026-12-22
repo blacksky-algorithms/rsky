@@ -82,7 +82,7 @@ pub(crate) fn validate_space_blob(
         ));
     }
     let content_type = normalize_and_validate_blob_mime(&blob.content_type)?;
-    if rsky_common::ipld::verify_cid_sha256(expected_cid, &blob.bytes).is_err() {
+    if rsky_common::ipld::verify_raw_cid_sha256(expected_cid, &blob.bytes).is_err() {
         tracing::warn!(
             error_class = "cid_mismatch",
             "space blob failed CID digest verification"
@@ -795,6 +795,19 @@ mod tests {
             },
         );
         assert!(matches!(bad_cid, Err(ModError::BadGateway(_))));
+
+        let cbor_bytes = rsky_common::struct_to_cbor(&json!({"a": 1})).expect("cbor");
+        let cbor_cid = rsky_common::ipld::cid_for_cbor(&json!({"a": 1}))
+            .expect("cbor cid")
+            .to_string();
+        let non_raw = validate_space_blob(
+            &cbor_cid,
+            SpaceBlob {
+                bytes: cbor_bytes,
+                content_type: "image/png".to_owned(),
+            },
+        );
+        assert!(matches!(non_raw, Err(ModError::BadGateway(_))));
 
         assert!(matches!(
             map_space_blob_error(crate::space_remote::LabelerCallError::TooLarge),

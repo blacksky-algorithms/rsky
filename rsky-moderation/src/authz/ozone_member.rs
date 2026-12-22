@@ -452,9 +452,7 @@ mod tests {
         ];
         for (who, action, expect) in cases {
             let tv = t.view();
-            let d = a
-                .authorize_command(&svc(who)?, &tv, *action, None)
-                .await?;
+            let d = a.authorize_command(&svc(who)?, &tv, *action, None).await?;
             assert_eq!(allowed(d.clone()), *expect, "{who} {action:?} -> {d:?}");
             if !expect {
                 assert!(matches!(
@@ -593,13 +591,8 @@ mod tests {
             AuthzDecision::Allow(GrantSpec::default())
         );
         assert_eq!(
-            a.authorize_command(
-                &VerifiedCaller::Public,
-                &tv,
-                ActionKind::QueryEvents,
-                None,
-            )
-            .await?,
+            a.authorize_command(&VerifiedCaller::Public, &tv, ActionKind::QueryEvents, None,)
+                .await?,
             AuthzDecision::Deny(DenyReason::Unauthenticated)
         );
         assert!(!allowed(

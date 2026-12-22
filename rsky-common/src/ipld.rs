@@ -53,6 +53,22 @@ pub fn verify_cid_sha256(cid_str: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub fn verify_raw_cid_sha256(cid_str: &str, bytes: &[u8]) -> Result<()> {
+    let cid = parse_cid(cid_str)?;
+    if cid.codec() != RAWCODEC {
+        bail!("unsupported CID codec");
+    }
+    let hash = cid.hash();
+    if hash.code() != SHA2_256 || hash.digest().len() != 32 {
+        bail!("unsupported CID multihash");
+    }
+    let actual = Sha256::digest(bytes);
+    if actual.as_slice() != hash.digest() {
+        bail!("CID digest mismatch");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +119,8 @@ mod tests {
 
         let non_sha256 = Cid::new_v1(RAWCODEC, Multihash::<64>::wrap(0x13, &[0u8; 32]).unwrap());
         assert!(verify_cid_sha256(&non_sha256.to_string(), b"").is_err());
+
+        assert!(verify_raw_cid_sha256(&raw_cid, b"hello").is_ok());
+        assert!(verify_raw_cid_sha256(&cbor_cid, &cbor_bytes).is_err());
     }
 }

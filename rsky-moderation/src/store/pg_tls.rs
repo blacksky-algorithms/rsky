@@ -1,3 +1,4 @@
+pub use crate::config::{extract_url_sslmode, is_sslmode_key, resolve_ssl_mode};
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Timeouts};
 use rsky_moderation_core::ModError;
 use rustls::RootCertStore;
@@ -24,15 +25,7 @@ impl PgTlsMode {
         ssl_mode: Option<&str>,
         ca_cert_pem: Option<String>,
     ) -> Result<Self, ModError> {
-        let mode_from_url = url.split_once('?').and_then(|(_, q)| {
-            q.split('&')
-                .find_map(|kv| kv.strip_prefix("sslmode="))
-                .map(str::to_ascii_lowercase)
-        });
-        let raw = ssl_mode
-            .map(str::to_ascii_lowercase)
-            .or(mode_from_url)
-            .unwrap_or_else(|| "disable".to_owned());
+        let raw = resolve_ssl_mode(url, ssl_mode, None).unwrap_or_else(|| "disable".to_owned());
         match raw.as_str() {
             "disable" => Ok(Self::Disable),
             "prefer" | "require" | "verify-ca" | "verify-full" => Ok(Self::Require { ca_cert_pem }),
@@ -49,12 +42,7 @@ pub fn strip_sslmode_param(url: &str) -> String {
     };
     let kept: Vec<&str> = query
         .split('&')
-        .filter(|kv| {
-            !kv.is_empty()
-                && !kv
-                    .split_once('=')
-                    .is_some_and(|(k, _)| k.eq_ignore_ascii_case("sslmode"))
-        })
+        .filter(|kv| !kv.is_empty() && !kv.split_once('=').is_some_and(|(k, _)| is_sslmode_key(k)))
         .collect();
     if kept.is_empty() {
         base.to_owned()
@@ -171,6 +159,10 @@ mod tests {
         assert_eq!(
             PgTlsMode::from_settings("postgres://localhost/db?sslmode=verify-full", None, None)
                 .ok(),
+            Some(PgTlsMode::Require { ca_cert_pem: None })
+        );
+        assert_eq!(
+            PgTlsMode::from_settings("postgres://localhost/db?SSLMODE=REQUIRE", None, None).ok(),
             Some(PgTlsMode::Require { ca_cert_pem: None })
         );
         assert_eq!(

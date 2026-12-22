@@ -427,12 +427,7 @@ impl OzoneHost {
             for subject in public_subjects {
                 match self
                     .authorizer
-                    .authorize_command(
-                        caller,
-                        &tenant_view,
-                        ActionKind::GetRecord,
-                        Some(subject),
-                    )
+                    .authorize_command(caller, &tenant_view, ActionKind::GetRecord, Some(subject))
                     .await?
                 {
                     AuthzDecision::Allow(g) => grant = grant.intersect(g)?,
@@ -481,10 +476,11 @@ impl OzoneHost {
     }
 
     pub async fn get_config(&self, caller: &VerifiedCaller) -> Result<serde_json::Value, ModError> {
+        let is_legacy_admin = matches!(caller, VerifiedCaller::LegacyBasicAdmin);
         self.execute(
             caller,
             rsky_moderation_core::command::GetConfigCmd,
-            public_handlers::do_get_config,
+            move |h, auth| public_handlers::do_get_config(h, auth, is_legacy_admin),
         )
         .await
     }
@@ -517,12 +513,7 @@ impl OzoneHost {
                     let tenant_view = self.tenant.view();
                     match self
                         .authorizer
-                        .authorize_command(
-                            caller,
-                            &tenant_view,
-                            ActionKind::InboxReadOther,
-                            None,
-                        )
+                        .authorize_command(caller, &tenant_view, ActionKind::InboxReadOther, None)
                         .await?
                     {
                         AuthzDecision::Allow(_) => {}
@@ -880,6 +871,69 @@ mod tests {
         assert!(
             matches!(err, ModError::Internal(ref m) if m == "space reads must authorize via authorize_read"),
             "expected Internal ratchet error, got {err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_config_does_not_infer_admin_from_none_actor_did(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        struct AllowNoActor;
+        #[async_trait]
+        impl ModerationAuthorizer for AllowNoActor {
+            async fn authorize_command(
+                &self,
+                _caller: &VerifiedCaller,
+                _tenant: &TenantView,
+                _action: ActionKind,
+                _subject: Option<&ModSubject>,
+            ) -> Result<AuthzDecision, ModError> {
+                Ok(AuthzDecision::Allow(GrantSpec::default()))
+            }
+            async fn read_scope(
+                &self,
+                _caller: &VerifiedCaller,
+                _tenant: &TenantView,
+                _action: ActionKind,
+            ) -> Result<ReadDecision, ModError> {
+                Ok(ReadDecision {
+                    can_read_public: true,
+                    space_access: SpaceReadFilter::None,
+                })
+            }
+        }
+        let host = OzoneHost::new(
+            TenantConfig {
+                labeler_did: Did::parse("did:plc:synthlabeler000000000001")?,
+                public_url: "https://mod.example.test".to_owned(),
+                appview_url: None,
+                appview_did: None,
+                appview_push_events: false,
+                pds_url: None,
+                pds_did: None,
+                signing_key_hex: None,
+                service_tokens: ServiceTokens::default(),
+                peer_mod_policy: PeerModPolicy::default(),
+                daemons: DaemonConfig::default(),
+            },
+            Arc::new(AllowNoActor),
+            Arc::new(SystemClock),
+            ModerationStorage::InMemoryStub,
+        );
+        let delegated = VerifiedCaller::DelegatedService {
+            service: rsky_moderation_core::DelegatedServiceKind::ModeratorApp,
+            acting_did: Did::parse("did:plc:moduser00000000000000001")?,
+        };
+        let delegated_cfg = host.get_config(&delegated).await?;
+        assert_eq!(
+            delegated_cfg["viewer"],
+            serde_json::json!({}),
+            "non-LegacyBasicAdmin caller with actor_did: None must never get roleAdmin"
+        );
+        let basic_cfg = host.get_config(&VerifiedCaller::LegacyBasicAdmin).await?;
+        assert_eq!(
+            basic_cfg["viewer"],
+            serde_json::json!({ "role": crate::host::public_handlers::ROLE_ADMIN })
         );
         Ok(())
     }

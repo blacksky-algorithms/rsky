@@ -292,12 +292,9 @@ impl ModSubject {
                     "public record subject URI authority must be a DID".to_owned(),
                 )
             })?;
-            let cid_str = cid
-                .as_deref()
-                .filter(|c| !c.is_empty())
-                .ok_or_else(|| {
-                    ModError::InvalidRequest("strongRef subject requires cid".to_owned())
-                })?;
+            let cid_str = cid.as_deref().filter(|c| !c.is_empty()).ok_or_else(|| {
+                ModError::InvalidRequest("strongRef subject requires cid".to_owned())
+            })?;
             validate_cid(cid_str)?;
         }
         Ok(())

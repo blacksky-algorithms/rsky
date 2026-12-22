@@ -116,6 +116,14 @@ async fn build_rsky_app_with_clock(
     pg_url: &str,
     clock: Arc<dyn rsky_moderation::clock::Clock>,
 ) -> (axum::Router, Arc<OzonePgStore>, deadpool_postgres::Pool) {
+    build_rsky_app_with_clock_and_appview_push(pg_url, clock, true).await
+}
+
+async fn build_rsky_app_with_clock_and_appview_push(
+    pg_url: &str,
+    clock: Arc<dyn rsky_moderation::clock::Clock>,
+    appview_push_events: bool,
+) -> (axum::Router, Arc<OzonePgStore>, deadpool_postgres::Pool) {
     let mut cfg = Config::new();
     cfg.url = Some(pg_url.to_owned());
     let pool = cfg
@@ -134,9 +142,9 @@ async fn build_rsky_app_with_clock(
     let tenant = TenantConfig {
         labeler_did: Did::parse(LABELER_DID).expect("did"),
         public_url: "http://localhost:3000".to_owned(),
-        appview_url: None,
-        appview_did: None,
-        appview_push_events: false,
+        appview_url: Some("http://127.0.0.1:1".to_owned()),
+        appview_did: Some("did:web:appview.test".to_owned()),
+        appview_push_events,
         pds_url: Some("http://127.0.0.1:1".to_owned()),
         pds_did: Some("did:web:pds.test".to_owned()),
         signing_key_hex: Some(SIGNING_KEY_HEX.to_owned()),
@@ -259,24 +267,26 @@ async fn oracle_account_takedown_lifecycle_parity() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // Verify repo_push_event was enqueued in Postgres with BSKY-SUSPEND-<id> ref
+    // Verify repo_push_event was enqueued in Postgres for both targets with BSKY-SUSPEND-<id> ref
     let pg = pool.get().await.expect("pg");
-    let push_row = pg
-        .query_one(
-            r#"SELECT "eventType", "takedownRef" FROM public.repo_push_event WHERE "subjectDid" = $1"#,
+    let push_rows = pg
+        .query(
+            r#"SELECT "eventType", "takedownRef" FROM public.repo_push_event WHERE "subjectDid" = $1 ORDER BY "eventType" ASC"#,
             &[&SUBJECT_DID],
         )
         .await
-        .expect("repo_push_event row");
-    let event_type: String = push_row.get(0);
-    let takedown_ref: Option<String> = push_row.get(1);
-    assert_eq!(event_type, "pds_takedown");
-    assert!(
-        takedown_ref
-            .as_deref()
-            .is_some_and(|r| r.starts_with("BSKY-SUSPEND-")),
-        "expected BSKY-SUSPEND-<id>, got {takedown_ref:?}"
-    );
+        .expect("repo_push_event rows");
+    let event_types: Vec<String> = push_rows.iter().map(|r| r.get::<_, String>(0)).collect();
+    assert_eq!(event_types, vec!["appview_takedown", "pds_takedown"]);
+    for row in &push_rows {
+        let takedown_ref: Option<String> = row.get(1);
+        assert!(
+            takedown_ref
+                .as_deref()
+                .is_some_and(|r| r.starts_with("BSKY-SUSPEND-")),
+            "expected BSKY-SUSPEND-<id>, got {takedown_ref:?}"
+        );
+    }
 
     // P0-1 regression: record takedown MUST NOT enqueue account-wide repo_push_event!
     let rec_did = "did:plc:synthrecsubject00000000001";
@@ -1448,8 +1458,8 @@ async fn oracle_twin_db_mutation_diff() {
         .collect();
     assert_eq!(
         rsky_bp_rows.len(),
-        2,
-        "expected 2 blob_push_event rows (1 reversed, 1 active)"
+        4,
+        "expected 4 blob_push_event rows (appview + pds for 1 reversed and 1 active blob)"
     );
     assert_eq!(
         rsky_bp_rows, ts_bp_rows,
@@ -2054,4 +2064,444 @@ async fn oracle_detail_view_labels_parity() {
         (400, 400),
         "rsky={rsky_err} ts={ts_err}"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires-oracle"]
+async fn oracle_pr393_remediation_parity() {
+    use std::io::Write;
+    use std::process::Command;
+
+    let upstreams = FakeUpstreams::start().await;
+    let oracle = OracleContainerHarness::start(upstreams.addr.port());
+    let client = reqwest::Client::new();
+    wait_oracle_healthy(&client, &oracle.ozone_url).await;
+
+    let status = Command::new("docker")
+        .args([
+            "exec",
+            &oracle.pg_container,
+            "createdb",
+            "-U",
+            "postgres",
+            "ozone_rsky",
+        ])
+        .status()
+        .expect("createdb ozone_rsky");
+    assert!(status.success(), "createdb ozone_rsky failed");
+    let schema_sql = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("schema/ozone-0.10.9.sql"),
+    )
+    .expect("read ozone-0.10.9.sql");
+    let mut load_cmd = Command::new("docker")
+        .args([
+            "exec",
+            "-i",
+            &oracle.pg_container,
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "ozone_rsky",
+            "-v",
+            "ON_ERROR_STOP=1",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn psql load");
+    {
+        let mut stdin = load_cmd.stdin.take().expect("psql stdin");
+        stdin
+            .write_all(schema_sql.as_bytes())
+            .expect("write schema sql");
+    }
+    assert!(load_cmd.wait().expect("wait psql").success());
+    let rsky_pg_url = oracle
+        .pg_url
+        .rsplit_once('/')
+        .map(|(base, _)| format!("{base}/ozone_rsky"))
+        .expect("pg url");
+
+    let (rsky_app, _store, rsky_pool) =
+        build_rsky_app_with_clock(&rsky_pg_url, Arc::new(rsky_moderation::clock::SystemClock))
+            .await;
+    let (rsky_app_no_av, _, _) = build_rsky_app_with_clock_and_appview_push(
+        &rsky_pg_url,
+        Arc::new(rsky_moderation::clock::SystemClock),
+        false,
+    )
+    .await;
+
+    let mut ts_cfg = Config::new();
+    ts_cfg.url = Some(oracle.pg_url.clone());
+    let ts_pool = ts_cfg
+        .create_pool(Some(Runtime::Tokio1), NoTls)
+        .expect("ts pg pool");
+
+    let auth = basic_admin_header();
+    let ts = &oracle.ozone_url;
+    let valid_cid = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+
+    // [1] + [20]: Record takedown(cid) -> reverse without cid returns 400 on BOTH & leaves !takedown active;
+    // then reverse WITH valid cid returns 200 and neutralizes !takedown on BOTH.
+    let rec_did = "did:plc:pr393rec0000000000000001";
+    let rec_uri = format!("at://{rec_did}/app.bsky.feed.post/3k2yihcrp6f2c");
+    let td_body = json!({
+        "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "td" },
+        "subject": { "$type": "com.atproto.repo.strongRef", "uri": rec_uri, "cid": valid_cid },
+        "createdBy": LABELER_DID,
+    });
+    let (ts_st, _) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &auth,
+        Some(&td_body),
+    )
+    .await;
+    let (rs_st, _) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(td_body),
+    )
+    .await;
+    assert_eq!((ts_st, rs_st.as_u16()), (200, 200));
+
+    let bad_rev_body = json!({
+        "event": { "$type": "tools.ozone.moderation.defs#modEventReverseTakedown", "comment": "no cid" },
+        "subject": { "$type": "com.atproto.repo.strongRef", "uri": rec_uri },
+        "createdBy": LABELER_DID,
+    });
+    let (ts_st, ts_err) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &auth,
+        Some(&bad_rev_body),
+    )
+    .await;
+    let (rs_st, rs_err) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(bad_rev_body),
+    )
+    .await;
+    assert_eq!(
+        (ts_st, rs_st.as_u16()),
+        (400, 400),
+        "ts={ts_err} rs={rs_err}"
+    );
+
+    for (label, pool) in [("ts", &ts_pool), ("rsky", &rsky_pool)] {
+        let conn = pool.get().await.expect("pg");
+        let neg: bool = conn
+            .query_one(
+                r#"SELECT neg FROM public.label WHERE uri = $1 AND val = '!takedown' ORDER BY id DESC LIMIT 1"#,
+                &[&rec_uri],
+            )
+            .await
+            .expect("active label")
+            .get(0);
+        assert!(
+            !neg,
+            "{label}: !takedown must still be active after rejected cid-less reversal"
+        );
+    }
+
+    let good_rev_body = json!({
+        "event": { "$type": "tools.ozone.moderation.defs#modEventReverseTakedown", "comment": "with cid" },
+        "subject": { "$type": "com.atproto.repo.strongRef", "uri": rec_uri, "cid": valid_cid },
+        "createdBy": LABELER_DID,
+    });
+    let (ts_st, _) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &auth,
+        Some(&good_rev_body),
+    )
+    .await;
+    let (rs_st, _) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(good_rev_body),
+    )
+    .await;
+    assert_eq!((ts_st, rs_st.as_u16()), (200, 200));
+
+    for (label, pool) in [("ts", &ts_pool), ("rsky", &rsky_pool)] {
+        let conn = pool.get().await.expect("pg");
+        let rows = conn
+            .query(
+                r#"SELECT cid, neg FROM public.label WHERE uri = $1 AND val = '!takedown' ORDER BY id DESC"#,
+                &[&rec_uri],
+            )
+            .await
+            .expect("labels");
+        assert_eq!(
+            rows.len(),
+            1,
+            "{label}: expected single upserted negated label row"
+        );
+        assert_eq!(rows[0].get::<_, String>(0), valid_cid);
+        assert!(
+            rows[0].get::<_, bool>(1),
+            "{label}: !takedown must be negated"
+        );
+    }
+
+    // [2]: Default takedown (no targetServices) writes ["appview_takedown", "pds_takedown"] on BOTH;
+    // explicit targetServices: ["pds"] writes ["pds_takedown"] on BOTH;
+    // and rsky with appview_push_events=false writes only ["pds_takedown"].
+    let acct_default = "did:plc:pr393pushdef0000000001";
+    let acct_pds_only = "did:plc:pr393pushpds0000000002";
+    let acct_no_av = "did:plc:pr393pushnoav000000003";
+
+    let td_default = json!({
+        "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "def" },
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": acct_default },
+        "createdBy": LABELER_DID,
+    });
+    let (ts_st, _) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &auth,
+        Some(&td_default),
+    )
+    .await;
+    let (rs_st, _) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(td_default),
+    )
+    .await;
+    assert_eq!((ts_st, rs_st.as_u16()), (200, 200));
+
+    let td_pds_only = json!({
+        "event": {
+            "$type": "tools.ozone.moderation.defs#modEventTakedown",
+            "comment": "pds only",
+            "targetServices": ["pds"]
+        },
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": acct_pds_only },
+        "createdBy": LABELER_DID,
+    });
+    let (ts_st, _) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &auth,
+        Some(&td_pds_only),
+    )
+    .await;
+    let (rs_st, _) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(td_pds_only),
+    )
+    .await;
+    assert_eq!((ts_st, rs_st.as_u16()), (200, 200));
+
+    for (label, pool) in [("ts", &ts_pool), ("rsky", &rsky_pool)] {
+        let conn = pool.get().await.expect("pg");
+        let def_types: Vec<String> = conn
+            .query(
+                r#"SELECT "eventType" FROM public.repo_push_event WHERE "subjectDid" = $1 ORDER BY "eventType" ASC"#,
+                &[&acct_default],
+            )
+            .await
+            .expect("def push")
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(
+            def_types,
+            vec!["appview_takedown", "pds_takedown"],
+            "{label} default targets"
+        );
+
+        let pds_types: Vec<String> = conn
+            .query(
+                r#"SELECT "eventType" FROM public.repo_push_event WHERE "subjectDid" = $1 ORDER BY "eventType" ASC"#,
+                &[&acct_pds_only],
+            )
+            .await
+            .expect("pds push")
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(
+            pds_types,
+            vec!["pds_takedown"],
+            "{label} explicit pds target"
+        );
+    }
+
+    let td_no_av = json!({
+        "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "no av" },
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": acct_no_av },
+        "createdBy": LABELER_DID,
+    });
+    let (rs_st, _) = send_json(
+        &rsky_app_no_av,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(td_no_av),
+    )
+    .await;
+    assert_eq!(rs_st, StatusCode::OK);
+    let no_av_types: Vec<String> = rsky_pool
+        .get()
+        .await
+        .expect("pg")
+        .query(
+            r#"SELECT "eventType" FROM public.repo_push_event WHERE "subjectDid" = $1 ORDER BY "eventType" ASC"#,
+            &[&acct_no_av],
+        )
+        .await
+        .expect("no av push")
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(no_av_types, vec!["pds_takedown"]);
+
+    // [3]: team.updateMember with {"disabled": "true"} returns 400 on BOTH and leaves disabled=false.
+    let member_did = "did:plc:pr393mem0000000000000001";
+    let add_body = json!({ "did": member_did, "role": "tools.ozone.team.defs#roleTriage" });
+    let (ts_st, _) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.team.addMember",
+        &auth,
+        Some(&add_body),
+    )
+    .await;
+    let (rs_st, _) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.team.addMember",
+        Some(&auth),
+        Some(add_body),
+    )
+    .await;
+    assert_eq!((ts_st, rs_st.as_u16()), (200, 200));
+
+    let bad_upd = json!({ "did": member_did, "disabled": "true" });
+    let (ts_st, ts_err) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.team.updateMember",
+        &auth,
+        Some(&bad_upd),
+    )
+    .await;
+    let (rs_st, rs_err) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.team.updateMember",
+        Some(&auth),
+        Some(bad_upd),
+    )
+    .await;
+    assert_eq!(
+        (ts_st, rs_st.as_u16()),
+        (400, 400),
+        "ts={ts_err} rs={rs_err}"
+    );
+
+    // [40]: Record takedown with acknowledgeAccountSubjects: true resolves sibling open record subjects on BOTH.
+    let ack_did = "did:plc:pr393ack0000000000000001";
+    let post1 = format!("at://{ack_did}/app.bsky.feed.post/post1");
+    let post2 = format!("at://{ack_did}/app.bsky.feed.post/post2");
+    for uri in [&post1, &post2] {
+        let rep = json!({
+            "event": {
+                "$type": "tools.ozone.moderation.defs#modEventReport",
+                "reportType": "com.atproto.moderation.defs#reasonSpam"
+            },
+            "subject": { "$type": "com.atproto.repo.strongRef", "uri": uri, "cid": valid_cid },
+            "createdBy": LABELER_DID,
+        });
+        let (ts_st, _) = send_ts(
+            &client,
+            ts,
+            "POST",
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            &auth,
+            Some(&rep),
+        )
+        .await;
+        let (rs_st, _) = send_json(
+            &rsky_app,
+            "POST",
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            Some(&auth),
+            Some(rep),
+        )
+        .await;
+        assert_eq!((ts_st, rs_st.as_u16()), (200, 200));
+    }
+    let td_ack = json!({
+        "event": {
+            "$type": "tools.ozone.moderation.defs#modEventTakedown",
+            "comment": "td + ack siblings",
+            "acknowledgeAccountSubjects": true
+        },
+        "subject": { "$type": "com.atproto.repo.strongRef", "uri": post1, "cid": valid_cid },
+        "createdBy": LABELER_DID,
+    });
+    let (ts_st, _) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &auth,
+        Some(&td_ack),
+    )
+    .await;
+    let (rs_st, _) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(td_ack),
+    )
+    .await;
+    assert_eq!((ts_st, rs_st.as_u16()), (200, 200));
+
+    for (label, pool) in [("ts", &ts_pool), ("rsky", &rsky_pool)] {
+        let conn = pool.get().await.expect("pg");
+        let state: String = conn
+            .query_one(
+                r#"SELECT "reviewState" FROM public.moderation_subject_status WHERE did = $1 AND "recordPath" = 'app.bsky.feed.post/post2'"#,
+                &[&ack_did],
+            )
+            .await
+            .expect("sibling status")
+            .get(0);
+        assert_eq!(
+            state, "tools.ozone.moderation.defs#reviewClosed",
+            "{label}: sibling open record subject must be closed when acknowledgeAccountSubjects=true on record takedown"
+        );
+    }
 }

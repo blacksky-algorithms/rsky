@@ -394,6 +394,7 @@ fn log_space_reversal_failure(status_id: i64, tenant_did: &str, action: &str, er
 #[cfg(feature = "postgres")]
 pub use runner::{spawn_daemons, DaemonRunner};
 
+#[cfg(any(feature = "postgres", test))]
 fn log_push_exhausted(
     push_kind: &'static str,
     id: i32,
@@ -856,13 +857,9 @@ mod runner {
                 });
                 let now_ref = now.as_str();
                 let r = self
-                    .emit_reversal_if(
-                        m,
-                        m.last_reviewed_by.as_deref(),
-                        event,
-                        Vec::new(),
-                        |cur| cur.is_some_and(|st| st.mute_until.as_deref().is_some_and(|u| u <= now_ref)),
-                    )
+                    .emit_reversal_if(m, m.last_reviewed_by.as_deref(), event, Vec::new(), |cur| {
+                        cur.is_some_and(|st| st.mute_until.as_deref().is_some_and(|u| u <= now_ref))
+                    })
                     .await;
                 record(r, "mute", &m.did);
             }
@@ -1167,9 +1164,10 @@ mod tests {
                 self.0.push((field.name().to_owned(), format!("{value:?}")));
             }
         }
+        type CapturedEvent = (Level, Vec<(String, String)>);
         #[derive(Default)]
         struct CaptureSubscriber {
-            events: Mutex<Vec<(Level, Vec<(String, String)>)>>,
+            events: Mutex<Vec<CapturedEvent>>,
         }
         impl Subscriber for CaptureSubscriber {
             fn enabled(&self, _: &Metadata<'_>) -> bool {
@@ -2776,7 +2774,10 @@ RETURNING id"#,
                 )
                 .await?
                 .get(0);
-            assert_eq!(bulk_count, 120, "all 120 bulk reports must materialize without livelock");
+            assert_eq!(
+                bulk_count, 120,
+                "all 120 bulk reports must materialize without livelock"
+            );
 
             // Verify EXPLAIN (ANALYZE, BUFFERS) runs cleanly on the lookback query.
             let explain_rows = conn_c
@@ -2861,7 +2862,10 @@ LIMIT 100"#,
                     },
                 )
                 .await?;
-            assert!(res.is_none(), "escalated permanent takedown must not be reversed");
+            assert!(
+                res.is_none(),
+                "escalated permanent takedown must not be reversed"
+            );
 
             let still_td: bool = client
                 .query_one(
@@ -2879,7 +2883,10 @@ LIMIT 100"#,
                 )
                 .await?
                 .get(0);
-            assert_eq!(rev_events, 0, "no reversal event row may be inserted on skipped precondition");
+            assert_eq!(
+                rev_events, 0,
+                "no reversal event row may be inserted on skipped precondition"
+            );
             Ok(())
         }
 

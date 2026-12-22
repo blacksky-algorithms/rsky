@@ -338,8 +338,8 @@ mod ozone_aux {
         if let Some(a) = actor {
             return Ok(a.to_owned());
         }
-        let raw = json_str_opt(p, field)?
-            .ok_or_else(|| bad(format!("{field} field is required")))?;
+        let raw =
+            json_str_opt(p, field)?.ok_or_else(|| bad(format!("{field} field is required")))?;
         rsky_moderation_core::Did::parse(raw)
             .map(|d| d.to_string())
             .map_err(|_| bad(format!("{field} must be a valid DID")))
@@ -718,7 +718,10 @@ mod tests {
             query_str_list(&json!({"urls": "a"}), "urls"),
             vec!["a".to_owned()]
         );
-        assert_eq!(query_str_list(&json!({"urls": ["a", "b"]}), "urls").len(), 2);
+        assert_eq!(
+            query_str_list(&json!({"urls": ["a", "b"]}), "urls").len(),
+            2
+        );
     }
 
     #[test]

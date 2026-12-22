@@ -4,7 +4,7 @@ An AT Protocol / Ozone 0.10.9 compatible moderation engine and permissioned-spac
 
 `rsky-moderation` can be embedded as a library (with pluggable external authorizers, `SpacesRuntime`, `CompositeAuthorizer`, and delegated service tokens for permissioned spaces) or run as a standalone HTTP/WebSocket server (`rsky-ozone`, built with `--features cli`) backed by an Ozone 0.10.9 PostgreSQL schema. The standalone `rsky-ozone` binary uses `OzoneMemberAuthorizer` and serves public Ozone moderation only; permissioned-space runtime wiring is library-embedded.
 
-> **Compatibility scope:** `rsky-moderation` implements the core moderation, labeling, team, safelink, communication template, verification, inbox-notification, `tools.ozone.setting.listOptions`, and `tools.ozone.set.querySets` endpoints compatible with Ozone `0.10.9`. It does **not** implement the full `tools.ozone.*` surface; see the route matrix and unimplemented route families below.
+> **Compatibility scope & upgrade target:** `rsky-moderation` targets and is verified against pinned `@atproto/ozone@0.10.9` (including the 4 `public.*_stats` materialized views and `queue_router` table layout). It implements the core moderation, labeling, team, safelink, communication template, verification, inbox-notification, `tools.ozone.setting.listOptions`, and `tools.ozone.set.querySets` endpoints compatible with Ozone `0.10.9`. Upgrading to newer upstream Ozone schema releases (post-`0.10.9` migrations, removal of `queue_router`, and newer event/chat fields) is deferred to a dedicated schema-upgrade release after cutover. It does **not** implement the full `tools.ozone.*` surface; see the route matrix and unimplemented route families below.
 
 ## Features
 
@@ -93,8 +93,10 @@ The following Ozone `0.10.9` routes are not implemented in `rsky-moderation`. Un
   - `searchRepos`: has no handle/term search index without external AppView/PDS hydration (returns an empty `repos` list for non-DID terms; a `did:` term returns matching stored subjects with stub fields).
   - `getRepo` / `getRepos` / `getRecord` / `getRecords`: permissioned-space `getRecord` and `getRecords` hydrate `value`, `cid`, and `blobCids` from the stored `snapshot_json`. Public repo/record detail views populate `labels` and `moderation.subjectStatus`, while returning stub hydration fields (`handle: "handle.invalid"`, stub `indexedAt`, `value: {}`, `blobs: []`, `relatedRecords: []`), omitting `email` and public record `value`, and never returning `RepoNotFound`, `RecordNotFound`, `*ViewNotFound`, or external labeler views. Downstream operator UIs that hydrate public content directly from an AppView or PDS are unaffected.
 - **No automatic post language tagging:** `lang:*` auto-tag events and corresponding `lang:*` subject status tags are not generated.
-- **Mixed public + space `queryStatuses` / `queryEvents` filters:** Merged queries support `tags` / `excludeTags`, `collections`, `ignoreSubjects`, `queueCount` / `queueIndex` (with optional `queueSeed`), `addedLabels` / `removedLabels`, `addedTags` / `removedTags`, `comment` / `hasComment`, `includeMuted` / `onlyMuted`, `reviewState`, `takendown`, `appealed`, `types`, `reportTypes`, `createdBy`, `lastReviewedBy`, time bounds, and `asc` / `desc` cursor pagination (`lastReportedAt` / `lastReviewedAt` for statuses). Public-only filters and sorts exclude space rows when active: `minAccountSuspendCount > 0`, `minReportedRecordsCount > 0`, `minTakendownRecordsCount > 0`, `minPriorityScore >= 0`, `minStrikeCount >= 0`, `hosting*`, `ageAssuranceState`, and count/priority sort fields on `queryStatuses`; `withStrike`, `policies`, `modTool`, `batchId`, and `ageAssuranceState` on `queryEvents`.
-- **Whole-space `SpaceRef` rendering:** Whole-space moderation subjects render as `com.atproto.repo.strongRef` (`StrongRef { uri: "at:space/...", cid: None }`, with `cid` omitted on the wire) rather than a bare `repoRef`, so clients never mistake a whole-space moderation subject for a subject on the space authority's public account.
+- **Mixed public + space `queryStatuses` / `queryEvents` filters:** Merged queries support `tags` / `excludeTags`, `collections`, `ignoreSubjects`, `queueCount` / `queueIndex` (with optional `queueSeed`), `addedLabels` / `removedLabels`, `addedTags` / `removedTags`, `comment` / `hasComment`, `includeMuted` / `onlyMuted`, `reviewState`, `takendown`, `appealed`, `types`, `reportTypes`, `createdBy`, `lastReviewedBy`, time bounds, and `asc` / `desc` cursor pagination (`lastReportedAt` / `lastReviewedAt` for statuses). Comment keyword filters escape `\`, `%`, and `_` literally on both public and space queries for consistent merged-queue matching. Public-only filters and sorts exclude space rows when active: `minAccountSuspendCount > 0`, `minReportedRecordsCount > 0`, `minTakendownRecordsCount > 0`, `minPriorityScore >= 0`, `minStrikeCount >= 0`, `hosting*`, `ageAssuranceState`, and count/priority sort fields on `queryStatuses`; `withStrike`, `policies`, `modTool`, `batchId`, and `ageAssuranceState` on `queryEvents`.
+- **Whole-space `SpaceRef` rendering vs. public `strongRef`:** Public `com.atproto.repo.strongRef` write inputs (`createReport`, `emitEvent`) require a DID authority and a non-empty valid `cid`. Whole-space moderation subjects (`at:space/<did>/<type>/<skey>`) render as `com.atproto.repo.strongRef` with `cid` intentionally omitted on the wire rather than a bare `repoRef`, so clients never mistake a whole-space moderation subject for a subject on the space authority's public account.
+- **Permissioned-space `emitEvent` vocabulary (11 of 25 variants):** Space subjects handle 11 event variants (`modEventReport`, `modEventEscalate`, `modEventAcknowledge`, `modEventComment`, `modEventTag`, `modEventMute`, `modEventUnmute`, `modEventResolveAppeal`, `modEventTakedown`, `modEventReverseTakedown`, `modEventLabel`) and fail closed with `400 InvalidRequest` naming the unsupported event `$type` for the remaining 14 public-only variants (`divert`, `email`, `muteReporter`, `unmuteReporter`, `priorityScore`, scheduled takedowns, age assurance, lifecycle events, and `revokeAccountCredentials`).
+- **Read-only anonymous label reads:** `com.atproto.label.queryLabels` and `subscribeLabels` backfill never mutate `public.label`; any unsigned or stale own-`src` row is signed in memory on read without issuing `UPDATE` writes.
 - **Legacy Basic admin on space subjects:** Direct space operations (`emitEvent`, `getEvent` for negative space event IDs, `getRecord`, `getRecords`, `getSpaceBlob`) return `403 Forbidden` for `LegacyBasicAdmin`. On `queryStatuses`, passing `subject=at:space/...` under `LegacyBasicAdmin` falls through to the public store (space access is disabled) and returns `400 InvalidRequest` (`Subject is neither a did nor an at-uri`); `queryEvents` with `subject=at:space/...` returns an empty `200` list.
 - **`createReport` and space report rate limiting:** Rejects admin Basic credentials, ignores `modTool`, and skips public `AlreadyAppealed` / `AccountTakedown` pre-checks. Permissioned-space reports are gated by a per-reporter sliding-window rate limiter that returns `429 RateLimitExceeded` when exceeded, including on the CID-capability verification fallback when reporter membership is not directly verified and the reported record CID must be verified against the space host.
 - **`/xrpc/_health`:** Returns the static crate version without executing a live database `SELECT 1` readiness probe.
@@ -109,7 +111,8 @@ The following Ozone `0.10.9` routes are not implemented in `rsky-moderation`. Un
 |---|---|---|---|
 | `OZONE_DB_POSTGRES_URL` | Yes* | — | PostgreSQL connection URL (falls back to `DATABASE_URL`). |
 | `DATABASE_URL` | Yes* | — | Fallback PostgreSQL connection URL if `OZONE_DB_POSTGRES_URL` is unset. |
-| `OZONE_DB_SSL_MODE` | No | `disable` | PostgreSQL TLS mode (falls back to URL `sslmode=` param when unset). |
+| `OZONE_DB_SSL_MODE` | No | `disable` | PostgreSQL TLS mode. Precedence: `OZONE_DB_SSL_MODE > URL ?sslmode= > PGSSLMODE > disable` (case-insensitive URL param). |
+| `PGSSLMODE` | No | — | Fallback PostgreSQL TLS mode when neither `OZONE_DB_SSL_MODE` nor a URL `sslmode=` query parameter is set. |
 | `OZONE_DB_CA_CERT_PATH` | No | — | Path to CA certificate PEM for PostgreSQL TLS (falls back to `PGSSLROOTCERT`). Pins strictly to the provided CA PEM and excludes public WebPKI roots. |
 | `OZONE_PORT` | No | `3000` | HTTP listen port (`u16`). |
 | `OZONE_DID_PLC_URL` | No | `https://plc.directory` | PLC directory base URL for DID resolution. |
@@ -123,13 +126,12 @@ The following Ozone `0.10.9` routes are not implemented in `rsky-moderation`. Un
 |---|---|---|---|
 | `OZONE_SERVER_DID` | Yes | — | Labeler / moderation service DID. |
 | `OZONE_PUBLIC_URL` | No | `http://localhost:3000` | Public base URL of the service. |
-| `OZONE_APPVIEW_URL` | No | — | Upstream AppView base URL for proxied reads and event pushing. |
+| `OZONE_APPVIEW_URL` | No | — | Upstream AppView base URL for proxied reads and (when opted in) takedown event pushing. |
 | `OZONE_APPVIEW_DID` | No | — | Upstream AppView service DID. |
+| `OZONE_APPVIEW_PUSH_EVENTS` | No | `false` | Opt-in flag enabling `appview_takedown` push events and AppView EventPusher delivery (matching upstream Ozone `0.10.9`). |
 | `OZONE_PDS_URL` | No | — | Upstream PDS base URL for takedown/event pushing. |
 | `OZONE_PDS_DID` | No | — | Upstream PDS service DID. |
 | `OZONE_SIGNING_KEY_HEX` | No | — | Hex-encoded private signing key for label signatures. |
-| `RSKY_MOD_MODERATOR_APP_TOKEN` | No | — | Shared service token for a trusted downstream operator UI. |
-| `RSKY_MOD_PEER_MODERATOR_TOKEN` | No | — | Shared service token for peer moderator callers. |
 | `OZONE_ADMIN_PASSWORD` | No | — | Legacy HTTP Basic admin password (public moderation only). |
 | `RSKY_MOD_ENABLE_DAEMONS` | No | `false` | Enable background daemons (event pusher, event reverser, strike expiry, materialized-view refresher, queue router). |
 | `RSKY_MOD_EVENT_PUSHER_INTERVAL_MS` | No | `5000` | Event pusher polling interval in milliseconds. |
@@ -138,10 +140,19 @@ The following Ozone `0.10.9` routes are not implemented in `rsky-moderation`. Un
 | `RSKY_MOD_MV_REFRESHER_INTERVAL_MS` | No | `60000` | Materialized-view refresher interval in milliseconds. |
 | `RSKY_MOD_QUEUE_ROUTER_INTERVAL_MS` | No | `5000` | Queue router polling interval in milliseconds. |
 
+### Library-Embedded Delegated Auth Tokens (Not Accepted by Standalone `rsky-ozone`)
+
+`TenantConfig::from_env()` also reads the following tokens for library embedders that wire `CompositeAuthorizer` / `SpacesRuntime`. The standalone `rsky-ozone` binary uses `OzoneMemberAuthorizer` only and rejects delegated service tokens:
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `RSKY_MOD_MODERATOR_APP_TOKEN` | No | — | Shared service token for a trusted downstream operator UI (library-embedded only). |
+| `RSKY_MOD_PEER_MODERATOR_TOKEN` | No | — | Shared service token for peer moderator callers (library-embedded only). |
+
 ## Verification Scripts
 
 All scripts are run from the workspace root and target Rust `1.86`:
 
 - **`./rsky-moderation/scripts/verify-fast.sh`** — Fast offline gate (no Docker): `cargo fmt --check`, 5-way `cargo clippy -D warnings` feature matrix (`rsky-moderation-core`, `--no-default-features`, `postgres`, `http`, `cli`), `cargo-deny` ban checks, `rsky-moderation-core` dependency isolation check, static hygiene checks, and unit/authz-matrix/route-allowlist/label-CBOR-parity tests.
-- **`./rsky-moderation/scripts/verify-integration.sh`** — Starts an ephemeral `postgres:16` Docker container, loads `schema/ozone-0.10.9.sql` and `schema/rsky_mod/0001_init.sql`, builds `rsky-pds`, and runs Postgres integration tests (`pg_tests`), space isolation tests (`spaces_isolation`), real PDS space wire E2E tests (`space_wire_e2e`), and C3 merged-read filter parity matrix tests (`space_filter_matrix`).
+- **`./rsky-moderation/scripts/verify-integration.sh`** — Starts an ephemeral `postgres:16` Docker container, loads `schema/ozone-0.10.9.sql` and `schema/rsky_mod/0001_init.sql` + `0002_space_status_parity.sql`, builds `rsky-space-host` and `rsky-pds`, and runs Postgres integration tests (`pg_tests`), space isolation tests (`spaces_isolation`), real PDS space wire E2E tests (`space_wire_e2e`), and C3 merged-read filter parity matrix tests (`space_filter_matrix`).
 - **`./rsky-moderation/scripts/verify-oracle.sh`** — Verifies the pinned upstream Ozone `0.10.9` container image is available locally and runs differential compatibility and round-trip suites (`ozone_ts_compat`, `ozone_ts_roundtrip`) against it.

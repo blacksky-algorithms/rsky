@@ -181,6 +181,40 @@ fn parse_u64_env(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+pub fn is_sslmode_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("sslmode")
+}
+
+pub fn extract_url_sslmode(url: &str) -> Option<String> {
+    url.split_once('?').and_then(|(_, q)| {
+        q.split('&').find_map(|kv| {
+            kv.split_once('=')
+                .filter(|(k, v)| is_sslmode_key(k) && !v.trim().is_empty())
+                .map(|(_, v)| v.trim().to_ascii_lowercase())
+        })
+    })
+}
+
+/// Resolves PostgreSQL SSL mode with precedence:
+/// `OZONE_DB_SSL_MODE > URL ?sslmode= > PGSSLMODE > None` (default `disable`).
+pub fn resolve_ssl_mode(
+    url: &str,
+    explicit_env: Option<&str>,
+    pgsslmode_env: Option<&str>,
+) -> Option<String> {
+    explicit_env
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| extract_url_sslmode(url))
+        .or_else(|| {
+            pgsslmode_env
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_ascii_lowercase)
+        })
+}
+
 #[derive(Clone)]
 pub struct RuntimeConfig {
     pub database_url: String,
@@ -234,9 +268,14 @@ impl RuntimeConfig {
             usize::try_from(parse_u64_env("RSKY_MOD_SEQ_SUBSCRIBER_BUFFER", 1024))
                 .unwrap_or(1024)
                 .max(2);
+        let db_ssl_mode = resolve_ssl_mode(
+            &database_url,
+            non_empty_env("OZONE_DB_SSL_MODE").as_deref(),
+            non_empty_env("PGSSLMODE").as_deref(),
+        );
         Ok(Self {
             database_url,
-            db_ssl_mode: non_empty_env("OZONE_DB_SSL_MODE"),
+            db_ssl_mode,
             db_ca_cert_path: non_empty_env("OZONE_DB_CA_CERT_PATH")
                 .or_else(|| non_empty_env("PGSSLROOTCERT")),
             port,
@@ -397,5 +436,24 @@ mod tests {
         t.pds_did = None;
         assert!(t.resolve_takedown_push_targets(&[]).is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn resolve_ssl_mode_enforces_explicit_then_url_then_pgsslmode_precedence() {
+        let url_vf = "postgres://u:p@host/db?SSLMODE=verify-full";
+        let url_plain = "postgres://u:p@host/db";
+        assert_eq!(
+            resolve_ssl_mode(url_vf, Some("require"), Some("no-verify")).as_deref(),
+            Some("require")
+        );
+        assert_eq!(
+            resolve_ssl_mode(url_vf, None, Some("no-verify")).as_deref(),
+            Some("verify-full")
+        );
+        assert_eq!(
+            resolve_ssl_mode(url_plain, None, Some("require")).as_deref(),
+            Some("require")
+        );
+        assert_eq!(resolve_ssl_mode(url_plain, None, None), None);
     }
 }

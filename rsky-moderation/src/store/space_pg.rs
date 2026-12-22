@@ -339,12 +339,16 @@ impl TextColumn {
     }
 }
 
-/// Case-insensitive substring match with LIKE wildcards taken literally.
-fn contains_predicate(column: TextColumn, needle: &str, params: &mut Params) -> String {
-    let escaped = needle
+pub(crate) fn escape_like_literal(needle: &str) -> String {
+    needle
         .replace('\\', "\\\\")
         .replace('%', "\\%")
-        .replace('_', "\\_");
+        .replace('_', "\\_")
+}
+
+/// Case-insensitive substring match with LIKE wildcards taken literally.
+fn contains_predicate(column: TextColumn, needle: &str, params: &mut Params) -> String {
+    let escaped = escape_like_literal(needle);
     let p = params.bind(format!("%{escaped}%"));
     format!("{} ILIKE {p} ESCAPE '\\'", column.sql_expr())
 }
@@ -1685,7 +1689,10 @@ mod pg_tests {
             },
         )
         .await?;
-        assert_eq!(only_true.iter().map(|r| r.id).collect::<Vec<_>>(), vec![ids[1]]);
+        assert_eq!(
+            only_true.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![ids[1]]
+        );
 
         let only_false = query_space_statuses_with(
             &*tx,
@@ -1697,7 +1704,10 @@ mod pg_tests {
             },
         )
         .await?;
-        assert_eq!(only_false.iter().map(|r| r.id).collect::<Vec<_>>(), vec![ids[0]]);
+        assert_eq!(
+            only_false.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![ids[0]]
+        );
         Ok(())
     }
 }

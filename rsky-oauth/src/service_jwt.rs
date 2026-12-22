@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub const DEFAULT_MAX_SERVICE_JWT_TTL_SECS: i64 = 3600;
+pub const DEFAULT_MAX_IAT_SKEW_SECS: i64 = 60;
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ServiceJwtError {
     #[error("poorly formatted jwt")]
@@ -154,6 +157,14 @@ pub async fn verify_service_jwt_with_audiences(
 
     if now_secs >= payload.exp {
         return Err(ServiceJwtError::JwtExpired);
+    }
+    if payload.exp.saturating_sub(now_secs) > DEFAULT_MAX_SERVICE_JWT_TTL_SECS {
+        return Err(ServiceJwtError::BadJwt);
+    }
+    if let Some(iat) = payload.iat {
+        if iat > now_secs.saturating_add(DEFAULT_MAX_IAT_SKEW_SECS) || iat > payload.exp {
+            return Err(ServiceJwtError::BadJwt);
+        }
     }
 
     if let Some(auds) = allowed_auds {
@@ -515,6 +526,56 @@ mod tests {
         assert_eq!(
             verify_service_jwt(&bad_sig_jwt, None, None, 1950, &resolver).await,
             Err(ServiceJwtError::BadJwtSignature)
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_excessive_ttl_and_future_or_inverted_iat() {
+        let (sk, did_key) = keypair(0x11);
+        let resolver = StaticResolver {
+            initial: did_key.clone(),
+            refreshed: did_key,
+            calls: AtomicUsize::new(0),
+        };
+        let make = |exp: i64, iat: Option<i64>| {
+            let payload = ServiceJwtPayload {
+                iss: "did:plc:ewvi7nxzyoun6zhxrhs64oiz".to_owned(),
+                aud: "did:plc:d2mkddsbmnrgr3domzg5qexf".to_owned(),
+                exp,
+                iat,
+                lxm: None,
+                jti: None,
+            };
+            create_service_jwt(&payload, SECP256K1_JWT_ALG, |input| {
+                Ok::<_, ServiceJwtError>(sign_k256(&sk, input))
+            })
+            .expect("jwt")
+        };
+
+        // 10-year exp rejected
+        let long_lived = make(10_000 + 10 * 365 * 86_400, None);
+        assert_eq!(
+            verify_service_jwt(&long_lived, None, None, 10_000, &resolver).await,
+            Err(ServiceJwtError::BadJwt)
+        );
+        // Normal 60s JWT without iat passes
+        let short_no_iat = make(10_060, None);
+        assert!(
+            verify_service_jwt(&short_no_iat, None, None, 10_000, &resolver)
+                .await
+                .is_ok()
+        );
+        // Future iat > now + 60 rejected
+        let future_iat = make(10_500, Some(10_061));
+        assert_eq!(
+            verify_service_jwt(&future_iat, None, None, 10_000, &resolver).await,
+            Err(ServiceJwtError::BadJwt)
+        );
+        // Inverted iat > exp rejected
+        let inverted_iat = make(10_050, Some(10_055));
+        assert_eq!(
+            verify_service_jwt(&inverted_iat, None, None, 10_000, &resolver).await,
+            Err(ServiceJwtError::BadJwt)
         );
     }
 }

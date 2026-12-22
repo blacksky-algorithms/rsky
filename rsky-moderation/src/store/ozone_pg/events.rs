@@ -820,7 +820,13 @@ pub(crate) fn build_query_events(
         let ors: Vec<String> = f
             .comment_keywords
             .iter()
-            .map(|k| format!("comment ILIKE {}", p.bind(format!("%{k}%"))))
+            .map(|k| {
+                let escaped = crate::store::space_pg::escape_like_literal(k);
+                format!(
+                    r#"comment ILIKE {} ESCAPE '\'"#,
+                    p.bind(format!("%{escaped}%"))
+                )
+            })
             .collect();
         w.push(format!("({})", ors.join(" OR ")));
     }
@@ -2372,8 +2378,12 @@ mod pg_tests {
             )
             .await?;
         assert_eq!(stored.get::<_, i64>(0), unsigned_id);
-        assert_eq!(stored.get::<_, Option<Vec<u8>>>(1), rows[0].sig);
-        assert_eq!(stored.get::<_, Option<i32>>(2), Some(signer.signing_key_id));
+        assert_eq!(
+            stored.get::<_, Option<Vec<u8>>>(1),
+            None,
+            "queryLabels must compute signature in memory without mutating public.label"
+        );
+        assert_eq!(stored.get::<_, Option<i32>>(2), None);
 
         let prefix = format!("{}*", &c[..c.len() - 2]);
         let (rows, _) = s

@@ -57,12 +57,6 @@ RETURNING id, src, uri, cid, val, neg, cts, exp, sig, "signingKeyId"
 
 pub const SQL_NOTIFY_LABEL_CHANNEL: &str = "SELECT pg_notify('label_channel', $1)";
 
-pub const SQL_RESIGN_LABEL: &str = r#"
-UPDATE public.label
-SET sig = $1, "signingKeyId" = $2
-WHERE id = $3
-"#;
-
 pub const SQL_LATEST_LABEL_ID: &str = "SELECT COALESCE(MAX(id), 0)::bigint FROM public.label";
 
 pub const SQL_ACTIVE_LABEL_VALS_FOR_URI: &str = r#"
@@ -318,14 +312,12 @@ impl OzonePgStore {
         for row in &rows {
             let mut label = SignedLabelRow::from_row(row)?;
             if let Some(signer) = self.label_signer() {
-                ensure_label_sig(
-                    &**client,
+                ensure_label_sig_in_memory(
                     &mut label,
                     &signer.src,
                     &signer.signing_key_hex,
                     Some(signer.signing_key_id),
-                )
-                .await?;
+                )?;
             }
             out.push(label);
         }
@@ -428,14 +420,12 @@ pub async fn query_labels_with_options<C: GenericClient>(
     for row in &rows {
         let mut label = SignedLabelRow::from_row(row)?;
         if let Some(signer) = signer {
-            ensure_label_sig(
-                client,
+            ensure_label_sig_in_memory(
                 &mut label,
                 &signer.src,
                 &signer.signing_key_hex,
                 Some(signer.signing_key_id),
-            )
-            .await?;
+            )?;
         }
         out.push(label);
     }
@@ -443,8 +433,7 @@ pub async fn query_labels_with_options<C: GenericClient>(
     Ok((out, next_cursor))
 }
 
-pub(crate) async fn ensure_label_sig<C: GenericClient>(
-    client: &C,
+pub(crate) fn ensure_label_sig_in_memory(
     label: &mut SignedLabelRow,
     signer_src: &str,
     signing_key_hex: &str,
@@ -458,12 +447,6 @@ pub(crate) async fn ensure_label_sig<C: GenericClient>(
         return Ok(());
     }
     let sig = sign_wire_label(&label.to_wire(), signing_key_hex)?;
-    if let Err(e) = client
-        .execute(SQL_RESIGN_LABEL, &[&sig, &signing_key_id, &label.id])
-        .await
-    {
-        tracing::error!(label_id = label.id, error = %e, "failed to update resigned label");
-    }
     label.sig = Some(sig);
     label.signing_key_id = signing_key_id;
     Ok(())
@@ -669,11 +652,11 @@ ON CONFLICT (src, uri, cid, val) DO UPDATE SET sig = NULL, "signingKeyId" = NULL
                 &[&local_src, &local_uri],
             )
             .await?;
-        assert!(persisted_local.get::<_, Option<Vec<u8>>>(0).is_some());
-        assert_eq!(
-            persisted_local.get::<_, Option<i32>>(1),
-            Some(signing_key_id)
+        assert!(
+            persisted_local.get::<_, Option<Vec<u8>>>(0).is_none(),
+            "queryLabels must be strictly read-only and never UPDATE public.label"
         );
+        assert_eq!(persisted_local.get::<_, Option<i32>>(1), None);
 
         let persisted_foreign = client
             .query_one(
@@ -736,7 +719,10 @@ ON CONFLICT (src, uri, cid, val) DO UPDATE SET neg = false, exp = NULL"#,
         let vals = vec!["!takedown".to_owned(), "!suspend".to_owned()];
         let none_found =
             active_label_vals_for_uri(&**client, &own_src, &uri, cid_match, &vals, now).await?;
-        assert!(none_found.is_empty(), "expected no active labels, got {none_found:?}");
+        assert!(
+            none_found.is_empty(),
+            "expected no active labels, got {none_found:?}"
+        );
 
         // 4. Matching own src + cid + unexpired label (must be included)
         client

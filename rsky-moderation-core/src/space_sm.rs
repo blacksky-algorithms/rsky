@@ -992,7 +992,10 @@ mod tests {
             NOW,
         )
         .expect("empty comment allowed");
-        assert_eq!(status_of(&empty_comment).last_reviewed_by.as_deref(), Some("m"));
+        assert_eq!(
+            status_of(&empty_comment).last_reviewed_by.as_deref(),
+            Some("m")
+        );
         assert!(compute_space_transition(
             None,
             TENANT,
@@ -1248,17 +1251,25 @@ mod tests {
         )
         .expect("spc lbl");
         let spc_lbl_s = status_of(&spc_lbl);
-        assert_eq!(spc_lbl_s.review_state, pub_lbl.next_status.review_state.as_str());
-        assert_eq!(spc_lbl_s.last_reviewed_at, pub_lbl.next_status.last_reviewed_at);
+        assert_eq!(
+            spc_lbl_s.review_state,
+            pub_lbl.next_status.review_state.as_str()
+        );
+        assert_eq!(
+            spc_lbl_s.last_reviewed_at,
+            pub_lbl.next_status.last_reviewed_at
+        );
 
         // 2. modEventTag add+remove of same tag: remove wins (add before remove)
         let tag_ev = json!({"$type": EVT_TAG, "add": ["x", "y"], "remove": ["x"]});
-        let pub_tag = compute_transition(None, did, path, cid, &tag_ev, "did:plc:mod", NOW)
-            .expect("pub tag");
-        let spc_tag =
-            compute_space_transition(None, TENANT, &rec, &tag_ev, "did:plc:mod", NOW)
-                .expect("spc tag");
-        assert_eq!(status_of(&spc_tag).tags, pub_tag.next_status.tags.unwrap_or_default());
+        let pub_tag =
+            compute_transition(None, did, path, cid, &tag_ev, "did:plc:mod", NOW).expect("pub tag");
+        let spc_tag = compute_space_transition(None, TENANT, &rec, &tag_ev, "did:plc:mod", NOW)
+            .expect("spc tag");
+        assert_eq!(
+            status_of(&spc_tag).tags,
+            pub_tag.next_status.tags.unwrap_or_default()
+        );
 
         // 3. modEventComment (including empty body), modEventMute, modEventUnmute mark_reviewed
         for ev in [
@@ -1267,13 +1278,19 @@ mod tests {
             json!({"$type": EVT_MUTE, "durationInHours": 0}),
             json!({"$type": EVT_UNMUTE}),
         ] {
-            let p_res = compute_transition(None, did, path, cid, &ev, "did:plc:mod", NOW)
-                .expect("pub ok");
+            let p_res =
+                compute_transition(None, did, path, cid, &ev, "did:plc:mod", NOW).expect("pub ok");
             let s_res = compute_space_transition(None, TENANT, &rec, &ev, "did:plc:mod", NOW)
                 .expect("spc ok");
             let s = status_of(&s_res);
-            assert_eq!(s.last_reviewed_at, p_res.next_status.last_reviewed_at, "{ev}");
-            assert_eq!(s.last_reviewed_by, p_res.next_status.last_reviewed_by, "{ev}");
+            assert_eq!(
+                s.last_reviewed_at, p_res.next_status.last_reviewed_at,
+                "{ev}"
+            );
+            assert_eq!(
+                s.last_reviewed_by, p_res.next_status.last_reviewed_by,
+                "{ev}"
+            );
             assert_eq!(s.mute_until, p_res.next_status.mute_until, "{ev}");
         }
 
@@ -1369,7 +1386,10 @@ mod tests {
         let spc_td_s = status_of(&spc_td);
         assert_eq!(spc_td_s.appealed, pub_td.next_status.appealed);
         assert_eq!(spc_td_s.appealed, Some(false));
-        assert_eq!(spc_td_s.last_appealed_at, pub_td.next_status.last_appealed_at);
+        assert_eq!(
+            spc_td_s.last_appealed_at,
+            pub_td.next_status.last_appealed_at
+        );
         assert_eq!(spc_td_s.suspend_until, pub_td.next_status.suspend_until);
         assert!(matches!(
             compute_space_transition(

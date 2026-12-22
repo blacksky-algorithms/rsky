@@ -167,29 +167,47 @@ impl IdResolverSigningKeyResolver {
     }
 }
 
-fn extract_atproto_signing_key(iss: &str, doc: &DidDocument) -> Result<String, ServiceJwtError> {
+fn parse_iss_did_and_key_id(iss: &str) -> Result<(&str, &'static str), ServiceJwtError> {
+    let (bare_did, key_id) = match iss.split_once('#') {
+        None => (iss, "atproto"),
+        Some((did, "atproto")) => (did, "atproto"),
+        Some((did, "atproto_labeler")) => (did, "atproto_label"),
+        Some(_) => return Err(ServiceJwtError::BadJwtIss),
+    };
+    Did::parse(bare_did).map_err(|_| ServiceJwtError::BadJwtIss)?;
+    Ok((bare_did, key_id))
+}
+
+fn extract_signing_key(
+    iss_did: &str,
+    key_id: &str,
+    doc: &DidDocument,
+) -> Result<String, ServiceJwtError> {
     let methods = doc.verification_method.as_deref().ok_or_else(|| {
         ServiceJwtError::KeyResolution("DID document missing verification methods".to_owned())
     })?;
-    let expected_full_id = format!("{iss}#atproto");
+    let expected_short_id = format!("#{key_id}");
+    let expected_full_id = format!("{iss_did}#{key_id}");
     let method = methods
         .iter()
-        .find(|m| m.id == "#atproto" || m.id == expected_full_id)
+        .find(|m| m.id == expected_short_id || m.id == expected_full_id)
         .ok_or_else(|| {
-            ServiceJwtError::KeyResolution("DID document missing #atproto key".to_owned())
+            ServiceJwtError::KeyResolution(format!("DID document missing #{key_id} key"))
         })?;
     let multibase = method.public_key_multibase.as_ref().ok_or_else(|| {
-        ServiceJwtError::KeyResolution("#atproto key missing multibase material".to_owned())
+        ServiceJwtError::KeyResolution(format!("#{key_id} key missing multibase material"))
     })?;
     let material = VerificationMaterial {
         r#type: method.r#type.clone(),
         public_key_multibase: multibase.clone(),
     };
     get_did_key_from_multibase(material)
-        .map_err(|e| ServiceJwtError::KeyResolution(format!("invalid #atproto key material: {e}")))?
+        .map_err(|e| {
+            ServiceJwtError::KeyResolution(format!("invalid #{key_id} key material: {e}"))
+        })?
         .ok_or_else(|| {
             ServiceJwtError::KeyResolution(format!(
-                "unsupported #atproto key type: {}",
+                "unsupported #{key_id} key type: {}",
                 method.r#type
             ))
         })
@@ -202,8 +220,7 @@ impl SigningKeyResolver for IdResolverSigningKeyResolver {
         iss: &str,
         force_refresh: bool,
     ) -> Result<String, ServiceJwtError> {
-        let bare_did = iss.split_once('#').map_or(iss, |(d, _)| d);
-        Did::parse(bare_did).map_err(|_| ServiceJwtError::BadJwtIss)?;
+        let (bare_did, key_id) = parse_iss_did_and_key_id(iss)?;
         let doc = self
             .resolver
             .did
@@ -211,7 +228,7 @@ impl SigningKeyResolver for IdResolverSigningKeyResolver {
             .await
             .map_err(|e| ServiceJwtError::KeyResolution(format!("DID resolution failed: {e}")))?
             .ok_or_else(|| ServiceJwtError::KeyResolution(format!("DID not found: {bare_did}")))?;
-        extract_atproto_signing_key(bare_did, &doc)
+        extract_signing_key(bare_did, key_id, &doc)
     }
 }
 
@@ -448,15 +465,94 @@ mod tests {
         let with_path = format!("did:web:localhost%3A{port}:u:alice");
         assert!(local.resolve_signing_key(&with_path, false).await.is_err());
 
-        // Optional #fragment service suffix on iss resolves the base DID cleanly.
-        let with_fragment = format!("{did_web}#atproto_pds");
+        // #atproto fragment resolves #atproto key; unknown fragments return BadJwtIss.
+        let with_atproto = format!("{did_web}#atproto");
         assert_eq!(
             local
-                .resolve_signing_key(&with_fragment, false)
+                .resolve_signing_key(&with_atproto, false)
                 .await
-                .expect("did:web#fragment"),
+                .expect("did:web#atproto"),
             expected_did_key
         );
+        let with_unknown = format!("{did_web}#atproto_pds");
+        assert_eq!(
+            local.resolve_signing_key(&with_unknown, false).await,
+            Err(ServiceJwtError::BadJwtIss)
+        );
+    }
+
+    #[test]
+    fn fragment_routing_selects_atproto_or_atproto_label_and_rejects_unknown() {
+        let (did_key_atproto, multikey_atproto, _) = sample_secp256k1_did_key();
+        let sk2 =
+            secret_key_from_hex("2222222222222222222222222222222222222222222222222222222222222222")
+                .expect("sk2");
+        let pk2 = public_key_from_secret(&sk2);
+        let did_key_label = format_did_key(
+            SECP256K1_JWT_ALG.to_owned(),
+            pk2.serialize_uncompressed().to_vec(),
+        )
+        .expect("label did:key");
+        let multikey_label = did_key_label
+            .strip_prefix("did:key:")
+            .expect("prefix")
+            .to_owned();
+
+        let base_did = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
+        let doc: DidDocument = serde_json::from_value(json!({
+            "id": base_did,
+            "verificationMethod": [
+                {
+                    "id": format!("{base_did}#atproto"),
+                    "type": "Multikey",
+                    "controller": base_did,
+                    "publicKeyMultibase": multikey_atproto,
+                },
+                {
+                    "id": format!("{base_did}#atproto_label"),
+                    "type": "Multikey",
+                    "controller": base_did,
+                    "publicKeyMultibase": multikey_label,
+                }
+            ]
+        }))
+        .expect("doc");
+
+        let (d1, k1) = parse_iss_did_and_key_id(base_did).expect("bare");
+        assert_eq!((d1, k1), (base_did, "atproto"));
+        assert_eq!(
+            extract_signing_key(d1, k1, &doc).expect("k1"),
+            did_key_atproto
+        );
+
+        let iss_atproto = format!("{base_did}#atproto");
+        let (d2, k2) = parse_iss_did_and_key_id(&iss_atproto).expect("#atproto");
+        assert_eq!((d2, k2), (base_did, "atproto"));
+        assert_eq!(
+            extract_signing_key(d2, k2, &doc).expect("k2"),
+            did_key_atproto
+        );
+
+        let iss_labeler = format!("{base_did}#atproto_labeler");
+        let (d3, k3) = parse_iss_did_and_key_id(&iss_labeler).expect("#labeler");
+        assert_eq!((d3, k3), (base_did, "atproto_label"));
+        assert_eq!(
+            extract_signing_key(d3, k3, &doc).expect("k3"),
+            did_key_label
+        );
+
+        for bad in [
+            format!("{base_did}#atproto_pds"),
+            format!("{base_did}#atproto_label"),
+            format!("{base_did}#"),
+            format!("{base_did}#other"),
+        ] {
+            assert_eq!(
+                parse_iss_did_and_key_id(&bad),
+                Err(ServiceJwtError::BadJwtIss),
+                "expected BadJwtIss for {bad}"
+            );
+        }
     }
 
     #[tokio::test]

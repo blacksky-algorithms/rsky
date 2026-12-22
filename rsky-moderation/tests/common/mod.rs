@@ -22,6 +22,13 @@ use tokio::net::TcpListener;
 
 pub const PINNED_OZONE_IMAGE: &str =
     "ghcr.io/bluesky-social/ozone@sha256:4d88c2f12c0e48125411d1647c30a19a4211f89ee0e44f102cabb990829b3fc4";
+
+pub fn oracle_image() -> String {
+    std::env::var("RSKY_MOD_ORACLE_IMAGE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| PINNED_OZONE_IMAGE.to_owned())
+}
 pub const TEST_SK_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
 pub fn upstream_bind_addr() -> String {
@@ -325,6 +332,7 @@ impl OracleContainerHarness {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
 
+        let oracle_img = oracle_image();
         let upstream_docker_url = format!("http://host.docker.internal:{upstream_port}");
         let status = Command::new("docker")
             .args([
@@ -363,10 +371,12 @@ impl OracleContainerHarness {
                 "-e",
                 "OZONE_APPVIEW_DID=did:web:appview.test",
                 "-e",
+                "OZONE_APPVIEW_PUSH_EVENTS=true",
+                "-e",
                 &format!("OZONE_PDS_URL={upstream_docker_url}"),
                 "-e",
                 "OZONE_PDS_DID=did:web:pds.test",
-                PINNED_OZONE_IMAGE,
+                &oracle_img,
             ])
             .status()
             .expect("docker run ozone");

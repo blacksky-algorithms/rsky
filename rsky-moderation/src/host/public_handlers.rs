@@ -22,6 +22,7 @@ pub const ROLE_ADMIN: &str = "tools.ozone.team.defs#roleAdmin";
 #[cfg(feature = "postgres")]
 pub(crate) const INVALID_HANDLE: &str = "handle.invalid";
 pub const MAX_BATCH_LOOKUP: usize = 100;
+#[cfg(any(feature = "postgres", feature = "http"))]
 pub const MAX_SUBJECT_BLOB_CIDS: usize = 256;
 
 fn store_unavailable(op: &'static str) -> ModError {
@@ -652,22 +653,27 @@ pub(crate) fn build_config_view(tenant: &TenantConfig, viewer_role: Option<&str>
 pub(crate) async fn do_get_config(
     host: &OzoneHost,
     authorized: Authorized<GetConfigCmd>,
+    is_legacy_admin: bool,
 ) -> Result<Value, ModError> {
     let (_cmd, grant) = authorized.into_parts();
-    let viewer_role = match grant.actor_did.as_ref() {
-        None => Some(ROLE_ADMIN.to_owned()),
-        Some(actor_did) => match host.storage() {
-            ModerationStorage::InMemoryStub => {
-                let _ = actor_did;
-                None
-            }
-            #[cfg(feature = "postgres")]
-            ModerationStorage::Postgres { ozone } => ozone
-                .get_member(actor_did.as_str())
-                .await?
-                .filter(|m| !m.disabled)
-                .map(|m| m.role),
-        },
+    let viewer_role = if is_legacy_admin {
+        Some(ROLE_ADMIN.to_owned())
+    } else {
+        match grant.actor_did.as_ref() {
+            None => None,
+            Some(actor_did) => match host.storage() {
+                ModerationStorage::InMemoryStub => {
+                    let _ = actor_did;
+                    None
+                }
+                #[cfg(feature = "postgres")]
+                ModerationStorage::Postgres { ozone } => ozone
+                    .get_member(actor_did.as_str())
+                    .await?
+                    .filter(|m| !m.disabled)
+                    .map(|m| m.role),
+            },
+        }
     };
     Ok(build_config_view(host.tenant(), viewer_role.as_deref()))
 }
@@ -1455,7 +1461,9 @@ mod pg_bridge {
     ) -> Result<EventCommit, ModError> {
         commit_public_event_if(ozone, input, |_| true)
             .await?
-            .ok_or_else(|| ModError::Internal("unconditional event commit returned None".to_owned()))
+            .ok_or_else(|| {
+                ModError::Internal("unconditional event commit returned None".to_owned())
+            })
     }
 
     pub(super) async fn commit_public_event_if<P>(
@@ -1659,140 +1667,140 @@ mod pg_bridge {
                 &new_event,
                 precondition,
                 move |ev_row, current_row| {
-                let current_sm = current_row.map(row_to_sm_record);
-                let mut transition = compute_transition(
-                    current_sm.as_ref(),
-                    &did_owned,
-                    &path_owned,
-                    cid_owned.as_deref(),
-                    &event_clone,
-                    &actor_owned,
-                    &now_owned,
-                )?;
-                if !convo_owned.is_empty() {
-                    transition.next_status.convo_id = convo_owned.clone();
-                }
-                if !transition.auto_added_tags.is_empty() {
-                    let tags = transition.next_status.tags.get_or_insert_with(Vec::new);
-                    for t in &transition.auto_added_tags {
-                        if !tags.contains(t) {
-                            tags.push(t.clone());
-                        }
+                    let current_sm = current_row.map(row_to_sm_record);
+                    let mut transition = compute_transition(
+                        current_sm.as_ref(),
+                        &did_owned,
+                        &path_owned,
+                        cid_owned.as_deref(),
+                        &event_clone,
+                        &actor_owned,
+                        &now_owned,
+                    )?;
+                    if !convo_owned.is_empty() {
+                        transition.next_status.convo_id = convo_owned.clone();
                     }
-                }
-                if !blob_cids_owned.is_empty() {
-                    if is_reverse_takedown {
-                        if let Some(blobs) = transition.next_status.blob_cids.as_mut() {
-                            let remove_set: std::collections::HashSet<&str> =
-                                blob_cids_owned.iter().map(String::as_str).collect();
-                            blobs.retain(|c| !remove_set.contains(c.as_str()));
-                        }
-                    } else {
-                        let blobs = transition
-                            .next_status
-                            .blob_cids
-                            .get_or_insert_with(Vec::new);
-                        let mut existing: std::collections::HashSet<String> =
-                            blobs.iter().cloned().collect();
-                        for c in &blob_cids_owned {
-                            if existing.insert(c.clone()) {
-                                blobs.push(c.clone());
+                    if !transition.auto_added_tags.is_empty() {
+                        let tags = transition.next_status.tags.get_or_insert_with(Vec::new);
+                        for t in &transition.auto_added_tags {
+                            if !tags.contains(t) {
+                                tags.push(t.clone());
                             }
                         }
                     }
-                }
-                let status = if transition.persist_status {
-                    Some(sm_record_to_upsert(
-                        &transition.next_status,
-                        current_row.map(|r| r.id),
-                        &now_owned,
-                    ))
-                } else {
-                    None
-                };
-                let mut repo_push = Vec::new();
-                let mut reset_repo_push_did = None;
-                let mut blob_push = Vec::new();
-                let mut reset_blob_push = None;
-                let is_account_subject = uri_owned.is_none() && msg_id_owned.is_none();
-                let is_record_subject = uri_owned.is_some();
-                // Account-only repo_push_event: NEVER enqueue account takedown for record/message subjects!
-                if is_account_subject {
-                    if let Some(op) = transition.repo_push_op {
-                        match op {
-                            RepoPushOp::Takedown {
-                                is_suspend,
-                                target_services,
-                                ..
-                            } => {
-                                let kind = if is_suspend { "SUSPEND" } else { "TAKEDOWN" };
-                                let tref = format!("BSKY-{kind}-{}", ev_row.id);
-                                for event_type in
-                                    tenant_owned.resolve_takedown_push_targets(&target_services)
-                                {
-                                    repo_push.push(RepoPushWrite {
-                                        event_type: event_type.to_owned(),
-                                        subject_did: ev_row.subject_did.clone(),
-                                        takedown_ref: Some(tref.clone()),
-                                    });
+                    if !blob_cids_owned.is_empty() {
+                        if is_reverse_takedown {
+                            if let Some(blobs) = transition.next_status.blob_cids.as_mut() {
+                                let remove_set: std::collections::HashSet<&str> =
+                                    blob_cids_owned.iter().map(String::as_str).collect();
+                                blobs.retain(|c| !remove_set.contains(c.as_str()));
+                            }
+                        } else {
+                            let blobs = transition
+                                .next_status
+                                .blob_cids
+                                .get_or_insert_with(Vec::new);
+                            let mut existing: std::collections::HashSet<String> =
+                                blobs.iter().cloned().collect();
+                            for c in &blob_cids_owned {
+                                if existing.insert(c.clone()) {
+                                    blobs.push(c.clone());
                                 }
                             }
-                            RepoPushOp::ReverseTakedown { .. } => {
-                                reset_repo_push_did = Some(ev_row.subject_did.clone());
-                            }
                         }
                     }
-                } else if is_record_subject && !blob_cids_owned.is_empty() {
-                    if let Some(op) = transition.repo_push_op {
-                        match op {
-                            RepoPushOp::Takedown {
-                                target_services, ..
-                            } => {
-                                let tref = format!("BSKY-TAKEDOWN-{}", ev_row.id);
-                                for event_type in
-                                    tenant_owned.resolve_takedown_push_targets(&target_services)
-                                {
-                                    for cid in &blob_cids_owned {
-                                        blob_push.push(BlobPushWrite {
+                    let status = if transition.persist_status {
+                        Some(sm_record_to_upsert(
+                            &transition.next_status,
+                            current_row.map(|r| r.id),
+                            &now_owned,
+                        ))
+                    } else {
+                        None
+                    };
+                    let mut repo_push = Vec::new();
+                    let mut reset_repo_push_did = None;
+                    let mut blob_push = Vec::new();
+                    let mut reset_blob_push = None;
+                    let is_account_subject = uri_owned.is_none() && msg_id_owned.is_none();
+                    let is_record_subject = uri_owned.is_some();
+                    // Account-only repo_push_event: NEVER enqueue account takedown for record/message subjects!
+                    if is_account_subject {
+                        if let Some(op) = transition.repo_push_op {
+                            match op {
+                                RepoPushOp::Takedown {
+                                    is_suspend,
+                                    target_services,
+                                    ..
+                                } => {
+                                    let kind = if is_suspend { "SUSPEND" } else { "TAKEDOWN" };
+                                    let tref = format!("BSKY-{kind}-{}", ev_row.id);
+                                    for event_type in
+                                        tenant_owned.resolve_takedown_push_targets(&target_services)
+                                    {
+                                        repo_push.push(RepoPushWrite {
                                             event_type: event_type.to_owned(),
                                             subject_did: ev_row.subject_did.clone(),
-                                            subject_blob_cid: cid.clone(),
-                                            subject_uri: uri_owned.clone(),
                                             takedown_ref: Some(tref.clone()),
                                         });
                                     }
                                 }
+                                RepoPushOp::ReverseTakedown { .. } => {
+                                    reset_repo_push_did = Some(ev_row.subject_did.clone());
+                                }
                             }
-                            RepoPushOp::ReverseTakedown { .. } => {
-                                reset_blob_push = Some(BlobPushReset {
-                                    subject_did: ev_row.subject_did.clone(),
-                                    blob_cids: blob_cids_owned.clone(),
-                                });
+                        }
+                    } else if is_record_subject && !blob_cids_owned.is_empty() {
+                        if let Some(op) = transition.repo_push_op {
+                            match op {
+                                RepoPushOp::Takedown {
+                                    target_services, ..
+                                } => {
+                                    let tref = format!("BSKY-TAKEDOWN-{}", ev_row.id);
+                                    for event_type in
+                                        tenant_owned.resolve_takedown_push_targets(&target_services)
+                                    {
+                                        for cid in &blob_cids_owned {
+                                            blob_push.push(BlobPushWrite {
+                                                event_type: event_type.to_owned(),
+                                                subject_did: ev_row.subject_did.clone(),
+                                                subject_blob_cid: cid.clone(),
+                                                subject_uri: uri_owned.clone(),
+                                                takedown_ref: Some(tref.clone()),
+                                            });
+                                        }
+                                    }
+                                }
+                                RepoPushOp::ReverseTakedown { .. } => {
+                                    reset_blob_push = Some(BlobPushReset {
+                                        subject_did: ev_row.subject_did.clone(),
+                                        blob_cids: blob_cids_owned.clone(),
+                                    });
+                                }
                             }
                         }
                     }
-                }
-                let (labels, negate_active_takedown_labels) = if is_reverse_takedown {
-                    let target_uri = uri_owned.clone().unwrap_or_else(|| did_owned.clone());
-                    let target_cid = cid_owned.clone().unwrap_or_default();
-                    (
-                        Vec::new(),
-                        Some((target_uri, target_cid, now_owned.clone())),
-                    )
-                } else {
-                    (transition.public_labels, None)
-                };
-                Ok(EventSideEffects {
-                    status,
-                    labels,
-                    negate_active_takedown_labels,
-                    repo_push,
-                    reset_repo_push_did,
-                    blob_push,
-                    reset_blob_push,
-                    acknowledge_account_subjects: transition.acknowledge_account_subjects,
-                })
-            },
+                    let (labels, negate_active_takedown_labels) = if is_reverse_takedown {
+                        let target_uri = uri_owned.clone().unwrap_or_else(|| did_owned.clone());
+                        let target_cid = cid_owned.clone().unwrap_or_default();
+                        (
+                            Vec::new(),
+                            Some((target_uri, target_cid, now_owned.clone())),
+                        )
+                    } else {
+                        (transition.public_labels, None)
+                    };
+                    Ok(EventSideEffects {
+                        status,
+                        labels,
+                        negate_active_takedown_labels,
+                        repo_push,
+                        reset_repo_push_did,
+                        blob_push,
+                        reset_blob_push,
+                        acknowledge_account_subjects: transition.acknowledge_account_subjects,
+                    })
+                },
             )
             .await
     }

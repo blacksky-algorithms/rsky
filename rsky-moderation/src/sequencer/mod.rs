@@ -608,14 +608,12 @@ LIMIT $2::bigint
                 if let Some(signer) = self.signer.as_ref() {
                     let mut signed_row =
                         crate::store::ozone_pg::labels::SignedLabelRow::from_row(row)?;
-                    crate::store::ozone_pg::labels::ensure_label_sig(
-                        &**client,
+                    crate::store::ozone_pg::labels::ensure_label_sig_in_memory(
                         &mut signed_row,
                         &signer.src,
                         &signer.signing_key_hex,
                         Some(signer.signing_key_id),
-                    )
-                    .await?;
+                    )?;
                     out.push(SequencedLabel {
                         seq: signed_row.id,
                         ver: 1,
