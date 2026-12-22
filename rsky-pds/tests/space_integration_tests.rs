@@ -261,6 +261,35 @@ async fn mint_credential(setup: &Setup) -> String {
     body["credential"].as_str().unwrap().to_string()
 }
 
+/// `mint_credential` for an arbitrary space, as that space's authority.
+///
+/// A credential has to be minted *before* the space is deleted -- afterwards
+/// `getDelegationToken` refuses -- which is the point: it stands in for a
+/// credential a syncer already holds when the space goes away.
+async fn mint_credential_for(setup: &Setup, space: &str) -> Option<String> {
+    let (status, body) = get_json(
+        &setup.client,
+        &format!("/xrpc/com.atproto.space.getDelegationToken?space={space}"),
+        &setup.author_token,
+    )
+    .await;
+    if status != Status::Ok {
+        return None;
+    }
+    let delegation = body["token"].as_str()?.to_string();
+    let (status, body) = post_json(
+        &setup.client,
+        "/xrpc/com.atproto.space.getSpaceCredential",
+        &delegation,
+        json!({ "space": space }),
+    )
+    .await;
+    if status != Status::Ok {
+        return None;
+    }
+    Some(body["credential"].as_str()?.to_string())
+}
+
 async fn create_post(setup: &Setup, rkey: &str, text: &str) -> Value {
     let (status, body) = post_json(
         &setup.client,
@@ -3064,7 +3093,14 @@ async fn delete_space_flow() {
     // Deletion ends the space's notify registrations.
     assert_eq!(host_registrations(), 0);
 
-    // the space no longer answers, and no new credentials are minted
+    // The space no longer answers, and no new credentials are minted.
+    //
+    // `SpaceNotFound`, not `SpaceDeleted`: `getSpace` declares `SpaceNotFound`
+    // and `NotAuthorized` and nothing else, and its handler has always mapped
+    // the deleted space to the declared name through `deleted_as_not_found`.
+    // Only the credential path still sent `SpaceDeleted`, so a session and a
+    // credential gave one condition two names, one of them undeclared. The
+    // request guard now picks the name the route's lexicon allows.
     let (status, body) = get_json(
         &s.client,
         &format!("/xrpc/com.atproto.space.getSpace?space={}", s.space),
@@ -3072,7 +3108,7 @@ async fn delete_space_flow() {
     )
     .await;
     assert_eq!(status, Status::BadRequest, "{body}");
-    assert_eq!(body["error"], "SpaceDeleted");
+    assert_eq!(body["error"], "SpaceNotFound");
     let (_, body) = get_json(
         &s.client,
         &format!(
@@ -3092,7 +3128,9 @@ async fn delete_space_flow() {
     .await;
     assert_ne!(status, Status::Ok);
 
-    // the author's repo is erased, its deletion kept: reads fail with SpaceDeleted
+    // The author's repo is erased and its deletion kept, so the read fails --
+    // under `RepoNotFound`, the name `getRecord` declares and the same one its
+    // handler gate gives a session caller.
     let (status, body) = get_json(
         &s.client,
         &format!(
@@ -3103,7 +3141,7 @@ async fn delete_space_flow() {
     )
     .await;
     assert_eq!(status, Status::BadRequest);
-    assert_eq!(body["error"], "SpaceDeleted");
+    assert_eq!(body["error"], "RepoNotFound");
     // writes are refused
     let (status, body) = post_json(
         &s.client,
@@ -9518,6 +9556,17 @@ async fn sweep_session_read_refusals_against_their_lexicons() {
     .await;
     assert_eq!(status, Status::Ok, "{body}");
 
+    // Minted while the spaces still exist, and used after they are gone: this
+    // is the credential a syncer is already holding when a space is deleted,
+    // and the only way to reach the request guard in `space_auth.rs`.
+    let written_credential = mint_credential_for(&s, &written_uri).await;
+    let unwritten_credential = mint_credential_for(&s, &unwritten_uri).await;
+    assert!(
+        written_credential.is_some() && unwritten_credential.is_some(),
+        "both credentials must mint before the delete, or the credential half \
+         of this sweep is vacuous"
+    );
+
     for space in [&written_uri, &unwritten_uri] {
         let (status, body) = post_json(
             &s.client,
@@ -9592,33 +9641,89 @@ async fn sweep_session_read_refusals_against_their_lexicons() {
     // omission -- its `listRecords.ts` asserts the caller's access and then
     // lists the space's rows, with no check that the space was ever created,
     // so an unknown space is an empty one.
-    for (case, space, expected) in [
-        ("deleted after a write", &written_uri, 7usize),
-        ("deleted before any write", &unwritten_uri, 7),
-        ("never created", &absent, 5),
+    for (case, space, session_expected, credential) in [
+        (
+            "deleted after a write",
+            &written_uri,
+            7usize,
+            written_credential.as_deref(),
+        ),
+        (
+            "deleted before any write",
+            &unwritten_uri,
+            7,
+            unwritten_credential.as_deref(),
+        ),
+        // A space that never existed cannot have a credential minted for it,
+        // so the session path is the whole of this case.
+        ("never created", &absent, 5, None),
     ] {
-        let mut refusals = 0usize;
-        for (method, path_of) in &reads {
-            let declared = declared_errors("space", method);
-            assert!(
-                !declared.is_empty(),
-                "{method}'s lexicon declares no errors at all, so this check is vacuous"
-            );
-            let (status, body) = get_json(&s.client, &path_of(space), &s.author_token).await;
-            if status == Status::Ok {
-                continue;
-            }
-            let name = body["error"].as_str().unwrap_or_default().to_string();
-            assert!(
-                declared.contains(&name),
-                "{method} ({case}) answered `{name}`, which com.atproto.space.{method} \
-                 does not declare. Declared: {declared:?}. Body: {body}"
-            );
-            refusals += 1;
+        // The session path and the credential path reach the same condition
+        // by different routes -- the read gate in `readable_repo_state_in`
+        // and the request guard in `space_auth.rs` -- and a name declared on
+        // one is not thereby declared on the other. Both are swept.
+        let mut kinds: Vec<(&str, &str)> = vec![("session", s.author_token.as_str())];
+        if let Some(credential) = credential {
+            kinds.push(("credential", credential));
         }
-        assert_eq!(
-            refusals, expected,
-            "{case}: {expected} of the seven reads should refuse, {refusals} did"
-        );
+
+        let mut seen: Vec<(&str, Vec<(String, String)>)> = Vec::new();
+        for (auth, token) in kinds {
+            // The guard refuses before the handler runs, so a credential is
+            // turned away on all seven; a session reaches the handler, where
+            // `listRecords` and `listBlobs` answer an empty 200 for a space
+            // that never existed.
+            let expected = if auth == "credential" {
+                reads.len()
+            } else {
+                session_expected
+            };
+            let mut refusals = 0usize;
+            let mut names: Vec<(String, String)> = Vec::new();
+            for (method, path_of) in &reads {
+                let declared = declared_errors("space", method);
+                assert!(
+                    !declared.is_empty(),
+                    "{method}'s lexicon declares no errors at all, so this check is vacuous"
+                );
+                let (status, body) = get_json(&s.client, &path_of(space), token).await;
+                if status == Status::Ok {
+                    continue;
+                }
+                let name = body["error"].as_str().unwrap_or_default().to_string();
+                assert!(
+                    declared.contains(&name),
+                    "{method} ({case}, {auth}) answered `{name}`, which \
+                     com.atproto.space.{method} does not declare. Declared: \
+                     {declared:?}. Body: {body}"
+                );
+                names.push(((*method).to_string(), name));
+                refusals += 1;
+            }
+            assert_eq!(
+                refusals, expected,
+                "{case} ({auth}): {expected} of the seven reads should refuse, {refusals} did"
+            );
+            seen.push((auth, names));
+        }
+
+        // Declared is not enough: the two paths must agree. A read gate and a
+        // request guard that both answer a legal name, but not the same one,
+        // give a caller two answers for one condition depending on how it
+        // authenticated -- and a declared-name check cannot see that.
+        if let ([(_, session_names), (_, credential_names)], ..) = (seen.as_slice(), ()) {
+            for (method, session_name) in session_names {
+                if let Some((_, credential_name)) = credential_names
+                    .iter()
+                    .find(|(candidate, _)| candidate == method)
+                {
+                    assert_eq!(
+                        session_name, credential_name,
+                        "{method} ({case}) answers `{session_name}` to a session and \
+                         `{credential_name}` to a credential; one condition, one name"
+                    );
+                }
+            }
+        }
     }
 }

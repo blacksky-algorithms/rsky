@@ -467,11 +467,63 @@ async fn verify_space_credential_token(
 #[error("space credential has been revoked")]
 struct CredentialRevoked;
 
-/// How a refused space credential is answered. A deleted space says so
-/// explicitly, since a syncer keeps its copy after any other refusal (0016
-/// beta, §Space deletion), and so does a revoked credential; anything else is
-/// an invalid token.
-fn credential_refusal(error: anyhow::Error) -> (Status, ApiError) {
+/// The name a deleted space takes on the route being served.
+///
+/// `SpaceDeleted` is declared by `authorizeSpaceSync` and `notifySpaceDeleted`
+/// alone, and neither uses this guard, so the guard must never send it --
+/// every route behind it declares a set that excludes it, and a client
+/// decoding strictly refuses a name its schema does not list.
+///
+/// The seven read methods get the `RepoNotFound` their handler gate already
+/// gives (`readable_repo_state_in`), so one condition has one name whether
+/// the caller arrived with a session or a credential. `registerNotify`
+/// declares it too. The rest -- `getSpace`, `listWriters`, `listRepos` --
+/// declare `SpaceNotFound` but not `RepoNotFound`, so they get that.
+///
+/// The syncer still learns of the deletion, through the channel the beta
+/// builds for it: the reference keeps the space row as a tombstone "so
+/// `authorizeSpaceSync` keeps answering `SpaceDeleted`, which is how a syncer
+/// that missed the notification finds out"
+/// (`packages/pds/src/space-policy/manager.ts`). rsky-daemon matches that
+/// name on exactly that method, through `from_space_host_xrpc`.
+fn deleted_space_name(req: &Request<'_>) -> &'static str {
+    const REPO_NOT_FOUND: &[&str] = &[
+        "getRepo",
+        "getLatestCommit",
+        "listRepoOps",
+        "listRecords",
+        "listBlobs",
+        "getRecord",
+        "getBlob",
+        "registerNotify",
+    ];
+    // A route's URI carries its query parameters -- `/com.atproto.space
+    // .getRecord?<space>&<repo>&<collection>&<rkey>` -- so the path has to be
+    // cut off at `?` before the method name can be read off the end.
+    let method = req
+        .route()
+        .map(|route| route.uri.to_string())
+        .and_then(|uri| {
+            uri.split('?')
+                .next()
+                .and_then(|path| path.rsplit('/').next())
+                .and_then(|seg| seg.rsplit('.').next())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    if REPO_NOT_FOUND.contains(&method.as_str()) {
+        "RepoNotFound"
+    } else {
+        "SpaceNotFound"
+    }
+}
+
+/// How a refused space credential is answered. A deleted space says so under
+/// the name the route's own lexicon declares -- see [`deleted_space_name`] --
+/// since a syncer keeps its copy after any other refusal (0016 beta, §Space
+/// deletion). A revoked credential says so explicitly; anything else is an
+/// invalid token.
+fn credential_refusal(req: &Request<'_>, error: anyhow::Error) -> (Status, ApiError) {
     tracing::debug!(%error, "space credential rejected");
     if error.is::<CredentialRevoked>() {
         let name = "CredentialRevoked".to_string();
@@ -483,7 +535,7 @@ fn credential_refusal(error: anyhow::Error) -> (Status, ApiError) {
     match error.downcast_ref() {
         Some(crate::actor_store::space::SpaceStoreError::SpaceDeleted(_)) => (
             Status::BadRequest,
-            ApiError::BadRequest("SpaceDeleted".to_string(), error.to_string()),
+            ApiError::BadRequest(deleted_space_name(req).to_string(), error.to_string()),
         ),
         _ => (
             Status::Unauthorized,
@@ -509,7 +561,7 @@ impl<'r> FromRequest<'r> for SpaceCredentialAuth {
         match verify_space_credential_token(req, &token).await {
             Ok(auth) => Outcome::Success(auth),
             Err(error) => {
-                let (status, error) = credential_refusal(error);
+                let (status, error) = credential_refusal(req, error);
                 req.local_cache(|| Some(error.clone()));
                 Outcome::Error((status, error))
             }
@@ -618,7 +670,7 @@ impl SpaceReadAuth {
             return match verify_space_credential_token(req, &token).await {
                 Ok(auth) => Outcome::Success(SpaceReadAuth::Credential(auth)),
                 Err(error) => {
-                    let (status, error) = credential_refusal(error);
+                    let (status, error) = credential_refusal(req, error);
                     req.local_cache(|| Some(error.clone()));
                     Outcome::Error((status, error))
                 }
