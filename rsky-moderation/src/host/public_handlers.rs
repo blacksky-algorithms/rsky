@@ -79,8 +79,7 @@ pub(crate) async fn do_create_report(
                     external_id: None,
                     created_by: &reported_by,
                     now_iso: &created_at,
-                    has_pds: host.tenant().pds_url.is_some(),
-                    has_appview: host.tenant().appview_url.is_some(),
+                    tenant: host.tenant(),
                 },
             )
             .await?;
@@ -152,8 +151,7 @@ pub(crate) async fn do_emit_event(
                     external_id: cmd.external_id.as_deref(),
                     created_by: cmd.created_by.as_str(),
                     now_iso: &now_iso,
-                    has_pds: host.tenant().pds_url.is_some(),
-                    has_appview: host.tenant().appview_url.is_some(),
+                    tenant: host.tenant(),
                 },
             )
             .await?;
@@ -884,6 +882,7 @@ mod tests {
             public_url: "https://mod.example.com".to_owned(),
             appview_url: Some("https://api.example.com".to_owned()),
             appview_did: None,
+            appview_push_events: false,
             pds_url: None,
             pds_did: None,
             signing_key_hex: None,
@@ -1421,8 +1420,7 @@ mod pg_bridge {
         pub external_id: Option<&'a str>,
         pub created_by: &'a str,
         pub now_iso: &'a str,
-        pub has_pds: bool,
-        pub has_appview: bool,
+        pub tenant: &'a crate::config::TenantConfig,
     }
 
     pub(super) async fn commit_public_event(
@@ -1437,8 +1435,7 @@ mod pg_bridge {
             external_id,
             created_by,
             now_iso,
-            has_pds,
-            has_appview,
+            tenant,
         } = input;
         let subject_type = subject.subject_type.as_str();
         let subject_did = subject.subject_did.as_str();
@@ -1615,6 +1612,7 @@ mod pg_bridge {
         let blob_cids_owned: Vec<String> = dedup_blob_cids;
         let actor_owned = created_by.to_owned();
         let now_owned = now_iso.to_owned();
+        let tenant_owned = tenant.clone();
         let is_reverse_takedown = action == "tools.ozone.moderation.defs#modEventReverseTakedown";
 
         ozone
@@ -1670,30 +1668,6 @@ mod pg_bridge {
                 } else {
                     None
                 };
-                let resolve_takedown_services = |target_services: &[String]| -> Vec<&'static str> {
-                    if target_services.is_empty() {
-                        let mut out = Vec::new();
-                        if has_pds {
-                            out.push("pds_takedown");
-                        }
-                        out
-                    } else {
-                        let mut out = Vec::new();
-                        for svc in target_services {
-                            let mapped = match svc.as_str() {
-                                "pds" if has_pds => Some("pds_takedown"),
-                                "appview" if has_appview => Some("appview_takedown"),
-                                _ => None,
-                            };
-                            if let Some(et) = mapped {
-                                if !out.contains(&et) {
-                                    out.push(et);
-                                }
-                            }
-                        }
-                        out
-                    }
-                };
                 let mut repo_push = Vec::new();
                 let mut reset_repo_push_did = None;
                 let mut blob_push = Vec::new();
@@ -1711,7 +1685,9 @@ mod pg_bridge {
                             } => {
                                 let kind = if is_suspend { "SUSPEND" } else { "TAKEDOWN" };
                                 let tref = format!("BSKY-{kind}-{}", ev_row.id);
-                                for event_type in resolve_takedown_services(&target_services) {
+                                for event_type in
+                                    tenant_owned.resolve_takedown_push_targets(&target_services)
+                                {
                                     repo_push.push(RepoPushWrite {
                                         event_type: event_type.to_owned(),
                                         subject_did: ev_row.subject_did.clone(),
@@ -1731,7 +1707,9 @@ mod pg_bridge {
                                 target_services, ..
                             } => {
                                 let tref = format!("BSKY-TAKEDOWN-{}", ev_row.id);
-                                for event_type in resolve_takedown_services(&target_services) {
+                                for event_type in
+                                    tenant_owned.resolve_takedown_push_targets(&target_services)
+                                {
                                     for cid in &blob_cids_owned {
                                         blob_push.push(BlobPushWrite {
                                             event_type: event_type.to_owned(),
@@ -2369,6 +2347,7 @@ mod pg_tests {
             public_url: "https://mod.example.com".to_owned(),
             appview_url: Some("https://api.example.com".to_owned()),
             appview_did: None,
+            appview_push_events: false,
             pds_url: None,
             pds_did: None,
             signing_key_hex: None,

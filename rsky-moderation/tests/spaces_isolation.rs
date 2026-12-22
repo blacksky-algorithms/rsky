@@ -104,6 +104,7 @@ fn tenant(labeler: &Did) -> TenantConfig {
         public_url: "http://localhost".to_owned(),
         appview_url: None,
         appview_did: None,
+        appview_push_events: false,
         pds_url: None,
         pds_did: None,
         signing_key_hex: None,

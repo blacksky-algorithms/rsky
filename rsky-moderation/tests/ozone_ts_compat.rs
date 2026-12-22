@@ -136,6 +136,7 @@ async fn build_rsky_app_with_clock(
         public_url: "http://localhost:3000".to_owned(),
         appview_url: None,
         appview_did: None,
+        appview_push_events: false,
         pds_url: Some("http://127.0.0.1:1".to_owned()),
         pds_did: Some("did:web:pds.test".to_owned()),
         signing_key_hex: Some(SIGNING_KEY_HEX.to_owned()),

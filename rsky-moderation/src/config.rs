@@ -72,6 +72,7 @@ pub struct TenantConfig {
     pub public_url: String,
     pub appview_url: Option<String>,
     pub appview_did: Option<String>,
+    pub appview_push_events: bool,
     pub pds_url: Option<String>,
     pub pds_did: Option<String>,
     pub signing_key_hex: Option<String>,
@@ -101,6 +102,36 @@ impl TenantConfig {
             did: self.appview_did.clone()?,
         })
     }
+
+    pub fn resolve_takedown_push_targets(&self, requested: &[String]) -> Vec<&'static str> {
+        let has_pds = self.pds_target().is_some();
+        let has_appview = self.appview_push_events && self.appview_target().is_some();
+        if requested.is_empty() {
+            let mut out = Vec::with_capacity(2);
+            if has_pds {
+                out.push("pds_takedown");
+            }
+            if has_appview {
+                out.push("appview_takedown");
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(2);
+            for svc in requested {
+                let mapped = match svc.as_str() {
+                    "pds" if has_pds => Some("pds_takedown"),
+                    "appview" if has_appview => Some("appview_takedown"),
+                    _ => None,
+                };
+                if let Some(et) = mapped {
+                    if !out.contains(&et) {
+                        out.push(et);
+                    }
+                }
+            }
+            out
+        }
+    }
 }
 
 impl fmt::Debug for TenantConfig {
@@ -110,6 +141,7 @@ impl fmt::Debug for TenantConfig {
             .field("public_url", &self.public_url)
             .field("appview_url", &self.appview_url)
             .field("appview_did", &self.appview_did)
+            .field("appview_push_events", &self.appview_push_events)
             .field("pds_url", &self.pds_url)
             .field("pds_did", &self.pds_did)
             .field(
@@ -233,6 +265,7 @@ impl TenantConfig {
             public_url,
             appview_url: non_empty_env("OZONE_APPVIEW_URL"),
             appview_did: non_empty_env("OZONE_APPVIEW_DID"),
+            appview_push_events: parse_bool_env("OZONE_APPVIEW_PUSH_EVENTS", false),
             pds_url: non_empty_env("OZONE_PDS_URL"),
             pds_did: non_empty_env("OZONE_PDS_DID"),
             signing_key_hex: non_empty_env("OZONE_SIGNING_KEY_HEX"),
@@ -321,5 +354,48 @@ mod tests {
         let rendered = format!("{cfg:?}");
         assert!(rendered.contains("allow_pending_scheduled_actions: false"));
         assert!(!rendered.contains("secret"));
+    }
+
+    #[test]
+    fn resolve_takedown_push_targets_gates_appview_and_requires_did_pairs() -> Result<(), ModError>
+    {
+        let mut t = TenantConfig {
+            labeler_did: Did::parse("did:plc:d2mkddsbmnrgr3domzg5qexf")?,
+            public_url: "https://mod.example.test".to_owned(),
+            appview_url: Some("https://appview.example.test".to_owned()),
+            appview_did: Some("did:web:appview.example.test".to_owned()),
+            appview_push_events: false,
+            pds_url: Some("https://pds.example.test".to_owned()),
+            pds_did: Some("did:web:pds.example.test".to_owned()),
+            signing_key_hex: None,
+            service_tokens: ServiceTokens::default(),
+            peer_mod_policy: PeerModPolicy::default(),
+            daemons: DaemonConfig::default(),
+        };
+
+        assert_eq!(t.resolve_takedown_push_targets(&[]), vec!["pds_takedown"]);
+        assert!(t
+            .resolve_takedown_push_targets(&["appview".to_owned()])
+            .is_empty());
+
+        t.appview_push_events = true;
+        assert_eq!(
+            t.resolve_takedown_push_targets(&[]),
+            vec!["pds_takedown", "appview_takedown"]
+        );
+        assert_eq!(
+            t.resolve_takedown_push_targets(&[
+                "appview".to_owned(),
+                "pds".to_owned(),
+                "appview".to_owned()
+            ]),
+            vec!["appview_takedown", "pds_takedown"]
+        );
+
+        t.appview_did = None;
+        assert_eq!(t.resolve_takedown_push_targets(&[]), vec!["pds_takedown"]);
+        t.pds_did = None;
+        assert!(t.resolve_takedown_push_targets(&[]).is_empty());
+        Ok(())
     }
 }

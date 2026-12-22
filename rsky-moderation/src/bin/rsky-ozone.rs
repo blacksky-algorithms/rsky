@@ -145,19 +145,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         daemon_runner = daemon_runner.with_pds_push(Arc::new(pds_client) as Arc<dyn PdsPushClient>);
     }
-    if let (Some(av_target), Some(key_hex)) =
-        (tenant.appview_target(), tenant.signing_key_hex.clone())
-    {
-        let av_client = SafePdsPushClient::new(
-            SafeClient::new(policy, HTTP_TIMEOUT)?,
-            av_target,
-            tenant.labeler_did.to_string(),
-            key_hex,
-            Arc::clone(&clock),
+    if tenant.appview_push_events {
+        if let (Some(av_target), Some(key_hex)) =
+            (tenant.appview_target(), tenant.signing_key_hex.clone())
+        {
+            let av_client = SafePdsPushClient::new(
+                SafeClient::new(policy, HTTP_TIMEOUT)?,
+                av_target,
+                tenant.labeler_did.to_string(),
+                key_hex,
+                Arc::clone(&clock),
+            );
+            daemon_runner =
+                daemon_runner.with_appview_push(Arc::new(av_client) as Arc<dyn PdsPushClient>);
+        }
+    } else if tenant.appview_url.is_some() {
+        tracing::warn!(
+            "OZONE_APPVIEW_URL is configured while OZONE_APPVIEW_PUSH_EVENTS is false; appview takedown push events are disabled"
         );
-        daemon_runner =
-            daemon_runner.with_appview_push(Arc::new(av_client) as Arc<dyn PdsPushClient>);
     }
+    tracing::info!(
+        push_targets = ?tenant.resolve_takedown_push_targets(&[]),
+        appview_push_events = tenant.appview_push_events,
+        "resolved takedown push targets"
+    );
     let daemon_handles = spawn_daemons(Arc::new(daemon_runner), daemon_cfg, shutdown_rx.clone());
 
     let key_resolver = Arc::new(IdResolverSigningKeyResolver::new(
