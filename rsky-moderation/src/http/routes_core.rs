@@ -346,25 +346,7 @@ fn parse_subject_value(subject: &Value) -> Result<ModSubject, ModError> {
             }
         };
         let parsed = ModSubject::parse_record_uri(uri, cid)?;
-        if let ModSubject::PublicRecord {
-            uri: ref at_uri,
-            cid: ref rec_cid,
-        } = parsed
-        {
-            Did::parse(at_uri.parts().0).map_err(|_| {
-                ModError::InvalidRequest(
-                    "public record subject URI authority must be a DID".to_owned(),
-                )
-            })?;
-            let cid_str = rec_cid
-                .as_deref()
-                .filter(|c| !c.is_empty())
-                .ok_or_else(|| {
-                    ModError::InvalidRequest("strongRef subject requires cid".to_owned())
-                })?;
-            rsky_common::ipld::parse_cid(cid_str)
-                .map_err(|e| ModError::InvalidRequest(format!("invalid subject cid: {e}")))?;
-        }
+        parsed.validate_write_subject()?;
         return Ok(parsed);
     }
     if let Some(did) = subject.get("did").and_then(Value::as_str) {
@@ -422,12 +404,7 @@ async fn create_report(
         .cloned()
         .ok_or_else(|| ModError::InvalidRequest("missing subject".to_owned()))?;
     let subject = parse_subject_value(&raw_subject)?;
-    let cmd = CreateReportCmd {
-        reason_type,
-        reason,
-        subject,
-        raw_subject,
-    };
+    let cmd = CreateReportCmd::new(reason_type, reason, subject, raw_subject)?;
     let out = state.host.create_report(&caller, cmd).await?;
     let val = serde_json::to_value(out).map_err(|e| ModError::Internal(e.to_string()))?;
     Ok(Json(val))
@@ -466,7 +443,7 @@ async fn emit_event(
             )))
         }
     };
-    let cmd = EmitEventCmd {
+    let cmd = EmitEventCmd::new(
         event,
         subject,
         raw_subject,
@@ -474,7 +451,7 @@ async fn emit_event(
         subject_blob_cids,
         mod_tool,
         external_id,
-    };
+    )?;
     let out = state.host.emit_event(&caller, cmd).await?;
     Ok(Json(out))
 }

@@ -80,7 +80,6 @@ impl ModerationAuthorizer for AllowEverythingAuthorizer {
         _tenant: &TenantView,
         _action: ActionKind,
         _subject: Option<&ModSubject>,
-        _event_type: Option<&str>,
     ) -> Result<AuthzDecision, ModError> {
         Ok(AuthzDecision::Allow(GrantSpec::default()))
     }
@@ -557,7 +556,6 @@ impl ModerationAuthorizer for DenySecondSubjectAuthorizer {
         _tenant: &TenantView,
         _action: ActionKind,
         subject: Option<&ModSubject>,
-        _event_type: Option<&str>,
     ) -> Result<AuthzDecision, ModError> {
         self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(ModSubject::PublicRecord { uri, .. }) = subject {
@@ -633,7 +631,6 @@ impl ModerationAuthorizer for DenyCrossActorInboxAuthorizer {
         _tenant: &TenantView,
         action: ActionKind,
         _subject: Option<&ModSubject>,
-        _event_type: Option<&str>,
     ) -> Result<AuthzDecision, ModError> {
         if action == ActionKind::InboxReadOther {
             self.saw_inbox_read_other
@@ -855,7 +852,6 @@ impl ModerationAuthorizer for PerSubjectGrantAuthorizer {
         _tenant: &TenantView,
         _action: ActionKind,
         subject: Option<&ModSubject>,
-        _event_type: Option<&str>,
     ) -> Result<AuthzDecision, ModError> {
         let Some(ModSubject::PublicRecord { uri, .. }) = subject else {
             return Err(ModError::Internal("expected a public record".to_owned()));
@@ -992,7 +988,6 @@ impl ModerationAuthorizer for SpaceReadOnlyAuthorizer {
         _tenant: &TenantView,
         _action: ActionKind,
         subject: Option<&ModSubject>,
-        _event_type: Option<&str>,
     ) -> Result<AuthzDecision, ModError> {
         if let Ok(mut g) = self.command_subjects.lock() {
             g.push(subject.map(ModSubject::canonical_key));

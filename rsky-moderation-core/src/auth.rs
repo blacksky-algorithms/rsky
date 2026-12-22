@@ -24,7 +24,7 @@ pub enum VerifiedCaller {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActionKind {
     CreateReport,
-    EmitEvent,
+    EmitEvent(crate::ozone_sm::OzoneEventType),
     QueryStatuses,
     QueryEvents,
     GetEvent,

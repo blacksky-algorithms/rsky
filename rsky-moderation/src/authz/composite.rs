@@ -1,7 +1,7 @@
 use crate::authz::ModerationAuthorizer;
 use crate::config::{PeerModPolicy, TenantView};
 use async_trait::async_trait;
-use rsky_moderation_core::space_sm::{EVT_COMMENT, EVT_LABEL};
+use rsky_moderation_core::ozone_sm::OzoneEventType;
 use rsky_moderation_core::{
     ActionKind, AuthzDecision, DelegatedServiceKind, DenyReason, GrantSpec, ModError, ModSubject,
     ReadDecision, SpaceReadFilter, VerifiedCaller,
@@ -76,7 +76,7 @@ fn touches_space(subject: Option<&ModSubject>) -> bool {
 fn peer_action_allowed(action: ActionKind) -> bool {
     matches!(
         action,
-        ActionKind::EmitEvent
+        ActionKind::EmitEvent(_)
             | ActionKind::QueryStatuses
             | ActionKind::QueryEvents
             | ActionKind::GetEvent
@@ -91,7 +91,6 @@ impl ModerationAuthorizer for CompositeAuthorizer {
         tenant: &TenantView,
         action: ActionKind,
         subject: Option<&ModSubject>,
-        event_type: Option<&str>,
     ) -> Result<AuthzDecision, ModError> {
         match caller {
             VerifiedCaller::Public => Ok(AuthzDecision::Deny(DenyReason::Unauthenticated)),
@@ -102,7 +101,7 @@ impl ModerationAuthorizer for CompositeAuthorizer {
                 if !touches_space(subject) =>
             {
                 self.public_authorizer
-                    .authorize_command(caller, tenant, action, subject, event_type)
+                    .authorize_command(caller, tenant, action, subject)
                     .await
             }
             VerifiedCaller::DelegatedService {
@@ -112,21 +111,13 @@ impl ModerationAuthorizer for CompositeAuthorizer {
                 if !self.peer_subject_allowed(subject) {
                     return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
                 }
-                if action == ActionKind::EmitEvent {
-                    let Some(ev) = event_type else {
-                        return Ok(AuthzDecision::Deny(DenyReason::PolicyDenied(
-                            "event type is required for emitEvent".to_owned(),
-                        )));
-                    };
-                    if ev != EVT_LABEL && ev != EVT_COMMENT {
+                if let ActionKind::EmitEvent(kind) = action {
+                    if !matches!(kind, OzoneEventType::Label | OzoneEventType::Comment) {
                         return Ok(AuthzDecision::Deny(DenyReason::PolicyDenied(
                             "event type not allowed by peer moderation policy".to_owned(),
                         )));
                     }
                     return Ok(AuthzDecision::Allow(self.peer_grant(acting_did)));
-                }
-                if event_type.is_some() {
-                    return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
                 }
                 if peer_action_allowed(action) {
                     Ok(AuthzDecision::Allow(self.peer_grant(acting_did)))
@@ -138,7 +129,7 @@ impl ModerationAuthorizer for CompositeAuthorizer {
             | VerifiedCaller::LegacyBasicAdmin
             | VerifiedCaller::DelegatedService { .. } => self
                 .delegated()?
-                .authorize_command(caller, tenant, action, subject, event_type)
+                .authorize_command(caller, tenant, action, subject)
                 .await
                 .map_err(fail_closed),
         }
@@ -237,7 +228,6 @@ mod tests {
             _: &TenantView,
             _: ActionKind,
             _: Option<&ModSubject>,
-            _: Option<&str>,
         ) -> Result<AuthzDecision, ModError> {
             Err(ModError::Internal(
                 "connection refused to authz backend".to_owned(),
@@ -263,7 +253,6 @@ mod tests {
             _: &TenantView,
             _: ActionKind,
             _: Option<&ModSubject>,
-            _: Option<&str>,
         ) -> Result<AuthzDecision, ModError> {
             Ok(AuthzDecision::Allow(GrantSpec::default()))
         }
@@ -315,7 +304,12 @@ mod tests {
             acting_did: Did::parse("did:plc:ewvi7nxzyoun6zhxrhs64oiz").expect("did"),
         };
         let err = authz
-            .authorize_command(&app, &t, ActionKind::EmitEvent, None, None)
+            .authorize_command(
+                &app,
+                &t,
+                ActionKind::EmitEvent(OzoneEventType::Comment),
+                None,
+            )
             .await
             .expect_err("must fail closed");
         assert_eq!(err.http_status_code(), 503);
@@ -329,7 +323,12 @@ mod tests {
         let other = ModSubject::Space(space("b"));
         assert!(matches!(
             authz
-                .authorize_command(&peer, &t, ActionKind::EmitEvent, Some(&ok), Some(EVT_LABEL))
+                .authorize_command(
+                    &peer,
+                    &t,
+                    ActionKind::EmitEvent(OzoneEventType::Label),
+                    Some(&ok),
+                )
                 .await
                 .expect("decision"),
             AuthzDecision::Allow(GrantSpec { allowed_label_vals: Some(ref v), .. }) if v.contains("spam")
@@ -339,9 +338,8 @@ mod tests {
                 .authorize_command(
                     &peer,
                     &t,
-                    ActionKind::EmitEvent,
+                    ActionKind::EmitEvent(OzoneEventType::Label),
                     Some(&other),
-                    Some(EVT_LABEL)
                 )
                 .await
                 .expect("decision"),
@@ -349,7 +347,12 @@ mod tests {
         ));
         assert!(matches!(
             authz
-                .authorize_command(&peer, &t, ActionKind::EmitEvent, Some(&ok), None)
+                .authorize_command(
+                    &peer,
+                    &t,
+                    ActionKind::EmitEvent(OzoneEventType::Takedown),
+                    Some(&ok),
+                )
                 .await
                 .expect("decision"),
             AuthzDecision::Deny(DenyReason::PolicyDenied(_))
@@ -403,7 +406,6 @@ mod tests {
                 _tenant: &TenantView,
                 _action: ActionKind,
                 _subject: Option<&ModSubject>,
-                _event_type: Option<&str>,
             ) -> Result<AuthzDecision, ModError> {
                 Ok(AuthzDecision::Allow(GrantSpec::default()))
             }

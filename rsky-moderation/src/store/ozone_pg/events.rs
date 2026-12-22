@@ -2616,7 +2616,7 @@ mod pg_tests {
         let d = authz
             .authorize_emit_event(
                 &caller,
-                "tools.ozone.moderation.defs#modEventAcknowledge",
+                rsky_moderation_core::ozone_sm::OzoneEventType::Acknowledge,
                 None,
             )
             .await?;

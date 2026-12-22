@@ -640,7 +640,6 @@ impl ModerationAuthorizer for ScopedSpaceAuthorizer {
         _tenant: &TenantView,
         action: ActionKind,
         subject: Option<&ModSubject>,
-        _event_type: Option<&str>,
     ) -> Result<AuthzDecision, ModError> {
         let actor_did = match caller {
             VerifiedCaller::DelegatedService { acting_did, .. } => Some(acting_did.clone()),
@@ -866,15 +865,16 @@ async fn emit_space_event(
 ) -> Result<Value> {
     host.emit_event(
         caller,
-        EmitEventCmd {
-            subject: subject.clone(),
+        EmitEventCmd::new(
             event,
-            raw_subject: raw_subject.clone(),
-            created_by: moderator_did.clone(),
-            subject_blob_cids: Vec::new(),
-            mod_tool: None,
-            external_id: None,
-        },
+            subject.clone(),
+            raw_subject.clone(),
+            moderator_did.clone(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .map_err(|e| anyhow!("emit_event cmd invalid: {e}"))?,
     )
     .await
     .map_err(|e| anyhow!("emit_event failed: {e}"))
@@ -2928,7 +2928,6 @@ async fn space_report_http_returns_429_when_rate_limit_exceeded() -> Result<()> 
             _tenant: &TenantView,
             _action: ActionKind,
             _subject: Option<&ModSubject>,
-            _event_type: Option<&str>,
         ) -> Result<AuthzDecision, ModError> {
             let actor_did = match caller {
                 VerifiedCaller::ServiceAuth { did, .. } => Some(did.clone()),

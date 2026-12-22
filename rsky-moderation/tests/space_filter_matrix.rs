@@ -76,7 +76,6 @@ impl ModerationAuthorizer for AllSpacesForModAuthorizer {
         _tenant: &TenantView,
         _action: ActionKind,
         _subject: Option<&ModSubject>,
-        _event_type: Option<&str>,
     ) -> Result<AuthzDecision, ModError> {
         match caller {
             VerifiedCaller::ServiceAuth { did, .. } if did == &self.moderator_did => {

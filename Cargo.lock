@@ -8507,6 +8507,7 @@ name = "rsky-moderation-core"
 version = "0.2.0"
 dependencies = [
  "chrono",
+ "cid",
  "rsky-syntax",
  "serde",
  "serde_json",

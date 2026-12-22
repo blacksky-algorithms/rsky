@@ -786,15 +786,13 @@ mod runner {
                 .unwrap_or_else(|| self.host.tenant().labeler_did.clone());
             self.host
                 .execute_system_emit_event_if(
-                    EmitEventCmd {
+                    EmitEventCmd::new_system_reversal(
                         event,
                         subject,
                         raw_subject,
                         created_by,
                         subject_blob_cids,
-                        mod_tool: None,
-                        external_id: None,
-                    },
+                    )?,
                     precondition,
                 )
                 .await
@@ -1670,15 +1668,15 @@ mod tests {
                 async move {
                     h.emit_event(
                         &VerifiedCaller::LegacyBasicAdmin,
-                        EmitEventCmd {
+                        EmitEventCmd::new(
                             event,
-                            subject: ModSubject::Account(Did::parse(did.clone())?),
-                            raw_subject: json!({"$type": "com.atproto.admin.defs#repoRef", "did": did}),
-                            created_by: Did::parse("did:plc:revmod")?,
-                            subject_blob_cids: Vec::new(),
-                            mod_tool: None,
-                            external_id: None,
-                        },
+                            ModSubject::Account(Did::parse(did.clone())?),
+                            json!({"$type": "com.atproto.admin.defs#repoRef", "did": did}),
+                            Did::parse("did:plc:revmod")?,
+                            Vec::new(),
+                            None,
+                            None,
+                        )?,
                     )
                     .await
                 }
@@ -1971,29 +1969,29 @@ VALUES ('tools.ozone.moderation.defs#modEventTakedown', 'com.atproto.admin.defs#
 
             let subject = ModSubject::parse_record_uri(
                 &post_uri,
-                Some("bafyreifake000000000000000000000000000000000000000000000001".to_owned()),
+                Some("bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku".to_owned()),
             )?;
             let raw_subject = json!({
                 "$type": "com.atproto.repo.strongRef",
                 "uri": post_uri,
-                "cid": "bafyreifake000000000000000000000000000000000000000000000001",
+                "cid": "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
             });
 
             // 1. Record takedown with blob CID enqueues blob_push_event.
             h.emit_event(
                 &VerifiedCaller::LegacyBasicAdmin,
-                EmitEventCmd {
-                    event: json!({
+                EmitEventCmd::new(
+                    json!({
                         "$type": "tools.ozone.moderation.defs#modEventTakedown",
                         "comment": "blob takedown"
                     }),
-                    subject: subject.clone(),
-                    raw_subject: raw_subject.clone(),
-                    created_by: Did::parse("did:plc:blobmod")?,
-                    subject_blob_cids: vec![blob_cid.to_owned()],
-                    mod_tool: None,
-                    external_id: None,
-                },
+                    subject.clone(),
+                    raw_subject.clone(),
+                    Did::parse("did:plc:blobmod")?,
+                    vec![blob_cid.to_owned()],
+                    None,
+                    None,
+                )?,
             )
             .await?;
 
@@ -2038,18 +2036,18 @@ VALUES ('tools.ozone.moderation.defs#modEventTakedown', 'com.atproto.admin.defs#
             // 5. Reverse takedown resets blob_push_event with takedownRef=NULL, attempts=0, confirmedAt=NULL.
             h.emit_event(
                 &VerifiedCaller::LegacyBasicAdmin,
-                EmitEventCmd {
-                    event: json!({
+                EmitEventCmd::new(
+                    json!({
                         "$type": "tools.ozone.moderation.defs#modEventReverseTakedown",
                         "comment": "blob restore"
                     }),
                     subject,
                     raw_subject,
-                    created_by: Did::parse("did:plc:blobmod")?,
-                    subject_blob_cids: vec![blob_cid.to_owned()],
-                    mod_tool: None,
-                    external_id: None,
-                },
+                    Did::parse("did:plc:blobmod")?,
+                    vec![blob_cid.to_owned()],
+                    None,
+                    None,
+                )?,
             )
             .await?;
             let (att_rev, conf_rev, ref_rev) = blob_state().await?;
@@ -2316,7 +2314,7 @@ VALUES ('appview_takedown', $1, $3, 'BSKY-TAKEDOWN-3'),
                 host_with_pds(&pool, clock.clone(), Some("http://127.0.0.1:0".to_owned())).await?;
             let did = uniq("timedblob");
             let uri = format!("at://{did}/app.bsky.feed.post/timed1");
-            let cid = "bafyreitimedblobrec0000000000000000000000000000000000000001";
+            let cid = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
             let blob_keep = "bafkreikeepblob000000000000000000000000000000000000000000002";
             let blob_rev = "bafkreirevblob0000000000000000000000000000000000000000000001";
             let subject = ModSubject::parse_record_uri(&uri, Some(cid.to_owned()))?;
@@ -2325,36 +2323,36 @@ VALUES ('appview_takedown', $1, $3, 'BSKY-TAKEDOWN-3'),
 
             h.emit_event(
                 &VerifiedCaller::LegacyBasicAdmin,
-                EmitEventCmd {
-                    event: json!({
+                EmitEventCmd::new(
+                    json!({
                         "$type": "tools.ozone.moderation.defs#modEventTakedown",
                         "durationInHours": 2,
                     }),
-                    subject: subject.clone(),
-                    raw_subject: raw_subject.clone(),
-                    created_by: Did::parse("did:plc:mod")?,
-                    subject_blob_cids: vec![blob_rev.to_owned(), blob_keep.to_owned()],
-                    mod_tool: None,
-                    external_id: None,
-                },
+                    subject.clone(),
+                    raw_subject.clone(),
+                    Did::parse("did:plc:mod")?,
+                    vec![blob_rev.to_owned(), blob_keep.to_owned()],
+                    None,
+                    None,
+                )?,
             )
             .await?;
 
             // Manual partial reverse removes only blob_keep from status.blobCids.
             h.emit_event(
                 &VerifiedCaller::LegacyBasicAdmin,
-                EmitEventCmd {
-                    event: json!({
+                EmitEventCmd::new(
+                    json!({
                         "$type": "tools.ozone.moderation.defs#modEventReverseTakedown",
                         "comment": "partial"
                     }),
-                    subject: subject.clone(),
-                    raw_subject: raw_subject.clone(),
-                    created_by: Did::parse("did:plc:mod")?,
-                    subject_blob_cids: vec![blob_keep.to_owned()],
-                    mod_tool: None,
-                    external_id: None,
-                },
+                    subject.clone(),
+                    raw_subject.clone(),
+                    Did::parse("did:plc:mod")?,
+                    vec![blob_keep.to_owned()],
+                    None,
+                    None,
+                )?,
             )
             .await?;
             let client = pool.get().await?;
@@ -2370,18 +2368,18 @@ VALUES ('appview_takedown', $1, $3, 'BSKY-TAKEDOWN-3'),
             // Re-takedown with durationInHours=1 and blob_rev, advance clock past expiry, run reverser.
             h.emit_event(
                 &VerifiedCaller::LegacyBasicAdmin,
-                EmitEventCmd {
-                    event: json!({
+                EmitEventCmd::new(
+                    json!({
                         "$type": "tools.ozone.moderation.defs#modEventTakedown",
                         "durationInHours": 1,
                     }),
                     subject,
                     raw_subject,
-                    created_by: Did::parse("did:plc:mod")?,
-                    subject_blob_cids: vec![blob_rev.to_owned()],
-                    mod_tool: None,
-                    external_id: None,
-                },
+                    Did::parse("did:plc:mod")?,
+                    vec![blob_rev.to_owned()],
+                    None,
+                    None,
+                )?,
             )
             .await?;
             clock.advance(chrono::Duration::hours(2));
@@ -2812,18 +2810,18 @@ LIMIT 100"#,
             // Temporary 1h suspension.
             h.emit_event(
                 &VerifiedCaller::LegacyBasicAdmin,
-                EmitEventCmd {
-                    event: json!({
+                EmitEventCmd::new(
+                    json!({
                         "$type": "tools.ozone.moderation.defs#modEventTakedown",
                         "durationInHours": 1,
                     }),
-                    subject: subj.clone(),
-                    raw_subject: raw.clone(),
-                    created_by: Did::parse(LABELER)?,
-                    subject_blob_cids: Vec::new(),
-                    mod_tool: None,
-                    external_id: None,
-                },
+                    subj.clone(),
+                    raw.clone(),
+                    Did::parse(LABELER)?,
+                    Vec::new(),
+                    None,
+                    None,
+                )?,
             )
             .await?;
 
@@ -2842,18 +2840,16 @@ LIMIT 100"#,
             // Reversal with the EventReverser precondition must skip and insert zero events.
             let res = h
                 .execute_system_emit_event_if(
-                    EmitEventCmd {
-                        event: json!({
+                    EmitEventCmd::new_system_reversal(
+                        json!({
                             "$type": "tools.ozone.moderation.defs#modEventReverseTakedown",
                             "comment": "automated reversal",
                         }),
-                        subject: subj,
-                        raw_subject: raw,
-                        created_by: Did::parse(LABELER)?,
-                        subject_blob_cids: Vec::new(),
-                        mod_tool: None,
-                        external_id: None,
-                    },
+                        subj,
+                        raw,
+                        Did::parse(LABELER)?,
+                        Vec::new(),
+                    )?,
                     |cur| {
                         cur.is_some_and(|st| {
                             st.takendown

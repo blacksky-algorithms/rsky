@@ -897,7 +897,6 @@ mod pg_tests {
             _: &TenantView,
             _: ActionKind,
             _: Option<&ModSubject>,
-            _: Option<&str>,
         ) -> Result<AuthzDecision, ModError> {
             Ok(AuthzDecision::Allow(GrantSpec::default()))
         }
@@ -987,19 +986,19 @@ mod pg_tests {
             host_a
                 .emit_event(
                     &caller,
-                    EmitEventCmd {
-                        event: json!({
+                    EmitEventCmd::new(
+                        json!({
                             "$type": "tools.ozone.moderation.defs#modEventLabel",
                             "createLabelVals": create,
                             "negateLabelVals": negate,
                         }),
-                        subject: subject.clone(),
-                        raw_subject: json!({ "uri": uri }),
-                        created_by: labeler.clone(),
-                        subject_blob_cids: Vec::new(),
-                        mod_tool: None,
-                        external_id: None,
-                    },
+                        subject.clone(),
+                        json!({ "uri": uri }),
+                        labeler.clone(),
+                        Vec::new(),
+                        None,
+                        None,
+                    )?,
                 )
                 .await?;
         }
@@ -1164,19 +1163,19 @@ mod pg_tests {
         host_t0
             .emit_event(
                 &caller,
-                EmitEventCmd {
-                    event: json!({
+                EmitEventCmd::new(
+                    json!({
                         "$type": "tools.ozone.moderation.defs#modEventLabel",
                         "createLabelVals": ["temp-label"],
                         "durationInHours": 2,
                     }),
-                    subject: subject.clone(),
-                    raw_subject: json!({ "uri": uri }),
-                    created_by: labeler.clone(),
-                    subject_blob_cids: Vec::new(),
-                    mod_tool: None,
-                    external_id: None,
-                },
+                    subject.clone(),
+                    json!({ "uri": uri }),
+                    labeler.clone(),
+                    Vec::new(),
+                    None,
+                    None,
+                )?,
             )
             .await?;
 

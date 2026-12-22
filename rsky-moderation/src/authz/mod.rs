@@ -64,7 +64,6 @@ pub trait ModerationAuthorizer: Send + Sync {
         tenant: &TenantView,
         action: ActionKind,
         subject: Option<&ModSubject>,
-        event_type: Option<&str>,
     ) -> Result<AuthzDecision, ModError>;
 
     async fn read_scope(

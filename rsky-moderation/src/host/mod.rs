@@ -160,13 +160,7 @@ impl OzoneHost {
         let grant = if subjects.is_empty() {
             match self
                 .authorizer
-                .authorize_command(
-                    caller,
-                    &tenant_view,
-                    cmd.action_kind(),
-                    None,
-                    cmd.event_type(),
-                )
+                .authorize_command(caller, &tenant_view, cmd.action_kind(), None)
                 .await?
             {
                 AuthzDecision::Allow(g) => g,
@@ -177,13 +171,7 @@ impl OzoneHost {
             for subject in subjects {
                 match self
                     .authorizer
-                    .authorize_command(
-                        caller,
-                        &tenant_view,
-                        cmd.action_kind(),
-                        Some(subject),
-                        cmd.event_type(),
-                    )
+                    .authorize_command(caller, &tenant_view, cmd.action_kind(), Some(subject))
                     .await?
                 {
                     AuthzDecision::Allow(g) => merged_grant = merged_grant.intersect(g)?,
@@ -235,6 +223,7 @@ impl OzoneHost {
         caller: &VerifiedCaller,
         cmd: rsky_moderation_core::command::CreateReportCmd,
     ) -> Result<rsky_moderation_core::command::CreateReportOutput, ModError> {
+        cmd.subject.validate_write_subject()?;
         if cmd.touches_spaces() {
             self.execute(caller, cmd, |h, auth| {
                 space_handlers::do_space_create_report_gated(h, auth, h.space_report_gate())
@@ -251,6 +240,18 @@ impl OzoneHost {
         caller: &VerifiedCaller,
         mut cmd: EmitEventCmd,
     ) -> Result<serde_json::Value, ModError> {
+        cmd.subject.validate_write_subject()?;
+        let parsed_event_type = cmd
+            .event
+            .get("$type")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ModError::InvalidRequest("unsupported event $type".to_owned()))
+            .and_then(rsky_moderation_core::ozone_sm::OzoneEventType::parse)?;
+        if parsed_event_type != cmd.event_type() {
+            return Err(ModError::InvalidRequest(
+                "event $type does not match command event type".to_owned(),
+            ));
+        }
         // Bind created_by to the authenticated actor for non-LegacyBasicAdmin callers.
         match caller {
             VerifiedCaller::ServiceAuth { did, .. } => {
@@ -268,26 +269,6 @@ impl OzoneHost {
         } else {
             self.execute(caller, cmd, public_handlers::do_emit_event)
                 .await
-        }
-    }
-
-    #[cfg(feature = "postgres")]
-    pub(crate) async fn execute_system_emit_event(
-        &self,
-        cmd: EmitEventCmd,
-    ) -> Result<serde_json::Value, ModError> {
-        let touches_spaces = cmd.touches_spaces();
-        let authorized = mint_authorized(
-            cmd,
-            GrantSpec {
-                actor_did: Some(self.tenant.labeler_did.clone()),
-                allowed_label_vals: None,
-            },
-        );
-        if touches_spaces {
-            space_handlers::do_space_emit_event(self, authorized).await
-        } else {
-            public_handlers::do_emit_event(self, authorized).await
         }
     }
 
@@ -432,7 +413,7 @@ impl OzoneHost {
             } else {
                 match self
                     .authorizer
-                    .authorize_command(caller, &tenant_view, ActionKind::GetRecord, None, None)
+                    .authorize_command(caller, &tenant_view, ActionKind::GetRecord, None)
                     .await?
                 {
                     AuthzDecision::Allow(g) => g,
@@ -451,7 +432,6 @@ impl OzoneHost {
                         &tenant_view,
                         ActionKind::GetRecord,
                         Some(subject),
-                        None,
                     )
                     .await?
                 {
@@ -542,7 +522,6 @@ impl OzoneHost {
                             &tenant_view,
                             ActionKind::InboxReadOther,
                             None,
-                            None,
                         )
                         .await?
                     {
@@ -576,7 +555,7 @@ mod tests {
         type Output = GrantSpec;
 
         fn action_kind(&self) -> ActionKind {
-            ActionKind::EmitEvent
+            ActionKind::EmitEvent(rsky_moderation_core::ozone_sm::OzoneEventType::Comment)
         }
 
         fn target_subjects(&self) -> &[ModSubject] {
@@ -598,7 +577,6 @@ mod tests {
             _tenant: &TenantView,
             _action: ActionKind,
             subject: Option<&ModSubject>,
-            _event_type: Option<&str>,
         ) -> Result<AuthzDecision, ModError> {
             self.0
                 .iter()
@@ -722,7 +700,6 @@ mod tests {
             _tenant: &TenantView,
             _action: ActionKind,
             subject: Option<&ModSubject>,
-            _event_type: Option<&str>,
         ) -> Result<AuthzDecision, ModError> {
             if let Ok(mut guard) = self.command_calls.lock() {
                 guard.push(subject.map(ModSubject::canonical_key));

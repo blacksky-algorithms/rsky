@@ -1,4 +1,6 @@
 use crate::auth::ActionKind;
+use crate::error::ModError;
+use crate::ozone_sm::OzoneEventType;
 use crate::subject::{Did, ModSubject};
 use crate::views::ModTool;
 use serde::{Deserialize, Serialize};
@@ -10,9 +12,6 @@ pub trait ModCommand: Sized + Send + 'static {
     fn action_kind(&self) -> ActionKind;
     fn target_subjects(&self) -> &[ModSubject];
     fn touches_spaces(&self) -> bool;
-    fn event_type(&self) -> Option<&str> {
-        None
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +34,23 @@ pub struct CreateReportCmd {
     pub raw_subject: Value,
 }
 
+impl CreateReportCmd {
+    pub fn new(
+        reason_type: String,
+        reason: Option<String>,
+        subject: ModSubject,
+        raw_subject: Value,
+    ) -> Result<Self, ModError> {
+        subject.validate_write_subject()?;
+        Ok(Self {
+            reason_type,
+            reason,
+            subject,
+            raw_subject,
+        })
+    }
+}
+
 impl ModCommand for CreateReportCmd {
     type Output = CreateReportOutput;
 
@@ -53,6 +69,7 @@ impl ModCommand for CreateReportCmd {
 
 #[derive(Debug, Clone)]
 pub struct EmitEventCmd {
+    event_type: OzoneEventType,
     pub event: Value,
     pub subject: ModSubject,
     pub raw_subject: Value,
@@ -62,11 +79,70 @@ pub struct EmitEventCmd {
     pub external_id: Option<String>,
 }
 
+impl EmitEventCmd {
+    fn parse_event_type(event: &Value) -> Result<OzoneEventType, ModError> {
+        let raw = event
+            .get("$type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ModError::InvalidRequest("unsupported event $type".to_owned()))?;
+        OzoneEventType::parse(raw)
+    }
+
+    pub fn new(
+        event: Value,
+        subject: ModSubject,
+        raw_subject: Value,
+        created_by: Did,
+        subject_blob_cids: Vec<String>,
+        mod_tool: Option<ModTool>,
+        external_id: Option<String>,
+    ) -> Result<Self, ModError> {
+        let event_type = Self::parse_event_type(&event)?;
+        subject.validate_write_subject()?;
+        Ok(Self {
+            event_type,
+            event,
+            subject,
+            raw_subject,
+            created_by,
+            subject_blob_cids,
+            mod_tool,
+            external_id,
+        })
+    }
+
+    /// Constructs an internal system-emitted event command (such as automated expiry reversal)
+    /// that may target legacy public record status rows whose `recordCid` column is NULL.
+    pub fn new_system_reversal(
+        event: Value,
+        subject: ModSubject,
+        raw_subject: Value,
+        created_by: Did,
+        subject_blob_cids: Vec<String>,
+    ) -> Result<Self, ModError> {
+        let event_type = Self::parse_event_type(&event)?;
+        Ok(Self {
+            event_type,
+            event,
+            subject,
+            raw_subject,
+            created_by,
+            subject_blob_cids,
+            mod_tool: None,
+            external_id: None,
+        })
+    }
+
+    pub const fn event_type(&self) -> OzoneEventType {
+        self.event_type
+    }
+}
+
 impl ModCommand for EmitEventCmd {
     type Output = Value;
 
     fn action_kind(&self) -> ActionKind {
-        ActionKind::EmitEvent
+        ActionKind::EmitEvent(self.event_type)
     }
 
     fn target_subjects(&self) -> &[ModSubject] {
@@ -75,10 +151,6 @@ impl ModCommand for EmitEventCmd {
 
     fn touches_spaces(&self) -> bool {
         self.subject.is_space()
-    }
-
-    fn event_type(&self) -> Option<&str> {
-        self.event.get("$type").and_then(Value::as_str)
     }
 }
 

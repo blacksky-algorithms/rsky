@@ -78,7 +78,7 @@ fn required_access(action: ActionKind) -> Access {
         | ActionKind::CommunicationWrite
         | ActionKind::SafelinkWrite => Access::Moderator,
         ActionKind::VerificationWrite => Access::Verifier,
-        ActionKind::EmitEvent
+        ActionKind::EmitEvent(_)
         | ActionKind::InboxReadOther
         | ActionKind::QueryStatuses
         | ActionKind::QueryEvents
@@ -128,15 +128,13 @@ fn is_feed_generator(subject: Option<&ModSubject>) -> bool {
 
 pub fn check_emit_event(
     flags: RoleFlags,
-    event_type: &str,
+    kind: OzoneEventType,
     subject: Option<&ModSubject>,
 ) -> Result<(), DenyReason> {
     let deny = |m: &str| Err(DenyReason::InsufficientRole(m.to_owned()));
     if !flags.is_staff() {
         return deny("not a moderator account");
     }
-    let kind = OzoneEventType::parse(event_type)
-        .map_err(|_| DenyReason::PolicyDenied("unsupported event type".to_owned()))?;
     match kind {
         OzoneEventType::Acknowledge
         | OzoneEventType::Escalate
@@ -294,15 +292,15 @@ impl OzoneMemberAuthorizer {
     pub async fn authorize_emit_event(
         &self,
         caller: &VerifiedCaller,
-        event_type: &str,
+        kind: OzoneEventType,
         subject: Option<&ModSubject>,
     ) -> Result<AuthzDecision, ModError> {
         let (actor_did, flags) = match self.caller_flags(caller, Access::Staff).await? {
             Ok(v) => v,
             Err(reason) => return Ok(AuthzDecision::Deny(reason)),
         };
-        Ok(match check_emit_event(flags, event_type, subject) {
-            Ok(()) => AuthzDecision::Allow(grant(actor_did, flags, ActionKind::EmitEvent)),
+        Ok(match check_emit_event(flags, kind, subject) {
+            Ok(()) => AuthzDecision::Allow(grant(actor_did, flags, ActionKind::EmitEvent(kind))),
             Err(reason) => AuthzDecision::Deny(reason),
         })
     }
@@ -310,7 +308,7 @@ impl OzoneMemberAuthorizer {
 
 fn grant(actor_did: Option<Did>, flags: RoleFlags, action: ActionKind) -> GrantSpec {
     let allowed_label_vals =
-        (action == ActionKind::EmitEvent && !flags.is_moderator).then(BTreeSet::new);
+        (matches!(action, ActionKind::EmitEvent(_)) && !flags.is_moderator).then(BTreeSet::new);
     GrantSpec {
         actor_did,
         allowed_label_vals,
@@ -325,21 +323,12 @@ impl ModerationAuthorizer for OzoneMemberAuthorizer {
         _tenant: &TenantView,
         action: ActionKind,
         subject: Option<&ModSubject>,
-        event_type: Option<&str>,
     ) -> Result<AuthzDecision, ModError> {
         if subject.is_some_and(ModSubject::is_space) {
             return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
         }
-        if action == ActionKind::EmitEvent {
-            return match event_type {
-                Some(ev) => self.authorize_emit_event(caller, ev, subject).await,
-                None => match self.caller_flags(caller, Access::Staff).await? {
-                    Ok(_) => Ok(AuthzDecision::Deny(DenyReason::PolicyDenied(
-                        "missing event type".to_owned(),
-                    ))),
-                    Err(reason) => Ok(AuthzDecision::Deny(reason)),
-                },
-            };
+        if let ActionKind::EmitEvent(kind) = action {
+            return self.authorize_emit_event(caller, kind, subject).await;
         }
         if matches!(caller, VerifiedCaller::LegacyBasicAdmin) {
             return Ok(AuthzDecision::Allow(GrantSpec::default()));
@@ -464,7 +453,7 @@ mod tests {
         for (who, action, expect) in cases {
             let tv = t.view();
             let d = a
-                .authorize_command(&svc(who)?, &tv, *action, None, None)
+                .authorize_command(&svc(who)?, &tv, *action, None)
                 .await?;
             assert_eq!(allowed(d.clone()), *expect, "{who} {action:?} -> {d:?}");
             if !expect {
@@ -489,9 +478,8 @@ mod tests {
             .authorize_command(
                 &svc(TRIAGE)?,
                 &tv,
-                ActionKind::EmitEvent,
+                ActionKind::EmitEvent(OzoneEventType::Comment),
                 None,
-                Some(OzoneEventType::Comment.as_str()),
             )
             .await?
         {
@@ -505,9 +493,8 @@ mod tests {
             .authorize_command(
                 &svc(MODERATOR)?,
                 &tv,
-                ActionKind::EmitEvent,
+                ActionKind::EmitEvent(OzoneEventType::Comment),
                 None,
-                Some(OzoneEventType::Comment.as_str()),
             )
             .await?
         {
@@ -557,7 +544,6 @@ mod tests {
         ];
         assert_eq!(all_events.len(), 25);
         for &(kind, staff_ok, mod_post_ok, mod_feed_ok) in all_events {
-            let evt = kind.as_str();
             for (who, subject, expect) in [
                 (TRIAGE, &post, staff_ok),
                 (VERIFIER, &post, staff_ok),
@@ -569,9 +555,9 @@ mod tests {
                 (STRANGER, &post, false),
             ] {
                 let d = a
-                    .authorize_emit_event(&svc(who)?, evt, Some(subject))
+                    .authorize_emit_event(&svc(who)?, kind, Some(subject))
                     .await?;
-                assert_eq!(allowed(d.clone()), expect, "{who} {evt} -> {d:?}");
+                assert_eq!(allowed(d.clone()), expect, "{who} {kind:?} -> {d:?}");
                 if !expect {
                     assert!(matches!(
                         d,
@@ -580,21 +566,10 @@ mod tests {
                 }
             }
         }
-        let unknown = a
-            .authorize_emit_event(
-                &svc(ADMIN)?,
-                "tools.ozone.moderation.defs#unknownFutureEvent",
-                Some(&post),
-            )
-            .await?;
-        assert!(matches!(
-            unknown,
-            AuthzDecision::Deny(DenyReason::PolicyDenied(_))
-        ));
         let admin_token = a
             .authorize_emit_event(
                 &VerifiedCaller::LegacyBasicAdmin,
-                OzoneEventType::Takedown.as_str(),
+                OzoneEventType::Takedown,
                 Some(&feed),
             )
             .await?;
@@ -613,7 +588,6 @@ mod tests {
                 &tv,
                 ActionKind::TeamWrite,
                 None,
-                None
             )
             .await?,
             AuthzDecision::Allow(GrantSpec::default())
@@ -624,13 +598,12 @@ mod tests {
                 &tv,
                 ActionKind::QueryEvents,
                 None,
-                None
             )
             .await?,
             AuthzDecision::Deny(DenyReason::Unauthenticated)
         );
         assert!(!allowed(
-            a.authorize_command(&svc(ADMIN)?, &tv, ActionKind::QueryEvents, None, None)
+            a.authorize_command(&svc(ADMIN)?, &tv, ActionKind::QueryEvents, None)
                 .await?
         ));
         let delegated = VerifiedCaller::DelegatedService {
@@ -651,45 +624,6 @@ mod tests {
             .await?
             .can_read_public
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn emit_event_without_event_type_fails_closed() -> TestResult {
-        let a = authz()?;
-        let t = tenant()?;
-        let tv = t.view();
-        for staff in [TRIAGE, VERIFIER, MODERATOR, ADMIN] {
-            let d = a
-                .authorize_command(&svc(staff)?, &tv, ActionKind::EmitEvent, None, None)
-                .await?;
-            assert!(
-                matches!(d, AuthzDecision::Deny(DenyReason::PolicyDenied(_))),
-                "{staff} with None event_type must be PolicyDenied, got {d:?}"
-            );
-        }
-        let basic = a
-            .authorize_command(
-                &VerifiedCaller::LegacyBasicAdmin,
-                &tv,
-                ActionKind::EmitEvent,
-                None,
-                None,
-            )
-            .await?;
-        assert!(
-            matches!(basic, AuthzDecision::Deny(DenyReason::PolicyDenied(_))),
-            "LegacyBasicAdmin with None event_type must be PolicyDenied, got {basic:?}"
-        );
-        for non_staff in [STRANGER, DISABLED] {
-            let d = a
-                .authorize_command(&svc(non_staff)?, &tv, ActionKind::EmitEvent, None, None)
-                .await?;
-            assert!(
-                matches!(d, AuthzDecision::Deny(DenyReason::InsufficientRole(_))),
-                "{non_staff} with None event_type must be InsufficientRole, got {d:?}"
-            );
-        }
         Ok(())
     }
 }

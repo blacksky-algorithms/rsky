@@ -173,7 +173,6 @@ impl ModerationAuthorizer for FakeDelegated {
         _: &TenantView,
         _: ActionKind,
         _: Option<&ModSubject>,
-        _: Option<&str>,
     ) -> Result<AuthzDecision, ModError> {
         if self.down.load(Ordering::SeqCst) {
             return Err(ModError::Internal("authz backend timeout".to_owned()));
@@ -340,15 +339,16 @@ async fn fixture(
 }
 
 fn emit(subject: &ModSubject, raw: &Value, event: Value, by: &Did) -> EmitEventCmd {
-    EmitEventCmd {
+    EmitEventCmd::new(
         event,
-        subject: subject.clone(),
-        raw_subject: raw.clone(),
-        created_by: by.clone(),
-        subject_blob_cids: Vec::new(),
-        mod_tool: None,
-        external_id: None,
-    }
+        subject.clone(),
+        raw.clone(),
+        by.clone(),
+        Vec::new(),
+        None,
+        None,
+    )
+    .expect("emit cmd")
 }
 
 fn report(subject: &ModSubject, raw: &Value, reason_type: &str, reason: &str) -> CreateReportCmd {
@@ -538,10 +538,12 @@ async fn pg_zero_public_leak_and_anti_oracle() {
     // Sentinel public label proves the public write path is live in this run.
     let sentinel = format!("sentinel{p}");
     let pub_uri = format!("at://{author}/app.bsky.feed.post/3k2yihcrp6f2c");
-    let pub_subject =
-        ModSubject::parse_record_uri(&pub_uri, Some("bafyreipublic".to_owned())).expect("pub");
-    let pub_raw =
-        json!({"$type": "com.atproto.repo.strongRef", "uri": pub_uri, "cid": "bafyreipublic"});
+    let pub_subject = ModSubject::parse_record_uri(
+        &pub_uri,
+        Some("bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku".to_owned()),
+    )
+    .expect("pub");
+    let pub_raw = json!({"$type": "com.atproto.repo.strongRef", "uri": pub_uri, "cid": "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"});
     fx.host
         .emit_event(
             &service(&admin),

@@ -30,7 +30,6 @@ impl ModerationAuthorizer for DenyAllAuthorizer {
         _tenant: &TenantView,
         _action: ActionKind,
         _subject: Option<&ModSubject>,
-        _event_type: Option<&str>,
     ) -> Result<AuthzDecision, ModError> {
         self.invocations.fetch_add(1, Ordering::SeqCst);
         Ok(AuthzDecision::Deny(DenyReason::PolicyDenied(

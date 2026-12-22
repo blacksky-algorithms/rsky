@@ -7,6 +7,22 @@ use rsky_syntax::record_key::ensure_valid_record_key;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+pub const MAX_CID_LENGTH: usize = 256;
+
+pub fn validate_cid(cid: &str) -> Result<(), ModError> {
+    if cid.is_empty() {
+        return Err(ModError::InvalidRequest("cid must not be empty".to_owned()));
+    }
+    if cid.len() > MAX_CID_LENGTH {
+        return Err(ModError::InvalidRequest(format!(
+            "cid exceeds maximum length of {MAX_CID_LENGTH}"
+        )));
+    }
+    lexicon_cid::Cid::try_from(cid)
+        .map(|_| ())
+        .map_err(|e| ModError::InvalidRequest(format!("invalid subject cid: {e}")))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Did(String);
@@ -266,6 +282,27 @@ impl ModSubject {
         }
     }
 
+    /// Enforces write-path subject invariants for `createReport` and `emitEvent`:
+    /// public `strongRef` subjects must use a DID authority and carry a non-empty valid CID.
+    /// Read/query paths (`getRecord`, `getRecords`, filters) remain permissive.
+    pub fn validate_write_subject(&self) -> Result<(), ModError> {
+        if let Self::PublicRecord { uri, cid } = self {
+            Did::parse(uri.parts().0).map_err(|_| {
+                ModError::InvalidRequest(
+                    "public record subject URI authority must be a DID".to_owned(),
+                )
+            })?;
+            let cid_str = cid
+                .as_deref()
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| {
+                    ModError::InvalidRequest("strongRef subject requires cid".to_owned())
+                })?;
+            validate_cid(cid_str)?;
+        }
+        Ok(())
+    }
+
     pub fn canonical_key(&self) -> String {
         match self {
             Self::Account(did) => did.to_string(),
@@ -310,5 +347,44 @@ mod tests {
         assert!(space_sub
             .canonical_key()
             .starts_with("at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/"));
+    }
+
+    #[test]
+    fn validate_write_subject_enforces_did_authority_and_valid_cid_for_public_records() {
+        let valid_cid = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        let valid_uri = "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c";
+        let handle_uri = "at://alice.bsky.social/app.bsky.feed.post/3k2yihcrp6f2c";
+        let space_rec_uri = "at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c";
+
+        assert!(ModSubject::parse_record_uri(valid_uri, None)
+            .expect("parse")
+            .validate_write_subject()
+            .is_err());
+        assert!(ModSubject::parse_record_uri(valid_uri, Some(String::new()))
+            .expect("parse")
+            .validate_write_subject()
+            .is_err());
+        assert!(
+            ModSubject::parse_record_uri(valid_uri, Some("not-a-cid".to_owned()))
+                .expect("parse")
+                .validate_write_subject()
+                .is_err()
+        );
+        assert!(
+            ModSubject::parse_record_uri(handle_uri, Some(valid_cid.to_owned()))
+                .expect("parse")
+                .validate_write_subject()
+                .is_err()
+        );
+        assert!(
+            ModSubject::parse_record_uri(valid_uri, Some(valid_cid.to_owned()))
+                .expect("parse")
+                .validate_write_subject()
+                .is_ok()
+        );
+        assert!(ModSubject::parse_record_uri(space_rec_uri, None)
+            .expect("parse")
+            .validate_write_subject()
+            .is_ok());
     }
 }

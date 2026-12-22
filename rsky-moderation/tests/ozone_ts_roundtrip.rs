@@ -502,20 +502,19 @@ async fn oracle_event_pusher_retry_leader_lock_and_rollback() {
         .store(1, Ordering::SeqCst);
     host.emit_event(
         &rsky_moderation_core::VerifiedCaller::LegacyBasicAdmin,
-        rsky_moderation_core::command::EmitEventCmd {
-            event: json!({
+        rsky_moderation_core::command::EmitEventCmd::new(
+            json!({
                 "$type": "tools.ozone.moderation.defs#modEventTakedown",
                 "comment": "push retry test"
             }),
-            subject: rsky_moderation_core::ModSubject::Account(
-                Did::parse(target_did).expect("did"),
-            ),
-            raw_subject: json!({ "$type": "com.atproto.admin.defs#repoRef", "did": target_did }),
-            created_by: Did::parse(LABELER_DID).expect("did"),
-            subject_blob_cids: Vec::new(),
-            mod_tool: None,
-            external_id: None,
-        },
+            rsky_moderation_core::ModSubject::Account(Did::parse(target_did).expect("did")),
+            json!({ "$type": "com.atproto.admin.defs#repoRef", "did": target_did }),
+            Did::parse(LABELER_DID).expect("did"),
+            Vec::new(),
+            None,
+            None,
+        )
+        .expect("emit cmd"),
     )
     .await
     .expect("emit takedown");
