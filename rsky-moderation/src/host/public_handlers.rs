@@ -22,6 +22,7 @@ pub const ROLE_ADMIN: &str = "tools.ozone.team.defs#roleAdmin";
 #[cfg(feature = "postgres")]
 pub(crate) const INVALID_HANDLE: &str = "handle.invalid";
 pub const MAX_BATCH_LOOKUP: usize = 100;
+pub const MAX_SUBJECT_BLOB_CIDS: usize = 256;
 
 fn store_unavailable(op: &'static str) -> ModError {
     ModError::Unavailable(format!("moderation storage is not configured for {op}"))
@@ -664,6 +665,8 @@ mod http_facing {
 
     pub const QUERY_LABELS_DEFAULT_LIMIT: i64 = 50;
     pub const QUERY_LABELS_MAX_LIMIT: i64 = 250;
+    pub const QUERY_LABELS_MAX_URI_PATTERNS: usize = 1000;
+    pub const QUERY_LABELS_MAX_SOURCES: usize = 100;
     const APPVIEW_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -685,6 +688,16 @@ mod http_facing {
                 return Err(ModError::InvalidRequest(
                     "uriPatterns is required".to_owned(),
                 ));
+            }
+            if uri_patterns.len() > QUERY_LABELS_MAX_URI_PATTERNS {
+                return Err(ModError::InvalidRequest(format!(
+                    "uriPatterns exceeds maximum of {QUERY_LABELS_MAX_URI_PATTERNS}"
+                )));
+            }
+            if sources.len() > QUERY_LABELS_MAX_SOURCES {
+                return Err(ModError::InvalidRequest(format!(
+                    "sources exceeds maximum of {QUERY_LABELS_MAX_SOURCES}"
+                )));
             }
             if uri_patterns.iter().any(|p| p.contains('*')) {
                 return Err(ModError::InvalidRequest(
@@ -743,6 +756,30 @@ mod http_facing {
                 body.insert("labels".to_owned(), Value::Array(views));
                 Ok(Value::Object(body))
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn query_labels_params_enforces_uri_patterns_and_sources_caps() {
+            let ok_uris: Vec<String> = (0..1000).map(|i| format!("did:plc:u{i}")).collect();
+            let ok_sources: Vec<String> = (0..100).map(|i| format!("did:plc:s{i}")).collect();
+            assert!(QueryLabelsParams::new(ok_uris, ok_sources, None, None).is_ok());
+
+            let too_many_uris: Vec<String> = (0..1001).map(|i| format!("did:plc:u{i}")).collect();
+            assert!(QueryLabelsParams::new(too_many_uris, Vec::new(), None, None).is_err());
+
+            let too_many_sources: Vec<String> = (0..101).map(|i| format!("did:plc:s{i}")).collect();
+            assert!(QueryLabelsParams::new(
+                vec!["did:plc:u0".to_owned()],
+                too_many_sources,
+                None,
+                None
+            )
+            .is_err());
         }
     }
 
@@ -1479,11 +1516,23 @@ mod pg_bridge {
         } else {
             None
         };
-        let blob_json = if subject_blob_cids.is_empty() {
+        if subject_blob_cids.len() > super::MAX_SUBJECT_BLOB_CIDS {
+            return Err(ModError::InvalidRequest(format!(
+                "subjectBlobCids exceeds maximum of {}",
+                super::MAX_SUBJECT_BLOB_CIDS
+            )));
+        }
+        let mut seen_blob_cids = std::collections::HashSet::with_capacity(subject_blob_cids.len());
+        let dedup_blob_cids: Vec<String> = subject_blob_cids
+            .iter()
+            .filter(|c| seen_blob_cids.insert(c.as_str()))
+            .cloned()
+            .collect();
+        let blob_json = if dedup_blob_cids.is_empty() {
             None
         } else {
             Some(Value::Array(
-                subject_blob_cids
+                dedup_blob_cids
                     .iter()
                     .map(|c| Value::String(c.clone()))
                     .collect(),
@@ -1563,7 +1612,7 @@ mod pg_bridge {
         let uri_owned = subject_uri.map(ToOwned::to_owned);
         let msg_id_owned = subject_message_id.map(ToOwned::to_owned);
         let cid_owned = subject_cid.map(ToOwned::to_owned);
-        let blob_cids_owned: Vec<String> = subject_blob_cids.to_vec();
+        let blob_cids_owned: Vec<String> = dedup_blob_cids;
         let actor_owned = created_by.to_owned();
         let now_owned = now_iso.to_owned();
         let is_reverse_takedown = action == "tools.ozone.moderation.defs#modEventReverseTakedown";
@@ -1594,15 +1643,19 @@ mod pg_bridge {
                 if !blob_cids_owned.is_empty() {
                     if is_reverse_takedown {
                         if let Some(blobs) = transition.next_status.blob_cids.as_mut() {
-                            blobs.retain(|c| !blob_cids_owned.contains(c));
+                            let remove_set: std::collections::HashSet<&str> =
+                                blob_cids_owned.iter().map(String::as_str).collect();
+                            blobs.retain(|c| !remove_set.contains(c.as_str()));
                         }
                     } else {
                         let blobs = transition
                             .next_status
                             .blob_cids
                             .get_or_insert_with(Vec::new);
+                        let mut existing: std::collections::HashSet<String> =
+                            blobs.iter().cloned().collect();
                         for c in &blob_cids_owned {
-                            if !blobs.contains(c) {
+                            if existing.insert(c.clone()) {
                                 blobs.push(c.clone());
                             }
                         }
@@ -1673,20 +1726,13 @@ mod pg_bridge {
                     }
                 } else if is_record_subject && !blob_cids_owned.is_empty() {
                     if let Some(op) = transition.repo_push_op {
-                        let mut unique_cids: Vec<String> =
-                            Vec::with_capacity(blob_cids_owned.len());
-                        for c in &blob_cids_owned {
-                            if !unique_cids.contains(c) {
-                                unique_cids.push(c.clone());
-                            }
-                        }
                         match op {
                             RepoPushOp::Takedown {
                                 target_services, ..
                             } => {
                                 let tref = format!("BSKY-TAKEDOWN-{}", ev_row.id);
                                 for event_type in resolve_takedown_services(&target_services) {
-                                    for cid in &unique_cids {
+                                    for cid in &blob_cids_owned {
                                         blob_push.push(BlobPushWrite {
                                             event_type: event_type.to_owned(),
                                             subject_did: ev_row.subject_did.clone(),
@@ -1700,7 +1746,7 @@ mod pg_bridge {
                             RepoPushOp::ReverseTakedown { .. } => {
                                 reset_blob_push = Some(BlobPushReset {
                                     subject_did: ev_row.subject_did.clone(),
-                                    blob_cids: unique_cids,
+                                    blob_cids: blob_cids_owned.clone(),
                                 });
                             }
                         }

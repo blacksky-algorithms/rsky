@@ -795,7 +795,7 @@ mod runner {
                         let subject = sql::ExpiredSubject {
                             did: g.did.clone(),
                             record_path: g.record_path.clone(),
-                            record_cid: None,
+                            record_cid: g.record_cid.clone(),
                             last_reviewed_by: None,
                             blob_cids: Vec::new(),
                         };

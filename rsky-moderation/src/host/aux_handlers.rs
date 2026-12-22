@@ -134,10 +134,7 @@ pub(crate) async fn do_aux_command(
                 return Ok(Value::Object(out));
             }
             AuxOp::TeamAdd | AuxOp::TeamUpdate | AuxOp::TeamDelete => {
-                let did = p
-                    .get("did")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| ModError::InvalidRequest("missing did".to_owned()))?;
+                let did = ozone_aux::json_str_req(p, "did")?;
                 let actor = grant.actor_did.as_ref().map_or_else(
                     || host.tenant().labeler_did.to_string(),
                     ToString::to_string,
@@ -145,30 +142,27 @@ pub(crate) async fn do_aux_command(
                 let now = host.clock().now();
                 match cmd.op() {
                     AuxOp::TeamAdd => {
-                        let role_str = p
-                            .get("role")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| ModError::InvalidRequest("missing role".to_owned()))?;
-                        let role = crate::store::ozone_pg::events::MemberRole::parse(role_str)
+                        let role_str = ozone_aux::json_str_req(p, "role")?;
+                        let role = crate::store::ozone_pg::events::MemberRole::parse(&role_str)
                             .ok_or_else(|| {
                                 ModError::InvalidRequest(format!("invalid role: {role_str}"))
                             })?;
-                        let member = ozone.add_member(did, role, &actor, now).await?;
+                        let member = ozone.add_member(&did, role, &actor, now).await?;
                         return Ok(format_member_view(&member));
                     }
                     AuxOp::TeamUpdate => {
-                        let role = match p.get("role").and_then(Value::as_str) {
+                        let role = match ozone_aux::json_str_opt(p, "role")? {
                             Some(r) => Some(
-                                crate::store::ozone_pg::events::MemberRole::parse(r).ok_or_else(
+                                crate::store::ozone_pg::events::MemberRole::parse(&r).ok_or_else(
                                     || ModError::InvalidRequest(format!("invalid role: {r}")),
                                 )?,
                             ),
                             None => None,
                         };
-                        let disabled = p.get("disabled").and_then(Value::as_bool);
+                        let disabled = ozone_aux::json_bool_opt(p, "disabled")?;
                         let member = ozone
                             .update_member(
-                                did,
+                                &did,
                                 &crate::store::ozone_pg::events::MemberUpdate {
                                     role,
                                     disabled,
@@ -180,7 +174,7 @@ pub(crate) async fn do_aux_command(
                         return Ok(format_member_view(&member));
                     }
                     AuxOp::TeamDelete => {
-                        ozone.delete_member(did).await?;
+                        ozone.delete_member(&did).await?;
                         return Ok(json!({}));
                     }
                     _ => unreachable!(),
@@ -216,15 +210,23 @@ mod ozone_aux {
         ModError::InvalidRequest(msg.into())
     }
 
-    pub(super) fn str_opt(p: &Value, key: &str) -> Option<String> {
+    pub(super) fn query_str_opt(p: &Value, key: &str) -> Option<String> {
         p.get(key).and_then(Value::as_str).map(ToOwned::to_owned)
     }
 
-    fn str_req(p: &Value, key: &str) -> Result<String, ModError> {
-        str_opt(p, key).ok_or_else(|| bad(format!("{key} is required")))
+    pub(super) fn json_str_opt(p: &Value, key: &str) -> Result<Option<String>, ModError> {
+        match p.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(bad(format!("{key} must be a string"))),
+        }
     }
 
-    pub(super) fn str_list(p: &Value, key: &str) -> Vec<String> {
+    pub(super) fn json_str_req(p: &Value, key: &str) -> Result<String, ModError> {
+        json_str_opt(p, key)?.ok_or_else(|| bad(format!("{key} is required")))
+    }
+
+    pub(super) fn query_str_list(p: &Value, key: &str) -> Vec<String> {
         match p.get(key) {
             Some(Value::Array(a)) => a
                 .iter()
@@ -236,7 +238,22 @@ mod ozone_aux {
         }
     }
 
-    fn bool_opt(p: &Value, key: &str) -> Result<Option<bool>, ModError> {
+    pub(super) fn json_str_list(p: &Value, key: &str) -> Result<Vec<String>, ModError> {
+        match p.get(key) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(ToOwned::to_owned)
+                        .ok_or_else(|| bad(format!("{key} must contain only strings")))
+                })
+                .collect(),
+            Some(_) => Err(bad(format!("{key} must be an array of strings"))),
+        }
+    }
+
+    pub(super) fn query_bool_opt(p: &Value, key: &str) -> Result<Option<bool>, ModError> {
         match p.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::Bool(b)) => Ok(Some(*b)),
@@ -246,7 +263,15 @@ mod ozone_aux {
         }
     }
 
-    pub(super) fn limit(p: &Value, default: i64) -> Result<i64, ModError> {
+    pub(super) fn json_bool_opt(p: &Value, key: &str) -> Result<Option<bool>, ModError> {
+        match p.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            Some(_) => Err(bad(format!("{key} must be a boolean"))),
+        }
+    }
+
+    pub(super) fn query_limit(p: &Value, default: i64) -> Result<i64, ModError> {
         let v = match p.get("limit") {
             None | Some(Value::Null) => default,
             Some(Value::Number(n)) => n.as_i64().ok_or_else(|| bad("limit must be an integer"))?,
@@ -259,8 +284,20 @@ mod ozone_aux {
         Ok(v)
     }
 
+    pub(super) fn json_limit(p: &Value, default: i64) -> Result<i64, ModError> {
+        let v = match p.get("limit") {
+            None | Some(Value::Null) => default,
+            Some(Value::Number(n)) => n.as_i64().ok_or_else(|| bad("limit must be an integer"))?,
+            Some(_) => return Err(bad("limit must be an integer")),
+        };
+        if !(1..=100).contains(&v) {
+            return Err(bad("limit must be between 1 and 100"));
+        }
+        Ok(v)
+    }
+
     pub(super) fn sort_desc(p: &Value, default_desc: bool) -> Result<bool, ModError> {
-        match p.get("sortDirection").and_then(Value::as_str) {
+        match json_str_opt(p, "sortDirection")?.as_deref() {
             None => Ok(default_desc),
             Some("desc") => Ok(true),
             Some("asc") => Ok(false),
@@ -285,12 +322,12 @@ mod ozone_aux {
     }
 
     fn safelink_actor(p: &Value, actor: Option<&str>) -> Result<String, ModError> {
-        actor
-            .map(ToOwned::to_owned)
-            .or_else(|| str_opt(p, "createdBy"))
-            .ok_or_else(|| {
-                ModError::AuthRequired("Must specify createdBy when using admin auth".to_owned())
-            })
+        if let Some(a) = actor {
+            return Ok(a.to_owned());
+        }
+        json_str_opt(p, "createdBy")?.ok_or_else(|| {
+            ModError::AuthRequired("Must specify createdBy when using admin auth".to_owned())
+        })
     }
 
     pub(super) fn template_actor(
@@ -301,7 +338,8 @@ mod ozone_aux {
         if let Some(a) = actor {
             return Ok(a.to_owned());
         }
-        let raw = str_opt(p, field).ok_or_else(|| bad(format!("{field} field is required")))?;
+        let raw = json_str_opt(p, field)?
+            .ok_or_else(|| bad(format!("{field} field is required")))?;
         rsky_moderation_core::Did::parse(raw)
             .map(|d| d.to_string())
             .map_err(|_| bad(format!("{field} must be a valid DID")))
@@ -338,15 +376,15 @@ mod ozone_aux {
     ) -> Result<Value, ModError> {
         match op {
             AuxOp::SafelinkQueryEvents => {
-                let pattern = str_opt(p, "patternType");
+                let pattern = json_str_opt(p, "patternType")?;
                 if let Some(v) = &pattern {
                     validate_safelink_pattern(v)?;
                 }
                 let (events, cursor) = ozone
                     .query_safelink_events(&SafelinkEventQuery {
-                        cursor: str_opt(p, "cursor"),
-                        limit: limit(p, 50)?,
-                        urls: str_list(p, "urls"),
+                        cursor: json_str_opt(p, "cursor")?,
+                        limit: json_limit(p, 50)?,
+                        urls: json_str_list(p, "urls")?,
                         pattern,
                         desc: sort_desc(p, true)?,
                     })
@@ -359,28 +397,28 @@ mod ozone_aux {
                 Ok(with_cursor(out, cursor))
             }
             AuxOp::SafelinkQueryRules => {
-                let pattern = str_opt(p, "patternType");
+                let pattern = json_str_opt(p, "patternType")?;
                 if let Some(v) = &pattern {
                     validate_safelink_pattern(v)?;
                 }
-                let actions = str_list(p, "actions");
+                let actions = json_str_list(p, "actions")?;
                 for a in &actions {
                     validate_safelink_action(a)?;
                 }
-                let reason = str_opt(p, "reason");
+                let reason = json_str_opt(p, "reason")?;
                 if let Some(v) = &reason {
                     validate_safelink_reason(v)?;
                 }
                 let (rules, cursor) = ozone
                     .query_safelink_rules(&SafelinkRuleQuery {
-                        cursor: str_opt(p, "cursor"),
-                        limit: limit(p, 50)?,
-                        urls: str_list(p, "urls"),
+                        cursor: json_str_opt(p, "cursor")?,
+                        limit: json_limit(p, 50)?,
+                        urls: json_str_list(p, "urls")?,
                         pattern,
                         actions,
                         reason,
-                        source: str_opt(p, "source"),
-                        created_by: str_opt(p, "createdBy"),
+                        source: json_str_opt(p, "source")?,
+                        created_by: json_str_opt(p, "createdBy")?,
                         desc: sort_desc(p, true)?,
                     })
                     .await?;
@@ -390,14 +428,14 @@ mod ozone_aux {
             }
             AuxOp::SafelinkAddRule | AuxOp::SafelinkUpdateRule => {
                 let w = SafelinkRuleWrite {
-                    url: str_req(p, "url")?,
-                    pattern: str_req(p, "pattern")?,
-                    action: str_req(p, "action")?,
-                    reason: str_req(p, "reason")?,
-                    source: str_opt(p, "source")
+                    url: json_str_req(p, "url")?,
+                    pattern: json_str_req(p, "pattern")?,
+                    action: json_str_req(p, "action")?,
+                    reason: json_str_req(p, "reason")?,
+                    source: json_str_opt(p, "source")?
                         .unwrap_or_else(|| DEFAULT_SAFELINK_SOURCE.to_owned()),
                     created_by: safelink_actor(p, actor)?,
-                    comment: str_opt(p, "comment").filter(|c| !c.is_empty()),
+                    comment: json_str_opt(p, "comment")?.filter(|c| !c.is_empty()),
                     now: host.clock().now_iso_ms(),
                 };
                 validate_safelink_pattern(&w.pattern)?;
@@ -412,20 +450,20 @@ mod ozone_aux {
             }
             AuxOp::SafelinkRemoveRule => {
                 let r = SafelinkRuleRemove {
-                    url: str_req(p, "url")?,
-                    pattern: str_req(p, "pattern")?,
-                    source: str_opt(p, "source")
+                    url: json_str_req(p, "url")?,
+                    pattern: json_str_req(p, "pattern")?,
+                    source: json_str_opt(p, "source")?
                         .unwrap_or_else(|| DEFAULT_SAFELINK_SOURCE.to_owned()),
                     created_by: safelink_actor(p, actor)?,
-                    comment: str_opt(p, "comment").filter(|c| !c.is_empty()),
+                    comment: json_str_opt(p, "comment")?.filter(|c| !c.is_empty()),
                     now: host.clock().now_iso_ms(),
                 };
                 validate_safelink_pattern(&r.pattern)?;
                 Ok(ozone.remove_safelink_rule(&r).await?.view())
             }
             AuxOp::InboxGetUnreadCount => {
-                let did = inbox_viewer(actor, str_opt(p, "did"))?;
-                if let Some(section) = str_opt(p, "section") {
+                let did = inbox_viewer(actor, query_str_opt(p, "did"))?;
+                if let Some(section) = query_str_opt(p, "section") {
                     let total = ozone
                         .get_inbox_unread_count(&did, InboxSection::parse(&section)?)
                         .await?;
@@ -450,8 +488,8 @@ mod ozone_aux {
                 }))
             }
             AuxOp::InboxListNotifications => {
-                let did = inbox_viewer(actor, str_opt(p, "did"))?;
-                let section = str_opt(p, "section")
+                let did = inbox_viewer(actor, query_str_opt(p, "did"))?;
+                let section = query_str_opt(p, "section")
                     .map(|s| InboxSection::parse(&s))
                     .transpose()?;
                 let (rows, cursor) = ozone
@@ -459,10 +497,10 @@ mod ozone_aux {
                         &did,
                         &InboxListQuery {
                             section,
-                            reasons: str_list(p, "reasons"),
-                            cursor: str_opt(p, "cursor"),
-                            limit: limit(p, 50)?,
-                            unread_only: bool_opt(p, "unreadOnly")?.unwrap_or(false),
+                            reasons: query_str_list(p, "reasons"),
+                            cursor: query_str_opt(p, "cursor"),
+                            limit: query_limit(p, 50)?,
+                            unread_only: query_bool_opt(p, "unreadOnly")?.unwrap_or(false),
                         },
                     )
                     .await?;
@@ -479,12 +517,12 @@ mod ozone_aux {
                         "updateSeen requires an authenticated account".to_owned(),
                     )
                 })?;
-                let sections = str_list(p, "sections")
+                let sections = json_str_list(p, "sections")?
                     .iter()
                     .map(|s| InboxSection::parse(s))
                     .collect::<Result<Vec<_>, _>>()?;
                 let seen_at =
-                    normalize_seen_at(str_opt(p, "seenAt").as_deref(), host.clock().now())?;
+                    normalize_seen_at(json_str_opt(p, "seenAt")?.as_deref(), host.clock().now())?;
                 let applied = ozone.update_inbox_seen(did, &sections, &seen_at).await?;
                 Ok(json!({ "seenAt": applied }))
             }
@@ -498,10 +536,10 @@ mod ozone_aux {
                 let created_by = template_actor(p, actor, "createdBy")?;
                 let t = ozone
                     .create_communication_template(&NewCommunicationTemplate {
-                        name: str_req(p, "name")?,
-                        content_markdown: str_req(p, "contentMarkdown")?,
-                        subject: Some(str_req(p, "subject")?),
-                        lang: str_opt(p, "lang").filter(|l| !l.is_empty()),
+                        name: json_str_req(p, "name")?,
+                        content_markdown: json_str_req(p, "contentMarkdown")?,
+                        subject: Some(json_str_req(p, "subject")?),
+                        lang: json_str_opt(p, "lang")?.filter(|l| !l.is_empty()),
                         last_updated_by: created_by,
                         now: host.clock().now(),
                     })
@@ -512,11 +550,11 @@ mod ozone_aux {
                 let id = template_id(p)?;
                 let updated_by = template_actor(p, actor, "updatedBy")?;
                 let update = CommunicationTemplateUpdate {
-                    name: str_opt(p, "name"),
-                    content_markdown: str_opt(p, "contentMarkdown"),
-                    subject: str_opt(p, "subject"),
-                    lang: str_opt(p, "lang"),
-                    disabled: bool_opt(p, "disabled")?,
+                    name: json_str_opt(p, "name")?,
+                    content_markdown: json_str_opt(p, "contentMarkdown")?,
+                    subject: json_str_opt(p, "subject")?,
+                    lang: json_str_opt(p, "lang")?,
+                    disabled: json_bool_opt(p, "disabled")?,
                 };
                 if update.name.is_none()
                     && update.content_markdown.is_none()
@@ -538,13 +576,13 @@ mod ozone_aux {
             AuxOp::VerificationList => {
                 let (rows, cursor) = ozone
                     .list_verifications(&VerificationQuery {
-                        cursor: str_opt(p, "cursor"),
-                        limit: limit(p, 50)?,
-                        issuers: str_list(p, "issuers"),
-                        subjects: str_list(p, "subjects"),
-                        created_after: str_opt(p, "createdAfter"),
-                        created_before: str_opt(p, "createdBefore"),
-                        is_revoked: bool_opt(p, "isRevoked")?,
+                        cursor: query_str_opt(p, "cursor"),
+                        limit: query_limit(p, 50)?,
+                        issuers: query_str_list(p, "issuers"),
+                        subjects: query_str_list(p, "subjects"),
+                        created_after: query_str_opt(p, "createdAfter"),
+                        created_before: query_str_opt(p, "createdBefore"),
+                        is_revoked: query_bool_opt(p, "isRevoked")?,
                         desc: sort_desc(p, true)?,
                     })
                     .await?;
@@ -559,7 +597,7 @@ mod ozone_aux {
                 Err(bad("Verifier not configured"))
             }
             AuxOp::SettingListOptions => {
-                let scope = str_opt(p, "scope").unwrap_or_else(|| "instance".to_owned());
+                let scope = query_str_opt(p, "scope").unwrap_or_else(|| "instance".to_owned());
                 let did = if scope == "personal" {
                     actor.map(ToOwned::to_owned).ok_or_else(|| {
                         ModError::AuthRequired(
@@ -577,10 +615,10 @@ mod ozone_aux {
                             "instance".to_owned()
                         },
                         did,
-                        keys: str_list(p, "keys"),
-                        prefix: str_opt(p, "prefix"),
-                        cursor: str_opt(p, "cursor"),
-                        limit: limit(p, 50)?,
+                        keys: query_str_list(p, "keys"),
+                        prefix: query_str_opt(p, "prefix"),
+                        cursor: query_str_opt(p, "cursor"),
+                        limit: query_limit(p, 50)?,
                     })
                     .await?;
                 let mut out = Map::new();
@@ -590,10 +628,10 @@ mod ozone_aux {
             AuxOp::SetQuerySets => {
                 let (sets, cursor) = ozone
                     .query_sets(&SetQuery {
-                        cursor: str_opt(p, "cursor"),
-                        limit: limit(p, 50)?,
-                        name_prefix: str_opt(p, "namePrefix"),
-                        sort_by: str_opt(p, "sortBy").unwrap_or_else(|| "name".to_owned()),
+                        cursor: query_str_opt(p, "cursor"),
+                        limit: query_limit(p, 50)?,
+                        name_prefix: query_str_opt(p, "namePrefix"),
+                        sort_by: query_str_opt(p, "sortBy").unwrap_or_else(|| "name".to_owned()),
                         desc: sort_desc(p, false)?,
                     })
                     .await?;
@@ -614,16 +652,53 @@ mod ozone_aux {
 
 #[cfg(all(test, feature = "postgres"))]
 mod tests {
-    use super::ozone_aux::{limit, normalize_seen_at, sort_desc, str_list, template_actor};
+    use super::ozone_aux::{
+        json_bool_opt, json_limit, json_str_list, json_str_opt, normalize_seen_at, query_bool_opt,
+        query_limit, query_str_list, sort_desc, template_actor,
+    };
     use serde_json::json;
 
     #[test]
     fn limit_defaults_and_bounds_match_lexicons() {
-        assert_eq!(limit(&json!({}), 50).ok(), Some(50));
-        assert_eq!(limit(&json!({"limit": "7"}), 50).ok(), Some(7));
-        assert!(limit(&json!({"limit": 0}), 50).is_err());
-        assert!(limit(&json!({"limit": 101}), 50).is_err());
-        assert!(limit(&json!({"limit": "x"}), 50).is_err());
+        assert_eq!(query_limit(&json!({}), 50).ok(), Some(50));
+        assert_eq!(query_limit(&json!({"limit": "7"}), 50).ok(), Some(7));
+        assert!(query_limit(&json!({"limit": 0}), 50).is_err());
+        assert!(query_limit(&json!({"limit": 101}), 50).is_err());
+        assert!(query_limit(&json!({"limit": "x"}), 50).is_err());
+
+        assert_eq!(json_limit(&json!({}), 50).ok(), Some(50));
+        assert_eq!(json_limit(&json!({"limit": 7}), 50).ok(), Some(7));
+        assert!(json_limit(&json!({"limit": "7"}), 50).is_err());
+    }
+
+    #[test]
+    fn strict_json_body_extractors_reject_wrong_types() {
+        assert_eq!(
+            json_bool_opt(&json!({"disabled": true}), "disabled").ok(),
+            Some(Some(true))
+        );
+        assert_eq!(json_bool_opt(&json!({}), "disabled").ok(), Some(None));
+        assert!(json_bool_opt(&json!({"disabled": "true"}), "disabled").is_err());
+        assert!(json_bool_opt(&json!({"disabled": 1}), "disabled").is_err());
+
+        assert_eq!(
+            query_bool_opt(&json!({"unreadOnly": "true"}), "unreadOnly").ok(),
+            Some(Some(true))
+        );
+
+        assert_eq!(
+            json_str_opt(&json!({"role": "tools.ozone.team.defs#roleAdmin"}), "role").ok(),
+            Some(Some("tools.ozone.team.defs#roleAdmin".to_owned()))
+        );
+        assert!(json_str_opt(&json!({"role": 123}), "role").is_err());
+        assert!(json_str_opt(&json!({"role": true}), "role").is_err());
+
+        assert_eq!(
+            json_str_list(&json!({"urls": ["a", "b"]}), "urls").ok(),
+            Some(vec!["a".to_owned(), "b".to_owned()])
+        );
+        assert!(json_str_list(&json!({"urls": "a"}), "urls").is_err());
+        assert!(json_str_list(&json!({"urls": ["a", 2]}), "urls").is_err());
     }
 
     #[test]
@@ -634,15 +709,16 @@ mod tests {
             Some(false)
         );
         assert!(sort_desc(&json!({"sortDirection": "up"}), true).is_err());
+        assert!(sort_desc(&json!({"sortDirection": 1}), true).is_err());
     }
 
     #[test]
     fn list_params_accept_single_value() {
         assert_eq!(
-            str_list(&json!({"urls": "a"}), "urls"),
+            query_str_list(&json!({"urls": "a"}), "urls"),
             vec!["a".to_owned()]
         );
-        assert_eq!(str_list(&json!({"urls": ["a", "b"]}), "urls").len(), 2);
+        assert_eq!(query_str_list(&json!({"urls": ["a", "b"]}), "urls").len(), 2);
     }
 
     #[test]

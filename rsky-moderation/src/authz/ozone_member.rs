@@ -331,9 +331,15 @@ impl ModerationAuthorizer for OzoneMemberAuthorizer {
             return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
         }
         if action == ActionKind::EmitEvent {
-            if let Some(ev) = event_type {
-                return self.authorize_emit_event(caller, ev, subject).await;
-            }
+            return match event_type {
+                Some(ev) => self.authorize_emit_event(caller, ev, subject).await,
+                None => match self.caller_flags(caller, Access::Staff).await? {
+                    Ok(_) => Ok(AuthzDecision::Deny(DenyReason::PolicyDenied(
+                        "missing event type".to_owned(),
+                    ))),
+                    Err(reason) => Ok(AuthzDecision::Deny(reason)),
+                },
+            };
         }
         if matches!(caller, VerifiedCaller::LegacyBasicAdmin) {
             return Ok(AuthzDecision::Allow(GrantSpec::default()));
@@ -439,11 +445,9 @@ mod tests {
             (STRANGER, ActionKind::CreateReport, true),
             (STRANGER, ActionKind::InboxRead, true),
             (STRANGER, ActionKind::QueryStatuses, false),
-            (STRANGER, ActionKind::EmitEvent, false),
             (DISABLED, ActionKind::CreateReport, false),
             (DISABLED, ActionKind::QueryEvents, false),
             (TRIAGE, ActionKind::QueryStatuses, true),
-            (TRIAGE, ActionKind::EmitEvent, true),
             (TRIAGE, ActionKind::TeamRead, true),
             (TRIAGE, ActionKind::TeamWrite, false),
             (TRIAGE, ActionKind::CommunicationWrite, false),
@@ -481,7 +485,13 @@ mod tests {
         let t = tenant()?;
         let tv = t.view();
         match a
-            .authorize_command(&svc(TRIAGE)?, &tv, ActionKind::EmitEvent, None, None)
+            .authorize_command(
+                &svc(TRIAGE)?,
+                &tv,
+                ActionKind::EmitEvent,
+                None,
+                Some(OzoneEventType::Comment.as_str()),
+            )
             .await?
         {
             AuthzDecision::Allow(g) => {
@@ -491,7 +501,13 @@ mod tests {
             other => return Err(format!("{other:?}").into()),
         }
         match a
-            .authorize_command(&svc(MODERATOR)?, &tv, ActionKind::EmitEvent, None, None)
+            .authorize_command(
+                &svc(MODERATOR)?,
+                &tv,
+                ActionKind::EmitEvent,
+                None,
+                Some(OzoneEventType::Comment.as_str()),
+            )
             .await?
         {
             AuthzDecision::Allow(g) => assert_eq!(g.allowed_label_vals, None),
@@ -634,6 +650,45 @@ mod tests {
             .await?
             .can_read_public
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn emit_event_without_event_type_fails_closed() -> TestResult {
+        let a = authz()?;
+        let t = tenant()?;
+        let tv = t.view();
+        for staff in [TRIAGE, VERIFIER, MODERATOR, ADMIN] {
+            let d = a
+                .authorize_command(&svc(staff)?, &tv, ActionKind::EmitEvent, None, None)
+                .await?;
+            assert!(
+                matches!(d, AuthzDecision::Deny(DenyReason::PolicyDenied(_))),
+                "{staff} with None event_type must be PolicyDenied, got {d:?}"
+            );
+        }
+        let basic = a
+            .authorize_command(
+                &VerifiedCaller::LegacyBasicAdmin,
+                &tv,
+                ActionKind::EmitEvent,
+                None,
+                None,
+            )
+            .await?;
+        assert!(
+            matches!(basic, AuthzDecision::Deny(DenyReason::PolicyDenied(_))),
+            "LegacyBasicAdmin with None event_type must be PolicyDenied, got {basic:?}"
+        );
+        for non_staff in [STRANGER, DISABLED] {
+            let d = a
+                .authorize_command(&svc(non_staff)?, &tv, ActionKind::EmitEvent, None, None)
+                .await?;
+            assert!(
+                matches!(d, AuthzDecision::Deny(DenyReason::InsufficientRole(_))),
+                "{non_staff} with None event_type must be InsufficientRole, got {d:?}"
+            );
+        }
         Ok(())
     }
 }

@@ -112,16 +112,21 @@ impl ModerationAuthorizer for CompositeAuthorizer {
                 if !self.peer_subject_allowed(subject) {
                     return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
                 }
-                if let Some(ev) = event_type {
-                    if action != ActionKind::EmitEvent {
-                        return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
-                    }
+                if action == ActionKind::EmitEvent {
+                    let Some(ev) = event_type else {
+                        return Ok(AuthzDecision::Deny(DenyReason::PolicyDenied(
+                            "event type is required for emitEvent".to_owned(),
+                        )));
+                    };
                     if ev != EVT_LABEL && ev != EVT_COMMENT {
                         return Ok(AuthzDecision::Deny(DenyReason::PolicyDenied(
                             "event type not allowed by peer moderation policy".to_owned(),
                         )));
                     }
                     return Ok(AuthzDecision::Allow(self.peer_grant(acting_did)));
+                }
+                if event_type.is_some() {
+                    return Ok(AuthzDecision::Deny(DenyReason::NotSpaceModerator));
                 }
                 if peer_action_allowed(action) {
                     Ok(AuthzDecision::Allow(self.peer_grant(acting_did)))
@@ -341,6 +346,13 @@ mod tests {
                 .await
                 .expect("decision"),
             AuthzDecision::Deny(_)
+        ));
+        assert!(matches!(
+            authz
+                .authorize_command(&peer, &t, ActionKind::EmitEvent, Some(&ok), None)
+                .await
+                .expect("decision"),
+            AuthzDecision::Deny(DenyReason::PolicyDenied(_))
         ));
     }
 

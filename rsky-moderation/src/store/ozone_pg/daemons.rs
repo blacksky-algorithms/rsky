@@ -360,6 +360,7 @@ pub async fn find_expired_mutes<C: GenericClient>(
 pub struct ExpiredTagGroup {
     pub did: String,
     pub record_path: String,
+    pub record_cid: Option<String>,
     pub created_by: String,
     pub ids: Vec<i32>,
     pub tags_to_remove: Vec<String>,
@@ -373,6 +374,7 @@ pub async fn find_expired_tags<C: GenericClient>(
     let rows = client
         .query(
             r#"SELECT t.did, t."recordPath", t."createdBy",
+       MAX(s."recordCid") AS "recordCid",
        array_agg(t.id ORDER BY t.id) AS ids,
        COALESCE(array_agg(DISTINCT t.tag) FILTER (WHERE s.tags ? t.tag), '{}'::varchar[]) AS tags
 FROM public.expiring_tag t
@@ -391,6 +393,7 @@ LIMIT $2"#,
             Ok(ExpiredTagGroup {
                 did: r.try_get("did").map_err(pg_err)?,
                 record_path: r.try_get("recordPath").map_err(pg_err)?,
+                record_cid: r.try_get("recordCid").map_err(pg_err)?,
                 created_by: r.try_get("createdBy").map_err(pg_err)?,
                 ids: r.try_get("ids").map_err(pg_err)?,
                 tags_to_remove: r.try_get("tags").map_err(pg_err)?,

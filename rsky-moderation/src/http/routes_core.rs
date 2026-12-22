@@ -338,11 +338,34 @@ fn parse_subject_value(subject: &Value) -> Result<ModSubject, ModError> {
         });
     }
     if let Some(uri) = subject.get("uri").and_then(Value::as_str) {
-        let cid = subject
-            .get("cid")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        return ModSubject::parse_record_uri(uri, cid);
+        let cid = match subject.get("cid") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return Err(ModError::InvalidRequest("cid must be a string".to_owned()));
+            }
+        };
+        let parsed = ModSubject::parse_record_uri(uri, cid)?;
+        if let ModSubject::PublicRecord {
+            uri: ref at_uri,
+            cid: ref rec_cid,
+        } = parsed
+        {
+            Did::parse(at_uri.parts().0).map_err(|_| {
+                ModError::InvalidRequest(
+                    "public record subject URI authority must be a DID".to_owned(),
+                )
+            })?;
+            let cid_str = rec_cid
+                .as_deref()
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| {
+                    ModError::InvalidRequest("strongRef subject requires cid".to_owned())
+                })?;
+            rsky_common::ipld::parse_cid(cid_str)
+                .map_err(|e| ModError::InvalidRequest(format!("invalid subject cid: {e}")))?;
+        }
+        return Ok(parsed);
     }
     if let Some(did) = subject.get("did").and_then(Value::as_str) {
         return Ok(ModSubject::Account(Did::parse(did)?));
@@ -350,6 +373,34 @@ fn parse_subject_value(subject: &Value) -> Result<ModSubject, ModError> {
     Err(ModError::InvalidRequest(
         "subject must contain uri, messageId, or did".to_owned(),
     ))
+}
+
+fn parse_subject_blob_cids(body: &Value) -> Result<Vec<String>, ModError> {
+    match body.get("subjectBlobCids") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            if arr.len() > public_handlers::MAX_SUBJECT_BLOB_CIDS {
+                return Err(ModError::InvalidRequest(format!(
+                    "subjectBlobCids exceeds maximum of {}",
+                    public_handlers::MAX_SUBJECT_BLOB_CIDS
+                )));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let cid_str = item.as_str().ok_or_else(|| {
+                    ModError::InvalidRequest("subjectBlobCids must contain only strings".to_owned())
+                })?;
+                rsky_common::ipld::parse_cid(cid_str).map_err(|e| {
+                    ModError::InvalidRequest(format!("invalid subjectBlobCid: {e}"))
+                })?;
+                out.push(cid_str.to_owned());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(ModError::InvalidRequest(
+            "subjectBlobCids must be an array".to_owned(),
+        )),
+    }
 }
 
 async fn create_report(
@@ -401,16 +452,7 @@ async fn emit_event(
         .and_then(Value::as_str)
         .ok_or_else(|| ModError::InvalidRequest("missing createdBy".to_owned()))?;
     let created_by = Did::parse(created_by_raw)?;
-    let subject_blob_cids = body
-        .get("subjectBlobCids")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let subject_blob_cids = parse_subject_blob_cids(&body)?;
     let mod_tool = match body.get("modTool") {
         None | Some(Value::Null) => None,
         Some(v) => Some(rsky_moderation_core::views::ModTool::parse_value(v)?),
@@ -745,5 +787,42 @@ mod tests {
         assert_eq!(q.all("uriPatterns"), vec!["did:plc:a", "did:plc:b"]);
         assert_eq!(q.all("sources"), vec!["did:plc:s"]);
         assert!(q.all("missing").is_empty());
+    }
+
+    #[test]
+    fn parse_subject_value_requires_valid_cid_and_did_authority_on_public_strong_ref() {
+        let valid_cid = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        let valid_uri = "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c";
+        let handle_uri = "at://alice.bsky.social/app.bsky.feed.post/3k2yihcrp6f2c";
+        let space_rec_uri = "at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c";
+        let whole_space_uri = "at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1";
+
+        assert!(parse_subject_value(&json!({"uri": valid_uri})).is_err());
+        assert!(parse_subject_value(&json!({"uri": valid_uri, "cid": ""})).is_err());
+        assert!(parse_subject_value(&json!({"uri": valid_uri, "cid": "not-a-cid"})).is_err());
+        assert!(parse_subject_value(&json!({"uri": valid_uri, "cid": 123})).is_err());
+        assert!(parse_subject_value(&json!({"uri": handle_uri, "cid": valid_cid})).is_err());
+
+        assert!(parse_subject_value(&json!({"uri": valid_uri, "cid": valid_cid})).is_ok());
+        assert!(parse_subject_value(&json!({"uri": space_rec_uri})).is_ok());
+        assert!(parse_subject_value(&json!({"uri": whole_space_uri})).is_ok());
+    }
+
+    #[test]
+    fn parse_subject_blob_cids_rejects_non_string_invalid_cid_and_over_cap() {
+        let valid_cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        assert!(parse_subject_blob_cids(&json!({})).is_ok());
+        assert!(parse_subject_blob_cids(&json!({"subjectBlobCids": "not-an-array"})).is_err());
+        assert!(parse_subject_blob_cids(&json!({"subjectBlobCids": [123]})).is_err());
+        assert!(parse_subject_blob_cids(&json!({"subjectBlobCids": ["not-a-cid"]})).is_err());
+        let over: Vec<&str> = vec![valid_cid; public_handlers::MAX_SUBJECT_BLOB_CIDS + 1];
+        assert!(parse_subject_blob_cids(&json!({"subjectBlobCids": over})).is_err());
+        let at_cap: Vec<&str> = vec![valid_cid; public_handlers::MAX_SUBJECT_BLOB_CIDS];
+        assert_eq!(
+            parse_subject_blob_cids(&json!({"subjectBlobCids": at_cap}))
+                .expect("at cap")
+                .len(),
+            public_handlers::MAX_SUBJECT_BLOB_CIDS
+        );
     }
 }
