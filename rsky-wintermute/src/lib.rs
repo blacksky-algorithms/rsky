@@ -47,6 +47,7 @@ pub mod metrics;
 pub mod outbound;
 pub mod reconcile;
 pub mod shutdown;
+pub mod spaces;
 pub mod storage;
 pub mod types;
 

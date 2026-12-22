@@ -8262,6 +8262,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-postgres",
  "tokio-tungstenite 0.24.0",
  "tokio-util",
  "tower 0.4.13",
@@ -8820,7 +8821,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-wintermute"
-version = "0.17.1"
+version = "0.20.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -8835,6 +8836,7 @@ dependencies = [
  "fjall",
  "futures",
  "heed",
+ "hex",
  "http-body-util",
  "hyper 1.7.0",
  "hyper-util",
