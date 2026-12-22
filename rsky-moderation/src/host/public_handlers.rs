@@ -108,6 +108,32 @@ pub(crate) async fn do_emit_event(
     host: &OzoneHost,
     authorized: Authorized<EmitEventCmd>,
 ) -> Result<Value, ModError> {
+    #[cfg(feature = "postgres")]
+    {
+        do_emit_event_if(host, authorized, |_| true)
+            .await?
+            .ok_or_else(|| ModError::Internal("unconditional emitEvent returned None".to_owned()))
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let (cmd, grant) = authorized.into_parts();
+        let ev_type = event_type(&cmd.event)?.to_owned();
+        enforce_label_allowlist(&cmd.event, &grant)?;
+        let now_iso = host.clock().now_iso_ms();
+        let _ = (now_iso, ev_type, host.email_sender());
+        Err(store_unavailable("do_emit_event"))
+    }
+}
+
+#[cfg(feature = "postgres")]
+pub(crate) async fn do_emit_event_if<P>(
+    host: &OzoneHost,
+    authorized: Authorized<EmitEventCmd>,
+    precondition: P,
+) -> Result<Option<Value>, ModError>
+where
+    P: FnMut(Option<&crate::store::ozone_pg::events::SubjectStatusRow>) -> bool,
+{
     let (cmd, grant) = authorized.into_parts();
     let ev_type = event_type(&cmd.event)?.to_owned();
     enforce_label_allowlist(&cmd.event, &grant)?;
@@ -117,7 +143,6 @@ pub(crate) async fn do_emit_event(
             let _ = (now_iso, ev_type, host.email_sender());
             Err(store_unavailable("do_emit_event"))
         }
-        #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone } => {
             let mut cmd = cmd;
             let parts = split_public_subject(&cmd.subject)?;
@@ -141,7 +166,7 @@ pub(crate) async fn do_emit_event(
                     .await?;
                 }
             }
-            let commit = commit_public_event(
+            let commit = commit_public_event_if(
                 ozone,
                 PublicEventInput {
                     event: &cmd.event,
@@ -153,9 +178,10 @@ pub(crate) async fn do_emit_event(
                     now_iso: &now_iso,
                     tenant: host.tenant(),
                 },
+                precondition,
             )
             .await?;
-            Ok(format_event_view(&commit.event))
+            Ok(commit.map(|c| format_event_view(&c.event)))
         }
     }
 }
@@ -1427,6 +1453,19 @@ mod pg_bridge {
         ozone: &OzonePgStore,
         input: PublicEventInput<'_>,
     ) -> Result<EventCommit, ModError> {
+        commit_public_event_if(ozone, input, |_| true)
+            .await?
+            .ok_or_else(|| ModError::Internal("unconditional event commit returned None".to_owned()))
+    }
+
+    pub(super) async fn commit_public_event_if<P>(
+        ozone: &OzonePgStore,
+        input: PublicEventInput<'_>,
+        precondition: P,
+    ) -> Result<Option<EventCommit>, ModError>
+    where
+        P: FnMut(Option<&SubjectStatusRow>) -> bool,
+    {
         let PublicEventInput {
             event,
             subject,
@@ -1616,7 +1655,10 @@ mod pg_bridge {
         let is_reverse_takedown = action == "tools.ozone.moderation.defs#modEventReverseTakedown";
 
         ozone
-            .insert_event_and_update_status_tx(&new_event, move |ev_row, current_row| {
+            .insert_event_and_update_status_tx_if(
+                &new_event,
+                precondition,
+                move |ev_row, current_row| {
                 let current_sm = current_row.map(row_to_sm_record);
                 let mut transition = compute_transition(
                     current_sm.as_ref(),
@@ -1748,10 +1790,10 @@ mod pg_bridge {
                     reset_repo_push_did,
                     blob_push,
                     reset_blob_push,
-                    acknowledge_account_subjects: is_account_subject
-                        && transition.acknowledge_account_subjects,
+                    acknowledge_account_subjects: transition.acknowledge_account_subjects,
                 })
-            })
+            },
+            )
             .await
     }
 

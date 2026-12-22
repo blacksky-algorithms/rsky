@@ -1396,14 +1396,32 @@ impl OzonePgStore {
     pub async fn insert_event_and_update_status_tx<F>(
         &self,
         event: &NewModEvent,
-        mut compute: F,
+        compute: F,
     ) -> Result<EventCommit, ModError>
     where
         F: FnMut(&ModEventRow, Option<&SubjectStatusRow>) -> Result<EventSideEffects, ModError>,
     {
+        self.insert_event_and_update_status_tx_if(event, |_| true, compute)
+            .await?
+            .ok_or_else(|| ModError::Internal("unconditional event tx returned None".to_owned()))
+    }
+
+    pub async fn insert_event_and_update_status_tx_if<P, F>(
+        &self,
+        event: &NewModEvent,
+        mut precondition: P,
+        mut compute: F,
+    ) -> Result<Option<EventCommit>, ModError>
+    where
+        P: FnMut(Option<&SubjectStatusRow>) -> bool,
+        F: FnMut(&ModEventRow, Option<&SubjectStatusRow>) -> Result<EventSideEffects, ModError>,
+    {
         let mut attempt = 0;
         loop {
-            let err = match self.try_event_tx(event, &mut compute).await {
+            let err = match self
+                .try_event_tx(event, &mut precondition, &mut compute)
+                .await
+            {
                 Ok(commit) => return Ok(commit),
                 Err(err) => err,
             };
@@ -1420,12 +1438,14 @@ impl OzonePgStore {
         }
     }
 
-    async fn try_event_tx<F>(
+    async fn try_event_tx<P, F>(
         &self,
         event: &NewModEvent,
+        precondition: &mut P,
         compute: &mut F,
-    ) -> Result<EventCommit, TxError>
+    ) -> Result<Option<EventCommit>, TxError>
     where
+        P: FnMut(Option<&SubjectStatusRow>) -> bool,
         F: FnMut(&ModEventRow, Option<&SubjectStatusRow>) -> Result<EventSideEffects, ModError>,
     {
         let mut client = self.client().await?;
@@ -1456,10 +1476,14 @@ impl OzonePgStore {
         .await?;
 
         let is_duplicate = external_id_exists_in_tx(&tx, event).await?;
-        let event_row = insert_moderation_event_in_tx(&tx, event).await?;
         let current =
             get_subject_status_for_update_in_tx(&tx, &id.did, &id.record_path, &id.convo_id)
                 .await?;
+        if !precondition(current.as_ref()) {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let event_row = insert_moderation_event_in_tx(&tx, event).await?;
 
         let effects = compute(&event_row, current.as_ref())?;
         // Upstream reports subject-state conflicts ahead of a duplicate external ID.
@@ -1477,12 +1501,20 @@ impl OzonePgStore {
         };
         let mut label_ops = effects.labels;
         if let Some((uri, cid, cts)) = effects.negate_active_takedown_labels {
-            if self.label_signer.is_some() {
+            if let Some(signer) = self.label_signer.as_ref() {
                 let target_vals = vec![
                     rsky_moderation_core::ozone_sm::TAKEDOWN_LABEL.to_owned(),
                     rsky_moderation_core::ozone_sm::SUSPEND_LABEL.to_owned(),
                 ];
-                let active = labels::active_label_vals_for_uri(&*tx, &uri, &target_vals).await?;
+                let active = labels::active_label_vals_for_uri(
+                    &*tx,
+                    &signer.src,
+                    &uri,
+                    &cid,
+                    &target_vals,
+                    &cts,
+                )
+                .await?;
                 for val in active {
                     label_ops.push(PublicLabelOp {
                         uri: uri.clone(),
@@ -1551,13 +1583,13 @@ impl OzonePgStore {
         }
 
         tx.commit().await?;
-        Ok(EventCommit {
+        Ok(Some(EventCommit {
             event: event_row,
             status,
             labels,
             repo_push_event_ids,
             blob_push_event_ids,
-        })
+        }))
     }
 }
 

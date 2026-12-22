@@ -1624,4 +1624,80 @@ mod pg_tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_concurrent_run_space_migrations_does_not_deadlock() -> TestResult {
+        let pool = test_pool()?;
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let p = pool.clone();
+            set.spawn(async move { run_space_migrations(&p).await });
+        }
+        while let Some(res) = set.join_next().await {
+            res??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_space_appealed_filter_matches_three_state_semantics() -> TestResult {
+        let pool = test_pool()?;
+        run_space_migrations(&pool).await?;
+        let mut client = pool.get().await?;
+        let tx = client.transaction().await?;
+        let tenant = format!("did:plc:appealed3st{}", std::process::id());
+        let scope = mint_read_scope(
+            Did::parse(tenant.as_str())?,
+            false,
+            SpaceReadFilter::AllForTenant,
+        );
+        let mut ids = Vec::new();
+        for (suffix, appealed) in [
+            ("never", None),
+            ("active", Some(true)),
+            ("resolved", Some(false)),
+        ] {
+            let key = format!("at:space/{tenant}/app.bsky.feed.post/{suffix}");
+            let id: i64 = tx
+                .query_one(
+                    "INSERT INTO rsky_mod.space_subject_status
+                        (tenant_did, space_did, space_type, space_uri, subject_key, subject_type,
+                         author_did, review_state, takendown, appealed, created_at, updated_at)
+                     VALUES ($1, $1, 'app.bsky.feed.post', $2, $2, 'space', $1,
+                             'tools.ozone.moderation.defs#reviewOpen', FALSE, $3,
+                             '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+                     RETURNING id",
+                    &[&tenant, &key, &appealed],
+                )
+                .await?
+                .get(0);
+            ids.push(id);
+        }
+        let only_true = query_space_statuses_with(
+            &*tx,
+            &scope,
+            &SpaceStatusQuery {
+                appealed: Some(true),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(only_true.iter().map(|r| r.id).collect::<Vec<_>>(), vec![ids[1]]);
+
+        let only_false = query_space_statuses_with(
+            &*tx,
+            &scope,
+            &SpaceStatusQuery {
+                appealed: Some(false),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(only_false.iter().map(|r| r.id).collect::<Vec<_>>(), vec![ids[0]]);
+        Ok(())
+    }
 }

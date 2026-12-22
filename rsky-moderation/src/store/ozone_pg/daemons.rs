@@ -22,6 +22,7 @@ FOR UPDATE SKIP LOCKED
 "#;
 
 pub const PUSH_MAX_ATTEMPTS: i32 = 10;
+pub const QUEUE_ROUTER_LOOKBACK_IDS: i32 = 1000;
 pub const STRIKE_EXPIRY_JOB: &str = "strike_expiry";
 pub const QUEUE_ROUTER_JOB: &str = "queue_router";
 pub const STATS_MATERIALIZED_VIEWS: [&str; 4] = [
@@ -30,7 +31,6 @@ pub const STATS_MATERIALIZED_VIEWS: [&str; 4] = [
     "account_record_events_stats",
     "account_record_status_stats",
 ];
-const MOD_EVENT_REPORT: &str = "tools.ozone.moderation.defs#modEventReport";
 const REASON_OTHER: &str = "com.atproto.moderation.defs#reasonOther";
 
 const SQL_CLAIM_PENDING_REPO_PUSH_EVENTS: &str = r#"
@@ -251,6 +251,36 @@ WHERE id = $1
         .await
         .map_err(pg_err)?;
     Ok(n > 0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExhaustedPushCounts {
+    pub repo: i64,
+    pub blob: i64,
+}
+
+impl ExhaustedPushCounts {
+    pub const fn total(self) -> i64 {
+        self.repo + self.blob
+    }
+}
+
+pub async fn count_exhausted_push_events<C: GenericClient>(
+    client: &C,
+) -> Result<ExhaustedPushCounts, ModError> {
+    let row = client
+        .query_one(
+            r#"SELECT
+    (SELECT count(*) FROM public.repo_push_event WHERE "confirmedAt" IS NULL AND attempts >= $1) AS repo_count,
+    (SELECT count(*) FROM public.blob_push_event WHERE "confirmedAt" IS NULL AND attempts >= $1) AS blob_count"#,
+            &[&PUSH_MAX_ATTEMPTS],
+        )
+        .await
+        .map_err(pg_err)?;
+    Ok(ExhaustedPushCounts {
+        repo: row.try_get("repo_count").map_err(pg_err)?,
+        blob: row.try_get("blob_count").map_err(pg_err)?,
+    })
 }
 
 pub async fn mark_blob_push_failed<C: GenericClient>(
@@ -554,11 +584,12 @@ pub async fn advance_queue_router_cursor<C: GenericClient>(
         .query_one(
             r#"WITH batch AS (
     SELECT id, "createdBy", "subjectDid", "subjectUri", meta
-    FROM public.moderation_event
-    WHERE action = $1
-      AND ($2::int IS NULL OR id > $2::int)
-      AND age(xmin) > age(((pg_snapshot_xmin(pg_current_snapshot())::text::bigint) & 4294967295)::text::xid)
-    ORDER BY id ASC
+    FROM public.moderation_event me
+    WHERE me.action = 'tools.ozone.moderation.defs#modEventReport'
+      AND ($1::int IS NULL OR me.id > GREATEST(0, $1::int - $2::int))
+      AND age(me.xmin) > age(((pg_snapshot_xmin(pg_current_snapshot())::text::bigint) & 4294967295)::text::xid)
+      AND NOT EXISTS (SELECT 1 FROM public.report r WHERE r."eventId" = me.id)
+    ORDER BY me.id ASC
     LIMIT $3
 ), ins AS (
     INSERT INTO public.report
@@ -576,14 +607,21 @@ pub async fn advance_queue_router_cursor<C: GenericClient>(
     RETURNING id
 )
 SELECT (SELECT max(id) FROM batch) AS max_id, (SELECT count(*) FROM ins) AS inserted"#,
-            &[&MOD_EVENT_REPORT, &after, &batch_size, &REASON_OTHER, &now_iso],
+            &[
+                &after,
+                &QUEUE_ROUTER_LOOKBACK_IDS,
+                &batch_size,
+                &REASON_OTHER,
+                &now_iso,
+            ],
         )
         .await
         .map_err(pg_err)?;
     let max_id: Option<i32> = row.try_get("max_id").map_err(pg_err)?;
     let inserted: i64 = row.try_get("inserted").map_err(pg_err)?;
     if let Some(max_id) = max_id {
-        set_job_cursor(client, QUEUE_ROUTER_JOB, &max_id.to_string()).await?;
+        let next_cursor = after.map_or(max_id, |prev| prev.max(max_id));
+        set_job_cursor(client, QUEUE_ROUTER_JOB, &next_cursor.to_string()).await?;
     }
     Ok(u64::try_from(inserted).unwrap_or(0))
 }

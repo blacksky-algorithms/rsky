@@ -68,7 +68,12 @@ pub const SQL_LATEST_LABEL_ID: &str = "SELECT COALESCE(MAX(id), 0)::bigint FROM 
 pub const SQL_ACTIVE_LABEL_VALS_FOR_URI: &str = r#"
 SELECT val
 FROM public.label
-WHERE uri = $1 AND val = ANY($2) AND neg = false
+WHERE src = $1
+  AND uri = $2
+  AND cid = $3
+  AND val = ANY($4)
+  AND neg = false
+  AND (exp IS NULL OR exp > $5)
 "#;
 
 pub const SQL_ACTIVE_LABELS_FOR_URIS: &str = r#"
@@ -278,11 +283,17 @@ pub async fn upsert_labels_in_tx(
 
 pub async fn active_label_vals_for_uri<C: GenericClient>(
     client: &C,
+    src: &str,
     uri: &str,
+    cid: &str,
     vals: &[String],
+    now_iso: &str,
 ) -> Result<Vec<String>, TxError> {
     client
-        .query(SQL_ACTIVE_LABEL_VALS_FOR_URI, &[&uri, &vals])
+        .query(
+            SQL_ACTIVE_LABEL_VALS_FOR_URI,
+            &[&src, &uri, &cid, &vals, &now_iso],
+        )
         .await?
         .iter()
         .map(|r| r.try_get(0).map_err(TxError::from))
@@ -672,6 +683,73 @@ ON CONFLICT (src, uri, cid, val) DO UPDATE SET sig = NULL, "signingKeyId" = NULL
             .await?;
         assert!(persisted_foreign.get::<_, Option<Vec<u8>>>(0).is_none());
         assert_eq!(persisted_foreign.get::<_, Option<i32>>(1), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires-postgres"]
+    async fn pg_active_label_vals_filters_src_cid_and_exp() -> TestResult {
+        let mut cfg = Config::new();
+        cfg.url = Some(crate::config::test_database_url()?);
+        let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls)?;
+        let store = OzonePgStore::new(pool);
+        let client = store.client().await?;
+
+        let pid = std::process::id();
+        let own_src = format!("did:plc:ownact{pid}");
+        let other_src = format!("did:plc:othact{pid}");
+        let uri = format!("at://did:plc:subjact{pid}/app.bsky.feed.post/1");
+        let cid_match = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        let cid_other = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        let now = "2026-12-22T12:00:00.000Z";
+        let past = "2026-12-21T12:00:00.000Z";
+        let future = "2026-12-23T12:00:00.000Z";
+
+        // 1. Expired own label (must be excluded)
+        client
+            .execute(
+                r#"INSERT INTO public.label (src, uri, cid, val, neg, cts, exp)
+VALUES ($1, $2, $3, '!suspend', false, $4, $5)
+ON CONFLICT (src, uri, cid, val) DO UPDATE SET neg = false, exp = EXCLUDED.exp"#,
+                &[&own_src, &uri, &cid_match, &past, &past],
+            )
+            .await?;
+        // 2. Foreign src active label (must be excluded)
+        client
+            .execute(
+                r#"INSERT INTO public.label (src, uri, cid, val, neg, cts, exp)
+VALUES ($1, $2, $3, '!takedown', false, $4, NULL)
+ON CONFLICT (src, uri, cid, val) DO UPDATE SET neg = false, exp = NULL"#,
+                &[&other_src, &uri, &cid_match, &now],
+            )
+            .await?;
+        // 3. Different cid active own label (must be excluded)
+        client
+            .execute(
+                r#"INSERT INTO public.label (src, uri, cid, val, neg, cts, exp)
+VALUES ($1, $2, $3, '!takedown', false, $4, NULL)
+ON CONFLICT (src, uri, cid, val) DO UPDATE SET neg = false, exp = NULL"#,
+                &[&own_src, &uri, &cid_other, &now],
+            )
+            .await?;
+
+        let vals = vec!["!takedown".to_owned(), "!suspend".to_owned()];
+        let none_found =
+            active_label_vals_for_uri(&**client, &own_src, &uri, cid_match, &vals, now).await?;
+        assert!(none_found.is_empty(), "expected no active labels, got {none_found:?}");
+
+        // 4. Matching own src + cid + unexpired label (must be included)
+        client
+            .execute(
+                r#"INSERT INTO public.label (src, uri, cid, val, neg, cts, exp)
+VALUES ($1, $2, $3, '!takedown', false, $4, $5)
+ON CONFLICT (src, uri, cid, val) DO UPDATE SET neg = false, exp = EXCLUDED.exp"#,
+                &[&own_src, &uri, &cid_match, &now, &future],
+            )
+            .await?;
+        let found =
+            active_label_vals_for_uri(&**client, &own_src, &uri, cid_match, &vals, now).await?;
+        assert_eq!(found, vec!["!takedown".to_owned()]);
         Ok(())
     }
 }

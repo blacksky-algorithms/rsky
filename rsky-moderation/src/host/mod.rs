@@ -291,6 +291,25 @@ impl OzoneHost {
         }
     }
 
+    #[cfg(feature = "postgres")]
+    pub(crate) async fn execute_system_emit_event_if<P>(
+        &self,
+        cmd: EmitEventCmd,
+        precondition: P,
+    ) -> Result<Option<serde_json::Value>, ModError>
+    where
+        P: FnMut(Option<&crate::store::ozone_pg::events::SubjectStatusRow>) -> bool,
+    {
+        let authorized = mint_authorized(
+            cmd,
+            GrantSpec {
+                actor_did: Some(self.tenant.labeler_did.clone()),
+                allowed_label_vals: None,
+            },
+        );
+        public_handlers::do_emit_event_if(self, authorized, precondition).await
+    }
+
     pub async fn query_statuses(
         &self,
         caller: &VerifiedCaller,

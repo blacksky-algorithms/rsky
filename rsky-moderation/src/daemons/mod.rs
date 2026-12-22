@@ -394,6 +394,27 @@ fn log_space_reversal_failure(status_id: i64, tenant_did: &str, action: &str, er
 #[cfg(feature = "postgres")]
 pub use runner::{spawn_daemons, DaemonRunner};
 
+fn log_push_exhausted(
+    push_kind: &'static str,
+    id: i32,
+    event_type: &str,
+    subject_did: &str,
+    attempts: i32,
+    max_attempts: i32,
+    err: &ModError,
+) {
+    tracing::error!(
+        push_kind,
+        id,
+        event_type,
+        subject_did,
+        attempts,
+        max_attempts,
+        error = %err,
+        "push event exhausted max_attempts; operator intervention required"
+    );
+}
+
 #[cfg(feature = "postgres")]
 mod runner {
     use super::{DaemonRun, PdsPushClient, PushReport};
@@ -628,6 +649,18 @@ mod runner {
                             .await?
                             {
                                 report.failed += 1;
+                                let next_attempts = evt.attempts.saturating_add(1);
+                                if next_attempts == sql::PUSH_MAX_ATTEMPTS {
+                                    super::log_push_exhausted(
+                                        "repo",
+                                        evt.id,
+                                        &evt.event_type,
+                                        &evt.subject_did,
+                                        next_attempts,
+                                        sql::PUSH_MAX_ATTEMPTS,
+                                        &e,
+                                    );
+                                }
                             }
                         }
                     }
@@ -704,6 +737,18 @@ mod runner {
                             .await?
                             {
                                 report.failed += 1;
+                                let next_attempts = evt.attempts.saturating_add(1);
+                                if next_attempts == sql::PUSH_MAX_ATTEMPTS {
+                                    super::log_push_exhausted(
+                                        "blob",
+                                        evt.id,
+                                        &evt.event_type,
+                                        &evt.subject_did,
+                                        next_attempts,
+                                        sql::PUSH_MAX_ATTEMPTS,
+                                        &e,
+                                    );
+                                }
                             }
                         }
                     }
@@ -724,6 +769,38 @@ mod runner {
             Ok((ModSubject::parse_record_uri(&uri, Some(cid))?, raw))
         }
 
+        async fn emit_reversal_if<P>(
+            &self,
+            subject: &sql::ExpiredSubject,
+            created_by: Option<&str>,
+            event: Value,
+            subject_blob_cids: Vec<String>,
+            precondition: P,
+        ) -> Result<bool, ModError>
+        where
+            P: FnMut(Option<&crate::store::ozone_pg::events::SubjectStatusRow>) -> bool,
+        {
+            let (subject, raw_subject) = Self::subject_for(subject)?;
+            let created_by = created_by
+                .and_then(|d| Did::parse(d.to_owned()).ok())
+                .unwrap_or_else(|| self.host.tenant().labeler_did.clone());
+            self.host
+                .execute_system_emit_event_if(
+                    EmitEventCmd {
+                        event,
+                        subject,
+                        raw_subject,
+                        created_by,
+                        subject_blob_cids,
+                        mod_tool: None,
+                        external_id: None,
+                    },
+                    precondition,
+                )
+                .await
+                .map(|v| v.is_some())
+        }
+
         async fn emit_reversal(
             &self,
             subject: &sql::ExpiredSubject,
@@ -731,22 +808,10 @@ mod runner {
             event: Value,
             subject_blob_cids: Vec<String>,
         ) -> Result<(), ModError> {
-            let (subject, raw_subject) = Self::subject_for(subject)?;
-            let created_by = created_by
-                .and_then(|d| Did::parse(d.to_owned()).ok())
-                .unwrap_or_else(|| self.host.tenant().labeler_did.clone());
-            self.host
-                .execute_system_emit_event(EmitEventCmd {
-                    event,
-                    subject,
-                    raw_subject,
-                    created_by,
-                    subject_blob_cids,
-                    mod_tool: None,
-                    external_id: None,
-                })
-                .await
-                .map(|_| ())
+            let _ = self
+                .emit_reversal_if(subject, created_by, event, subject_blob_cids, |_| true)
+                .await?;
+            Ok(())
         }
 
         async fn reverse_due_actions(&self) -> Result<usize, ModError> {
@@ -760,8 +825,9 @@ mod runner {
                 )
             };
             let mut reverted = 0;
-            let mut record = |r: Result<(), ModError>, what: &str, did: &str| match r {
-                Ok(()) => reverted += 1,
+            let mut record = |r: Result<bool, ModError>, what: &str, did: &str| match r {
+                Ok(true) => reverted += 1,
+                Ok(false) => {}
                 Err(e) => tracing::error!(%did, error = %e, "scheduled {what} reversal failed"),
             };
             for s in &suspensions {
@@ -774,8 +840,14 @@ mod runner {
                 } else {
                     s.blob_cids.clone()
                 };
+                let now_ref = now.as_str();
                 let r = self
-                    .emit_reversal(s, s.last_reviewed_by.as_deref(), event, blob_cids)
+                    .emit_reversal_if(s, s.last_reviewed_by.as_deref(), event, blob_cids, |cur| {
+                        cur.is_some_and(|st| {
+                            st.takendown
+                                && st.suspend_until.as_deref().is_some_and(|u| u <= now_ref)
+                        })
+                    })
                     .await;
                 record(r, "suspension", &s.did);
             }
@@ -784,8 +856,15 @@ mod runner {
                     "$type": "tools.ozone.moderation.defs#modEventUnmute",
                     "comment": REVERSAL_COMMENT,
                 });
+                let now_ref = now.as_str();
                 let r = self
-                    .emit_reversal(m, m.last_reviewed_by.as_deref(), event, Vec::new())
+                    .emit_reversal_if(
+                        m,
+                        m.last_reviewed_by.as_deref(),
+                        event,
+                        Vec::new(),
+                        |cur| cur.is_some_and(|st| st.mute_until.as_deref().is_some_and(|u| u <= now_ref)),
+                    )
                     .await;
                 record(r, "mute", &m.did);
             }
@@ -811,7 +890,7 @@ mod runner {
                     let client = self.ozone.client().await?;
                     sql::delete_expiring_tags(&**client, &g.ids)
                         .await
-                        .map(|_| ())
+                        .map(|_| true)
                 }
                 .await;
                 record(r, "tag", &g.did);
@@ -946,7 +1025,33 @@ LIMIT $3
         }
     }
 
-    fn spawn_periodic<F, Fut>(
+    pub(super) async fn wait_next_tick(
+        ticker: &mut tokio::time::Interval,
+        shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> bool {
+        loop {
+            if *shutdown.borrow() {
+                return false;
+            }
+            tokio::select! {
+                res = shutdown.changed() => {
+                    match res {
+                        Ok(()) => {
+                            if *shutdown.borrow() {
+                                return false;
+                            }
+                        }
+                        Err(_) => return false,
+                    }
+                }
+                _ = ticker.tick() => {
+                    return !*shutdown.borrow();
+                }
+            }
+        }
+    }
+
+    pub(super) fn spawn_periodic<F, Fut>(
         name: &'static str,
         interval_ms: u64,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -960,21 +1065,9 @@ LIMIT $3
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(period);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
-                            break;
-                        }
-                    }
-                    _ = ticker.tick() => {
-                        if *shutdown.borrow() {
-                            break;
-                        }
-                        if let Err(e) = tick_fn().await {
-                            tracing::warn!(daemon = name, error = %e, "daemon tick failed");
-                        }
-                    }
+            while wait_next_tick(&mut ticker, &mut shutdown).await {
+                if let Err(e) = tick_fn().await {
+                    tracing::warn!(daemon = name, error = %e, "daemon tick failed");
                 }
             }
         })
@@ -1049,6 +1142,78 @@ mod tests {
     #[cfg(feature = "postgres")]
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn spawn_periodic_exits_when_shutdown_sender_is_dropped() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = super::runner::spawn_periodic("test_drop", 60_000, rx, || async { Ok(()) });
+        tokio::task::yield_now().await;
+        drop(tx);
+        let joined = tokio::time::timeout(std::time::Duration::from_millis(500), handle).await;
+        assert!(
+            joined.is_ok(),
+            "spawn_periodic must exit cleanly when shutdown sender is dropped"
+        );
+    }
+
+    #[test]
+    fn push_exhausted_emits_structured_error_log() {
+        use tracing::field::{Field, Visit};
+        use tracing::{Event, Level, Metadata, Subscriber};
+
+        #[derive(Default)]
+        struct FieldCollector(Vec<(String, String)>);
+        impl Visit for FieldCollector {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.push((field.name().to_owned(), format!("{value:?}")));
+            }
+        }
+        #[derive(Default)]
+        struct CaptureSubscriber {
+            events: Mutex<Vec<(Level, Vec<(String, String)>)>>,
+        }
+        impl Subscriber for CaptureSubscriber {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut collector = FieldCollector::default();
+                event.record(&mut collector);
+                if let Ok(mut guard) = self.events.lock() {
+                    guard.push((*event.metadata().level(), collector.0));
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let sub = Arc::new(CaptureSubscriber::default());
+        let err = ModError::Internal("upstream 500".to_owned());
+        tracing::subscriber::with_default(Arc::clone(&sub), || {
+            log_push_exhausted(
+                "repo",
+                42,
+                "pds_takedown",
+                "did:plc:exhausted000000000000001",
+                10,
+                10,
+                &err,
+            );
+        });
+        let events = sub.events.lock().expect("lock");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, Level::ERROR);
+        let rendered = format!("{:?}", events[0].1);
+        assert!(rendered.contains("pds_takedown"));
+        assert!(rendered.contains("attempts"));
+        assert!(rendered.contains("max_attempts"));
+    }
 
     #[test]
     fn space_reversal_logs_redact_private_space_identifiers_and_raw_errors() {
@@ -2467,6 +2632,292 @@ RETURNING id"#,
                 exists,
                 "frozen report event {event_id} must be materialized"
             );
+            Ok(())
+        }
+
+        #[tokio::test]
+        #[ignore = "requires-postgres"]
+        async fn pg_queue_router_handles_out_of_order_xid_and_anti_livelock_with_index(
+        ) -> TestResult {
+            let _guard = QUEUE_ROUTER_TEST_LOCK.lock().await;
+            let pool = pool()?;
+            let mut conn_a = pool.get().await?;
+            let mut conn_b = pool.get().await?;
+            let mut conn_c = pool.get().await?;
+
+            let now = t0()?.to_rfc3339();
+            let base_id: i32 = conn_c
+                .query_one(
+                    "SELECT COALESCE(max(id), 0) FROM public.moderation_event",
+                    &[],
+                )
+                .await?
+                .get(0);
+            sql::set_job_cursor(&**conn_c, sql::QUEUE_ROUTER_JOB, &base_id.to_string()).await?;
+
+            // Force older xid in tx_a and younger xid in tx_b via pg_current_xact_id().
+            let tx_a = conn_a.transaction().await?;
+            let _xid_a: String = tx_a
+                .query_one("SELECT pg_current_xact_id()::text", &[])
+                .await?
+                .get(0);
+            let tx_b = conn_b.transaction().await?;
+            let _xid_b: String = tx_b
+                .query_one("SELECT pg_current_xact_id()::text", &[])
+                .await?
+                .get(0);
+
+            let did_b = uniq("qrooo_b");
+            let did_a = uniq("qrooo_a");
+            // Younger tx_b allocates the LOWER serial id first, and stays open.
+            let id_b: i32 = tx_b
+                .query_one(
+                    r#"INSERT INTO public.moderation_event (action, "subjectType", "subjectDid", "createdAt", "createdBy", meta)
+VALUES ('tools.ozone.moderation.defs#modEventReport', 'com.atproto.admin.defs#repoRef', $1, $2, 'did:plc:repb', '{"reportType":"com.atproto.moderation.defs#reasonSpam"}'::jsonb)
+RETURNING id"#,
+                    &[&did_b, &now],
+                )
+                .await?
+                .get(0);
+            // Older tx_a allocates the HIGHER serial id second, and commits FIRST.
+            let id_a: i32 = tx_a
+                .query_one(
+                    r#"INSERT INTO public.moderation_event (action, "subjectType", "subjectDid", "createdAt", "createdBy", meta)
+VALUES ('tools.ozone.moderation.defs#modEventReport', 'com.atproto.admin.defs#repoRef', $1, $2, 'did:plc:repa', '{"reportType":"com.atproto.moderation.defs#reasonSpam"}'::jsonb)
+RETURNING id"#,
+                    &[&did_a, &now],
+                )
+                .await?
+                .get(0);
+            assert!(id_b < id_a, "expected id_b ({id_b}) < id_a ({id_a})");
+            tx_a.commit().await?;
+
+            // Router sees committed older tx_a (id_a) and advances cursor to id_a while tx_b is still open.
+            let tx_r1 = conn_c.transaction().await?;
+            let _ = sql::advance_queue_router_cursor(&*tx_r1, &now, 100).await?;
+            tx_r1.commit().await?;
+            let cursor_after_r1: i32 = sql::get_job_cursor(&**conn_c, sql::QUEUE_ROUTER_JOB)
+                .await?
+                .ok_or("missing cursor")?
+                .parse()?;
+            assert!(
+                cursor_after_r1 >= id_a,
+                "cursor {cursor_after_r1} must advance to at least id_a ({id_a})"
+            );
+
+            // Now younger tx_b commits with id_b < cursor_after_r1.
+            tx_b.commit().await?;
+
+            let mut materialized = false;
+            for _ in 0..40 {
+                let tx_r2 = conn_c.transaction().await?;
+                let _ = sql::advance_queue_router_cursor(&*tx_r2, &now, 100).await?;
+                tx_r2.commit().await?;
+                let exists: bool = conn_c
+                    .query_one(
+                        r#"SELECT EXISTS(SELECT 1 FROM public.report WHERE "eventId" = $1)"#,
+                        &[&id_b],
+                    )
+                    .await?
+                    .get(0);
+                if exists {
+                    materialized = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(
+                materialized,
+                "out-of-order id_b ({id_b}) committed after cursor ({cursor_after_r1}) must be materialized"
+            );
+            let cursor_after_r2: i32 = sql::get_job_cursor(&**conn_c, sql::QUEUE_ROUTER_JOB)
+                .await?
+                .ok_or("missing cursor")?
+                .parse()?;
+            assert!(
+                cursor_after_r2 >= cursor_after_r1,
+                "cursor must advance monotonically ({cursor_after_r2} < {cursor_after_r1})"
+            );
+
+            // Anti-livelock: insert 120 reports (> QUEUE_ROUTER_BATCH=100) and verify all materialize
+            // across consecutive runs without getting stuck in the lookback window.
+            let mut bulk_ids = Vec::with_capacity(120);
+            for i in 0..120 {
+                let did = format!("did:plc:qrbulk{:06}{i:03}", std::process::id() % 100_000);
+                let id: i32 = conn_c
+                    .query_one(
+                        r#"INSERT INTO public.moderation_event (action, "subjectType", "subjectDid", "createdAt", "createdBy", meta)
+VALUES ('tools.ozone.moderation.defs#modEventReport', 'com.atproto.admin.defs#repoRef', $1, $2, 'did:plc:repbulk', '{"reportType":"com.atproto.moderation.defs#reasonSpam"}'::jsonb)
+RETURNING id"#,
+                        &[&did, &now],
+                    )
+                    .await?
+                    .get(0);
+                bulk_ids.push(id);
+            }
+            for _ in 0..40 {
+                let tx_b_run = conn_c.transaction().await?;
+                let _ = sql::advance_queue_router_cursor(&*tx_b_run, &now, 100).await?;
+                tx_b_run.commit().await?;
+                let count: i64 = conn_c
+                    .query_one(
+                        r#"SELECT count(*) FROM public.report WHERE "eventId" = ANY($1)"#,
+                        &[&bulk_ids],
+                    )
+                    .await?
+                    .get(0);
+                if count == 120 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let bulk_count: i64 = conn_c
+                .query_one(
+                    r#"SELECT count(*) FROM public.report WHERE "eventId" = ANY($1)"#,
+                    &[&bulk_ids],
+                )
+                .await?
+                .get(0);
+            assert_eq!(bulk_count, 120, "all 120 bulk reports must materialize without livelock");
+
+            // Verify EXPLAIN (ANALYZE, BUFFERS) runs cleanly on the lookback query.
+            let explain_rows = conn_c
+                .query(
+                    r#"EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, "createdBy", "subjectDid", "subjectUri", meta
+FROM public.moderation_event me
+WHERE me.action = 'tools.ozone.moderation.defs#modEventReport'
+  AND ($1::int IS NULL OR me.id > GREATEST(0, $1::int - $2::int))
+  AND age(me.xmin) > age(((pg_snapshot_xmin(pg_current_snapshot())::text::bigint) & 4294967295)::text::xid)
+  AND NOT EXISTS (SELECT 1 FROM public.report r WHERE r."eventId" = me.id)
+ORDER BY me.id ASC
+LIMIT 100"#,
+                    &[&cursor_after_r2, &sql::QUEUE_ROUTER_LOOKBACK_IDS],
+                )
+                .await?;
+            assert!(!explain_rows.is_empty());
+            Ok(())
+        }
+
+        #[tokio::test]
+        #[ignore = "requires-postgres"]
+        async fn pg_event_reverser_skips_public_suspension_escalated_to_permanent() -> TestResult {
+            let pool = pool()?;
+            let clock = Arc::new(FakeClock::new(t0()?));
+            let h = host(&pool, clock.clone()).await?;
+            let did = uniq("pubesc");
+            let subj = ModSubject::Account(Did::parse(did.clone())?);
+            let raw = json!({"$type": "com.atproto.admin.defs#repoRef", "did": did});
+
+            // Temporary 1h suspension.
+            h.emit_event(
+                &VerifiedCaller::LegacyBasicAdmin,
+                EmitEventCmd {
+                    event: json!({
+                        "$type": "tools.ozone.moderation.defs#modEventTakedown",
+                        "durationInHours": 1,
+                    }),
+                    subject: subj.clone(),
+                    raw_subject: raw.clone(),
+                    created_by: Did::parse(LABELER)?,
+                    subject_blob_cids: Vec::new(),
+                    mod_tool: None,
+                    external_id: None,
+                },
+            )
+            .await?;
+
+            // Advance past expiry, then simulate an escalation to permanent takedown
+            // (suspendUntil cleared to NULL) before the reversal transaction acquires the lock.
+            clock.advance(chrono::Duration::hours(2));
+            let now = clock.now_iso_ms();
+            let client = pool.get().await?;
+            client
+                .execute(
+                    r#"UPDATE public.moderation_subject_status SET "suspendUntil" = NULL WHERE did = $1 AND "recordPath" = ''"#,
+                    &[&did],
+                )
+                .await?;
+
+            // Reversal with the EventReverser precondition must skip and insert zero events.
+            let res = h
+                .execute_system_emit_event_if(
+                    EmitEventCmd {
+                        event: json!({
+                            "$type": "tools.ozone.moderation.defs#modEventReverseTakedown",
+                            "comment": "automated reversal",
+                        }),
+                        subject: subj,
+                        raw_subject: raw,
+                        created_by: Did::parse(LABELER)?,
+                        subject_blob_cids: Vec::new(),
+                        mod_tool: None,
+                        external_id: None,
+                    },
+                    |cur| {
+                        cur.is_some_and(|st| {
+                            st.takendown
+                                && st
+                                    .suspend_until
+                                    .as_deref()
+                                    .is_some_and(|u| u <= now.as_str())
+                        })
+                    },
+                )
+                .await?;
+            assert!(res.is_none(), "escalated permanent takedown must not be reversed");
+
+            let still_td: bool = client
+                .query_one(
+                    r#"SELECT takendown FROM public.moderation_subject_status WHERE did = $1 AND "recordPath" = ''"#,
+                    &[&did],
+                )
+                .await?
+                .get(0);
+            assert!(still_td);
+
+            let rev_events: i64 = client
+                .query_one(
+                    r#"SELECT count(*) FROM public.moderation_event WHERE "subjectDid" = $1 AND action = 'tools.ozone.moderation.defs#modEventReverseTakedown'"#,
+                    &[&did],
+                )
+                .await?
+                .get(0);
+            assert_eq!(rev_events, 0, "no reversal event row may be inserted on skipped precondition");
+            Ok(())
+        }
+
+        #[tokio::test]
+        #[ignore = "requires-postgres"]
+        async fn pg_push_exhausted_count_increments_at_max_attempts() -> TestResult {
+            let _guard = PUSHER_TEST_LOCK.lock().await;
+            let pool = pool()?;
+            let clock = Arc::new(FakeClock::new(t0()?));
+            let client = pool.get().await?;
+            let before = sql::count_exhausted_push_events(&**client).await?;
+
+            let did = uniq("exhaust");
+            let id: i32 = client
+                .query_one(
+                    r#"INSERT INTO public.repo_push_event ("eventType", "subjectDid", "takedownRef", attempts)
+VALUES ('pds_takedown', $1, 'BSKY-TAKEDOWN-EXH', $2) RETURNING id"#,
+                    &[&did, &(sql::PUSH_MAX_ATTEMPTS - 1)],
+                )
+                .await?
+                .get(0);
+            let marked = sql::mark_repo_push_failed(
+                &**client,
+                id,
+                Some("BSKY-TAKEDOWN-EXH"),
+                sql::PUSH_MAX_ATTEMPTS - 1,
+                clock.now(),
+            )
+            .await?;
+            assert!(marked);
+
+            let after = sql::count_exhausted_push_events(&**client).await?;
+            assert_eq!(after.repo, before.repo + 1);
+            assert_eq!(after.total(), before.total() + 1);
             Ok(())
         }
     }
