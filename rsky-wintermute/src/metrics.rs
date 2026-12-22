@@ -5,6 +5,55 @@ use prometheus::{
 use std::sync::{LazyLock, Mutex};
 
 // =============================================================================
+// SPACE STREAM METRICS
+// =============================================================================
+
+pub static SPACE_STREAM_MESSAGES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "space_stream_messages_total",
+        "Messages of space streams that were applied",
+        &["kind"]
+    )
+    .unwrap()
+});
+
+pub static SPACE_STREAM_ERRORS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "space_stream_errors_total",
+        "Messages of space streams that were not stored, and connections that failed",
+        &["type"]
+    )
+    .unwrap()
+});
+
+pub static SPACE_STREAM_NOTIFICATIONS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "space_stream_notifications_total",
+        "Notifications written of the records of space streams",
+        &["kind"]
+    )
+    .unwrap()
+});
+
+pub static SPACE_STREAM_CURSOR: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register_int_gauge_vec!(
+        "space_stream_cursor",
+        "Number of the last message stored of a space stream",
+        &["source"]
+    )
+    .unwrap()
+});
+
+pub static SPACE_STREAM_LAST_STORED_SECONDS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register_int_gauge_vec!(
+        "space_stream_last_stored_seconds",
+        "Unix time at which a message of a space stream was last stored",
+        &["source"]
+    )
+    .unwrap()
+});
+
+// =============================================================================
 // INGESTER METRICS
 // =============================================================================
 
@@ -403,6 +452,15 @@ pub static INDEXER_ADMISSION_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     register_int_counter_vec!(
         "indexer_admission_total",
         "Write gate outcomes by kind: apply, deferred, below_boundary, stale_generation",
+        &["outcome"]
+    )
+    .unwrap()
+});
+
+pub static AUDIENCE_REFRESH_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "audience_refresh_total",
+        "Repositories compared for limited audiences by outcome: ok, incomplete, rolled_back, failed",
         &["outcome"]
     )
     .unwrap()

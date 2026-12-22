@@ -87,6 +87,9 @@ pub enum DaemonError {
     #[error("repo deactivated")]
     RepoDeactivated,
 
+    #[error("no repo at the PDS its account moved to")]
+    RepoMissing,
+
     #[error("repo suspended")]
     RepoSuspended,
 
@@ -159,9 +162,10 @@ impl DaemonError {
             Self::Protocol(SpaceError::InvalidSpaceUri(_) | SpaceError::InvalidRecordUri(_)) => {
                 ErrorDisposition::PermanentPark
             }
-            Self::RepoTakendown | Self::RepoDeactivated | Self::RepoSuspended => {
-                ErrorDisposition::WriterUnavailable
-            }
+            Self::RepoTakendown
+            | Self::RepoDeactivated
+            | Self::RepoSuspended
+            | Self::RepoMissing => ErrorDisposition::WriterUnavailable,
             Self::RepoNotFound => ErrorDisposition::WriterEmpty,
             Self::SpaceNotFound(_)
             | Self::AppNotAuthorized(_)
@@ -329,6 +333,7 @@ mod tests {
             DaemonError::RepoTakendown,
             DaemonError::RepoDeactivated,
             DaemonError::RepoSuspended,
+            DaemonError::RepoMissing,
         ] {
             assert_eq!(err.disposition(), ErrorDisposition::WriterUnavailable);
         }

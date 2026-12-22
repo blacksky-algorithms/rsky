@@ -1,9 +1,15 @@
 #[cfg(test)]
 mod ingester_tests {
+    use crate::indexer::labels::{Limits, Stream};
+    use crate::ingester::Message;
+    use crate::ingester::labels::{
+        connect_and_stream, follow, label_service, label_stream_url, store_stream, subscribe_labels,
+    };
     use crate::ingester::{IngesterManager, ParseResult};
     use crate::storage::Storage;
     use crate::types::{CommitData, FirehoseEvent};
     use std::sync::Arc;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     fn setup_test_storage() -> (Storage, TempDir) {
@@ -577,6 +583,283 @@ mod ingester_tests {
         assert_eq!(label.uri, "did:plc:user123");
         assert_eq!(label.val, "!takedown");
         assert!(label.neg, "neg should be true for negation labels");
+    }
+
+    /// A pool with its own `label` and `sub_state` tables, where the label `broken` cannot be stored.
+    async fn label_pool(schema: &str) -> deadpool_postgres::Pool {
+        let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:postgres@localhost:5432/bsky_test".to_owned()
+        });
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let url = format!("{url}{separator}options=-csearch_path%3D{schema}");
+        let pool = crate::config::create_pg_pool(&url, crate::config::pg_pool_config(2)).unwrap();
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(&format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}; \
+                 CREATE TABLE label (src varchar, uri varchar, cid varchar, val varchar, \
+                   neg boolean, cts varchar, exp varchar, PRIMARY KEY (src, uri, cid, val), \
+                   CONSTRAINT storable CHECK (val <> 'broken')); \
+                 CREATE TABLE sub_state (service text PRIMARY KEY, cursor bigint NOT NULL);"
+            ))
+            .await
+            .unwrap();
+        pool
+    }
+
+    async fn stream_labels(
+        pool: &deadpool_postgres::Pool,
+        messages: Vec<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+    ) -> Result<(), crate::types::WintermuteError> {
+        let mut messages = futures::stream::iter(messages);
+        let mut stream = claimed(pool, "labels:labeler").await;
+        let limits = Limits::default();
+        store_stream("labeler", &mut stream, &mut messages, &limits).await
+    }
+
+    /// Claims the stream `service` once the subscriber that held it is gone.
+    async fn claimed(pool: &deadpool_postgres::Pool, service: &str) -> Stream {
+        let claim = async {
+            loop {
+                let claim = Stream::claim(pool, service, &Limits::default()).await;
+                if let Some(stream) = claim.unwrap() {
+                    return stream;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), claim)
+            .await
+            .expect("the stream is still taken")
+    }
+
+    #[test]
+    fn one_service_has_one_name_however_it_is_written() {
+        for (name, spellings) in [
+            (
+                "labels:mod.example.com",
+                &[
+                    "mod.example.com",
+                    "MOD.Example.com/",
+                    "https://mod.example.com",
+                    "https://mod.example.com/",
+                    "http://mod.example.com",
+                    "wss://mod.example.com:443/",
+                    "mod.example.com.",
+                    "https://mod.example.com./",
+                ][..],
+            ),
+            (
+                "labels:mod.example.com:8443",
+                &[
+                    "mod.example.com:8443",
+                    "https://mod.example.com:8443/",
+                    "mod.example.com.:8443",
+                ],
+            ),
+            (
+                "labels:ws://127.0.0.1:1",
+                &["ws://127.0.0.1:1", "http://127.0.0.1:1/"],
+            ),
+            (
+                "labels:127.0.0.1:1",
+                &["127.0.0.1:1", "https://127.0.0.1:1"],
+            ),
+        ] {
+            for host in spellings {
+                let url = label_stream_url(host).unwrap();
+                assert_eq!(label_service(&url), name, "{host}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(shutdown_flag)]
+    async fn a_silent_label_stream_is_given_up() {
+        let pool = label_pool("label_silent_test").await;
+        let limits = Limits {
+            silence: Duration::from_secs(1),
+            ..Limits::default()
+        };
+        let ended = async |pongs: u32| {
+            let pongs = futures::stream::unfold(0, move |sent| async move {
+                if sent == pongs {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let pong = Ok::<_, tokio_tungstenite::tungstenite::Error>(Message::Pong(vec![]));
+                Some((pong, sent + 1))
+            });
+            let mut stream = claimed(&pool, "labels:silent").await;
+            let started = std::time::Instant::now();
+            let mut pongs = Box::pin(pongs);
+            let streamed = store_stream("silent", &mut stream, &mut pongs, &limits);
+            let streamed = tokio::time::timeout(Duration::from_secs(10), streamed).await;
+            let error = streamed.expect("silence has no limit").unwrap_err();
+            assert!(error.to_string().contains("nothing heard"), "{error}");
+            started.elapsed()
+        };
+        assert!(ended(0).await >= Duration::from_secs(1));
+        assert!(ended(6).await >= Duration::from_millis(2500));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(shutdown_flag)]
+    async fn a_quiet_label_stream_uses_its_session() {
+        let pool = label_pool("label_quiet_test").await;
+        let limits = Limits {
+            idle: Duration::ZERO,
+            ..Limits::default()
+        };
+        let mut stream = claimed(&pool, "labels:quiet").await;
+        let mut nothing = futures::stream::iter(Vec::<
+            Result<Message, tokio_tungstenite::tungstenite::Error>,
+        >::new());
+        store_stream("quiet", &mut stream, &mut nothing, &limits)
+            .await
+            .unwrap();
+        let query: String = pool
+            .get()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT query FROM pg_locks JOIN pg_stat_activity USING (pid) \
+                 WHERE locktype = 'advisory' AND classid = 3 \
+                   AND objid::bigint = (hashtext('labels:quiet')::bigint & 4294967295)",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(query, "SELECT 1");
+    }
+
+    /// The session's own limit is long here, as for a subscriber the database no longer answers.
+    #[tokio::test]
+    #[serial_test::serial(shutdown_flag)]
+    async fn a_label_write_without_an_answer_is_given_up() {
+        let pool = label_pool("label_stuck_test").await;
+        let mut blocker = pool.get().await.unwrap();
+        let txn = blocker.transaction().await.unwrap();
+        txn.batch_execute("LOCK TABLE sub_state IN EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let limits = Limits {
+            statement: Duration::from_millis(50),
+            ..Limits::default()
+        };
+        let mut stream = claimed(&pool, "labels:stuck").await;
+        let message = Message::Binary(create_label_message(1, vec![]));
+        let mut messages =
+            futures::stream::iter([Ok::<_, tokio_tungstenite::tungstenite::Error>(message)]);
+        let streamed = store_stream("stuck", &mut stream, &mut messages, &limits);
+        let streamed = tokio::time::timeout(Duration::from_secs(10), streamed).await;
+        let error = streamed.expect("the write has no limit").unwrap_err();
+        assert!(error.to_string().contains("storing labels"), "{error}");
+        txn.commit().await.unwrap();
+        drop(stream);
+        assert_eq!(claimed(&pool, "labels:stuck").await.received(), 0);
+    }
+
+    #[test]
+    fn only_a_loopback_address_streams_labels_unencrypted() {
+        let path = "/xrpc/com.atproto.label.subscribeLabels";
+        for (host, expected) in [
+            ("labeler.example", "wss://labeler.example"),
+            ("ws://labeler.example", "wss://labeler.example"),
+            ("http://labeler.example:8080/", "wss://labeler.example:8080"),
+            ("https://labeler.example", "wss://labeler.example"),
+            ("http://10.0.0.1", "wss://10.0.0.1"),
+            ("http://127.0.0.1.example", "wss://127.0.0.1.example"),
+            ("http://[2001:db8::1]", "wss://[2001:db8::1]"),
+            ("ws://localhost:1", "wss://localhost:1"),
+            ("127.0.0.1:1", "wss://127.0.0.1:1"),
+            ("ws://127.0.0.1:1", "ws://127.0.0.1:1"),
+            ("http://[::1]:1", "ws://[::1]:1"),
+        ] {
+            let url = label_stream_url(host).unwrap();
+            assert_eq!(url.as_str(), format!("{expected}{path}"), "{host}");
+        }
+        label_stream_url("ws://").unwrap_err();
+    }
+
+    /// The labels that apply, and the saved cursor.
+    async fn stored_labels(pool: &deadpool_postgres::Pool) -> (Vec<String>, Option<i64>) {
+        let client = pool.get().await.unwrap();
+        let labels = client
+            .query(
+                "SELECT val FROM label WHERE NOT neg ORDER BY val COLLATE \"C\"",
+                &[],
+            )
+            .await
+            .unwrap();
+        let cursor = client
+            .query_opt(
+                "SELECT cursor FROM sub_state WHERE service = 'labels:labeler'",
+                &[],
+            )
+            .await
+            .unwrap();
+        (
+            labels.into_iter().map(|row| row.get(0)).collect(),
+            cursor.map(|row| row.get(0)),
+        )
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(shutdown_flag)]
+    async fn a_label_that_cannot_be_stored_stops_the_stream_at_its_cursor() {
+        let label = |seq, val, neg| {
+            let cts = "2025-01-20T10:30:00Z";
+            Ok(Message::Binary(create_label_message_with_neg(
+                seq,
+                vec![("did:plc:labeler", "did:plc:subject", val, cts, neg)],
+            )))
+        };
+        let pool = label_pool("label_stream_test").await;
+
+        stream_labels(&pool, vec![label(1, "a", false), Ok(Message::Ping(vec![]))])
+            .await
+            .unwrap();
+        assert_eq!(stored_labels(&pool).await, (vec!["a".to_owned()], Some(1)));
+
+        let rest = || {
+            vec![
+                label(2, "broken", false),
+                label(3, "!takedown", false),
+                Ok(Message::Binary(b"unreadable".to_vec())),
+                label(4, "a", true),
+            ]
+        };
+        stream_labels(&pool, rest()).await.unwrap_err();
+        assert_eq!(stored_labels(&pool).await, (vec!["a".to_owned()], Some(1)));
+
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute("ALTER TABLE label DROP CONSTRAINT storable")
+            .await
+            .unwrap();
+        stream_labels(&pool, rest()).await.unwrap();
+        let kept = vec!["!takedown".to_owned(), "broken".to_owned()];
+        assert_eq!(stored_labels(&pool).await, (kept.clone(), Some(4)));
+
+        // What arrived before the connection broke is kept.
+        let broken = tokio_tungstenite::tungstenite::Error::ConnectionClosed;
+        stream_labels(&pool, vec![label(5, "broken", true), Err(broken)])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            stored_labels(&pool).await,
+            (vec!["!takedown".to_owned()], Some(5))
+        );
+
+        crate::SHUTDOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+        let stopped = stream_labels(&pool, vec![label(6, "late", false)]).await;
+        crate::SHUTDOWN.store(false, std::sync::atomic::Ordering::Relaxed);
+        stopped.unwrap();
+        assert_eq!(stored_labels(&pool).await.1, Some(5));
     }
 
     #[test]
@@ -1522,6 +1805,7 @@ mod ingester_tests {
     }
 
     mod batched_intake {
+        use super::Limits;
         use super::{create_commit_message, setup_test_storage};
         use crate::ingester::{ConnectionResult, IngesterManager, get_cursor_from_postgres};
         use crate::reconcile::{Provenance, Source};
@@ -1961,6 +2245,310 @@ mod ingester_tests {
             assert_eq!(seqs, expected);
             assert_eq!(saved_cursor(&pool, &hostname).await, Some(600));
             forget_cursor(&pool, &hostname).await;
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(shutdown_flag)]
+        async fn a_label_stream_is_opened_at_its_cursor_and_stored_as_it_comes() {
+            let pool = test_pool().await;
+            let (storage, _dir) = setup_test_storage();
+            let (stored, mut more) = tokio::sync::mpsc::channel::<()>(1);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let service = format!("labels:ws://127.0.0.1:{port}");
+            // Written another way, under which its cursor was saved until now.
+            let host = format!("http://127.0.0.1:{port}/");
+            let former = format!("labels:{host}");
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut asked = String::new();
+                let mut ws = tokio_tungstenite::accept_hdr_async(
+                    tcp,
+                    |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     response| {
+                        asked = request.uri().to_string();
+                        Ok(response)
+                    },
+                )
+                .await
+                .unwrap();
+                for seq in [8, 9] {
+                    let message = super::create_label_message(seq, vec![]);
+                    ws.send(Message::Binary(message)).await.unwrap();
+                    more.recv().await.unwrap();
+                }
+                ws.close(None).await.unwrap();
+                while ws.next().await.is_some() {}
+                asked
+            });
+            crate::ingester::set_cursor_in_postgres(&pool, &former, 7)
+                .await
+                .unwrap();
+
+            let cursor = || async { get_cursor_from_postgres(&pool, &service).await.unwrap() };
+            let follow = async {
+                for seq in [8, 9] {
+                    eventually(|| async { cursor().await == Some(seq) }).await;
+                    stored.send(()).await.unwrap();
+                }
+            };
+            let limits = Limits::default();
+            let (streamed, ()) = tokio::join!(
+                super::connect_and_stream(&storage, &host, &pool, &limits),
+                follow
+            );
+            streamed.unwrap();
+            let asked = server.await.unwrap();
+            assert_eq!(asked, "/xrpc/com.atproto.label.subscribeLabels?cursor=7");
+            let kept = get_cursor_from_postgres(&pool, &former).await.unwrap();
+            assert_eq!(kept, None);
+            pool.get()
+                .await
+                .unwrap()
+                .execute("DELETE FROM sub_state WHERE service = $1", &[&service])
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(shutdown_flag)]
+        async fn a_second_label_subscriber_connects_only_when_it_takes_over() {
+            let pool = test_pool().await;
+            let (storage, _dir) = setup_test_storage();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let service = format!("labels:ws://127.0.0.1:{port}");
+            // The second writes the labeler's hostname another way.
+            let host = format!("http://127.0.0.1:{port}/");
+            let limits = Limits {
+                claim_again: Duration::from_millis(10),
+                ..Limits::default()
+            };
+            crate::ingester::set_cursor_in_postgres(&pool, &service, 7)
+                .await
+                .unwrap();
+            let mut first = super::claimed(&pool, &service).await;
+
+            let second = super::connect_and_stream(&storage, &host, &pool, &limits);
+            let first = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let event = crate::types::LabelEvent {
+                    seq: 9,
+                    labels: vec![],
+                };
+                first.store(&[event]).await.unwrap();
+                drop(first);
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut asked = String::new();
+                let mut ws = tokio_tungstenite::accept_hdr_async(
+                    tcp,
+                    |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     response| {
+                        asked = request.uri().to_string();
+                        Ok(response)
+                    },
+                )
+                .await
+                .unwrap();
+                ws.close(None).await.unwrap();
+                while ws.next().await.is_some() {}
+                asked
+            };
+            let (streamed, asked) = tokio::join!(second, first);
+            streamed.unwrap();
+            assert_eq!(asked, "/xrpc/com.atproto.label.subscribeLabels?cursor=9");
+
+            // One that is still waiting at shutdown never connects.
+            let first = super::claimed(&pool, &service).await;
+            drop(listener);
+            let second = super::connect_and_stream(&storage, &host, &pool, &limits);
+            let shutdown = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                crate::SHUTDOWN.store(true, Ordering::Relaxed);
+            };
+            let (streamed, ()) = tokio::join!(second, shutdown);
+            crate::SHUTDOWN.store(false, Ordering::Relaxed);
+            streamed.unwrap();
+            drop(first);
+            pool.get()
+                .await
+                .unwrap()
+                .execute("DELETE FROM sub_state WHERE service = $1", &[&service])
+                .await
+                .unwrap();
+        }
+
+        /// A labeler that accepts the connection and then does nothing, before or after the handshake.
+        #[tokio::test]
+        #[serial_test::serial(shutdown_flag)]
+        async fn a_label_service_that_stalls_is_given_up() {
+            let pool = test_pool().await;
+            let (storage, _dir) = setup_test_storage();
+            for (greets, expected) in [(false, "connecting"), (true, "nothing heard")] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let host = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
+                let server = tokio::spawn(async move {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    if greets {
+                        let _ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                        std::future::pending::<()>().await;
+                    }
+                    std::future::pending::<()>().await;
+                });
+                let limits = Limits {
+                    connect: Duration::from_millis(if greets { 10_000 } else { 100 }),
+                    silence: Duration::from_millis(300),
+                    ..Limits::default()
+                };
+                let streamed = super::connect_and_stream(&storage, &host, &pool, &limits);
+                let streamed = tokio::time::timeout(Duration::from_secs(20), streamed).await;
+                let error = streamed.expect("a stall has no limit").unwrap_err();
+                assert!(error.to_string().contains(expected), "{error}");
+                server.abort();
+                drop(super::claimed(&pool, &format!("labels:{host}")).await);
+            }
+        }
+
+        /// The labeler is pinged, and one that answers stays subscribed however few events it sends.
+        #[tokio::test]
+        #[serial_test::serial(shutdown_flag)]
+        async fn a_label_service_that_answers_pings_is_kept() {
+            let pool = test_pool().await;
+            let (storage, _dir) = setup_test_storage();
+            let (host, server) = serve(|mut ws| async move {
+                let mut pings = 0;
+                while pings < 6 {
+                    let message = ws.next().await.unwrap().unwrap();
+                    pings += u32::from(message.is_ping());
+                }
+                ws.flush().await.unwrap();
+                ws.close(None).await.unwrap();
+                while ws.next().await.is_some() {}
+            })
+            .await;
+            let limits = Limits {
+                silence: Duration::from_millis(1200),
+                ..Limits::default()
+            };
+            super::connect_and_stream(&storage, &host, &pool, &limits)
+                .await
+                .unwrap();
+            server.await.unwrap();
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(shutdown_flag)]
+        async fn a_label_session_that_ends_is_followed_by_another() {
+            let pool = test_pool().await;
+            let (storage, _dir) = setup_test_storage();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let service = format!("labels:{host}");
+            let limits = Limits {
+                claim_again: Duration::from_millis(5),
+                reconnect: Duration::from_millis(300),
+                ..Limits::default()
+            };
+            let cursor = || async { get_cursor_from_postgres(&pool, &service).await.unwrap() };
+            let accept = async || {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut asked = String::new();
+                let ws = tokio_tungstenite::accept_hdr_async(
+                    tcp,
+                    |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     response| {
+                        asked = request.uri().query().unwrap().to_owned();
+                        Ok(response)
+                    },
+                )
+                .await
+                .unwrap();
+                (ws, asked)
+            };
+            let label = |seq| Message::Binary(super::create_label_message(seq, vec![]));
+            let serve = async {
+                let (mut ws, asked) = accept().await;
+                assert_eq!(asked, "cursor=0");
+                ws.send(label(8)).await.unwrap();
+                eventually(|| async { cursor().await == Some(8) }).await;
+                pool.get()
+                    .await
+                    .unwrap()
+                    .execute(
+                        "SELECT pg_terminate_backend(pid) FROM pg_locks \
+                         WHERE locktype = 'advisory' AND classid = 3 \
+                           AND objid::bigint = (hashtext($1)::bigint & 4294967295)",
+                        &[&service],
+                    )
+                    .await
+                    .unwrap();
+                let ended = std::time::Instant::now();
+                ws.send(label(9)).await.unwrap();
+                let (mut ws, asked) = accept().await;
+                assert_eq!(asked, "cursor=8");
+                assert!(ended.elapsed() >= limits.reconnect);
+                ws.send(label(9)).await.unwrap();
+                eventually(|| async { cursor().await == Some(9) }).await;
+                crate::SHUTDOWN.store(true, Ordering::Relaxed);
+            };
+            tokio::join!(super::follow(&storage, &host, &pool, &limits), serve);
+            crate::SHUTDOWN.store(false, Ordering::Relaxed);
+            pool.get()
+                .await
+                .unwrap()
+                .execute("DELETE FROM sub_state WHERE service = $1", &[&service])
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(shutdown_flag)]
+        async fn a_label_stream_that_closes_is_opened_again() {
+            let pool = test_pool().await;
+            let (storage, _dir) = setup_test_storage();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let limits = Limits {
+                claim_again: Duration::from_millis(5),
+                reconnect: Duration::from_millis(300),
+                ..Limits::default()
+            };
+            let close = async || {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                ws.close(None).await.unwrap();
+                while ws.next().await.is_some() {}
+            };
+            let serve = async {
+                let closed = std::time::Instant::now();
+                close().await;
+                let (tcp, _) = listener.accept().await.unwrap();
+                assert!(closed.elapsed() >= limits.reconnect);
+                crate::SHUTDOWN.store(true, Ordering::Relaxed);
+                drop(tcp);
+            };
+            tokio::join!(super::follow(&storage, &host, &pool, &limits), serve);
+            crate::SHUTDOWN.store(false, Ordering::Relaxed);
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(shutdown_flag)]
+        async fn a_label_subscriber_stops_at_shutdown() {
+            let (storage, _dir) = setup_test_storage();
+            test_pool().await;
+            let (host, server) = serve(|mut ws| async move {
+                crate::SHUTDOWN.store(true, Ordering::Relaxed);
+                ws.close(None).await.unwrap();
+                while ws.next().await.is_some() {}
+            })
+            .await;
+            let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+                "postgresql://postgres:postgres@localhost:5432/bsky_test".to_owned()
+            });
+            let subscribed = super::subscribe_labels(Arc::new(storage), host, url).await;
+            crate::SHUTDOWN.store(false, Ordering::Relaxed);
+            subscribed.unwrap();
+            server.await.unwrap();
         }
 
         #[tokio::test]

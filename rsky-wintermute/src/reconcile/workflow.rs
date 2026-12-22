@@ -7,7 +7,8 @@
 
 use super::frontier::{Frontier, FrontierClient};
 use super::{GateMode, progress_of};
-use crate::indexer::IndexerManager;
+use crate::indexer::tables::uri_collection;
+use crate::indexer::{IndexerManager, bulk, graph};
 use crate::types::{IndexJob, WintermuteError, WriteAction, path_uri};
 use deadpool_postgres::{Client, Pool};
 use lexicon_cid::Cid;
@@ -16,6 +17,7 @@ use rsky_repo::storage::memory_blockstore::MemoryBlockstore;
 use rsky_repo::storage::readable_blockstore::ReadableBlockstore;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -93,98 +95,172 @@ pub struct CarContents {
     pub records: HashMap<String, (String, serde_json::Value)>,
 }
 
-/// Reads and verifies an export: the root loads as a repository signed for
-/// `did`, and every record is listed from the merkle search tree.
-pub async fn car_contents(car_bytes: &[u8], did: &str) -> Result<CarContents, WintermuteError> {
-    use rsky_repo::parse::get_and_parse_record;
+/// A verified repository export, whose records are decoded on demand.
+pub struct Export {
+    pub root: Cid,
+    pub rev: String,
+    pub entries: Vec<rsky_repo::mst::Leaf>,
+    blocks: rsky_repo::block_map::BlockMap,
+}
 
-    let mut reader = iroh_car::CarReader::new(Cursor::new(car_bytes.to_vec()))
-        .await
-        .map_err(|e| WintermuteError::Repo(format!("car read failed: {e}")))?;
-    let root = *reader
-        .header()
-        .roots()
-        .first()
-        .ok_or_else(|| WintermuteError::Repo("no root cid".into()))?;
-    let mut blocks = rsky_repo::block_map::BlockMap::new();
-    while let Some((cid, data)) = reader
-        .next_block()
-        .await
-        .map_err(|e| WintermuteError::Repo(format!("read block failed: {e}")))?
-    {
-        blocks.set(cid, data);
-    }
-    let blockstore = MemoryBlockstore::new(Some(blocks))
-        .await
-        .map_err(|e| WintermuteError::Repo(format!("blockstore failed: {e}")))?;
-    let storage = Arc::new(tokio::sync::RwLock::new(blockstore));
-    let mut repo = ReadableRepo::load(storage.clone(), root)
-        .await
-        .map_err(|e| WintermuteError::Repo(format!("repo load failed: {e}")))?;
-    if repo.did() != did {
-        return Err(WintermuteError::Repo(format!(
-            "did mismatch: expected {did}, got {}",
-            repo.did()
-        )));
-    }
-    let leaves = repo
-        .data
-        .list(None, None, None)
-        .await
-        .map_err(|e| WintermuteError::Repo(format!("list failed: {e}")))?;
-    let blocks = {
-        let guard = storage.read().await;
-        guard
-            .get_blocks(leaves.iter().map(|entry| entry.value).collect())
+impl Export {
+    /// Reads and verifies an export: the root loads as a repo signed for `did`, and every record is listed from the MST.
+    pub async fn open(car_bytes: &[u8], did: &str) -> Result<Self, WintermuteError> {
+        let mut reader = iroh_car::CarReader::new(Cursor::new(car_bytes))
             .await
-            .map_err(|e| WintermuteError::Repo(format!("get blocks failed: {e}")))?
-    };
-    let mut records = HashMap::with_capacity(leaves.len());
-    for entry in &leaves {
-        let parsed = get_and_parse_record(&blocks.blocks, entry.value)
-            .map_err(|e| WintermuteError::Repo(format!("record {} unreadable: {e}", entry.key)))?;
+            .map_err(|e| WintermuteError::Repo(format!("car read failed: {e}")))?;
+        let root = *reader
+            .header()
+            .roots()
+            .first()
+            .ok_or_else(|| WintermuteError::Repo("no root cid".into()))?;
+        let mut blocks = rsky_repo::block_map::BlockMap::new();
+        while let Some((cid, data)) = reader
+            .next_block()
+            .await
+            .map_err(|e| WintermuteError::Repo(format!("read block failed: {e}")))?
+        {
+            blocks.set(cid, data);
+        }
+        let blockstore = MemoryBlockstore::new(Some(blocks))
+            .await
+            .map_err(|e| WintermuteError::Repo(format!("blockstore failed: {e}")))?;
+        let storage = Arc::new(tokio::sync::RwLock::new(blockstore));
+        let mut repo = ReadableRepo::load(storage.clone(), root)
+            .await
+            .map_err(|e| WintermuteError::Repo(format!("repo load failed: {e}")))?;
+        if repo.did() != did {
+            return Err(WintermuteError::Repo(format!(
+                "did mismatch: expected {did}, got {}",
+                repo.did()
+            )));
+        }
+        let entries = repo
+            .data
+            .list(None, None, None)
+            .await
+            .map_err(|e| WintermuteError::Repo(format!("list failed: {e}")))?;
+        let blocks = {
+            let guard = storage.read().await;
+            guard
+                .get_blocks(entries.iter().map(|entry| entry.value).collect())
+                .await
+                .map_err(|e| WintermuteError::Repo(format!("get blocks failed: {e}")))?
+                .blocks
+        };
+        Ok(Self {
+            root,
+            rev: repo.commit.rev.clone(),
+            entries,
+            blocks,
+        })
+    }
+
+    /// The JSON of the record stored as `cid`.
+    pub fn record(&self, cid: Cid) -> Result<serde_json::Value, WintermuteError> {
+        let parsed = rsky_repo::parse::get_and_parse_record(&self.blocks, cid)
+            .map_err(|e| WintermuteError::Repo(format!("record {cid} unreadable: {e}")))?;
         let json = serde_json::to_value(&parsed.record)
             .map_err(|e| WintermuteError::Serialization(format!("json failed: {e}")))?;
-        let json = crate::backfiller::convert_record_to_ipld(&json);
+        Ok(crate::backfiller::convert_record_to_ipld(&json))
+    }
+}
+
+/// Every record of an export; one that cannot be read fails it.
+pub async fn car_contents(car_bytes: &[u8], did: &str) -> Result<CarContents, WintermuteError> {
+    let export = Export::open(car_bytes, did).await?;
+    let mut records = HashMap::with_capacity(export.entries.len());
+    for entry in &export.entries {
+        let json = export.record(entry.value)?;
         records.insert(
             path_uri(did, &entry.key).to_string(),
             (entry.value.to_string(), json),
         );
     }
     Ok(CarContents {
-        root,
-        rev: repo.commit.rev.clone(),
+        root: export.root,
+        rev: export.rev,
         records,
     })
 }
 
+/// What is indexed for one record URI.
+#[derive(Debug, Default)]
 struct Downstream {
-    cid: String,
-    rev: String,
+    /// CID of its row in the `record` table.
+    recorded: Option<String>,
+    /// CID of its row in a graph table, or of the duplicate kept for one.
+    typed: Option<String>,
+    /// The newest revision known for it. A graph row has none of its own.
+    rev: Option<String>,
+}
+
+impl Downstream {
+    /// Whether every table that should hold the URI holds this version.
+    fn holds(&self, uri: &str, cid: &str) -> bool {
+        let is = |held: &Option<String>| held.as_deref() == Some(cid);
+        if uri_collection(uri).is_some_and(|collection| graph::graph_table(&collection).is_some()) {
+            is(&self.typed) && (self.recorded.is_none() || is(&self.recorded))
+        } else {
+            is(&self.recorded)
+        }
+    }
+
+    /// Whether a version other than `cid` is held that may be newer than the repo.
+    fn overrides(&self, cid: Option<&str>, repo_rev: &str, newer_history: bool) -> bool {
+        let differs = [&self.recorded, &self.typed]
+            .into_iter()
+            .flatten()
+            .any(|held| Some(held.as_str()) != cid);
+        differs
+            && self
+                .rev
+                .as_deref()
+                .map_or(newer_history, |rev| rev > repo_rev)
+    }
 }
 
 async fn downstream_records(
     client: &Client,
     did: &str,
 ) -> Result<HashMap<String, Downstream>, WintermuteError> {
-    let rows = client
-        .query(
-            "SELECT uri, cid, COALESCE(rev, '') FROM record WHERE did = $1",
-            &[&did],
-        )
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| {
-            (
-                row.get::<_, String>(0),
-                Downstream {
-                    cid: row.get(1),
-                    rev: row.get(2),
-                },
-            )
-        })
-        .collect())
+    let mut sql =
+        String::from("SELECT uri, cid, COALESCE(rev, ''), false FROM record WHERE did = $1");
+    for table in graph::TABLES {
+        let _ = write!(
+            sql,
+            " UNION ALL SELECT t.uri, t.cid, g.rev, true FROM {} t \
+             LEFT JOIN wintermute.graph_revision g ON g.uri = t.uri WHERE t.creator = $1",
+            table.name
+        );
+    }
+    sql.push_str(
+        " UNION ALL SELECT d.uri, d.cid, g.rev, true FROM wintermute.graph_duplicate d \
+         LEFT JOIN wintermute.graph_revision g ON g.uri = d.uri \
+         WHERE d.uri >= 'at://' || $1 || '/' AND d.uri < 'at://' || $1 || '0'",
+    );
+    let mut downstream: HashMap<String, Downstream> = HashMap::new();
+    for row in client.query(&sql, &[&did]).await? {
+        let held = downstream.entry(row.get(0)).or_default();
+        let cid = Some(row.get(1));
+        if row.get(3) {
+            held.typed = cid;
+        } else {
+            held.recorded = cid;
+        }
+        held.rev = held.rev.take().max(row.get(2));
+    }
+    Ok(downstream)
+}
+
+/// Whether a job can change what is indexed; one whose collection is not kept or whose record cannot be stored is dropped.
+fn takes_effect(job: &IndexJob) -> bool {
+    uri_collection(&job.uri)
+        .is_some_and(|collection| crate::config::record_collection_allowed(&collection))
+        && job
+            .record
+            .as_ref()
+            .is_none_or(|record| bulk::storable_json(record, &job.uri).is_ok())
 }
 
 /// The highest of the revisions present.
@@ -396,40 +472,34 @@ fn plan(
         records_inserted: 0,
         newer_downstream: Vec::new(),
     };
+    let newer_history = frontier_rev.is_some_and(|frontier| frontier > repo_rev);
     let mut uris: Vec<&String> = downstream.keys().collect();
     uris.sort();
     for uri in uris {
         let stored = &downstream[uri];
-        match contents.records.get(uri) {
-            None => {
-                if stored.rev.as_str() <= repo_rev {
-                    plan.jobs.push(delete_job(uri, repo_rev));
-                    plan.phantoms_deleted += 1;
-                } else if reset_to_repo {
-                    plan.jobs.push(delete_job(uri, &stored.rev));
-                    plan.phantoms_deleted += 1;
-                } else {
-                    plan.newer_downstream.push(uri.clone());
-                }
-            }
-            Some((cid, json)) if *cid != stored.cid => {
-                if stored.rev.as_str() <= repo_rev {
-                    plan.jobs.push(create_job(uri, cid, json, repo_rev));
-                    plan.records_overwritten += 1;
-                } else if reset_to_repo {
-                    plan.jobs.push(delete_job(uri, &stored.rev));
-                    plan.jobs.push(create_job(uri, cid, json, repo_rev));
-                    plan.records_overwritten += 1;
-                } else {
-                    plan.newer_downstream.push(uri.clone());
-                }
-            }
-            Some(_) => {}
+        let record = contents.records.get(uri);
+        if record.is_some_and(|(cid, _)| stored.holds(uri, cid)) {
+            continue;
+        }
+        let cid = record.map(|(cid, _)| cid.as_str());
+        let newer = stored.overrides(cid, repo_rev, newer_history);
+        if newer && !reset_to_repo {
+            plan.newer_downstream.push(uri.clone());
+            continue;
+        }
+        if newer || record.is_none() {
+            let rev = stored.rev.as_deref().unwrap_or_default().max(repo_rev);
+            plan.jobs.push(delete_job(uri, rev));
+        }
+        if let Some((cid, json)) = record {
+            plan.jobs.push(create_job(uri, cid, json, repo_rev));
+            plan.records_overwritten += 1;
+        } else {
+            plan.phantoms_deleted += 1;
         }
     }
     // absent downstream: an insert is safe only when no newer downstream
     // history could explain the absence
-    let newer_history = frontier_rev.is_some_and(|frontier| frontier > repo_rev);
     let mut missing: Vec<(&String, &(String, serde_json::Value))> = contents
         .records
         .iter()
@@ -509,6 +579,11 @@ async fn reconcile_fenced(
         contents = car_contents(&pds.repo_car(did).await?, did).await?;
         frontier = pds.frontier(did).await?;
     }
+    // A record the appview would not index counts as absent from the repo.
+    contents.records.retain(|uri, (_, record)| {
+        let collection = uri_collection(uri).unwrap_or_default();
+        IndexerManager::takes_record(did, &collection, record)
+    });
     let progress = progress_of(client, did).await?;
     let progress_rev = progress.as_ref().map(|progress| progress.max_rev.clone());
     if !frontier.complete && !opts.break_glass {
@@ -639,12 +714,25 @@ async fn reconcile_fenced(
             )));
         }
     }
+    let settled = downstream_records(client, did).await?;
+    let mut left = self::plan(&contents, &settled, None, true).jobs;
+    left.retain(|(_, job)| takes_effect(job));
+    if let Some((_, job)) = left.first() {
+        return Err(WintermuteError::Other(format!(
+            "{} records still differ after reconciliation, such as {}; the actor stays fenced",
+            left.len(),
+            job.uri
+        )));
+    }
     if history_complete
         && persisted_boundary(client, did).await?.as_deref() != Some(boundary.as_str())
     {
         return Err(WintermuteError::Other(
             "the persisted boundary changed during reconciliation".into(),
         ));
+    }
+    if history_complete {
+        graph::forget_revisions(client, did).await?;
     }
     let evidence = serde_json::to_value(&report)
         .map_err(|e| WintermuteError::Serialization(format!("report json: {e}")))?;
@@ -653,6 +741,7 @@ async fn reconcile_fenced(
         Branch::Recovery => "awaiting-recovery",
     };
     journal_step(client, did, step, Some(branch), None, None, Some(&evidence)).await?;
+    super::withdraw_request(client, did).await?;
     Ok(report)
 }
 

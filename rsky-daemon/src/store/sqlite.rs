@@ -24,6 +24,8 @@ pub(crate) fn status_to_str(status: WriterStatus) -> &'static str {
         WriterStatus::Takendown => "takendown",
         WriterStatus::Deactivated => "deactivated",
         WriterStatus::Suspended => "suspended",
+        WriterStatus::Missing => "missing",
+        WriterStatus::Unlisted => "unlisted",
     }
 }
 
@@ -33,6 +35,8 @@ pub(crate) fn status_from_str(s: &str) -> Result<WriterStatus, DaemonError> {
         "takendown" => Ok(WriterStatus::Takendown),
         "deactivated" => Ok(WriterStatus::Deactivated),
         "suspended" => Ok(WriterStatus::Suspended),
+        "missing" => Ok(WriterStatus::Missing),
+        "unlisted" => Ok(WriterStatus::Unlisted),
         other => Err(DaemonError::Store(format!("unknown writer status {other}"))),
     }
 }
@@ -194,6 +198,7 @@ impl SpaceStore for SqliteStore {
                 .as_deref()
                 .map(|s| Url::parse(s).map_err(|e| DaemonError::Store(e.to_string())))
                 .transpose()?,
+            listed_pds: None,
         })
     }
 
@@ -236,6 +241,7 @@ impl SpaceStore for SqliteStore {
                     data,
                     lthash_state,
                     status: status_from_str(&status)?,
+                    host: None,
                 }))
             }
         }
@@ -484,6 +490,7 @@ mod tests {
             data: lt.hash(),
             lthash_state: lt.state_bytes(),
             status: WriterStatus::Active,
+            host: None,
         };
         let delta = VerifiedRepoDelta {
             ops: vec![

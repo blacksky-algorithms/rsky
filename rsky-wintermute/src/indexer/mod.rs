@@ -1,5 +1,11 @@
 pub(crate) mod bulk;
 mod calendar;
+pub(crate) mod graph;
+#[cfg(test)]
+mod graph_tests;
+#[cfg(test)]
+mod label_tests;
+pub mod labels;
 pub mod tables;
 mod tests;
 
@@ -7,7 +13,7 @@ use crate::SHUTDOWN;
 use crate::config::{
     DB_POOL_SIZE, HANDLE_PRIORITY_WINDOW, HANDLE_REINDEX_INTERVAL_INVALID,
     HANDLE_REINDEX_INTERVAL_VALID, HANDLE_RESOLUTION_BATCH_SIZE, HANDLE_RESOLUTION_CONCURRENCY,
-    IDENTITY_RESOLVER_TIMEOUT, INLINE_CONCURRENCY, WORKERS_INDEXER,
+    IDENTITY_RESOLVER_TIMEOUT, WORKERS_INDEXER,
 };
 use crate::config::{
     FIREHOSE_LIVE_DRAIN_BATCH, FIREHOSE_LIVE_SHARDS, INDEXER_BATCH_SIZE, INDEXER_BATCH_WORKERS,
@@ -20,7 +26,6 @@ use crate::types::LabelEvent;
 use crate::types::{IndexJob, WintermuteError, WriteAction, record_uri};
 use dashmap::DashMap;
 use deadpool_postgres::Pool;
-use futures::FutureExt;
 use futures::stream::{FuturesUnordered, StreamExt};
 use rsky_identity::IdResolver;
 use rsky_identity::types::IdentityResolverOpts;
@@ -45,6 +50,9 @@ static ACTOR_CACHE: std::sync::LazyLock<DashMap<String, ()>> =
 const ACTOR_CACHE_MAX_SIZE: usize = 2_000_000;
 /// How long a loop waits before retrying work deferred by a fence.
 const FENCE_RETRY_DELAY: Duration = Duration::from_millis(100);
+const GRAPH_POINTER_MAX: usize = 1024;
+/// The audience refresh works on one repository at a time.
+const AUDIENCE_POOL_SIZE: usize = 2;
 const EMBED_IMAGES: &str = "app.bsky.embed.images";
 const EMBED_GALLERY: &str = "app.bsky.embed.gallery";
 const EMBED_GALLERY_IMAGE: &str = "app.bsky.embed.gallery#image";
@@ -66,8 +74,6 @@ type IndexJobWithMetadata = (Vec<u8>, IndexJob, QueueSource);
 type LabelJobWithMetadata = (Vec<u8>, LabelEvent);
 #[cfg(test)]
 type JobTaskResult = (Vec<u8>, QueueSource, Result<(), WintermuteError>);
-type LabelTaskResult = (Vec<u8>, Result<(), WintermuteError>);
-type LabelTaskHandle = tokio::task::JoinHandle<LabelTaskResult>;
 
 fn sanitize_text(s: &str) -> String {
     s.replace('\0', "")
@@ -83,6 +89,7 @@ pub struct IndexerManager {
     pool_live: Pool,
     pool_backfill: Pool,
     pool_labels: Pool,
+    pool_audience: Pool,
     #[cfg_attr(not(test), allow(dead_code))]
     semaphore_backfill: Arc<Semaphore>,
     id_resolver: Arc<IdResolver>,
@@ -127,9 +134,12 @@ impl IndexerManager {
         let pool_backfill = Self::create_pool(database_url, backfill_pool_size.max(10))?;
         let pool_labels = Self::create_pool(database_url, labels_pool_size.max(5))?;
 
+        let pool_audience = Self::create_pool(database_url, AUDIENCE_POOL_SIZE)?;
+
         crate::metrics::register_pool("indexer_live", &pool_live);
         crate::metrics::register_pool("indexer_backfill", &pool_backfill);
         crate::metrics::register_pool("indexer_labels", &pool_labels);
+        crate::metrics::register_pool("indexer_audience", &pool_audience);
 
         let id_resolver = IdResolver::new(IdentityResolverOpts {
             timeout: Some(IDENTITY_RESOLVER_TIMEOUT),
@@ -145,6 +155,7 @@ impl IndexerManager {
             pool_live,
             pool_backfill,
             pool_labels,
+            pool_audience,
             // Only backfill gets semaphore; firehose_live and label_live are unbounded
             semaphore_backfill: Arc::new(Semaphore::new(workers)),
             id_resolver: Arc::new(id_resolver),
@@ -167,7 +178,7 @@ impl IndexerManager {
         let manager = Arc::new(self);
 
         rt.block_on(async {
-            tracing::info!("indexer starting 4 parallel processors");
+            tracing::info!("indexer starting 5 parallel processors");
 
             // Spawn each processor as independent task for true parallelism
             let live_handle = {
@@ -190,9 +201,18 @@ impl IndexerManager {
                 tokio::spawn(async move { mgr.process_handle_resolution_loop().await })
             };
 
+            let audience_handle = tokio::spawn(crate::reconcile::refresh::run(
+                manager.pool_audience.clone(),
+            ));
+
             // Wait for all to complete (they run until shutdown)
-            let _results =
-                tokio::join!(live_handle, backfill_handle, labels_handle, handles_handle);
+            let _results = tokio::join!(
+                live_handle,
+                backfill_handle,
+                labels_handle,
+                handles_handle,
+                audience_handle
+            );
         });
 
         Ok(())
@@ -723,114 +743,30 @@ impl IndexerManager {
     }
 
     async fn process_labels_loop(&self) {
-        let max_concurrent = *INLINE_CONCURRENCY;
-
-        tracing::info!(max_concurrent, "label_live processor started");
-        let mut in_flight: FuturesUnordered<LabelTaskHandle> = FuturesUnordered::new();
-        let mut processed_count = 0u64;
-        let mut last_processed_count = 0u64;
-        let mut last_log = std::time::Instant::now();
-
-        loop {
-            if SHUTDOWN.load(Ordering::Relaxed) {
-                tracing::info!(
-                    "shutdown requested for label_live processor, draining {} in-flight tasks",
-                    in_flight.len()
-                );
-                // Drain with timeout to avoid hanging forever
-                let drain_start = std::time::Instant::now();
-                while !in_flight.is_empty() && drain_start.elapsed() < Duration::from_secs(5) {
-                    tokio::select! {
-                        Some(result) = in_flight.next() => {
-                            self.handle_single_label_result(result);
-                        }
-                        () = tokio::time::sleep(Duration::from_millis(100)) => {}
-                    }
+        tracing::info!("label_live processor started");
+        while !SHUTDOWN.load(Ordering::Relaxed) {
+            let pause = match self.process_next_label().await {
+                Ok(true) => continue,
+                Ok(false) => Duration::from_millis(10),
+                Err(e) => {
+                    crate::metrics::INDEXER_RECORDS_FAILED_TOTAL.inc();
+                    tracing::error!("label job failed and will be retried: {e}");
+                    Duration::from_secs(1)
                 }
-                if !in_flight.is_empty() {
-                    tracing::warn!(
-                        "label_live: {} tasks still in-flight after drain timeout",
-                        in_flight.len()
-                    );
-                }
-                break;
-            }
-
-            // First, drain all completed tasks (non-blocking)
-            while let Some(result) = in_flight.next().now_or_never().flatten() {
-                self.handle_single_label_result(result);
-                processed_count += 1;
-            }
-
-            // Dequeue jobs up to max concurrent limit (matches pool capacity)
-            while in_flight.len() < max_concurrent {
-                if SHUTDOWN.load(Ordering::Relaxed) {
-                    break;
-                }
-                match self.storage.dequeue_label_live() {
-                    Ok(Some((key, label_event))) => {
-                        let pool = self.pool_labels.clone();
-                        let task = tokio::spawn(async move {
-                            let result = Self::process_label_event(&pool, &label_event).await;
-                            (key, result)
-                        });
-                        in_flight.push(task);
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        tracing::error!("failed to dequeue label_live job: {e}");
-                        break;
-                    }
-                }
-            }
-
-            // Wait for at least one task to complete before next iteration
-            if in_flight.is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            } else if in_flight.len() >= max_concurrent {
-                // At capacity - wait for one to complete
-                if let Some(result) = in_flight.next().await {
-                    self.handle_single_label_result(result);
-                    processed_count += 1;
-                }
-            } else {
-                tokio::task::yield_now().await;
-            }
-
-            // Log progress periodically - only if work was done
-            if last_log.elapsed() > Duration::from_secs(5) {
-                let elapsed_secs = last_log.elapsed().as_secs_f64();
-                #[allow(clippy::cast_precision_loss)]
-                let rate = (processed_count - last_processed_count) as f64 / elapsed_secs;
-                if processed_count > last_processed_count {
-                    tracing::info!(
-                        "label_live: {} indexed ({:.1}/s), {} in_flight",
-                        processed_count - last_processed_count,
-                        rate,
-                        in_flight.len()
-                    );
-                }
-                last_processed_count = processed_count;
-                last_log = std::time::Instant::now();
-            }
+            };
+            tokio::time::sleep(pause).await;
         }
+        tracing::info!("shutdown requested for label_live processor");
     }
 
-    fn handle_single_label_result(&self, result: Result<LabelTaskResult, tokio::task::JoinError>) {
-        match result {
-            Ok((key, Ok(()))) => {
-                if let Err(e) = self.storage.remove_label_live(&key) {
-                    tracing::error!("failed to remove label from queue: {e}");
-                }
-            }
-            Ok((_, Err(e))) => {
-                crate::metrics::INDEXER_RECORDS_FAILED_TOTAL.inc();
-                tracing::error!("label job failed: {e}");
-            }
-            Err(e) => {
-                tracing::error!("label task panicked: {e}");
-            }
-        }
+    /// Stores the oldest queued label event, which stays queued if that fails.
+    async fn process_next_label(&self) -> Result<bool, WintermuteError> {
+        let Some((key, event)) = self.storage.dequeue_label_live()? else {
+            return Ok(false);
+        };
+        Self::process_label_event(&self.pool_labels, &event).await?;
+        self.storage.remove_label_live(&key)?;
+        Ok(true)
     }
 
     /// Once the queue has drained, compact away the dequeue tombstones on a
@@ -957,6 +893,7 @@ impl IndexerManager {
         for _ in 0..*INDEXER_BATCH_SIZE {
             match self.storage.dequeue_label_live() {
                 Ok(Some((key, label_event))) => {
+                    drop(self.storage.remove_label_live(&key));
                     label_jobs.push((key, label_event));
                 }
                 Ok(None) => break,
@@ -1187,23 +1124,7 @@ impl IndexerManager {
         rev: &str,
         indexed_at: &str,
     ) -> Result<bool, WintermuteError> {
-        let json_str = serde_json::to_string(json)
-            .map_err(|e| WintermuteError::Serialization(format!("json stringify failed: {e}")))?;
-
-        // Strip null bytes (\u0000) which are valid JSON per RFC 8259 but Node.js's
-        // JSON.parse() rejects them, causing dataplane rowToRecord parse errors.
-        let json_str = json_str.replace('\0', "").replace("\\u0000", "");
-
-        // Validate JSON round-trips correctly to prevent corrupted records in the DB.
-        // The record.json column is type text (not jsonb), so PostgreSQL won't reject invalid JSON.
-        if serde_json::from_str::<serde_json::Value>(&json_str).is_err() {
-            tracing::error!(
-                "json validation failed for {uri}: serialized JSON does not round-trip"
-            );
-            return Err(WintermuteError::Serialization(format!(
-                "json validation failed for {uri}: produced invalid JSON"
-            )));
-        }
+        let json_str = bulk::storable_json(json, uri)?;
 
         tracing::debug!("inserting generic record: uri={uri}, rev={rev}, did={did}");
 
@@ -1303,9 +1224,10 @@ impl IndexerManager {
             return Ok(());
         }
 
-        let client = pool.get().await?;
+        let mut client = pool.get().await?;
         tracing::debug!("got database client");
 
+        let force = matches!(mode, GateMode::Workflow(_));
         let gate = Gate::open(&client, &[did.as_str()], mode).await?;
         let admission = gate.admit(&did, &job.rev, job.provenance.as_ref());
         metrics::INDEXER_ADMISSION_TOTAL
@@ -1316,6 +1238,17 @@ impl IndexerManager {
                 let applied = if matches!(job.action, WriteAction::Commit) {
                     crate::reconcile::record_commit_progress(&client, &did, &job.rev, &job.cid)
                         .await
+                } else if let Some(table) = graph::graph_table(&collection) {
+                    Self::apply_graph_job(
+                        &mut client,
+                        table,
+                        job,
+                        skip_boilerplate,
+                        &did,
+                        uri.to_string(),
+                        force,
+                    )
+                    .await
                 } else {
                     Self::apply_job(&client, job, skip_boilerplate, &did, &collection, &rkey).await
                 };
@@ -1421,33 +1354,9 @@ impl IndexerManager {
                         )
                         .await?;
                     }
-                    "app.bsky.graph.follow" => {
-                        metrics::INDEXER_FOLLOW_EVENTS_TOTAL.inc();
-                        Self::index_follow(
-                            client,
-                            did.as_str(),
-                            rkey.as_str(),
-                            record_json,
-                            &job.cid,
-                            &job.indexed_at,
-                        )
-                        .await?;
-                    }
                     "app.bsky.feed.repost" => {
                         metrics::INDEXER_REPOST_EVENTS_TOTAL.inc();
                         Self::index_repost(
-                            client,
-                            did.as_str(),
-                            rkey.as_str(),
-                            record_json,
-                            &job.cid,
-                            &job.indexed_at,
-                        )
-                        .await?;
-                    }
-                    "app.bsky.graph.block" => {
-                        metrics::INDEXER_BLOCK_EVENTS_TOTAL.inc();
-                        Self::index_block(
                             client,
                             did.as_str(),
                             rkey.as_str(),
@@ -1482,28 +1391,6 @@ impl IndexerManager {
                     }
                     "app.bsky.graph.list" => {
                         Self::index_list(
-                            client,
-                            did.as_str(),
-                            rkey.as_str(),
-                            record_json,
-                            &job.cid,
-                            &job.indexed_at,
-                        )
-                        .await?;
-                    }
-                    "app.bsky.graph.listitem" => {
-                        Self::index_list_item(
-                            client,
-                            did.as_str(),
-                            rkey.as_str(),
-                            record_json,
-                            &job.cid,
-                            &job.indexed_at,
-                        )
-                        .await?;
-                    }
-                    "app.bsky.graph.listblock" => {
-                        Self::index_list_block(
                             client,
                             did.as_str(),
                             rkey.as_str(),
@@ -1658,14 +1545,8 @@ impl IndexerManager {
                     "app.bsky.feed.like" => {
                         Self::delete_like(client, did.as_str(), rkey.as_str()).await?;
                     }
-                    "app.bsky.graph.follow" => {
-                        Self::delete_follow(client, did.as_str(), rkey.as_str()).await?;
-                    }
                     "app.bsky.feed.repost" => {
                         Self::delete_repost(client, did.as_str(), rkey.as_str()).await?;
-                    }
-                    "app.bsky.graph.block" => {
-                        Self::delete_block(client, did.as_str(), rkey.as_str()).await?;
                     }
                     "app.bsky.actor.profile" => {
                         Self::delete_profile(client, did.as_str(), rkey.as_str()).await?;
@@ -1675,12 +1556,6 @@ impl IndexerManager {
                     }
                     "app.bsky.graph.list" => {
                         Self::delete_list(client, did.as_str(), rkey.as_str()).await?;
-                    }
-                    "app.bsky.graph.listitem" => {
-                        Self::delete_list_item(client, did.as_str(), rkey.as_str()).await?;
-                    }
-                    "app.bsky.graph.listblock" => {
-                        Self::delete_list_block(client, did.as_str(), rkey.as_str()).await?;
                     }
                     "app.bsky.graph.starterpack" => {
                         Self::delete_starter_pack(client, did.as_str(), rkey.as_str()).await?;
@@ -2005,6 +1880,7 @@ impl IndexerManager {
                 &deletes,
                 bulk_load,
                 skip_boilerplate,
+                matches!(mode, GateMode::Workflow(_)),
             ))
             .await;
             batch_failed |= bf;
@@ -2018,6 +1894,7 @@ impl IndexerManager {
                 &creates,
                 bulk_load,
                 skip_boilerplate,
+                matches!(mode, GateMode::Workflow(_)),
             ))
             .await;
             batch_failed |= bf;
@@ -2034,6 +1911,7 @@ impl IndexerManager {
         jobs: &[&(Vec<u8>, IndexJob)],
         bulk_load: bool,
         skip_boilerplate: bool,
+        force: bool,
     ) -> (Vec<(Vec<u8>, Result<(), WintermuteError>)>, bool) {
         use crate::metrics;
         use std::collections::{BTreeMap, HashSet};
@@ -2085,7 +1963,7 @@ impl IndexerManager {
             return (results, false);
         }
 
-        let client = match pool.get().await {
+        let mut client = match pool.get().await {
             Ok(c) => c,
             Err(e) => {
                 let err_msg = format!("pool error: {e}");
@@ -2096,6 +1974,10 @@ impl IndexerManager {
             }
         };
 
+        // Graph deletes are gated and recorded with their own tables.
+        let (graph_deletes, parsed): (Vec<_>, Vec<_>) = parsed
+            .into_iter()
+            .partition(|p| graph::graph_table(&p.collection).is_some());
         let uris: Vec<String> = parsed.iter().map(|p| p.uri.clone()).collect();
         let revs: Vec<String> = parsed.iter().map(|p| p.job.rev.clone()).collect();
 
@@ -2114,7 +1996,7 @@ impl IndexerManager {
             Err(e) => {
                 let err_msg = format!("batch record delete failed: {e}");
                 tracing::error!("{err_msg}");
-                for p in &parsed {
+                for p in parsed.iter().chain(&graph_deletes) {
                     results.push((p.key.clone(), Err(WintermuteError::Other(err_msg.clone()))));
                 }
                 return (results, false);
@@ -2171,14 +2053,6 @@ impl IndexerManager {
                             bulk::decrement_post_agg(&client, "likeCount", subjects).await?;
                         }
                     }
-                    "app.bsky.graph.block" => {
-                        client
-                            .execute(
-                                "DELETE FROM actor_block WHERE uri = ANY($1)",
-                                &[&group_uris],
-                            )
-                            .await?;
-                    }
                     "app.bsky.feed.repost" => {
                         let mut subjects: std::collections::HashMap<String, i64> =
                             std::collections::HashMap::new();
@@ -2227,31 +2101,6 @@ impl IndexerManager {
                             bulk::decrement_post_agg(&client, "replyCount", parents).await?;
                         }
                     }
-                    "app.bsky.graph.follow" => {
-                        let pairs: Vec<(String, String)> = client
-                            .query(
-                                "DELETE FROM follow WHERE uri = ANY($1)
-                                 RETURNING creator, \"subjectDid\"",
-                                &[&group_uris],
-                            )
-                            .await?
-                            .iter()
-                            .map(|r| (r.get(0), r.get(1)))
-                            .collect();
-                        if !bulk_load && !pairs.is_empty() {
-                            let mut creators: std::collections::HashMap<String, i64> =
-                                std::collections::HashMap::new();
-                            let mut subjects: std::collections::HashMap<String, i64> =
-                                std::collections::HashMap::new();
-                            for (c, s) in &pairs {
-                                *creators.entry(c.clone()).or_insert(0) += 1;
-                                *subjects.entry(s.clone()).or_insert(0) += 1;
-                            }
-                            bulk::decrement_profile_agg(&client, "followsCount", creators).await?;
-                            bulk::decrement_profile_agg(&client, "followersCount", subjects)
-                                .await?;
-                        }
-                    }
                     _ => {
                         for p in &group {
                             Self::delete_collection_record(
@@ -2284,13 +2133,46 @@ impl IndexerManager {
             }
         }
 
+        let mut by_table: BTreeMap<&str, Vec<&ParsedDelete<'_>>> = BTreeMap::new();
+        for p in &graph_deletes {
+            by_table.entry(p.collection.as_str()).or_default().push(p);
+        }
+        let by_table = by_table
+            .into_iter()
+            .filter_map(|(collection, group)| Some((graph::graph_table(collection)?, group)));
+        for (table, group) in by_table {
+            let deletes: Vec<graph::GraphDelete> = group
+                .iter()
+                .map(|p| graph::GraphDelete {
+                    uri: p.uri.clone(),
+                    creator: p.did.clone(),
+                    rev: p.job.rev.clone(),
+                })
+                .collect();
+            let mode = graph::Mode {
+                count: !bulk_load,
+                force,
+            };
+            let failure = graph::delete(&mut client, table, &deletes, mode)
+                .await
+                .err()
+                .map(|e| format!("batch delete for {} failed: {e}", table.collection));
+            if let Some(err_msg) = &failure {
+                tracing::error!("{err_msg}");
+            }
+            for p in &group {
+                let result = failure
+                    .as_ref()
+                    .map_or(Ok(()), |msg| Err(WintermuteError::Other(msg.clone())));
+                results.push((p.key.clone(), result));
+            }
+        }
+
         // Per-batch, same as the timing line above: DEBUG, not INFO.
-        tracing::debug!(
-            "batch deletes: total={}ms, n={}, applied={}",
-            start.elapsed().as_millis(),
-            parsed.len(),
-            applied.len()
-        );
+        let total_ms = start.elapsed().as_millis();
+        let count = parsed.len() + graph_deletes.len();
+        let applied = applied.len() + graph_deletes.len();
+        tracing::debug!("batch deletes: total={total_ms}ms, n={count}, applied={applied}");
 
         (results, false)
     }
@@ -2306,8 +2188,6 @@ impl IndexerManager {
             "app.bsky.actor.profile" => Self::delete_profile(client, did, rkey).await,
             "app.bsky.feed.generator" => Self::delete_feed_generator(client, did, rkey).await,
             "app.bsky.graph.list" => Self::delete_list(client, did, rkey).await,
-            "app.bsky.graph.listitem" => Self::delete_list_item(client, did, rkey).await,
-            "app.bsky.graph.listblock" => Self::delete_list_block(client, did, rkey).await,
             "app.bsky.graph.starterpack" => Self::delete_starter_pack(client, did, rkey).await,
             "app.bsky.labeler.service" => Self::delete_labeler(client, did, rkey).await,
             "app.bsky.feed.threadgate" => Self::delete_threadgate(client, did, rkey).await,
@@ -2332,6 +2212,7 @@ impl IndexerManager {
         jobs: &[&(Vec<u8>, IndexJob)],
         bulk_load: bool,
         skip_boilerplate: bool,
+        force: bool,
     ) -> (Vec<(Vec<u8>, Result<(), WintermuteError>)>, bool) {
         use crate::metrics;
         use std::time::Instant;
@@ -2412,14 +2293,14 @@ impl IndexerManager {
         }
         let actors_ms = actors_start.elapsed().as_millis();
 
-        // Batch 2: Insert records into the record table using COPY. When the
-        // boilerplate skip is on, like/follow/repost/block jobs bypass the
-        // record table entirely: their typed inserts' ON CONFLICT DO NOTHING
-        // absorbs replays, so they count as applied unconditionally.
+        // Batch 2: COPY into the record table, which skipped like/repost jobs bypass and graph jobs write with their own tables.
         let records_start = Instant::now();
         let record_gated: Vec<bool> = parsed_jobs
             .iter()
-            .map(|pj| !(skip_boilerplate && crate::config::boilerplate_collection(&pj.collection)))
+            .map(|pj| {
+                graph::graph_table(&pj.collection).is_none()
+                    && !(skip_boilerplate && crate::config::boilerplate_collection(&pj.collection))
+            })
             .collect();
         let record_data: Vec<_> = parsed_jobs
             .iter()
@@ -2484,6 +2365,8 @@ impl IndexerManager {
         let mut follows: Vec<&ParsedJob<'_>> = Vec::new();
         let mut reposts: Vec<&ParsedJob<'_>> = Vec::new();
         let mut blocks: Vec<&ParsedJob<'_>> = Vec::new();
+        let mut list_items: Vec<&ParsedJob<'_>> = Vec::new();
+        let mut list_blocks: Vec<&ParsedJob<'_>> = Vec::new();
         let mut profiles: Vec<&ParsedJob<'_>> = Vec::new();
         let mut others: Vec<&ParsedJob<'_>> = Vec::new();
 
@@ -2494,11 +2377,23 @@ impl IndexerManager {
                 "app.bsky.graph.follow" => follows.push(job),
                 "app.bsky.feed.repost" => reposts.push(job),
                 "app.bsky.graph.block" => blocks.push(job),
+                "app.bsky.graph.listitem" => list_items.push(job),
+                "app.bsky.graph.listblock" => list_blocks.push(job),
                 "app.bsky.actor.profile" => profiles.push(job),
                 _ => others.push(job),
             }
         }
 
+        let graph_mode = graph::Mode {
+            count: !bulk_load,
+            force,
+        };
+        let graph_batches = [
+            follows.as_slice(),
+            blocks.as_slice(),
+            list_items.as_slice(),
+            list_blocks.as_slice(),
+        ];
         // Run COPY operations in PARALLEL using separate connections
         // Each collection type writes to different tables, so no lock contention
         let (
@@ -2506,14 +2401,14 @@ impl IndexerManager {
             likes_result,
             follows_result,
             reposts_result,
-            blocks_result,
+            blocks_and_lists_result,
             profiles_result,
         ) = tokio::join!(
             Self::parallel_copy_posts(pool, &posts, bulk_load),
             Self::parallel_copy_likes(pool, &likes, bulk_load),
-            Self::parallel_copy_follows(pool, &follows, bulk_load),
+            Self::parallel_write_graph(pool, &graph_batches[..1], graph_mode, skip_boilerplate),
             Self::parallel_copy_reposts(pool, &reposts, bulk_load),
-            Self::parallel_copy_blocks(pool, &blocks),
+            Self::parallel_write_graph(pool, &graph_batches[1..], graph_mode, skip_boilerplate),
             Self::parallel_copy_profiles(pool, &profiles),
         );
 
@@ -2548,15 +2443,15 @@ impl IndexerManager {
             }
         }
 
-        let (ms, count, err) = follows_result;
-        if count > 0 {
-            collection_timings.push(("follow".to_owned(), ms, count));
-        }
-        if let Some(e) = err {
-            tracing::error!("COPY batch insert for follows failed: {e}");
-            batch_failed = true;
-            for pj in &follows {
-                failed_jobs.insert(pj.key.as_slice(), e.to_string());
+        for (collection, ms, jobs, err) in follows_result.into_iter().chain(blocks_and_lists_result)
+        {
+            collection_timings.push((collection.to_owned(), ms, jobs.len()));
+            if let Some(e) = err {
+                tracing::error!("batch write for {collection} failed: {e}");
+                batch_failed = true;
+                for pj in jobs {
+                    failed_jobs.insert(pj.key.as_slice(), e.to_string());
+                }
             }
         }
 
@@ -2568,18 +2463,6 @@ impl IndexerManager {
             tracing::error!("COPY batch insert for reposts failed: {e}");
             batch_failed = true;
             for pj in &reposts {
-                failed_jobs.insert(pj.key.as_slice(), e.to_string());
-            }
-        }
-
-        let (ms, count, err) = blocks_result;
-        if count > 0 {
-            collection_timings.push(("block".to_owned(), ms, count));
-        }
-        if let Some(e) = err {
-            tracing::error!("COPY batch insert for blocks failed: {e}");
-            batch_failed = true;
-            for pj in &blocks {
                 failed_jobs.insert(pj.key.as_slice(), e.to_string());
             }
         }
@@ -2669,7 +2552,6 @@ impl IndexerManager {
     }
 
     // Legacy batch functions - kept as fallbacks (now using COPY protocol)
-    #[allow(dead_code)]
     async fn batch_ensure_actors(
         client: &deadpool_postgres::Client,
         dids: &[&str],
@@ -2773,12 +2655,6 @@ impl IndexerManager {
             }
             "app.bsky.graph.list" => {
                 Self::index_list(client, did, rkey, record, cid, indexed_at).await
-            }
-            "app.bsky.graph.listitem" => {
-                Self::index_list_item(client, did, rkey, record, cid, indexed_at).await
-            }
-            "app.bsky.graph.listblock" => {
-                Self::index_list_block(client, did, rkey, record, cid, indexed_at).await
             }
             "app.bsky.graph.starterpack" => {
                 Self::index_starter_pack(client, did, rkey, record, cid, indexed_at).await
@@ -2957,56 +2833,6 @@ impl IndexerManager {
     }
 
     #[allow(dead_code)]
-    async fn batch_insert_follows(
-        client: &deadpool_postgres::Client,
-        jobs: &[&ParsedJob<'_>],
-    ) -> Result<(), WintermuteError> {
-        use crate::metrics;
-
-        if jobs.is_empty() {
-            return Ok(());
-        }
-
-        let mut uris: Vec<String> = Vec::with_capacity(jobs.len());
-        let mut cids: Vec<String> = Vec::with_capacity(jobs.len());
-        let mut creators: Vec<String> = Vec::with_capacity(jobs.len());
-        let mut subjects: Vec<String> = Vec::with_capacity(jobs.len());
-        let mut created_ats: Vec<String> = Vec::with_capacity(jobs.len());
-        let mut indexed_ats: Vec<String> = Vec::with_capacity(jobs.len());
-
-        for pj in jobs {
-            if let Some(record) = &pj.job.record {
-                let uri = pj.uri.to_string();
-                let subject = record.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-                let created_at = record
-                    .get("createdAt")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&pj.job.indexed_at);
-
-                uris.push(uri);
-                cids.push(pj.job.cid.clone());
-                creators.push(pj.did.clone());
-                subjects.push(subject.to_owned());
-                created_ats.push(created_at.to_owned());
-                indexed_ats.push(pj.job.indexed_at.clone());
-
-                metrics::INDEXER_FOLLOW_EVENTS_TOTAL.inc();
-            }
-        }
-
-        client
-            .execute(
-                "INSERT INTO follow (uri, cid, creator, \"subjectDid\", \"createdAt\", \"indexedAt\")
-                 SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
-                 ON CONFLICT DO NOTHING",
-                &[&uris, &cids, &creators, &subjects, &created_ats, &indexed_ats],
-            )
-            .await?;
-
-        Ok(())
-    }
-
-    #[allow(dead_code)]
     async fn batch_insert_reposts(
         client: &deadpool_postgres::Client,
         jobs: &[&ParsedJob<'_>],
@@ -3091,56 +2917,6 @@ impl IndexerManager {
                  FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[]) AS t(uri, cid, post_uri, did, sort_at)
                  ON CONFLICT DO NOTHING",
                 &[&item_uris, &item_cids, &item_post_uris, &item_originator_dids, &sort_ats],
-            )
-            .await?;
-
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    async fn batch_insert_blocks(
-        client: &deadpool_postgres::Client,
-        jobs: &[&ParsedJob<'_>],
-    ) -> Result<(), WintermuteError> {
-        use crate::metrics;
-
-        if jobs.is_empty() {
-            return Ok(());
-        }
-
-        let mut uris: Vec<String> = Vec::with_capacity(jobs.len());
-        let mut cids: Vec<String> = Vec::with_capacity(jobs.len());
-        let mut creators: Vec<String> = Vec::with_capacity(jobs.len());
-        let mut subjects: Vec<String> = Vec::with_capacity(jobs.len());
-        let mut created_ats: Vec<String> = Vec::with_capacity(jobs.len());
-        let mut indexed_ats: Vec<String> = Vec::with_capacity(jobs.len());
-
-        for pj in jobs {
-            if let Some(record) = &pj.job.record {
-                let uri = pj.uri.to_string();
-                let subject = record.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-                let created_at = record
-                    .get("createdAt")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&pj.job.indexed_at);
-
-                uris.push(uri);
-                cids.push(pj.job.cid.clone());
-                creators.push(pj.did.clone());
-                subjects.push(subject.to_owned());
-                created_ats.push(created_at.to_owned());
-                indexed_ats.push(pj.job.indexed_at.clone());
-
-                metrics::INDEXER_BLOCK_EVENTS_TOTAL.inc();
-            }
-        }
-
-        client
-            .execute(
-                "INSERT INTO actor_block (uri, cid, creator, \"subjectDid\", \"createdAt\", \"indexedAt\")
-                 SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
-                 ON CONFLICT DO NOTHING",
-                &[&uris, &cids, &creators, &subjects, &created_ats, &indexed_ats],
             )
             .await?;
 
@@ -3285,24 +3061,200 @@ impl IndexerManager {
         (start.elapsed().as_millis(), count, err)
     }
 
-    async fn parallel_copy_follows(
+    /// Writes batches of graph jobs, one per collection, on one connection.
+    async fn parallel_write_graph<'a>(
         pool: &Pool,
-        jobs: &[&ParsedJob<'_>],
-        bulk_load: bool,
-    ) -> (u128, usize, Option<WintermuteError>) {
-        let count = jobs.len();
-        if count == 0 {
-            return (0, 0, None);
+        batches: &[&'a [&'a ParsedJob<'a>]],
+        mode: graph::Mode,
+        skip_boilerplate: bool,
+    ) -> Vec<(
+        &'static str,
+        u128,
+        &'a [&'a ParsedJob<'a>],
+        Option<WintermuteError>,
+    )> {
+        let mut outcomes = Vec::new();
+        let batches = batches
+            .iter()
+            .filter_map(|jobs| Some((jobs, graph::graph_table(&jobs.first()?.collection)?)));
+        for (jobs, table) in batches {
+            let start = std::time::Instant::now();
+            let written = Self::write_graph_batch(pool, table, jobs, mode, skip_boilerplate).await;
+            outcomes.push((
+                table.collection,
+                start.elapsed().as_millis(),
+                *jobs,
+                written.err(),
+            ));
         }
-        let start = std::time::Instant::now();
-        let client = match pool.get().await {
-            Ok(c) => c,
-            Err(e) => return (0, count, Some(WintermuteError::Pool(e))),
+        outcomes
+    }
+
+    async fn write_graph_batch(
+        pool: &Pool,
+        table: &graph::GraphTable,
+        jobs: &[&ParsedJob<'_>],
+        mode: graph::Mode,
+        skip_boilerplate: bool,
+    ) -> Result<(), WintermuteError> {
+        let writes: Vec<graph::GraphWrite> = jobs
+            .iter()
+            .filter_map(|pj| {
+                Self::graph_write(table, pj.job, &pj.did, pj.uri.to_string(), skip_boilerplate)
+                    .inspect_err(|e| tracing::warn!("skipping {}: {e}", pj.job.uri))
+                    .ok()
+            })
+            .collect();
+        let mut client = pool.get().await?;
+        if *table == graph::LIST_ITEM {
+            let subjects: Vec<&str> = writes.iter().map(|write| write.subject.as_str()).collect();
+            Self::ensure_subjects(&client, &subjects).await?;
+        }
+        Self::write_graph(&mut client, table, writes, mode).await
+    }
+
+    async fn write_graph(
+        client: &mut deadpool_postgres::Client,
+        table: &graph::GraphTable,
+        writes: Vec<graph::GraphWrite>,
+        mode: graph::Mode,
+    ) -> Result<(), WintermuteError> {
+        let refused = graph::write(client, table, writes, mode).await?;
+        crate::metrics::INDEXER_STALE_WRITES_SKIPPED_TOTAL.inc_by(refused as u64);
+        Ok(())
+    }
+
+    /// What a graph record points at: its subject and, for an item, its list.
+    fn graph_pointers(
+        table: &graph::GraphTable,
+        record: &serde_json::Value,
+    ) -> Result<(String, Option<String>), WintermuteError> {
+        // A pointer over the limit is longer than any real one and than its index entry allows.
+        let pointer = |name: &str| {
+            sanitize_opt(record.get(name).and_then(|v| v.as_str()))
+                .filter(|value| value.len() <= GRAPH_POINTER_MAX)
+                .ok_or_else(|| WintermuteError::Other(format!("record has no usable {name}")))
         };
-        let err = Self::copy_batch_insert_follows(pool, &client, jobs, !bulk_load)
-            .await
-            .err();
-        (start.elapsed().as_millis(), count, err)
+        let list = (*table == graph::LIST_ITEM)
+            .then(|| pointer("list"))
+            .transpose()?;
+        Ok((pointer("subject")?, list))
+    }
+
+    /// Whether a graph table would take a record by `did`; always true for a record of another collection.
+    pub(crate) fn takes_record(did: &str, collection: &str, record: &serde_json::Value) -> bool {
+        graph::graph_table(collection).is_none_or(|table| {
+            Self::graph_pointers(table, record)
+                .is_ok_and(|(_, list)| list.is_none_or(|list| graph::owns_list(did, &list)))
+        })
+    }
+
+    fn graph_write(
+        table: &graph::GraphTable,
+        job: &IndexJob,
+        did: &str,
+        uri: String,
+        skip_boilerplate: bool,
+    ) -> Result<graph::GraphWrite, WintermuteError> {
+        use crate::metrics;
+
+        let record = job
+            .record
+            .as_ref()
+            .ok_or_else(|| WintermuteError::Other("missing record for create/update".into()))?;
+        let (subject, list) = Self::graph_pointers(table, record)?;
+        let recorded =
+            !(skip_boilerplate && crate::config::boilerplate_collection(table.collection));
+        let (created_at, (via, via_cid)) = if *table == graph::FOLLOW {
+            metrics::INDEXER_FOLLOW_EVENTS_TOTAL.inc();
+            let (created_at, _) = Self::created_and_sort_at(record, &job.indexed_at);
+            (created_at, Self::extract_via(record))
+        } else {
+            if *table == graph::BLOCK {
+                metrics::INDEXER_BLOCK_EVENTS_TOTAL.inc();
+            }
+            let created_at = sanitize_opt(record.get("createdAt").and_then(|v| v.as_str()))
+                .filter(|at| at.len() <= GRAPH_POINTER_MAX);
+            (
+                created_at.unwrap_or_else(|| job.indexed_at.clone()),
+                (None, None),
+            )
+        };
+        Ok(graph::GraphWrite {
+            uri,
+            cid: job.cid.clone(),
+            creator: did.to_owned(),
+            subject,
+            list,
+            via: sanitize_opt(via.as_deref()),
+            via_cid: sanitize_opt(via_cid.as_deref()),
+            created_at: sanitize_text(&created_at),
+            indexed_at: job.indexed_at.clone(),
+            rev: job.rev.clone(),
+            edited: matches!(job.action, WriteAction::Update),
+            exported: !matches!(
+                job.provenance.as_ref().map(|provenance| &provenance.source),
+                Some(crate::reconcile::Source::Firehose { .. })
+            ),
+            json: recorded
+                .then(|| bulk::storable_json(record, &job.uri))
+                .transpose()?,
+        })
+    }
+
+    /// Creates the actor rows of the accounts that records point at.
+    async fn ensure_subjects(
+        client: &deadpool_postgres::Client,
+        subjects: &[&str],
+    ) -> Result<(), WintermuteError> {
+        let mut unseen: Vec<&str> = subjects
+            .iter()
+            .copied()
+            .filter(|did| !did.is_empty() && !ACTOR_CACHE.contains_key(*did))
+            .collect();
+        unseen.sort_unstable();
+        unseen.dedup();
+        Self::batch_ensure_actors(client, &unseen).await?;
+        for did in unseen {
+            if ACTOR_CACHE.len() < ACTOR_CACHE_MAX_SIZE {
+                ACTOR_CACHE.insert(did.to_owned(), ());
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies one graph job the way a batch does, as a batch of one.
+    async fn apply_graph_job(
+        client: &mut deadpool_postgres::Client,
+        table: &graph::GraphTable,
+        job: &IndexJob,
+        skip_boilerplate: bool,
+        did: &str,
+        uri: String,
+        force: bool,
+    ) -> Result<(), WintermuteError> {
+        let mode = graph::Mode { count: true, force };
+        if matches!(job.action, WriteAction::Delete) {
+            let delete = graph::GraphDelete {
+                uri,
+                creator: did.to_owned(),
+                rev: job.rev.clone(),
+            };
+            return graph::delete(client, table, &[delete], mode).await;
+        }
+        let write = match Self::graph_write(table, job, did, uri, skip_boilerplate) {
+            Ok(write) => write,
+            Err(e) => {
+                tracing::warn!("skipping {}: {e}", job.uri);
+                return Ok(());
+            }
+        };
+        let mut actors = vec![did];
+        if *table != graph::LIST_BLOCK {
+            actors.push(&write.subject);
+        }
+        Self::ensure_subjects(client, &actors).await?;
+        Self::write_graph(client, table, vec![write], mode).await
     }
 
     async fn parallel_copy_reposts(
@@ -3322,23 +3274,6 @@ impl IndexerManager {
         let err = Self::copy_batch_insert_reposts(pool, &client, jobs, !bulk_load)
             .await
             .err();
-        (start.elapsed().as_millis(), count, err)
-    }
-
-    async fn parallel_copy_blocks(
-        pool: &Pool,
-        jobs: &[&ParsedJob<'_>],
-    ) -> (u128, usize, Option<WintermuteError>) {
-        let count = jobs.len();
-        if count == 0 {
-            return (0, 0, None);
-        }
-        let start = std::time::Instant::now();
-        let client = match pool.get().await {
-            Ok(c) => c,
-            Err(e) => return (0, count, Some(WintermuteError::Pool(e))),
-        };
-        let err = Self::copy_batch_insert_blocks(&client, jobs).await.err();
         (start.elapsed().as_millis(), count, err)
     }
 
@@ -3868,63 +3803,6 @@ impl IndexerManager {
         (created_at, sort_at)
     }
 
-    async fn copy_batch_insert_follows(
-        pool: &Pool,
-        client: &deadpool_postgres::Client,
-        jobs: &[&ParsedJob<'_>],
-        compute_agg: bool,
-    ) -> Result<(), WintermuteError> {
-        use crate::metrics;
-
-        if jobs.is_empty() {
-            return Ok(());
-        }
-
-        let mut follow_data: Vec<bulk::FollowCopyRow> = Vec::with_capacity(jobs.len());
-        let mut notif_rows: Vec<bulk::NotificationRow> = Vec::new();
-
-        for pj in jobs {
-            if let Some(record) = &pj.job.record {
-                let uri = pj.uri.to_string();
-                let subject = record.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-                let (created_at, sort_at) = Self::created_and_sort_at(record, &pj.job.indexed_at);
-                let (via, via_cid) = Self::extract_via(record);
-
-                if !subject.is_empty() {
-                    notif_rows.push(bulk::NotificationRow {
-                        did: subject.to_owned(),
-                        author: pj.did.clone(),
-                        record_uri: uri.clone(),
-                        record_cid: pj.job.cid.clone(),
-                        reason: "follow",
-                        reason_subject: None,
-                        sort_at,
-                    });
-                }
-
-                follow_data.push(bulk::FollowCopyRow {
-                    uri,
-                    cid: pj.job.cid.clone(),
-                    creator: pj.did.clone(),
-                    subject_did: subject.to_owned(),
-                    created_at,
-                    indexed_at: pj.job.indexed_at.clone(),
-                    via,
-                    via_cid,
-                });
-
-                metrics::INDEXER_FOLLOW_EVENTS_TOTAL.inc();
-            }
-        }
-
-        let (insert_result, notif_result) = futures::join!(
-            bulk::copy_insert_follows(client, &follow_data, compute_agg),
-            Self::insert_notifications_pooled(pool, &notif_rows, compute_agg)
-        );
-        insert_result?;
-        notif_result
-    }
-
     async fn copy_batch_insert_reposts(
         pool: &Pool,
         client: &deadpool_postgres::Client,
@@ -4005,144 +3883,11 @@ impl IndexerManager {
         notif_result
     }
 
-    async fn copy_batch_insert_blocks(
-        client: &deadpool_postgres::Client,
-        jobs: &[&ParsedJob<'_>],
-    ) -> Result<(), WintermuteError> {
-        use crate::metrics;
-
-        if jobs.is_empty() {
-            return Ok(());
-        }
-
-        let mut block_data: Vec<(String, String, String, String, String, String)> =
-            Vec::with_capacity(jobs.len());
-
-        for pj in jobs {
-            if let Some(record) = &pj.job.record {
-                let uri = pj.uri.to_string();
-                let subject = record.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-                let created_at = record
-                    .get("createdAt")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&pj.job.indexed_at);
-
-                block_data.push((
-                    uri,
-                    pj.job.cid.clone(),
-                    pj.did.clone(),
-                    subject.to_owned(),
-                    created_at.to_owned(),
-                    pj.job.indexed_at.clone(),
-                ));
-
-                metrics::INDEXER_BLOCK_EVENTS_TOTAL.inc();
-            }
-        }
-
-        bulk::copy_insert_blocks(client, &block_data).await
-    }
-
     pub async fn process_label_event(
         pool: &Pool,
         label_event: &crate::types::LabelEvent,
     ) -> Result<(), WintermuteError> {
-        use crate::metrics;
-
-        metrics::INDEXER_RECORDS_PROCESSED_TOTAL.inc();
-
-        let client = pool.get().await?;
-
-        // Process each label in the event
-        for label in &label_event.labels {
-            let cid = label.cid.as_deref().unwrap_or("");
-            let exp: Option<&str> = label.exp.as_deref();
-
-            // Upsert the label with its exact (src, uri, cid, val) key
-            let result = client
-                .execute(
-                    "INSERT INTO label (src, uri, cid, val, neg, cts, exp)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7)
-                     ON CONFLICT (src, uri, cid, val) DO UPDATE SET
-                       neg = EXCLUDED.neg,
-                       cts = EXCLUDED.cts,
-                       exp = EXCLUDED.exp",
-                    &[
-                        &label.src, &label.uri, &cid, &label.val, &label.neg, &label.cts, &exp,
-                    ],
-                )
-                .await;
-
-            match result {
-                Ok(_) => {
-                    if label.neg {
-                        tracing::info!(
-                            "negated label: src={} uri={} val={}",
-                            label.src,
-                            label.uri,
-                            label.val
-                        );
-                    } else {
-                        tracing::debug!(
-                            "indexed label: src={} uri={} val={}",
-                            label.src,
-                            label.uri,
-                            label.val
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::error!(
-                        "failed to insert label: src={} uri={} val={} neg={}: {e}",
-                        label.src,
-                        label.uri,
-                        label.val,
-                        label.neg
-                    );
-                    metrics::INDEXER_RECORDS_FAILED_TOTAL.inc();
-                }
-            }
-
-            // When a negation arrives, also negate ALL existing labels with
-            // matching (src, uri, val) regardless of CID. The appview hydration
-            // layer skips neg=true labels but does NOT use them to cancel other
-            // rows. If a negation arrives with a different CID than the original
-            // label, the ON CONFLICT upsert above creates a new row instead of
-            // updating the original, leaving the original takedown active.
-            if label.neg {
-                let negated = client
-                    .execute(
-                        "UPDATE label SET neg = true
-                         WHERE src = $1 AND uri = $2 AND val = $3 AND neg = false",
-                        &[&label.src, &label.uri, &label.val],
-                    )
-                    .await;
-
-                match negated {
-                    Ok(count) if count > 0 => {
-                        tracing::info!(
-                            "negated {count} additional label(s) with different CIDs: \
-                             src={} uri={} val={}",
-                            label.src,
-                            label.uri,
-                            label.val
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::error!(
-                            "failed to negate labels by (src, uri, val): \
-                             src={} uri={} val={}: {e}",
-                            label.src,
-                            label.uri,
-                            label.val
-                        );
-                    }
-                }
-            }
-        }
-
-        Ok(())
+        labels::store(pool, std::slice::from_ref(label_event)).await
     }
 
     async fn index_post(
@@ -4807,112 +4552,6 @@ impl IndexerManager {
         Ok(())
     }
 
-    async fn index_follow(
-        client: &deadpool_postgres::Client,
-        did: &str,
-        rkey: &str,
-        record: &serde_json::Value,
-        cid: &str,
-        indexed_at: &str,
-    ) -> Result<(), WintermuteError> {
-        let uri = record_uri(did, "app.bsky.graph.follow", rkey)?.to_string();
-        let subject = record.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-        let (created_at, sort_at) = Self::created_and_sort_at(record, indexed_at);
-        let (via, via_cid) = Self::extract_via(record);
-
-        // Ensure the follow subject also has an actor row (cached)
-        if !subject.is_empty() && !ACTOR_CACHE.contains_key(subject) {
-            Self::ensure_actor_exists(client, subject, indexed_at).await?;
-            if ACTOR_CACHE.len() < ACTOR_CACHE_MAX_SIZE {
-                ACTOR_CACHE.insert(subject.to_owned(), ());
-            }
-        }
-
-        let row_count = client
-            .execute(
-                "INSERT INTO follow (uri, cid, creator, \"subjectDid\", \"createdAt\", \"indexedAt\", via, \"viaCid\")
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                 ON CONFLICT DO NOTHING",
-                &[&uri, &cid, &did, &subject, &created_at, &indexed_at, &via, &via_cid],
-            )
-            .await?;
-
-        if row_count > 0 {
-            if let Err(e) = client
-                .execute(
-                    "INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \"reasonSubject\", \"sortAt\")
-                     VALUES ($1, $2, $3, $4, $5, $6, $7)
-                     ON CONFLICT (did, \"recordUri\", reason) DO NOTHING",
-                    &[&subject, &did, &uri, &cid, &"follow", &None::<String>, &sort_at],
-                )
-                .await
-            {
-                tracing::warn!("failed to insert follow notification for {uri}: {e}");
-            }
-
-            client
-                .execute(
-                    "INSERT INTO profile_agg (did, \"followersCount\")
-                     VALUES ($1, 1)
-                     ON CONFLICT (did) DO UPDATE SET \"followersCount\" = profile_agg.\"followersCount\" + 1",
-                    &[&subject],
-                )
-                .await?;
-
-            client
-                .execute(
-                    "INSERT INTO profile_agg (did, \"followsCount\")
-                     VALUES ($1, 1)
-                     ON CONFLICT (did) DO UPDATE SET \"followsCount\" = profile_agg.\"followsCount\" + 1",
-                    &[&did],
-                )
-                .await?;
-        }
-
-        Ok(())
-    }
-
-    async fn delete_follow(
-        client: &deadpool_postgres::Client,
-        did: &str,
-        rkey: &str,
-    ) -> Result<(), WintermuteError> {
-        let uri = record_uri(did, "app.bsky.graph.follow", rkey)?.to_string();
-
-        // Fetch creator and subjectDid before deleting so we can decrement aggregate counts
-        let row = client
-            .query_opt(
-                "SELECT creator, \"subjectDid\" FROM follow WHERE uri = $1",
-                &[&uri],
-            )
-            .await?;
-
-        client
-            .execute("DELETE FROM follow WHERE uri = $1", &[&uri])
-            .await?;
-
-        if let Some(row) = row {
-            let creator: String = row.get("creator");
-            let subject_did: String = row.get("subjectDid");
-
-            client
-                .execute(
-                    "UPDATE profile_agg SET \"followsCount\" = GREATEST(\"followsCount\" - 1, 0) WHERE did = $1",
-                    &[&creator],
-                )
-                .await?;
-
-            client
-                .execute(
-                    "UPDATE profile_agg SET \"followersCount\" = GREATEST(\"followersCount\" - 1, 0) WHERE did = $1",
-                    &[&subject_did],
-                )
-                .await?;
-        }
-
-        Ok(())
-    }
-
     async fn index_repost(
         client: &deadpool_postgres::Client,
         did: &str,
@@ -5042,53 +4681,6 @@ impl IndexerManager {
                 .await?;
         }
 
-        Ok(())
-    }
-
-    async fn index_block(
-        client: &deadpool_postgres::Client,
-        did: &str,
-        rkey: &str,
-        record: &serde_json::Value,
-        cid: &str,
-        indexed_at: &str,
-    ) -> Result<(), WintermuteError> {
-        let uri = record_uri(did, "app.bsky.graph.block", rkey)?.to_string();
-        let subject = record.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-        let created_at = record
-            .get("createdAt")
-            .and_then(|v| v.as_str())
-            .unwrap_or(indexed_at);
-
-        // Ensure the block subject also has an actor row (cached)
-        if !subject.is_empty() && !ACTOR_CACHE.contains_key(subject) {
-            Self::ensure_actor_exists(client, subject, indexed_at).await?;
-            if ACTOR_CACHE.len() < ACTOR_CACHE_MAX_SIZE {
-                ACTOR_CACHE.insert(subject.to_owned(), ());
-            }
-        }
-
-        client
-            .execute(
-                "INSERT INTO actor_block (uri, cid, creator, \"subjectDid\", \"createdAt\", \"indexedAt\")
-                 VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT DO NOTHING",
-                &[&uri, &cid, &did, &subject, &created_at, &indexed_at],
-            )
-            .await?;
-
-        Ok(())
-    }
-
-    async fn delete_block(
-        client: &deadpool_postgres::Client,
-        did: &str,
-        rkey: &str,
-    ) -> Result<(), WintermuteError> {
-        let uri = record_uri(did, "app.bsky.graph.block", rkey)?.to_string();
-        client
-            .execute("DELETE FROM actor_block WHERE uri = $1", &[&uri])
-            .await?;
         Ok(())
     }
 
@@ -5281,92 +4873,6 @@ impl IndexerManager {
         let uri = record_uri(did, "app.bsky.graph.list", rkey)?.to_string();
         client
             .execute("DELETE FROM list WHERE uri = $1", &[&uri])
-            .await?;
-        Ok(())
-    }
-
-    async fn index_list_item(
-        client: &deadpool_postgres::Client,
-        did: &str,
-        rkey: &str,
-        record: &serde_json::Value,
-        cid: &str,
-        indexed_at: &str,
-    ) -> Result<(), WintermuteError> {
-        let uri = record_uri(did, "app.bsky.graph.listitem", rkey)?.to_string();
-        let list_uri = record.get("list").and_then(|v| v.as_str());
-        let subject = record.get("subject").and_then(|v| v.as_str());
-        let created_at = record
-            .get("createdAt")
-            .and_then(|v| v.as_str())
-            .unwrap_or(indexed_at);
-
-        // Ensure the list item subject also has an actor row
-        if let Some(subj) = subject {
-            if !subj.is_empty() {
-                Self::ensure_actor_exists(client, subj, indexed_at).await?;
-            }
-        }
-
-        client
-            .execute(
-                "INSERT INTO list_item (uri, cid, creator, \"listUri\", \"subjectDid\", \"createdAt\", \"indexedAt\")
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)
-                 ON CONFLICT DO NOTHING",
-                &[&uri, &cid, &did, &list_uri, &subject, &created_at, &indexed_at],
-            )
-            .await?;
-
-        Ok(())
-    }
-
-    async fn delete_list_item(
-        client: &deadpool_postgres::Client,
-        did: &str,
-        rkey: &str,
-    ) -> Result<(), WintermuteError> {
-        let uri = record_uri(did, "app.bsky.graph.listitem", rkey)?.to_string();
-        client
-            .execute("DELETE FROM list_item WHERE uri = $1", &[&uri])
-            .await?;
-        Ok(())
-    }
-
-    async fn index_list_block(
-        client: &deadpool_postgres::Client,
-        did: &str,
-        rkey: &str,
-        record: &serde_json::Value,
-        cid: &str,
-        indexed_at: &str,
-    ) -> Result<(), WintermuteError> {
-        let uri = record_uri(did, "app.bsky.graph.listblock", rkey)?.to_string();
-        let subject = record.get("subject").and_then(|v| v.as_str());
-        let created_at = record
-            .get("createdAt")
-            .and_then(|v| v.as_str())
-            .unwrap_or(indexed_at);
-
-        client
-            .execute(
-                "INSERT INTO list_block (uri, cid, creator, \"subjectUri\", \"createdAt\", \"indexedAt\")
-                 VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT DO NOTHING",
-                &[&uri, &cid, &did, &subject, &created_at, &indexed_at],
-            )
-            .await?;
-
-        Ok(())
-    }
-
-    async fn delete_list_block(
-        client: &deadpool_postgres::Client,
-        did: &str,
-        rkey: &str,
-    ) -> Result<(), WintermuteError> {
-        let uri = record_uri(did, "app.bsky.graph.listblock", rkey)?.to_string();
-        client
-            .execute("DELETE FROM list_block WHERE uri = $1", &[&uri])
             .await?;
         Ok(())
     }

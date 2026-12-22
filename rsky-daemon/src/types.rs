@@ -295,6 +295,22 @@ pub enum WriterStatus {
     Takendown,
     Deactivated,
     Suspended,
+    /// The writer's account moved to a PDS that has no repo for it; records read before the move are kept.
+    Missing,
+    /// The space moved to a PDS that does not list this writer; records read before the move are kept.
+    Unlisted,
+}
+
+impl WriterStatus {
+    /// The status of a writer whose repo cannot be read because of `err`.
+    pub(crate) const fn of(err: &DaemonError) -> Self {
+        match err {
+            DaemonError::RepoTakendown => Self::Takendown,
+            DaemonError::RepoDeactivated => Self::Deactivated,
+            DaemonError::RepoMissing => Self::Missing,
+            _ => Self::Suspended,
+        }
+    }
 }
 
 /// Persisted synchronization head for one writer repo in a space.
@@ -305,6 +321,8 @@ pub struct RepoHead {
     pub data: [u8; 32],
     pub lthash_state: [u8; 2048],
     pub status: WriterStatus,
+    /// The PDS the repo was last read from, in a store that tracks it.
+    pub host: Option<Url>,
 }
 
 /// Persisted space-level metadata.
@@ -314,6 +332,8 @@ pub struct SpaceMeta {
     pub space_rev: Option<Tid>,
     pub last_synced_at: Option<DateTime<Utc>>,
     pub authority_pds: Option<Url>,
+    /// The PDS all writers were last listed from, in a store that tracks it.
+    pub listed_pds: Option<Url>,
 }
 
 /// Push notification registration config passed to `authorizeSpaceSync`.
@@ -343,6 +363,10 @@ pub struct SpaceSyncerConfig {
     pub space: SpaceId,
     pub notify: Option<NotifyConfig>,
     pub clock: Arc<dyn Clock>,
+    /// The maximum age of the last full listing of writers before another is made; unset, only after three days without a sweep.
+    pub relist_after: Option<chrono::Duration>,
+    /// Whether a PDS with no repo for a writer must confirm it has the account, and records missing on a PDS's first read are kept.
+    pub confirms_empty: bool,
 }
 
 impl SpaceSyncerConfig {
@@ -351,6 +375,8 @@ impl SpaceSyncerConfig {
             space,
             notify: None,
             clock: Arc::new(SystemClock),
+            relist_after: None,
+            confirms_empty: false,
         }
     }
 }

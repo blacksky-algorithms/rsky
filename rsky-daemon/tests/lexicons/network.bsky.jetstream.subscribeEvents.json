@@ -1,0 +1,190 @@
+{
+  "lexicon": 1,
+  "id": "network.bsky.jetstream.subscribeEvents",
+  "defs": {
+    "main": {
+      "type": "subscription",
+      "description": "Stream every archived and live Jetstream event in seq order, framed per the xrpc.v1.json subprotocol. The kinds, dids, and collections filters are independent predicates ANDed together; each is match-all when omitted. See the parameter and error descriptions for cursor, filtering, and compression semantics.",
+      "subprotocol": "xrpc.v1.json",
+      "parameters": {
+        "type": "params",
+        "properties": {
+          "cursor": {
+            "type": "integer",
+            "description": "Resume position, inclusive: the server replays events with seq >= cursor and the client dedups the overlap. Values >= 1e15 are interpreted as a unix-microseconds timestamp instead of a seq and translated to the first seq witnessed at or after that instant; a timestamp below the retention floor clamps up to the floor and an #info OutdatedCursor frame is sent. Omitted: start at the live tip."
+          },
+          "kinds": {
+            "type": "array",
+            "maxLength": 5,
+            "items": { "type": "string", "enum": ["commit", "identity", "account", "sync", "scope"] },
+            "description": "Event kinds to receive; values are the message $type fragment names. Omitted or empty: all kinds, including lifecycle markers. Explicit exclusion of sync, scope, or account excludes the corresponding folding markers. Unknown values are rejected pre-upgrade with HTTP 400 (InvalidRequest)."
+          },
+          "dids": {
+            "type": "array",
+            "items": { "type": "string", "format": "did" },
+            "maxLength": 10000,
+            "description": "Author DIDs to receive events for. Space-wide deletion markers bypass this filter; repo-specific markers are narrowed by author. Omitted or empty: all authors."
+          },
+          "collections": {
+            "type": "array",
+            "items": { "type": "string" },
+            "maxLength": 100,
+            "description": "Collection NSIDs or '<prefix>.*' patterns; constrains which commit events are delivered. Non-commit kinds are unaffected — combine with kinds=commit for a commits-only collection stream. Rejected pre-upgrade with HTTP 400 (InvalidRequest) when kinds is set and excludes commit, since the filter could never apply. Omitted or empty: all collections."
+          },
+          "maxMessageSizeBytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "default": 0,
+            "description": "Skip events whose uncompressed frame (envelope included) exceeds this many bytes. 0 (default) means no limit."
+          },
+          "zstdDictionary": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Jetstream extension: opt into dict-zstd frame compression with the given zstd dictionary ID (obtained via network.bsky.jetstream.getZstdDictionary). Frames then arrive as binary websocket messages, each one zstd frame whose decompressed bytes are exactly the xrpc.v1.json text frame. An unknown or retired ID is rejected pre-upgrade with HTTP 400 carrying the current ID."
+          }
+        }
+      },
+      "message": {
+        "schema": {
+          "type": "union",
+          "refs": ["#commit", "#identity", "#account", "#sync", "#scope", "#info"]
+        }
+      },
+      "errors": [
+        {
+          "name": "ConsumerTooSlow",
+          "description": "The client is far behind the live tip AND reading below the server's floor rate for a sustained window; the server drops adversarially-slow readers. A merely-slow-but-progressing reader is never dropped."
+        },
+        {
+          "name": "CursorTooOld",
+          "description": "Rejected pre-upgrade with HTTP 400, never as a stream error frame: the requested seq cursor is below the server's retention floor. The message carries the floor seq; archive-backfilling clients re-enter backfill from their last durable seq."
+        },
+        {
+          "name": "UnknownZstdDictionary",
+          "description": "Rejected pre-upgrade with HTTP 400, never as a stream error frame: the zstdDictionary ID is unknown or retired. The message carries the current dictionary ID; re-fetch via network.bsky.jetstream.getZstdDictionary."
+        }
+      ]
+    },
+    "commit": {
+      "type": "object",
+      "description": "A single record mutation (create, update, or delete).",
+      "required": ["seq", "did", "time", "rev", "operation", "collection", "rkey"],
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "description": "Jetstream's monotonic per-event sequence number; the stream cursor."
+        },
+        "did": { "type": "string", "format": "did" },
+        "space": { "type": "string", "description": "Original SpaceRef namespace. Absent means a public record." },
+        "time": {
+          "type": "string",
+          "format": "datetime",
+          "description": "The event's display timestamp, microsecond precision: when Jetstream witnessed the event, unless an operator timestamp import overrode it. Timestamp cursors translate against the witnessed time, so after an import this value may not be a faithful resume position."
+        },
+        "rev": {
+          "type": "string",
+          "format": "tid",
+          "description": "The repo rev of the commit that produced this op."
+        },
+        "operation": { "type": "string", "knownValues": ["create", "update", "delete"] },
+        "collection": {
+          "type": "string",
+          "format": "nsid",
+          "description": "Collection NSID of the record."
+        },
+        "rkey": { "type": "string", "format": "record-key", "description": "Record key." },
+        "record": {
+          "type": "unknown",
+          "description": "The record decoded to JSON. Absent for deletes."
+        },
+        "cid": {
+          "type": "string",
+          "format": "cid",
+          "description": "CID of the record. Absent for deletes."
+        }
+      }
+    },
+    "identity": {
+      "type": "object",
+      "description": "An identity change (handle or DID document update), wrapping the upstream firehose event verbatim.",
+      "required": ["seq", "did", "time", "identity"],
+      "properties": {
+        "seq": { "type": "integer" },
+        "did": { "type": "string", "format": "did" },
+        "time": {
+          "type": "string",
+          "format": "datetime",
+          "description": "The time Jetstream witnessed this event, microsecond precision. Timestamp imports apply only to record (commit) events, so this is always the witnessed time."
+        },
+        "identity": {
+          "type": "ref",
+          "ref": "com.atproto.sync.subscribeRepos#identity",
+          "description": "The upstream event; its seq and time are the upstream relay's, not Jetstream's."
+        }
+      }
+    },
+    "account": {
+      "type": "object",
+      "description": "An account status change (active/deactivated/deleted/...), wrapping the upstream firehose event verbatim.",
+      "required": ["seq", "did", "time", "account"],
+      "properties": {
+        "seq": { "type": "integer" },
+        "did": { "type": "string", "format": "did" },
+        "time": {
+          "type": "string",
+          "format": "datetime",
+          "description": "The time Jetstream witnessed this event, microsecond precision. Timestamp imports apply only to record (commit) events, so this is always the witnessed time."
+        },
+        "account": {
+          "type": "ref",
+          "ref": "com.atproto.sync.subscribeRepos#account",
+          "description": "The upstream event; its seq and time are the upstream relay's, not Jetstream's."
+        }
+      }
+    },
+    "sync": {
+      "type": "object",
+      "description": "An archived #sync event (broken commit chain; consumers should resync the repo), wrapping the upstream firehose event verbatim. Never emitted on the legacy v1 /subscribe wire.",
+      "required": ["seq", "did", "time", "sync"],
+      "properties": {
+        "seq": { "type": "integer" },
+        "did": { "type": "string", "format": "did" },
+        "space": { "type": "string", "description": "Original SpaceRef namespace. Absent resets only the public repository." },
+        "time": {
+          "type": "string",
+          "format": "datetime",
+          "description": "The time Jetstream witnessed this event, microsecond precision. Timestamp imports apply only to record (commit) events, so this is always the witnessed time."
+        },
+        "sync": {
+          "type": "ref",
+          "ref": "com.atproto.sync.subscribeRepos#sync",
+          "description": "The upstream event; its seq and time are the upstream relay's, not Jetstream's."
+        }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "description": "Sequenced service-owned lifecycle statement, not an authored deletion or revision. Delivered through ordinary archive and live replay.",
+      "required": ["seq", "time", "space", "operation"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "time": { "type": "string", "format": "datetime" },
+        "space": { "type": "string", "description": "Original SpaceRef namespace." },
+        "operation": { "type": "string", "enum": ["repoRemoved", "spaceDeleted"] },
+        "did": { "type": "string", "format": "did", "description": "Required for repoRemoved; absent for spaceDeleted." },
+        "cause": { "type": "string" },
+        "lastKnownRev": { "type": "string", "description": "Last observed source revision, never an authored removal revision." }
+      }
+    },
+    "info": {
+      "type": "object",
+      "description": "An advisory, non-fatal notice about the stream (mirrors com.atproto.sync.subscribeRepos#info). Carries no seq and does not advance the cursor. OutdatedCursor is sent as the first frame when a unix-microseconds timestamp cursor below the retention floor was clamped up to the floor; the message names the seq actually resumed from.",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "knownValues": ["OutdatedCursor"] },
+        "message": { "type": "string" }
+      }
+    }
+  }
+}

@@ -17,6 +17,10 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             .last_synced_at
             .map(|ts| now.signed_duration_since(ts) > ChronoDuration::hours(OFFLINE_RESWEEP_HOURS))
             .unwrap_or(true);
+        if let Some(after) = self.config.relist_after {
+            let last = *self.listed_all_at.lock().await;
+            full_resweep |= last.is_none_or(|at| now.signed_duration_since(at) >= after);
+        }
         let cursor = if full_resweep {
             None
         } else {
@@ -75,13 +79,18 @@ impl<S: SpaceStore> SpaceSyncer<S> {
                     if full_resweep {
                         active_in_full_resweep.remove(&repo_did);
                     }
-                    self.store.remove_repo(&repo_did, None).await?;
+                    let is_old_news = full_resweep
+                        && self.config.relist_after.is_some()
+                        && self.store.repo_head(&repo_did).await?.is_none();
+                    if !is_old_news {
+                        self.store.remove_repo(&repo_did, None).await?;
+                        report.writers_removed += 1;
+                    }
                     if report.writers_failed == 0
                         && max_space_rev.as_ref().is_none_or(|cur| &sr > cur)
                     {
                         max_space_rev = Some(sr);
                     }
-                    report.writers_removed += 1;
                 }
                 WriterEntry::RepoWrite {
                     repo,
@@ -124,11 +133,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
                                 return Err(err)
                             }
                             ErrorDisposition::WriterUnavailable => {
-                                let status = match err {
-                                    DaemonError::RepoTakendown => WriterStatus::Takendown,
-                                    DaemonError::RepoDeactivated => WriterStatus::Deactivated,
-                                    _ => WriterStatus::Suspended,
-                                };
+                                let status = WriterStatus::of(&err);
                                 self.store.set_writer_status(&repo_did, status).await?;
                                 report.writers_unavailable += 1;
                                 if report.writers_failed == 0
@@ -138,7 +143,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
                                 }
                             }
                             ErrorDisposition::WriterEmpty => {
-                                self.store.remove_repo(&repo_did, None).await?;
+                                self.store.empty_repo(&repo_did).await?;
                                 report.writers_removed += 1;
                                 if report.writers_failed == 0
                                     && max_space_rev.as_ref().is_none_or(|cur| &sr > cur)
@@ -155,14 +160,30 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             }
         }
 
-        // On >72h full resweep, drop any locally stored repo missing from the live writer set.
+        // A full resweep drops stored repos missing from the live writer set, except on the first listing from a PDS the space moved to.
         if full_resweep {
+            let is_moved = self.config.confirms_empty
+                && (meta.listed_pds.as_ref()).is_some_and(|from| *from != authority_id.pds_url);
             for local_repo in self.store.list_repos().await? {
-                if !active_in_full_resweep.contains(&local_repo) {
+                if active_in_full_resweep.contains(&local_repo) {
+                    continue;
+                }
+                let head = self.store.repo_head(&local_repo).await?;
+                if head.is_some_and(|head| head.status == WriterStatus::Unlisted) {
+                    continue;
+                }
+                if is_moved {
+                    let (space, did) = (self.config.space.space_ref(), local_repo.as_str());
+                    tracing::warn!(space, did, pds = %authority_id.pds_url, "keeping the records of a writer that the PDS the space moved to does not list");
+                    let unlisted = WriterStatus::Unlisted;
+                    self.store.set_writer_status(&local_repo, unlisted).await?;
+                    report.writers_unavailable += 1;
+                } else {
                     self.store.remove_repo(&local_repo, None).await?;
                     report.writers_removed += 1;
                 }
             }
+            *self.listed_all_at.lock().await = Some(now);
         }
 
         // Re-read metadata before saving so authority_pds / concurrent advances are preserved.
@@ -178,6 +199,9 @@ impl<S: SpaceStore> SpaceSyncer<S> {
                 }
             }
             latest_meta.last_synced_at = Some(now);
+        }
+        if full_resweep {
+            latest_meta.listed_pds = Some(authority_id.pds_url.clone());
         }
         latest_meta.authority_pds = Some(authority_id.pds_url);
         self.store.save_space_meta(&latest_meta).await?;
@@ -240,7 +264,10 @@ mod tests {
                 std::time::Duration::from_secs(5),
             )
             .unwrap(),
-            resolver: Arc::new(StaticResolver { url, kem }),
+            resolver: Arc::new(StaticResolver {
+                url: url.clone(),
+                kem,
+            }),
             metrics: Arc::new(NoopMetrics),
             max_blob_bytes: crate::sync::DEFAULT_MAX_BLOB_BYTES,
         };
@@ -450,17 +477,38 @@ mod tests {
                 space_rev: Some(Tid::parse("3jzfcijpj2z2a").unwrap()),
                 last_synced_at: Some(chrono::Utc::now()),
                 authority_pds: None,
+                listed_pds: None,
             })
             .await
             .unwrap();
         let syncer3 = SpaceSyncer::new(
             SpaceSyncerConfig::new(space.clone()),
-            store3,
+            store3.clone(),
             Arc::new(NoopAuthProvider),
             resources.clone(),
         );
         let report3 = syncer3.sweep().await.unwrap();
         assert!(report3.full_resweep);
+        let listed_from = store3.space_meta().await.unwrap().listed_pds;
+        assert_eq!(listed_from, Some(url.clone()));
+
+        // Only a full listing records which PDS all writers were listed from.
+        let partly = Arc::new(InMemoryStore::new(space.clone()));
+        let before = Url::parse("https://before.example").unwrap();
+        let mut meta = partly.space_meta().await.unwrap();
+        meta.space_rev = Some(Tid::parse("3jzfcijpj2z2b").unwrap());
+        meta.last_synced_at = Some(chrono::Utc::now());
+        meta.listed_pds = Some(before.clone());
+        partly.save_space_meta(&meta).await.unwrap();
+        let syncer = SpaceSyncer::new(
+            SpaceSyncerConfig::new(space.clone()),
+            partly.clone(),
+            Arc::new(NoopAuthProvider),
+            resources.clone(),
+        );
+        assert!(!syncer.sweep().await.unwrap().full_resweep);
+        let listed_from = partly.space_meta().await.unwrap().listed_pds;
+        assert_eq!(listed_from, Some(before));
 
         // 6. Full resweep with RepoRemoved entry + already-synced writer + mid-sweep SpaceDeleted.
         server.reset().await;
@@ -504,6 +552,7 @@ mod tests {
                     data: [1u8; 32],
                     lthash_state: [0u8; 2048],
                     status: WriterStatus::Active,
+                    host: None,
                 },
             )
             .await
