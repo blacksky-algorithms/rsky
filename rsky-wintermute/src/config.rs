@@ -211,6 +211,8 @@ pub static DB_POOL_SIZE: LazyLock<usize> = LazyLock::new(|| {
 const DEFAULT_DB_WAIT_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_DB_CREATE_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_DB_RECYCLE_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_DB_MAX_CONNECTION_AGE_SECS: u64 = 3600;
+const CONNECTION_REAPER_TICK: Duration = Duration::from_secs(5);
 
 /// Parse a timeout given in whole seconds. An absent or unparseable value falls back to
 /// `default_secs`; an explicit `0` means "no timeout" and maps to [`None`].
@@ -241,6 +243,20 @@ pub static DB_CREATE_TIMEOUT: LazyLock<Option<Duration>> =
 /// How long to wait for an existing connection to be recycled for reuse.
 pub static DB_RECYCLE_TIMEOUT: LazyLock<Option<Duration>> =
     LazyLock::new(|| timeout_from_env("DB_RECYCLE_TIMEOUT_SECS", DEFAULT_DB_RECYCLE_TIMEOUT_SECS));
+
+/// How long a pooled connection may live before it is closed and replaced; `0` disables.
+/// Each connection lives up to a tenth longer than this, by a spread of its own.
+///
+/// Every connection carries the bulk staging temp tables, and a temp table keeps the
+/// `relfrozenxid` of its last write for as long as its session lives. Autovacuum cannot
+/// vacuum another session's temp tables, so a connection that stops writing to them holds
+/// back the whole database's `datfrozenxid` until Postgres refuses new transaction IDs.
+pub static DB_MAX_CONNECTION_AGE: LazyLock<Option<Duration>> = LazyLock::new(|| {
+    timeout_from_env(
+        "DB_MAX_CONNECTION_AGE_SECS",
+        DEFAULT_DB_MAX_CONNECTION_AGE_SECS,
+    )
+});
 
 /// Build the [`Timeouts`] every pool in this crate shares.
 #[must_use]
@@ -288,6 +304,59 @@ pub fn create_pg_pool(
     database_url: &str,
     pool_config: deadpool_postgres::PoolConfig,
 ) -> Result<deadpool_postgres::Pool, crate::types::WintermuteError> {
+    let max_age = *DB_MAX_CONNECTION_AGE;
+    let pool = build_pg_pool(database_url, pool_config, max_age)?;
+    if let Some(max_age) = max_age {
+        drop(spawn_connection_reaper(&pool, max_age));
+    }
+    Ok(pool)
+}
+
+/// Up to a tenth of `max_age`, so connections opened together do not all reconnect, and
+/// rerun their session setup, in the same moment.
+fn max_age_spread(seed: u64, max_age: Duration) -> Duration {
+    let thousandths = u32::try_from(seed % 1000).unwrap_or_default();
+    max_age / 10_000 * thousandths
+}
+
+fn past_max_age(metrics: &deadpool_postgres::Metrics, max_age: Option<Duration>) -> bool {
+    use std::hash::{Hash, Hasher};
+
+    max_age.is_some_and(|max_age| {
+        let mut created = std::hash::DefaultHasher::new();
+        metrics.created.hash(&mut created);
+        metrics.age() >= max_age.saturating_add(max_age_spread(created.finish(), max_age))
+    })
+}
+
+/// Close idle connections past `max_age`. The checkout hook only sees connections that are
+/// handed out again, so a pool that goes quiet needs this sweep.
+fn spawn_connection_reaper(
+    pool: &deadpool_postgres::Pool,
+    max_age: Duration,
+) -> std::thread::JoinHandle<()> {
+    let pool = pool.weak();
+    let tick = max_age.min(CONNECTION_REAPER_TICK);
+    std::thread::spawn(move || {
+        while let Some(pool) = pool.upgrade() {
+            let closed = pool
+                .retain(|_, metrics| !past_max_age(&metrics, Some(max_age)))
+                .removed
+                .len();
+            drop(pool);
+            if closed > 0 {
+                tracing::debug!(closed, "closed idle connections past their maximum age");
+            }
+            std::thread::sleep(tick);
+        }
+    })
+}
+
+fn build_pg_pool(
+    database_url: &str,
+    pool_config: deadpool_postgres::PoolConfig,
+    max_age: Option<Duration>,
+) -> Result<deadpool_postgres::Pool, crate::types::WintermuteError> {
     use crate::types::WintermuteError;
 
     let mut cfg = deadpool_postgres::Config::new();
@@ -300,6 +369,15 @@ pub fn create_pg_pool(
     cfg.builder(deadpool_postgres::tokio_postgres::NoTls)
         .map_err(|e| WintermuteError::Other(format!("pool config invalid: {e}")))?
         .runtime(deadpool_postgres::Runtime::Tokio1)
+        .pre_recycle(deadpool_postgres::Hook::sync_fn(move |_, metrics| {
+            if past_max_age(metrics, max_age) {
+                tracing::debug!("closing a pooled connection past its maximum age");
+                return Err(deadpool_postgres::HookError::message(
+                    "connection past its maximum age",
+                ));
+            }
+            Ok(())
+        }))
         .post_recycle(deadpool_postgres::Hook::async_fn(|client, _| {
             Box::pin(async move {
                 client
@@ -564,5 +642,167 @@ mod tests {
         // Config::options replaces what the URL carried, and the URL is where the
         // deployment supplies -csearch_path. This must never move back there.
         assert!(!SESSION_SETUP_SQL.contains("search_path"));
+    }
+
+    const LOCAL_TEST_DATABASE_URL: &str = "postgresql://postgres:postgres@localhost:5432/bsky_test";
+
+    fn test_database_url() -> String {
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| LOCAL_TEST_DATABASE_URL.to_owned())
+    }
+
+    fn test_pool(max_size: usize, max_age: Option<Duration>) -> deadpool_postgres::Pool {
+        build_pg_pool(&test_database_url(), pg_pool_config(max_size), max_age)
+            .expect("test pool builds")
+    }
+
+    async fn checkouts_survived(pool: &deadpool_postgres::Pool) -> usize {
+        let client = pool.get().await.unwrap();
+        deadpool_postgres::Client::metrics(&client).recycle_count
+    }
+
+    fn metrics_aged(age: Duration) -> deadpool_postgres::Metrics {
+        deadpool_postgres::Metrics {
+            created: std::time::Instant::now().checked_sub(age).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn max_connection_age_is_bounded_by_default() {
+        assert_eq!(
+            *DB_MAX_CONNECTION_AGE,
+            Some(Duration::from_secs(DEFAULT_DB_MAX_CONNECTION_AGE_SECS))
+        );
+    }
+
+    #[test]
+    fn a_connection_is_past_its_maximum_age_only_once_it_has_lived_that_long() {
+        let max_age = Duration::from_secs(60);
+        assert!(!past_max_age(&metrics_aged(Duration::ZERO), Some(max_age)));
+        assert!(!past_max_age(
+            &metrics_aged(max_age - Duration::from_secs(1)),
+            Some(max_age)
+        ));
+        assert!(past_max_age(
+            &metrics_aged(max_age * 11 / 10),
+            Some(max_age)
+        ));
+        assert!(past_max_age(&metrics_aged(max_age * 2), Some(max_age)));
+    }
+
+    #[test]
+    fn the_maximum_age_spread_stays_under_a_tenth() {
+        let max_age = Duration::from_secs(1000);
+        assert_eq!(max_age_spread(0, max_age), Duration::ZERO);
+        assert_eq!(max_age_spread(500, max_age), Duration::from_secs(50));
+        assert_eq!(max_age_spread(999, max_age), Duration::from_millis(99_900));
+        assert_eq!(max_age_spread(1000, max_age), Duration::ZERO);
+        assert_eq!(
+            max_age_spread(u64::MAX, max_age),
+            Duration::from_millis(61_500)
+        );
+    }
+
+    #[test]
+    fn the_largest_maximum_age_never_expires_a_connection() {
+        assert_eq!(
+            max_age_spread(999, Duration::MAX),
+            Duration::MAX / 10_000 * 999
+        );
+        for max_age in [Duration::MAX, Duration::from_secs(u64::MAX)] {
+            assert!(!past_max_age(
+                &metrics_aged(Duration::from_secs(60)),
+                Some(max_age)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_largest_maximum_age_keeps_connections() {
+        let max_age = Duration::from_secs(u64::MAX);
+        let pool = test_pool(1, Some(max_age));
+        assert_eq!(checkouts_survived(&pool).await, 0);
+        assert_eq!(checkouts_survived(&pool).await, 1);
+        let swept = pool.retain(|_, metrics| !past_max_age(&metrics, Some(max_age)));
+        assert!(swept.removed.is_empty());
+    }
+
+    #[test]
+    fn a_connection_never_ages_out_when_the_maximum_age_is_disabled() {
+        assert!(!past_max_age(&metrics_aged(Duration::from_secs(60)), None));
+    }
+
+    #[tokio::test]
+    async fn a_connection_within_its_maximum_age_is_reused() {
+        for max_age in [None, Some(Duration::from_secs(3600))] {
+            let pool = test_pool(1, max_age);
+            assert_eq!(checkouts_survived(&pool).await, 0);
+            assert_eq!(checkouts_survived(&pool).await, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_past_its_maximum_age_is_replaced_on_checkout() {
+        let max_age = Duration::from_millis(50);
+        let pool = test_pool(1, Some(max_age));
+        assert_eq!(checkouts_survived(&pool).await, 0);
+        tokio::time::sleep(max_age * 2).await;
+        assert_eq!(checkouts_survived(&pool).await, 0);
+        assert_eq!(pool.status().size, 1);
+    }
+
+    #[tokio::test]
+    async fn a_replacement_connection_has_its_own_staging_tables() {
+        let max_age = Duration::from_millis(50);
+        let pool = test_pool(1, Some(max_age));
+        drop(pool.get().await.unwrap());
+        tokio::time::sleep(max_age * 2).await;
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute("TRUNCATE _bulk_actor")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_reaper_closes_idle_connections_past_their_maximum_age() {
+        let max_age = Duration::from_millis(50);
+        let pool = test_pool(2, Some(max_age));
+        drop(pool.get().await.unwrap());
+        assert_eq!(pool.status().size, 1);
+
+        let reaper = spawn_connection_reaper(&pool, max_age);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while pool.status().size > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the idle connection is closed");
+
+        drop(pool);
+        tokio::task::spawn_blocking(move || reaper.join())
+            .await
+            .unwrap()
+            .expect("the reaper stops once its pool is gone");
+    }
+
+    #[tokio::test]
+    async fn the_reaper_leaves_a_checked_out_connection_alone() {
+        let max_age = Duration::from_millis(50);
+        let pool = test_pool(1, Some(max_age));
+        let client = pool.get().await.unwrap();
+        let reaper = spawn_connection_reaper(&pool, max_age);
+        tokio::time::sleep(max_age * 4).await;
+        client.batch_execute("SELECT 1").await.unwrap();
+        assert_eq!(pool.status().size, 1);
+
+        drop(client);
+        drop(pool);
+        tokio::task::spawn_blocking(move || reaper.join())
+            .await
+            .unwrap()
+            .expect("the reaper stops once its pool is gone");
     }
 }
