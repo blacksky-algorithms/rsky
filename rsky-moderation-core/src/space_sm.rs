@@ -76,7 +76,9 @@ pub struct SpaceStatusRecord {
     pub record_cid: Option<String>,
     pub review_state: String,
     pub takendown: bool,
-    pub appealed: bool,
+    pub appealed: Option<bool>,
+    pub last_appealed_at: Option<String>,
+    pub comment: Option<String>,
     pub mute_until: Option<String>,
     pub suspend_until: Option<String>,
     pub last_reported_at: Option<String>,
@@ -263,7 +265,11 @@ fn str_field(event: &Value, key: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn duration_hours(event: &Value, required: bool) -> Result<Option<i64>, ModError> {
+fn duration_hours(
+    event: &Value,
+    required: bool,
+    allow_zero: bool,
+) -> Result<Option<i64>, ModError> {
     match event.get("durationInHours") {
         None | Some(Value::Null) if !required => Ok(None),
         None | Some(Value::Null) => Err(ModError::InvalidRequest(
@@ -273,7 +279,7 @@ fn duration_hours(event: &Value, required: bool) -> Result<Option<i64>, ModError
             let hours = v.as_i64().ok_or_else(|| {
                 ModError::InvalidRequest("durationInHours must be an integer".to_owned())
             })?;
-            if hours <= 0 {
+            if hours < 0 || (!allow_zero && hours == 0) {
                 return Err(ModError::InvalidRequest(
                     "durationInHours must be positive".to_owned(),
                 ));
@@ -331,7 +337,9 @@ fn fresh_status(tenant_did: &str, parts: &SubjectParts, now_iso: &str) -> SpaceS
         record_cid: parts.record_cid.clone(),
         review_state: REVIEW_NONE.to_owned(),
         takendown: false,
-        appealed: false,
+        appealed: None,
+        last_appealed_at: None,
+        comment: None,
         mute_until: None,
         suspend_until: None,
         last_reported_at: None,
@@ -442,7 +450,8 @@ pub fn compute_space_transition(
             status.report_count = status.report_count.saturating_add(1);
             status.last_reported_at = Some(now_iso.to_owned());
             if is_appeal_reason(&reason_type) {
-                status.appealed = true;
+                status.appealed = Some(true);
+                status.last_appealed_at = Some(now_iso.to_owned());
                 status.review_state = REVIEW_ESCALATED.to_owned();
             } else if status.review_state != REVIEW_ESCALATED {
                 status.review_state = REVIEW_OPEN.to_owned();
@@ -465,10 +474,13 @@ pub fn compute_space_transition(
             mark_reviewed(&mut status, created_by, now_iso);
         }
         EVT_COMMENT => {
-            if comment.is_none() {
-                return Err(ModError::InvalidRequest(
-                    "comment is required for modEventComment".to_owned(),
-                ));
+            mark_reviewed(&mut status, created_by, now_iso);
+            let sticky = event.get("sticky").and_then(Value::as_bool);
+            if let Some(s) = sticky {
+                meta.insert("sticky".to_owned(), Value::Bool(s));
+            }
+            if sticky == Some(true) {
+                status.comment.clone_from(&comment);
             }
         }
         EVT_TAG => {
@@ -479,29 +491,41 @@ pub fn compute_space_transition(
                     "modEventTag requires add or remove".to_owned(),
                 ));
             }
-            status.tags.retain(|t| !remove.contains(t));
-            for tag in &add {
-                if !status.tags.contains(tag) {
-                    status.tags.push(tag.clone());
-                }
-            }
+            status.tags = crate::ozone_sm::merge_tags(&status.tags, &add, &remove);
             meta.insert("add".to_owned(), json!(add));
             meta.insert("remove".to_owned(), json!(remove));
         }
         EVT_MUTE => {
-            let hours = duration_hours(event, true)?.unwrap_or(0);
-            status.mute_until = Some(iso_plus_hours(now_iso, hours)?);
-            meta.insert("durationInHours".to_owned(), json!(hours));
+            let raw_hours = duration_hours(event, true, true)?.unwrap_or(0);
+            let effective_hours = if raw_hours == 0 {
+                crate::ozone_sm::DEFAULT_MUTE_HOURS
+            } else {
+                raw_hours
+            };
+            status.mute_until = Some(iso_plus_hours(now_iso, effective_hours)?);
+            mark_reviewed(&mut status, created_by, now_iso);
+            if raw_hours > 0 {
+                meta.insert("durationInHours".to_owned(), json!(raw_hours));
+            }
         }
         EVT_UNMUTE => {
             status.mute_until = None;
-        }
-        EVT_RESOLVE_APPEAL => {
-            status.appealed = false;
             mark_reviewed(&mut status, created_by, now_iso);
         }
+        EVT_RESOLVE_APPEAL => {
+            status.appealed = Some(false);
+        }
         EVT_TAKEDOWN => {
-            let hours = duration_hours(event, false)?;
+            if current.is_some_and(|c| c.takendown) {
+                return Err(ModError::Conflict {
+                    code: "InvalidRequest",
+                    msg: "Subject is already taken down".to_owned(),
+                });
+            }
+            let hours = duration_hours(event, false, true)?.filter(|d| *d > 0);
+            if status.appealed == Some(true) {
+                status.appealed = Some(false);
+            }
             status.takendown = true;
             status.review_state = REVIEW_CLOSED.to_owned();
             status.suspend_until = match hours {
@@ -533,6 +557,12 @@ pub fn compute_space_transition(
             }
         }
         EVT_REVERSE_TAKEDOWN => {
+            if !current.is_some_and(|c| c.takendown) {
+                return Err(ModError::Conflict {
+                    code: "InvalidRequest",
+                    msg: "Subject is not taken down".to_owned(),
+                });
+            }
             status.takendown = false;
             status.suspend_until = None;
             status.review_state = REVIEW_CLOSED.to_owned();
@@ -566,10 +596,8 @@ pub fn compute_space_transition(
                     "a label value cannot be both created and negated".to_owned(),
                 ));
             }
-            let hours = duration_hours(event, false)?;
+            let hours = duration_hours(event, false, false)?;
             let exp = hours.map(|h| iso_plus_hours(now_iso, h)).transpose()?;
-            status.review_state = REVIEW_CLOSED.to_owned();
-            mark_reviewed(&mut status, created_by, now_iso);
             for val in &create {
                 outbox_items.push(label_outbox_item(
                     tenant_did,
@@ -597,9 +625,9 @@ pub fn compute_space_transition(
             meta.insert("negateLabelVals".to_owned(), json!(negate));
         }
         _ => {
-            return Err(ModError::InvalidRequest(
-                "unsupported event $type for space subject".to_owned(),
-            ))
+            return Err(ModError::InvalidRequest(format!(
+                "unsupported event $type for space subject: {event_type}"
+            )))
         }
     }
 
@@ -786,7 +814,8 @@ mod tests {
         )
         .expect("plan");
         let s2 = status_of(&p2);
-        assert!(s2.appealed);
+        assert_eq!(s2.appealed, Some(true));
+        assert_eq!(s2.last_appealed_at.as_deref(), Some(NOW));
         assert_eq!(s2.review_state, REVIEW_ESCALATED);
         assert_eq!(s2.report_count, 2);
 
@@ -799,7 +828,7 @@ mod tests {
             NOW,
         )
         .expect("plan");
-        assert!(!status_of(&p3).appealed);
+        assert_eq!(status_of(&p3).appealed, Some(false));
     }
 
     #[test]
@@ -954,13 +983,23 @@ mod tests {
             compute_space_transition(None, TENANT, &record(), &json!({"$type": ty}), "m", NOW)
                 .expect("plan");
         }
-        assert!(compute_space_transition(
+        let empty_comment = compute_space_transition(
             None,
             TENANT,
             &record(),
             &json!({"$type": EVT_COMMENT}),
             "m",
-            NOW
+            NOW,
+        )
+        .expect("empty comment allowed");
+        assert_eq!(status_of(&empty_comment).last_reviewed_by.as_deref(), Some("m"));
+        assert!(compute_space_transition(
+            None,
+            TENANT,
+            &record(),
+            &json!({"$type": EVT_MUTE}),
+            "m",
+            NOW,
         )
         .is_err());
     }
@@ -1044,7 +1083,8 @@ mod tests {
             )
             .expect("plan");
             let s = status_of(&p);
-            assert!(s.appealed, "{valid} must appeal");
+            assert_eq!(s.appealed, Some(true), "{valid} must appeal");
+            assert_eq!(s.last_appealed_at.as_deref(), Some(NOW));
             assert_eq!(s.review_state, REVIEW_ESCALATED);
         }
         let custom = compute_space_transition(
@@ -1057,7 +1097,8 @@ mod tests {
         )
         .expect("plan");
         let s = status_of(&custom);
-        assert!(!s.appealed);
+        assert_eq!(s.appealed, None);
+        assert_eq!(s.last_appealed_at, None);
         assert_eq!(s.review_state, REVIEW_OPEN);
     }
 
@@ -1153,5 +1194,239 @@ mod tests {
                 assert_eq!(more, limit < rows.len());
             }
         }
+    }
+
+    #[test]
+    fn cross_machine_parity_with_ozone_sm() {
+        use crate::ozone_sm::compute_transition;
+
+        let did = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
+        let path = "app.bsky.feed.post/3k2yihcrp6f2c";
+        let cid = Some("bafyreiabc");
+        let rec = record();
+
+        // 1. modEventLabel must not auto-close review or set last_reviewed_at
+        let pub_rep = compute_transition(
+            None,
+            did,
+            path,
+            cid,
+            &json!({"$type": EVT_REPORT, "reportType": "com.atproto.moderation.defs#reasonSpam"}),
+            "did:plc:rep",
+            NOW,
+        )
+        .expect("pub rep");
+        let spc_rep = compute_space_transition(
+            None,
+            TENANT,
+            &rec,
+            &json!({"$type": EVT_REPORT, "reportType": "com.atproto.moderation.defs#reasonSpam"}),
+            "did:plc:rep",
+            NOW,
+        )
+        .expect("spc rep");
+        let spc_rep_s = status_of(&spc_rep);
+
+        let label_ev = json!({"$type": EVT_LABEL, "createLabelVals": ["spam"]});
+        let pub_lbl = compute_transition(
+            Some(&pub_rep.next_status),
+            did,
+            path,
+            cid,
+            &label_ev,
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("pub lbl");
+        let spc_lbl = compute_space_transition(
+            Some(&spc_rep_s),
+            TENANT,
+            &rec,
+            &label_ev,
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("spc lbl");
+        let spc_lbl_s = status_of(&spc_lbl);
+        assert_eq!(spc_lbl_s.review_state, pub_lbl.next_status.review_state.as_str());
+        assert_eq!(spc_lbl_s.last_reviewed_at, pub_lbl.next_status.last_reviewed_at);
+
+        // 2. modEventTag add+remove of same tag: remove wins (add before remove)
+        let tag_ev = json!({"$type": EVT_TAG, "add": ["x", "y"], "remove": ["x"]});
+        let pub_tag = compute_transition(None, did, path, cid, &tag_ev, "did:plc:mod", NOW)
+            .expect("pub tag");
+        let spc_tag =
+            compute_space_transition(None, TENANT, &rec, &tag_ev, "did:plc:mod", NOW)
+                .expect("spc tag");
+        assert_eq!(status_of(&spc_tag).tags, pub_tag.next_status.tags.unwrap_or_default());
+
+        // 3. modEventComment (including empty body), modEventMute, modEventUnmute mark_reviewed
+        for ev in [
+            json!({"$type": EVT_COMMENT}),
+            json!({"$type": EVT_COMMENT, "comment": "hi", "sticky": true}),
+            json!({"$type": EVT_MUTE, "durationInHours": 0}),
+            json!({"$type": EVT_UNMUTE}),
+        ] {
+            let p_res = compute_transition(None, did, path, cid, &ev, "did:plc:mod", NOW)
+                .expect("pub ok");
+            let s_res = compute_space_transition(None, TENANT, &rec, &ev, "did:plc:mod", NOW)
+                .expect("spc ok");
+            let s = status_of(&s_res);
+            assert_eq!(s.last_reviewed_at, p_res.next_status.last_reviewed_at, "{ev}");
+            assert_eq!(s.last_reviewed_by, p_res.next_status.last_reviewed_by, "{ev}");
+            assert_eq!(s.mute_until, p_res.next_status.mute_until, "{ev}");
+        }
+
+        // 4. modEventResolveAppeal must NOT mark_reviewed
+        let pub_app = compute_transition(
+            None,
+            did,
+            path,
+            cid,
+            &json!({"$type": EVT_REPORT, "reportType": "com.atproto.moderation.defs#reasonAppeal"}),
+            "did:plc:author",
+            NOW,
+        )
+        .expect("pub appeal");
+        let spc_app = compute_space_transition(
+            None,
+            TENANT,
+            &rec,
+            &json!({"$type": EVT_REPORT, "reportType": "com.atproto.moderation.defs#reasonAppeal"}),
+            "did:plc:author",
+            NOW,
+        )
+        .expect("spc appeal");
+        let spc_app_s = status_of(&spc_app);
+        let pub_res = compute_transition(
+            Some(&pub_app.next_status),
+            did,
+            path,
+            cid,
+            &json!({"$type": EVT_RESOLVE_APPEAL}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("pub res");
+        let spc_res = compute_space_transition(
+            Some(&spc_app_s),
+            TENANT,
+            &rec,
+            &json!({"$type": EVT_RESOLVE_APPEAL}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("spc res");
+        assert_eq!(
+            status_of(&spc_res).last_reviewed_at,
+            pub_res.next_status.last_reviewed_at
+        );
+
+        // 5. Negative durationInHours rejected in ozone_sm
+        assert!(compute_transition(
+            None,
+            did,
+            path,
+            cid,
+            &json!({"$type": EVT_TAKEDOWN, "durationInHours": -5}),
+            "did:plc:mod",
+            NOW,
+        )
+        .is_err());
+
+        // 6. Double takedown / reverse non-takedown return Conflict in space_sm,
+        // and takedown clears appealed (Some(true) -> Some(false)) and maps duration 0 -> permanent
+        assert!(matches!(
+            compute_space_transition(
+                None,
+                TENANT,
+                &rec,
+                &json!({"$type": EVT_REVERSE_TAKEDOWN}),
+                "did:plc:mod",
+                NOW,
+            ),
+            Err(ModError::Conflict { .. })
+        ));
+        let pub_td = compute_transition(
+            Some(&pub_app.next_status),
+            did,
+            path,
+            cid,
+            &json!({"$type": EVT_TAKEDOWN, "durationInHours": 0}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("pub td");
+        let spc_td = compute_space_transition(
+            Some(&spc_app_s),
+            TENANT,
+            &rec,
+            &json!({"$type": EVT_TAKEDOWN, "durationInHours": 0}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("spc td");
+        let spc_td_s = status_of(&spc_td);
+        assert_eq!(spc_td_s.appealed, pub_td.next_status.appealed);
+        assert_eq!(spc_td_s.appealed, Some(false));
+        assert_eq!(spc_td_s.last_appealed_at, pub_td.next_status.last_appealed_at);
+        assert_eq!(spc_td_s.suspend_until, pub_td.next_status.suspend_until);
+        assert!(matches!(
+            compute_space_transition(
+                Some(&spc_td_s),
+                TENANT,
+                &rec,
+                &json!({"$type": EVT_TAKEDOWN}),
+                "did:plc:mod",
+                NOW,
+            ),
+            Err(ModError::Conflict { .. })
+        ));
+
+        // 7. Sticky comment sets and clears status.comment identically across both machines
+        let pub_sticky = compute_transition(
+            None,
+            did,
+            path,
+            cid,
+            &json!({"$type": EVT_COMMENT, "comment": "pinned", "sticky": true}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("pub sticky");
+        let spc_sticky = compute_space_transition(
+            None,
+            TENANT,
+            &rec,
+            &json!({"$type": EVT_COMMENT, "comment": "pinned", "sticky": true}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("spc sticky");
+        let spc_sticky_s = status_of(&spc_sticky);
+        assert_eq!(spc_sticky_s.comment, pub_sticky.next_status.comment);
+        assert_eq!(spc_sticky_s.comment.as_deref(), Some("pinned"));
+
+        let pub_clear = compute_transition(
+            Some(&pub_sticky.next_status),
+            did,
+            path,
+            cid,
+            &json!({"$type": EVT_COMMENT, "comment": "", "sticky": true}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("pub clear");
+        let spc_clear = compute_space_transition(
+            Some(&spc_sticky_s),
+            TENANT,
+            &rec,
+            &json!({"$type": EVT_COMMENT, "comment": "", "sticky": true}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("spc clear");
+        assert_eq!(status_of(&spc_clear).comment, pub_clear.next_status.comment);
+        assert_eq!(status_of(&spc_clear).comment, None);
     }
 }

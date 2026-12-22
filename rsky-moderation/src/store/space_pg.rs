@@ -17,6 +17,9 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{GenericClient, Row};
 
 pub const RSKY_MOD_INIT_SQL: &str = include_str!("../../schema/rsky_mod/0001_init.sql");
+pub const RSKY_MOD_0002_SQL: &str =
+    include_str!("../../schema/rsky_mod/0002_space_status_parity.sql");
+pub const RSKY_MOD_MIGRATION_LOCK_KEY: i64 = 7_239_601;
 
 pub const SQL_INSERT_SPACE_EVENT: &str = r#"
 INSERT INTO rsky_mod.space_moderation_event
@@ -29,16 +32,18 @@ RETURNING id
 pub const SQL_UPSERT_SPACE_STATUS: &str = r#"
 INSERT INTO rsky_mod.space_subject_status
     (tenant_did, space_did, space_type, space_uri, subject_key, subject_type, author_did,
-     record_cid, review_state, takendown, appealed, mute_until, suspend_until,
-     last_reported_at, last_reviewed_at, last_reviewed_by, report_count, priority_score,
-     tags, created_at, updated_at)
+     record_cid, review_state, takendown, appealed, last_appealed_at, comment, mute_until,
+     suspend_until, last_reported_at, last_reviewed_at, last_reviewed_by, report_count,
+     priority_score, tags, created_at, updated_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-        $19, $20, $21)
+        $19, $20, $21, $22, $23)
 ON CONFLICT (tenant_did, subject_key) DO UPDATE SET
     record_cid = EXCLUDED.record_cid,
     review_state = EXCLUDED.review_state,
     takendown = EXCLUDED.takendown,
     appealed = EXCLUDED.appealed,
+    last_appealed_at = EXCLUDED.last_appealed_at,
+    comment = EXCLUDED.comment,
     mute_until = EXCLUDED.mute_until,
     suspend_until = EXCLUDED.suspend_until,
     last_reported_at = EXCLUDED.last_reported_at,
@@ -102,8 +107,9 @@ SELECT EXISTS (
 
 const STATUS_COLUMNS: &str = "s.id, s.tenant_did, s.space_did, s.space_type, s.space_uri, \
      s.subject_key, s.subject_type, s.author_did, s.record_cid, s.review_state, s.takendown, \
-     s.appealed, s.mute_until, s.suspend_until, s.last_reported_at, s.last_reviewed_at, \
-     s.last_reviewed_by, s.report_count, s.priority_score, s.tags, s.created_at, s.updated_at";
+     s.appealed, s.last_appealed_at, s.comment, s.mute_until, s.suspend_until, s.last_reported_at, \
+     s.last_reviewed_at, s.last_reviewed_by, s.report_count, s.priority_score, s.tags, \
+     s.created_at, s.updated_at";
 
 const EVENT_COLUMNS: &str = "s.id, s.tenant_did, s.space_did, s.space_type, s.space_uri, \
      s.subject_key, s.subject_type, s.author_did, s.record_cid, s.action, s.created_by, \
@@ -112,8 +118,9 @@ const EVENT_COLUMNS: &str = "s.id, s.tenant_did, s.space_did, s.space_type, s.sp
 pub const SQL_GET_SPACE_STATUS_FOR_UPDATE: &str = r#"
 SELECT s.id, s.tenant_did, s.space_did, s.space_type, s.space_uri, s.subject_key,
        s.subject_type, s.author_did, s.record_cid, s.review_state, s.takendown, s.appealed,
-       s.mute_until, s.suspend_until, s.last_reported_at, s.last_reviewed_at,
-       s.last_reviewed_by, s.report_count, s.priority_score, s.tags, s.created_at, s.updated_at
+       s.last_appealed_at, s.comment, s.mute_until, s.suspend_until, s.last_reported_at,
+       s.last_reviewed_at, s.last_reviewed_by, s.report_count, s.priority_score, s.tags,
+       s.created_at, s.updated_at
 FROM rsky_mod.space_subject_status s
 WHERE s.tenant_did = $1 AND s.subject_key = $2
 FOR UPDATE
@@ -164,6 +171,8 @@ impl SpaceStatusRow {
                 review_state: row.try_get("review_state").map_err(g)?,
                 takendown: row.try_get("takendown").map_err(g)?,
                 appealed: row.try_get("appealed").map_err(g)?,
+                last_appealed_at: row.try_get("last_appealed_at").map_err(g)?,
+                comment: row.try_get("comment").map_err(g)?,
                 mute_until: row.try_get("mute_until").map_err(g)?,
                 suspend_until: row.try_get("suspend_until").map_err(g)?,
                 last_reported_at: row.try_get("last_reported_at").map_err(g)?,
@@ -486,8 +495,10 @@ fn build_space_statuses_query(
     if *takendown {
         wheres.push("s.takendown".to_owned());
     }
-    if let Some(a) = appealed {
-        wheres.push(format!("s.appealed = {}", params.bind(*a)));
+    match appealed {
+        Some(false) => wheres.push("s.appealed IS NULL".to_owned()),
+        Some(true) => wheres.push("s.appealed = true".to_owned()),
+        None => {}
     }
     if !*include_muted {
         let now = params.bind(now_iso.clone());
@@ -778,6 +789,8 @@ pub async fn apply_space_plan(
                     &s.review_state,
                     &s.takendown,
                     &s.appealed,
+                    &s.last_appealed_at,
+                    &s.comment,
                     &s.mute_until,
                     &s.suspend_until,
                     &s.last_reported_at,
@@ -1055,18 +1068,56 @@ impl PgSpaceModStore {
 }
 
 pub async fn run_space_migrations(pool: &Pool) -> Result<(), ModError> {
-    let client = pool.get().await.map_err(pool_err)?;
-    client
-        .batch_execute(RSKY_MOD_INIT_SQL)
+    let mut client = pool.get().await.map_err(pool_err)?;
+    let tx = client
+        .transaction()
         .await
-        .map_err(|e| ModError::Internal(format!("rsky_mod migration failed: {e}")))?;
-    client
-        .execute(
-            "INSERT INTO rsky_mod.schema_migrations (version) VALUES (1) ON CONFLICT (version) DO NOTHING",
+        .map_err(|e| ModError::Internal(format!("rsky_mod migration tx failed: {e}")))?;
+    tx.execute(
+        "SELECT pg_advisory_xact_lock($1)",
+        &[&RSKY_MOD_MIGRATION_LOCK_KEY],
+    )
+    .await
+    .map_err(|e| ModError::Internal(format!("rsky_mod migration lock failed: {e}")))?;
+
+    let has_table: bool = tx
+        .query_one(
+            "SELECT to_regclass('rsky_mod.schema_migrations') IS NOT NULL",
             &[],
         )
         .await
-        .map_err(|e| ModError::Internal(format!("rsky_mod migration record failed: {e}")))?;
+        .map_err(|e| ModError::Internal(format!("rsky_mod migration check failed: {e}")))?
+        .get(0);
+    let mut applied: std::collections::BTreeSet<i32> = if has_table {
+        tx.query("SELECT version FROM rsky_mod.schema_migrations", &[])
+            .await
+            .map_err(|e| ModError::Internal(format!("rsky_mod migration read failed: {e}")))?
+            .into_iter()
+            .map(|r| r.get::<_, i32>(0))
+            .collect()
+    } else {
+        std::collections::BTreeSet::new()
+    };
+
+    for (version, sql) in [(1_i32, RSKY_MOD_INIT_SQL), (2_i32, RSKY_MOD_0002_SQL)] {
+        if !applied.contains(&version) {
+            tx.batch_execute(sql).await.map_err(|e| {
+                ModError::Internal(format!("rsky_mod migration {version} failed: {e}"))
+            })?;
+            tx.execute(
+                "INSERT INTO rsky_mod.schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING",
+                &[&version],
+            )
+            .await
+            .map_err(|e| {
+                ModError::Internal(format!("rsky_mod migration {version} record failed: {e}"))
+            })?;
+            applied.insert(version);
+        }
+    }
+    tx.commit()
+        .await
+        .map_err(|e| ModError::Internal(format!("rsky_mod migration commit failed: {e}")))?;
     Ok(())
 }
 

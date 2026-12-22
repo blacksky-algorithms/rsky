@@ -1231,7 +1231,7 @@ async fn insert_space_status(
                 created_at, updated_at
              ) VALUES (
                 $1, $2, $3, $4, $5, $6,
-                $7, $8, $9, FALSE, FALSE, $10,
+                $7, $8, $9, FALSE, NULL, $10,
                 $11, $12, 1, 0, $13,
                 '2026-01-01T00:00:01.000Z', '2026-01-01T00:00:20.000Z'
              ) RETURNING id",

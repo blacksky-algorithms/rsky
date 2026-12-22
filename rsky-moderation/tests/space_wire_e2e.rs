@@ -2064,7 +2064,7 @@ async fn pg_real_space_host_and_pds_wire_e2e() -> Result<()> {
             &[&labeler_did.as_str(), &member_subject.canonical_key()],
         )
         .await?;
-    assert!(appeal_row.get::<_, bool>("appealed"));
+    assert_eq!(appeal_row.get::<_, Option<bool>>("appealed"), Some(true));
     assert_eq!(
         appeal_row.get::<_, String>("review_state"),
         REVIEW_ESCALATED

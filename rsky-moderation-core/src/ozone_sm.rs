@@ -6,7 +6,7 @@ use serde_json::Value;
 
 pub const TAKEDOWN_LABEL: &str = "!takedown";
 pub const SUSPEND_LABEL: &str = "!suspend";
-const DEFAULT_MUTE_HOURS: i64 = 24;
+pub const DEFAULT_MUTE_HOURS: i64 = 24;
 const HOUR_MS: i64 = 3_600_000;
 const APPEAL_REASON_TYPES: [&str; 2] = [
     "com.atproto.moderation.defs#reasonAppeal",
@@ -455,6 +455,13 @@ fn hosting_transition(
     }
 }
 
+pub fn merge_tags(existing: &[String], add: &[String], remove: &[String]) -> Vec<String> {
+    let mut tags = existing.to_vec();
+    tags.extend(add.iter().cloned());
+    tags.retain(|t| !remove.contains(t));
+    dedupe(tags)
+}
+
 pub fn compute_transition(
     current: Option<&SubjectStatusRecord>,
     subject_did: &str,
@@ -477,10 +484,15 @@ pub fn compute_transition(
         .filter(|c| !c.is_empty())
         .map(str::to_owned);
     let duration = if kind.carries_duration() {
-        event
-            .get("durationInHours")
-            .and_then(Value::as_i64)
-            .filter(|d| *d != 0)
+        match event.get("durationInHours").and_then(Value::as_i64) {
+            Some(d) if d < 0 => {
+                return Err(ModError::InvalidRequest(
+                    "durationInHours must be non-negative".to_owned(),
+                ));
+            }
+            Some(d) if d > 0 => Some(d),
+            _ => None,
+        }
     } else {
         None
     };
@@ -617,11 +629,10 @@ pub fn compute_transition(
                 }
             }
             E::Tag => {
+                let added = str_list(event, "add");
                 let removed = str_list(event, "remove");
-                let mut tags = current.and_then(|c| c.tags.clone()).unwrap_or_default();
-                tags.extend(str_list(event, "add"));
-                tags.retain(|t| !removed.contains(t));
-                next.tags = Some(dedupe(tags));
+                let existing = current.and_then(|c| c.tags.as_deref()).unwrap_or(&[]);
+                next.tags = Some(merge_tags(existing, &added, &removed));
                 review = Some(default_review);
             }
             E::ResolveAppeal => next.appealed = Some(false),
