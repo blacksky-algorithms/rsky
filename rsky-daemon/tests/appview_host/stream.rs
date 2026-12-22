@@ -2532,26 +2532,33 @@ async fn wintermute_stores_what_the_stream_says() {
         .await
         .unwrap();
     tokio::spawn(connection);
-    const FORGET: &str = "
-        DELETE FROM space_post WHERE uri IN
-          (SELECT uri FROM space_record WHERE source = 'did:web:daemon.test');
-        DELETE FROM space_record WHERE source = 'did:web:daemon.test';
-        DO $$ BEGIN IF to_regclass('wintermute.space_source') IS NOT NULL THEN
-          DELETE FROM wintermute.space_source WHERE source = 'did:web:daemon.test';
-        END IF; END $$";
-    client.batch_execute(FORGET).await.unwrap();
+    // Deletes what wintermute stored for the space, and its cursor.
+    let forget = || async {
+        let space = space().space_ref();
+        for table in ["space_post", "space_like", "space_record"] {
+            let clear = format!("DELETE FROM {table} WHERE \"spaceUri\" = $1");
+            client.execute(&clear, &[&space]).await.unwrap();
+        }
+        let cursor = "DO $$ BEGIN IF to_regclass('wintermute.space_source') IS NOT NULL THEN
+              DELETE FROM wintermute.space_source WHERE source = 'did:web:daemon.test';
+            END IF; END $$";
+        client.batch_execute(cursor).await.unwrap();
+    };
+    forget().await;
     let free = || {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
-    let start = || {
+    // Starts wintermute and waits until it reads the stream.
+    let start = || async {
         let directory = tempfile::tempdir().unwrap();
+        let metrics = free();
         let mut command = tokio::process::Command::new(&program);
         command
             .current_dir(directory.path())
             .env("RELAY_HOSTS", format!("ws://127.0.0.1:{}", free()))
             .env("LABELER_HOSTS", "")
-            .env("METRICS_PORT", free().to_string())
+            .env("METRICS_PORT", metrics.to_string())
             .env("DATABASE_URL", &database)
             .env("SPACE_STREAM_URLS", format!("http://{}", served.address))
             .env("SPACE_STREAM_DIDS", DAEMON)
@@ -2559,40 +2566,67 @@ async fn wintermute_stores_what_the_stream_says() {
             .env("SERVICE_SIGNING_KEY", "0a".repeat(32))
             .env("RUST_LOG", "warn")
             .kill_on_drop(true);
-        (command.spawn().unwrap(), directory)
+        let wintermute = command.spawn().unwrap();
+        let reading = "ingester_websocket_connections{type=\"spaces\"} 1";
+        let metrics = format!("http://127.0.0.1:{metrics}/metrics");
+        let mut is_reading = false;
+        for _ in 0..600 {
+            // wintermute signs its tokens with the real time, so the test clock follows it until wintermute reads.
+            world.advance(chrono::Utc::now().timestamp() - world.clock.now().timestamp());
+            let said = match reqwest::get(&metrics).await {
+                Ok(answer) => answer.text().await.unwrap_or_default(),
+                Err(_) => String::new(),
+            };
+            is_reading = said.contains(reading);
+            if is_reading {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(is_reading, "wintermute does not read the stream");
+        (wintermute, directory)
     };
-    // The records and posts wintermute has stored once its cursor reaches `head`.
+    // Tells wintermute to stop and waits until it has.
+    let stop = |mut wintermute: tokio::process::Child| async move {
+        let pid = wintermute.id().unwrap().to_string();
+        let told = tokio::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status();
+        assert!(told.await.unwrap().success());
+        let stopped = tokio::time::timeout(Duration::from_secs(60), wintermute.wait());
+        assert!(stopped.await.unwrap().unwrap().success());
+    };
+    // The records, posts and likes wintermute has stored once its cursor reaches `head`.
     let stored = |head: i64| {
         let client = &client;
         async move {
+            let mut cursor = None;
             for _ in 0..300 {
-                let cursor = client
+                let row = client
                     .query_opt(
                         "SELECT cursor FROM wintermute.space_source WHERE source = $1",
                         &[&DAEMON],
                     )
                     .await;
-                if cursor
-                    .ok()
-                    .flatten()
-                    .is_some_and(|row| row.get::<_, i64>(0) == head)
-                {
+                cursor = row.ok().flatten().map(|row| row.get::<_, i64>(0));
+                if cursor == Some(head) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            assert_eq!(cursor, Some(head), "wintermute's cursor");
+            let uris = |table: &'static str| async move {
+                let read = format!(
+                    "SELECT t.uri FROM {table} t JOIN space_record r ON r.uri = t.uri
+                     WHERE r.source = $1 ORDER BY 1"
+                );
+                let rows = client.query(&read, &[&DAEMON]).await.unwrap();
+                rows.iter().map(|row| row.get(0)).collect::<Vec<String>>()
+            };
             let records = client
                 .query(
                     "SELECT \"spaceUri\", did, collection, rkey, cid, json FROM space_record
                      WHERE source = $1 ORDER BY 1, 2, 3, 4",
-                    &[&DAEMON],
-                )
-                .await
-                .unwrap();
-            let posts = client
-                .query(
-                    "SELECT p.uri FROM space_post p JOIN space_record r ON r.uri = p.uri
-                     WHERE r.source = $1 ORDER BY 1",
                     &[&DAEMON],
                 )
                 .await
@@ -2612,8 +2646,7 @@ async fn wintermute_stores_what_the_stream_says() {
                     )
                 })
                 .collect();
-            let posts: Vec<String> = posts.iter().map(|row| row.get(0)).collect();
-            (records, posts)
+            (records, uris("space_post").await, uris("space_like").await)
         }
     };
     // The records the daemon holds, each with the value its stream last sent.
@@ -2663,26 +2696,17 @@ async fn wintermute_stores_what_the_stream_says() {
                 collection != POST || posts.contains(&format!("{space}/{did}/{collection}/{rkey}"))
             })
             .collect::<Vec<_>>();
-        (records, posts)
+        let likes: Vec<String> = records
+            .iter()
+            .filter(|record| record.2 == LIKE)
+            .map(|(space, did, collection, rkey, ..)| format!("{space}/{did}/{collection}/{rkey}"))
+            .collect();
+        (records, posts, likes)
     };
 
-    let (mut wintermute, _directory) = start();
-    // Each step moves the test clock, so wintermute must connect before the first step.
-    for _ in 0..300 {
-        let known = "SELECT 1 FROM wintermute.space_source WHERE source = $1";
-        if client
-            .query_opt(known, &[&DAEMON])
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let mut most = 0;
+    // Each step moves the test clock, so wintermute reads the stream before the first step.
+    let (wintermute, _directory) = start().await;
+    let (mut most, mut liked) = (0, 0);
     for number in 0..STEPS {
         step(&world, &served.host, number).await;
         if number == 0 {
@@ -2712,35 +2736,25 @@ async fn wintermute_stores_what_the_stream_says() {
         assert_eq!(held, expected(&sent), "after step {number}");
         assert_eq!(held.0.is_empty(), number == 8, "after step {number}");
         most = most.max(held.0.len());
+        liked += held.2.len();
     }
     assert_eq!(most, 5);
+    assert!(liked > 0, "no step had a like stored");
 
     // After a restart, wintermute resumes from its saved cursor.
-    let pid = wintermute.id().unwrap().to_string();
-    let told = tokio::process::Command::new("kill")
-        .args(["-TERM", &pid])
-        .status();
-    assert!(told.await.unwrap().success());
-    assert!(wintermute.wait().await.unwrap().success());
+    stop(wintermute).await;
     world.post(ALICE, 40, "late", "text");
     world.advance(300);
     catch_up(&served.host).await;
-    world.advance(chrono::Utc::now().timestamp() - world.clock.now().timestamp());
-    let (mut wintermute, _directory) = start();
+    let (wintermute, _directory) = start().await;
     let sent = served.read_from(&world, "cursor=0").await;
     let held = stored(served.head(&world).await).await;
     assert_eq!(held, expected(&sent));
     assert_eq!(held.0.len(), 6);
 
     // With its rows and cursor deleted, wintermute rebuilds the same state from the start of the stream.
-    let pid = wintermute.id().unwrap().to_string();
-    let told = tokio::process::Command::new("kill")
-        .args(["-TERM", &pid])
-        .status();
-    assert!(told.await.unwrap().success());
-    assert!(wintermute.wait().await.unwrap().success());
-    client.batch_execute(FORGET).await.unwrap();
-    world.advance(chrono::Utc::now().timestamp() - world.clock.now().timestamp());
-    let (_wintermute, _directory) = start();
+    stop(wintermute).await;
+    forget().await;
+    let (_wintermute, _directory) = start().await;
     assert_eq!(stored(served.head(&world).await).await, held);
 }
