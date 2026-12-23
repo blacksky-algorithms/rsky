@@ -23,7 +23,7 @@ const TURN_LOCK_CLASS: i32 = 5;
 const PURGE_ROWS: i64 = 5000;
 
 /// The space type for posts an owner shares with a chosen audience.
-const AUDIENCE: &str = "community.blacksky.audience";
+pub(super) const AUDIENCE: &str = "community.blacksky.audience";
 const POST: &str = "app.bsky.feed.post";
 const LIKE: &str = "app.bsky.feed.like";
 const REPOST: &str = "app.bsky.feed.repost";
