@@ -61,7 +61,8 @@ use rsky_moderation::space_remote::outbox_worker::{
 use rsky_moderation::space_remote::{
     ClientAttestation, CreateRecordOutput, LabelerCallError, LabelerXrpcClient,
     ReporterAccessChecker, ReporterStanding, SpaceBlob, SpaceCreateRecord, SpaceDeleteRecord,
-    SpaceGetBlob, SpaceGetRecord, SpaceReportGate, SpacesRuntime, SpacesRuntimeConfig,
+    SpaceGetBlob, SpaceGetRecord, SpacePutRecord, SpaceReportGate, SpacesRuntime,
+    SpacesRuntimeConfig,
 };
 use rsky_moderation::store::ozone_pg::{LabelSigner, OzonePgStore};
 use rsky_moderation::store::ModerationStorage;
@@ -387,6 +388,49 @@ impl LabelerXrpcClient for RealSpaceWireClient {
         })
     }
 
+    async fn space_put_record(
+        &self,
+        labeler_did: &Did,
+        req: SpacePutRecord,
+    ) -> Result<CreateRecordOutput, LabelerCallError> {
+        let resp = self
+            .http
+            .post(format!("{}/xrpc/com.atproto.space.putRecord", self.pds_url))
+            .header(
+                "Authorization",
+                format!("Bearer {}", self.labeler_access_jwt),
+            )
+            .json(&json!({
+                "space": req.space,
+                "repo": labeler_did.as_str(),
+                "collection": req.collection,
+                "rkey": req.rkey,
+                "record": req.record,
+            }))
+            .send()
+            .await
+            .map_err(|e| LabelerCallError::Transient(format!("pds putRecord failed: {e}")))?;
+        let status = resp.status();
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| LabelerCallError::Transient(format!("bad putRecord json: {e}")))?;
+        if !status.is_success() {
+            let err_code = body["error"].as_str().unwrap_or_default();
+            return Err(
+                if err_code == "InvalidSwap" || status == StatusCode::CONFLICT {
+                    LabelerCallError::AlreadyExists
+                } else {
+                    LabelerCallError::Permanent(format!("putRecord HTTP {status}: {body}"))
+                },
+            );
+        }
+        Ok(CreateRecordOutput {
+            uri: body["uri"].as_str().unwrap_or_default().to_owned(),
+            cid: body["cid"].as_str().unwrap_or_default().to_owned(),
+        })
+    }
+
     async fn space_delete_record(
         &self,
         labeler_did: &Did,
@@ -600,6 +644,19 @@ impl LabelerXrpcClient for FaultInjectingWireClient {
             ));
         }
         self.inner.space_create_record(labeler_did, req).await
+    }
+
+    async fn space_put_record(
+        &self,
+        labeler_did: &Did,
+        req: SpacePutRecord,
+    ) -> Result<CreateRecordOutput, LabelerCallError> {
+        if self.fail_create_permanent.load(Ordering::SeqCst) {
+            return Err(LabelerCallError::Permanent(
+                "injected permanent test error".to_owned(),
+            ));
+        }
+        self.inner.space_put_record(labeler_did, req).await
     }
 
     async fn space_delete_record(
@@ -1030,7 +1087,7 @@ async fn exercise_space_subject_matrix(
         .get(0);
     assert!(mute_until.is_none());
 
-    // Label create -> outbox -> on-PDS SpaceLabelRecord -> negate -> deleted on PDS
+    // Label create -> re-apply upsert (updated exp + updated cid on record) -> negate -> deleted on PDS
     emit_space_event(
         ctx.host,
         ctx.mod_caller,
@@ -1041,6 +1098,7 @@ async fn exercise_space_subject_matrix(
             "$type": EVT_LABEL,
             "createLabelVals": [custom_label],
             "negateLabelVals": [],
+            "durationInHours": 24,
             "comment": "matrix label create"
         }),
     )
@@ -1056,6 +1114,108 @@ async fn exercise_space_subject_matrix(
         custom_label,
     )
     .await?;
+    let first_persisted = ctx
+        .wire_client
+        .space_get_record(
+            ctx.labeler_did,
+            SpaceGetRecord {
+                space: ctx.space_ref.to_string(),
+                repo: ctx.labeler_did.to_string(),
+                collection: SPACE_LABEL_COLLECTION.to_owned(),
+                rkey: label_rkey.clone(),
+            },
+        )
+        .await
+        .map_err(|e| anyhow!("read initial persisted label failed: {e}"))?
+        .ok_or_else(|| anyhow!("missing initial persisted label"))?;
+    let first_label: SpaceLabelRecord = serde_json::from_value(first_persisted["value"].clone())?;
+    let first_exp = first_label
+        .exp
+        .clone()
+        .ok_or_else(|| anyhow!("expected exp on timed space label"))?;
+
+    let (reapply_subject, reapply_raw_subject, reapply_expected_cid) = match subject {
+        ModSubject::SpaceRecord {
+            space,
+            author,
+            collection,
+            rkey,
+            ..
+        } => {
+            let updated_cid = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+            let mut raw = raw_subject.clone();
+            if let Some(obj) = raw.as_object_mut() {
+                obj.insert("cid".to_owned(), json!(updated_cid));
+            }
+            (
+                ModSubject::SpaceRecord {
+                    space: space.clone(),
+                    author: author.clone(),
+                    collection: collection.clone(),
+                    rkey: rkey.clone(),
+                    cid: Some(updated_cid.to_owned()),
+                },
+                raw,
+                Some(updated_cid),
+            )
+        }
+        _ => (subject.clone(), raw_subject.clone(), expected_cid),
+    };
+    emit_space_event(
+        ctx.host,
+        ctx.mod_caller,
+        ctx.moderator_did,
+        &reapply_subject,
+        &reapply_raw_subject,
+        json!({
+            "$type": EVT_LABEL,
+            "createLabelVals": [custom_label],
+            "negateLabelVals": [],
+            "durationInHours": 48,
+            "comment": "matrix label reapply upsert"
+        }),
+    )
+    .await?;
+    assert_eq!(ctx.runtime.outbox_worker.drain_once().await?, 1);
+    let reapply_rkey = assert_space_label_on_pds(
+        ctx.wire_client,
+        ctx.labeler_did,
+        ctx.space_ref,
+        &reapply_subject,
+        expected_label_uri,
+        reapply_expected_cid,
+        custom_label,
+    )
+    .await?;
+    assert_eq!(reapply_rkey, label_rkey);
+    let updated_persisted = ctx
+        .wire_client
+        .space_get_record(
+            ctx.labeler_did,
+            SpaceGetRecord {
+                space: ctx.space_ref.to_string(),
+                repo: ctx.labeler_did.to_string(),
+                collection: SPACE_LABEL_COLLECTION.to_owned(),
+                rkey: label_rkey.clone(),
+            },
+        )
+        .await
+        .map_err(|e| anyhow!("read updated persisted label failed: {e}"))?
+        .ok_or_else(|| anyhow!("missing updated persisted label"))?;
+    let updated_label: SpaceLabelRecord =
+        serde_json::from_value(updated_persisted["value"].clone())?;
+    let updated_exp = updated_label
+        .exp
+        .clone()
+        .ok_or_else(|| anyhow!("expected exp on re-applied space label"))?;
+    assert!(
+        updated_exp > first_exp,
+        "re-applied label must upsert exp in place on rsky-pds: first={first_exp}, updated={updated_exp}"
+    );
+    assert_ne!(
+        updated_persisted["cid"], first_persisted["cid"],
+        "re-applied label record CID must advance after putRecord upsert"
+    );
 
     emit_space_event(
         ctx.host,

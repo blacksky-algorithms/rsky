@@ -60,6 +60,15 @@ pub struct SpaceCreateRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SpacePutRecord {
+    pub space: String,
+    pub collection: String,
+    pub rkey: String,
+    pub record: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SpaceDeleteRecord {
     pub space: String,
     pub collection: String,
@@ -115,6 +124,12 @@ pub trait LabelerXrpcClient: Send + Sync {
         &self,
         labeler_did: &Did,
         req: SpaceCreateRecord,
+    ) -> Result<CreateRecordOutput, LabelerCallError>;
+
+    async fn space_put_record(
+        &self,
+        labeler_did: &Did,
+        req: SpacePutRecord,
     ) -> Result<CreateRecordOutput, LabelerCallError>;
 
     async fn space_delete_record(
@@ -256,6 +271,16 @@ impl LabelerXrpcClient for RemoteAtprotoSpaceAdapter {
         self.ensure_delegation(labeler_did, &space_ref(&req.space)?)
             .await?;
         self.inner.space_create_record(labeler_did, req).await
+    }
+
+    async fn space_put_record(
+        &self,
+        labeler_did: &Did,
+        req: SpacePutRecord,
+    ) -> Result<CreateRecordOutput, LabelerCallError> {
+        self.ensure_delegation(labeler_did, &space_ref(&req.space)?)
+            .await?;
+        self.inner.space_put_record(labeler_did, req).await
     }
 
     async fn space_delete_record(
@@ -660,6 +685,13 @@ mod tests {
         ) -> Result<CreateRecordOutput, LabelerCallError> {
             Err(LabelerCallError::Permanent("unused".to_owned()))
         }
+        async fn space_put_record(
+            &self,
+            _: &Did,
+            _: SpacePutRecord,
+        ) -> Result<CreateRecordOutput, LabelerCallError> {
+            Err(LabelerCallError::Permanent("unused".to_owned()))
+        }
         async fn space_delete_record(
             &self,
             _: &Did,
@@ -715,6 +747,13 @@ mod tests {
             &self,
             _: &Did,
             _: SpaceCreateRecord,
+        ) -> Result<CreateRecordOutput, LabelerCallError> {
+            Err(LabelerCallError::Transient(self.0.clone()))
+        }
+        async fn space_put_record(
+            &self,
+            _: &Did,
+            _: SpacePutRecord,
         ) -> Result<CreateRecordOutput, LabelerCallError> {
             Err(LabelerCallError::Transient(self.0.clone()))
         }

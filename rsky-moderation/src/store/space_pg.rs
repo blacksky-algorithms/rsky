@@ -10,6 +10,7 @@ pub use rsky_moderation_core::filters::{
 };
 use rsky_moderation_core::space_sm::{
     SpaceBanOp, SpaceStatusRecord, SpaceSubjectType, OUTBOX_OP_CREATE, OUTBOX_OP_DELETE,
+    OUTBOX_OP_PUT,
 };
 use rsky_moderation_core::{ModError, ModSubject, SpaceReadFilter, SpaceWritePlan};
 use serde_json::Value;
@@ -838,7 +839,7 @@ pub async fn apply_space_plan(
 
     for item in &plan.outbox_items {
         let neg = match item.op.as_str() {
-            OUTBOX_OP_CREATE => false,
+            OUTBOX_OP_PUT | OUTBOX_OP_CREATE => false,
             OUTBOX_OP_DELETE => true,
             _ => {
                 return Err(ModError::Internal(

@@ -1,10 +1,8 @@
 use crate::clock::Clock;
-use crate::space_remote::{
-    LabelerCallError, LabelerXrpcClient, SpaceCreateRecord, SpaceDeleteRecord,
-};
+use crate::space_remote::{LabelerCallError, LabelerXrpcClient, SpaceDeleteRecord, SpacePutRecord};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use deadpool_postgres::Pool;
-use rsky_moderation_core::space_sm::{OUTBOX_OP_CREATE, OUTBOX_OP_DELETE};
+use rsky_moderation_core::space_sm::{OUTBOX_OP_CREATE, OUTBOX_OP_DELETE, OUTBOX_OP_PUT};
 use rsky_moderation_core::{Did, ModError};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -254,12 +252,15 @@ impl SpaceLabelOutboxWorker {
             return Settle::Permanent("invalid labeler did".to_owned());
         };
         let result = match item.op.as_str() {
-            OUTBOX_OP_CREATE => {
-                match serde_json::from_value::<SpaceCreateRecord>(item.payload.clone()) {
-                    Ok(req) => match self.client.space_create_record(&labeler, req).await {
-                        Ok(_) | Err(LabelerCallError::AlreadyExists) => Ok(()),
+            OUTBOX_OP_PUT | OUTBOX_OP_CREATE => {
+                match serde_json::from_value::<SpacePutRecord>(item.payload.clone()) {
+                    Ok(req) => match self.client.space_put_record(&labeler, req).await {
+                        Ok(_) => Ok(()),
+                        Err(LabelerCallError::AlreadyExists) => Err(LabelerCallError::Permanent(
+                            "put returned conflict".to_owned(),
+                        )),
                         Err(LabelerCallError::NotFound) => Err(LabelerCallError::Permanent(
-                            "create returned not found".to_owned(),
+                            "put returned not found".to_owned(),
                         )),
                         Err(e) => Err(e),
                     },
@@ -452,7 +453,7 @@ mod tests {
         Claimed {
             id: 42,
             tenant_did: "did:plc:labeler0001".to_owned(),
-            op: OUTBOX_OP_CREATE.to_owned(),
+            op: OUTBOX_OP_PUT.to_owned(),
             payload: serde_json::json!({
                 "space": "at:space/did:plc:secret-space/rkey",
                 "subject_key": "secret-subject-key",
@@ -626,7 +627,14 @@ mod tests {
             async fn space_create_record(
                 &self,
                 _: &Did,
-                _: SpaceCreateRecord,
+                _: crate::space_remote::SpaceCreateRecord,
+            ) -> Result<crate::space_remote::CreateRecordOutput, LabelerCallError> {
+                Err(LabelerCallError::Permanent("unused".to_owned()))
+            }
+            async fn space_put_record(
+                &self,
+                _: &Did,
+                _: SpacePutRecord,
             ) -> Result<crate::space_remote::CreateRecordOutput, LabelerCallError> {
                 Err(LabelerCallError::Permanent("unused".to_owned()))
             }
@@ -683,6 +691,103 @@ mod tests {
             .expect("worker must exit promptly when shutdown sender drops")
             .expect("task join");
     }
+
+    #[tokio::test]
+    async fn deliver_put_does_not_swallow_already_exists_as_delivered() {
+        struct FixedClock(DateTime<Utc>);
+        impl Clock for FixedClock {
+            fn now(&self) -> DateTime<Utc> {
+                self.0
+            }
+        }
+        struct ConflictClient;
+        #[async_trait::async_trait]
+        impl LabelerXrpcClient for ConflictClient {
+            async fn get_delegation_token(
+                &self,
+                _: &Did,
+                _: &rsky_moderation_core::SpaceRef,
+            ) -> Result<String, LabelerCallError> {
+                Err(LabelerCallError::Permanent("unused".to_owned()))
+            }
+            async fn get_client_attestation(
+                &self,
+                _: &str,
+            ) -> Result<crate::space_remote::ClientAttestation, LabelerCallError> {
+                Err(LabelerCallError::Permanent("unused".to_owned()))
+            }
+            async fn space_create_record(
+                &self,
+                _: &Did,
+                _: crate::space_remote::SpaceCreateRecord,
+            ) -> Result<crate::space_remote::CreateRecordOutput, LabelerCallError> {
+                Err(LabelerCallError::Permanent("unused".to_owned()))
+            }
+            async fn space_put_record(
+                &self,
+                _: &Did,
+                _: SpacePutRecord,
+            ) -> Result<crate::space_remote::CreateRecordOutput, LabelerCallError> {
+                Err(LabelerCallError::AlreadyExists)
+            }
+            async fn space_delete_record(
+                &self,
+                _: &Did,
+                _: SpaceDeleteRecord,
+            ) -> Result<(), LabelerCallError> {
+                Err(LabelerCallError::Permanent("unused".to_owned()))
+            }
+            async fn space_get_record(
+                &self,
+                _: &Did,
+                _: crate::space_remote::SpaceGetRecord,
+            ) -> Result<Option<Value>, LabelerCallError> {
+                Err(LabelerCallError::Permanent("unused".to_owned()))
+            }
+            async fn space_get_blob(
+                &self,
+                _: &Did,
+                _: crate::space_remote::SpaceGetBlob,
+            ) -> Result<Option<crate::space_remote::SpaceBlob>, LabelerCallError> {
+                Err(LabelerCallError::Permanent("unused".to_owned()))
+            }
+        }
+
+        let mut cfg = deadpool_postgres::Config::new();
+        cfg.url = Some("postgres://127.0.0.1:1/unused".to_owned());
+        let pool = cfg
+            .create_pool(
+                Some(deadpool_postgres::Runtime::Tokio1),
+                tokio_postgres::NoTls,
+            )
+            .expect("pool");
+        let worker = SpaceLabelOutboxWorker::new(
+            pool,
+            Arc::new(ConflictClient),
+            Arc::new(FixedClock(
+                DateTime::from_timestamp(1_800_000_000, 0).expect("ts"),
+            )),
+            Arc::new(Notify::new()),
+            OutboxWorkerConfig::default(),
+        );
+        let item = Claimed {
+            id: 7,
+            tenant_did: "did:plc:labeler0001".to_owned(),
+            op: OUTBOX_OP_PUT.to_owned(),
+            payload: serde_json::json!({
+                "space": "at:space/did:plc:auth/app.bsky.feed.post/s1",
+                "collection": "com.atproto.label.record",
+                "rkey": "3k2yihcrp6f2c",
+                "record": { "$type": "com.atproto.label.record" },
+            }),
+            attempts: 1,
+        };
+        let outcome = worker.deliver(&item).await;
+        assert!(
+            matches!(outcome, Settle::Permanent(_)),
+            "AlreadyExists from space_put_record must fail permanently, not be swallowed as Delivered"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -732,7 +837,14 @@ mod pg_tests {
         async fn space_create_record(
             &self,
             _: &Did,
-            req: SpaceCreateRecord,
+            _: crate::space_remote::SpaceCreateRecord,
+        ) -> Result<crate::space_remote::CreateRecordOutput, LabelerCallError> {
+            Err(LabelerCallError::Permanent("unused".to_owned()))
+        }
+        async fn space_put_record(
+            &self,
+            _: &Did,
+            req: SpacePutRecord,
         ) -> Result<crate::space_remote::CreateRecordOutput, LabelerCallError> {
             let next = self
                 .outcomes
@@ -810,7 +922,7 @@ mod pg_tests {
 (tenant_did, space_uri, subject_key, val, rkey, op, payload_json, status, attempts, next_attempt_at, created_at, updated_at)
 VALUES ($1, 'at:space/did:plc:auth/app.bsky.feed.post/s1', $2, 'spam', $3, $4, $5, $6, $7, $8, $8, $9)
 RETURNING id"#,
-                &[&tenant, &subject_key, &rkey, &OUTBOX_OP_CREATE, &payload, &status, &attempts, &now, &updated_at],
+                &[&tenant, &subject_key, &rkey, &OUTBOX_OP_PUT, &payload, &status, &attempts, &now, &updated_at],
             )
             .await?;
         Ok(row.get(0))

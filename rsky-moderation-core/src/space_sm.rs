@@ -27,6 +27,7 @@ pub const REVIEW_NONE: &str = "tools.ozone.moderation.defs#reviewNone";
 pub const SPACE_LABEL_COLLECTION: &str = "com.atproto.label.record";
 pub const TAKEDOWN_LABEL_VAL: &str = "!takedown";
 pub const OUTBOX_OP_CREATE: &str = "create";
+pub const OUTBOX_OP_PUT: &str = "put";
 pub const OUTBOX_OP_DELETE: &str = "delete";
 
 pub const SUBJECT_TYPE_RECORD: &str = "record";
@@ -367,12 +368,13 @@ fn label_outbox_item(
     exp: Option<&str>,
 ) -> Result<OutboxItem, ModError> {
     let rkey = deterministic_label_rkey(&parts.space_uri, &parts.subject_key, val);
-    let item_exp = if op == OUTBOX_OP_CREATE {
+    let is_write = matches!(op, OUTBOX_OP_PUT | OUTBOX_OP_CREATE);
+    let item_exp = if is_write {
         exp.map(ToOwned::to_owned)
     } else {
         None
     };
-    let payload_json = if op == OUTBOX_OP_CREATE {
+    let payload_json = if is_write {
         let record = serde_json::to_value(SpaceLabelRecord {
             typ: SPACE_LABEL_COLLECTION.to_owned(),
             uri: parts.label_uri.clone(),
@@ -540,7 +542,7 @@ pub fn compute_space_transition(
                 tenant_did,
                 &parts,
                 TAKEDOWN_LABEL_VAL,
-                OUTBOX_OP_CREATE,
+                OUTBOX_OP_PUT,
                 now_iso,
                 None,
             )?);
@@ -603,7 +605,7 @@ pub fn compute_space_transition(
                     tenant_did,
                     &parts,
                     val,
-                    OUTBOX_OP_CREATE,
+                    OUTBOX_OP_PUT,
                     now_iso,
                     exp.as_deref(),
                 )?);
@@ -847,7 +849,7 @@ mod tests {
         assert_eq!(s.suspend_until.as_deref(), Some("2026-12-19T12:00:00.000Z"));
         assert_eq!(p.outbox_items.len(), 1);
         assert_eq!(p.outbox_items[0].val, TAKEDOWN_LABEL_VAL);
-        assert_eq!(p.outbox_items[0].op, OUTBOX_OP_CREATE);
+        assert_eq!(p.outbox_items[0].op, OUTBOX_OP_PUT);
         let ban = p.ban_op.clone().expect("ban");
         assert!(matches!(ban, SpaceBanOp::Ban { .. }));
 
@@ -891,6 +893,7 @@ mod tests {
                 NOW,
             )
             .expect("plan");
+            assert_eq!(plan.outbox_items[0].op, OUTBOX_OP_PUT);
             let raw = plan.outbox_items[0].payload_json["record"].clone();
             let obj = raw.as_object().expect("record object");
             for key in ["$type", "uri", "val", "cts"] {

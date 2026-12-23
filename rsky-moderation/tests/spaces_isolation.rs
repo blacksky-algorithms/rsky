@@ -21,7 +21,7 @@ use rsky_moderation::space_remote::outbox_worker::{OutboxWorkerConfig, SpaceLabe
 use rsky_moderation::space_remote::{
     ClientAttestation, CreateRecordOutput, LabelerCallError, LabelerXrpcClient,
     ReporterAccessChecker, ReporterStanding, SpaceCreateRecord, SpaceDeleteRecord, SpaceGetRecord,
-    SpaceReportGate,
+    SpacePutRecord, SpaceReportGate,
 };
 use rsky_moderation::store::ozone_pg::aux::{
     SQL_LIST_COMMUNICATION_TEMPLATES, SQL_LIST_MEMBERS, SQL_QUERY_SAFELINK_EVENTS,
@@ -245,6 +245,14 @@ impl LabelerXrpcClient for CountingHydratorClient {
         &self,
         _: &Did,
         _: SpaceCreateRecord,
+    ) -> Result<CreateRecordOutput, LabelerCallError> {
+        Err(LabelerCallError::Permanent("unused".to_owned()))
+    }
+
+    async fn space_put_record(
+        &self,
+        _: &Did,
+        _: SpacePutRecord,
     ) -> Result<CreateRecordOutput, LabelerCallError> {
         Err(LabelerCallError::Permanent("unused".to_owned()))
     }
@@ -1606,6 +1614,20 @@ impl LabelerXrpcClient for ScriptedLabeler {
             Some(o) => Err(o.err()),
         }
     }
+    async fn space_put_record(
+        &self,
+        _: &Did,
+        req: SpacePutRecord,
+    ) -> Result<CreateRecordOutput, LabelerCallError> {
+        self.records.lock().expect("lock").push(req.record.clone());
+        match self.next("put", &req.rkey) {
+            None => Ok(CreateRecordOutput {
+                uri: format!("{}/x/{}/{}", req.space, req.collection, req.rkey),
+                cid: "bafyreiok".to_owned(),
+            }),
+            Some(o) => Err(o.err()),
+        }
+    }
     async fn space_delete_record(
         &self,
         _: &Did,
@@ -1658,12 +1680,13 @@ async fn pg_outbox_fifo_and_idempotency() {
     let now_iso = "2026-12-18T12:00:00.000Z";
 
     let subj = |rkey: &str| space_record(&space, &format!("did:plc:f3outboxauthor{p}"), rkey).0;
-    let (a, b, c, d, e) = (
+    let (a, b, c, d, e, f) = (
         subj("3aaaaaaaaaaaa"),
         subj("3bbbbbbbbbbbb"),
         subj("3cccccccccccc"),
         subj("3dddddddddddd"),
         subj("3eeeeeeeeeeee"),
+        subj("3ffffffffffff"),
     );
     let enqueue = |prev: Option<rsky_moderation_core::space_sm::SpaceStatusRecord>,
                    subject: ModSubject,
@@ -1719,6 +1742,12 @@ async fn pg_outbox_fifo_and_idempotency() {
         json!({"$type": EVT_LABEL, "createLabelVals": ["e1"]}),
     )
     .await;
+    let _ = enqueue(
+        None,
+        f.clone(),
+        json!({"$type": EVT_LABEL, "createLabelVals": ["f1"]}),
+    )
+    .await;
 
     let space_uri = space.to_string();
     let rk =
@@ -1727,17 +1756,15 @@ async fn pg_outbox_fifo_and_idempotency() {
     let rk_b = rk(&b, "b1");
     let rk_c = rk(&c, "c1");
     let rk_e = rk(&e, "e1");
+    let rk_f = rk(&f, "f1");
 
     let labeler = Arc::new(ScriptedLabeler::default());
-    labeler.push(
-        "create",
-        &rk_a,
-        &[Outcome::Transient, Outcome::AlreadyExists],
-    );
+    labeler.push("put", &rk_a, &[Outcome::Transient]);
     labeler.push("delete", &rk_a, &[Outcome::NotFound]);
-    labeler.push("create", &rk_b, &[Outcome::SessionInvalid]);
-    labeler.push("create", &rk_c, &[Outcome::SpaceForbidden]);
-    labeler.push("create", &rk_e, &[Outcome::Permanent]);
+    labeler.push("put", &rk_b, &[Outcome::SessionInvalid]);
+    labeler.push("put", &rk_c, &[Outcome::SpaceForbidden]);
+    labeler.push("put", &rk_e, &[Outcome::Permanent]);
+    labeler.push("put", &rk_f, &[Outcome::AlreadyExists]);
 
     let start: DateTime<Utc> = Utc
         .with_ymd_and_hms(2099, 1, 1, 0, 0, 0)
@@ -1756,8 +1783,8 @@ async fn pg_outbox_fifo_and_idempotency() {
     );
     let metrics = worker.metrics();
 
-    // Drain 1: only heads of line (a1, b1, c1, d1, e1).
-    assert_eq!(worker.drain_once().await.expect("drain"), 5);
+    // Drain 1: only heads of line (a1, b1, c1, d1, e1, f1).
+    assert_eq!(worker.drain_once().await.expect("drain"), 6);
     let rows = outbox_rows(&pool, &tenant).await;
     let status = |rows: &[(i64, String, String, String, i32)], key: &str, op: &str| {
         rows.iter()
@@ -1768,16 +1795,20 @@ async fn pg_outbox_fifo_and_idempotency() {
     let ka = a.canonical_key();
     let kb = b.canonical_key();
     let kc = c.canonical_key();
-    assert_eq!(status(&rows, &ka, "create"), ("pending".to_owned(), 1));
+    assert_eq!(status(&rows, &ka, "put"), ("pending".to_owned(), 1));
     assert_eq!(status(&rows, &ka, "delete"), ("pending".to_owned(), 0));
-    assert_eq!(status(&rows, &kb, "create"), ("pending".to_owned(), 1));
+    assert_eq!(status(&rows, &kb, "put"), ("pending".to_owned(), 1));
     assert_eq!(
-        status(&rows, &kc, "create"),
+        status(&rows, &kc, "put"),
         ("revoked_by_space".to_owned(), 1)
     );
-    assert_eq!(status(&rows, &d.canonical_key(), "create").0, "delivered");
+    assert_eq!(status(&rows, &d.canonical_key(), "put").0, "delivered");
     assert_eq!(
-        status(&rows, &e.canonical_key(), "create").0,
+        status(&rows, &e.canonical_key(), "put").0,
+        "failed_permanent"
+    );
+    assert_eq!(
+        status(&rows, &f.canonical_key(), "put").0,
         "failed_permanent"
     );
     assert_eq!(metrics.session_invalid_total.load(Ordering::Relaxed), 1);
@@ -1793,7 +1824,7 @@ async fn pg_outbox_fifo_and_idempotency() {
         ("pending".to_owned(), 0)
     );
 
-    // Past backoff: a1 retries (AlreadyExists = delivered), b1 retries and succeeds.
+    // Past backoff: a1 retries (putRecord upsert = delivered), b1 retries and succeeds.
     clock.advance(chrono::Duration::seconds(5));
     assert_eq!(worker.drain_once().await.expect("drain"), 2);
     // Then a2 (NotFound on delete = delivered).
@@ -1801,10 +1832,10 @@ async fn pg_outbox_fifo_and_idempotency() {
     assert_eq!(worker.drain_once().await.expect("drain"), 0);
 
     let rows = outbox_rows(&pool, &tenant).await;
-    assert_eq!(status(&rows, &ka, "create"), ("delivered".to_owned(), 2));
+    assert_eq!(status(&rows, &ka, "put"), ("delivered".to_owned(), 2));
     assert_eq!(status(&rows, &ka, "delete"), ("delivered".to_owned(), 1));
-    assert_eq!(status(&rows, &kb, "create").0, "delivered");
-    assert_eq!(status(&rows, &kc, "create").0, "revoked_by_space");
+    assert_eq!(status(&rows, &kb, "put").0, "delivered");
+    assert_eq!(status(&rows, &kc, "put").0, "revoked_by_space");
     assert!(rows.iter().all(|r| r.3 != "in_flight"));
 
     let written = labeler.records.lock().expect("lock").clone();
@@ -1829,15 +1860,15 @@ async fn pg_outbox_fifo_and_idempotency() {
     assert_eq!(
         a_calls,
         vec![
-            ("create".to_owned(), rk_a.clone()),
-            ("create".to_owned(), rk_a.clone()),
+            ("put".to_owned(), rk_a.clone()),
+            ("put".to_owned(), rk_a.clone()),
             ("delete".to_owned(), rk_a.clone()),
         ],
         "apply -> reverse must be strictly FIFO on one deterministic rkey"
     );
     assert_eq!(metrics.session_invalid_total.load(Ordering::Relaxed), 1);
     assert_eq!(metrics.revoked_by_space_total.load(Ordering::Relaxed), 1);
-    assert_eq!(metrics.failed_permanent_total.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.failed_permanent_total.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]
