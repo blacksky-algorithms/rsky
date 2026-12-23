@@ -577,16 +577,17 @@ async fn pg_zero_public_leak_and_anti_oracle() {
         .expect_err("unconfigured space report gate must fail closed");
     assert!(matches!(unconfigured_err, ModError::Unavailable(_)));
 
+    let hydrator = Arc::new(CountingHydratorClient {
+        calls: AtomicUsize::new(0),
+        snapshot: json!({"text": format!("snapshot {canary}")}),
+    });
     let allow_gate = Arc::new(SpaceReportGate::new(
         Arc::new(FakeReporterAccess {
             allow: true,
             ..Default::default()
         }),
         Some((
-            Arc::new(CountingHydratorClient {
-                calls: AtomicUsize::new(0),
-                snapshot: json!({"text": format!("snapshot {canary}")}),
-            }) as Arc<dyn LabelerXrpcClient>,
+            hydrator.clone() as Arc<dyn LabelerXrpcClient>,
             labeler.clone(),
         )),
     ));
@@ -651,6 +652,45 @@ async fn pg_zero_public_leak_and_anti_oracle() {
         )
         .await
         .expect("ban lookup"));
+    // Another authorized member of the same space CANNOT appeal someone else's space post:
+    // must fail 403 before touching hydration or writing any event/status rows.
+    let hydrations_before = hydrator.calls.load(Ordering::SeqCst);
+    let client_pre = pool.get().await.expect("client");
+    let events_before: i64 = client_pre
+        .query_one(
+            "SELECT count(*) FROM rsky_mod.space_moderation_event WHERE tenant_did = $1",
+            &[&labeler.as_str()],
+        )
+        .await
+        .expect("count before")
+        .get(0);
+    let non_owner_appeal = fx
+        .host
+        .create_report(
+            &service(&reporter),
+            report(&rec, &rec_raw, reason_appeal, "forged appeal"),
+        )
+        .await
+        .expect_err("non-owner space appeal must be rejected");
+    assert_eq!(non_owner_appeal.http_status_code(), 403);
+    assert_eq!(
+        hydrator.calls.load(Ordering::SeqCst),
+        hydrations_before,
+        "non-owner space appeal must reject before hydrating snapshot"
+    );
+    let events_after: i64 = client_pre
+        .query_one(
+            "SELECT count(*) FROM rsky_mod.space_moderation_event WHERE tenant_did = $1",
+            &[&labeler.as_str()],
+        )
+        .await
+        .expect("count after")
+        .get(0);
+    assert_eq!(
+        events_after, events_before,
+        "non-owner space appeal must not create events"
+    );
+
     // Banned author keeps appeal standing on their own record.
     fx.host
         .create_report(

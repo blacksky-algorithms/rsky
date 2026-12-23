@@ -282,6 +282,18 @@ impl ModSubject {
         }
     }
 
+    /// Returns the DID that owns this subject (the account DID, record repo/author DID,
+    /// chat participant DID, space member DID, or space authority DID).
+    pub fn owner_did(&self) -> &str {
+        match self {
+            Self::Account(did) | Self::ChatMessage { did, .. } => did.as_str(),
+            Self::PublicRecord { uri, .. } => uri.parts().0,
+            Self::SpaceRecord { author, .. } => author.as_str(),
+            Self::SpaceMember { member, .. } => member.as_str(),
+            Self::Space(space) => space.space_did.as_str(),
+        }
+    }
+
     /// Enforces write-path subject invariants for `createReport` and `emitEvent`:
     /// public `strongRef` subjects must use a DID authority and carry a non-empty valid CID.
     /// Read/query paths (`getRecord`, `getRecords`, filters) remain permissive.

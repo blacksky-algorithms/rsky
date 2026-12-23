@@ -15,6 +15,14 @@ pub struct Authorized<C> {
 }
 
 impl<C> Authorized<C> {
+    pub(crate) fn command(&self) -> &C {
+        &self.cmd
+    }
+
+    pub(crate) fn grant(&self) -> &GrantSpec {
+        &self.grant
+    }
+
     pub(crate) fn into_parts(self) -> (C, GrantSpec) {
         (self.cmd, self.grant)
     }

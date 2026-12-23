@@ -2507,4 +2507,99 @@ async fn oracle_pr393_remediation_parity() {
             "{label}: sibling open record subject must be closed when acknowledgeAccountSubjects=true on record takedown"
         );
     }
+
+    // Appeal ownership (Fix #2): non-owner reasonAppeal on account and record returns 403 on BOTH
+    // with zero DB writes; owner reasonAppeal returns 200 on BOTH.
+    let appeal_target = "did:plc:pr393appeal0000000000001";
+    let appeal_other = "did:plc:pr393appealother00000002";
+    let appeal_post = format!("at://{appeal_target}/app.bsky.feed.post/appeal1");
+    let now_unix = chrono::Utc::now().timestamp();
+    let other_jwt = make_jwt_with_times(
+        appeal_other,
+        "com.atproto.moderation.createReport",
+        now_unix - 5,
+        now_unix + 60,
+    );
+    let owner_jwt = make_jwt_with_times(
+        appeal_target,
+        "com.atproto.moderation.createReport",
+        now_unix - 5,
+        now_unix + 60,
+    );
+    let other_auth = format!("Bearer {other_jwt}");
+    let owner_auth = format!("Bearer {owner_jwt}");
+    for subject in [
+        json!({ "$type": "com.atproto.admin.defs#repoRef", "did": appeal_target }),
+        json!({ "$type": "com.atproto.repo.strongRef", "uri": appeal_post, "cid": valid_cid }),
+    ] {
+        let req_body = json!({
+            "reasonType": "com.atproto.moderation.defs#reasonAppeal",
+            "reason": "unauthorized appeal",
+            "subject": subject,
+        });
+        let (ts_st, ts_body) = send_ts(
+            &client,
+            ts,
+            "POST",
+            "/xrpc/com.atproto.moderation.createReport",
+            &other_auth,
+            Some(&req_body),
+        )
+        .await;
+        let (rs_st, rs_body) = send_json(
+            &rsky_app,
+            "POST",
+            "/xrpc/com.atproto.moderation.createReport",
+            Some(&other_auth),
+            Some(req_body),
+        )
+        .await;
+        assert_eq!(
+            (ts_st, rs_st.as_u16()),
+            (403, 403),
+            "non-owner reasonAppeal must return 403 on both: ts={ts_body} rs={rs_body}"
+        );
+    }
+    for (label, pool) in [("ts", &ts_pool), ("rsky", &rsky_pool)] {
+        let conn = pool.get().await.expect("pg");
+        let count: i64 = conn
+            .query_one(
+                r#"SELECT count(*) FROM public.moderation_event WHERE "subjectDid" = $1"#,
+                &[&appeal_target],
+            )
+            .await
+            .expect("appeal count")
+            .get(0);
+        assert_eq!(
+            count, 0,
+            "{label}: rejected non-owner appeals must write zero events"
+        );
+    }
+    let owner_appeal_body = json!({
+        "reasonType": "com.atproto.moderation.defs#reasonAppeal",
+        "reason": "owner appeal",
+        "subject": { "$type": "com.atproto.repo.strongRef", "uri": appeal_post, "cid": valid_cid },
+    });
+    let (ts_st, ts_body) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/com.atproto.moderation.createReport",
+        &owner_auth,
+        Some(&owner_appeal_body),
+    )
+    .await;
+    let (rs_st, rs_body) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/com.atproto.moderation.createReport",
+        Some(&owner_auth),
+        Some(owner_appeal_body),
+    )
+    .await;
+    assert_eq!(
+        (ts_st, rs_st.as_u16()),
+        (200, 200),
+        "owner reasonAppeal must succeed on both: ts={ts_body} rs={rs_body}"
+    );
 }

@@ -49,6 +49,18 @@ impl CreateReportCmd {
             raw_subject,
         })
     }
+
+    /// Enforces appeal ownership: only the subject's owner DID may submit an appeal report.
+    pub fn validate_appeal_caller(&self, reporter_did: &str) -> Result<(), ModError> {
+        if crate::ozone_sm::is_appeal_report(Some(&self.reason_type))
+            && self.subject.owner_did() != reporter_did
+        {
+            return Err(ModError::Forbidden(
+                "You cannot appeal this report".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl ModCommand for CreateReportCmd {
@@ -447,6 +459,82 @@ mod tests {
             assert_eq!(cmd.action_kind(), op.action_kind());
             assert!(!cmd.touches_spaces());
             assert!(cmd.target_subjects().is_empty());
+        }
+    }
+
+    #[test]
+    fn validate_appeal_caller_enforces_subject_owner_across_all_variants() {
+        use crate::subject::{Nsid, RecordKey, SpaceRef};
+        let owner = "did:plc:subjectowner000000000001";
+        let other = "did:plc:othercaller0000000000002";
+        let cid = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku".to_owned();
+        let space = SpaceRef {
+            space_did: owner.to_owned(),
+            space_type: "com.example.forum".to_owned(),
+            skey: "self".to_owned(),
+        };
+        let subjects = [
+            ModSubject::Account(Did::parse(owner).unwrap_or_else(|_| unreachable!())),
+            ModSubject::parse_record_uri(
+                &format!("at://{owner}/app.bsky.feed.post/3k2yihcrp6f2c"),
+                Some(cid.clone()),
+            )
+            .unwrap_or_else(|_| unreachable!()),
+            ModSubject::ChatMessage {
+                did: Did::parse(owner).unwrap_or_else(|_| unreachable!()),
+                convo_id: "c1".to_owned(),
+                message_id: "m1".to_owned(),
+            },
+            ModSubject::SpaceRecord {
+                space: SpaceRef {
+                    space_did: "did:plc:spacehost000000000000009".to_owned(),
+                    space_type: "com.example.forum".to_owned(),
+                    skey: "self".to_owned(),
+                },
+                author: Did::parse(owner).unwrap_or_else(|_| unreachable!()),
+                collection: Nsid::parse("app.bsky.feed.post").unwrap_or_else(|_| unreachable!()),
+                rkey: RecordKey::parse("3k2yihcrp6f2c").unwrap_or_else(|_| unreachable!()),
+                cid: Some(cid),
+            },
+            ModSubject::SpaceMember {
+                space: SpaceRef {
+                    space_did: "did:plc:spacehost000000000000009".to_owned(),
+                    space_type: "com.example.forum".to_owned(),
+                    skey: "self".to_owned(),
+                },
+                member: Did::parse(owner).unwrap_or_else(|_| unreachable!()),
+            },
+            ModSubject::Space(space),
+        ];
+
+        for subj in subjects {
+            assert_eq!(subj.owner_did(), owner);
+            for appeal_reason in [
+                "com.atproto.moderation.defs#reasonAppeal",
+                "tools.ozone.report.defs#reasonAppeal",
+            ] {
+                let cmd = CreateReportCmd::new(
+                    appeal_reason.to_owned(),
+                    None,
+                    subj.clone(),
+                    serde_json::json!({}),
+                )
+                .unwrap_or_else(|_| unreachable!());
+                assert!(cmd.validate_appeal_caller(owner).is_ok());
+                let err = cmd.validate_appeal_caller(other);
+                assert!(
+                    matches!(err, Err(ModError::Forbidden(ref msg)) if msg == "You cannot appeal this report"),
+                    "expected Forbidden for {appeal_reason} on {subj:?}, got {err:?}"
+                );
+            }
+            let spam = CreateReportCmd::new(
+                "com.atproto.moderation.defs#reasonSpam".to_owned(),
+                None,
+                subj,
+                serde_json::json!({}),
+            )
+            .unwrap_or_else(|_| unreachable!());
+            assert!(spam.validate_appeal_caller(other).is_ok());
         }
     }
 }

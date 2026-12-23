@@ -224,15 +224,32 @@ impl OzoneHost {
         cmd: rsky_moderation_core::command::CreateReportCmd,
     ) -> Result<rsky_moderation_core::command::CreateReportOutput, ModError> {
         cmd.subject.validate_write_subject()?;
-        if cmd.touches_spaces() {
-            self.execute(caller, cmd, |h, auth| {
-                space_handlers::do_space_create_report_gated(h, auth, h.space_report_gate())
-            })
-            .await
-        } else {
-            self.execute(caller, cmd, public_handlers::do_create_report)
-                .await
-        }
+        let is_space = cmd.touches_spaces();
+        self.execute(caller, cmd, move |h, auth| async move {
+            let reporter_did = if is_space {
+                auth.grant()
+                    .actor_did
+                    .as_ref()
+                    .ok_or_else(|| {
+                        ModError::Forbidden(
+                            "space reports require an authenticated reporter".to_owned(),
+                        )
+                    })?
+                    .as_str()
+            } else {
+                auth.grant().actor_did.as_ref().map_or_else(
+                    || h.tenant().labeler_did.as_str(),
+                    rsky_moderation_core::Did::as_str,
+                )
+            };
+            auth.command().validate_appeal_caller(reporter_did)?;
+            if is_space {
+                space_handlers::do_space_create_report_gated(h, auth, h.space_report_gate()).await
+            } else {
+                public_handlers::do_create_report(h, auth).await
+            }
+        })
+        .await
     }
 
     pub async fn emit_event(
@@ -934,6 +951,106 @@ mod tests {
         assert_eq!(
             basic_cfg["viewer"],
             serde_json::json!({ "role": crate::host::public_handlers::ROLE_ADMIN })
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_report_rejects_non_owner_reason_appeal_for_public_and_space_subjects(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        struct AllowCaller;
+        #[async_trait]
+        impl ModerationAuthorizer for AllowCaller {
+            async fn authorize_command(
+                &self,
+                caller: &VerifiedCaller,
+                _tenant: &TenantView,
+                _action: ActionKind,
+                _subject: Option<&ModSubject>,
+            ) -> Result<AuthzDecision, ModError> {
+                let actor_did = match caller {
+                    VerifiedCaller::ServiceAuth { did, .. } => Some(did.clone()),
+                    _ => None,
+                };
+                Ok(AuthzDecision::Allow(GrantSpec {
+                    actor_did,
+                    allowed_label_vals: None,
+                }))
+            }
+            async fn read_scope(
+                &self,
+                _caller: &VerifiedCaller,
+                _tenant: &TenantView,
+                _action: ActionKind,
+            ) -> Result<ReadDecision, ModError> {
+                Ok(ReadDecision {
+                    can_read_public: true,
+                    space_access: SpaceReadFilter::AllForTenant,
+                })
+            }
+        }
+        let host = OzoneHost::new(
+            TenantConfig {
+                labeler_did: Did::parse("did:plc:synthlabeler000000000001")?,
+                public_url: "https://mod.example.test".to_owned(),
+                appview_url: None,
+                appview_did: None,
+                appview_push_events: false,
+                pds_url: None,
+                pds_did: None,
+                signing_key_hex: None,
+                service_tokens: ServiceTokens::default(),
+                peer_mod_policy: PeerModPolicy::default(),
+                daemons: DaemonConfig::default(),
+            },
+            Arc::new(AllowCaller),
+            Arc::new(SystemClock),
+            ModerationStorage::InMemoryStub,
+        );
+        let caller = VerifiedCaller::ServiceAuth {
+            did: Did::parse("did:plc:otheruser0000000000000001")?,
+            lxm: rsky_moderation_core::Nsid::parse("com.atproto.moderation.createReport")?,
+        };
+        let pub_acct = rsky_moderation_core::command::CreateReportCmd::new(
+            "com.atproto.moderation.defs#reasonAppeal".to_owned(),
+            Some("not my account".to_owned()),
+            ModSubject::Account(Did::parse("did:plc:targetuser00000000000001")?),
+            serde_json::json!({
+                "$type": "com.atproto.admin.defs#repoRef",
+                "did": "did:plc:targetuser00000000000001"
+            }),
+        )?;
+        let err = host
+            .create_report(&caller, pub_acct)
+            .await
+            .expect_err("non-owner public appeal must fail");
+        assert!(
+            matches!(err, ModError::Forbidden(_)),
+            "expected Forbidden for non-owner public appeal, got {err:?}"
+        );
+
+        let space_rec_uri =
+            "at:space/did:plc:space000000000000000001/com.example.forum/self/did:plc:targetuser00000000000001/app.bsky.feed.post/3k2yihcrp6f2c";
+        let space_rec = rsky_moderation_core::command::CreateReportCmd::new(
+            "com.atproto.moderation.defs#reasonAppeal".to_owned(),
+            Some("not my space post".to_owned()),
+            ModSubject::parse_record_uri(
+                space_rec_uri,
+                Some("bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku".to_owned()),
+            )?,
+            serde_json::json!({
+                "$type": "com.atproto.repo.strongRef",
+                "uri": space_rec_uri,
+                "cid": "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+            }),
+        )?;
+        let space_err = host
+            .create_report(&caller, space_rec)
+            .await
+            .expect_err("non-owner space appeal must fail");
+        assert!(
+            matches!(space_err, ModError::Forbidden(_)),
+            "expected Forbidden for non-owner space appeal, got {space_err:?}"
         );
         Ok(())
     }
