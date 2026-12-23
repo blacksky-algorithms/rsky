@@ -591,10 +591,7 @@ impl LabelerXrpcClient for RealSpaceWireClient {
                 String::from_utf8_lossy(&bytes)
             )));
         }
-        Ok(Some(SpaceBlob {
-            bytes,
-            content_type,
-        }))
+        Ok(Some(SpaceBlob::raw(bytes, content_type)))
     }
 }
 
@@ -3032,6 +3029,7 @@ async fn space_get_blob_aborts_streaming_oversize_body_without_buffering() -> Re
                 repo: "did:plc:authoroversize000000001".to_owned(),
                 cid: "bafkreioversize".to_owned(),
                 max_bytes: 1024,
+                subject_uri: None,
             },
         )
         .await

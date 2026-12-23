@@ -92,12 +92,45 @@ pub struct SpaceGetBlob {
     pub cid: String,
     #[serde(default)]
     pub max_bytes: usize,
+    #[serde(default)]
+    pub subject_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlobIntegrity {
+    /// Raw bytes from an untrusted host (e.g. a user PDS): `validate_space_blob`
+    /// MUST verify `verify_raw_cid_sha256(expected_cid, &bytes)`.
+    #[default]
+    RawCid,
+    /// Transformed media already CID-verified upstream by a trusted proxy:
+    /// `validate_space_blob` skips raw SHA-256 CID verification while still enforcing
+    /// size limits, MIME allowlist, snapshot CID membership, and response security headers.
+    TrustedProxyTransformed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceBlob {
     pub bytes: Vec<u8>,
     pub content_type: String,
+    pub integrity: BlobIntegrity,
+}
+
+impl SpaceBlob {
+    pub fn raw(bytes: Vec<u8>, content_type: String) -> Self {
+        Self {
+            bytes,
+            content_type,
+            integrity: BlobIntegrity::RawCid,
+        }
+    }
+
+    pub fn trusted_proxy_transformed(bytes: Vec<u8>, content_type: String) -> Self {
+        Self {
+            bytes,
+            content_type,
+            integrity: BlobIntegrity::TrustedProxyTransformed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,7 +339,11 @@ impl LabelerXrpcClient for RemoteAtprotoSpaceAdapter {
         labeler_did: &Did,
         req: SpaceGetBlob,
     ) -> Result<Option<SpaceBlob>, LabelerCallError> {
-        self.inner.space_get_blob(labeler_did, req).await
+        let blob = self.inner.space_get_blob(labeler_did, req).await?;
+        Ok(blob.map(|mut b| {
+            b.integrity = BlobIntegrity::RawCid;
+            b
+        }))
     }
 }
 
@@ -1064,6 +1101,95 @@ mod tests {
         assert!(rt
             .block_on(gate.admit(&r1, &subject, "com.atproto.moderation.defs#reasonSpam"))
             .is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn remote_adapter_always_enforces_raw_cid_integrity_and_subject_uri_defaults_none(
+    ) -> Result<(), ModError> {
+        struct ProxyClaimingClient;
+
+        #[async_trait]
+        impl LabelerXrpcClient for ProxyClaimingClient {
+            async fn get_delegation_token(
+                &self,
+                _: &Did,
+                _: &SpaceRef,
+            ) -> Result<String, LabelerCallError> {
+                Ok(String::new())
+            }
+            async fn get_client_attestation(
+                &self,
+                _: &str,
+            ) -> Result<ClientAttestation, LabelerCallError> {
+                Ok(ClientAttestation {
+                    assertion: String::new(),
+                    client_id: String::new(),
+                })
+            }
+            async fn space_create_record(
+                &self,
+                _: &Did,
+                _: SpaceCreateRecord,
+            ) -> Result<CreateRecordOutput, LabelerCallError> {
+                Err(LabelerCallError::NotFound)
+            }
+            async fn space_put_record(
+                &self,
+                _: &Did,
+                _: SpacePutRecord,
+            ) -> Result<CreateRecordOutput, LabelerCallError> {
+                Err(LabelerCallError::NotFound)
+            }
+            async fn space_delete_record(
+                &self,
+                _: &Did,
+                _: SpaceDeleteRecord,
+            ) -> Result<(), LabelerCallError> {
+                Err(LabelerCallError::NotFound)
+            }
+            async fn space_get_record(
+                &self,
+                _: &Did,
+                _: SpaceGetRecord,
+            ) -> Result<Option<Value>, LabelerCallError> {
+                Ok(None)
+            }
+            async fn space_get_blob(
+                &self,
+                _: &Did,
+                _: SpaceGetBlob,
+            ) -> Result<Option<SpaceBlob>, LabelerCallError> {
+                Ok(Some(SpaceBlob::trusted_proxy_transformed(
+                    b"bytes".to_vec(),
+                    "image/jpeg".to_owned(),
+                )))
+            }
+        }
+
+        let parsed: SpaceGetBlob = serde_json::from_value(serde_json::json!({
+            "space": "at:space/did:plc:space0000000000000000001/app.example.space/s1",
+            "repo": "did:plc:author000000000000000001",
+            "cid": "bafkreitest",
+        }))
+        .expect("serde");
+        assert_eq!(parsed.subject_uri, None);
+        assert_eq!(parsed.max_bytes, 0);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        let labeler_did = Did::parse("did:plc:labelerblob000000000001")?;
+        let adapter = RemoteAtprotoSpaceAdapter::new(
+            Arc::new(ProxyClaimingClient),
+            labeler_did.clone(),
+            Arc::new(crate::clock::SystemClock),
+        );
+        let blob = rt
+            .block_on(adapter.space_get_blob(&labeler_did, parsed))
+            .expect("blob ok")
+            .expect("some blob");
+        assert_eq!(blob.integrity, BlobIntegrity::RawCid);
         Ok(())
     }
 }

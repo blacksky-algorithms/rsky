@@ -1,5 +1,7 @@
 use crate::authz::Authorized;
 use crate::host::OzoneHost;
+#[cfg(any(feature = "postgres", test))]
+use crate::space_remote::BlobIntegrity;
 use crate::space_remote::{SpaceBlob, SpaceReportGate};
 use crate::store::ModerationStorage;
 use rsky_moderation_core::command::{CreateReportCmd, CreateReportOutput, EmitEventCmd};
@@ -82,7 +84,9 @@ pub(crate) fn validate_space_blob(
         ));
     }
     let content_type = normalize_and_validate_blob_mime(&blob.content_type)?;
-    if rsky_common::ipld::verify_raw_cid_sha256(expected_cid, &blob.bytes).is_err() {
+    if blob.integrity == BlobIntegrity::RawCid
+        && rsky_common::ipld::verify_raw_cid_sha256(expected_cid, &blob.bytes).is_err()
+    {
         tracing::warn!(
             error_class = "cid_mismatch",
             "space blob failed CID digest verification"
@@ -94,6 +98,7 @@ pub(crate) fn validate_space_blob(
     Ok(SpaceBlob {
         bytes: blob.bytes,
         content_type,
+        integrity: blob.integrity,
     })
 }
 
@@ -727,6 +732,7 @@ mod pg {
             repo: author.to_string(),
             cid: cid.to_owned(),
             max_bytes: super::MAX_SPACE_BLOB_BYTES,
+            subject_uri: Some(subject.canonical_key()),
         };
         let blob = labeler_client
             .space_get_blob(labeler_did, req)
@@ -782,37 +788,25 @@ mod tests {
             rsky_common::ipld::sha256_to_cid(Sha256::digest(&exact_bytes).to_vec()).to_string();
         let exact = validate_space_blob(
             &exact_cid,
-            SpaceBlob {
-                bytes: exact_bytes,
-                content_type: "image/png".to_owned(),
-            },
+            SpaceBlob::raw(exact_bytes, "image/png".to_owned()),
         );
         assert!(exact.is_ok());
 
         let too_large = validate_space_blob(
             &exact_cid,
-            SpaceBlob {
-                bytes: vec![0u8; MAX_SPACE_BLOB_BYTES + 1],
-                content_type: "image/png".to_owned(),
-            },
+            SpaceBlob::raw(vec![0u8; MAX_SPACE_BLOB_BYTES + 1], "image/png".to_owned()),
         );
         assert!(matches!(too_large, Err(ModError::BadGateway(_))));
 
         let corrupted = validate_space_blob(
             &exact_cid,
-            SpaceBlob {
-                bytes: b"corrupted".to_vec(),
-                content_type: "image/png".to_owned(),
-            },
+            SpaceBlob::raw(b"corrupted".to_vec(), "image/png".to_owned()),
         );
         assert!(matches!(corrupted, Err(ModError::BadGateway(_))));
 
         let bad_cid = validate_space_blob(
             "not-a-cid",
-            SpaceBlob {
-                bytes: b"hello".to_vec(),
-                content_type: "image/png".to_owned(),
-            },
+            SpaceBlob::raw(b"hello".to_vec(), "image/png".to_owned()),
         );
         assert!(matches!(bad_cid, Err(ModError::BadGateway(_))));
 
@@ -822,12 +816,52 @@ mod tests {
             .to_string();
         let non_raw = validate_space_blob(
             &cbor_cid,
-            SpaceBlob {
-                bytes: cbor_bytes,
-                content_type: "image/png".to_owned(),
-            },
+            SpaceBlob::raw(cbor_bytes, "image/png".to_owned()),
         );
         assert!(matches!(non_raw, Err(ModError::BadGateway(_))));
+
+        // TrustedProxyTransformed skips raw SHA-256 CID verification while still enforcing
+        // size caps and the MIME allowlist.
+        let transformed = validate_space_blob(
+            &exact_cid,
+            SpaceBlob::trusted_proxy_transformed(
+                b"resized-webp-bytes".to_vec(),
+                "IMAGE/WEBP; charset=binary".to_owned(),
+            ),
+        )
+        .expect("trusted proxy transformed media must be accepted");
+        assert_eq!(transformed.bytes, b"resized-webp-bytes");
+        assert_eq!(transformed.content_type, "image/webp");
+        assert_eq!(
+            transformed.integrity,
+            BlobIntegrity::TrustedProxyTransformed
+        );
+
+        let transformed_too_large = validate_space_blob(
+            &exact_cid,
+            SpaceBlob::trusted_proxy_transformed(
+                vec![0u8; MAX_SPACE_BLOB_BYTES + 1],
+                "image/webp".to_owned(),
+            ),
+        );
+        assert!(matches!(
+            transformed_too_large,
+            Err(ModError::BadGateway(_))
+        ));
+
+        for bad_mime in ["text/html", "image/svg+xml"] {
+            let err = validate_space_blob(
+                &exact_cid,
+                SpaceBlob::trusted_proxy_transformed(
+                    b"resized-bytes".to_vec(),
+                    bad_mime.to_owned(),
+                ),
+            );
+            assert!(
+                matches!(err, Err(ModError::UnsupportedMediaType(_))),
+                "trusted proxy blob with disallowed mime `{bad_mime}` must be rejected"
+            );
+        }
 
         assert!(matches!(
             map_space_blob_error(crate::space_remote::LabelerCallError::TooLarge),
