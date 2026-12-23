@@ -3566,4 +3566,141 @@ async fn oracle_pr393_remediation_parity() {
         "C4 invalid queryEvents types must be 400 on both: ts={ts_b} rs={rs_b}"
     );
     assert_eq!(rs_b["message"], "Invalid event type");
+
+    // Review polish #3: ageAssurance* events reject non-repo (strongRef) subjects with 400 on both
+    // TS and rsky, and ageAssurancePurgeEvent on a record deletes ZERO prior ageAssuranceEvent rows.
+    let aa_rec_did = "did:plc:pr393aarec000000000001";
+    let aa_rec_uri = format!("at://{aa_rec_did}/app.bsky.feed.post/aarec1");
+    let seed_aa = json!({
+        "event": {
+            "$type": "tools.ozone.moderation.defs#ageAssuranceEvent",
+            "status": "assured",
+            "attemptId": "aa-rec-guard-1",
+            "createdAt": "2026-12-18T12:00:00.000Z",
+        },
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": aa_rec_did },
+        "createdBy": LABELER_DID,
+    });
+    let (ts_st, ts_b) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &auth,
+        Some(&seed_aa),
+    )
+    .await;
+    let (rs_st, rs_b) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(seed_aa),
+    )
+    .await;
+    assert_eq!(
+        (ts_st, rs_st.as_u16()),
+        (200, 200),
+        "seed ageAssuranceEvent on repo: ts={ts_b} rs={rs_b}"
+    );
+    for (label, event_obj) in [
+        (
+            "ageAssuranceEvent",
+            json!({
+                "$type": "tools.ozone.moderation.defs#ageAssuranceEvent",
+                "status": "assured",
+                "attemptId": "aa-rec-guard-2",
+                "createdAt": "2026-12-18T12:01:00.000Z",
+            }),
+        ),
+        (
+            "ageAssuranceOverrideEvent",
+            json!({
+                "$type": "tools.ozone.moderation.defs#ageAssuranceOverrideEvent",
+                "status": "assured",
+                "comment": "override on record",
+            }),
+        ),
+        (
+            "ageAssurancePurgeEvent",
+            json!({
+                "$type": "tools.ozone.moderation.defs#ageAssurancePurgeEvent",
+                "comment": "purge on record",
+            }),
+        ),
+    ] {
+        let body = json!({
+            "event": event_obj,
+            "subject": { "$type": "com.atproto.repo.strongRef", "uri": aa_rec_uri, "cid": valid_cid },
+            "createdBy": LABELER_DID,
+        });
+        let (ts_st, ts_b) = send_ts(
+            &client,
+            ts,
+            "POST",
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            &auth,
+            Some(&body),
+        )
+        .await;
+        let (rs_st, rs_b) = send_json(
+            &rsky_app,
+            "POST",
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            Some(&auth),
+            Some(body),
+        )
+        .await;
+        assert_eq!(
+            (ts_st, rs_st.as_u16()),
+            (400, 400),
+            "{label} on strongRef must return 400 on both: ts={ts_b} rs={rs_b}"
+        );
+    }
+    for (label, pool) in [("ts", &ts_pool), ("rsky", &rsky_pool)] {
+        let conn = pool.get().await.expect("pg");
+        let aa_cnt: i64 = conn
+            .query_one(
+                r#"SELECT count(*) FROM public.moderation_event WHERE "subjectDid" = $1 AND action = 'tools.ozone.moderation.defs#ageAssuranceEvent'"#,
+                &[&aa_rec_did],
+            )
+            .await
+            .expect("aa count")
+            .get(0);
+        assert_eq!(
+            aa_cnt, 1,
+            "{label}: rejected record ageAssurancePurgeEvent must not delete repo ageAssuranceEvent rows"
+        );
+    }
+
+    // Review polish #4: non-empty subjectBlobCids on repoRef returns 400 on both TS and rsky.
+    let repo_blob_body = json!({
+        "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "repo blobs invalid" },
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": aa_rec_did },
+        "subjectBlobCids": [valid_cid],
+        "createdBy": LABELER_DID,
+    });
+    let (ts_st, ts_b) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &auth,
+        Some(&repo_blob_body),
+    )
+    .await;
+    let (rs_st, rs_b) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(repo_blob_body),
+    )
+    .await;
+    assert_eq!(
+        (ts_st, rs_st.as_u16()),
+        (400, 400),
+        "repoRef with subjectBlobCids must return 400 on both: ts={ts_b} rs={rs_b}"
+    );
+    assert_eq!(rs_b["message"], "Blobs do not apply to repo subjects");
 }

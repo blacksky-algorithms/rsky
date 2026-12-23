@@ -538,7 +538,14 @@ pub fn compute_transition(
             "Email can only be sent to a repo subject".to_owned(),
         ));
     }
-    if kind == E::RevokeAccountCredentials && !record_path.is_empty() {
+    if matches!(
+        kind,
+        E::RevokeAccountCredentials
+            | E::AgeAssurance
+            | E::AgeAssuranceOverride
+            | E::AgeAssurancePurge
+    ) && !record_path.is_empty()
+    {
         return Err(ModError::InvalidRequest("Invalid subject type".to_owned()));
     }
     if kind == E::Label {
@@ -1596,6 +1603,26 @@ mod tests {
             revoke_err,
             ModError::InvalidRequest("Invalid subject type".to_owned())
         );
+
+        for (ev_name, payload) in [
+            (
+                "ageAssuranceEvent",
+                json!({ "status": "assured", "attemptId": "a1", "createdAt": NOW }),
+            ),
+            (
+                "ageAssuranceOverrideEvent",
+                json!({ "status": "assured", "comment": "override" }),
+            ),
+            ("ageAssurancePurgeEvent", json!({ "comment": "purge pii" })),
+        ] {
+            let err = run_record(None, ev(ev_name, payload))
+                .expect_err("ageAssurance* on record must fail");
+            assert_eq!(
+                err,
+                ModError::InvalidRequest("Invalid subject type".to_owned()),
+                "{ev_name} must reject record subjects"
+            );
+        }
 
         run(
             None,

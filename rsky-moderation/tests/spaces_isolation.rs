@@ -16,7 +16,7 @@ use rsky_moderation::clock::{Clock, FakeClock};
 use rsky_moderation::config::{
     DaemonConfig, PeerModPolicy, ServiceTokens, TenantConfig, TenantView,
 };
-use rsky_moderation::daemons::PdsPushClient;
+use rsky_moderation::daemons::{classify_push_response, PdsPushClient};
 use rsky_moderation::host::OzoneHost;
 use rsky_moderation::space_remote::outbox_worker::{OutboxWorkerConfig, SpaceLabelOutboxWorker};
 use rsky_moderation::space_remote::{
@@ -2068,6 +2068,18 @@ async fn pg_all_for_tenant_isolation_and_basic_admin_ban() {
 #[derive(Default)]
 struct RecordingAppViewPush {
     record_calls: Mutex<Vec<(String, String, Option<String>)>>,
+    script: Mutex<HashMap<String, VecDeque<Result<(), ModError>>>>,
+}
+
+impl RecordingAppViewPush {
+    fn push_result(&self, uri: &str, res: Result<(), ModError>) {
+        self.script
+            .lock()
+            .expect("lock")
+            .entry(uri.to_owned())
+            .or_default()
+            .push_back(res);
+    }
 }
 
 #[async_trait]
@@ -2100,6 +2112,15 @@ impl PdsPushClient for RecordingAppViewPush {
             cid.to_owned(),
             takedown_ref.map(ToOwned::to_owned),
         ));
+        if let Some(res) = self
+            .script
+            .lock()
+            .expect("lock")
+            .get_mut(uri)
+            .and_then(VecDeque::pop_front)
+        {
+            return res;
+        }
         Ok(())
     }
 }
@@ -2230,15 +2251,14 @@ async fn pg_space_record_takedown_appview_push_durable_outbox() {
     )
     .with_appview_push(appview_push.clone());
 
-    assert_eq!(worker.drain_once().await.expect("drain 1"), 1);
+    // 2. Owner blocks modDid (SpaceForbidden on putRecord): PDS lane and AppView lane are
+    //    independent heads-of-line, so a single drain settles put as revoked_by_space AND
+    //    immediately delivers appview_takedown to AppView!
+    assert_eq!(worker.drain_once().await.expect("drain 1"), 2);
     let rows = outbox_rows(&pool, tenant_on.as_str()).await;
     assert_eq!(rows[0].3, "revoked_by_space");
-    assert_eq!(rows[1].3, "pending");
-
-    assert_eq!(worker.drain_once().await.expect("drain 2"), 1);
-    let rows = outbox_rows(&pool, tenant_on.as_str()).await;
     assert_eq!(rows[1].3, "delivered");
-    assert_eq!(worker.drain_once().await.expect("drain 3"), 0);
+    assert_eq!(worker.drain_once().await.expect("drain 2"), 0);
 
     {
         let calls = appview_push.record_calls.lock().expect("lock");
@@ -2275,9 +2295,8 @@ async fn pg_space_record_takedown_appview_push_durable_outbox() {
     assert_eq!(rows[2].2, OUTBOX_OP_DELETE);
     assert_eq!(rows[3].2, OUTBOX_OP_APPVIEW_REVERSE_TAKEDOWN);
 
-    assert_eq!(worker.drain_once().await.expect("drain 4"), 1);
-    assert_eq!(worker.drain_once().await.expect("drain 5"), 1);
-    assert_eq!(worker.drain_once().await.expect("drain 6"), 0);
+    assert_eq!(worker.drain_once().await.expect("drain 3"), 2);
+    assert_eq!(worker.drain_once().await.expect("drain 4"), 0);
 
     let rows = outbox_rows(&pool, tenant_on.as_str()).await;
     assert_eq!(rows[2].3, "delivered");
@@ -2334,4 +2353,251 @@ async fn pg_space_record_takedown_appview_push_durable_outbox() {
     let rows_off = outbox_rows(&pool, tenant_off.as_str()).await;
     assert_eq!(rows_off.len(), 1);
     assert_eq!(rows_off[0].2, OUTBOX_OP_PUT);
+}
+
+#[tokio::test]
+#[ignore = "requires-postgres"]
+async fn pg_space_outbox_lane_isolation_and_deterministic_4xx_and_unconfigured_appview() {
+    let pool = test_pool();
+    migrate_once(&pool).await;
+    let p = pid();
+    let tenant_did = did(&format!("did:plc:avlane{p:018}"));
+    let tenant_unwired = did(&format!("did:plc:avunw{p:019}"));
+    let mod_did = did("did:plc:avlanemod11111111111111");
+    let author = format!("did:plc:avlaneauth{p:014}");
+    let space = space_ref(
+        &format!("did:plc:avlanespc{p:015}"),
+        "community.blacksky.space",
+        "s2",
+    );
+    let (rec_transient_pds, raw_transient_pds) = space_record(&space, &author, "3k2yihcrp6f2d");
+    let uri_transient_pds = format!("{space}/{author}/app.example.post/3k2yihcrp6f2d");
+    let (rec_400_av, raw_400_av) = space_record(&space, &author, "3k2yihcrp6f2e");
+    let uri_400_av = format!("{space}/{author}/app.example.post/3k2yihcrp6f2e");
+    let (rec_unwired, raw_unwired) = space_record(&space, &author, "3k2yihcrp6f2f");
+
+    let start: DateTime<Utc> = Utc
+        .with_ymd_and_hms(2099, 3, 1, 0, 0, 0)
+        .single()
+        .expect("time");
+    let clock = Arc::new(FakeClock::new(start));
+    let delegated = Arc::new(FakeDelegated {
+        down: AtomicBool::new(false),
+        scope: SpaceReadFilter::AllForTenant,
+    });
+    let authz = Arc::new(CompositeAuthorizer::new(
+        Arc::new(OzoneMemberAuthorizer::with_members([(
+            mod_did.clone(),
+            MemberRecord {
+                role: ROLE_ADMIN.to_owned(),
+                disabled: false,
+            },
+        )])),
+        Some(delegated),
+        PeerModPolicy::default(),
+    ));
+    let ozone = Arc::new(OzonePgStore::new(pool.clone()));
+
+    let mut cfg = tenant(&tenant_did);
+    cfg.appview_push_events = true;
+    cfg.appview_url = Some("https://appview.example.test".to_owned());
+    cfg.appview_did = Some("did:web:appview.example.test".to_owned());
+    let host = OzoneHost::new(
+        cfg,
+        authz.clone(),
+        clock.clone(),
+        ModerationStorage::Postgres {
+            ozone: ozone.clone(),
+        },
+    );
+
+    let mut cfg_unwired = tenant(&tenant_unwired);
+    cfg_unwired.appview_push_events = true;
+    cfg_unwired.appview_url = Some("https://appview.example.test".to_owned());
+    cfg_unwired.appview_did = Some("did:web:appview.example.test".to_owned());
+    let host_unwired = OzoneHost::new(
+        cfg_unwired,
+        authz,
+        clock.clone(),
+        ModerationStorage::Postgres { ozone },
+    );
+    let caller = app(&mod_did);
+
+    // 1. PDS Transient failure does NOT head-of-line block AppView takedown on the same subject.
+    host.emit_event(
+        &caller,
+        EmitEventCmd::new(
+            json!({"$type": EVT_TAKEDOWN}),
+            rec_transient_pds.clone(),
+            raw_transient_pds.clone(),
+            mod_did.clone(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .expect("cmd"),
+    )
+    .await
+    .expect("emit transient takedown");
+
+    // 2. Deterministic 400 from AppView settles immediately as failed_permanent (1 attempt)
+    //    and never blocks subsequent PDS delete or AppView reversal.
+    host.emit_event(
+        &caller,
+        EmitEventCmd::new(
+            json!({"$type": EVT_TAKEDOWN}),
+            rec_400_av.clone(),
+            raw_400_av.clone(),
+            mod_did.clone(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .expect("cmd"),
+    )
+    .await
+    .expect("emit 400 takedown");
+
+    let rk_transient = deterministic_label_rkey(
+        &space.to_string(),
+        &rec_transient_pds.canonical_key(),
+        TAKEDOWN_LABEL_VAL,
+    );
+    let labeler = Arc::new(ScriptedLabeler::default());
+    labeler.push("put", &rk_transient, &[Outcome::Transient]);
+
+    let appview_push = Arc::new(RecordingAppViewPush::default());
+    let deterministic_400 = classify_push_response(
+        400,
+        &json!({
+            "error": "InvalidRequest",
+            "message": "Not a record in an audience space",
+        }),
+    );
+    assert!(matches!(
+        deterministic_400,
+        Err(ModError::InvalidRequest(_))
+    ));
+    appview_push.push_result(&uri_400_av, deterministic_400);
+
+    let worker = SpaceLabelOutboxWorker::new(
+        pool.clone(),
+        labeler.clone(),
+        clock.clone() as Arc<dyn Clock>,
+        Arc::new(Notify::new()),
+        OutboxWorkerConfig {
+            tenant_dids: Some(vec![tenant_did.to_string()]),
+            ..Default::default()
+        },
+    )
+    .with_appview_push(appview_push.clone());
+
+    assert_eq!(worker.drain_once().await.expect("drain 1"), 4);
+    let rows = outbox_rows(&pool, tenant_did.as_str()).await;
+    let find = |rows: &[(i64, String, String, String, i32)], key: &str, op: &str| {
+        rows.iter()
+            .find(|r| r.1 == key && r.2 == op)
+            .map(|r| (r.3.clone(), r.4))
+            .expect("row")
+    };
+    let kt = rec_transient_pds.canonical_key();
+    let k400 = rec_400_av.canonical_key();
+    assert_eq!(
+        find(&rows, &kt, OUTBOX_OP_PUT),
+        ("pending".to_owned(), 1),
+        "PDS put must stay pending for retry"
+    );
+    assert_eq!(
+        find(&rows, &kt, OUTBOX_OP_APPVIEW_TAKEDOWN),
+        ("delivered".to_owned(), 1),
+        "AppView takedown must deliver immediately despite PDS Transient failure"
+    );
+    assert_eq!(
+        find(&rows, &k400, OUTBOX_OP_PUT),
+        ("delivered".to_owned(), 1)
+    );
+    assert_eq!(
+        find(&rows, &k400, OUTBOX_OP_APPVIEW_TAKEDOWN),
+        ("failed_permanent".to_owned(), 1),
+        "deterministic 400 must settle failed_permanent in 1 attempt, not retry 20x"
+    );
+
+    // Reverse the 400 subject: both PDS delete and AppView reverse must deliver cleanly.
+    host.emit_event(
+        &caller,
+        EmitEventCmd::new(
+            json!({"$type": EVT_REVERSE_TAKEDOWN}),
+            rec_400_av.clone(),
+            raw_400_av.clone(),
+            mod_did.clone(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .expect("cmd"),
+    )
+    .await
+    .expect("emit reverse");
+    assert_eq!(worker.drain_once().await.expect("drain 2"), 2);
+    let rows = outbox_rows(&pool, tenant_did.as_str()).await;
+    assert_eq!(
+        find(&rows, &k400, OUTBOX_OP_DELETE),
+        ("delivered".to_owned(), 1)
+    );
+    assert_eq!(
+        find(&rows, &k400, OUTBOX_OP_APPVIEW_REVERSE_TAKEDOWN),
+        ("delivered".to_owned(), 1)
+    );
+
+    // Confirm transient PDS put did not block AppView delivery for uri_transient_pds.
+    let calls = appview_push.record_calls.lock().expect("lock").clone();
+    assert!(
+        calls
+            .iter()
+            .any(|(u, _, td_ref)| u == &uri_transient_pds && td_ref.is_some()),
+        "expected AppView takedown call for {uri_transient_pds}, got {calls:?}"
+    );
+
+    // 3. Unconfigured appview_push=None fails fast and loudly (failed_permanent, 1 attempt).
+    host_unwired
+        .emit_event(
+            &caller,
+            EmitEventCmd::new(
+                json!({"$type": EVT_TAKEDOWN}),
+                rec_unwired.clone(),
+                raw_unwired,
+                mod_did,
+                Vec::new(),
+                None,
+                None,
+            )
+            .expect("cmd"),
+        )
+        .await
+        .expect("emit unwired");
+    let worker_unwired = SpaceLabelOutboxWorker::new(
+        pool.clone(),
+        labeler,
+        clock as Arc<dyn Clock>,
+        Arc::new(Notify::new()),
+        OutboxWorkerConfig {
+            tenant_dids: Some(vec![tenant_unwired.to_string()]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(worker_unwired.drain_once().await.expect("drain unwired"), 2);
+    let rows_unwired = outbox_rows(&pool, tenant_unwired.as_str()).await;
+    assert_eq!(
+        find(&rows_unwired, &rec_unwired.canonical_key(), OUTBOX_OP_PUT),
+        ("delivered".to_owned(), 1)
+    );
+    assert_eq!(
+        find(
+            &rows_unwired,
+            &rec_unwired.canonical_key(),
+            OUTBOX_OP_APPVIEW_TAKEDOWN
+        ),
+        ("failed_permanent".to_owned(), 1),
+        "unconfigured appview_push must settle failed_permanent in 1 attempt"
+    );
 }

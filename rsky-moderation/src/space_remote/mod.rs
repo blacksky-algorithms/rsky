@@ -542,10 +542,19 @@ pub struct SpacesRuntime {
 
 #[cfg(feature = "postgres")]
 impl SpacesRuntime {
+    /// Builds a `SpacesRuntime` without an AppView takedown push client.
+    ///
+    /// Deployments with `OZONE_APPVIEW_PUSH_EVENTS=true` must call
+    /// [`SpacesRuntime::build_with_appview_push`] with the configured AppView
+    /// `PdsPushClient`; otherwise queued `appview_takedown` outbox items will
+    /// settle immediately as `failed_permanent`.
     pub fn build(cfg: SpacesRuntimeConfig) -> Self {
         Self::build_with_appview_push(cfg, None)
     }
 
+    /// Builds a `SpacesRuntime` with an optional AppView `PdsPushClient` wired
+    /// into [`SpaceLabelOutboxWorker`](outbox_worker::SpaceLabelOutboxWorker)
+    /// for durable space record takedown delivery.
     pub fn build_with_appview_push(
         cfg: SpacesRuntimeConfig,
         appview_push: Option<Arc<dyn crate::daemons::PdsPushClient>>,

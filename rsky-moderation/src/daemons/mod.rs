@@ -136,6 +136,11 @@ pub fn classify_push_response(status: u16, body: &Value) -> Result<(), ModError>
     if status == 429 {
         return Err(ModError::Unavailable("rate limited".to_owned()));
     }
+    if matches!(status, 400 | 404 | 422) {
+        return Err(ModError::InvalidRequest(format!(
+            "subject status push failed with {status}: {error} {message}"
+        )));
+    }
     Err(ModError::Internal(format!(
         "subject status push failed with {status}: {error} {message}"
     )))
@@ -1377,17 +1382,33 @@ mod tests {
         )
         .is_ok());
         assert!(matches!(
-            classify_push_response(400, &json!({"error": "InvalidRequest", "message": "x"})),
-            Err(ModError::Internal(_))
+            classify_push_response(
+                400,
+                &json!({"error": "InvalidRequest", "message": "Not a record in an audience space"})
+            ),
+            Err(ModError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            classify_push_response(404, &Value::Null),
+            Err(ModError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            classify_push_response(422, &Value::Null),
+            Err(ModError::InvalidRequest(_))
         ));
         assert!(matches!(
             classify_push_response(429, &Value::Null),
             Err(ModError::Unavailable(_))
         ));
-        assert!(matches!(
-            classify_push_response(500, &Value::Null),
-            Err(ModError::Internal(_))
-        ));
+        for transient in [401, 403, 408, 500, 503] {
+            assert!(
+                matches!(
+                    classify_push_response(transient, &Value::Null),
+                    Err(ModError::Internal(_))
+                ),
+                "HTTP {transient} must stay retryable (ModError::Internal)"
+            );
+        }
     }
 
     #[test]

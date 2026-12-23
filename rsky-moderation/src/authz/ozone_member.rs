@@ -74,19 +74,16 @@ pub fn assert_protected_tag_action(
             }
         }
         if let Some(roles) = &rule.roles {
-            if flags.is_admin {
-                if !roles.iter().any(|r| r == ROLE_ADMIN) {
-                    return Err(ModError::InvalidRequest(format!(
-                        "Not allowed to action on protected tag: {tag}"
-                    )));
-                }
+            let allowed = if flags.is_admin {
+                roles.iter().any(|r| r == ROLE_ADMIN)
             } else if flags.is_moderator {
-                if !roles.iter().any(|r| r == ROLE_MODERATOR) {
-                    return Err(ModError::InvalidRequest(format!(
-                        "Not allowed to action on protected tag: {tag}"
-                    )));
-                }
-            } else if flags.is_triage && !roles.iter().any(|r| r == ROLE_TRIAGE) {
+                roles.iter().any(|r| r == ROLE_MODERATOR)
+            } else if flags.is_triage {
+                roles.iter().any(|r| r == ROLE_TRIAGE)
+            } else {
+                false
+            };
+            if !allowed {
                 return Err(ModError::InvalidRequest(format!(
                     "Not allowed to action on protected tag: {tag}"
                 )));
@@ -124,9 +121,15 @@ pub fn assert_tag_auth(
                         "Can not manage tag {tag} with moderator role"
                     )));
                 }
-            } else if flags.is_triage && !roles.iter().any(|r| r == ROLE_TRIAGE) {
+            } else if flags.is_triage {
+                if !roles.iter().any(|r| r == ROLE_TRIAGE) {
+                    return Err(ModError::InvalidRequest(format!(
+                        "Can not manage tag {tag} with triage role"
+                    )));
+                }
+            } else {
                 return Err(ModError::InvalidRequest(format!(
-                    "Can not manage tag {tag} with triage role"
+                    "Not allowed to manage tag: {tag}"
                 )));
             }
         }
@@ -796,5 +799,33 @@ mod tests {
             RoleFlags::from_role(ROLE_MODERATOR)
         )
         .is_err());
+
+        // Verifier-only and empty role flags must fail closed on role-restricted protected tags.
+        for (who, flags) in [
+            (VERIFIER, RoleFlags::from_role(ROLE_VERIFIER)),
+            (STRANGER, RoleFlags::default()),
+        ] {
+            assert!(
+                matches!(
+                    assert_protected_tag_action(&parsed, &["vip".to_owned()], who, flags),
+                    Err(ModError::InvalidRequest(_))
+                ),
+                "{who} must be denied action on role-restricted protected tag"
+            );
+            assert!(
+                matches!(
+                    assert_tag_auth(&parsed, &["vip".to_owned()], &[], Some(who), flags),
+                    Err(ModError::InvalidRequest(_))
+                ),
+                "{who} must be denied adding role-restricted protected tag"
+            );
+            assert!(
+                matches!(
+                    assert_tag_auth(&parsed, &[], &["vip".to_owned()], Some(who), flags),
+                    Err(ModError::InvalidRequest(_))
+                ),
+                "{who} must be denied removing role-restricted protected tag"
+            );
+        }
     }
 }

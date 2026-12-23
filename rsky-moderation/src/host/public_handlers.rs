@@ -173,6 +173,13 @@ where
                     }
                     return Err(ModError::InvalidRequest("PDS not configured".to_owned()));
                 }
+                OzoneEventType::AgeAssurance
+                | OzoneEventType::AgeAssuranceOverride
+                | OzoneEventType::AgeAssurancePurge => {
+                    if !is_repo_subject {
+                        return Err(ModError::InvalidRequest("Invalid subject type".to_owned()));
+                    }
+                }
                 OzoneEventType::Divert => {
                     if parts.subject_uri.is_none() {
                         return Err(ModError::InvalidRequest("Invalid subject type".to_owned()));

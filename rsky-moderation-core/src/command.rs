@@ -111,6 +111,11 @@ impl EmitEventCmd {
     ) -> Result<Self, ModError> {
         let event_type = Self::parse_event_type(&event)?;
         subject.validate_write_subject()?;
+        if matches!(subject, ModSubject::Account(_)) && !subject_blob_cids.is_empty() {
+            return Err(ModError::InvalidRequest(
+                "Blobs do not apply to repo subjects".to_owned(),
+            ));
+        }
         Ok(Self {
             event_type,
             event,
@@ -536,5 +541,37 @@ mod tests {
             .unwrap_or_else(|_| unreachable!());
             assert!(spam.validate_appeal_caller(other).is_ok());
         }
+    }
+
+    #[test]
+    fn emit_event_rejects_non_empty_subject_blob_cids_on_repo_ref() {
+        let actor =
+            Did::parse("did:plc:ewvi7nxzyoun6zhxrhs64oiz").unwrap_or_else(|_| unreachable!());
+        let repo_subject = ModSubject::Account(actor.clone());
+        let err = EmitEventCmd::new(
+            serde_json::json!({"$type": "tools.ozone.moderation.defs#modEventTakedown"}),
+            repo_subject.clone(),
+            serde_json::json!({"$type": "com.atproto.admin.defs#repoRef", "did": actor.as_str()}),
+            actor.clone(),
+            vec!["bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku".to_owned()],
+            None,
+            None,
+        )
+        .expect_err("repoRef with subjectBlobCids must fail");
+        assert_eq!(
+            err,
+            ModError::InvalidRequest("Blobs do not apply to repo subjects".to_owned())
+        );
+
+        assert!(EmitEventCmd::new(
+            serde_json::json!({"$type": "tools.ozone.moderation.defs#modEventTakedown"}),
+            repo_subject,
+            serde_json::json!({"$type": "com.atproto.admin.defs#repoRef", "did": actor.as_str()}),
+            actor,
+            Vec::new(),
+            None,
+            None,
+        )
+        .is_ok());
     }
 }

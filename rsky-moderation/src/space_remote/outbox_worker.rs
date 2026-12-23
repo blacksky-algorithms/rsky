@@ -20,8 +20,9 @@ pub const STATUS_DELIVERED: &str = "delivered";
 pub const STATUS_REVOKED_BY_SPACE: &str = "revoked_by_space";
 pub const STATUS_FAILED_PERMANENT: &str = "failed_permanent";
 
-/// Claims only the head-of-line item per `(tenant_did, subject_key)` so an
-/// apply followed by a reverse can never be delivered out of order.
+/// Claims only the head-of-line item per `(tenant_did, subject_key, destination_lane)` so an
+/// apply followed by a reverse on the same destination can never be delivered out of order,
+/// while PDS label ops and AppView takedown ops never head-of-line block each other.
 pub const SQL_CLAIM_HEAD_OF_LINE: &str = r#"
 WITH claimable AS (
     SELECT o.id
@@ -33,6 +34,8 @@ WITH claimable AS (
           SELECT 1 FROM rsky_mod.space_label_outbox earlier
           WHERE earlier.tenant_did = o.tenant_did
             AND earlier.subject_key = o.subject_key
+            AND (earlier.op IN ('appview_takedown', 'appview_reverse_takedown'))
+                = (o.op IN ('appview_takedown', 'appview_reverse_takedown'))
             AND earlier.status IN ('pending', 'in_flight')
             AND earlier.id < o.id
       )
@@ -320,7 +323,13 @@ impl SpaceLabelOutboxWorker {
             return Settle::Permanent("invalid appview takedown payload".to_owned());
         }
         let Some(appview) = self.appview_push.as_ref() else {
-            return Settle::Retry("appview push client is not configured".to_owned());
+            tracing::error!(
+                outbox_id = item.id,
+                tenant_did = %item.tenant_did,
+                op = %item.op,
+                "space appview takedown outbox item cannot be delivered: appview push client is not configured"
+            );
+            return Settle::Permanent("appview push client is not configured".to_owned());
         };
         let takedown_ref = is_takedown.then(|| format!("BSKY-TAKEDOWN-{}", item.id));
         match appview
