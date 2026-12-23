@@ -178,6 +178,7 @@ pub struct MemberRecord {
 enum Access {
     AnyAuthenticated,
     Staff,
+    Triage,
     Moderator,
     Admin,
     Verifier,
@@ -193,9 +194,9 @@ fn required_access(action: ActionKind) -> Access {
         | ActionKind::CommunicationWrite
         | ActionKind::SafelinkWrite
         | ActionKind::SetRead => Access::Moderator,
+        ActionKind::InboxReadOther => Access::Triage,
         ActionKind::VerificationWrite => Access::Verifier,
         ActionKind::EmitEvent(_)
-        | ActionKind::InboxReadOther
         | ActionKind::QueryStatuses
         | ActionKind::QueryEvents
         | ActionKind::GetEvent
@@ -223,6 +224,7 @@ fn check_access(access: Access, member: Option<&MemberRecord>) -> Result<RoleFla
     let (ok, need) = match access {
         Access::AnyAuthenticated => (true, ""),
         Access::Staff => (flags.is_staff(), "not a moderator account"),
+        Access::Triage => (flags.is_triage, "must have triage role"),
         Access::Moderator => (flags.is_moderator, "must be a full moderator"),
         Access::Admin => (flags.is_admin, "must be an admin"),
         Access::Verifier => (flags.is_verifier, "must be a verifier"),
@@ -538,21 +540,27 @@ mod tests {
         let cases: &[(&str, ActionKind, bool)] = &[
             (STRANGER, ActionKind::CreateReport, true),
             (STRANGER, ActionKind::InboxRead, true),
+            (STRANGER, ActionKind::InboxReadOther, false),
             (STRANGER, ActionKind::QueryStatuses, false),
             (DISABLED, ActionKind::CreateReport, false),
+            (DISABLED, ActionKind::InboxReadOther, false),
             (DISABLED, ActionKind::QueryEvents, false),
             (TRIAGE, ActionKind::QueryStatuses, true),
+            (TRIAGE, ActionKind::InboxReadOther, true),
             (TRIAGE, ActionKind::TeamRead, true),
             (TRIAGE, ActionKind::TeamWrite, false),
             (TRIAGE, ActionKind::SetRead, false),
             (TRIAGE, ActionKind::CommunicationWrite, false),
             (TRIAGE, ActionKind::VerificationWrite, false),
+            (MODERATOR, ActionKind::InboxReadOther, true),
             (MODERATOR, ActionKind::TeamWrite, false),
             (MODERATOR, ActionKind::SetRead, true),
             (MODERATOR, ActionKind::SafelinkWrite, true),
             (MODERATOR, ActionKind::VerificationWrite, false),
+            (VERIFIER, ActionKind::InboxReadOther, false),
             (VERIFIER, ActionKind::VerificationWrite, true),
             (VERIFIER, ActionKind::TeamWrite, false),
+            (ADMIN, ActionKind::InboxReadOther, true),
             (ADMIN, ActionKind::TeamWrite, true),
             (ADMIN, ActionKind::VerificationWrite, true),
         ];

@@ -10,6 +10,9 @@ use rsky_common::sign::{public_key_from_secret, secret_key_from_hex};
 use rsky_crypto::constants::SECP256K1_JWT_ALG;
 use rsky_crypto::did::format_did_key;
 use rsky_moderation::authz::deny_all::DenyAllAuthorizer;
+use rsky_moderation::authz::ozone_member::{
+    MemberRecord, OzoneMemberAuthorizer, ROLE_ADMIN, ROLE_MODERATOR, ROLE_TRIAGE, ROLE_VERIFIER,
+};
 use rsky_moderation::authz::ModerationAuthorizer;
 use rsky_moderation::clock::FakeClock;
 use rsky_moderation::config::{
@@ -733,6 +736,131 @@ async fn cross_actor_inbox_read_gated_by_authorizer() {
         .expect("req");
     let resp = app2.oneshot(req).await.expect("resp");
     assert_ne!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn verifier_denied_cross_actor_inbox_read_while_triage_and_above_allowed() {
+    let verifier_did = "did:plc:verifieruser1111111111111";
+    let triage_did = "did:plc:triageuser111111111111111";
+    let mod_did = "did:plc:moduser222222222222222222";
+    let admin_did = "did:plc:adminuser1111111111111111";
+    let other_did = "did:plc:otheruser1111111111111111";
+
+    let authz = Arc::new(OzoneMemberAuthorizer::with_members([
+        (
+            Did::parse(verifier_did).expect("did"),
+            MemberRecord {
+                role: ROLE_VERIFIER.to_owned(),
+                disabled: false,
+            },
+        ),
+        (
+            Did::parse(triage_did).expect("did"),
+            MemberRecord {
+                role: ROLE_TRIAGE.to_owned(),
+                disabled: false,
+            },
+        ),
+        (
+            Did::parse(mod_did).expect("did"),
+            MemberRecord {
+                role: ROLE_MODERATOR.to_owned(),
+                disabled: false,
+            },
+        ),
+        (
+            Did::parse(admin_did).expect("did"),
+            MemberRecord {
+                role: ROLE_ADMIN.to_owned(),
+                disabled: false,
+            },
+        ),
+    ]));
+    let app = build_router(state_with(authz)).expect("router");
+
+    let endpoints = [
+        (
+            "tools.ozone.inbox.getUnreadCount",
+            format!("/xrpc/tools.ozone.inbox.getUnreadCount?did={other_did}"),
+        ),
+        (
+            "tools.ozone.inbox.listNotifications",
+            format!("/xrpc/tools.ozone.inbox.listNotifications?did={other_did}"),
+        ),
+    ];
+
+    for (lxm, uri) in &endpoints {
+        let jwt = make_jwt(verifier_did, LABELER_DID, lxm);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(uri.as_str())
+                    .header("authorization", format!("Bearer {jwt}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "roleVerifier must be denied cross-DID {lxm}"
+        );
+
+        for allowed_did in [triage_did, mod_did, admin_did] {
+            let jwt = make_jwt(allowed_did, LABELER_DID, lxm);
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(uri.as_str())
+                        .header("authorization", format!("Bearer {jwt}"))
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("resp");
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{allowed_did} must pass authz for cross-DID {lxm} (reaches InMemoryStub)"
+            );
+        }
+    }
+
+    // roleVerifier can still read its own inbox.
+    for (lxm, uri) in [
+        (
+            "tools.ozone.inbox.getUnreadCount",
+            "/xrpc/tools.ozone.inbox.getUnreadCount",
+        ),
+        (
+            "tools.ozone.inbox.listNotifications",
+            "/xrpc/tools.ozone.inbox.listNotifications",
+        ),
+    ] {
+        let jwt = make_jwt(verifier_did, LABELER_DID, lxm);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {jwt}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "roleVerifier must still be allowed to read own {lxm}"
+        );
+    }
 }
 
 const SPACE_BLOB_URI: &str = "/xrpc/community.blacksky.moderation.getSpaceBlob?subjectUri=at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c&cid=bafkreitest";
