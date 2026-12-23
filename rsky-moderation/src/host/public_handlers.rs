@@ -1138,9 +1138,14 @@ mod tests {
             [(&events, &event_lists), (&statuses, &status_lists)];
         for (parse, lists) in cases {
             for (key, max) in lists {
-                parse(json!({ *key: vec!["x"; *max] })).unwrap();
+                let sample = if *key == "types" {
+                    "tools.ozone.moderation.defs#modEventComment"
+                } else {
+                    "x"
+                };
+                parse(json!({ *key: vec![sample; *max] })).unwrap();
                 for over in [
-                    json!({ *key: vec!["x"; max + 1] }),
+                    json!({ *key: vec![sample; max + 1] }),
                     json!({ *key: ["x".repeat(1025)] }),
                 ] {
                     let res = parse(over);
@@ -1151,6 +1156,17 @@ mod tests {
                 }
             }
         }
+        assert_eq!(
+            events(json!({ "types": ["notARealType"] })),
+            Err(ModError::InvalidRequest("Invalid event type".to_owned()))
+        );
+        assert!(events(json!({
+            "types": [
+                "tools.ozone.moderation.defs#modEventTakedown",
+                "tools.ozone.moderation.defs#modEventLabel"
+            ]
+        }))
+        .is_ok());
         for params in [
             json!({ "comment": vec!["k"; 26].join("||") }),
             json!({ "comment": "x".repeat(513) }),
@@ -2488,8 +2504,13 @@ mod pg_bridge {
     ) -> Result<QueryEventsFilter, ModError> {
         let sort_direction = SortDirection::parse(str_opt(params, "sortDirection").as_deref())?;
         let subject_type = parse_subject_type(params)?;
+        let types = bounded_list(params, "types")?;
+        for t in types.as_slice() {
+            rsky_moderation_core::ozone_sm::OzoneEventType::parse(t)
+                .map_err(|_| ModError::InvalidRequest("Invalid event type".to_owned()))?;
+        }
         Ok(QueryEventsFilter {
-            types: bounded_list(params, "types")?,
+            types,
             created_by: str_opt(params, "createdBy"),
             sort_direction,
             created_after: str_opt(params, "createdAfter"),

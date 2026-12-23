@@ -3541,4 +3541,29 @@ async fn oracle_pr393_remediation_parity() {
         b1_cnt, 0,
         "B1 rejected subjects must write zero moderation events"
     );
+
+    // C4: queryEvents rejects unknown event types with 400 Invalid event type on both TS and rsky.
+    let (ts_st, ts_b) = send_ts(
+        &client,
+        ts,
+        "GET",
+        "/xrpc/tools.ozone.moderation.queryEvents?types=notARealType",
+        &auth,
+        None,
+    )
+    .await;
+    let (rs_st, rs_b) = send_json(
+        &rsky_app,
+        "GET",
+        "/xrpc/tools.ozone.moderation.queryEvents?types=notARealType",
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (ts_st, rs_st.as_u16()),
+        (400, 400),
+        "C4 invalid queryEvents types must be 400 on both: ts={ts_b} rs={rs_b}"
+    );
+    assert_eq!(rs_b["message"], "Invalid event type");
 }
