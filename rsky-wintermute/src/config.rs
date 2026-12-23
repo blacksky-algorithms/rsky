@@ -410,14 +410,13 @@ fn build_pg_pool(
         }))
         .post_create(deadpool_postgres::Hook::async_fn(move |client, _| {
             Box::pin(async move {
-                if !staging {
-                    return Ok(());
-                }
+                let staging = if staging {
+                    crate::indexer::bulk::BULK_STAGING_DDL
+                } else {
+                    ""
+                };
                 client
-                    .batch_execute(&format!(
-                        "{SESSION_SETUP_SQL}{}",
-                        crate::indexer::bulk::BULK_STAGING_DDL
-                    ))
+                    .batch_execute(&format!("{SESSION_SETUP_SQL}{staging}"))
                     .await
                     .map_err(|e| {
                         deadpool_postgres::HookError::message(format!(
@@ -692,7 +691,11 @@ mod tests {
         assert!(temporary_tables(&staging.get().await.unwrap()).await > 0);
 
         let plain = create_plain_pg_pool(&test_database_url(), config()).unwrap();
-        assert_eq!(temporary_tables(&plain.get().await.unwrap()).await, 0);
+        let plain = plain.get().await.unwrap();
+        assert_eq!(temporary_tables(&plain).await, 0);
+        // The rest of the session setup, which the schema DDL follows, still runs on it.
+        let level = plain.query_one("SHOW client_min_messages", &[]);
+        assert_eq!(level.await.unwrap().get::<_, String>(0), "warning");
     }
 
     async fn checkouts_survived(pool: &deadpool_postgres::Pool) -> usize {

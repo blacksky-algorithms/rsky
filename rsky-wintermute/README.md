@@ -372,14 +372,23 @@ public post, the authors of the four posts above a reply, the author of a
 liked or reposted post, and the author of the repost a like or repost came
 through. A recipient gets one row per record and none for their own record.
 A reply marked as violating its threadgate notifies only the accounts it
-mentions and the author of a post it quotes. A duplicate like or repost
-notifies no one. When it takes the place of the stored record, that record's
-rows become its own, so no one is notified a second time.
+mentions, the author of a post it quotes and its author's subscribers. A
+duplicate like or repost notifies no one. When it takes the place of the
+stored record, that record's rows become its own, so no one is notified a
+second time.
 
-wintermute does not check whether a recipient may see the record. The appview
-checks when it reads the row and before it sends a push. Leave this setting
-off until the appview does both, because a row triggers a push as soon as it
-is written.
+A post in a `community.blacksky.audience` space also notifies the accounts
+that subscribed to its author's posts, or to their replies when it is a
+reply. The rules are those of a public post: the subscriber follows the
+author, the author's declaration allows the subscription, and the post is
+less than a day old. Only the space's owner and accounts that follow the
+owner and are followed back are notified this way. A subscriber already
+notified of the post for another reason gets no second row.
+
+For every other recipient wintermute does not check whether they may see the
+record. The appview checks each row when it reads it and before it sends a
+push. Leave this setting off until the appview does both, because a row
+triggers a push as soon as it is written.
 
 Each version of a record writes its rows once. Replaying a stream from its
 start writes no new rows, and neither does a syncer that resends an author's

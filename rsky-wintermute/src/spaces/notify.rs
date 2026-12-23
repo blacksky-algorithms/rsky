@@ -1,4 +1,4 @@
-//! Writes notifications for space records; whether a recipient may see the record is checked when the notification is read.
+//! Writes notifications for space records; whether a recipient may see the record is checked when the notification is read, and only subscribers are also narrowed here to the owner's mutuals.
 
 use super::message::{MAX_URI_BYTES, Record};
 use super::store::AUDIENCE;
