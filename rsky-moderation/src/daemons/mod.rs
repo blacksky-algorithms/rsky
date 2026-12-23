@@ -561,8 +561,7 @@ mod runner {
 
         pub async fn run_mv_refresher_once(&self) -> Result<DaemonRun<usize>, ModError> {
             self.as_leader(LEADER_LOCK_MV_REFRESHER, async {
-                let client = self.ozone.client().await?;
-                sql::refresh_stats_materialized_views(&**client).await
+                sql::refresh_stats_materialized_views(self.ozone.pool()).await
             })
             .await
         }
@@ -1940,6 +1939,14 @@ VALUES ('tools.ozone.moderation.defs#modEventTakedown', 'com.atproto.admin.defs#
             )?;
             assert_eq!(runner.run_mv_refresher_once().await?, DaemonRun::Ran(4));
             assert_eq!(runner.run_mv_refresher_once().await?, DaemonRun::Ran(4));
+            let client = pool.get().await?;
+            let stmt_to: String = client
+                .query_one("SHOW statement_timeout", &[])
+                .await?
+                .get(0);
+            let lock_to: String = client.query_one("SHOW lock_timeout", &[]).await?.get(0);
+            assert_ne!(stmt_to, "10min", "statement_timeout leaked into pool");
+            assert_ne!(lock_to, "1min", "lock_timeout leaked into pool");
             Ok(())
         }
 

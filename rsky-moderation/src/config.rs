@@ -47,6 +47,8 @@ pub struct DaemonConfig {
     pub queue_router_interval_ms: u64,
 }
 
+pub const DEFAULT_MV_REFRESHER_INTERVAL_MS: u64 = 1_800_000;
+
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
@@ -54,7 +56,7 @@ impl Default for DaemonConfig {
             event_pusher_interval_ms: 5_000,
             event_reverser_interval_ms: 15_000,
             strike_expiry_interval_ms: 60_000,
-            mv_refresher_interval_ms: 60_000,
+            mv_refresher_interval_ms: DEFAULT_MV_REFRESHER_INTERVAL_MS,
             queue_router_interval_ms: 5_000,
         }
     }
@@ -455,5 +457,10 @@ mod tests {
             Some("require")
         );
         assert_eq!(resolve_ssl_mode(url_plain, None, None), None);
+    }
+
+    #[test]
+    fn mv_refresher_defaults_to_thirty_minutes() {
+        assert_eq!(DaemonConfig::default().mv_refresher_interval_ms, 1_800_000);
     }
 }

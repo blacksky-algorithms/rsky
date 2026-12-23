@@ -538,27 +538,54 @@ ON CONFLICT (did) DO UPDATE SET
     Ok(updated)
 }
 
-/// Refreshes the stats views; an unpopulated view (fresh schema) cannot be refreshed concurrently.
-pub async fn refresh_stats_materialized_views<C: GenericClient>(
-    client: &C,
+pub const MV_REFRESH_STATEMENT_TIMEOUT_MS: u64 = 600_000;
+pub const MV_REFRESH_LOCK_TIMEOUT_MS: u64 = 60_000;
+
+/// Refreshes each stats materialized view on its own discarded session with bounded
+/// `statement_timeout` (10m) and `lock_timeout` (1m), matching upstream Ozone.
+/// Per-view errors are logged without aborting the remaining views, and sessions are
+/// taken out of the pool on exit so timeout `SET` values never leak into pooled queries.
+pub async fn refresh_stats_materialized_views(
+    pool: &deadpool_postgres::Pool,
 ) -> Result<usize, ModError> {
     let mut refreshed = 0;
     for view in STATS_MATERIALIZED_VIEWS {
-        let populated: bool = client
-            .query_one(
-                "SELECT ispopulated FROM pg_matviews WHERE schemaname = 'public' AND matviewname = $1",
-                &[&view],
-            )
-            .await
-            .map_err(pg_err)?
-            .try_get(0)
-            .map_err(pg_err)?;
-        let mode = if populated { "CONCURRENTLY " } else { "" };
-        client
-            .batch_execute(&format!("REFRESH MATERIALIZED VIEW {mode}public.{view}"))
+        let conn = pool.get().await.map_err(crate::store::ozone_pg::pool_err)?;
+        let res: Result<(), ModError> = async {
+            conn.batch_execute(&format!(
+                "SET statement_timeout = '{MV_REFRESH_STATEMENT_TIMEOUT_MS}'; \
+                 SET lock_timeout = '{MV_REFRESH_LOCK_TIMEOUT_MS}';"
+            ))
             .await
             .map_err(pg_err)?;
-        refreshed += 1;
+            let populated: bool = conn
+                .query_one(
+                    "SELECT ispopulated FROM pg_matviews WHERE schemaname = 'public' AND matviewname = $1",
+                    &[&view],
+                )
+                .await
+                .map_err(pg_err)?
+                .try_get(0)
+                .map_err(pg_err)?;
+            let mode = if populated { "CONCURRENTLY " } else { "" };
+            conn.batch_execute(&format!("REFRESH MATERIALIZED VIEW {mode}public.{view}"))
+                .await
+                .map_err(pg_err)?;
+            Ok(())
+        }
+        .await;
+        // Discard the session so its SET statement_timeout/lock_timeout cannot leak into the pool.
+        let _discarded = deadpool_postgres::Object::take(conn);
+        match res {
+            Ok(()) => refreshed += 1,
+            Err(err) => {
+                tracing::error!(
+                    view,
+                    error = %err,
+                    "failed to refresh materialized view"
+                );
+            }
+        }
     }
     Ok(refreshed)
 }

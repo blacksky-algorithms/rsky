@@ -21,6 +21,19 @@ use tracing_subscriber::EnvFilter;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn require_signing_key(tenant: &TenantConfig) -> Result<&str, rsky_moderation_core::ModError> {
+    tenant
+        .signing_key_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| {
+            rsky_moderation_core::ModError::InvalidRequest(
+                "OZONE_SIGNING_KEY_HEX is required".to_owned(),
+            )
+        })
+}
+
 fn network_policy(allow_loopback: bool) -> NetworkPolicy {
     if allow_loopback {
         NetworkPolicy::PERMISSIVE
@@ -59,6 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let tenant = TenantConfig::from_env()?;
+    let _ = require_signing_key(&tenant)?;
     let runtime = RuntimeConfig::from_env()?;
 
     let ca_cert_pem = match runtime.db_ca_cert_path.as_deref() {
@@ -78,10 +92,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .check_pending_scheduled_actions(runtime.allow_pending_scheduled_actions)
         .await?;
 
-    let label_signer = LabelSigner::provision(&ozone_store, &tenant).await?;
-    if let Some(signer) = label_signer.clone() {
-        ozone_store = ozone_store.with_label_signer(signer);
-    }
+    let label_signer = LabelSigner::provision(&ozone_store, &tenant)
+        .await?
+        .ok_or_else(|| {
+            rsky_moderation_core::ModError::InvalidRequest(
+                "OZONE_SIGNING_KEY_HEX is required".to_owned(),
+            )
+        })?;
+    ozone_store = ozone_store.with_label_signer(label_signer.clone());
 
     let ozone = Arc::new(ozone_store);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -114,10 +132,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let host = Arc::new(raw_host);
 
-    let mut label_source = PgLabelSource::new(pool.clone());
-    if let Some(signer) = label_signer {
-        label_source = label_source.with_signer(signer);
-    }
+    let label_source = PgLabelSource::new(pool.clone()).with_signer(label_signer);
     let seq_cfg = SequencerConfig {
         channel_capacity: runtime.sequencer_subscriber_buffer,
         ..SequencerConfig::default()
@@ -213,4 +228,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await;
     tracing::info!("rsky-ozone exited cleanly");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsky_moderation::config::{DaemonConfig, PeerModPolicy, ServiceTokens};
+    use rsky_moderation_core::Did;
+
+    fn sample_tenant(key: Option<&str>) -> TenantConfig {
+        TenantConfig {
+            labeler_did: Did::parse("did:plc:d2mkddsbmnrgr3domzg5qexf").expect("did"),
+            public_url: "https://mod.example.test".to_owned(),
+            appview_url: None,
+            appview_did: None,
+            appview_push_events: false,
+            pds_url: None,
+            pds_did: None,
+            signing_key_hex: key.map(ToOwned::to_owned),
+            service_tokens: ServiceTokens::default(),
+            peer_mod_policy: PeerModPolicy::default(),
+            daemons: DaemonConfig::default(),
+        }
+    }
+
+    #[test]
+    fn require_signing_key_fails_closed_when_missing_or_blank() {
+        assert!(require_signing_key(&sample_tenant(None)).is_err());
+        assert!(require_signing_key(&sample_tenant(Some(""))).is_err());
+        assert!(require_signing_key(&sample_tenant(Some("   "))).is_err());
+        assert_eq!(
+            require_signing_key(&sample_tenant(Some("1111"))).expect("present"),
+            "1111"
+        );
+    }
 }
