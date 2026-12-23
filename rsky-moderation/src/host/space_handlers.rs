@@ -249,9 +249,9 @@ mod pg {
     use crate::store::ModerationStorage;
     use rsky_moderation_core::command::{CreateReportCmd, CreateReportOutput, EmitEventCmd};
     use rsky_moderation_core::space_sm::{
-        attach_report_snapshot, compute_space_transition, SpaceSubjectType, EVT_ACKNOWLEDGE,
-        EVT_COMMENT, EVT_ESCALATE, EVT_LABEL, EVT_MUTE, EVT_REPORT, EVT_RESOLVE_APPEAL,
-        EVT_REVERSE_TAKEDOWN, EVT_TAG, EVT_TAKEDOWN, EVT_UNMUTE,
+        append_appview_record_takedown, attach_report_snapshot, compute_space_transition,
+        SpaceSubjectType, EVT_ACKNOWLEDGE, EVT_COMMENT, EVT_ESCALATE, EVT_LABEL, EVT_MUTE,
+        EVT_REPORT, EVT_RESOLVE_APPEAL, EVT_REVERSE_TAKEDOWN, EVT_TAG, EVT_TAKEDOWN, EVT_UNMUTE,
     };
     use rsky_moderation_core::views::{
         LabelView, ModEventDetail, ModEventView, ModSubjectView, RecordViewDetail,
@@ -369,16 +369,32 @@ mod pg {
     ) -> Result<Value, ModError> {
         let tenant_did = host.tenant().labeler_did.to_string();
         let now_iso = host.clock().now_iso_ms();
+        let push_appview = host.tenant().has_appview_push_target();
+        let event_type = cmd
+            .event
+            .get("$type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         let outcome =
             commit_space_transition(ozone.pool(), &tenant_did, &cmd.subject, None, |current| {
-                compute_space_transition(
+                let mut plan = compute_space_transition(
                     current,
                     &tenant_did,
                     &cmd.subject,
                     &cmd.event,
                     cmd.created_by.as_str(),
                     &now_iso,
-                )
+                )?;
+                if push_appview {
+                    append_appview_record_takedown(
+                        &mut plan,
+                        &tenant_did,
+                        &cmd.subject,
+                        &event_type,
+                    )?;
+                }
+                Ok(plan)
             })
             .await?;
         let id = outcome

@@ -29,6 +29,8 @@ pub const TAKEDOWN_LABEL_VAL: &str = "!takedown";
 pub const OUTBOX_OP_CREATE: &str = "create";
 pub const OUTBOX_OP_PUT: &str = "put";
 pub const OUTBOX_OP_DELETE: &str = "delete";
+pub const OUTBOX_OP_APPVIEW_TAKEDOWN: &str = "appview_takedown";
+pub const OUTBOX_OP_APPVIEW_REVERSE_TAKEDOWN: &str = "appview_reverse_takedown";
 
 pub const SUBJECT_TYPE_RECORD: &str = "record";
 pub const SUBJECT_TYPE_MEMBER: &str = "member";
@@ -149,6 +151,14 @@ pub struct SpaceLabelRecord {
     pub cts: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exp: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppViewRecordTakedownPayload {
+    pub uri: String,
+    pub cid: String,
+    pub applied: bool,
 }
 
 struct SubjectParts {
@@ -667,6 +677,78 @@ pub fn attach_report_snapshot(plan: &mut SpaceWritePlan, snapshot: Value) -> Res
         ));
     };
     report.snapshot_json = Some(snapshot);
+    Ok(())
+}
+
+pub fn appview_record_takedown_outbox_item(
+    tenant_did: &str,
+    subject: &ModSubject,
+    fallback_cid: Option<&str>,
+    applied: bool,
+) -> Result<Option<OutboxItem>, ModError> {
+    let ModSubject::SpaceRecord {
+        space,
+        author,
+        collection,
+        rkey,
+        cid,
+    } = subject
+    else {
+        return Ok(None);
+    };
+    let Some(resolved_cid) = cid
+        .as_deref()
+        .filter(|c| !c.is_empty())
+        .or_else(|| fallback_cid.filter(|c| !c.is_empty()))
+    else {
+        return Ok(None);
+    };
+    let space_uri = space.to_string();
+    let subject_key = subject.canonical_key();
+    let uri = format!("{space_uri}/{author}/{collection}/{rkey}");
+    let op = if applied {
+        OUTBOX_OP_APPVIEW_TAKEDOWN
+    } else {
+        OUTBOX_OP_APPVIEW_REVERSE_TAKEDOWN
+    };
+    let payload_json = serde_json::to_value(AppViewRecordTakedownPayload {
+        uri,
+        cid: resolved_cid.to_owned(),
+        applied,
+    })
+    .map_err(|e| ModError::Internal(format!("appview takedown payload encode failed: {e}")))?;
+    Ok(Some(OutboxItem {
+        tenant_did: tenant_did.to_owned(),
+        space_uri: space_uri.clone(),
+        subject_key: subject_key.clone(),
+        val: TAKEDOWN_LABEL_VAL.to_owned(),
+        rkey: deterministic_label_rkey(&space_uri, &subject_key, TAKEDOWN_LABEL_VAL),
+        op: op.to_owned(),
+        payload_json,
+        exp: None,
+    }))
+}
+
+pub fn append_appview_record_takedown(
+    plan: &mut SpaceWritePlan,
+    tenant_did: &str,
+    subject: &ModSubject,
+    event_type: &str,
+) -> Result<(), ModError> {
+    let applied = match event_type {
+        EVT_TAKEDOWN => true,
+        EVT_REVERSE_TAKEDOWN => false,
+        _ => return Ok(()),
+    };
+    let fallback_cid = plan
+        .next_status
+        .as_ref()
+        .and_then(|s| s.record_cid.as_deref());
+    if let Some(item) =
+        appview_record_takedown_outbox_item(tenant_did, subject, fallback_cid, applied)?
+    {
+        plan.outbox_items.push(item);
+    }
     Ok(())
 }
 
@@ -1486,5 +1568,115 @@ mod tests {
                 ModError::InvalidRequest(format!("Invalid label: {bad}"))
             );
         }
+    }
+
+    #[test]
+    fn appview_record_takedown_outbox_item_builds_only_for_space_records_with_cid() {
+        let rec = record();
+        let td = appview_record_takedown_outbox_item(TENANT, &rec, None, true)
+            .expect("takedown")
+            .expect("some");
+        assert_eq!(td.op, OUTBOX_OP_APPVIEW_TAKEDOWN);
+        assert_eq!(td.tenant_did, TENANT);
+        assert_eq!(td.val, TAKEDOWN_LABEL_VAL);
+        assert_eq!(td.exp, None);
+        let parsed: AppViewRecordTakedownPayload =
+            serde_json::from_value(td.payload_json).expect("payload");
+        assert_eq!(
+            parsed,
+            AppViewRecordTakedownPayload {
+                uri: format!(
+                    "{}/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c",
+                    space()
+                ),
+                cid: "bafyreiabc".to_owned(),
+                applied: true,
+            }
+        );
+
+        let rec_no_cid = ModSubject::SpaceRecord {
+            space: space(),
+            author: Did::parse("did:plc:ewvi7nxzyoun6zhxrhs64oiz").expect("did"),
+            collection: Nsid::parse("app.bsky.feed.post").expect("nsid"),
+            rkey: RecordKey::parse("3k2yihcrp6f2c").expect("rkey"),
+            cid: None,
+        };
+        assert!(
+            appview_record_takedown_outbox_item(TENANT, &rec_no_cid, None, false)
+                .expect("ok")
+                .is_none()
+        );
+        let rev =
+            appview_record_takedown_outbox_item(TENANT, &rec_no_cid, Some("bafyreiabc"), false)
+                .expect("rev")
+                .expect("fallback cid");
+        assert_eq!(rev.op, OUTBOX_OP_APPVIEW_REVERSE_TAKEDOWN);
+        let rev_payload: AppViewRecordTakedownPayload =
+            serde_json::from_value(rev.payload_json).expect("payload");
+        assert!(!rev_payload.applied);
+        assert_eq!(rev_payload.cid, "bafyreiabc");
+
+        assert!(appview_record_takedown_outbox_item(
+            TENANT,
+            &ModSubject::Space(space()),
+            None,
+            true
+        )
+        .expect("whole space")
+        .is_none());
+        let member = ModSubject::SpaceMember {
+            space: space(),
+            member: Did::parse("did:plc:membermembermember00000").expect("did"),
+        };
+        assert!(
+            appview_record_takedown_outbox_item(TENANT, &member, None, true)
+                .expect("member")
+                .is_none()
+        );
+
+        let mut plan = compute_space_transition(
+            None,
+            TENANT,
+            &rec,
+            &json!({"$type": EVT_TAKEDOWN}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("takedown plan");
+        append_appview_record_takedown(&mut plan, TENANT, &rec, EVT_TAKEDOWN).expect("append");
+        assert_eq!(plan.outbox_items.len(), 2);
+        assert_eq!(plan.outbox_items[0].op, OUTBOX_OP_PUT);
+        assert_eq!(plan.outbox_items[1].op, OUTBOX_OP_APPVIEW_TAKEDOWN);
+
+        let mut rev_plan = compute_space_transition(
+            plan.next_status.as_ref(),
+            TENANT,
+            &rec_no_cid,
+            &json!({"$type": EVT_REVERSE_TAKEDOWN}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("rev plan");
+        append_appview_record_takedown(&mut rev_plan, TENANT, &rec_no_cid, EVT_REVERSE_TAKEDOWN)
+            .expect("append rev");
+        assert_eq!(rev_plan.outbox_items.len(), 2);
+        assert_eq!(rev_plan.outbox_items[0].op, OUTBOX_OP_DELETE);
+        assert_eq!(
+            rev_plan.outbox_items[1].op,
+            OUTBOX_OP_APPVIEW_REVERSE_TAKEDOWN
+        );
+
+        let mut lbl_plan = compute_space_transition(
+            None,
+            TENANT,
+            &rec,
+            &json!({"$type": EVT_LABEL, "createLabelVals": ["spam"]}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("label plan");
+        append_appview_record_takedown(&mut lbl_plan, TENANT, &rec, EVT_LABEL)
+            .expect("append noop");
+        assert_eq!(lbl_plan.outbox_items.len(), 1);
     }
 }

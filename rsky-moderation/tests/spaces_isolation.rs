@@ -16,6 +16,7 @@ use rsky_moderation::clock::{Clock, FakeClock};
 use rsky_moderation::config::{
     DaemonConfig, PeerModPolicy, ServiceTokens, TenantConfig, TenantView,
 };
+use rsky_moderation::daemons::PdsPushClient;
 use rsky_moderation::host::OzoneHost;
 use rsky_moderation::space_remote::outbox_worker::{OutboxWorkerConfig, SpaceLabelOutboxWorker};
 use rsky_moderation::space_remote::{
@@ -49,7 +50,9 @@ use rsky_moderation_core::command::{
 use rsky_moderation_core::cursor::SortDirection;
 use rsky_moderation_core::space_sm::{
     compute_space_transition, deterministic_label_rkey, merge_sorted_pages, NullsLastKey,
-    SpaceLabelRecord, EVT_LABEL, EVT_REVERSE_TAKEDOWN, EVT_TAKEDOWN, TAKEDOWN_LABEL_VAL,
+    SpaceLabelRecord, EVT_LABEL, EVT_REVERSE_TAKEDOWN, EVT_TAKEDOWN,
+    OUTBOX_OP_APPVIEW_REVERSE_TAKEDOWN, OUTBOX_OP_APPVIEW_TAKEDOWN, OUTBOX_OP_DELETE,
+    OUTBOX_OP_PUT, TAKEDOWN_LABEL_VAL,
 };
 use rsky_moderation_core::{
     ActionKind, AuthzDecision, DelegatedServiceKind, Did, GrantSpec, ModError, ModSubject, Nsid,
@@ -2060,4 +2063,275 @@ async fn pg_all_for_tenant_isolation_and_basic_admin_ban() {
             && !basic_uris.contains(&sub_a2.canonical_key().as_str()),
         "LegacyBasicAdmin must never see space rows even under AllForTenant: {basic_uris:?}"
     );
+}
+
+#[derive(Default)]
+struct RecordingAppViewPush {
+    record_calls: Mutex<Vec<(String, String, Option<String>)>>,
+}
+
+#[async_trait]
+impl PdsPushClient for RecordingAppViewPush {
+    async fn update_subject_status(
+        &self,
+        _did: &str,
+        _takedown_ref: Option<&str>,
+    ) -> Result<(), ModError> {
+        Ok(())
+    }
+
+    async fn update_blob_status(
+        &self,
+        _did: &str,
+        _cid: &str,
+        _takedown_ref: Option<&str>,
+    ) -> Result<(), ModError> {
+        Ok(())
+    }
+
+    async fn update_record_status(
+        &self,
+        uri: &str,
+        cid: &str,
+        takedown_ref: Option<&str>,
+    ) -> Result<(), ModError> {
+        self.record_calls.lock().expect("lock").push((
+            uri.to_owned(),
+            cid.to_owned(),
+            takedown_ref.map(ToOwned::to_owned),
+        ));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires-postgres"]
+async fn pg_space_record_takedown_appview_push_durable_outbox() {
+    let pool = test_pool();
+    migrate_once(&pool).await;
+    let p = pid();
+    let tenant_on = did(&format!("did:plc:avpushon{p:016}"));
+    let tenant_off = did(&format!("did:plc:avpushoff{p:015}"));
+    let mod_did = did("did:plc:avpushmod11111111111111");
+    let author = format!("did:plc:avpushauth{p:014}");
+    let space = space_ref(
+        &format!("did:plc:avpushspc{p:015}"),
+        "community.blacksky.space",
+        "s1",
+    );
+    let (rec_subject, rec_raw) = space_record(&space, &author, "3k2yihcrp6f2c");
+    let rec_uri = format!("{space}/{author}/app.example.post/3k2yihcrp6f2c");
+    let rec_cid = "bafyreicanarycid";
+
+    let start: DateTime<Utc> = Utc
+        .with_ymd_and_hms(2099, 2, 1, 0, 0, 0)
+        .single()
+        .expect("time");
+    let clock = Arc::new(FakeClock::new(start));
+
+    let delegated = Arc::new(FakeDelegated {
+        down: AtomicBool::new(false),
+        scope: SpaceReadFilter::AllForTenant,
+    });
+    let authz = Arc::new(CompositeAuthorizer::new(
+        Arc::new(OzoneMemberAuthorizer::with_members([(
+            mod_did.clone(),
+            MemberRecord {
+                role: ROLE_ADMIN.to_owned(),
+                disabled: false,
+            },
+        )])),
+        Some(delegated),
+        PeerModPolicy::default(),
+    ));
+    let ozone = Arc::new(OzonePgStore::new(pool.clone()));
+
+    let mut cfg_on = tenant(&tenant_on);
+    cfg_on.appview_push_events = true;
+    cfg_on.appview_url = Some("https://appview.example.test".to_owned());
+    cfg_on.appview_did = Some("did:web:appview.example.test".to_owned());
+
+    let host_on = OzoneHost::new(
+        cfg_on,
+        authz.clone(),
+        clock.clone(),
+        ModerationStorage::Postgres {
+            ozone: ozone.clone(),
+        },
+    );
+    let host_off = OzoneHost::new(
+        tenant(&tenant_off),
+        authz,
+        clock.clone(),
+        ModerationStorage::Postgres { ozone },
+    );
+    let caller = app(&mod_did);
+
+    // 1. Space record takedown with appview_push_events=true enqueues BOTH put and appview_takedown.
+    host_on
+        .emit_event(
+            &caller,
+            EmitEventCmd::new(
+                json!({"$type": EVT_TAKEDOWN}),
+                rec_subject.clone(),
+                rec_raw.clone(),
+                mod_did.clone(),
+                Vec::new(),
+                None,
+                None,
+            )
+            .expect("cmd"),
+        )
+        .await
+        .expect("emit takedown");
+
+    let rows = outbox_rows(&pool, tenant_on.as_str()).await;
+    assert_eq!(
+        rows.len(),
+        2,
+        "expected put + appview_takedown, got {rows:?}"
+    );
+    assert_eq!(rows[0].2, OUTBOX_OP_PUT);
+    assert_eq!(rows[1].2, OUTBOX_OP_APPVIEW_TAKEDOWN);
+    let appview_td_id = rows[1].0;
+
+    // space_label_record must only track the !takedown label (never polluted by appview_* ops).
+    let pg = pool.get().await.expect("pg");
+    let label_count: i64 = pg
+        .query_one(
+            "SELECT COUNT(*) FROM rsky_mod.space_label_record WHERE tenant_did = $1",
+            &[&tenant_on.as_str()],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(label_count, 1);
+
+    // 2. Owner blocks modDid (SpaceForbidden on putRecord): put settles revoked_by_space,
+    //    head-of-line queue immediately advances to appview_takedown and delivers to AppView!
+    let rk = deterministic_label_rkey(
+        &space.to_string(),
+        &rec_subject.canonical_key(),
+        TAKEDOWN_LABEL_VAL,
+    );
+    let labeler = Arc::new(ScriptedLabeler::default());
+    labeler.push("put", &rk, &[Outcome::SpaceForbidden]);
+    let appview_push = Arc::new(RecordingAppViewPush::default());
+
+    let worker = SpaceLabelOutboxWorker::new(
+        pool.clone(),
+        labeler.clone(),
+        clock.clone() as Arc<dyn Clock>,
+        Arc::new(Notify::new()),
+        OutboxWorkerConfig {
+            tenant_dids: Some(vec![tenant_on.to_string()]),
+            ..Default::default()
+        },
+    )
+    .with_appview_push(appview_push.clone());
+
+    assert_eq!(worker.drain_once().await.expect("drain 1"), 1);
+    let rows = outbox_rows(&pool, tenant_on.as_str()).await;
+    assert_eq!(rows[0].3, "revoked_by_space");
+    assert_eq!(rows[1].3, "pending");
+
+    assert_eq!(worker.drain_once().await.expect("drain 2"), 1);
+    let rows = outbox_rows(&pool, tenant_on.as_str()).await;
+    assert_eq!(rows[1].3, "delivered");
+    assert_eq!(worker.drain_once().await.expect("drain 3"), 0);
+
+    {
+        let calls = appview_push.record_calls.lock().expect("lock");
+        assert_eq!(
+            *calls,
+            vec![(
+                rec_uri.clone(),
+                rec_cid.to_owned(),
+                Some(format!("BSKY-TAKEDOWN-{appview_td_id}")),
+            )]
+        );
+    }
+
+    // 3. Space record reverseTakedown enqueues delete + appview_reverse_takedown and delivers applied=false.
+    host_on
+        .emit_event(
+            &caller,
+            EmitEventCmd::new(
+                json!({"$type": EVT_REVERSE_TAKEDOWN}),
+                rec_subject.clone(),
+                rec_raw.clone(),
+                mod_did.clone(),
+                Vec::new(),
+                None,
+                None,
+            )
+            .expect("cmd"),
+        )
+        .await
+        .expect("emit reverse takedown");
+
+    let rows = outbox_rows(&pool, tenant_on.as_str()).await;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[2].2, OUTBOX_OP_DELETE);
+    assert_eq!(rows[3].2, OUTBOX_OP_APPVIEW_REVERSE_TAKEDOWN);
+
+    assert_eq!(worker.drain_once().await.expect("drain 4"), 1);
+    assert_eq!(worker.drain_once().await.expect("drain 5"), 1);
+    assert_eq!(worker.drain_once().await.expect("drain 6"), 0);
+
+    let rows = outbox_rows(&pool, tenant_on.as_str()).await;
+    assert_eq!(rows[2].3, "delivered");
+    assert_eq!(rows[3].3, "delivered");
+    {
+        let calls = appview_push.record_calls.lock().expect("lock");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1], (rec_uri, rec_cid.to_owned(), None));
+    }
+
+    // Whole-space takedown with appview_push_events=true must NOT enqueue appview_takedown.
+    let whole_space_sub = ModSubject::Space(space.clone());
+    host_on
+        .emit_event(
+            &caller,
+            EmitEventCmd::new(
+                json!({"$type": EVT_TAKEDOWN}),
+                whole_space_sub.clone(),
+                json!({"$type": "com.atproto.repo.strongRef", "uri": space.to_string()}),
+                mod_did.clone(),
+                Vec::new(),
+                None,
+                None,
+            )
+            .expect("cmd"),
+        )
+        .await
+        .expect("emit whole space takedown");
+    let rows = outbox_rows(&pool, tenant_on.as_str()).await;
+    let whole_space_ops: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.1 == whole_space_sub.canonical_key())
+        .map(|r| r.2.as_str())
+        .collect();
+    assert_eq!(whole_space_ops, vec![OUTBOX_OP_PUT]);
+
+    // 4. With OZONE_APPVIEW_PUSH_EVENTS=false (default), NO appview_* outbox row is enqueued.
+    host_off
+        .emit_event(
+            &caller,
+            EmitEventCmd::new(
+                json!({"$type": EVT_TAKEDOWN}),
+                rec_subject,
+                rec_raw,
+                mod_did,
+                Vec::new(),
+                None,
+                None,
+            )
+            .expect("cmd"),
+        )
+        .await
+        .expect("emit takedown off");
+    let rows_off = outbox_rows(&pool, tenant_off.as_str()).await;
+    assert_eq!(rows_off.len(), 1);
+    assert_eq!(rows_off[0].2, OUTBOX_OP_PUT);
 }

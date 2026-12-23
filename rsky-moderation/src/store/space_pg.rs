@@ -9,8 +9,8 @@ pub use rsky_moderation_core::filters::{
     SpaceStatusSort,
 };
 use rsky_moderation_core::space_sm::{
-    SpaceBanOp, SpaceStatusRecord, SpaceSubjectType, OUTBOX_OP_CREATE, OUTBOX_OP_DELETE,
-    OUTBOX_OP_PUT,
+    SpaceBanOp, SpaceStatusRecord, SpaceSubjectType, OUTBOX_OP_APPVIEW_REVERSE_TAKEDOWN,
+    OUTBOX_OP_APPVIEW_TAKEDOWN, OUTBOX_OP_CREATE, OUTBOX_OP_DELETE, OUTBOX_OP_PUT,
 };
 use rsky_moderation_core::{ModError, ModSubject, SpaceReadFilter, SpaceWritePlan};
 use serde_json::Value;
@@ -838,9 +838,10 @@ pub async fn apply_space_plan(
     }
 
     for item in &plan.outbox_items {
-        let neg = match item.op.as_str() {
-            OUTBOX_OP_PUT | OUTBOX_OP_CREATE => false,
-            OUTBOX_OP_DELETE => true,
+        let label_neg = match item.op.as_str() {
+            OUTBOX_OP_PUT | OUTBOX_OP_CREATE => Some(false),
+            OUTBOX_OP_DELETE => Some(true),
+            OUTBOX_OP_APPVIEW_TAKEDOWN | OUTBOX_OP_APPVIEW_REVERSE_TAKEDOWN => None,
             _ => {
                 return Err(ModError::Internal(
                     "unknown space outbox operation".to_owned(),
@@ -852,22 +853,24 @@ pub async fn apply_space_plan(
                 "space plan outbox/event subject mismatch".to_owned(),
             ));
         }
-        tx.execute(
-            SQL_UPSERT_SPACE_LABEL_RECORD,
-            &[
-                &item.tenant_did,
-                &item.space_uri,
-                &item.subject_key,
-                &item.val,
-                &item.rkey,
-                &neg,
-                &item.exp,
-                &ev.created_by,
-                &ev.created_at,
-            ],
-        )
-        .await
-        .map_err(pg_err)?;
+        if let Some(neg) = label_neg {
+            tx.execute(
+                SQL_UPSERT_SPACE_LABEL_RECORD,
+                &[
+                    &item.tenant_did,
+                    &item.space_uri,
+                    &item.subject_key,
+                    &item.val,
+                    &item.rkey,
+                    &neg,
+                    &item.exp,
+                    &ev.created_by,
+                    &ev.created_at,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
         let next_attempt_at = chrono::DateTime::parse_from_rfc3339(&ev.created_at)
             .map(|dt| dt.with_timezone(&chrono::Utc))
             .map_err(|e| ModError::Internal(format!("invalid event created_at timestamp: {e}")))?;

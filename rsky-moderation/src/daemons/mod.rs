@@ -35,6 +35,14 @@ pub trait PdsPushClient: Send + Sync {
         cid: &str,
         takedown_ref: Option<&str>,
     ) -> Result<(), ModError>;
+
+    /// Pushes a `com.atproto.repo.strongRef` takedown or reversal.
+    async fn update_record_status(
+        &self,
+        uri: &str,
+        cid: &str,
+        takedown_ref: Option<&str>,
+    ) -> Result<(), ModError>;
 }
 
 #[async_trait]
@@ -69,6 +77,22 @@ pub fn update_blob_status_body(did: &str, cid: &str, takedown_ref: Option<&str>)
         "subject": {
             "$type": "com.atproto.admin.defs#repoBlobRef",
             "did": did,
+            "cid": cid,
+        },
+        "takedown": Value::Object(takedown),
+    })
+}
+
+pub fn update_record_status_body(uri: &str, cid: &str, takedown_ref: Option<&str>) -> Value {
+    let mut takedown = serde_json::Map::new();
+    takedown.insert("applied".to_owned(), Value::Bool(takedown_ref.is_some()));
+    if let Some(r) = takedown_ref {
+        takedown.insert("ref".to_owned(), Value::String(r.to_owned()));
+    }
+    json!({
+        "subject": {
+            "$type": "com.atproto.repo.strongRef",
+            "uri": uri,
             "cid": cid,
         },
         "takedown": Value::Object(takedown),
@@ -313,6 +337,22 @@ impl PdsPushClient for SafePdsPushClient {
             .post(
                 LXM_UPDATE_SUBJECT_STATUS,
                 &update_blob_status_body(did, cid, takedown_ref),
+            )
+            .await?;
+        classify_push_response(status, &body)
+    }
+
+    async fn update_record_status(
+        &self,
+        uri: &str,
+        cid: &str,
+        takedown_ref: Option<&str>,
+    ) -> Result<(), ModError> {
+        let (status, body) = self
+            .caller
+            .post(
+                LXM_UPDATE_SUBJECT_STATUS,
+                &update_record_status_body(uri, cid, takedown_ref),
             )
             .await?;
         classify_push_response(status, &body)
@@ -912,7 +952,9 @@ mod runner {
 
         async fn reverse_due_space_actions(&self, now: &str) -> Result<usize, ModError> {
             use crate::store::space_pg::commit_space_transition_opt;
-            use rsky_moderation_core::space_sm::{compute_space_transition, SpaceSubjectType};
+            use rsky_moderation_core::space_sm::{
+                append_appview_record_takedown, compute_space_transition, SpaceSubjectType,
+            };
 
             let has_space_table: bool = {
                 let client = self.ozone.client().await?;
@@ -1011,15 +1053,23 @@ LIMIT $3
                             if !still_due {
                                 return Ok(None);
                             }
-                            compute_space_transition(
+                            let mut plan = compute_space_transition(
                                 current,
                                 &tenant_did,
                                 &subject,
                                 &event,
                                 &tenant_did,
                                 now,
-                            )
-                            .map(Some)
+                            )?;
+                            if self.host.tenant().has_appview_push_target() {
+                                append_appview_record_takedown(
+                                    &mut plan,
+                                    &tenant_did,
+                                    &subject,
+                                    action,
+                                )?;
+                            }
+                            Ok(Some(plan))
                         },
                     )
                     .await;
@@ -1340,6 +1390,47 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn update_record_status_body_matches_strong_ref_lexicon() {
+        let applied = update_record_status_body(
+            "at:space/did:plc:space1111111111111111111/community.blacksky.space/s1/did:plc:author111111111111111111/app.bsky.feed.post/r1",
+            "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+            Some("BSKY-TAKEDOWN-42"),
+        );
+        assert_eq!(
+            applied,
+            json!({
+                "subject": {
+                    "$type": "com.atproto.repo.strongRef",
+                    "uri": "at:space/did:plc:space1111111111111111111/community.blacksky.space/s1/did:plc:author111111111111111111/app.bsky.feed.post/r1",
+                    "cid": "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+                },
+                "takedown": {
+                    "applied": true,
+                    "ref": "BSKY-TAKEDOWN-42",
+                },
+            })
+        );
+        let reversed = update_record_status_body(
+            "at:space/did:plc:space1111111111111111111/community.blacksky.space/s1/did:plc:author111111111111111111/app.bsky.feed.post/r1",
+            "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+            None,
+        );
+        assert_eq!(
+            reversed,
+            json!({
+                "subject": {
+                    "$type": "com.atproto.repo.strongRef",
+                    "uri": "at:space/did:plc:space1111111111111111111/community.blacksky.space/s1/did:plc:author111111111111111111/app.bsky.feed.post/r1",
+                    "cid": "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+                },
+                "takedown": {
+                    "applied": false,
+                },
+            })
+        );
+    }
+
     #[derive(Default)]
     struct RecordingMailer {
         calls: Mutex<Vec<Value>>,
@@ -1654,6 +1745,15 @@ mod tests {
                 .map_err(|_| ModError::Internal("poisoned".to_owned()))?
                 .pop()
                 .unwrap_or(Ok(()))
+        }
+
+        async fn update_record_status(
+            &self,
+            _uri: &str,
+            _cid: &str,
+            _takedown_ref: Option<&str>,
+        ) -> Result<(), ModError> {
+            Ok(())
         }
     }
 
@@ -2333,6 +2433,15 @@ WHERE "subjectDid" = $1 AND "subjectBlobCid" = $2 AND "eventType" = 'pds_takedow
                     }
                     Ok(())
                 }
+
+                async fn update_record_status(
+                    &self,
+                    _uri: &str,
+                    _cid: &str,
+                    _takedown_ref: Option<&str>,
+                ) -> Result<(), ModError> {
+                    Ok(())
+                }
             }
 
             let _guard = PUSHER_TEST_LOCK.lock().await;
@@ -2417,6 +2526,14 @@ WHERE "subjectDid" = $1 AND "subjectBlobCid" = $2 AND "eventType" = 'pds_takedow
                 async fn update_blob_status(
                     &self,
                     _did: &str,
+                    _cid: &str,
+                    _takedown_ref: Option<&str>,
+                ) -> Result<(), ModError> {
+                    self.result.clone()
+                }
+                async fn update_record_status(
+                    &self,
+                    _uri: &str,
                     _cid: &str,
                     _takedown_ref: Option<&str>,
                 ) -> Result<(), ModError> {

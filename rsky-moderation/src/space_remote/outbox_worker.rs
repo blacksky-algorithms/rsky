@@ -1,8 +1,12 @@
 use crate::clock::Clock;
+use crate::daemons::PdsPushClient;
 use crate::space_remote::{LabelerCallError, LabelerXrpcClient, SpaceDeleteRecord, SpacePutRecord};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use deadpool_postgres::Pool;
-use rsky_moderation_core::space_sm::{OUTBOX_OP_CREATE, OUTBOX_OP_DELETE, OUTBOX_OP_PUT};
+use rsky_moderation_core::space_sm::{
+    AppViewRecordTakedownPayload, OUTBOX_OP_APPVIEW_REVERSE_TAKEDOWN, OUTBOX_OP_APPVIEW_TAKEDOWN,
+    OUTBOX_OP_CREATE, OUTBOX_OP_DELETE, OUTBOX_OP_PUT,
+};
 use rsky_moderation_core::{Did, ModError};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -115,6 +119,7 @@ enum Settle {
 pub struct SpaceLabelOutboxWorker {
     pool: Pool,
     client: Arc<dyn LabelerXrpcClient>,
+    appview_push: Option<Arc<dyn PdsPushClient>>,
     clock: Arc<dyn Clock>,
     wakeup: Arc<Notify>,
     metrics: Arc<OutboxMetrics>,
@@ -232,11 +237,17 @@ impl SpaceLabelOutboxWorker {
         Self {
             pool,
             client,
+            appview_push: None,
             clock,
             wakeup,
             metrics: Arc::new(OutboxMetrics::default()),
             config,
         }
+    }
+
+    pub fn with_appview_push(mut self, client: Arc<dyn PdsPushClient>) -> Self {
+        self.appview_push = Some(client);
+        self
     }
 
     pub fn metrics(&self) -> Arc<OutboxMetrics> {
@@ -279,6 +290,9 @@ impl SpaceLabelOutboxWorker {
                     Err(e) => Err(LabelerCallError::Permanent(format!("bad payload: {e}"))),
                 }
             }
+            OUTBOX_OP_APPVIEW_TAKEDOWN | OUTBOX_OP_APPVIEW_REVERSE_TAKEDOWN => {
+                return self.deliver_appview_takedown(item).await;
+            }
             _ => Err(LabelerCallError::Permanent("unknown outbox op".to_owned())),
         };
         match result {
@@ -292,6 +306,35 @@ impl SpaceLabelOutboxWorker {
                 | LabelerCallError::TooLarge),
             ) => Settle::Permanent(e.to_string()),
             Err(LabelerCallError::Permanent(m)) => Settle::Permanent(m),
+        }
+    }
+
+    async fn deliver_appview_takedown(&self, item: &Claimed) -> Settle {
+        let payload =
+            match serde_json::from_value::<AppViewRecordTakedownPayload>(item.payload.clone()) {
+                Ok(p) => p,
+                Err(e) => return Settle::Permanent(format!("bad appview payload: {e}")),
+            };
+        let is_takedown = item.op == OUTBOX_OP_APPVIEW_TAKEDOWN;
+        if payload.applied != is_takedown || payload.uri.is_empty() || payload.cid.is_empty() {
+            return Settle::Permanent("invalid appview takedown payload".to_owned());
+        }
+        let Some(appview) = self.appview_push.as_ref() else {
+            return Settle::Retry("appview push client is not configured".to_owned());
+        };
+        let takedown_ref = is_takedown.then(|| format!("BSKY-TAKEDOWN-{}", item.id));
+        match appview
+            .update_record_status(&payload.uri, &payload.cid, takedown_ref.as_deref())
+            .await
+        {
+            Ok(()) => Settle::Delivered,
+            Err(
+                ModError::Unavailable(m)
+                | ModError::BadGateway(m)
+                | ModError::RateLimited(m)
+                | ModError::Internal(m),
+            ) => Settle::Retry(m),
+            Err(other) => Settle::Permanent(other.to_string()),
         }
     }
 

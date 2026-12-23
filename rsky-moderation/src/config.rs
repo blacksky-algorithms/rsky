@@ -105,9 +105,13 @@ impl TenantConfig {
         })
     }
 
+    pub fn has_appview_push_target(&self) -> bool {
+        self.appview_push_events && self.appview_target().is_some()
+    }
+
     pub fn resolve_takedown_push_targets(&self, requested: &[String]) -> Vec<&'static str> {
         let has_pds = self.pds_target().is_some();
-        let has_appview = self.appview_push_events && self.appview_target().is_some();
+        let has_appview = self.has_appview_push_target();
         if requested.is_empty() {
             let mut out = Vec::with_capacity(2);
             if has_pds {

@@ -543,6 +543,13 @@ pub struct SpacesRuntime {
 #[cfg(feature = "postgres")]
 impl SpacesRuntime {
     pub fn build(cfg: SpacesRuntimeConfig) -> Self {
+        Self::build_with_appview_push(cfg, None)
+    }
+
+    pub fn build_with_appview_push(
+        cfg: SpacesRuntimeConfig,
+        appview_push: Option<Arc<dyn crate::daemons::PdsPushClient>>,
+    ) -> Self {
         let adapter = Arc::new(RemoteAtprotoSpaceAdapter::new(
             Arc::clone(&cfg.labeler_client),
             cfg.labeler_did.clone(),
@@ -560,13 +567,17 @@ impl SpacesRuntime {
             ReportRateLimit::default(),
         ));
         let outbox_wakeup = Arc::new(tokio::sync::Notify::new());
-        let outbox_worker = Arc::new(outbox_worker::SpaceLabelOutboxWorker::new(
+        let mut worker = outbox_worker::SpaceLabelOutboxWorker::new(
             cfg.pool,
             adapter,
             cfg.clock,
             outbox_wakeup,
             cfg.outbox_config,
-        ));
+        );
+        if let Some(av) = appview_push {
+            worker = worker.with_appview_push(av);
+        }
+        let outbox_worker = Arc::new(worker);
         Self {
             authorizer,
             report_gate,
