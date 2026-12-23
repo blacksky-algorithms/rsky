@@ -358,7 +358,8 @@ instead; the smallest key gives the same rows in any order of arrival.
 
 A `community.blacksky.audience` space is for one audience, named by its space
 key: `mutuals`, `close-friends` or `lists`, alone or followed by `-` and a
-TID. In a `lists` space the only records with a table of their own are the
+TID. The appview registers a space of this type only under such a key, so the
+key is all wintermute reads to tell what a space is for. In a `lists` space the only records with a table of their own are the
 owner's `community.blacksky.audience.closeFriend` records, which go to
 `space_close_friend`. Each has the chosen account's DID as its record key and
 names the follow between the two accounts in each direction. A list keeps
@@ -368,7 +369,7 @@ In a `close-friends` space a repost gets no row.
 
 Records that a version before 0.22.0 stored in a `lists` or `close-friends`
 space are indexed by these rules once, the next time their syncer's stream
-is read. No one is notified of them.
+is read. That pass notifies no one.
 
 #### Removal
 
@@ -402,8 +403,10 @@ space only those of them the owner chose who have not left. A subscriber
 already notified of the post for another reason gets no second row.
 
 A stored choice of a close friend notifies the account it chooses, with the
-reason `close-friend-added`, when both follows it names exist and that
-account has not left. A new version of a kept choice notifies again only
+reason `close-friend-added`, when the choice is less than a day old, both
+follows it names exist and that account has not left. An older choice
+notifies no one, so a list that is resent does not tell of choices made long
+ago. A new version of a kept choice notifies again only
 when it names another follow. A choice that waits for a place in a full list
 keeps its row, so taking a place again notifies no one a second time.
 

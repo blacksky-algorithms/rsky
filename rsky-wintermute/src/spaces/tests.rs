@@ -1552,8 +1552,13 @@ fn an_audience_space_is_for_what_its_key_names() {
     }
 }
 
-/// A commit of the owner's record that chooses `who`, in the owner's space for `audience`.
+/// A commit of the owner's record that chooses `who`, in the owner's space for `audience`, as if the choice were made now.
 fn chooses(w: &World, seq: i64, audience: &str, who: &str) -> String {
+    fresh(&chose(w, seq, audience, who))
+}
+
+/// A commit of the owner's record that chose `who` days ago, in the owner's space for `audience`.
+fn chose(w: &World, seq: i64, audience: &str, who: &str) -> String {
     let path = format!("{CLOSE_FRIEND}/{}", w.did(who));
     let space = w.shared(audience);
     commit(seq, &space, &w.owner, &path, Some(w.choice(who)))
@@ -1566,11 +1571,11 @@ async fn a_close_friend_is_one_the_owner_of_the_lists_chooses() {
     let limits = Limits::default();
     let (lists, bob) = (w.shared("lists"), w.did("bob"));
     let frames = [
-        chooses(&w, 1, "lists", "bob"),
-        chooses(&w, 3, "lists-3kabc2defgh2a", "carol"),
+        chose(&w, 1, "lists", "bob"),
+        chose(&w, 3, "lists-3kabc2defgh2a", "carol"),
         // A choice kept anywhere but in lists is stored and chooses no one.
-        chooses(&w, 5, "mutuals", "dana"),
-        chooses(&w, 7, "close-friends", "dana"),
+        chose(&w, 5, "mutuals", "dana"),
+        chose(&w, 7, "close-friends", "dana"),
         commit(
             9,
             &w.space_of("owner", "com.example.group"),
@@ -1915,6 +1920,18 @@ async fn records_stored_under_earlier_rules_are_indexed_once_and_tell_no_one() {
     stream.store(&events(&gone), &limits).await.unwrap();
     assert_eq!(w.chosen().await, ["lists bob"]);
     assert!(w.told().await.is_empty());
+
+    // The syncer resends the list: the choice that returns was made days ago, so no one is told of it now.
+    let sync = json!({ "$type": "x#sync", "seq": 3, "did": w.owner, "space": lists });
+    stream
+        .store(&events(&[frame(&sync)]), &limits)
+        .await
+        .unwrap();
+    assert!(w.chosen().await.is_empty());
+    let back = [chose(&w, 5, "lists", "bob")];
+    stream.store(&events(&back), &limits).await.unwrap();
+    assert_eq!(w.chosen().await, ["lists bob"]);
+    assert!(w.told().await.is_empty());
     drop(stream);
 
     // It is done once: a record stored that way later stays as it is.
@@ -1937,6 +1954,8 @@ async fn one_chosen_as_a_close_friend_is_told_once_for_each_time_they_are_chosen
         ("dana", "owner"),
         ("owner", "erin"),
         ("erin", "owner"),
+        ("owner", "gail"),
+        ("gail", "owner"),
     ] {
         w.follows(who, whom).await;
     }
@@ -1969,6 +1988,12 @@ async fn one_chosen_as_a_close_friend_is_told_once_for_each_time_they_are_chosen
     stream.store(&events(&[changed]), &limits).await.unwrap();
     assert_eq!(w.tellings().await, tellings);
 
+    // A choice made days ago tells no one, however late it arrives.
+    let old = chose(&w, 9, "lists", "gail");
+    stream.store(&events(&[old]), &limits).await.unwrap();
+    assert_eq!(w.chosen().await.len(), 5);
+    assert_eq!(w.tellings().await, tellings);
+
     // One chosen anew by another follow is told again.
     let again = format!("at://{}/app.bsky.graph.follow/again", w.did("bob"));
     let client = w.pool.get().await.unwrap();
@@ -1980,7 +2005,7 @@ async fn one_chosen_as_a_close_friend_is_told_once_for_each_time_they_are_chosen
         .await
         .unwrap();
     let anew = with_field(w.choice("bob"), "followedBy", json!(again));
-    let anew = commit(10, &lists, &w.owner, &path, Some(anew));
+    let anew = fresh(&commit(10, &lists, &w.owner, &path, Some(anew)));
     stream.store(&events(&[anew]), &limits).await.unwrap();
     assert_eq!(w.told().await, [record("bob")]);
     assert_ne!(w.tellings().await, tellings);
@@ -1994,7 +2019,7 @@ async fn one_chosen_as_a_close_friend_is_told_once_for_each_time_they_are_chosen
         .store(&events(&[quiet, gone]), &limits)
         .await
         .unwrap();
-    assert_eq!(w.chosen().await.len(), 4);
+    assert_eq!(w.chosen().await.len(), 5);
     assert_eq!(w.told().await, Vec::<String>::new());
 }
 

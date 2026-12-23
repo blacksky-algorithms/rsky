@@ -2,7 +2,7 @@
 
 use super::message::{MAX_URI_BYTES, Record};
 use super::store::{Audience, audience};
-use crate::indexer::bulk::SUBSCRIBERS;
+use crate::indexer::bulk::{SUBSCRIBERS, a_day_ago};
 use crate::metrics;
 use crate::types::WintermuteError;
 use deadpool_postgres::Transaction;
@@ -81,11 +81,15 @@ fn subscribed(chosen: &str) -> String {
 static SUBSCRIBED_MUTUALS: LazyLock<String> = LazyLock::new(|| subscribed(""));
 static SUBSCRIBED_FRIENDS: LazyLock<String> = LazyLock::new(|| subscribed(CHOSEN));
 
-/// Inserts a `close-friend-added` notification from `$2` to `$1` for the record `$3`, if the follows `$6` and `$7` it names stand, `$1` has not left, and `$1` is not already notified of that record.
-const ADDED: &str = "\
+/// Inserts a `close-friend-added` notification from `$2` to `$1` for the record `$3`, if the choice is less than a day old, the follows `$6` and `$7` it names stand, `$1` has not left, and `$1` is not already notified of that record. An older choice notifies no one, so that a resent list does not tell of choices made long ago.
+const ADDED: &str = concat!(
+    "\
 INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \"sortAt\") \
-SELECT $1::varchar, $2::varchar, $3::varchar, $4, 'close-friend-added', $5 \
-WHERE EXISTS (SELECT 1 FROM follow f WHERE f.uri = $6 \
+SELECT $1::varchar, $2::varchar, $3::varchar, $4, 'close-friend-added', $5::varchar \
+WHERE $5::varchar > ",
+    a_day_ago!(),
+    " \
+  AND EXISTS (SELECT 1 FROM follow f WHERE f.uri = $6 \
               AND f.creator = $2::varchar AND f.\"subjectDid\" = $1::varchar) \
   AND EXISTS (SELECT 1 FROM follow f WHERE f.uri = $7 \
               AND f.creator = $1::varchar AND f.\"subjectDid\" = $2::varchar) \
@@ -93,7 +97,8 @@ WHERE EXISTS (SELECT 1 FROM follow f WHERE f.uri = $6 \
                   WHERE l.\"ownerDid\" = $2::varchar AND l.did = $1::varchar) \
   AND NOT EXISTS (SELECT 1 FROM notification n \
                   WHERE n.did = $1::varchar AND n.\"recordUri\" = $3::varchar) \
-ON CONFLICT (did, \"recordUri\", reason) DO NOTHING";
+ON CONFLICT (did, \"recordUri\", reason) DO NOTHING"
+);
 
 /// Deletes the notifications for `uri` if no record is stored there any more, and stops waiting for a resend of it.
 pub async fn forget_gone(txn: &Transaction<'_>, uri: &str) -> Result<(), WintermuteError> {
