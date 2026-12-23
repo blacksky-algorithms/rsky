@@ -2724,4 +2724,117 @@ async fn oracle_pr393_remediation_parity() {
             );
         }
     }
+
+    // Batch 1 #1 + #2: Fail-closed unwired side-effect events, subject-type preconditions,
+    // and label value validation.
+    let audit_did = "did:plc:auditb100000000000000001";
+    let audit_post = format!("at://{audit_did}/app.bsky.feed.post/post1");
+    let record_subject = json!({
+        "$type": "com.atproto.repo.strongRef",
+        "uri": audit_post,
+        "cid": valid_cid,
+    });
+    let repo_subject = json!({
+        "$type": "com.atproto.admin.defs#repoRef",
+        "did": audit_did,
+    });
+
+    for (label, body) in [
+        (
+            "divert_unconfigured",
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventDivert", "comment": "div" },
+                "subject": record_subject,
+                "createdBy": LABELER_DID,
+            }),
+        ),
+        (
+            "email_on_record",
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventEmail", "subjectLine": "hi", "content": "body" },
+                "subject": record_subject,
+                "createdBy": LABELER_DID,
+            }),
+        ),
+        (
+            "revoke_on_record",
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#revokeAccountCredentialsEvent", "comment": "rev" },
+                "subject": record_subject,
+                "createdBy": LABELER_DID,
+            }),
+        ),
+        (
+            "bad_label_whitespace",
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventLabel", "createLabelVals": ["foo bar"], "negateLabelVals": [] },
+                "subject": record_subject,
+                "createdBy": LABELER_DID,
+            }),
+        ),
+    ] {
+        let (ts_st, ts_b) = send_ts(
+            &client,
+            ts,
+            "POST",
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            &auth,
+            Some(&body),
+        )
+        .await;
+        let (rs_st, rs_b) = send_json(
+            &rsky_app,
+            "POST",
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            Some(&auth),
+            Some(body),
+        )
+        .await;
+        assert_eq!(
+            (ts_st, rs_st.as_u16()),
+            (400, 400),
+            "{label}: must return 400 on both: ts={ts_b} rs={rs_b}"
+        );
+    }
+
+    let revoke_repo_body = json!({
+        "event": { "$type": "tools.ozone.moderation.defs#revokeAccountCredentialsEvent", "comment": "rev" },
+        "subject": repo_subject,
+        "createdBy": LABELER_DID,
+    });
+    let (rs_st, rs_b) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(revoke_repo_body),
+    )
+    .await;
+    assert_eq!(rs_st, StatusCode::BAD_REQUEST, "revoke repo: {rs_b}");
+    assert_eq!(rs_b["message"], "PDS not configured");
+
+    for (label, pool) in [("ts", &ts_pool), ("rsky", &rsky_pool)] {
+        let conn = pool.get().await.expect("pg");
+        let ev_cnt: i64 = conn
+            .query_one(
+                r#"SELECT count(*) FROM public.moderation_event WHERE "subjectDid" = $1"#,
+                &[&audit_did],
+            )
+            .await
+            .expect("ev count")
+            .get(0);
+        let lbl_cnt: i64 = conn
+            .query_one(
+                r#"SELECT count(*) FROM public.label WHERE uri = $1"#,
+                &[&audit_post],
+            )
+            .await
+            .expect("lbl count")
+            .get(0);
+        assert_eq!(
+            (ev_cnt, lbl_cnt),
+            (0, 0),
+            "{label}: zero events/labels must be written"
+        );
+    }
 }

@@ -588,6 +588,8 @@ pub fn compute_space_transition(
         EVT_LABEL => {
             let create = string_list(event, "createLabelVals")?;
             let negate = string_list(event, "negateLabelVals")?;
+            crate::ozone_sm::validate_labels(&create)?;
+            crate::ozone_sm::validate_labels(&negate)?;
             if create.is_empty() && negate.is_empty() {
                 return Err(ModError::InvalidRequest(
                     "modEventLabel requires createLabelVals or negateLabelVals".to_owned(),
@@ -1451,5 +1453,38 @@ mod tests {
         .expect("spc clear");
         assert_eq!(status_of(&spc_clear).comment, pub_clear.next_status.comment);
         assert_eq!(status_of(&spc_clear).comment, None);
+    }
+
+    #[test]
+    fn space_label_event_rejects_bad_label_characters() {
+        for bad in ["foo bar", "a,b", "a;b", "a'b", "a\"b"] {
+            let err_create = compute_space_transition(
+                None,
+                TENANT,
+                &record(),
+                &json!({"$type": EVT_LABEL, "createLabelVals": [bad], "negateLabelVals": []}),
+                "did:plc:mod",
+                NOW,
+            )
+            .expect_err("bad create label must fail");
+            assert_eq!(
+                err_create,
+                ModError::InvalidRequest(format!("Invalid label: {bad}"))
+            );
+
+            let err_negate = compute_space_transition(
+                None,
+                TENANT,
+                &record(),
+                &json!({"$type": EVT_LABEL, "createLabelVals": [], "negateLabelVals": [bad]}),
+                "did:plc:mod",
+                NOW,
+            )
+            .expect_err("bad negate label must fail");
+            assert_eq!(
+                err_negate,
+                ModError::InvalidRequest(format!("Invalid label: {bad}"))
+            );
+        }
     }
 }

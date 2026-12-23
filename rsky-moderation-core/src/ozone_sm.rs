@@ -403,6 +403,17 @@ pub fn apply_blob_cids_to_status(status: &mut SubjectStatusRecord, effective_blo
     }
 }
 
+const BAD_LABEL_CHARS: [char; 5] = [' ', ',', ';', '\'', '"'];
+
+pub fn validate_labels(labels: &[String]) -> Result<(), ModError> {
+    for label in labels {
+        if label.chars().any(|c| BAD_LABEL_CHARS.contains(&c)) {
+            return Err(ModError::InvalidRequest(format!("Invalid label: {label}")));
+        }
+    }
+    Ok(())
+}
+
 pub fn is_appeal_report(reason_type: Option<&str>) -> bool {
     reason_type.is_some_and(|r| APPEAL_REASON_TYPES.contains(&r))
 }
@@ -521,6 +532,19 @@ pub fn compute_transition(
             .ok_or_else(|| ModError::InvalidRequest("event.$type is required".to_owned()))?,
     )?;
     iso_to_epoch_ms(now_iso)?;
+
+    if kind == E::Email && !record_path.is_empty() {
+        return Err(ModError::InvalidRequest(
+            "Email can only be sent to a repo subject".to_owned(),
+        ));
+    }
+    if kind == E::RevokeAccountCredentials && !record_path.is_empty() {
+        return Err(ModError::InvalidRequest("Invalid subject type".to_owned()));
+    }
+    if kind == E::Label {
+        validate_labels(&str_list(event, "createLabelVals"))?;
+        validate_labels(&str_list(event, "negateLabelVals"))?;
+    }
 
     let comment = str_field(event, "comment")
         .filter(|c| !c.is_empty())
@@ -1549,5 +1573,70 @@ mod tests {
         );
         apply_blob_cids_to_status(&mut status, &["bafyblob1".to_owned()]);
         assert_eq!(status.blob_cids, Some(vec!["bafyblob1".to_owned()]));
+    }
+
+    #[test]
+    fn email_and_revoke_credentials_require_repo_subject() {
+        let email_err = run_record(
+            None,
+            ev(
+                "modEventEmail",
+                json!({ "subjectLine": "hi", "content": "body" }),
+            ),
+        )
+        .expect_err("email on record must fail");
+        assert_eq!(
+            email_err,
+            ModError::InvalidRequest("Email can only be sent to a repo subject".to_owned())
+        );
+
+        let revoke_err = run_record(None, ev("revokeAccountCredentialsEvent", json!({})))
+            .expect_err("revoke on record must fail");
+        assert_eq!(
+            revoke_err,
+            ModError::InvalidRequest("Invalid subject type".to_owned())
+        );
+
+        run(
+            None,
+            ev(
+                "modEventEmail",
+                json!({ "subjectLine": "hi", "content": "body" }),
+            ),
+        )
+        .expect("email on repo succeeds in sm");
+        run(None, ev("revokeAccountCredentialsEvent", json!({})))
+            .expect("revoke on repo succeeds in sm");
+    }
+
+    #[test]
+    fn label_event_rejects_bad_label_characters() {
+        for bad in ["foo bar", "a,b", "a;b", "a'b", "a\"b"] {
+            let err_create = run_record(
+                None,
+                ev(
+                    "modEventLabel",
+                    json!({ "createLabelVals": [bad], "negateLabelVals": [] }),
+                ),
+            )
+            .expect_err("bad create label must fail");
+            assert_eq!(
+                err_create,
+                ModError::InvalidRequest(format!("Invalid label: {bad}"))
+            );
+
+            let err_negate = run_record(
+                None,
+                ev(
+                    "modEventLabel",
+                    json!({ "createLabelVals": [], "negateLabelVals": [bad] }),
+                ),
+            )
+            .expect_err("bad negate label must fail");
+            assert_eq!(
+                err_negate,
+                ModError::InvalidRequest(format!("Invalid label: {bad}"))
+            );
+        }
     }
 }

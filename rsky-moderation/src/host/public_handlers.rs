@@ -145,27 +145,64 @@ where
             Err(store_unavailable("do_emit_event"))
         }
         ModerationStorage::Postgres { ozone } => {
+            use rsky_moderation_core::ozone_sm::{validate_labels, OzoneEventType};
             let mut cmd = cmd;
+            let ev_kind = OzoneEventType::parse(&ev_type)?;
             let parts = split_public_subject(&cmd.subject)?;
-            if ev_type == crate::daemons::MOD_EVENT_EMAIL {
-                let subject_line = cmd
-                    .event
-                    .get("subjectLine")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if subject_line.trim().is_empty() {
+            let is_repo_subject = parts.subject_uri.is_none() && parts.subject_message_id.is_none();
+            match ev_kind {
+                OzoneEventType::RevokeAccountCredentials => {
+                    if !is_repo_subject {
+                        return Err(ModError::InvalidRequest("Invalid subject type".to_owned()));
+                    }
+                    return Err(ModError::InvalidRequest("PDS not configured".to_owned()));
+                }
+                OzoneEventType::Divert => {
+                    if parts.subject_uri.is_none() {
+                        return Err(ModError::InvalidRequest("Invalid subject type".to_owned()));
+                    }
                     return Err(ModError::InvalidRequest(
-                        "subjectLine is required for modEventEmail".to_owned(),
+                        "BlobDiverter not configured for this service".to_owned(),
                     ));
                 }
-                if let Some(sender) = host.email_sender() {
-                    crate::daemons::dispatch_mod_event_email(
-                        sender,
-                        Some(&parts.subject_did),
-                        &mut cmd.event,
-                    )
-                    .await?;
+                OzoneEventType::Email => {
+                    if !is_repo_subject {
+                        return Err(ModError::InvalidRequest(
+                            "Email can only be sent to a repo subject".to_owned(),
+                        ));
+                    }
+                    let subject_line = cmd
+                        .event
+                        .get("subjectLine")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if subject_line.trim().is_empty() {
+                        return Err(ModError::InvalidRequest(
+                            "subjectLine is required for modEventEmail".to_owned(),
+                        ));
+                    }
+                    if let Some(sender) = host.email_sender() {
+                        crate::daemons::dispatch_mod_event_email(
+                            sender,
+                            Some(&parts.subject_did),
+                            &mut cmd.event,
+                        )
+                        .await?;
+                    }
                 }
+                OzoneEventType::Label => {
+                    for key in ["createLabelVals", "negateLabelVals"] {
+                        if let Some(arr) = cmd.event.get(key).and_then(Value::as_array) {
+                            let vals: Vec<String> = arr
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .collect();
+                            validate_labels(&vals)?;
+                        }
+                    }
+                }
+                _ => {}
             }
             let commit = commit_public_event_if(
                 ozone,
