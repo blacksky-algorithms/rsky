@@ -598,6 +598,10 @@ mod pg {
                 comment,
                 is_reporter_muted: false,
                 report_type: meta_str(meta, "reportType"),
+                appeal_submitted_by: None,
+                appeal_action_type: None,
+                appeal_action_id: None,
+                appeal_label: None,
             },
             EVT_LABEL => ModEventDetail::Label {
                 comment,

@@ -1380,9 +1380,9 @@ use pg_bridge::*;
 mod pg_bridge {
     use crate::store::ozone_pg::events::{
         validate_review_state, BlobPushReset, BlobPushWrite, EventCommit, EventSideEffects,
-        ModEventRow, NewModEvent, QueryEventsFilter, QueryStatusesFilter, RepoPushWrite,
-        SortDirection, StatusField, StatusSortField, SubjectStatusRow, SubjectStatusUpsert,
-        SubjectTypeFilter,
+        ExpiringTagWrite, ModEventRow, NewModEvent, QueryEventsFilter, QueryStatusesFilter,
+        RepoPushWrite, SortDirection, StatusField, StatusSortField, SubjectStatusRow,
+        SubjectStatusUpsert, SubjectTypeFilter,
     };
     use crate::store::ozone_pg::OzonePgStore;
     use rsky_moderation_core::filters::{parse_comment_keywords, parse_tag_groups, BoundedList};
@@ -1664,11 +1664,7 @@ mod pg_bridge {
         } else {
             None
         };
-        let strike_expires_at = if matches!(
-            action.as_str(),
-            "tools.ozone.moderation.defs#modEventTakedown"
-                | "tools.ozone.moderation.defs#modEventEmail"
-        ) {
+        let strike_expires_at = if supports_strikes {
             event
                 .get("strikeExpiresAt")
                 .and_then(Value::as_str)
@@ -1920,6 +1916,65 @@ mod pg_bridge {
                     } else {
                         (transition.public_labels, None)
                     };
+                    let expiring_tags = if transition.event_type
+                        == rsky_moderation_core::ozone_sm::OzoneEventType::Tag
+                    {
+                        let add: Vec<String> = event_clone
+                            .get("add")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(ToOwned::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let remove: Vec<String> = event_clone
+                            .get("remove")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(ToOwned::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut remove_tags = Vec::with_capacity(add.len() + remove.len());
+                        for t in add.iter().chain(remove.iter()) {
+                            if !remove_tags.contains(t) {
+                                remove_tags.push(t.clone());
+                            }
+                        }
+                        let (add_tags, expires_at) = match transition.duration_in_hours {
+                            Some(hrs) if hrs > 0 && !add.is_empty() => {
+                                let kept: Vec<String> =
+                                    add.into_iter().filter(|t| !remove.contains(t)).collect();
+                                let exp = if kept.is_empty() {
+                                    None
+                                } else {
+                                    Some(rsky_moderation_core::ozone_sm::add_hours_iso_ms(
+                                        &now_owned,
+                                        i64::from(hrs),
+                                    )?)
+                                };
+                                (kept, exp)
+                            }
+                            _ => (Vec::new(), None),
+                        };
+                        Some(ExpiringTagWrite {
+                            did: did_owned.clone(),
+                            record_path: path_owned.clone(),
+                            convo_id: convo_owned.clone(),
+                            remove_tags,
+                            add_tags,
+                            expires_at,
+                            created_by: actor_owned.clone(),
+                        })
+                    } else {
+                        None
+                    };
+                    let purge_age_assurance_events = transition.event_type
+                        == rsky_moderation_core::ozone_sm::OzoneEventType::AgeAssurancePurge;
                     Ok(EventSideEffects {
                         status,
                         labels,
@@ -1929,6 +1984,8 @@ mod pg_bridge {
                         blob_push,
                         reset_blob_push,
                         acknowledge_account_subjects: transition.acknowledge_account_subjects,
+                        purge_age_assurance_events,
+                        expiring_tags,
                     })
                 },
             )
@@ -2091,6 +2148,13 @@ mod pg_bridge {
                 comment,
                 is_reporter_muted: meta_bool(meta, "isReporterMuted").unwrap_or(false),
                 report_type: meta_str(meta, "reportType"),
+                appeal_submitted_by: meta_str(meta, "appealSubmittedBy")
+                    .filter(|s| rsky_moderation_core::Did::parse(s).is_ok()),
+                appeal_action_type: meta_str(meta, "appealActionType"),
+                appeal_action_id: meta
+                    .and_then(|m| m.get("appealActionId"))
+                    .and_then(Value::as_i64),
+                appeal_label: meta_str(meta, "appealLabel"),
             },
             "tools.ozone.moderation.defs#modEventMute" => ModEventDetail::Mute {
                 comment,

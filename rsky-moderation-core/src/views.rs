@@ -124,6 +124,14 @@ pub enum ModEventDetail {
         is_reporter_muted: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         report_type: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        appeal_submitted_by: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        appeal_action_type: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        appeal_action_id: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        appeal_label: Option<String>,
     },
     #[serde(
         rename = "tools.ozone.moderation.defs#modEventMute",
@@ -952,5 +960,45 @@ mod tests {
         for raw in [json!("automod"), json!({}), json!({ "name": 7 })] {
             assert!(ModTool::from_stored_value(&raw).is_err(), "{raw}");
         }
+    }
+
+    #[test]
+    fn report_event_detail_serializes_optional_appeal_fields_only_when_present() {
+        let bare = serde_json::to_value(ModEventDetail::Report {
+            comment: None,
+            is_reporter_muted: false,
+            report_type: Some("com.atproto.moderation.defs#reasonSpam".to_owned()),
+            appeal_submitted_by: None,
+            appeal_action_type: None,
+            appeal_action_id: None,
+            appeal_label: None,
+        })
+        .expect("serialize bare");
+        let obj = bare.as_object().expect("obj");
+        assert!(!obj.contains_key("appealSubmittedBy"));
+        assert!(!obj.contains_key("appealActionType"));
+        assert!(!obj.contains_key("appealActionId"));
+        assert!(!obj.contains_key("appealLabel"));
+
+        let full = serde_json::to_value(ModEventDetail::Report {
+            comment: Some("appeal".to_owned()),
+            is_reporter_muted: false,
+            report_type: Some("com.atproto.moderation.defs#reasonAppeal".to_owned()),
+            appeal_submitted_by: Some("did:plc:ewvi7nxzyoun6zhxrhs64oiz".to_owned()),
+            appeal_action_type: Some("tools.ozone.moderation.defs#modEventLabel".to_owned()),
+            appeal_action_id: Some(42),
+            appeal_label: Some("spam".to_owned()),
+        })
+        .expect("serialize full");
+        assert_eq!(
+            full["appealSubmittedBy"],
+            "did:plc:ewvi7nxzyoun6zhxrhs64oiz"
+        );
+        assert_eq!(
+            full["appealActionType"],
+            "tools.ozone.moderation.defs#modEventLabel"
+        );
+        assert_eq!(full["appealActionId"], 42);
+        assert_eq!(full["appealLabel"], "spam");
     }
 }

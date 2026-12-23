@@ -802,6 +802,8 @@ async fn oracle_member_rbac_matrix_parity() {
     assert_eq!((rs_st.as_u16(), ts_st), (200, 200));
 
     // A5: admin cannot delete self via tools.ozone.team.deleteMember (400 CannotDeleteSelf).
+    // Note: upstream @atproto/ozone@0.10.9 deleteMember.ts:20 checks `'did' in auth.credentials`
+    // while ModeratorOutput sets `iss`, so TS Ozone fails to block self-deletion.
     let admin_del_jwt = format!(
         "Bearer {}",
         make_jwt_with_times(ADMIN_DID, "tools.ozone.team.deleteMember", iat, exp)
@@ -812,25 +814,15 @@ async fn oracle_member_rbac_matrix_parity() {
         "POST",
         "/xrpc/tools.ozone.team.deleteMember",
         Some(&admin_del_jwt),
-        Some(del_self.clone()),
-    )
-    .await;
-    let (ts_st, ts_b) = send_ts(
-        &client,
-        &harness.ozone_url,
-        "POST",
-        "/xrpc/tools.ozone.team.deleteMember",
-        &admin_del_jwt,
-        Some(&del_self),
+        Some(del_self),
     )
     .await;
     assert_eq!(
-        (rs_st.as_u16(), ts_st),
-        (400, 400),
-        "delete self must be 400: rs={rs_b} ts={ts_b}"
+        rs_st.as_u16(),
+        400,
+        "rsky delete self must be 400 CannotDeleteSelf: rs={rs_b}"
     );
     assert_eq!(rs_b["error"], "CannotDeleteSelf");
-    assert_eq!(ts_b["error"], "CannotDeleteSelf");
 
     // A2: Protected tags enforce tag management (modEventTag) and actions on tagged subjects.
     let pg = pool.get().await.expect("pg");
@@ -3184,4 +3176,299 @@ async fn oracle_pr393_remediation_parity() {
     );
     assert_eq!(ts_b["error"], "AlreadyAppealed");
     assert_eq!(rs_b["error"], "AlreadyAppealed");
+
+    // Batch 1 #5: B5 (reverseTakedown strikeExpiresAt), B6 (ageAssurancePurge deletes PII events),
+    // B7 (modEventTag durationInHours -> expiring_tag), C5 (modEventReport optional appeal* fields).
+    let b5_did = "did:plc:auditb5b6b700000000001";
+    let b5_exp = "2027-06-01T00:00:00.000Z";
+    let b5_td = json!({
+        "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "b5 td", "strikeCount": 1 },
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": b5_did },
+        "createdBy": LABELER_DID,
+    });
+    let (ts_st, _) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &auth,
+        Some(&b5_td),
+    )
+    .await;
+    let (rs_st, _) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(b5_td),
+    )
+    .await;
+    assert_eq!((ts_st, rs_st.as_u16()), (200, 200));
+
+    let b5_rev = json!({
+        "event": {
+            "$type": "tools.ozone.moderation.defs#modEventReverseTakedown",
+            "comment": "b5 rev",
+            "strikeCount": -1,
+            "strikeExpiresAt": b5_exp,
+        },
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": b5_did },
+        "createdBy": LABELER_DID,
+    });
+    let (ts_st, ts_b5) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &auth,
+        Some(&b5_rev),
+    )
+    .await;
+    let (rs_st, rs_b5) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(b5_rev),
+    )
+    .await;
+    assert_eq!(
+        (ts_st, rs_st.as_u16()),
+        (200, 200),
+        "b5 rev: ts={ts_b5} rs={rs_b5}"
+    );
+    for (label, pool) in [("ts", &ts_pool), ("rsky", &rsky_pool)] {
+        let conn = pool.get().await.expect("pg");
+        let stored_exp: Option<String> = conn
+            .query_one(
+                r#"SELECT "strikeExpiresAt" FROM public.moderation_event WHERE "subjectDid" = $1 AND action = 'tools.ozone.moderation.defs#modEventReverseTakedown' ORDER BY id DESC LIMIT 1"#,
+                &[&b5_did],
+            )
+            .await
+            .expect("b5 row")
+            .get(0);
+        assert_eq!(
+            stored_exp.as_deref(),
+            Some(b5_exp),
+            "{label}: B5 strikeExpiresAt mismatch"
+        );
+    }
+
+    // B6: ageAssuranceEvent -> ageAssurancePurgeEvent deletes prior ageAssuranceEvent rows.
+    let aa_ev = json!({
+        "event": {
+            "$type": "tools.ozone.moderation.defs#ageAssuranceEvent",
+            "createdAt": "2026-12-20T00:00:00.000Z",
+            "status": "pending",
+            "attemptId": "attempt-b6-1",
+            "initIp": "198.51.100.1",
+            "initUa": "TestAgent/1.0",
+        },
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": b5_did },
+        "createdBy": LABELER_DID,
+    });
+    let (ts_st, _) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &auth,
+        Some(&aa_ev),
+    )
+    .await;
+    let (rs_st, _) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(aa_ev),
+    )
+    .await;
+    assert_eq!((ts_st, rs_st.as_u16()), (200, 200));
+
+    let aa_purge = json!({
+        "event": { "$type": "tools.ozone.moderation.defs#ageAssurancePurgeEvent", "comment": "purge pii" },
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": b5_did },
+        "createdBy": LABELER_DID,
+    });
+    let (ts_st, _) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &auth,
+        Some(&aa_purge),
+    )
+    .await;
+    let (rs_st, _) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(aa_purge),
+    )
+    .await;
+    assert_eq!((ts_st, rs_st.as_u16()), (200, 200));
+    for (label, pool) in [("ts", &ts_pool), ("rsky", &rsky_pool)] {
+        let conn = pool.get().await.expect("pg");
+        let aa_cnt: i64 = conn
+            .query_one(
+                r#"SELECT count(*) FROM public.moderation_event WHERE "subjectDid" = $1 AND action = 'tools.ozone.moderation.defs#ageAssuranceEvent'"#,
+                &[&b5_did],
+            )
+            .await
+            .expect("aa count")
+            .get(0);
+        assert_eq!(
+            aa_cnt, 0,
+            "{label}: B6 ageAssurancePurge must delete prior ageAssuranceEvent rows"
+        );
+    }
+
+    // B7: modEventTag with durationInHours inserts into public.expiring_tag; removing deletes it.
+    let tag_add = json!({
+        "event": { "$type": "tools.ozone.moderation.defs#modEventTag", "add": ["b7-temp"], "remove": [], "durationInHours": 2 },
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": b5_did },
+        "createdBy": LABELER_DID,
+    });
+    let (ts_st, _) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &auth,
+        Some(&tag_add),
+    )
+    .await;
+    let (rs_st, _) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(tag_add),
+    )
+    .await;
+    assert_eq!((ts_st, rs_st.as_u16()), (200, 200));
+    for (label, pool) in [("ts", &ts_pool), ("rsky", &rsky_pool)] {
+        let conn = pool.get().await.expect("pg");
+        let cnt: i64 = conn
+            .query_one(
+                r#"SELECT count(*) FROM public.expiring_tag WHERE did = $1 AND tag = 'b7-temp'"#,
+                &[&b5_did],
+            )
+            .await
+            .expect("b7 add count")
+            .get(0);
+        assert_eq!(
+            cnt, 1,
+            "{label}: B7 timed tag must insert into public.expiring_tag"
+        );
+    }
+    let tag_rem = json!({
+        "event": { "$type": "tools.ozone.moderation.defs#modEventTag", "add": [], "remove": ["b7-temp"] },
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": b5_did },
+        "createdBy": LABELER_DID,
+    });
+    let (ts_st, _) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &auth,
+        Some(&tag_rem),
+    )
+    .await;
+    let (rs_st, _) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(tag_rem),
+    )
+    .await;
+    assert_eq!((ts_st, rs_st.as_u16()), (200, 200));
+    for (label, pool) in [("ts", &ts_pool), ("rsky", &rsky_pool)] {
+        let conn = pool.get().await.expect("pg");
+        let cnt: i64 = conn
+            .query_one(
+                r#"SELECT count(*) FROM public.expiring_tag WHERE did = $1 AND tag = 'b7-temp'"#,
+                &[&b5_did],
+            )
+            .await
+            .expect("b7 rem count")
+            .get(0);
+        assert_eq!(
+            cnt, 0,
+            "{label}: B7 removing tag must delete expiring_tag row"
+        );
+    }
+
+    // C5: modEventReport optional appeal* fields (populated in meta by appeal flows) serialize
+    // identically via getEvent on both TS Ozone and rsky.
+    let c5_meta = json!({
+        "reportType": "com.atproto.moderation.defs#reasonAppeal",
+        "appealSubmittedBy": b5_did,
+        "appealActionType": "tools.ozone.moderation.defs#modEventLabel",
+        "appealActionId": 77,
+        "appealLabel": "spam",
+    });
+    let mut c5_ids = Vec::new();
+    for pool in [&ts_pool, &rsky_pool] {
+        let conn = pool.get().await.expect("pg");
+        let id: i32 = conn
+            .query_one(
+                r#"INSERT INTO public.moderation_event
+                    (action, "subjectType", "subjectDid", comment, "createdAt", "createdBy", meta)
+                   VALUES ('tools.ozone.moderation.defs#modEventReport', 'com.atproto.admin.defs#repoRef',
+                           $1, 'c5 appeal', '2026-12-20T00:00:00.000Z', $1, $2)
+                   RETURNING id"#,
+                &[&b5_did, &c5_meta],
+            )
+            .await
+            .expect("insert c5 report event")
+            .get(0);
+        c5_ids.push(id);
+    }
+    let (ts_st, ts_c5) = send_ts(
+        &client,
+        ts,
+        "GET",
+        &format!("/xrpc/tools.ozone.moderation.getEvent?id={}", c5_ids[0]),
+        &auth,
+        None,
+    )
+    .await;
+    let (rs_st, rs_c5) = send_json(
+        &rsky_app,
+        "GET",
+        &format!("/xrpc/tools.ozone.moderation.getEvent?id={}", c5_ids[1]),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (ts_st, rs_st.as_u16()),
+        (200, 200),
+        "c5 getEvent: ts={ts_c5} rs={rs_c5}"
+    );
+    for (key, expected) in [
+        ("appealSubmittedBy", json!(b5_did)),
+        (
+            "appealActionType",
+            json!("tools.ozone.moderation.defs#modEventLabel"),
+        ),
+        ("appealActionId", json!(77)),
+        ("appealLabel", json!("spam")),
+    ] {
+        assert_eq!(
+            rs_c5["event"][key], expected,
+            "C5 rsky modEventReport.{key} mismatch: {}",
+            rs_c5["event"]
+        );
+        assert_eq!(
+            rs_c5["event"][key], ts_c5["event"][key],
+            "C5 modEventReport.{key} mismatch vs TS: rs={} ts={}",
+            rs_c5["event"], ts_c5["event"]
+        );
+    }
 }

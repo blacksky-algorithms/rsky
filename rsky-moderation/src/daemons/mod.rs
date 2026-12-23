@@ -2604,6 +2604,90 @@ VALUES ('appview_takedown', $1, $3, 'BSKY-TAKEDOWN-3'),
 
         #[tokio::test]
         #[ignore = "requires-postgres"]
+        async fn pg_timed_tag_inserts_expiring_tag_and_reverser_removes_on_expiry() -> TestResult {
+            let _guard = REVERSER_TEST_LOCK.lock().await;
+            let pool = pool()?;
+            let clock = Arc::new(FakeClock::new(t0()?));
+            let h = host(&pool, clock.clone()).await?;
+            let did = uniq("exptag");
+            let subject = ModSubject::Account(Did::parse(did.clone())?);
+            let raw_subject = json!({ "$type": "com.atproto.admin.defs#repoRef", "did": did });
+
+            h.emit_event(
+                &VerifiedCaller::LegacyBasicAdmin,
+                EmitEventCmd::new(
+                    json!({
+                        "$type": "tools.ozone.moderation.defs#modEventTag",
+                        "add": ["temp-watch", "keep-me"],
+                        "remove": [],
+                        "durationInHours": 1,
+                    }),
+                    subject.clone(),
+                    raw_subject.clone(),
+                    Did::parse("did:plc:mod")?,
+                    vec![],
+                    None,
+                    None,
+                )?,
+            )
+            .await?;
+
+            // Re-adding keep-me without durationInHours removes its expiring_tag row.
+            h.emit_event(
+                &VerifiedCaller::LegacyBasicAdmin,
+                EmitEventCmd::new(
+                    json!({
+                        "$type": "tools.ozone.moderation.defs#modEventTag",
+                        "add": ["keep-me"],
+                        "remove": [],
+                    }),
+                    subject,
+                    raw_subject,
+                    Did::parse("did:plc:mod")?,
+                    vec![],
+                    None,
+                    None,
+                )?,
+            )
+            .await?;
+
+            let client = pool.get().await?;
+            let exp_tags: Vec<String> = client
+                .query(
+                    r#"SELECT tag FROM public.expiring_tag WHERE did = $1 ORDER BY tag"#,
+                    &[&did],
+                )
+                .await?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            assert_eq!(exp_tags, vec!["temp-watch".to_owned()]);
+
+            clock.advance(chrono::Duration::hours(2));
+            let runner = DaemonRunner::new(DaemonConfig::default(), h)?;
+            runner.run_event_reverser_once().await?;
+
+            let status_tags: Value = client
+                .query_one(
+                    r#"SELECT tags FROM public.moderation_subject_status WHERE did = $1 AND "recordPath" = ''"#,
+                    &[&did],
+                )
+                .await?
+                .get(0);
+            assert_eq!(status_tags, json!(["keep-me"]));
+            let remaining: i64 = client
+                .query_one(
+                    r#"SELECT count(*) FROM public.expiring_tag WHERE did = $1"#,
+                    &[&did],
+                )
+                .await?
+                .get(0);
+            assert_eq!(remaining, 0);
+            Ok(())
+        }
+
+        #[tokio::test]
+        #[ignore = "requires-postgres"]
         async fn pg_event_reverser_skips_escalated_permanent_space_ban() -> TestResult {
             let _guard = REVERSER_TEST_LOCK.lock().await;
             use crate::store::space_pg::{commit_space_transition_opt, run_space_migrations};

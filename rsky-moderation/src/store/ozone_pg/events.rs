@@ -657,6 +657,17 @@ pub struct BlobPushReset {
     pub blob_cids: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiringTagWrite {
+    pub did: String,
+    pub record_path: String,
+    pub convo_id: String,
+    pub remove_tags: Vec<String>,
+    pub add_tags: Vec<String>,
+    pub expires_at: Option<String>,
+    pub created_by: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EventSideEffects {
     pub status: Option<SubjectStatusUpsert>,
@@ -667,6 +678,8 @@ pub struct EventSideEffects {
     pub blob_push: Vec<BlobPushWrite>,
     pub reset_blob_push: Option<BlobPushReset>,
     pub acknowledge_account_subjects: bool,
+    pub purge_age_assurance_events: bool,
+    pub expiring_tags: Option<ExpiringTagWrite>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1633,6 +1646,43 @@ impl OzonePgStore {
         if event.strike_count.is_some() {
             update_subject_strike_count_in_tx(&tx, &event_row.subject_did, &event_row.created_at)
                 .await?;
+        }
+        if let Some(ref et) = effects.expiring_tags {
+            if !et.remove_tags.is_empty() {
+                tx.execute(
+                    r#"DELETE FROM public.expiring_tag
+WHERE did = $1 AND "recordPath" = $2 AND "convoId" = $3 AND tag = ANY($4)"#,
+                    &[&et.did, &et.record_path, &et.convo_id, &et.remove_tags],
+                )
+                .await?;
+            }
+            if let Some(ref expires_at) = et.expires_at {
+                for tag in &et.add_tags {
+                    tx.execute(
+                        r#"INSERT INTO public.expiring_tag
+    ("eventId", did, "recordPath", "convoId", tag, "expiresAt", "createdBy")
+VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
+                        &[
+                            &event_row.id,
+                            &et.did,
+                            &et.record_path,
+                            &et.convo_id,
+                            tag,
+                            expires_at,
+                            &et.created_by,
+                        ],
+                    )
+                    .await?;
+                }
+            }
+        }
+        if effects.purge_age_assurance_events {
+            tx.execute(
+                r#"DELETE FROM public.moderation_event
+WHERE "subjectDid" = $1 AND action = 'tools.ozone.moderation.defs#ageAssuranceEvent'"#,
+                &[&event_row.subject_did],
+            )
+            .await?;
         }
         if effects.acknowledge_account_subjects {
             resolve_subjects_for_account_in_tx(&tx, &event_row).await?;
@@ -2807,6 +2857,7 @@ mod pg_tests {
                         blob_push: Vec::new(),
                         reset_blob_push: None,
                         acknowledge_account_subjects: false,
+                        ..EventSideEffects::default()
                     })
                 })
                 .await
