@@ -79,6 +79,14 @@ impl SpaceStreamManager {
         }))
     }
 
+    /// A pool whose connections have no temporary tables, since each stream keeps one for as long as it runs.
+    pub(crate) fn pool(&self) -> Result<Pool, WintermuteError> {
+        crate::config::create_plain_pg_pool(
+            &self.database_url,
+            crate::config::pg_pool_config(self.sources.len() + 1),
+        )
+    }
+
     /// Follows every stream until shutdown, on its own runtime and database pool.
     pub fn run(self) -> Result<(), WintermuteError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -86,11 +94,7 @@ impl SpaceStreamManager {
             .build()
             .map_err(|e| WintermuteError::Other(format!("failed to create runtime: {e}")))?;
         runtime.block_on(async {
-            let size = self.sources.len() + 1;
-            let pool = crate::config::create_pg_pool(
-                &self.database_url,
-                crate::config::pg_pool_config(size),
-            )?;
+            let pool = self.pool()?;
             metrics::register_pool("spaces", &pool);
             let limits = Limits::default();
             let follow = |source| follow(source, &self.identity, &pool, &limits);

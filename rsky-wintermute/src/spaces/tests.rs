@@ -314,7 +314,7 @@ impl World {
 
 async fn world_at(name: &'static str, url: &str) -> World {
     drop(tracing_subscriber::fmt().with_env_filter("info").try_init());
-    let pool = crate::config::create_pg_pool(url, crate::config::pg_pool_config(4)).unwrap();
+    let pool = crate::config::create_plain_pg_pool(url, crate::config::pg_pool_config(4)).unwrap();
     let owner = format!("did:plc:{name}0owner");
     let world = World {
         pool,
@@ -2925,6 +2925,43 @@ async fn a_record_that_cannot_be_stored_is_removed_and_a_failure_stops_the_strea
         .batch_execute("DROP SCHEMA spaces_refused CASCADE")
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_claimed_stream_keeps_no_temporary_tables() {
+    let w = world("plain").await;
+    let (urls, dids) = (
+        vec!["http://127.0.0.1:9".to_owned()],
+        vec![w.source.clone()],
+    );
+    let url = database_url();
+    let manager = SpaceStreamManager::new(&urls, &dids, Some(SUBSCRIBER), Some(KEY), false, &url);
+    let pool = manager.unwrap().unwrap().pool().unwrap();
+    let held = Stream::claim(&pool, &w.source, &Limits::default()).await;
+    let held = held.unwrap().expect("no other test claims this stream");
+
+    // A temporary schema is named after the backend number that leads a lock's virtual transaction.
+    let kept = "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_locks l ON n.nspname = 'pg_temp_' || split_part(l.virtualtransaction, '/', 1) \
+         WHERE l.locktype = 'advisory' AND l.granted AND l.classid = 4 \
+           AND l.objid = hashtext($1)::oid";
+    let holder = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted \
+         AND classid = 4 AND objid = hashtext($1)::oid";
+    let name = format!("spaces:{}", w.source);
+    let client = w.pool.get().await.unwrap();
+    let count = |sql: &'static str| {
+        let (client, name) = (&client, &name);
+        async move {
+            client
+                .query_one(sql, &[name])
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        }
+    };
+    assert_eq!(count(holder).await, 1);
+    assert_eq!(count(kept).await, 0);
+    drop(held);
 }
 
 #[test]
