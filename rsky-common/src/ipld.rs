@@ -40,6 +40,36 @@ pub fn sha256_to_cid(hash: Vec<u8>) -> Cid {
     cid
 }
 
+fn verify_cid_sha256_with_codec(
+    cid_str: &str,
+    bytes: &[u8],
+    expected_codec: Option<u64>,
+) -> Result<()> {
+    let cid = parse_cid(cid_str)?;
+    if let Some(codec) = expected_codec {
+        if cid.codec() != codec {
+            bail!("unsupported CID codec");
+        }
+    }
+    let hash = cid.hash();
+    if hash.code() != SHA2_256 || hash.digest().len() != 32 {
+        bail!("unsupported CID multihash");
+    }
+    let actual = Sha256::digest(bytes);
+    if actual.as_slice() != hash.digest() {
+        bail!("CID digest mismatch");
+    }
+    Ok(())
+}
+
+pub fn verify_cid_sha256(cid_str: &str, bytes: &[u8]) -> Result<()> {
+    verify_cid_sha256_with_codec(cid_str, bytes, None)
+}
+
+pub fn verify_raw_cid_sha256(cid_str: &str, bytes: &[u8]) -> Result<()> {
+    verify_cid_sha256_with_codec(cid_str, bytes, Some(RAWCODEC))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,5 +101,27 @@ mod tests {
     fn cid_for_cbor_uses_dag_cbor_codec() {
         let cid = cid_for_cbor(&serde_json::json!({"a": 1})).unwrap();
         assert_eq!(cid.codec(), 0x71);
+    }
+
+    #[test]
+    fn verify_cid_sha256_checks_digest_and_multihash() {
+        let raw_cid = sha256_to_cid(Sha256::digest(b"hello").to_vec()).to_string();
+        assert!(verify_cid_sha256(&raw_cid, b"hello").is_ok());
+        assert!(verify_cid_sha256(&raw_cid, b"tampered").is_err());
+
+        let cbor_bytes = crate::struct_to_cbor(&serde_json::json!({"a": 1})).unwrap();
+        let cbor_cid = cid_for_cbor(&serde_json::json!({"a": 1}))
+            .unwrap()
+            .to_string();
+        assert!(verify_cid_sha256(&cbor_cid, &cbor_bytes).is_ok());
+        assert!(verify_cid_sha256(&cbor_cid, b"other").is_err());
+
+        assert!(verify_cid_sha256("not-a-cid", b"hello").is_err());
+
+        let non_sha256 = Cid::new_v1(RAWCODEC, Multihash::<64>::wrap(0x13, &[0u8; 32]).unwrap());
+        assert!(verify_cid_sha256(&non_sha256.to_string(), b"").is_err());
+
+        assert!(verify_raw_cid_sha256(&raw_cid, b"hello").is_ok());
+        assert!(verify_raw_cid_sha256(&cbor_cid, &cbor_bytes).is_err());
     }
 }
