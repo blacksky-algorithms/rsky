@@ -186,6 +186,18 @@ fn fetch_err(e: FetchError) -> ModError {
     ModError::Internal(format!("service request failed: {e}"))
 }
 
+pub(crate) fn bare_did(did: &str) -> &str {
+    did.split_once('#').map_or(did, |(base, _)| base)
+}
+
+pub(crate) fn labeler_service_jwt_issuer(did: &str) -> String {
+    if did.contains('#') {
+        did.to_owned()
+    } else {
+        format!("{did}#atproto_labeler")
+    }
+}
+
 pub(crate) fn sign_service_jwt(
     signing_key_hex: &str,
     issuer_did: &str,
@@ -196,7 +208,7 @@ pub(crate) fn sign_service_jwt(
     let key = rsky_common::sign::secret_key_from_hex(signing_key_hex)
         .map_err(|_| ModError::Internal("invalid labeler signing key".to_owned()))?;
     let payload = ServiceJwtPayload {
-        iss: issuer_did.to_owned(),
+        iss: labeler_service_jwt_issuer(issuer_did),
         aud: audience_did.to_owned(),
         exp: now_unix_secs + SERVICE_JWT_TTL_SECS,
         iat: Some(now_unix_secs),
@@ -341,7 +353,12 @@ impl EmailSender for PdsEmailSender {
         subject: &str,
         content: &str,
     ) -> Result<(), ModError> {
-        let body = send_email_body(recipient_did, subject, content, &self.caller.issuer_did);
+        let body = send_email_body(
+            recipient_did,
+            subject,
+            content,
+            bare_did(&self.caller.issuer_did),
+        );
         let (status, resp) = self.caller.post(LXM_SEND_EMAIL, &body).await?;
         if !(200..300).contains(&status) {
             return Err(ModError::Unavailable(format!(
@@ -1434,6 +1451,167 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[cfg(feature = "http")]
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit-test mock upstream HTTP server"
+    )]
+    async fn outbound_labeler_service_jwts_use_labeler_fragment_and_bare_sender_did(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use axum::extract::State;
+        use axum::http::HeaderMap;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use base64::Engine;
+        use std::sync::Mutex;
+
+        type Captured = Arc<Mutex<Vec<(String, Option<String>, Option<Value>)>>>;
+        let captured: Captured = Arc::new(Mutex::new(Vec::new()));
+
+        async fn capture_post(
+            State((path, log)): State<(&'static str, Captured)>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            if let Ok(mut g) = log.lock() {
+                g.push((path.to_owned(), auth, Some(body)));
+            }
+            Json(json!({ "sent": true }))
+        }
+
+        async fn capture_get(
+            State((path, log)): State<(&'static str, Captured)>,
+            headers: HeaderMap,
+        ) -> Json<Value> {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            if let Ok(mut g) = log.lock() {
+                g.push((path.to_owned(), auth, None));
+            }
+            Json(json!({ "profiles": [] }))
+        }
+
+        let app = Router::new()
+            .route(
+                "/xrpc/com.atproto.admin.updateSubjectStatus",
+                post(capture_post).with_state(("updateSubjectStatus", Arc::clone(&captured))),
+            )
+            .route(
+                "/xrpc/com.atproto.admin.sendEmail",
+                post(capture_post).with_state(("sendEmail", Arc::clone(&captured))),
+            )
+            .route(
+                "/xrpc/app.bsky.actor.getProfiles",
+                get(capture_get).with_state(("getProfiles", Arc::clone(&captured))),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let labeler_did = "did:plc:labelerjwt00000000000001";
+        let sk_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+        let clock = Arc::new(crate::clock::FakeClock::new(
+            chrono::DateTime::from_timestamp(1_800_000_000, 0).ok_or("ts")?,
+        ));
+        let client = SafeClient::new(
+            rsky_identity::safe_fetch::NetworkPolicy::PERMISSIVE,
+            std::time::Duration::from_secs(5),
+        )?;
+
+        let pds_push = SafePdsPushClient::new(
+            client.clone(),
+            XrpcServiceTarget {
+                url: base_url.clone(),
+                did: "did:web:pds.test".to_owned(),
+            },
+            labeler_did.to_owned(),
+            sk_hex.to_owned(),
+            clock.clone(),
+        );
+        pds_push
+            .update_subject_status("did:plc:subject000000000000001", Some("BSKY-TAKEDOWN-1"))
+            .await?;
+
+        let mailer = PdsEmailSender::new(
+            client.clone(),
+            XrpcServiceTarget {
+                url: base_url.clone(),
+                did: "did:web:pds.test".to_owned(),
+            },
+            labeler_did.to_owned(),
+            sk_hex.to_owned(),
+            clock.clone(),
+        );
+        mailer
+            .send_email("did:plc:subject000000000000001", "Notice", "Body")
+            .await?;
+
+        let proxy = crate::host::AppViewProxy::new(client);
+        let tenant = crate::config::TenantConfig {
+            labeler_did: rsky_moderation_core::Did::parse(labeler_did)?,
+            public_url: "http://127.0.0.1:3000".to_owned(),
+            appview_url: Some(base_url),
+            appview_did: Some("did:web:appview.test".to_owned()),
+            appview_push_events: false,
+            pds_url: None,
+            pds_did: None,
+            signing_key_hex: Some(sk_hex.to_owned()),
+            service_tokens: crate::config::ServiceTokens::default(),
+            peer_mod_policy: crate::config::PeerModPolicy::default(),
+            daemons: crate::config::DaemonConfig::default(),
+        };
+        let _ = proxy
+            .get(
+                &tenant,
+                clock.as_ref(),
+                "app.bsky.actor.getProfiles",
+                Some("actors=did:plc:subject000000000000001"),
+            )
+            .await?;
+
+        server.abort();
+
+        let entries = captured.lock().map_err(|_| "poisoned")?.clone();
+        assert_eq!(entries.len(), 3);
+        let expected_iss = format!("{labeler_did}#atproto_labeler");
+        for (path, auth_hdr, body) in &entries {
+            let token = auth_hdr
+                .as_deref()
+                .and_then(|h| h.strip_prefix("Bearer "))
+                .ok_or_else(|| format!("missing Bearer auth on {path}"))?;
+            let payload_b64 = token.split('.').nth(1).ok_or("jwt payload part")?;
+            let payload_bytes =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload_b64)?;
+            let payload: Value = serde_json::from_slice(&payload_bytes)?;
+            assert_eq!(
+                payload.get("iss").and_then(Value::as_str),
+                Some(expected_iss.as_str()),
+                "JWT iss on {path} must carry #atproto_labeler"
+            );
+            if path == "sendEmail" {
+                let sender_did = body
+                    .as_ref()
+                    .and_then(|b| b.get("senderDid"))
+                    .and_then(Value::as_str);
+                assert_eq!(
+                    sender_did,
+                    Some(labeler_did),
+                    "sendEmail JSON senderDid must remain bare DID"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "postgres")]

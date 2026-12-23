@@ -9,9 +9,10 @@
 pub mod pds_harness;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rsky_oauth::service_jwt::{verify_service_jwt, ServiceJwtError, SigningKeyResolver};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -30,23 +31,121 @@ pub fn oracle_image() -> String {
         .unwrap_or_else(|| PINNED_OZONE_IMAGE.to_owned())
 }
 pub const TEST_SK_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+pub const TEST_ATPROTO_SK_HEX: &str =
+    "2222222222222222222222222222222222222222222222222222222222222222";
+const ORACLE_LABELER_DID: &str = "did:plc:synthlabeler000000000001";
 
 pub fn upstream_bind_addr() -> String {
     std::env::var("RSKY_MOD_ORACLE_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:0".to_owned())
 }
 
-pub fn test_public_key_multibase() -> String {
-    let sk = rsky_common::sign::secret_key_from_hex(TEST_SK_HEX).expect("test sk");
+fn did_key_for_hex(hex: &str) -> String {
+    let sk = rsky_common::sign::secret_key_from_hex(hex).expect("test sk");
     let pk = rsky_common::sign::public_key_from_secret(&sk);
-    let did_key = rsky_crypto::did::format_did_key(
+    rsky_crypto::did::format_did_key(
         rsky_crypto::constants::SECP256K1_JWT_ALG.to_owned(),
         pk.serialize_uncompressed().to_vec(),
     )
-    .expect("test did:key");
-    did_key
+    .expect("test did:key")
+}
+
+pub fn test_public_key_multibase() -> String {
+    did_key_for_hex(TEST_SK_HEX)
         .strip_prefix("did:key:")
         .expect("did:key prefix")
         .to_owned()
+}
+
+fn labeler_atproto_key_multibase() -> String {
+    did_key_for_hex(TEST_ATPROTO_SK_HEX)
+        .strip_prefix("did:key:")
+        .expect("did:key prefix")
+        .to_owned()
+}
+
+struct FakePdsKeyResolver;
+
+#[async_trait::async_trait]
+impl SigningKeyResolver for FakePdsKeyResolver {
+    async fn resolve_signing_key(
+        &self,
+        iss: &str,
+        _force_refresh: bool,
+    ) -> Result<String, ServiceJwtError> {
+        let (did, fragment) = match iss.split_once('#') {
+            Some((d, f)) => (d, Some(f)),
+            None => (iss, None),
+        };
+        let is_labeler = did == ORACLE_LABELER_DID;
+        match fragment {
+            None | Some("atproto") => {
+                if is_labeler {
+                    Ok(did_key_for_hex(TEST_ATPROTO_SK_HEX))
+                } else {
+                    Ok(did_key_for_hex(TEST_SK_HEX))
+                }
+            }
+            Some("atproto_labeler") => Ok(did_key_for_hex(TEST_SK_HEX)),
+            Some(_) => Err(ServiceJwtError::BadJwtIss),
+        }
+    }
+}
+
+async fn verify_pds_service_jwt(
+    headers: &HeaderMap,
+    expected_lxm: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let Some(token) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+    else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "AuthMissing", "message": "missing Bearer service JWT" })),
+        ));
+    };
+    let payload_b64 = token.split('.').nth(1).ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "BadJwt", "message": "malformed jwt" })),
+        )
+    })?;
+    let payload_bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        payload_b64,
+    )
+    .map_err(|_| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "BadJwt", "message": "invalid jwt payload" })),
+        )
+    })?;
+    let payload: Value = serde_json::from_slice(&payload_bytes).map_err(|_| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "BadJwt", "message": "invalid jwt json" })),
+        )
+    })?;
+    let aud = payload
+        .get("aud")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let now_secs = payload
+        .get("iat")
+        .and_then(Value::as_i64)
+        .or_else(|| payload.get("exp").and_then(Value::as_i64).map(|e| e - 60))
+        .unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let resolver = FakePdsKeyResolver;
+    verify_service_jwt(token, Some(aud), Some(expected_lxm), now_secs, &resolver)
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "InvalidToken", "message": format!("service jwt rejected: {e}") })),
+            )
+        })
 }
 
 #[derive(Clone, Default)]
@@ -139,6 +238,29 @@ async fn fake_plc_doc(
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let verification_methods = if did == ORACLE_LABELER_DID {
+        json!([
+            {
+                "id": format!("{did}#atproto"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": labeler_atproto_key_multibase()
+            },
+            {
+                "id": format!("{did}#atproto_label"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": test_public_key_multibase()
+            }
+        ])
+    } else {
+        json!([{
+            "id": format!("{did}#atproto"),
+            "type": "Multikey",
+            "controller": did,
+            "publicKeyMultibase": test_public_key_multibase()
+        }])
+    };
     Json(json!({
         "@context": [
             "https://www.w3.org/ns/did/v1",
@@ -147,12 +269,7 @@ async fn fake_plc_doc(
         ],
         "id": did,
         "alsoKnownAs": [format!("at://{}.test", did.replace(':', "-"))],
-        "verificationMethod": [{
-            "id": format!("{did}#atproto"),
-            "type": "Multikey",
-            "controller": did,
-            "publicKeyMultibase": test_public_key_multibase()
-        }],
+        "verificationMethod": verification_methods,
         "service": [
             {
                 "id": "#atproto_pds",
@@ -187,8 +304,14 @@ async fn fake_pds_account_info(Query(params): Query<HashMap<String, String>>) ->
 
 async fn fake_pds_update_subject_status(
     State(state): State<FakeUpstreamState>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    if let Err(err) =
+        verify_pds_service_jwt(&headers, "com.atproto.admin.updateSubjectStatus").await
+    {
+        return err;
+    }
     let remaining = state.pds_fail_next_updates.load(Ordering::SeqCst);
     if remaining > 0 {
         state.pds_fail_next_updates.fetch_sub(1, Ordering::SeqCst);
@@ -203,8 +326,21 @@ async fn fake_pds_update_subject_status(
     (StatusCode::OK, Json(body))
 }
 
-async fn fake_pds_send_email() -> Json<Value> {
-    Json(json!({ "sent": true }))
+async fn fake_pds_send_email(
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    if let Err(err) = verify_pds_service_jwt(&headers, "com.atproto.admin.sendEmail").await {
+        return err;
+    }
+    let sender_did = body.get("senderDid").and_then(Value::as_str).unwrap_or("");
+    if sender_did.is_empty() || sender_did.contains('#') {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "InvalidRequest", "message": "senderDid must be a bare DID" })),
+        );
+    }
+    (StatusCode::OK, Json(json!({ "sent": true })))
 }
 
 async fn fake_pds_get_record(
