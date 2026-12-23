@@ -46,9 +46,14 @@ pub async fn space_get_record(
         is_space_user_or_admin(&auth, &repo),
     )
     .await?;
+    // A space repo holding no commit yet holds no record, which is
+    // `RecordNotFound` below, not `RepoNotFound` here. The reference gates
+    // nothing up front: `getRecord.ts` asserts the read and the account, then
+    // answers `RecordNotFound` when the row is missing. A deleted repo is
+    // still refused. The sibling of the `getBlob` change in this commit.
     reader
         .space
-        .live_repo_state(&space_id.uri())
+        .readable_repo_state(&space_id.uri())
         .await
         .map_err(space_error)?;
     let record = reader

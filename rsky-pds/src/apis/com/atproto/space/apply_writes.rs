@@ -3,8 +3,8 @@ use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::publish::reject_managed_collections;
 use crate::apis::com::atproto::space::{
-    apply_space_writes, commit_meta, parse_space_uri, prepare_space_record,
-    require_repo_matches_subject, valid_key_part,
+    apply_space_writes, parse_space_uri, prepare_space_record, require_repo_matches_subject,
+    valid_key_part,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
@@ -142,7 +142,6 @@ pub async fn space_apply_writes(
     }
     if prepared.is_empty() {
         return Ok(Json(ApplyWritesOutput {
-            commit: None,
             results: Some(Vec::new()),
         }));
     }
@@ -173,8 +172,13 @@ pub async fn space_apply_writes(
             }
         })
         .collect();
+    // `results` is the one output property this method's lexicon declares
+    // (`lexicons/com/atproto/space/applyWrites.json`), here and in the
+    // reference, which computes the commit to notify with but answers
+    // without it. Sending `commit` as well turned every write away from a
+    // client that decodes its lexicon strictly, so it is not sent and the
+    // output type no longer carries the field.
     Ok(Json(ApplyWritesOutput {
-        commit: Some(commit_meta(&commit)),
         results: Some(results),
     }))
 }

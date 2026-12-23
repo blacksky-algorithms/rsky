@@ -41,9 +41,14 @@ pub async fn space_list_records(
         is_space_user_or_admin(&auth, &repo),
     )
     .await?;
+    // A space repo holding no commit yet lists empty, as the reference does:
+    // its `listRecords` reads `space_record` directly, with no repo-state
+    // gate. Refusing here made every freshly created space answer
+    // `RepoNotFound` to the first read of it, which is what a client does
+    // before it writes anything. A deleted repo is still refused.
     reader
         .space
-        .live_repo_state(&space_id.uri())
+        .readable_repo_state(&space_id.uri())
         .await
         .map_err(space_error)?;
     let page = reader

@@ -39,10 +39,20 @@ pub async fn space_list_blobs(
         is_space_user_or_admin(&auth, &repo),
     )
     .await?;
-    // Proves the repo exists in this space before any listing is returned.
+    // A space repo holding no commit yet lists empty, as the reference does:
+    // its `listBlobs` asserts the caller's read and the account's
+    // availability, then reads the blob rows, with no repo-state gate
+    // (`packages/pds/src/api/com/atproto/space/listBlobs.ts`). A deleted repo
+    // is still refused.
+    //
+    // `3775f0dd` made this change for `listRecords` and left `listBlobs`
+    // alone, reasoning that a missing blob is already an error. That holds for
+    // `getBlob`, which names one blob; this is a list, and an empty one is the
+    // answer. Comail's certification run inventories a new space's blobs
+    // before writing to it and stopped here.
     reader
         .space
-        .live_repo_state(&space_id.uri())
+        .readable_repo_state(&space_id.uri())
         .await
         .map_err(space_error)?;
     let page = reader

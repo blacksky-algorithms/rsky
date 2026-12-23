@@ -472,6 +472,31 @@ impl SpaceStore {
             .await
     }
 
+    /// Repo state for a read that may legitimately precede the repo's first
+    /// commit: a repo that is not there yet answers `None` rather than
+    /// erroring, while a deleted space still errors.
+    ///
+    /// The reference does not gate these reads at all. Its `listRecords`
+    /// asserts the caller's read and the account's availability and then reads
+    /// `space_record` (`packages/pds/src/api/com/atproto/space/listRecords.ts`,
+    /// and its reader at `actor-store/space/reader.ts:146`), so a space whose
+    /// repo holds no commit lists empty — and so does a deleted one, since the
+    /// path never reaches `getActiveSpacePolicy`, which is where the reference
+    /// checks `deletedAt`. Refusing a deleted space here is ours and stricter,
+    /// kept deliberately and pinned by
+    /// `a_space_deleted_before_its_first_write_is_still_refused`.
+    ///
+    /// The refusal is called `RepoNotFound` on every one of the seven reads,
+    /// not just the three that cannot answer without a repo, so that the two
+    /// read gates cannot give one space two different names.
+    /// [`readable_repo_state_in`] is where that name is chosen, and says why.
+    pub async fn readable_repo_state(&self, space_uri: &str) -> Result<Option<SpaceRepoState>> {
+        let space_uri = space_uri.to_string();
+        self.db
+            .run(move |conn| readable_repo_state_in(conn, &space_uri))
+            .await
+    }
+
     pub async fn get_record(
         &self,
         space_uri: &str,
@@ -741,8 +766,31 @@ impl SpaceStore {
     /// definition and delete the authority's own repo in it -- its records,
     /// blob references and operation log -- in one transaction (0016 beta,
     /// §Space deletion). The repo's row stays, empty and flagged deleted, as
-    /// the record of the deletion the beta has the authority keep, so reads
-    /// answer `SpaceDeleted`. Blobs that nothing else references are released.
+    /// the record of the deletion the beta has the authority keep. Blobs that
+    /// nothing else references are released.
+    ///
+    /// `SpaceDeleted` is this store's own name for the condition, and only
+    /// `authorizeSpaceSync`'s lexicon declares it on the wire. Each caller
+    /// therefore renames it to something its own lexicon allows:
+    ///
+    /// - the seven read methods get `RepoNotFound`, raised directly by the
+    ///   read gate in [`readable_repo_state_in`];
+    /// - the *authority's* write gets `SpaceNotFound`: `open_to_write`
+    ///   resolves the definition first and maps with `deleted_as_not_found`,
+    ///   so it never reaches `require_not_deleted`'s `SpaceDeleted`.
+    ///
+    /// A *member's* write is a third case and is not refused at all.
+    /// `open_to_write` resolves the definition only when the writer is the
+    /// space's own authority, and `require_not_deleted` then reads
+    /// `space_def` from the member's own store, which has no row for a space
+    /// it does not anchor. So the write succeeds. The beta has a deleted
+    /// space's records stay readable to the member's own account (0016 beta,
+    /// §Space deletion); whether new ones may still be written is not settled
+    /// here, and this is `main`'s behaviour, not this branch's.
+    ///
+    /// The exception is a caller holding a space credential: `space_auth.rs`
+    /// refuses in the request guard, before any handler runs, and does answer
+    /// `SpaceDeleted`.
     ///
     /// Together, because `deleteSpace` answers a retry from the tombstone
     /// alone. Were the two separate, a delete that stopped between them would
@@ -1832,14 +1880,7 @@ fn put_member_row(
 /// Refuse a change to a space its authority has deleted, as part of the
 /// transaction making it.
 fn require_not_deleted(tx: &Transaction, space_uri: &str) -> Result<()> {
-    let deleted: Option<bool> = tx
-        .query_row(
-            "SELECT deleted FROM space_def WHERE space_uri = ?1",
-            [space_uri],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if deleted == Some(true) {
+    if space_is_deleted_in(tx, space_uri)? {
         return Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into());
     }
     Ok(())
@@ -1968,14 +2009,67 @@ fn repo_state_in(conn: &Connection, space_uri: &str) -> Result<Option<SpaceRepoS
         .optional()?)
 }
 
-fn live_repo_state_in(conn: &Connection, space_uri: &str) -> Result<SpaceRepoState> {
-    match repo_state_in(conn, space_uri)? {
-        Some(repo) if repo.deleted => {
-            Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into())
-        }
-        Some(repo) => Ok(repo),
-        None => Err(SpaceStoreError::RepoNotFound(space_uri.to_string()).into()),
+/// Whether this space is deleted.
+///
+/// `space_def` is the flag to read. `delete_space` always sets it, and sets
+/// `space_repo.deleted` in the same transaction, but that update touches no
+/// row when the authority never wrote to the space — so keying on the repo
+/// row let a space deleted before its first write read as one that simply has
+/// no commit yet.
+///
+/// The repo row is not consulted. Nothing outside `delete_space` sets its
+/// flag, and `delete_space` sets `space_def` with it, so a repo flagged on its
+/// own is a state this version cannot produce. A store migrated from 1.15 can
+/// carry one, and migration 010 clears exactly those: a member's repo marked
+/// deleted for another account's space "stay[s] theirs to read". Refusing it
+/// here would undo that.
+///
+/// Both read gates go through this, so `getLatestCommit` and `listRepoOps`
+/// cannot disagree with `listRecords` about whether a space is gone.
+fn space_is_deleted_in(conn: &Connection, space_uri: &str) -> Result<bool> {
+    let deleted: Option<bool> = conn
+        .query_row(
+            "SELECT deleted FROM space_def WHERE space_uri = ?1",
+            [space_uri],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(deleted == Some(true))
+}
+
+/// Repo state for a read that tolerates a repo with no commit yet. See
+/// [`SpaceStore::readable_repo_state`].
+///
+/// A deleted space is `RepoNotFound`, not `SpaceDeleted`. This is the single
+/// place the seven space read methods can learn a space is gone -- the other
+/// store calls they make (`list_records`, `list_space_blobs`, `get_record`,
+/// `space_references_blob`) never raise it, and `export_repo` and
+/// `list_repo_ops` arrive here through [`live_repo_state_in`] -- so naming the
+/// refusal here names it for all of them at once, and no handler has to
+/// remember to translate.
+///
+/// `SpaceDeleted` is a name only `authorizeSpaceSync`'s lexicon declares;
+/// these seven declare `SpaceNotFound` and `RepoNotFound` and nothing
+/// deleted-specific. `RepoNotFound` is also what the reference answers from
+/// `getRepo`, `getLatestCommit` and `listRepoOps`, whose repo state is gone
+/// once its `deleteSpace` drops the `space_repo` row. Its other four reads
+/// have no repo gate at all and answer an empty list or the specific
+/// not-found; rsky refuses all seven, as it did before this change.
+///
+/// The write path keeps `SpaceDeleted`, raised by `require_not_deleted` --
+/// `apply_writes_tx` reaches it only through that call, having lost its own
+/// check on the repo row. The request guard in `space_auth.rs` answers the
+/// same name to a caller holding a space credential, before any handler runs.
+fn readable_repo_state_in(conn: &Connection, space_uri: &str) -> Result<Option<SpaceRepoState>> {
+    if space_is_deleted_in(conn, space_uri)? {
+        return Err(SpaceStoreError::RepoNotFound(space_uri.to_string()).into());
     }
+    repo_state_in(conn, space_uri)
+}
+
+fn live_repo_state_in(conn: &Connection, space_uri: &str) -> Result<SpaceRepoState> {
+    readable_repo_state_in(conn, space_uri)?
+        .ok_or_else(|| SpaceStoreError::RepoNotFound(space_uri.to_string()).into())
 }
 
 /// Stores a repo's revision and digest, starting the repo on its first commit.
@@ -2034,11 +2128,13 @@ fn apply_writes_tx(
 ) -> Result<SpaceCommitResult> {
     let space_uri = space.uri();
     let space_uri = space_uri.as_str();
+    // `space_def` is the only flag consulted, here as in the read gate.
+    // `delete_space` sets `space_repo.deleted` in the same transaction, so a
+    // repo flagged on its own is a state no version writes -- migration 010
+    // clears the one shape that could carry it -- and checking it here as
+    // well only created a split where writes and reads disagreed.
     require_not_deleted(tx, space_uri)?;
     let (prev_rev, mut lthash) = match repo_state_in(tx, space_uri)? {
-        Some(repo) if repo.deleted => {
-            return Err(SpaceStoreError::SpaceDeleted(space_uri.to_string()).into())
-        }
         Some(repo) => (Some(repo.rev.clone()), repo.lthash()),
         None => (None, LtHash::new()),
     };

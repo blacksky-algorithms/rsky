@@ -741,30 +741,20 @@ async fn repo_lifecycle_flags_and_listing() {
         .unwrap();
     assert_eq!(uris(rest), vec![uri.clone(), remote.uri()]);
 
-    // deletion flags without erasing
+    // A repo row flagged deleted with no `space_def` beside it is the 1.15
+    // shape, and migration 010 clears exactly it -- a member's repo marked
+    // deleted for another account's space "stay[s] theirs to read". Nothing
+    // this version writes can produce the shape, since `delete_space` flags
+    // `space_def` in the same transaction.
+    //
+    // Reads and writes both key on `space_def` now, so the flag refuses
+    // neither: it only drops the space from the listing.
     assert!(store.flag_repo_deleted(&uri).await.unwrap());
     assert!(!store
         .flag_repo_deleted("at://missing/space/x/y")
         .await
         .unwrap());
-    let err = store.live_repo_state(&uri).await.unwrap_err();
-    assert!(matches!(
-        err.downcast_ref::<SpaceStoreError>(),
-        Some(SpaceStoreError::SpaceDeleted(_))
-    ));
-    let err = store
-        .apply_writes(
-            &space,
-            vec![create("b", "no")],
-            vec![],
-            DEFAULT_OPLOG_WINDOW,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err.downcast_ref::<SpaceStoreError>(),
-        Some(SpaceStoreError::SpaceDeleted(_))
-    ));
+    assert!(store.live_repo_state(&uri).await.unwrap().deleted);
     // record rows survive the flag
     assert!(store
         .get_record(&uri, "com.example.post", "a")
@@ -1645,5 +1635,79 @@ async fn removed_writers_are_collected_after_72_hours() {
             ("did:plc:live".to_string(), false),
             ("did:plc:recent".to_string(), true),
         ]
+    );
+}
+
+/// A space deleted before its first write is gone to every read gate, under
+/// the one name its read lexicons declare.
+///
+/// `delete_space` always flags `space_def`, but its `space_repo` update
+/// touches no row when the authority never wrote to the space. While the two
+/// gates each kept their own deleted check, such a space was `SpaceDeleted` to
+/// `readable_repo_state` and `RepoNotFound` to `live_repo_state` — so
+/// `listRecords` and `getLatestCommit` disagreed about whether it was gone.
+///
+/// Both answer `RepoNotFound` now. None of the seven read lexicons declares
+/// `SpaceDeleted`, so the gate raises the declared name rather than leaving
+/// each handler to translate.
+///
+/// The write path still raises `SpaceDeleted` *at this level*, through
+/// `require_not_deleted`, and the assertion below pins that. It is not what a
+/// write answers on the wire: `open_to_write` resolves the definition first
+/// and maps with `deleted_as_not_found`, so the caller sees `SpaceNotFound`,
+/// which is what the write lexicons declare.
+///
+/// Raised by `anarres-llm` on #391.
+#[tokio::test]
+async fn an_unwritten_space_is_deleted_to_both_read_gates() {
+    let (_dir, store) = store().await;
+    let space = space();
+    let uri = space.uri();
+    store
+        .create_space(
+            &space,
+            SpacePolicy::Memberspace(Default::default()),
+            DEFAULT_OPLOG_WINDOW,
+        )
+        .await
+        .unwrap();
+
+    // Nothing is written, so `space_repo` has no row to flag.
+    store.delete_space(&uri).await.unwrap();
+    assert!(store.repo_state(&uri).await.unwrap().is_none());
+
+    for err in [
+        store.readable_repo_state(&uri).await.unwrap_err(),
+        store.live_repo_state(&uri).await.unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                err.downcast_ref::<SpaceStoreError>(),
+                Some(SpaceStoreError::RepoNotFound(_))
+            ),
+            "{err:?}"
+        );
+    }
+
+    // The store keeps the deleted-specific name on the write path: this does
+    // not go through the read gate, so `require_not_deleted` raises
+    // `SpaceDeleted` unchanged. The handler renames it before it reaches a
+    // caller -- see `open_to_write` -- so this is the store's name, not the
+    // wire's.
+    let err = store
+        .apply_writes(
+            &space,
+            vec![create("a", "no")],
+            vec![],
+            DEFAULT_OPLOG_WINDOW,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<SpaceStoreError>(),
+            Some(SpaceStoreError::SpaceDeleted(_))
+        ),
+        "{err:?}"
     );
 }

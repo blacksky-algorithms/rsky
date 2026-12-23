@@ -3,7 +3,7 @@ use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::publish::reject_managed_collections;
 use crate::apis::com::atproto::space::{
-    commit_meta, commit_space_writes, open_to_write, parse_space_uri, prepare_space_record,
+    commit_space_writes, open_to_write, parse_space_uri, prepare_space_record,
     require_repo_matches_subject, space_error, valid_key_part,
 };
 use crate::apis::ApiError;
@@ -95,6 +95,5 @@ pub async fn space_put_record(
     Ok(Json(PutRecordOutput {
         uri: space_id.display_record_uri(&did, &collection, &rkey),
         cid,
-        commit: Some(commit_meta(&commit)),
     }))
 }

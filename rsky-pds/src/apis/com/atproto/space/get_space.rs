@@ -8,6 +8,7 @@ use crate::space_auth::SpaceReadAuth;
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::GetSpaceOutput;
+use rsky_space::space_id::UriForm;
 
 fn authority_only() -> ApiError {
     ApiError::AuthRequiredError("only the space authority may read its policy".to_string())
@@ -54,11 +55,22 @@ pub async fn space_get_space(
         .await
         .map_err(deleted_as_not_found)?;
     let policy = def_to_policy(&def);
-    // `new` also sets `uri`, for clients of the spaces specification before
-    // the field was renamed `space`; see `GetSpaceOutput::uri`. The legacy
-    // `config` is for simplespace clients; see `GetSpaceOutput::config`.
+    // The alpha's extra fields go to alpha callers only. A client sends the
+    // spelling its own lexicon gave it: `at://{did}/space/..` is the alpha's,
+    // and the clients that read `uri` (atproto-space-client up to `be466e5a`,
+    // which Bulleted uses) and `config` (Acorn, on a `SpaceExists` readback)
+    // both ask that way. `at:space/{did}/..` is the beta's, and a beta client
+    // gets the beta's answer -- Comail decodes this body with unknown fields
+    // disallowed, so `config` alone fails it, and its `MatchesResponseSpace`
+    // reads `space` and `uri` together as a host it cannot place.
+    //
+    // `createSpace` has no such tell -- it is given a type and a key, not a
+    // URI -- which is why it had to drop `uri` outright rather than gate it.
     let config = policy_to_config(&policy);
-    Ok(Json(
-        GetSpaceOutput::new(space_id.display_uri(), policy).with_legacy_config(config),
-    ))
+    let answer = GetSpaceOutput::new(space_id.display_uri(), policy);
+    let answer = match space_id.form {
+        UriForm::Alpha => answer.with_alpha_uri().with_legacy_config(config),
+        UriForm::Beta => answer,
+    };
+    Ok(Json(answer))
 }

@@ -17,7 +17,6 @@ use crate::write_notices::WriteNotices;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use rocket::State;
-use rsky_lexicon::com::atproto::space::CommitMeta;
 use rsky_space::space_id::SpaceId;
 
 pub mod apply_writes;
@@ -241,13 +240,6 @@ pub async fn serve_commit(
     let commit = sign_commit(&keypair, space_uri, &reader.did, &state.rev, &state.hash())
         .map_err(internal_error("commit signing failed"))?;
     Ok(to_lexicon(&commit))
-}
-
-pub fn commit_meta(commit: &SpaceCommitResult) -> CommitMeta {
-    CommitMeta {
-        rev: commit.rev.clone(),
-        hash: hex::encode(commit.hash),
-    }
 }
 
 /// `SpaceDeleted` renamed `SpaceNotFound`, for the methods whose lexicons

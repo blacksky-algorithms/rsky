@@ -156,7 +156,12 @@ pub async fn space_get_repo(
     // -- a member who has not written yet -- is the account's own state, and
     // answers `RepoNotFound`, the error the getRepo lexicon declares. Clients
     // read it as an empty repo; `SpaceNotFound` would read as being refused.
-    // A deleted space's repo still answers `SpaceDeleted`.
+    // A deleted space answers `RepoNotFound` as well, from the read gate in
+    // `readable_repo_state_in`, which `export_repo` reaches through
+    // `live_repo_state_in`: the reference drops the `space_repo` row on
+    // delete, so the repo is simply gone. A caller holding a space credential
+    // is the exception and still sees `SpaceDeleted`, because the request
+    // guard in `space_auth.rs` refuses before this handler runs.
     let accepts = |format: &str| {
         accept.is_some_and(|accept| {
             accept

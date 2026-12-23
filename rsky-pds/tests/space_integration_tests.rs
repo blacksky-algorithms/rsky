@@ -211,8 +211,13 @@ async fn setup() -> Setup {
     )
     .await;
     assert_eq!(status, Status::Ok, "{body}");
-    let space = body["uri"].as_str().unwrap().to_string();
-    assert_eq!(space, format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/main"));
+    assert_eq!(
+        body["space"],
+        format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main")
+    );
+    // Most of this file writes with the alpha form, which this host still
+    // reads. createSpace answers only the beta `space`, so build it.
+    let space = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/main");
     let (status, _) = post_json(
         &client,
         "/xrpc/com.atproto.memberspace.putMember",
@@ -325,10 +330,10 @@ async fn memberspace_management() {
     )
     .await;
     assert_eq!(status, Status::Ok);
-    assert!(body["uri"]
+    assert!(body["space"]
         .as_str()
         .unwrap()
-        .starts_with(&format!("at://{AUTHOR_DID}/space/com.example.other/")));
+        .starts_with(&format!("at:space/{AUTHOR_DID}/com.example.other/")));
 
     // non-authority cannot manage
     let (status, _) = post_json(
@@ -1109,9 +1114,11 @@ async fn a_space_is_addressed_by_its_at_space_uri() {
 }
 
 /// putRecord and applyWrites answer record URIs in the form the caller used,
-/// like createRecord. createSpace is given no space URI, so it answers both:
-/// the alpha `uri`, for alpha clients, and the beta `space` the reference
-/// lexicon defines (`com.atproto.space.createSpace`, format `space-ref`).
+/// like createRecord. createSpace is given no space URI, so it answers the
+/// one property the reference lexicon declares and our own copy of
+/// `com.atproto.space.createSpace` repeats: `space`, format `space-ref`. No
+/// `uri` beside it — a strict client reads an undeclared second space field
+/// as a host it cannot place.
 #[tokio::test]
 async fn writes_and_create_space_answer_the_beta_form() {
     let s = setup().await;
@@ -1149,6 +1156,18 @@ async fn writes_and_create_space_answer_the_beta_form() {
         body["results"][0]["uri"],
         format!("{beta}/{AUTHOR_DID}/{COLLECTION}/3kbetabatch")
     );
+    // `results` is the one output property the lexicon declares. The
+    // reference computes a commit to notify with and answers without it, and
+    // a client that decodes strictly refuses a body carrying anything more.
+    assert!(
+        body.get("commit").is_none(),
+        "applyWrites answered an undeclared commit: {body}"
+    );
+    assert_eq!(
+        body.as_object().map(|o| o.len()),
+        Some(1),
+        "applyWrites answered more than `results`: {body}"
+    );
 
     let (status, body) = post_json(
         &s.client,
@@ -1159,12 +1178,17 @@ async fn writes_and_create_space_answer_the_beta_form() {
     .await;
     assert_eq!(status, Status::Ok, "{body}");
     assert_eq!(
-        body["uri"],
-        format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/second")
-    );
-    assert_eq!(
         body["space"],
         format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/second")
+    );
+    assert!(
+        body.get("uri").is_none(),
+        "createSpace answered an undeclared uri: {body}"
+    );
+    assert_eq!(
+        body.as_object().map(|o| o.len()),
+        Some(1),
+        "createSpace answered more than the declared `space`: {body}"
     );
 }
 
@@ -1179,7 +1203,22 @@ async fn record_write_and_read_flow() {
         body["uri"],
         format!("{}/{AUTHOR_DID}/{COLLECTION}/3kfirst", s.space)
     );
-    let first_commit_hash = body["commit"]["hash"].as_str().unwrap().to_string();
+    // The write methods answer only what their lexicons declare, so the
+    // commit comes from `getLatestCommit`, whose lexicon does declare one.
+    let (status, head) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{head}");
+    let first_commit_hash = head["commit"]["hash"]["$bytes"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let first_cid = body["cid"].as_str().unwrap().to_string();
 
     // member reads through the space credential
@@ -1265,8 +1304,22 @@ async fn record_write_and_read_flow() {
         json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION, "rkey": "3ksecond"}),
     )
     .await;
-    assert_eq!(status, Status::Ok);
-    assert_eq!(body["commit"]["hash"].as_str().unwrap(), first_commit_hash);
+    assert_eq!(status, Status::Ok, "{body}");
+    // Deleting the second record restores the tree to its first-write shape.
+    let (status, head) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{head}");
+    assert_eq!(
+        head["commit"]["hash"]["$bytes"].as_str().unwrap(),
+        first_commit_hash
+    );
     // the terminal listRepoOps page carries a verifiable commit
     let (status, body) = get_json(
         &s.client,
@@ -1531,7 +1584,7 @@ async fn star_export_carries_the_commit_and_records() {
     let s = setup().await;
     let credential = mint_credential(&s).await;
     create_post(&s, "3ksecond", "more").await;
-    let last = create_post(&s, "3kfirst", "hello space").await;
+    create_post(&s, "3kfirst", "hello space").await;
 
     let path = format!(
         "/xrpc/com.atproto.space.getRepo?space={}&repo={AUTHOR_DID}",
@@ -1566,17 +1619,31 @@ async fn star_export_carries_the_commit_and_records() {
     assert_eq!(meta.get("ver"), Some(&Drisl::Int(1)));
     assert_eq!(meta.get("repo"), Some(&Drisl::Str(AUTHOR_DID.to_string())));
     assert_eq!(meta.get("space"), Some(&Drisl::Str(s.space.clone())));
+    let (status, head) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={AUTHOR_DID}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{head}");
     assert_eq!(
         meta.get("rev"),
         Some(&Drisl::Str(
-            last["commit"]["rev"].as_str().unwrap().to_string()
+            head["commit"]["rev"].as_str().unwrap().to_string()
         ))
     );
     assert_eq!(
         meta.get("data"),
-        Some(&Drisl::Bytes(
-            hex::decode(last["commit"]["hash"].as_str().unwrap()).unwrap()
-        ))
+        Some(&Drisl::Bytes({
+            use base64::engine::general_purpose::STANDARD_NO_PAD;
+            use base64::Engine;
+            STANDARD_NO_PAD
+                .decode(head["commit"]["hash"]["$bytes"].as_str().unwrap())
+                .unwrap()
+        }))
     );
 
     // Every record, in path order whatever order they were written in.
@@ -3309,8 +3376,12 @@ async fn blob_upload_and_space_get_blob() {
         "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}",
         s.space
     );
-    let (_, body) = get_json(&s.client, &list, &s.author_token).await;
-    assert_eq!(body["error"], "RepoNotFound", "nothing was written: {body}");
+    // An empty list, not a refusal: the space repo holds no commit, and that
+    // now answers rather than erroring, so this really does check that none of
+    // the three refused writes above committed.
+    let (status, body) = get_json(&s.client, &list, &s.author_token).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["records"], json!([]), "nothing was written: {body}");
 
     let (status, body) = post_json(
         &s.client,
@@ -6712,12 +6783,33 @@ async fn deleting_a_space_record_twice_is_no_error() {
         let (client, token) = (&s.client, &s.author_token);
         async move { post_json(client, "/xrpc/com.atproto.space.deleteRecord", token, body).await }
     };
+    let head_rev = || async {
+        let (status, body) = get_json(
+            &s.client,
+            &format!(
+                "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={AUTHOR_DID}",
+                s.space
+            ),
+            &s.author_token,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        body["commit"]["rev"].as_str().unwrap().to_string()
+    };
+    let before = head_rev().await;
     let (status, first) = delete(None).await;
     assert_eq!(status, Status::Ok, "{first}");
-    assert!(first["commit"]["rev"].is_string(), "{first}");
+    // `deleteRecord` answers the empty object its lexicon declares, so the
+    // commit it made is read from `getLatestCommit`.
+    let after_first = head_rev().await;
+    assert_ne!(after_first, before, "the first delete made no commit");
     let (status, second) = delete(None).await;
     assert_eq!(status, Status::Ok, "{second}");
-    assert!(second.get("commit").is_none_or(Value::is_null), "{second}");
+    assert_eq!(
+        head_rev().await,
+        after_first,
+        "deleting an absent record moved the head"
+    );
     let swap = "bafyreidfayvfuwqa7qlnopdjiqrxzs6blmoeu4rujcjtnci5beludirz2a";
     let (status, body) = delete(Some(swap)).await;
     assert_ne!(status, Status::Ok, "{body}");
@@ -7356,6 +7448,76 @@ fn declared_output(group: &str, name: &str) -> (Vec<String>, Vec<String>) {
     (props, required)
 }
 
+/// The error names a lexicon's main def declares.
+fn declared_errors(group: &str, name: &str) -> Vec<String> {
+    vendored_lexicon(group, name)["defs"]["main"]["errors"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| e["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `getSpace` answers the alpha's extra fields to an alpha caller and the
+/// lexicon's own shape to a beta one.
+///
+/// The spelling in the query is the tell. A client sends the one its own
+/// lexicon gave it: `at://{did}/space/..` is the alpha's, and the two clients
+/// that need the extras both ask that way -- `atproto-space-client` up to
+/// `be466e5a` (Bulleted) requires `uri`, and Acorn reads `config` back on a
+/// `SpaceExists`. `at:space/{did}/..` is the beta's, and a beta client cannot
+/// take the extras: Comail decodes this body with unknown fields disallowed,
+/// so `config` alone fails it, and its `MatchesResponseSpace` reads `space`
+/// and `uri` together as a host it cannot place.
+#[tokio::test]
+async fn get_space_answers_the_alphas_fields_only_to_an_alpha_caller() {
+    let s = setup().await;
+    let alpha = format!("at://{AUTHOR_DID}/space/{SPACE_TYPE}/main");
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.getSpace?space={alpha}"),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["space"], alpha, "{body}");
+    assert_eq!(body["uri"], alpha, "an alpha caller lost `uri`: {body}");
+    assert_eq!(
+        body["config"]["$type"], "com.atproto.simplespace.defs#config",
+        "an alpha caller lost `config`: {body}"
+    );
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!("/xrpc/com.atproto.space.getSpace?space={beta}"),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["space"], beta, "{body}");
+    assert!(
+        body["policy"].is_object(),
+        "a beta caller lost `policy`: {body}"
+    );
+    assert!(
+        body.get("uri").is_none(),
+        "a beta caller was answered the alpha `uri`: {body}"
+    );
+    assert!(
+        body.get("config").is_none(),
+        "a beta caller was answered the legacy `config`: {body}"
+    );
+    assert_eq!(
+        body.as_object().map(|o| o.len()),
+        Some(2),
+        "a beta caller was answered more than `space` and `policy`: {body}"
+    );
+}
+
 /// Every key a response carries is declared by its lexicon, and every key the
 /// lexicon requires is present.
 ///
@@ -7410,6 +7572,13 @@ async fn responses_carry_the_keys_their_lexicons_declare() {
             format!("/xrpc/com.atproto.space.getSpace?space={}", s.space),
         ),
         (
+            "space",
+            "getSpace",
+            format!(
+                "/xrpc/com.atproto.space.getSpace?space=at:space/{AUTHOR_DID}/{SPACE_TYPE}/main"
+            ),
+        ),
+        (
             "memberspace",
             "listMembers",
             format!(
@@ -7432,13 +7601,17 @@ async fn responses_carry_the_keys_their_lexicons_declare() {
         // A key that appears without being listed fails the test, which is
         // the point: the next one has to be justified too.
         //
-        // `getSpace` answers the beta's `space`/`policy` and also `uri`, for
-        // clients from before that field was renamed, and `config`, for
-        // simplespace clients -- which is what Acorn's feed service and
-        // Bulleted still speak. Both are deliberate; see
-        // `GetSpaceOutput::uri` and `::config`.
-        let allowed_extra: &[&str] = match (group, method) {
-            ("space", "getSpace") => &["uri", "config"],
+        // `getSpace` answers the beta's `space`/`policy` and, *to a caller
+        // that asked in the alpha's own spelling*, also `uri`, for clients
+        // from before that field was renamed, and `config`, for simplespace
+        // clients -- which is what Acorn's feed service and Bulleted still
+        // speak. Asked in the beta's `at:space/` spelling it answers what the
+        // lexicon declares and nothing else, which is why this loop asks it
+        // both ways. Both extras are deliberate; see `GetSpaceOutput::uri`
+        // and `::config`.
+        let asked_in_alpha = path.contains("at://");
+        let allowed_extra: &[&str] = match (group, method, asked_in_alpha) {
+            ("space", "getSpace", true) => &["uri", "config"],
             _ => &[],
         };
         let undeclared: Vec<&String> = got
@@ -7458,7 +7631,7 @@ async fn responses_carry_the_keys_their_lexicons_declare() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 6, "not every route was reached");
+    assert_eq!(checked, 7, "not every route was reached");
 }
 
 /// The JWT header of a compact token.
@@ -8696,4 +8869,756 @@ async fn an_empty_space_says_repo_not_found_not_space_not_found() {
         Status::Ok,
         "getSpace did not answer for an existing but empty space: {body}"
     );
+}
+
+/// A write naming a blob that was never uploaded is refused, and leaves no
+/// record behind. The repo already holds a record here, so the refusal cannot
+/// be read off a repo that was never created: that weaker case is covered in
+/// [`blob_upload_and_space_get_blob`], and it passed while this one did not.
+///
+/// Comail's mail delivery rests on this. An error has to mean the batch did
+/// not commit, or an SMTP retry meets a half-written mailbox. Their August
+/// 2026 certification of rsky recorded it as the one failing check --
+/// "rejected missing-blob write left a durable record" -- in
+/// `providers/rsky-certification.json` of `comail-atproto/space-host`, and
+/// carried a patch of their own to reorder the write.
+#[tokio::test]
+async fn a_refused_missing_blob_write_leaves_no_record_among_a_repo_s_records() {
+    let s = setup().await;
+
+    // The repo exists and holds a record, so what follows is answered by the
+    // repo rather than by its absence.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({
+            "space": s.space,
+            "repo": AUTHOR_DID,
+            "collection": COLLECTION,
+            "rkey": "3kalreadyhere",
+            "record": {"text": "already here"}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let unknown = "bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy";
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({
+            "space": s.space,
+            "repo": AUTHOR_DID,
+            "collection": COLLECTION,
+            "rkey": "3kmissingblob",
+            "record": {
+                "text": "missing blob",
+                "embed": {"$type": "blob", "ref": {"$link": unknown}, "mimeType": "image/png", "size": 8}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "BlobNotFound", "{body}");
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kmissingblob",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "the refused record stayed readable: {body}"
+    );
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}&collection={COLLECTION}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let rkeys: Vec<&str> = body["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["rkey"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        rkeys,
+        ["3kalreadyhere"],
+        "the refused record was listed: {body}"
+    );
+}
+
+/// Comail keeps a mailbox in a space on the account's own PDS: an RFC 5322
+/// message as a blob, and three collections of records that name it, written
+/// in one batch. This is their round-trip, from the integration test their
+/// `patches/rsky-atomic-referenced-blobs.patch` adds, including the denial
+/// another account meets when it knows the exact CID.
+#[tokio::test]
+async fn comail_mailbox_space_round_trips_authority_records() {
+    use sha2::Digest as _;
+
+    let s = setup().await;
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.simplespace.createSpace",
+        &s.author_token,
+        json!({"type": "email.atmos.mailbox", "skey": "primary"}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let mailbox = body["uri"].as_str().unwrap().to_string();
+    assert_eq!(
+        mailbox,
+        format!("at://{AUTHOR_DID}/space/email.atmos.mailbox/primary")
+    );
+
+    let raw = b"Message-ID: <rsky-mailbox@example.test>\r\nSubject: isolated proof\r\n\r\nprivate body\r\n";
+    let response = s
+        .client
+        .post("/xrpc/com.atproto.repo.uploadBlob")
+        .header(ContentType::new("message", "rfc822"))
+        .header(bearer(&s.author_token))
+        .body(raw.as_slice())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let upload: Value = response.into_json().await.unwrap();
+    let blob = upload["blob"].clone();
+    let blob_cid = blob["ref"]["$link"].as_str().unwrap().to_string();
+    let sha256 = hex::encode(sha2::Sha256::digest(raw));
+    let rkey = format!("sha256-{sha256}");
+    let folder_rkey = "folder-inbox";
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.applyWrites",
+        &s.author_token,
+        json!({
+            "space": mailbox,
+            "repo": AUTHOR_DID,
+            "validate": false,
+            "writes": [
+                {"action": "create", "collection": "email.atmos.folder", "rkey": folder_rkey,
+                 "value": {"$type": "email.atmos.folder", "name": "INBOX", "role": "inbox",
+                           "uidValidity": 1, "revision": 1, "updatedAt": "1970-01-01T00:00:00Z"}},
+                {"action": "create", "collection": "email.atmos.message", "rkey": rkey,
+                 "value": {"$type": "email.atmos.message", "raw": blob, "sha256": sha256,
+                           "size": raw.len(), "deliveryFingerprint": rkey, "initialMailbox": "INBOX"}},
+                {"action": "create", "collection": "email.atmos.messageState", "rkey": rkey,
+                 "value": {"$type": "email.atmos.messageState", "message": rkey,
+                           "mailboxIds": [folder_rkey], "keywords": ["$seen"],
+                           "revision": 1, "updatedAt": "1970-01-01T00:00:00Z"}}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["results"].as_array().unwrap().len(), 3, "{body}");
+
+    for collection in [
+        "email.atmos.folder",
+        "email.atmos.message",
+        "email.atmos.messageState",
+    ] {
+        let (status, body) = get_json(
+            &s.client,
+            &format!(
+                "/xrpc/com.atproto.space.listRecords?space={mailbox}&repo={AUTHOR_DID}&collection={collection}"
+            ),
+            &s.author_token,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(body["records"].as_array().unwrap().len(), 1, "{body}");
+    }
+
+    let response = s
+        .client
+        .get(format!(
+            "/xrpc/com.atproto.space.getBlob?space={mailbox}&repo={AUTHOR_DID}&cid={blob_cid}"
+        ))
+        .header(bearer(&s.author_token))
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    assert_eq!(response.into_bytes().await.unwrap(), raw.as_slice());
+
+    // Another account holds a session of its own and the exact CID, and still
+    // cannot read the mailbox.
+    let response = s
+        .client
+        .get(format!(
+            "/xrpc/com.atproto.space.getBlob?space={mailbox}&repo={AUTHOR_DID}&cid={blob_cid}"
+        ))
+        .header(bearer(&s.member_token))
+        .dispatch()
+        .await;
+    assert_ne!(response.status(), Status::Ok);
+}
+
+/// A space whose repo holds no commit yet lists empty rather than refusing.
+///
+/// The reference reads `space_record` with no repo-state gate
+/// (`packages/pds/src/api/com/atproto/space/listRecords.ts`), so a client that
+/// reads a space before writing to it gets an empty page. We refused with
+/// `RepoNotFound`, which is the error `listRepoOps` owns.
+///
+/// Found by running Comail's `comail-pds-lab` against the droplet: their
+/// `oauth-credential-proof` provisions a mailbox space and reads it before
+/// writing, which is what a mail client does with every new mailbox.
+#[tokio::test]
+async fn list_records_answers_a_space_whose_repo_is_empty() {
+    let s = setup().await;
+    // setup() creates the space; nothing has been written into it.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&limit=1&excludeValues=true",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(
+        status,
+        Status::Ok,
+        "an empty space repo was refused: {body}"
+    );
+    assert_eq!(body["records"], json!([]), "{body}");
+    assert!(body.get("cursor").is_none(), "{body}");
+}
+
+/// A deleted space repo is still refused, so the empty-repo change above did
+/// not turn a tombstone into an empty page.
+#[tokio::test]
+async fn list_records_still_refuses_a_deleted_space() {
+    let s = setup().await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": s.space, "repo": AUTHOR_DID, "collection": COLLECTION,
+               "rkey": "3kbeforedelete", "record": {"text": "before delete"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": s.space}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={AUTHOR_DID}&collection={COLLECTION}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_ne!(status, Status::Ok, "a deleted space listed records: {body}");
+}
+
+/// A space whose repo holds no commit yet lists its blobs empty, not refused.
+///
+/// The sibling of `list_records_answers_a_space_whose_repo_is_empty`. The
+/// reference's `listBlobs` asserts the caller's read and the account's
+/// availability and then reads the blob rows, with no repo-state gate
+/// (`packages/pds/src/api/com/atproto/space/listBlobs.ts`), so an empty space
+/// repo lists empty.
+///
+/// Found by Comail's `certify-official-v3-hosted` against the droplet, which
+/// failed at its `inspect-blob-inventory` stage: it takes an inventory of a
+/// fresh space's records *and blobs* before writing anything, and we answered
+/// the blob half with 400 `RepoNotFound`.
+#[tokio::test]
+async fn list_blobs_answers_a_space_whose_repo_is_empty() {
+    let s = setup().await;
+    // setup() creates the space; nothing has been written into it.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.listBlobs?space={}&repo={AUTHOR_DID}&limit=1000",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(
+        status,
+        Status::Ok,
+        "an empty space repo was refused: {body}"
+    );
+    assert_eq!(body["cids"], json!([]), "{body}");
+    assert!(body.get("cursor").is_none(), "{body}");
+}
+
+/// A space whose repo holds no commit answers its own not-found, not the
+/// repo's.
+///
+/// The third of this family, after `list_records_answers_a_space_whose_repo_is_empty`
+/// and `list_blobs_answers_a_space_whose_repo_is_empty`. `getRecord` and
+/// `getBlob` do refuse here -- the record and the blob really are absent --
+/// but the reference refuses them by name: `RecordNotFound`
+/// (`getRecord.ts`) and `BlobNotFound` (`getBlob.ts`, which withholds the
+/// distinction between an unreferenced blob and a missing one on purpose).
+/// We answered `RepoNotFound` from a gate that ran first.
+///
+/// Found by Comail's `certify-official-v3-hosted` at its
+/// `exercise-unreferenced-blob` stage, which uploads a blob it never
+/// references and then requires the host to withhold it with 404, or 400 and
+/// the code `BlobNotFound`. `RepoNotFound` does not satisfy that, so a host
+/// that behaves correctly still fails certification on the error's name.
+#[tokio::test]
+async fn get_record_and_get_blob_name_what_is_missing_in_an_empty_space() {
+    let s = setup().await;
+    // setup() creates the space; nothing has been written into it.
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getRecord?space={}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=nope",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "RecordNotFound", "{body}");
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.space.getBlob?space={}&repo={AUTHOR_DID}&cid=bafkreiabcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqr",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert_eq!(body["error"], "BlobNotFound", "{body}");
+}
+
+/// Every space write method answers the properties its lexicon declares.
+///
+/// `applyWrites` was caught carrying an undeclared `commit` by Comail's
+/// certification, at a stage that ran only after the write had already
+/// succeeded (ISSUE_DRAFTS #33). A sweep of the other space outputs against
+/// their lexicons found `createRecord`, `putRecord` and `deleteRecord`
+/// carrying the same field. None of their lexicons declare it -- ours are
+/// byte-identical to the reference's -- and the reference answers
+/// `{uri, cid, validationStatus?}` and `{}` respectively.
+///
+/// `validationStatus` is declared but not required, so omitting it is fine.
+#[tokio::test]
+async fn space_write_methods_answer_only_their_declared_properties() {
+    let s = setup().await;
+    let beta = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/main");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": beta, "repo": AUTHOR_DID, "collection": COLLECTION,
+               "rkey": "3kdeclared1", "record": {"text": "create"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert!(
+        body.get("commit").is_none(),
+        "createRecord answered an undeclared commit: {body}"
+    );
+    for key in body.as_object().expect("object").keys() {
+        assert!(
+            ["uri", "cid", "validationStatus"].contains(&key.as_str()),
+            "createRecord answered an undeclared `{key}`: {body}"
+        );
+    }
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.putRecord",
+        &s.author_token,
+        json!({"space": beta, "repo": AUTHOR_DID, "collection": COLLECTION,
+               "rkey": "3kdeclared2", "record": {"text": "put"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert!(
+        body.get("commit").is_none(),
+        "putRecord answered an undeclared commit: {body}"
+    );
+    for key in body.as_object().expect("object").keys() {
+        assert!(
+            ["uri", "cid", "validationStatus"].contains(&key.as_str()),
+            "putRecord answered an undeclared `{key}`: {body}"
+        );
+    }
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteRecord",
+        &s.author_token,
+        json!({"space": beta, "repo": AUTHOR_DID, "collection": COLLECTION,
+               "rkey": "3kdeclared2"}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(
+        body.as_object().map(|o| o.len()),
+        Some(0),
+        "deleteRecord's lexicon declares an empty output object: {body}"
+    );
+}
+
+/// A space deleted before anything was written to it is still refused.
+///
+/// `delete_space` always flags `space_def`, but its `space_repo` update
+/// touches no row when the authority never wrote to the space. The read paths
+/// keyed their deleted check on the repo row alone, so such a space read as
+/// one that merely has no commit yet: an empty 200 from `listRecords` and
+/// `listBlobs`, `RecordNotFound` and `BlobNotFound` from the point lookups,
+/// while a deleted space that *had* been written to answered `SpaceDeleted`.
+/// Same space state, two different answers.
+///
+/// Both now answer `RepoNotFound`, which these lexicons declare and
+/// `SpaceDeleted` is not among them. It is also what `main` answered for this
+/// half, before the `space_def` check took over. The name comes from the
+/// reference's `getRepo`, `getLatestCommit` and `listRepoOps`, which throw it
+/// once `deleteSpace` has dropped the `space_repo` row; the reference's other
+/// four reads have no repo gate and answer an empty list or the specific
+/// not-found instead. rsky refuses all seven, as `main` did, and uses the one
+/// name for all of them so the two read gates cannot disagree.
+///
+/// Found by `anarres-llm` reviewing #391.
+#[tokio::test]
+async fn a_space_deleted_before_its_first_write_is_still_refused() {
+    let s = setup().await;
+    let skey = "deletedunwritten";
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": skey,
+               "policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let space = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/{skey}");
+
+    // Deleted without a single write, so `space_repo` has no row to flag.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": space}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    for (method, path) in [
+        (
+            "listRecords",
+            format!("/xrpc/com.atproto.space.listRecords?space={space}&repo={AUTHOR_DID}"),
+        ),
+        (
+            "listBlobs",
+            format!("/xrpc/com.atproto.space.listBlobs?space={space}&repo={AUTHOR_DID}"),
+        ),
+        (
+            "getRecord",
+            format!(
+                "/xrpc/com.atproto.space.getRecord?space={space}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=nope"
+            ),
+        ),
+        (
+            "getBlob",
+            format!(
+                "/xrpc/com.atproto.space.getBlob?space={space}&repo={AUTHOR_DID}&cid=bafkreiabcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqr"
+            ),
+        ),
+    ] {
+        let (status, body) = get_json(&s.client, &path, &s.author_token).await;
+        assert_eq!(status, Status::BadRequest, "{method}: {body}");
+        assert_eq!(
+            body["error"], "RepoNotFound",
+            "{method} did not refuse a deleted space: {body}"
+        );
+    }
+}
+
+/// The other half of the same gate: a space deleted *after* it was written to
+/// kept its `space_repo` row, so the read methods answered `SpaceDeleted`.
+/// None of their lexicons declares that name either, so this case was already
+/// out of step with them on `main` -- see the note on
+/// `a_delete_may_be_repeated_but_not_invented`, where `505ce62a` made the
+/// same correction for `deleteSpace`: the reference reserves `SpaceDeleted`
+/// for authorization requests against a deleted space, not for reads.
+///
+/// Both halves now answer the declared `RepoNotFound`.
+///
+/// Reads authenticated with a *space credential* are a separate path and
+/// still answer `SpaceDeleted` from the request guard
+/// (`rsky-pds/src/space_auth.rs`), which this change does not touch.
+#[tokio::test]
+async fn a_space_deleted_after_a_write_reads_as_not_found() {
+    let s = setup().await;
+    let skey = "deletedwritten";
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": skey,
+               "policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let space = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/{skey}");
+
+    // Written to first, so `delete_space` has a `space_repo` row to flag.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({
+            "space": space,
+            "repo": AUTHOR_DID,
+            "collection": COLLECTION,
+            "rkey": "3kwritten",
+            "record": {"text": "written before the delete"}
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": space}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    for (method, path) in [
+        (
+            "listRecords",
+            format!("/xrpc/com.atproto.space.listRecords?space={space}&repo={AUTHOR_DID}"),
+        ),
+        (
+            "listBlobs",
+            format!("/xrpc/com.atproto.space.listBlobs?space={space}&repo={AUTHOR_DID}"),
+        ),
+        (
+            "getRecord",
+            format!(
+                "/xrpc/com.atproto.space.getRecord?space={space}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kwritten"
+            ),
+        ),
+        (
+            "getLatestCommit",
+            format!("/xrpc/com.atproto.space.getLatestCommit?space={space}&repo={AUTHOR_DID}"),
+        ),
+        (
+            "listRepoOps",
+            format!("/xrpc/com.atproto.space.listRepoOps?space={space}&repo={AUTHOR_DID}"),
+        ),
+    ] {
+        let (status, body) = get_json(&s.client, &path, &s.author_token).await;
+        assert_eq!(status, Status::BadRequest, "{method}: {body}");
+        assert_eq!(
+            body["error"], "RepoNotFound",
+            "{method} answered an undeclared error for a deleted space: {body}"
+        );
+    }
+}
+
+/// Sweep the seven space read methods against their vendored lexicons: every
+/// name a refusal carries must be one the method declares.
+///
+/// The sibling of `responses_carry_the_keys_their_lexicons_declare`, for the
+/// other half of the wire. A client that decodes strictly reads an error body
+/// against the schema too, and a name the schema does not list is as
+/// unreadable as an undeclared property.
+///
+/// This is a round trip for the same reason that one is: the name a route
+/// finally sends is chosen deep in shared code -- the mappers `space_error`
+/// and `deleted_as_not_found`, and the read gate `readable_repo_state_in` --
+/// and no grep of a handler shows it. Only a real request does.
+///
+/// It is also the check that was missing. #391 shipped `SpaceDeleted` from
+/// seven read methods that do not declare it, then replaced it with
+/// `SpaceNotFound`, which they do declare but which the reference reserves
+/// for a missing host account. Both passed every other test in this file.
+///
+/// **It covers session-authenticated reads only.** Every request below
+/// carries `s.author_token`. A read carrying a *space credential* takes a
+/// different path -- the request guard in `space_auth.rs`, which still
+/// answers `SpaceDeleted`, a name none of these seven declares -- and this
+/// sweep does not reach it. Do not read a pass here as "the wire is
+/// conformant"; read it as "the session path is". Closing the credential
+/// path, and widening this sweep to drive each case twice, is tracked with
+/// the write-side work rather than done here.
+#[tokio::test]
+async fn sweep_session_read_refusals_against_their_lexicons() {
+    let s = setup().await;
+
+    // A space deleted after it was written to: its repo row survives as a
+    // tombstone.
+    let written = "conformwritten";
+    let written_uri = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/{written}");
+    for body in [json!({"spaceType": SPACE_TYPE, "skey": written,
+               "policy": {"$type": "com.atproto.memberspace.policy"}})]
+    {
+        let (status, body) = post_json(
+            &s.client,
+            "/xrpc/com.atproto.space.createSpace",
+            &s.author_token,
+            body,
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+    }
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": written_uri, "repo": AUTHOR_DID, "collection": COLLECTION,
+               "rkey": "3kconform", "record": {"text": "x"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    // A space deleted before any write: it never had a repo row to flag.
+    let unwritten = "conformunwritten";
+    let unwritten_uri = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/{unwritten}");
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": unwritten,
+               "policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    for space in [&written_uri, &unwritten_uri] {
+        let (status, body) = post_json(
+            &s.client,
+            "/xrpc/com.atproto.space.deleteSpace",
+            &s.author_token,
+            json!({"space": space}),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+    }
+
+    // A space that was never created at all.
+    let absent = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/conformabsent");
+
+    let reads: Vec<(&str, Box<dyn Fn(&str) -> String>)> = vec![
+        (
+            "listRecords",
+            Box::new(|space: &str| {
+                format!("/xrpc/com.atproto.space.listRecords?space={space}&repo={AUTHOR_DID}")
+            }),
+        ),
+        (
+            "listBlobs",
+            Box::new(|space: &str| {
+                format!("/xrpc/com.atproto.space.listBlobs?space={space}&repo={AUTHOR_DID}")
+            }),
+        ),
+        (
+            "getRecord",
+            Box::new(|space: &str| {
+                format!(
+                    "/xrpc/com.atproto.space.getRecord?space={space}&repo={AUTHOR_DID}&collection={COLLECTION}&rkey=3kconform"
+                )
+            }),
+        ),
+        (
+            "getBlob",
+            Box::new(|space: &str| {
+                format!(
+                    "/xrpc/com.atproto.space.getBlob?space={space}&repo={AUTHOR_DID}&cid=bafkreiabcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqr"
+                )
+            }),
+        ),
+        (
+            "getRepo",
+            Box::new(|space: &str| {
+                format!("/xrpc/com.atproto.space.getRepo?space={space}&repo={AUTHOR_DID}")
+            }),
+        ),
+        (
+            "getLatestCommit",
+            Box::new(|space: &str| {
+                format!("/xrpc/com.atproto.space.getLatestCommit?space={space}&repo={AUTHOR_DID}")
+            }),
+        ),
+        (
+            "listRepoOps",
+            Box::new(|space: &str| {
+                format!("/xrpc/com.atproto.space.listRepoOps?space={space}&repo={AUTHOR_DID}")
+            }),
+        ),
+    ];
+
+    // Each case's own count is pinned, rather than one total across all three.
+    // A single floor cannot say what it means to say: the never-created case
+    // alone supplies five refusals, enough to clear a floor of fourteen while
+    // five of the deleted-case reads had quietly started answering 200.
+    //
+    // Both deleted cases refuse on all seven. The never-created case refuses
+    // on five: `listRecords` and `listBlobs` answer an empty 200 for a space
+    // that does not exist, which is the reference's shape rather than an
+    // omission -- its `listRecords.ts` asserts the caller's access and then
+    // lists the space's rows, with no check that the space was ever created,
+    // so an unknown space is an empty one.
+    for (case, space, expected) in [
+        ("deleted after a write", &written_uri, 7usize),
+        ("deleted before any write", &unwritten_uri, 7),
+        ("never created", &absent, 5),
+    ] {
+        let mut refusals = 0usize;
+        for (method, path_of) in &reads {
+            let declared = declared_errors("space", method);
+            assert!(
+                !declared.is_empty(),
+                "{method}'s lexicon declares no errors at all, so this check is vacuous"
+            );
+            let (status, body) = get_json(&s.client, &path_of(space), &s.author_token).await;
+            if status == Status::Ok {
+                continue;
+            }
+            let name = body["error"].as_str().unwrap_or_default().to_string();
+            assert!(
+                declared.contains(&name),
+                "{method} ({case}) answered `{name}`, which com.atproto.space.{method} \
+                 does not declare. Declared: {declared:?}. Body: {body}"
+            );
+            refusals += 1;
+        }
+        assert_eq!(
+            refusals, expected,
+            "{case}: {expected} of the seven reads should refuse, {refusals} did"
+        );
+    }
 }
