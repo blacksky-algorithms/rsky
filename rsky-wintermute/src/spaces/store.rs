@@ -9,6 +9,8 @@ use crate::{SHUTDOWN, metrics};
 use deadpool_postgres::{ClientWrapper, Pool, Transaction};
 use rsky_syntax::aturi::{AtUri, SpaceRef};
 use rsky_syntax::datetime::{normalize_datetime, normalize_datetime_always};
+use rsky_syntax::did::ensure_valid_did;
+use rsky_syntax::tid::is_valid_tid;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -23,13 +25,37 @@ const TURN_LOCK_CLASS: i32 = 5;
 const PURGE_ROWS: i64 = 5000;
 
 /// The space type for posts an owner shares with a chosen audience.
-pub(super) const AUDIENCE: &str = "community.blacksky.audience";
+const AUDIENCE: &str = "community.blacksky.audience";
 const POST: &str = "app.bsky.feed.post";
 const LIKE: &str = "app.bsky.feed.like";
 const REPOST: &str = "app.bsky.feed.repost";
 const THREADGATE: &str = "app.bsky.feed.threadgate";
 const POSTGATE: &str = "app.bsky.feed.postgate";
 const LABEL: &str = "com.atproto.label.record";
+const CLOSE_FRIEND: &str = "community.blacksky.audience.closeFriend";
+const FOLLOW: &str = "app.bsky.graph.follow";
+/// The most close friends kept of one list: the records with the smallest URIs, so that any order of arrival keeps the same ones. A record past them is stored and waits for room.
+const MAX_CLOSE_FRIENDS: i64 = 1000;
+
+/// The records after `$5` of the list `$1` of `$4` that wait for room, smallest URI first, as many as the list has room for.
+const WAITING: &str = "\
+SELECT r.uri, r.cid, r.\"spaceUri\", r.did, r.collection, r.rkey, r.rev, r.json, r.\"indexedAt\" \
+FROM space_record r WHERE r.\"spaceUri\" = $1 AND r.did = $4 AND r.collection = $2 \
+  AND r.uri COLLATE \"C\" > $5 \
+  AND NOT EXISTS (SELECT 1 FROM space_close_friend c WHERE c.uri = r.uri) \
+ORDER BY r.uri COLLATE \"C\" \
+LIMIT greatest(0, $3 - (SELECT count(*) FROM space_close_friend \
+  WHERE creator = $4 AND \"spaceUri\" = $1))";
+/// The version of the rules that say what a stored record is indexed as. The records a syncer's stream stored under an earlier version are indexed by these once, when the stream is next adopted.
+const RULES: i32 = 1;
+/// The most stored records indexed by the current rules in one transaction.
+const CONFORM_ROWS: i64 = 200;
+/// The records of `$1` after `$2` in the spaces whose address is like one of `$3`, smallest URI first.
+const STORED_IN: &str = "\
+SELECT r.uri, r.cid, r.\"spaceUri\", r.did, r.collection, r.rkey, r.rev, r.json, r.\"indexedAt\" \
+FROM space_record r WHERE r.source = $1 AND r.uri COLLATE \"C\" > $2 \
+  AND r.\"spaceUri\" LIKE ANY ($3) \
+ORDER BY r.uri COLLATE \"C\" LIMIT $4";
 const MAX_LABEL_VALUE_BYTES: usize = 128;
 const DISABLE_RULE: &str = "app.bsky.feed.postgate#disableRule";
 const LIST_RULE: &str = "app.bsky.feed.threadgate#listRule";
@@ -57,6 +83,7 @@ const PURGE_REST: &str = "\
 , liked AS (DELETE FROM space_like WHERE uri IN (SELECT uri FROM gone)) \
 , reposted AS (DELETE FROM space_repost WHERE uri IN (SELECT uri FROM gone)) \
 , labelled AS (DELETE FROM space_label WHERE uri IN (SELECT uri FROM gone)) \
+, chosen AS (DELETE FROM space_close_friend WHERE uri IN (SELECT uri FROM gone)) \
 , duplicated AS (DELETE FROM wintermute.space_duplicate WHERE uri IN (SELECT uri FROM gone)) \
 , ungated AS (UPDATE space_post p SET \
     \"hasThreadGate\" = p.\"hasThreadGate\" AND NOT g.thread, \
@@ -131,7 +158,15 @@ struct Label {
     exp: Option<String>,
 }
 
-/// How a record is indexed, decided by its collection.
+/// The owner's choice of one account as a close friend.
+#[derive(Debug, PartialEq, Eq)]
+struct CloseFriend {
+    subject: String,
+    /// The owner's follow of the subject, then the subject's follow of the owner.
+    follows: [String; 2],
+}
+
+/// How a record is indexed, decided by its collection and by what its space is for.
 #[derive(Debug, PartialEq, Eq)]
 enum Kind {
     Post(Post),
@@ -139,7 +174,58 @@ enum Kind {
     Label(Label),
     /// The `space_post` column that flags this gate, and the URI of the gated post.
     Gate(&'static str, String),
+    CloseFriend(CloseFriend),
     Other,
+}
+
+/// Whom an audience space is shared with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Audience {
+    Mutuals,
+    CloseFriends,
+    /// No one: the owner's lists.
+    Lists,
+}
+
+const AUDIENCES: [(&str, Audience); 3] = [
+    ("mutuals", Audience::Mutuals),
+    ("close-friends", Audience::CloseFriends),
+    ("lists", Audience::Lists),
+];
+
+/// What an audience space is for, by its key: the name of an audience, or that name, a hyphen and a TID.
+pub(super) fn audience(space: &SpaceRef) -> Option<Audience> {
+    if space.space_type != AUDIENCE {
+        return None;
+    }
+    AUDIENCES.into_iter().find_map(|(name, audience)| {
+        let later = space.skey.strip_prefix(name)?;
+        let is_later = later.strip_prefix('-').is_some_and(is_valid_tid);
+        (later.is_empty() || is_later).then_some(audience)
+    })
+}
+
+fn close_friend(at: &Address, value: &Value) -> Result<CloseFriend, &'static str> {
+    let owner = &at.space.space_did;
+    let subject = text(value, "/subject").filter(|subject| *subject == at.rkey);
+    let subject = subject.filter(|subject| ensure_valid_did(*subject).is_ok());
+    let subject = subject.ok_or("a close friend who is not the one its key names")?;
+    if at.did != *owner || subject == owner {
+        return Err("a close friend who is not chosen by the owner of the lists");
+    }
+    let follow = |name: &str, from: &str| {
+        let uri = text(value, name)?;
+        let rkey = uri.strip_prefix(&format!("at://{from}/{FOLLOW}/"))?;
+        let is_key = !rkey.is_empty() && !rkey.contains(['/', '\0']);
+        (is_key && uri.len() <= MAX_URI_BYTES).then(|| uri.to_owned())
+    };
+    let follows = follow("/follow", owner).zip(follow("/followedBy", subject));
+    Ok(CloseFriend {
+        subject: subject.to_owned(),
+        follows: follows
+            .ok_or("a close friend without the two follows")?
+            .into(),
+    })
 }
 
 /// The URI and CID of the post a record quotes.
@@ -214,9 +300,20 @@ fn kind(record: &Record) -> Result<Kind, &'static str> {
             _ => Err("a gate that is not of its author's post"),
         }
     };
+    let audience = audience(&at.space);
+    // Lists hold their owner's choices and nothing that is shown to anyone.
+    if audience == Some(Audience::Lists) {
+        return match at.collection.as_str() {
+            CLOSE_FRIEND => close_friend(at, value).map(Kind::CloseFriend),
+            _ => Ok(Kind::Other),
+        };
+    }
     match at.collection.as_str() {
         POST => post(at, value).map(Kind::Post),
         LIKE => subject("space_like", ["like", "like-via-repost"]),
+        REPOST if audience == Some(Audience::CloseFriends) => {
+            Err("a repost of what is shared with close friends")
+        }
         REPOST => subject("space_repost", ["repost", "repost-via-repost"]),
         THREADGATE => gate("hasThreadGate"),
         POSTGATE => gate("hasPostGate"),
@@ -334,18 +431,27 @@ impl Stream {
             limit,
             "reading a space cursor",
             self.client.query_one(
-                "INSERT INTO wintermute.space_source (source, archive) VALUES ($1, $2) \
+                "INSERT INTO wintermute.space_source (source, archive, rules) VALUES ($1, $2, $3) \
                  ON CONFLICT (source) DO UPDATE SET source = EXCLUDED.source \
-                 RETURNING archive, cursor",
-                &[&self.source, &archive],
+                 RETURNING archive, cursor, rules",
+                &[&self.source, &archive, &RULES],
             ),
         )
         .await?;
         self.used = Instant::now();
         if known.get::<_, Option<&str>>(0) == Some(archive) {
             self.cursor = known.get(1);
-            return Ok(());
+        } else {
+            self.start_over(archive, limit).await?;
         }
+        if known.get::<_, i32>(2) < RULES {
+            self.conform(limit).await?;
+        }
+        Ok(())
+    }
+
+    /// Removes everything stored from the syncer, which now serves `archive`, and restarts at 0.
+    async fn start_over(&mut self, archive: &str, limit: Duration) -> Result<(), WintermuteError> {
         tracing::warn!(
             "the stream of {} is served from another archive; removing what was stored of it",
             self.source
@@ -364,6 +470,49 @@ impl Stream {
         self.cursor = 0;
         tracing::warn!("removed {removed} records of {}", self.source);
         Ok(())
+    }
+
+    /// Indexes by the current rules the records stored in lists and in spaces shared with close friends under earlier ones, and notifies no one of them; an interrupted run is safe to repeat.
+    async fn conform(&mut self, limit: Duration) -> Result<(), WintermuteError> {
+        let source = self.source.clone();
+        let later = AUDIENCES
+            .iter()
+            .filter(|named| named.1 != Audience::Mutuals);
+        let later: Vec<String> = later
+            .map(|(name, _)| format!("%/{AUDIENCE}/{name}%"))
+            .collect();
+        tracing::info!("indexing the records of {source} by the current rules");
+        let mut after = String::new();
+        loop {
+            unless_stopping()?;
+            let some = async {
+                let txn = self.client.transaction().await?;
+                take_turn(&txn).await?;
+                let statement = txn.prepare_cached(STORED_IN).await?;
+                let params: [&(dyn ToSql + Sync); 4] = [&source, &after, &later, &CONFORM_ROWS];
+                let stored = txn.query(&statement, &params).await?;
+                for record in stored.iter().filter_map(record_of) {
+                    conform(&txn, &source, &record).await?;
+                }
+                let seen = stored.last().map(|seen| seen.get::<_, String>("uri"));
+                if seen.is_none() {
+                    let statement = txn
+                        .prepare_cached(
+                            "UPDATE wintermute.space_source SET rules = $2 WHERE source = $1",
+                        )
+                        .await?;
+                    txn.execute(&statement, &[&source, &RULES]).await?;
+                }
+                txn.commit().await?;
+                Ok::<_, WintermuteError>(seen)
+            };
+            let seen = within(limit, "indexing stored space records", some).await?;
+            self.used = Instant::now();
+            let Some(seen) = seen else {
+                return Ok(());
+            };
+            after = seen;
+        }
     }
 
     /// Records which archive the stored rows came from, or `None` while they are being removed.
@@ -686,7 +835,59 @@ async fn delete(
     let (_, orphans) = purge(txn, own, &[&at.uri, &source], true).await?;
     promote_all(txn, &orphans, tells).await?;
     // A resend keeps a record's notifications while the record is absent, so a delete removes them here.
-    notify::forget_gone(txn, &at.uri).await
+    notify::forget_gone(txn, &at.uri).await?;
+    if at.collection == CLOSE_FRIEND && audience(&at.space) == Some(Audience::Lists) {
+        refill(txn, &at.space, tells).await?;
+    }
+    Ok(())
+}
+
+/// Indexes a stored record as the current rules say and notifies no one of it: what its space does not allow is removed, and in a list only a choice of a close friend stays indexed.
+async fn conform(
+    txn: &Transaction<'_>,
+    source: &str,
+    record: &Record,
+) -> Result<(), WintermuteError> {
+    let is_listed = audience(&record.at.space) == Some(Audience::Lists);
+    match kind(record) {
+        Err(_) => delete(txn, source, &record.at, false).await,
+        Ok(Kind::CloseFriend(friend)) => choose(txn, record, &friend, false).await,
+        Ok(kind) if is_listed => {
+            delete(txn, source, &record.at, false).await?;
+            Box::pin(put(txn, source, record, kind, false)).await
+        }
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Chooses the waiting records with the smallest URIs while the list `space` has room.
+async fn refill(
+    txn: &Transaction<'_>,
+    space: &SpaceRef,
+    tells: bool,
+) -> Result<(), WintermuteError> {
+    let statement = txn.prepare_cached(WAITING).await?;
+    let (list, mut after) = (space.to_string(), String::new());
+    loop {
+        let params: [&(dyn ToSql + Sync); 5] = [
+            &list,
+            &CLOSE_FRIEND,
+            &MAX_CLOSE_FRIENDS,
+            &space.space_did,
+            &after,
+        ];
+        let waiting = txn.query(&statement, &params).await?;
+        let Some(seen) = waiting.last() else {
+            return Ok(());
+        };
+        // A stored record that chooses no one is passed over, so the search goes on after it.
+        after = seen.get("uri");
+        for record in waiting.iter().filter_map(record_of) {
+            if let Ok(Kind::CloseFriend(friend)) = kind(&record) {
+                choose(txn, &record, &friend, tells).await?;
+            }
+        }
+    }
 }
 
 /// Whether the threadgate of the thread that starts at `root` stops `replier` from replying, by the rules the reference appview applies when it indexes a reply.
@@ -974,7 +1175,10 @@ async fn put(
             .await?;
             notify::forget(txn, record).await?;
             if tells {
+                // Telling the one quoted would tell them who is a close friend.
+                let is_told = audience(&at.space) != Some(Audience::CloseFriends);
                 let allowed = quote.0.as_deref().filter(|_| post.violates != Some(true));
+                let allowed = allowed.filter(|_| is_told);
                 let sort_at = created.as_str().min(time.as_str());
                 notify::post(txn, record, root.0.as_deref(), allowed, sort_at).await?;
             }
@@ -1012,7 +1216,85 @@ async fn put(
             let statement = txn.prepare_cached(&statement).await?;
             txn.execute(&statement, &[&gated]).await?;
         }
+        Kind::CloseFriend(friend) => choose(txn, record, &friend, tells).await?,
         Kind::Other => {}
+    }
+    Ok(())
+}
+
+/// Stores the owner's choice of a close friend, and if `tells` notifies the one chosen: once, and again only when a kept choice comes to name other follows. In a full list it takes the place of the choice with the largest URI, or waits if its own is larger.
+async fn choose(
+    txn: &Transaction<'_>,
+    record: &Record,
+    friend: &CloseFriend,
+    tells: bool,
+) -> Result<(), WintermuteError> {
+    let (at, space) = (&record.at, record.at.space.to_string());
+    let [follow, followed_by] = &friend.follows;
+    let statement = txn
+        .prepare_cached(
+            "SELECT (SELECT ARRAY[\"followUri\", \"followedByUri\"] \
+                     FROM space_close_friend WHERE uri = $1), \
+               (SELECT count(*) FROM (SELECT 1 FROM space_close_friend \
+                  WHERE creator = $2 AND \"spaceUri\" = $3 AND uri <> $1 LIMIT $4) others), \
+               (SELECT max(uri COLLATE \"C\") FROM space_close_friend \
+                  WHERE creator = $2 AND \"spaceUri\" = $3 AND uri <> $1)",
+        )
+        .await?;
+    let params: [&(dyn ToSql + Sync); 4] = [&at.uri, &at.did, &space, &MAX_CLOSE_FRIENDS];
+    let row = txn.query_one(&statement, &params).await?;
+    let (was, others): (Option<Vec<String>>, i64) = (row.get(0), row.get(1));
+    let last: Option<String> = row.get(2);
+    if was.is_none() && others >= MAX_CLOSE_FRIENDS {
+        let Some(last) = last.filter(|last| at.uri < *last) else {
+            tracing::warn!("{} waits: the list is full", at.uri);
+            metrics::SPACE_STREAM_ERRORS_TOTAL
+                .with_label_values(&["full"])
+                .inc();
+            return Ok(());
+        };
+        tracing::warn!(
+            "{last} waits: the list is full and {} comes before it",
+            at.uri
+        );
+        // The notification of the choice that now waits stays, so that taking a place again notifies no one twice; the appview shows it only to one who is chosen.
+        let statement = txn
+            .prepare_cached("DELETE FROM space_close_friend WHERE uri = $1")
+            .await?;
+        txn.execute(&statement, &[&last]).await?;
+    }
+    let created = created(record);
+    let statement = txn
+        .prepare_cached(
+            "INSERT INTO space_close_friend (uri, \"spaceUri\", creator, \"subjectDid\", \
+               \"followUri\", \"followedByUri\", \"createdAt\", \"indexedAt\") \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+             ON CONFLICT (uri) DO UPDATE SET \"followUri\" = EXCLUDED.\"followUri\", \
+               \"followedByUri\" = EXCLUDED.\"followedByUri\", \
+               \"createdAt\" = EXCLUDED.\"createdAt\", \"indexedAt\" = EXCLUDED.\"indexedAt\"",
+        )
+        .await?;
+    txn.execute(
+        &statement,
+        &[
+            &at.uri,
+            &space,
+            &at.did,
+            &friend.subject,
+            follow,
+            followed_by,
+            &created,
+            &record.time,
+        ],
+    )
+    .await?;
+    let is_anew = was.is_some_and(|was| was != friend.follows);
+    if is_anew {
+        notify::forget_all(txn, &at.uri).await?;
+    }
+    if tells {
+        let sort_at = created.as_str().min(record.time.as_str());
+        notify::chosen(txn, record, &friend.subject, &friend.follows, sort_at).await?;
     }
     Ok(())
 }

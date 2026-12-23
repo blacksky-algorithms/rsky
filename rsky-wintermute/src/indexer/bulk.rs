@@ -404,6 +404,14 @@ pub async fn write_reply_notifications_bulk(
     Ok(())
 }
 
+/// The time a day ago, as SQL text that sorts with a stored `sortAt`.
+macro_rules! a_day_ago {
+    () => {
+        "to_char(now() AT TIME ZONE 'UTC' - interval '1 day', 'YYYY-MM-DD\"T\"HH24:MI:SS')"
+    };
+}
+pub(crate) use a_day_ago;
+
 /// A newly indexed post that may fan out `subscribed-post` notifications.
 pub struct SubscribedPostSeed {
     pub did: String,
@@ -420,13 +428,16 @@ pub struct SubscribedPostSeed {
 /// `allowSubscriptions` declaration (default and unknown values: followers) is
 /// enforced here because subscriptions are never revalidated after an unfollow
 /// or a declaration change.
-pub const SUBSCRIBERS: &str = "\
+pub const SUBSCRIBERS: &str = concat!(
+    "\
  JOIN activity_subscription a ON a.\"subjectDid\" = s.did
  LEFT JOIN record r
      ON r.uri = 'at://' || s.did || '/app.bsky.notification.declaration/self'
  WHERE CASE WHEN s.is_reply THEN a.reply ELSE a.post END
    AND a.creator <> s.did
-   AND s.sort_at > to_char(now() AT TIME ZONE 'UTC' - interval '1 day', 'YYYY-MM-DD\"T\"HH24:MI:SS')
+   AND s.sort_at > ",
+    a_day_ago!(),
+    "
    AND EXISTS (
        SELECT 1 FROM follow f
        WHERE f.creator = a.creator AND f.\"subjectDid\" = s.did
@@ -438,7 +449,8 @@ pub const SUBSCRIBERS: &str = "\
            WHERE f.creator = s.did AND f.\"subjectDid\" = a.creator
        )
        ELSE true
-   END";
+   END"
+);
 
 /// Notify every activity subscriber of each post's author.
 pub async fn write_subscribed_post_notifications_bulk(

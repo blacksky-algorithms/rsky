@@ -5,7 +5,7 @@ mod syncer;
 
 use super::message::{self, Change, Event};
 use super::source::{GET_STATUS, Identity, MAX_MESSAGE_BYTES, SUBSCRIBE, Source};
-use super::store::Stream;
+use super::store::{Audience, Stream, audience};
 use super::{SpaceStreamManager, connect_and_stream, follow, store_stream};
 use crate::indexer::labels::Limits;
 use crate::metrics::SPACE_STREAM_ERRORS_TOTAL;
@@ -14,6 +14,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use deadpool_postgres::Pool;
 use futures::StreamExt as _;
+use rsky_syntax::aturi::SpaceRef;
 use secp256k1::{Secp256k1, SecretKey, ecdsa::Signature};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -27,12 +28,14 @@ const SUBSCRIBER: &str = "did:web:wintermute.test";
 const AUDIENCE: &str = "community.blacksky.audience";
 const COMMIT: &str = "network.bsky.jetstream.subscribeEvents#commit";
 const SCOPE: &str = "network.bsky.jetstream.subscribeEvents#scope";
-const TABLES: [&str; 5] = [
+const CLOSE_FRIEND: &str = "community.blacksky.audience.closeFriend";
+const TABLES: [&str; 6] = [
     "space_record",
     "space_post",
     "space_like",
     "space_repost",
     "space_label",
+    "space_close_friend",
 ];
 
 fn database_url() -> String {
@@ -83,6 +86,7 @@ impl World {
             ("follow", "creator", &dids),
             ("activity_subscription", "creator", &dids),
             ("list_item", "creator", &dids),
+            ("audience_left", "\"ownerDid\"", &dids),
             ("wintermute.space_duplicate", "uri", &spaces),
             ("wintermute.space_awaited", "uri", &spaces),
         ] {
@@ -186,6 +190,52 @@ impl World {
             .unwrap();
     }
 
+    /// Ends the follow of `whom` by `who`.
+    async fn unfollows(&self, who: &str, whom: &str) {
+        let client = self.pool.get().await.unwrap();
+        client
+            .execute(
+                "DELETE FROM follow WHERE creator = $1 AND \"subjectDid\" = $2",
+                &[&self.did(who), &self.did(whom)],
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Makes `who` leave the owner's close friends.
+    async fn leaves(&self, who: &str) {
+        let client = self.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO audience_left (\"ownerDid\", did, \"createdAt\") VALUES ($1, $2, 't')",
+                &[&self.owner, &self.did(who)],
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The owner's space for `audience`.
+    fn shared(&self, audience: &str) -> String {
+        format!("at:space/{}/{AUDIENCE}/{audience}", self.owner)
+    }
+
+    /// The owner's record that chooses `who` as a close friend, by the follows `follows` makes between them.
+    fn choice(&self, who: &str) -> Value {
+        let (owner, friend) = (&self.owner, self.did(who));
+        json!({
+            "$type": CLOSE_FRIEND, "subject": friend, "createdAt": "2026-12-16T10:00:00Z",
+            "follow": format!("at://{owner}/app.bsky.graph.follow/{friend}"),
+            "followedBy": format!("at://{friend}/app.bsky.graph.follow/{owner}"),
+        })
+    }
+
+    /// The close friends stored of the test's spaces, each written `space subject`.
+    async fn chosen(&self) -> Vec<String> {
+        let query = "SELECT split_part(\"spaceUri\", '/', 4) || ' ' || \"subjectDid\" \
+                     FROM space_close_friend WHERE uri LIKE $1";
+        self.noted_of(query).await
+    }
+
     /// Makes `who` ask to hear of the posts of `whom`, and of their replies too if `replies`.
     async fn subscribes(&self, who: &str, whom: &str, replies: bool) {
         let (who, whom) = (self.did(who), self.did(whom));
@@ -286,6 +336,23 @@ impl World {
             )
             .await
             .unwrap();
+    }
+
+    /// Stores the record of `who` at `path` in `space` as the test syncer's, with no row derived from it; returns its address.
+    async fn keeps(&self, space: &str, who: &str, path: &str, value: &Value) -> String {
+        let (did, json) = (self.did(who), value.to_string());
+        let (collection, rkey) = path.split_once('/').unwrap();
+        let uri = format!("{space}/{did}/{path}");
+        let client = self.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO space_record (uri, cid, \"spaceUri\", did, collection, rkey, rev, \
+                   json, source, \"indexedAt\") VALUES ($1, 'c', $2, $3, $4, $5, 'v', $6, $7, 't')",
+                &[&uri, &space, &did, &collection, &rkey, &json, &self.source],
+            )
+            .await
+            .unwrap();
+        uri
     }
 
     /// Claims the stream of `source`, waiting for any earlier holder to release it.
@@ -1455,6 +1522,588 @@ async fn those_who_asked_for_an_authors_posts_are_told_of_new_ones_they_may_read
     let mut stream = w.stream().await.telling(true);
     stream.store(&events(&[grouped]), &limits).await.unwrap();
     assert_eq!(w.count().await, 11);
+    assert_eq!(w.told().await, told);
+}
+
+#[test]
+fn an_audience_space_is_for_what_its_key_names() {
+    let of = |space_type: &str, skey: &str| {
+        audience(&SpaceRef {
+            space_did: "did:plc:owner".to_owned(),
+            space_type: space_type.to_owned(),
+            skey: skey.to_owned(),
+        })
+    };
+    for (name, expected) in [
+        ("mutuals", Audience::Mutuals),
+        ("close-friends", Audience::CloseFriends),
+        ("lists", Audience::Lists),
+    ] {
+        assert_eq!(of(AUDIENCE, name), Some(expected));
+        let later = format!("{name}-3kabc2defgh2a");
+        assert_eq!(of(AUDIENCE, &later), Some(expected));
+        assert_eq!(of("com.example.group", name), None);
+        for other in ["-", "-later", "s", "-3kabc2defgh2a-more", "3kabc2defgh2a"] {
+            assert_eq!(of(AUDIENCE, &format!("{name}{other}")), None);
+        }
+    }
+    for other in ["", "main", "close", "friends", "close-3kabc2defgh2a"] {
+        assert_eq!(of(AUDIENCE, other), None);
+    }
+}
+
+/// A commit of the owner's record that chooses `who`, in the owner's space for `audience`, as if the choice were made now.
+fn chooses(w: &World, seq: i64, audience: &str, who: &str) -> String {
+    fresh(&chose(w, seq, audience, who))
+}
+
+/// A commit of the owner's record that chose `who` days ago, in the owner's space for `audience`.
+fn chose(w: &World, seq: i64, audience: &str, who: &str) -> String {
+    let path = format!("{CLOSE_FRIEND}/{}", w.did(who));
+    let space = w.shared(audience);
+    commit(seq, &space, &w.owner, &path, Some(w.choice(who)))
+}
+
+#[tokio::test]
+async fn a_close_friend_is_one_the_owner_of_the_lists_chooses() {
+    let w = world("chosen").await;
+    let mut stream = w.stream().await;
+    let limits = Limits::default();
+    let (lists, bob) = (w.shared("lists"), w.did("bob"));
+    let frames = [
+        chose(&w, 1, "lists", "bob"),
+        chose(&w, 3, "lists-3kabc2defgh2a", "carol"),
+        // A choice kept anywhere but in lists is stored and chooses no one.
+        chose(&w, 5, "mutuals", "dana"),
+        chose(&w, 7, "close-friends", "dana"),
+        commit(
+            9,
+            &w.space_of("owner", "com.example.group"),
+            &w.owner,
+            &format!("{CLOSE_FRIEND}/{}", w.did("dana")),
+            Some(w.choice("dana")),
+        ),
+        // Whatever else is kept in lists is stored and shown to no one.
+        commit(
+            11,
+            &lists,
+            &w.owner,
+            "app.bsky.feed.post/p1",
+            Some(post("hi")),
+        ),
+        commit(
+            13,
+            &lists,
+            &bob,
+            "app.bsky.feed.post/top",
+            Some(post("mine")),
+        ),
+        commit(
+            15,
+            &lists,
+            &w.owner,
+            "app.bsky.feed.repost/s1",
+            Some(json!({})),
+        ),
+    ];
+    stream.store(&events(&frames), &limits).await.unwrap();
+    assert_eq!(w.count().await, 8);
+    assert_eq!(w.chosen().await, ["lists bob", "lists-3kabc2defgh2a carol"]);
+    assert_eq!(w.rows().await.len(), 10);
+    let stored = w
+        .row(
+            "space_close_friend",
+            &format!("{lists}/{}/{CLOSE_FRIEND}/{bob}", w.owner),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stored,
+        json!({
+            "uri": format!("{lists}/{}/{CLOSE_FRIEND}/{bob}", w.owner),
+            "spaceUri": lists,
+            "creator": w.owner,
+            "subjectDid": bob,
+            "followUri": format!("at://{}/app.bsky.graph.follow/{bob}", w.owner),
+            "followedByUri": format!("at://{bob}/app.bsky.graph.follow/{}", w.owner),
+            "createdAt": "2026-12-16T10:00:00.000Z",
+            "indexedAt": at(1),
+        })
+    );
+
+    // A choice that is not the owner's, of the one its key names, by a follow each way, is not kept.
+    let before = errors("invalid");
+    let erin = w.did("erin");
+    let path = format!("{CLOSE_FRIEND}/{erin}");
+    let own = format!("{CLOSE_FRIEND}/{}", w.owner);
+    let mut of_self = w.choice("owner");
+    of_self["subject"] = json!(w.owner);
+    let follow = |from: &str, rkey: &str| format!("at://{from}/app.bsky.graph.follow/{rkey}");
+    let unkept = [
+        (bob.as_str(), path.as_str(), w.choice("erin")),
+        (w.owner.as_str(), own.as_str(), of_self),
+        (w.owner.as_str(), path.as_str(), w.choice("bob")),
+        (
+            w.owner.as_str(),
+            "community.blacksky.audience.closeFriend/erin",
+            w.choice("erin"),
+        ),
+        (w.owner.as_str(), path.as_str(), json!({ "subject": erin })),
+        (w.owner.as_str(), path.as_str(), json!({ "subject": 1 })),
+        (
+            w.owner.as_str(),
+            path.as_str(),
+            with_field(w.choice("erin"), "follow", json!(follow(&erin, &w.owner))),
+        ),
+        (
+            w.owner.as_str(),
+            path.as_str(),
+            with_field(
+                w.choice("erin"),
+                "followedBy",
+                json!(follow(&w.owner, &erin)),
+            ),
+        ),
+        (
+            w.owner.as_str(),
+            path.as_str(),
+            with_field(w.choice("erin"), "follow", json!(follow(&w.owner, ""))),
+        ),
+        (
+            w.owner.as_str(),
+            path.as_str(),
+            with_field(w.choice("erin"), "follow", json!(follow(&w.owner, "a/b"))),
+        ),
+        (
+            w.owner.as_str(),
+            path.as_str(),
+            with_field(
+                w.choice("erin"),
+                "followedBy",
+                json!(follow(&erin, &"a".repeat(super::message::MAX_URI_BYTES))),
+            ),
+        ),
+        (
+            w.owner.as_str(),
+            path.as_str(),
+            with_field(w.choice("erin"), "followedBy", json!(null)),
+        ),
+    ];
+    let mut seq = 17;
+    for (who, path, record) in &unkept {
+        let stored = [
+            chooses(&w, seq, "lists", "erin"),
+            commit(seq + 2, &lists, who, path, Some(record.clone())),
+        ];
+        stream.store(&events(&stored), &limits).await.unwrap();
+        let uri = format!("{lists}/{who}/{path}");
+        assert_eq!(w.row("space_record", &uri).await, None, "{record}");
+        assert_eq!(w.row("space_close_friend", &uri).await, None, "{record}");
+        seq += 4;
+    }
+    assert!(errors("invalid") >= before + 12);
+    // The last took the owner's choice of Erin with it, since it was written in its place.
+    assert_eq!(w.chosen().await, ["lists bob", "lists-3kabc2defgh2a carol"]);
+
+    // A repost is not kept where posts are shared with close friends, and is where they are shared with mutuals.
+    let friends = w.shared("close-friends");
+    let shared = format!("{friends}/{}/app.bsky.feed.post/p1", w.owner);
+    let reposted = [
+        commit(
+            seq,
+            &friends,
+            &w.owner,
+            "app.bsky.feed.post/p1",
+            Some(post("hi")),
+        ),
+        commit(
+            seq + 2,
+            &friends,
+            &bob,
+            "app.bsky.feed.like/l1",
+            Some(about("like", &shared)),
+        ),
+        commit(
+            seq + 4,
+            &friends,
+            &bob,
+            "app.bsky.feed.repost/s1",
+            Some(about("repost", &shared)),
+        ),
+    ];
+    stream.store(&events(&reposted), &limits).await.unwrap();
+    let of_bob = |path: &str| format!("{friends}/{bob}/{path}");
+    assert!(
+        w.row("space_like", &of_bob("app.bsky.feed.like/l1"))
+            .await
+            .is_some()
+    );
+    assert_eq!(
+        w.row("space_record", &of_bob("app.bsky.feed.repost/s1"))
+            .await,
+        None
+    );
+
+    // A delete of the record ends the choice.
+    let gone = commit(
+        seq + 6,
+        &lists,
+        &w.owner,
+        &format!("{CLOSE_FRIEND}/{bob}"),
+        None,
+    );
+    stream.store(&events(&[gone]), &limits).await.unwrap();
+    assert_eq!(w.chosen().await, ["lists-3kabc2defgh2a carol"]);
+}
+
+/// `record` with its field `name` set to `value`.
+fn with_field(mut record: Value, name: &str, value: Value) -> Value {
+    record[name] = value;
+    record
+}
+
+#[tokio::test]
+async fn a_list_keeps_no_more_close_friends_than_it_may() {
+    let w = world("full").await;
+    let mut stream = w.stream().await.telling(true);
+    let limits = Limits::default();
+    let lists = w.shared("lists");
+    let client = w.pool.get().await.unwrap();
+    // These sort before every record that chooses a close friend.
+    client
+        .execute(
+            "INSERT INTO space_close_friend (uri, \"spaceUri\", creator, \"subjectDid\", \
+               \"followUri\", \"followedByUri\", \"createdAt\", \"indexedAt\") \
+             SELECT $1 || '/' || $2 || '/a/' || n, $1, $2, 'did:example:' || n, 'f', 'b', 't', 't' \
+             FROM generate_series(1, 998) n",
+            &[&lists, &w.owner],
+        )
+        .await
+        .unwrap();
+    for who in ["bob", "carol", "dana", "erin"] {
+        w.follows("owner", who).await;
+        w.follows(who, "owner").await;
+    }
+    let kept = || async {
+        let chosen = w.chosen().await;
+        assert_eq!(chosen.len(), 1000);
+        let named = chosen.into_iter().filter(|one| !one.contains("example"));
+        named.collect::<Vec<_>>()
+    };
+    let told = || async {
+        let told = w.told().await;
+        let who = told.iter().filter_map(|one| one.split(' ').next());
+        who.map(str::to_owned).collect::<Vec<_>>()
+    };
+
+    // A full list keeps the choices with the smallest URIs: Erin's waits.
+    let before = errors("full");
+    let frames = [
+        chooses(&w, 1, "lists", "carol"),
+        chooses(&w, 3, "lists", "dana"),
+        chooses(&w, 5, "lists", "erin"),
+    ];
+    stream.store(&events(&frames), &limits).await.unwrap();
+    assert_eq!(kept().await, ["lists carol", "lists dana"]);
+    assert_eq!(told().await, ["carol", "dana"]);
+    assert!(errors("full") > before);
+    assert_eq!(w.count().await, 3);
+
+    // Bob's comes before Dana's, whose choice now waits; the notification she had stays for when it is kept again.
+    let earlier = [chooses(&w, 7, "lists", "bob")];
+    stream.store(&events(&earlier), &limits).await.unwrap();
+    assert_eq!(kept().await, ["lists bob", "lists carol"]);
+    assert_eq!(told().await, ["bob", "carol", "dana"]);
+    let tellings = w.tellings().await;
+
+    // When a choice is deleted, the waiting one with the smallest URI takes its place. A stored record that chooses no one is passed over.
+    let stray = w.did("dan");
+    client
+        .execute(
+            "INSERT INTO space_record (uri, cid, \"spaceUri\", did, collection, rkey, rev, \
+               json, source, \"indexedAt\") \
+             VALUES ($1 || '/' || $2 || '/' || $3 || '/' || $4, 'c', $1, $2, $3, $4, 'v', '{}', \
+               's', 't')",
+            &[&lists, &w.owner, &CLOSE_FRIEND, &stray],
+        )
+        .await
+        .unwrap();
+    let path = format!("{CLOSE_FRIEND}/{}", w.did("carol"));
+    let gone = [commit(8, &lists, &w.owner, &path, None)];
+    stream.store(&events(&gone), &limits).await.unwrap();
+    assert_eq!(kept().await, ["lists bob", "lists dana"]);
+    assert_eq!(told().await, ["bob", "dana"]);
+    // Dana, who was notified before her choice waited, is not notified again.
+    let again = w.tellings().await;
+    assert_eq!(again.len(), 2);
+    assert!(again.iter().all(|id| tellings.contains(id)));
+
+    // One already chosen can still be chosen anew, and a later list starts empty.
+    let frames = [
+        chooses(&w, 10, "lists", "bob"),
+        chooses(&w, 11, "lists-3kabc2defgh2a", "erin"),
+    ];
+    stream.store(&events(&frames), &limits).await.unwrap();
+    assert_eq!(w.chosen().await.len(), 1001);
+    assert_eq!(told().await, ["bob", "dana", "erin"]);
+}
+
+#[tokio::test]
+async fn records_stored_under_earlier_rules_are_indexed_once_and_tell_no_one() {
+    let w = world("earlier").await;
+    let limits = Limits::default();
+    let (lists, friends) = (w.shared("lists"), w.shared("close-friends"));
+    for who in ["bob", "carol"] {
+        w.follows("owner", who).await;
+        w.follows(who, "owner").await;
+    }
+    drop(w.stream().await);
+
+    // An earlier version stored a choice as a record alone, indexed a post in a list, and kept a repost of what is shared with close friends.
+    let choice = |who: &str| format!("{CLOSE_FRIEND}/{}", w.did(who));
+    for who in ["bob", "carol"] {
+        w.keeps(&lists, "owner", &choice(who), &w.choice(who)).await;
+    }
+    let chooses_no_one = w.keeps(&lists, "owner", &choice("dan"), &json!({})).await;
+    let listed = "app.bsky.feed.post/p1";
+    let listed = w.keeps(&lists, "owner", listed, &post("hi")).await;
+    let shared = "app.bsky.feed.post/p2";
+    let shared = w.keeps(&friends, "owner", shared, &post("hi")).await;
+    let repost = about("repost", &shared);
+    let repost = w
+        .keeps(&friends, "bob", "app.bsky.feed.repost/r1", &repost)
+        .await;
+    // More records than one transaction indexes.
+    w.seed(&w.source, &lists, "owner", 201).await;
+    let client = w.pool.get().await.unwrap();
+    for (post, space) in [(&listed, &lists), (&shared, &friends)] {
+        client
+            .execute(
+                "INSERT INTO space_post (uri, cid, \"spaceUri\", creator, \"createdAt\", \
+                   \"indexedAt\") VALUES ($1, 'c', $2, $3, 't', 't')",
+                &[post, space, &w.owner],
+            )
+            .await
+            .unwrap();
+    }
+    client
+        .batch_execute(&format!(
+            "INSERT INTO space_repost (uri, cid, \"spaceUri\", creator, subject, \
+               \"subjectCid\", \"createdAt\", \"indexedAt\") \
+             VALUES ('{repost}', 'c', '{friends}', '{bob}', '{shared}', 'c', 't', 't'); \
+             INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \
+               \"reasonSubject\", \"sortAt\") \
+             VALUES ('{owner}', '{bob}', '{repost}', 'c', 'repost', '{shared}', 't'); \
+             UPDATE wintermute.space_source SET rules = 0 WHERE source = '{source}'",
+            bob = w.did("bob"),
+            owner = w.owner,
+            source = w.source,
+        ))
+        .await
+        .unwrap();
+
+    // When the stream is next adopted, each record is indexed as it would be now.
+    let mut stream = w.stream().await.telling(true);
+    assert_eq!(w.chosen().await, ["lists bob", "lists carol"]);
+    assert!(w.told().await.is_empty());
+    assert_eq!(w.count().await, 205);
+    for gone in [&chooses_no_one, &repost] {
+        assert_eq!(w.row("space_record", gone).await, None);
+    }
+    assert_eq!(w.row("space_repost", &repost).await, None);
+    assert_eq!(w.row("space_post", &listed).await, None);
+    assert!(w.row("space_record", &listed).await.is_some());
+    assert!(w.row("space_post", &shared).await.is_some());
+
+    // A choice deleted afterwards finds no stored choice waiting, so no one is notified of an old one.
+    let gone = [commit(1, &lists, &w.owner, &choice("carol"), None)];
+    stream.store(&events(&gone), &limits).await.unwrap();
+    assert_eq!(w.chosen().await, ["lists bob"]);
+    assert!(w.told().await.is_empty());
+
+    // The syncer resends the list: the choice that returns was made days ago, so no one is told of it now.
+    let sync = json!({ "$type": "x#sync", "seq": 3, "did": w.owner, "space": lists });
+    stream
+        .store(&events(&[frame(&sync)]), &limits)
+        .await
+        .unwrap();
+    assert!(w.chosen().await.is_empty());
+    let back = [chose(&w, 5, "lists", "bob")];
+    stream.store(&events(&back), &limits).await.unwrap();
+    assert_eq!(w.chosen().await, ["lists bob"]);
+    assert!(w.told().await.is_empty());
+    drop(stream);
+
+    // It is done once: a record stored that way later stays as it is.
+    w.keeps(&lists, "owner", &choice("carol"), &w.choice("carol"))
+        .await;
+    drop(w.stream().await);
+    assert_eq!(w.chosen().await, ["lists bob"]);
+}
+
+#[tokio::test]
+async fn one_chosen_as_a_close_friend_is_told_once_for_each_time_they_are_chosen() {
+    let w = world("added").await;
+    let mut stream = w.stream().await.telling(true);
+    let limits = Limits::default();
+    for (who, whom) in [
+        ("owner", "bob"),
+        ("bob", "owner"),
+        ("owner", "carol"),
+        ("owner", "dana"),
+        ("dana", "owner"),
+        ("owner", "erin"),
+        ("erin", "owner"),
+        ("owner", "gail"),
+        ("gail", "owner"),
+    ] {
+        w.follows(who, whom).await;
+    }
+    w.leaves("dana").await;
+    let record = |who: &str| {
+        let lists = w
+            .shared("lists")
+            .replace(&format!("did:plc:{}0", w.name), "");
+        format!("{who} close-friend-added {lists}/owner/{CLOSE_FRIEND}/{who} -")
+    };
+    // Carol does not follow the owner, Dana left, and Frank follows no one.
+    let frames = [
+        chooses(&w, 1, "lists", "bob"),
+        chooses(&w, 3, "lists", "carol"),
+        chooses(&w, 5, "lists", "dana"),
+        chooses(&w, 7, "lists", "frank"),
+    ];
+    stream.store(&events(&frames), &limits).await.unwrap();
+    assert_eq!(w.chosen().await.len(), 4);
+    assert_eq!(w.told().await, [record("bob")]);
+
+    // A replay, and a change that names the same follows, tell no one again.
+    let tellings = w.tellings().await;
+    stream.store(&events(&frames), &limits).await.unwrap();
+    let mut later = w.choice("bob");
+    later["createdAt"] = json!("2026-12-16T11:00:00Z");
+    let path = format!("{CLOSE_FRIEND}/{}", w.did("bob"));
+    let lists = w.shared("lists");
+    let changed = commit(8, &lists, &w.owner, &path, Some(later));
+    stream.store(&events(&[changed]), &limits).await.unwrap();
+    assert_eq!(w.tellings().await, tellings);
+
+    // A choice made days ago tells no one, however late it arrives.
+    let old = chose(&w, 9, "lists", "gail");
+    stream.store(&events(&[old]), &limits).await.unwrap();
+    assert_eq!(w.chosen().await.len(), 5);
+    assert_eq!(w.tellings().await, tellings);
+
+    // One chosen anew by another follow is told again.
+    let again = format!("at://{}/app.bsky.graph.follow/again", w.did("bob"));
+    let client = w.pool.get().await.unwrap();
+    client
+        .execute(
+            "UPDATE follow SET uri = $1 WHERE creator = $2 AND \"subjectDid\" = $3",
+            &[&again, &w.did("bob"), &w.owner],
+        )
+        .await
+        .unwrap();
+    let anew = with_field(w.choice("bob"), "followedBy", json!(again));
+    let anew = fresh(&commit(10, &lists, &w.owner, &path, Some(anew)));
+    stream.store(&events(&[anew]), &limits).await.unwrap();
+    assert_eq!(w.told().await, [record("bob")]);
+    assert_ne!(w.tellings().await, tellings);
+
+    // No one is told unless it is asked for, and a delete takes the notification with the choice.
+    drop(stream);
+    let mut stream = w.stream().await;
+    let quiet = chooses(&w, 11, "lists", "erin");
+    let gone = commit(12, &lists, &w.owner, &path, None);
+    stream
+        .store(&events(&[quiet, gone]), &limits)
+        .await
+        .unwrap();
+    assert_eq!(w.chosen().await.len(), 5);
+    assert_eq!(w.told().await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn only_close_friends_are_told_of_what_is_shared_with_them() {
+    let w = world("friends").await;
+    for (who, whom) in [
+        ("owner", "bob"),
+        ("bob", "owner"),
+        ("owner", "carol"),
+        ("carol", "owner"),
+        ("owner", "dana"),
+        ("dana", "owner"),
+        ("owner", "erin"),
+        ("erin", "owner"),
+        ("owner", "frank"),
+        ("frank", "owner"),
+    ] {
+        w.follows(who, whom).await;
+    }
+    for who in ["bob", "carol", "dana", "erin", "frank", "gina"] {
+        w.subscribes(who, "owner", false).await;
+    }
+    w.subscribes("owner", "bob", true).await;
+    let mut stream = w.stream().await.telling(true);
+    let limits = Limits::default();
+    // Carol is not chosen, Dana left, Erin stopped following, and Frank is chosen by a follow that is no longer his.
+    let friends = w.shared("close-friends");
+    let chosen = [
+        chooses(&w, 1, "lists", "bob"),
+        chooses(&w, 3, "lists", "dana"),
+        chooses(&w, 5, "lists", "erin"),
+        commit(
+            7,
+            &w.shared("lists"),
+            &w.owner,
+            &format!("{CLOSE_FRIEND}/{}", w.did("frank")),
+            Some(with_field(
+                w.choice("frank"),
+                "followedBy",
+                json!(format!("at://{}/app.bsky.graph.follow/old", w.did("frank"))),
+            )),
+        ),
+    ];
+    stream.store(&events(&chosen), &limits).await.unwrap();
+    w.leaves("dana").await;
+    w.unfollows("erin", "owner").await;
+    let client = w.pool.get().await.unwrap();
+    client
+        .execute(
+            "DELETE FROM notification WHERE \"recordUri\" LIKE $1",
+            &[&format!("{}/%", w.shared("lists"))],
+        )
+        .await
+        .unwrap();
+
+    let public = format!("at://{}/app.bsky.feed.post/q1", w.did("hal"));
+    let p1 = format!("{friends}/{}/app.bsky.feed.post/p1", w.owner);
+    let put = |seq: i64, space: &str, who: &str, rkey: &str, record: Value| {
+        let path = format!("app.bsky.feed.post/{rkey}");
+        fresh(&commit(seq, space, &w.did(who), &path, Some(record)))
+    };
+    let mut quoting = reply(&p1, &p1);
+    quoting["embed"] = quote(&public)["embed"].clone();
+    let frames = [
+        put(9, &friends, "owner", "p1", post("for friends")),
+        put(11, &friends, "bob", "r1", quoting),
+        put(13, &w.shared("lists"), "owner", "p2", post("for no one")),
+        put(15, &w.space, "owner", "p3", quote(&public)),
+    ];
+    stream.store(&events(&frames), &limits).await.unwrap();
+    let short = |space: &str| space.replace(&format!("did:plc:{}0", w.name), "");
+    let friends = short(&friends);
+    // The one quoted is told of a quote shared with mutuals and of none shared with close friends.
+    let mut told = vec![
+        format!("bob subscribed-post {friends}/owner/post/p1 -"),
+        format!("owner reply {friends}/bob/post/r1 {friends}/owner/post/p1"),
+        "bob subscribed-post owner/post/p3 -".to_owned(),
+        "carol subscribed-post owner/post/p3 -".to_owned(),
+        "dana subscribed-post owner/post/p3 -".to_owned(),
+        "frank subscribed-post owner/post/p3 -".to_owned(),
+        "hal quote owner/post/p3 at://hal/post/q1".to_owned(),
+    ];
+    told.sort();
     assert_eq!(w.told().await, told);
 }
 
@@ -2820,6 +3469,7 @@ async fn strict(name: &'static str) -> World {
             "follow",
             "list_item",
             "activity_subscription",
+            "audience_left",
         ])
         .map(|table| format!("CREATE TABLE {schema}.{table} (LIKE public.{table} INCLUDING ALL);"))
         .collect();

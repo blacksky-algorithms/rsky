@@ -2147,3 +2147,30 @@ CREATE UNIQUE INDEX audience_space_did_audience_active_idx ON audience_space USI
 CREATE INDEX audience_writer_did_idx ON audience_writer USING btree (did);
 
 CREATE INDEX detached_quote_did_idx ON detached_quote USING btree (did);
+
+CREATE TABLE space_close_friend (
+    uri character varying NOT NULL,
+    "spaceUri" character varying NOT NULL,
+    creator character varying NOT NULL,
+    "subjectDid" character varying NOT NULL,
+    "followUri" character varying NOT NULL,
+    "followedByUri" character varying NOT NULL,
+    "createdAt" character varying NOT NULL,
+    "indexedAt" character varying NOT NULL
+);
+
+CREATE TABLE audience_left (
+    "ownerDid" character varying NOT NULL,
+    did character varying NOT NULL,
+    "createdAt" character varying NOT NULL
+);
+
+ALTER TABLE ONLY space_close_friend
+    ADD CONSTRAINT space_close_friend_pkey PRIMARY KEY (uri);
+
+ALTER TABLE ONLY audience_left
+    ADD CONSTRAINT audience_left_pkey PRIMARY KEY ("ownerDid", did);
+
+CREATE INDEX space_close_friend_creator_subject_idx ON space_close_friend USING btree (creator, "subjectDid");
+
+CREATE INDEX audience_left_did_idx ON audience_left USING btree (did, "createdAt");
