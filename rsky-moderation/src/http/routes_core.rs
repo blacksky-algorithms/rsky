@@ -312,51 +312,6 @@ impl QueryParams {
     }
 }
 
-fn parse_subject_value(subject: &Value) -> Result<ModSubject, ModError> {
-    if subject.get("$type").and_then(Value::as_str) == Some("chat.bsky.convo.defs#messageRef")
-        || subject.get("messageId").is_some()
-    {
-        let did_raw = subject
-            .get("did")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ModError::InvalidRequest("messageRef missing did".to_owned()))?;
-        let message_id = subject
-            .get("messageId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ModError::InvalidRequest("messageRef missing messageId".to_owned()))?
-            .to_owned();
-        let convo_id = subject
-            .get("convoId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        return Ok(ModSubject::ChatMessage {
-            did: Did::parse(did_raw)?,
-            convo_id,
-            message_id,
-        });
-    }
-    if let Some(uri) = subject.get("uri").and_then(Value::as_str) {
-        let cid = match subject.get("cid") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(_) => {
-                return Err(ModError::InvalidRequest("cid must be a string".to_owned()));
-            }
-        };
-        let parsed = ModSubject::parse_record_uri(uri, cid)?;
-        parsed.validate_write_subject()?;
-        return Ok(parsed);
-    }
-    if let Some(did) = subject.get("did").and_then(Value::as_str) {
-        return Ok(ModSubject::Account(Did::parse(did)?));
-    }
-    Err(ModError::InvalidRequest(
-        "subject must contain uri, messageId, or did".to_owned(),
-    ))
-}
-
 fn parse_subject_blob_cids(body: &Value) -> Result<Vec<String>, ModError> {
     match body.get("subjectBlobCids") {
         None | Some(Value::Null) => Ok(Vec::new()),
@@ -403,7 +358,7 @@ async fn create_report(
         .get("subject")
         .cloned()
         .ok_or_else(|| ModError::InvalidRequest("missing subject".to_owned()))?;
-    let subject = parse_subject_value(&raw_subject)?;
+    let subject = ModSubject::from_wire_json(&raw_subject)?;
     let cmd = CreateReportCmd::new(reason_type, reason, subject, raw_subject)?;
     let out = state.host.create_report(&caller, cmd).await?;
     let val = serde_json::to_value(out).map_err(|e| ModError::Internal(e.to_string()))?;
@@ -419,7 +374,7 @@ async fn emit_event(
         .get("subject")
         .cloned()
         .ok_or_else(|| ModError::InvalidRequest("missing subject".to_owned()))?;
-    let subject = parse_subject_value(&raw_subject)?;
+    let subject = ModSubject::from_wire_json(&raw_subject)?;
     let event = body
         .get("event")
         .cloned()
@@ -774,15 +729,41 @@ mod tests {
         let space_rec_uri = "at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2yihcrp6f2c";
         let whole_space_uri = "at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1";
 
-        assert!(parse_subject_value(&json!({"uri": valid_uri})).is_err());
-        assert!(parse_subject_value(&json!({"uri": valid_uri, "cid": ""})).is_err());
-        assert!(parse_subject_value(&json!({"uri": valid_uri, "cid": "not-a-cid"})).is_err());
-        assert!(parse_subject_value(&json!({"uri": valid_uri, "cid": 123})).is_err());
-        assert!(parse_subject_value(&json!({"uri": handle_uri, "cid": valid_cid})).is_err());
+        assert!(ModSubject::from_wire_json(
+            &json!({"$type": "com.atproto.repo.strongRef", "uri": valid_uri})
+        )
+        .is_err());
+        assert!(ModSubject::from_wire_json(
+            &json!({"$type": "com.atproto.repo.strongRef", "uri": valid_uri, "cid": ""})
+        )
+        .is_err());
+        assert!(ModSubject::from_wire_json(
+            &json!({"$type": "com.atproto.repo.strongRef", "uri": valid_uri, "cid": "not-a-cid"})
+        )
+        .is_err());
+        assert!(ModSubject::from_wire_json(
+            &json!({"$type": "com.atproto.repo.strongRef", "uri": valid_uri, "cid": 123})
+        )
+        .is_err());
+        assert!(ModSubject::from_wire_json(
+            &json!({"$type": "com.atproto.repo.strongRef", "uri": handle_uri, "cid": valid_cid})
+        )
+        .is_err());
+        assert!(ModSubject::from_wire_json(&json!({"uri": valid_uri, "cid": valid_cid})).is_err());
+        assert!(ModSubject::from_wire_json(&json!({"$type": "chat.bsky.convo.defs#convoRef", "did": "did:plc:ewvi7nxzyoun6zhxrhs64oiz", "convoId": "c1"})).is_err());
 
-        assert!(parse_subject_value(&json!({"uri": valid_uri, "cid": valid_cid})).is_ok());
-        assert!(parse_subject_value(&json!({"uri": space_rec_uri})).is_ok());
-        assert!(parse_subject_value(&json!({"uri": whole_space_uri})).is_ok());
+        assert!(ModSubject::from_wire_json(
+            &json!({"$type": "com.atproto.repo.strongRef", "uri": valid_uri, "cid": valid_cid})
+        )
+        .is_ok());
+        assert!(ModSubject::from_wire_json(
+            &json!({"$type": "com.atproto.repo.strongRef", "uri": space_rec_uri})
+        )
+        .is_ok());
+        assert!(ModSubject::from_wire_json(
+            &json!({"$type": "com.atproto.repo.strongRef", "uri": whole_space_uri})
+        )
+        .is_ok());
     }
 
     #[test]

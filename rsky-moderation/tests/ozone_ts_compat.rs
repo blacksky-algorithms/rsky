@@ -3471,4 +3471,74 @@ async fn oracle_pr393_remediation_parity() {
             rs_c5["event"], ts_c5["event"]
         );
     }
+
+    // B1: $type-first subject parsing rejects missing/unknown $type on BOTH and fails closed on convoRef.
+    let b1_did = "did:plc:auditb1subj0000000000001";
+    for (label, subj) in [
+        ("missing_type", json!({ "did": b1_did })),
+        (
+            "unknown_type",
+            json!({ "$type": "com.example.unknown#ref", "did": b1_did }),
+        ),
+    ] {
+        let body = json!({
+            "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": label },
+            "subject": subj,
+            "createdBy": LABELER_DID,
+        });
+        let (ts_st, ts_b) = send_ts(
+            &client,
+            ts,
+            "POST",
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            &auth,
+            Some(&body),
+        )
+        .await;
+        let (rs_st, rs_b) = send_json(
+            &rsky_app,
+            "POST",
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            Some(&auth),
+            Some(body),
+        )
+        .await;
+        assert_eq!(
+            (ts_st, rs_st.as_u16()),
+            (400, 400),
+            "B1 {label} must return 400 on both: ts={ts_b} rs={rs_b}"
+        );
+    }
+    let convo_td = json!({
+        "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "convo fail closed" },
+        "subject": { "$type": "chat.bsky.convo.defs#convoRef", "did": b1_did, "convoId": "convo-1" },
+        "createdBy": LABELER_DID,
+    });
+    let (rs_st, rs_b) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(convo_td),
+    )
+    .await;
+    assert_eq!(
+        rs_st,
+        StatusCode::BAD_REQUEST,
+        "B1 convoRef must be 400: {rs_b}"
+    );
+    assert_eq!(rs_b["message"], "Invalid subject");
+    let rs_conn = rsky_pool.get().await.expect("rsky pg");
+    let b1_cnt: i64 = rs_conn
+        .query_one(
+            r#"SELECT count(*) FROM public.moderation_event WHERE "subjectDid" = $1"#,
+            &[&b1_did],
+        )
+        .await
+        .expect("b1 count")
+        .get(0);
+    assert_eq!(
+        b1_cnt, 0,
+        "B1 rejected subjects must write zero moderation events"
+    );
 }

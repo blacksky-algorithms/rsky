@@ -312,6 +312,65 @@ impl ModSubject {
         Ok(())
     }
 
+    /// Parses a wire-format moderation subject (`createReport` / `emitEvent`) by dispatching
+    /// strictly on `$type`, failing closed on `convoRef`, missing `$type`, or unknown `$type`
+    /// so unrecognized subjects can never fall through to an account-level action.
+    pub fn from_wire_json(subject: &serde_json::Value) -> Result<Self, ModError> {
+        let Some(typ) = subject.get("$type").and_then(serde_json::Value::as_str) else {
+            return Err(ModError::InvalidRequest("Invalid subject".to_owned()));
+        };
+        match typ {
+            "com.atproto.admin.defs#repoRef" => {
+                let did = subject
+                    .get("did")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| ModError::InvalidRequest("Invalid subject".to_owned()))?;
+                Ok(Self::Account(Did::parse(did)?))
+            }
+            "com.atproto.repo.strongRef" => {
+                let uri = subject
+                    .get("uri")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| ModError::InvalidRequest("Invalid subject".to_owned()))?;
+                let cid = match subject.get("cid") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(s)) => Some(s.clone()),
+                    Some(_) => {
+                        return Err(ModError::InvalidRequest("cid must be a string".to_owned()));
+                    }
+                };
+                let parsed = Self::parse_record_uri(uri, cid)?;
+                parsed.validate_write_subject()?;
+                Ok(parsed)
+            }
+            "chat.bsky.convo.defs#messageRef" => {
+                let did = subject
+                    .get("did")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| ModError::InvalidRequest("messageRef missing did".to_owned()))?;
+                let message_id = subject
+                    .get("messageId")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ModError::InvalidRequest("messageRef missing messageId".to_owned())
+                    })?
+                    .to_owned();
+                let convo_id = subject
+                    .get("convoId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                Ok(Self::ChatMessage {
+                    did: Did::parse(did)?,
+                    convo_id,
+                    message_id,
+                })
+            }
+            _ => Err(ModError::InvalidRequest("Invalid subject".to_owned())),
+        }
+    }
+
     pub fn canonical_key(&self) -> String {
         match self {
             Self::Account(did) => did.to_string(),
@@ -395,5 +454,65 @@ mod tests {
             .expect("parse")
             .validate_write_subject()
             .is_ok());
+    }
+
+    #[test]
+    fn from_wire_json_dispatches_strictly_on_type_and_rejects_convo_or_missing_type() {
+        use serde_json::json;
+
+        let did = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
+        let valid_cid = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        let valid_uri = format!("at://{did}/app.bsky.feed.post/3k2yihcrp6f2c");
+        let space_uri = format!(
+            "at:space/did:plc:d2mkddsbmnrgr3domzg5qexf/app.bsky.feed.post/skey1/{did}/app.bsky.feed.post/3k2yihcrp6f2c"
+        );
+
+        assert!(matches!(
+            ModSubject::from_wire_json(&json!({
+                "$type": "com.atproto.admin.defs#repoRef",
+                "did": did,
+            })),
+            Ok(ModSubject::Account(_))
+        ));
+        assert!(matches!(
+            ModSubject::from_wire_json(&json!({
+                "$type": "com.atproto.repo.strongRef",
+                "uri": valid_uri,
+                "cid": valid_cid,
+            })),
+            Ok(ModSubject::PublicRecord { .. })
+        ));
+        assert!(matches!(
+            ModSubject::from_wire_json(&json!({
+                "$type": "com.atproto.repo.strongRef",
+                "uri": space_uri,
+            })),
+            Ok(ModSubject::SpaceRecord { .. })
+        ));
+        assert!(matches!(
+            ModSubject::from_wire_json(&json!({
+                "$type": "chat.bsky.convo.defs#messageRef",
+                "did": did,
+                "convoId": "c1",
+                "messageId": "m1",
+            })),
+            Ok(ModSubject::ChatMessage { .. })
+        ));
+
+        for rejected in [
+            json!({ "$type": "chat.bsky.convo.defs#convoRef", "did": did, "convoId": "c1" }),
+            json!({ "did": did }),
+            json!({ "uri": valid_uri, "cid": valid_cid }),
+            json!({ "did": did, "convoId": "c1", "messageId": "m1" }),
+            json!({ "$type": "com.example.unknown#ref", "did": did }),
+            json!({ "$type": "com.atproto.admin.defs#repoRef", "uri": valid_uri }),
+            json!({ "$type": "com.atproto.repo.strongRef", "did": did }),
+        ] {
+            assert_eq!(
+                ModSubject::from_wire_json(&rejected),
+                Err(ModError::InvalidRequest("Invalid subject".to_owned())),
+                "must fail closed on {rejected}"
+            );
+        }
     }
 }
