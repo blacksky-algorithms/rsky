@@ -1,7 +1,7 @@
-//! Writes notifications for space records; whether a recipient may see the record is checked when the notification is read, and only subscribers are also narrowed here to the owner's mutuals.
+//! Writes notifications for space records; whether a recipient may see the record is checked when the notification is read, and only subscribers and those chosen as close friends are also narrowed here to those the space is shared with.
 
 use super::message::{MAX_URI_BYTES, Record};
-use super::store::AUDIENCE;
+use super::store::{Audience, audience};
 use crate::indexer::bulk::SUBSCRIBERS;
 use crate::metrics;
 use crate::types::WintermuteError;
@@ -47,8 +47,19 @@ WHERE a.creator <> b.creator AND b.allowed AND (b.depth = 0 OR a.height = 0 OR N
 ORDER BY a.creator, b.uri, a.height \
 ON CONFLICT (did, \"recordUri\", reason) DO NOTHING";
 
-/// Inserts `subscribed-post` notifications for the post `$2` by `$1` in the audience of `$6`: only to a subscriber who is `$6` or whom `$6` follows and is followed by, since anyone else could not open the post, and to no one already notified of that record.
-static SUBSCRIBED: LazyLock<String> = LazyLock::new(|| {
+/// Whether `$6` chose the subscriber `a` as a close friend by two follows that still stand, and `a` has not left.
+const CHOSEN: &str = "\
+AND EXISTS (SELECT 1 FROM space_close_friend c \
+  WHERE c.creator = $6::varchar AND c.\"subjectDid\" = a.creator \
+    AND EXISTS (SELECT 1 FROM follow f WHERE f.uri = c.\"followUri\" \
+                AND f.creator = c.creator AND f.\"subjectDid\" = c.\"subjectDid\") \
+    AND EXISTS (SELECT 1 FROM follow f WHERE f.uri = c.\"followedByUri\" \
+                AND f.creator = c.\"subjectDid\" AND f.\"subjectDid\" = c.creator)) \
+AND NOT EXISTS (SELECT 1 FROM audience_left l \
+  WHERE l.\"ownerDid\" = $6::varchar AND l.did = a.creator)";
+
+/// Inserts `subscribed-post` notifications for the post `$2` by `$1` in the audience of `$6`: only to a subscriber who is `$6` or whom `$6` follows and is followed by and who meets `chosen`, since anyone else could not open the post, and to no one already notified of that record.
+fn subscribed(chosen: &str) -> String {
     format!(
         "INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \"sortAt\") \
          SELECT a.creator, s.did, s.uri, s.cid, 'subscribed-post', s.sort_at \
@@ -59,12 +70,30 @@ static SUBSCRIBED: LazyLock<String> = LazyLock::new(|| {
              EXISTS (SELECT 1 FROM follow f \
                      WHERE f.creator = a.creator AND f.\"subjectDid\" = $6::varchar) \
              AND EXISTS (SELECT 1 FROM follow f \
-                         WHERE f.creator = $6::varchar AND f.\"subjectDid\" = a.creator))) \
+                         WHERE f.creator = $6::varchar AND f.\"subjectDid\" = a.creator) \
+             {chosen})) \
            AND NOT EXISTS (SELECT 1 FROM notification n \
                            WHERE n.did = a.creator AND n.\"recordUri\" = s.uri) \
          ON CONFLICT (did, \"recordUri\", reason) DO NOTHING"
     )
-});
+}
+
+static SUBSCRIBED_MUTUALS: LazyLock<String> = LazyLock::new(|| subscribed(""));
+static SUBSCRIBED_FRIENDS: LazyLock<String> = LazyLock::new(|| subscribed(CHOSEN));
+
+/// Inserts a `close-friend-added` notification from `$2` to `$1` for the record `$3`, if the follows `$6` and `$7` it names stand, `$1` has not left, and `$1` is not already notified of that record.
+const ADDED: &str = "\
+INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \"sortAt\") \
+SELECT $1::varchar, $2::varchar, $3::varchar, $4, 'close-friend-added', $5 \
+WHERE EXISTS (SELECT 1 FROM follow f WHERE f.uri = $6 \
+              AND f.creator = $2::varchar AND f.\"subjectDid\" = $1::varchar) \
+  AND EXISTS (SELECT 1 FROM follow f WHERE f.uri = $7 \
+              AND f.creator = $1::varchar AND f.\"subjectDid\" = $2::varchar) \
+  AND NOT EXISTS (SELECT 1 FROM audience_left l \
+                  WHERE l.\"ownerDid\" = $2::varchar AND l.did = $1::varchar) \
+  AND NOT EXISTS (SELECT 1 FROM notification n \
+                  WHERE n.did = $1::varchar AND n.\"recordUri\" = $3::varchar) \
+ON CONFLICT (did, \"recordUri\", reason) DO NOTHING";
 
 /// Deletes the notifications for `uri` if no record is stored there any more, and stops waiting for a resend of it.
 pub async fn forget_gone(txn: &Transaction<'_>, uri: &str) -> Result<(), WintermuteError> {
@@ -231,7 +260,7 @@ async fn hidden(txn: &Transaction<'_>, root: &str) -> Result<Vec<String>, Winter
     Ok(hidden.map(str::to_owned).collect())
 }
 
-/// Notifies those who asked to hear of the author's posts; only in an audience space, the one kind whose readers are known here.
+/// Notifies those who asked to hear of the author's posts; only in a space shared with mutuals or close friends, the kinds whose readers are known here.
 async fn subscribers(
     txn: &Transaction<'_>,
     record: &Record,
@@ -239,10 +268,12 @@ async fn subscribers(
     sort_at: &str,
 ) -> Result<(), WintermuteError> {
     let (at, space) = (&record.at, &record.at.space);
-    if space.space_type != AUDIENCE {
-        return Ok(());
-    }
-    let statement = txn.prepare_cached(&SUBSCRIBED).await?;
+    let statement = match audience(space) {
+        Some(Audience::Mutuals) => &SUBSCRIBED_MUTUALS,
+        Some(Audience::CloseFriends) => &SUBSCRIBED_FRIENDS,
+        Some(Audience::Lists) | None => return Ok(()),
+    };
+    let statement = txn.prepare_cached(statement).await?;
     let told = txn
         .execute(
             &statement,
@@ -280,6 +311,34 @@ pub async fn post(
         .await?;
     count("reply", told);
     subscribers(txn, record, root.is_some(), sort_at).await
+}
+
+/// Notifies `subject` that the author of `record` chose them as a close friend by `follows`, the author's follow of them and theirs of the author.
+pub async fn chosen(
+    txn: &Transaction<'_>,
+    record: &Record,
+    subject: &str,
+    follows: &[String; 2],
+    sort_at: &str,
+) -> Result<(), WintermuteError> {
+    let statement = txn.prepare_cached(ADDED).await?;
+    let (at, [follow, followed_by]) = (&record.at, follows);
+    let told = txn
+        .execute(
+            &statement,
+            &[
+                &subject,
+                &at.did,
+                &at.uri,
+                &record.cid,
+                &sort_at,
+                follow,
+                followed_by,
+            ],
+        )
+        .await?;
+    count("close-friend-added", told);
+    Ok(())
 }
 
 /// Notifies the subject's author of a like or repost with `reasons[0]` and the author of the `via` repost with `reasons[1]`; never the actor, one person only once, and no one whom `from`, the like or repost it replaces, already notified.

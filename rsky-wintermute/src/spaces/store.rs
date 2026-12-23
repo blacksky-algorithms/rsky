@@ -9,6 +9,8 @@ use crate::{SHUTDOWN, metrics};
 use deadpool_postgres::{ClientWrapper, Pool, Transaction};
 use rsky_syntax::aturi::{AtUri, SpaceRef};
 use rsky_syntax::datetime::{normalize_datetime, normalize_datetime_always};
+use rsky_syntax::did::ensure_valid_did;
+use rsky_syntax::tid::is_valid_tid;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -23,13 +25,17 @@ const TURN_LOCK_CLASS: i32 = 5;
 const PURGE_ROWS: i64 = 5000;
 
 /// The space type for posts an owner shares with a chosen audience.
-pub(super) const AUDIENCE: &str = "community.blacksky.audience";
+const AUDIENCE: &str = "community.blacksky.audience";
 const POST: &str = "app.bsky.feed.post";
 const LIKE: &str = "app.bsky.feed.like";
 const REPOST: &str = "app.bsky.feed.repost";
 const THREADGATE: &str = "app.bsky.feed.threadgate";
 const POSTGATE: &str = "app.bsky.feed.postgate";
 const LABEL: &str = "com.atproto.label.record";
+const CLOSE_FRIEND: &str = "community.blacksky.audience.closeFriend";
+const FOLLOW: &str = "app.bsky.graph.follow";
+/// The most close friends kept of one list; a record past them is stored and chooses no one.
+const MAX_CLOSE_FRIENDS: i64 = 1000;
 const MAX_LABEL_VALUE_BYTES: usize = 128;
 const DISABLE_RULE: &str = "app.bsky.feed.postgate#disableRule";
 const LIST_RULE: &str = "app.bsky.feed.threadgate#listRule";
@@ -57,6 +63,7 @@ const PURGE_REST: &str = "\
 , liked AS (DELETE FROM space_like WHERE uri IN (SELECT uri FROM gone)) \
 , reposted AS (DELETE FROM space_repost WHERE uri IN (SELECT uri FROM gone)) \
 , labelled AS (DELETE FROM space_label WHERE uri IN (SELECT uri FROM gone)) \
+, chosen AS (DELETE FROM space_close_friend WHERE uri IN (SELECT uri FROM gone)) \
 , duplicated AS (DELETE FROM wintermute.space_duplicate WHERE uri IN (SELECT uri FROM gone)) \
 , ungated AS (UPDATE space_post p SET \
     \"hasThreadGate\" = p.\"hasThreadGate\" AND NOT g.thread, \
@@ -131,7 +138,15 @@ struct Label {
     exp: Option<String>,
 }
 
-/// How a record is indexed, decided by its collection.
+/// The owner's choice of one account as a close friend.
+#[derive(Debug, PartialEq, Eq)]
+struct CloseFriend {
+    subject: String,
+    /// The owner's follow of the subject, then the subject's follow of the owner.
+    follows: [String; 2],
+}
+
+/// How a record is indexed, decided by its collection and by what its space is for.
 #[derive(Debug, PartialEq, Eq)]
 enum Kind {
     Post(Post),
@@ -139,7 +154,57 @@ enum Kind {
     Label(Label),
     /// The `space_post` column that flags this gate, and the URI of the gated post.
     Gate(&'static str, String),
+    CloseFriend(CloseFriend),
     Other,
+}
+
+/// Whom an audience space is shared with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Audience {
+    Mutuals,
+    CloseFriends,
+    /// No one: the owner's lists.
+    Lists,
+}
+
+/// What an audience space is for, by its key: the name of an audience, or that name, a hyphen and a TID.
+pub(super) fn audience(space: &SpaceRef) -> Option<Audience> {
+    if space.space_type != AUDIENCE {
+        return None;
+    }
+    let named = [
+        ("mutuals", Audience::Mutuals),
+        ("close-friends", Audience::CloseFriends),
+        ("lists", Audience::Lists),
+    ];
+    named.into_iter().find_map(|(name, audience)| {
+        let later = space.skey.strip_prefix(name)?;
+        let is_later = later.strip_prefix('-').is_some_and(is_valid_tid);
+        (later.is_empty() || is_later).then_some(audience)
+    })
+}
+
+fn close_friend(at: &Address, value: &Value) -> Result<CloseFriend, &'static str> {
+    let owner = &at.space.space_did;
+    let subject = text(value, "/subject").filter(|subject| *subject == at.rkey);
+    let subject = subject.filter(|subject| ensure_valid_did(*subject).is_ok());
+    let subject = subject.ok_or("a close friend who is not the one its key names")?;
+    if at.did != *owner || subject == owner {
+        return Err("a close friend who is not chosen by the owner of the lists");
+    }
+    let follow = |name: &str, from: &str| {
+        let uri = text(value, name)?;
+        let rkey = uri.strip_prefix(&format!("at://{from}/{FOLLOW}/"))?;
+        let is_key = !rkey.is_empty() && !rkey.contains(['/', '\0']);
+        (is_key && uri.len() <= MAX_URI_BYTES).then(|| uri.to_owned())
+    };
+    let follows = follow("/follow", owner).zip(follow("/followedBy", subject));
+    Ok(CloseFriend {
+        subject: subject.to_owned(),
+        follows: follows
+            .ok_or("a close friend without the two follows")?
+            .into(),
+    })
 }
 
 /// The URI and CID of the post a record quotes.
@@ -214,9 +279,20 @@ fn kind(record: &Record) -> Result<Kind, &'static str> {
             _ => Err("a gate that is not of its author's post"),
         }
     };
+    let audience = audience(&at.space);
+    // Lists hold their owner's choices and nothing that is shown to anyone.
+    if audience == Some(Audience::Lists) {
+        return match at.collection.as_str() {
+            CLOSE_FRIEND => close_friend(at, value).map(Kind::CloseFriend),
+            _ => Ok(Kind::Other),
+        };
+    }
     match at.collection.as_str() {
         POST => post(at, value).map(Kind::Post),
         LIKE => subject("space_like", ["like", "like-via-repost"]),
+        REPOST if audience == Some(Audience::CloseFriends) => {
+            Err("a repost of what is shared with close friends")
+        }
         REPOST => subject("space_repost", ["repost", "repost-via-repost"]),
         THREADGATE => gate("hasThreadGate"),
         POSTGATE => gate("hasPostGate"),
@@ -974,7 +1050,10 @@ async fn put(
             .await?;
             notify::forget(txn, record).await?;
             if tells {
+                // Telling the one quoted would tell them who is a close friend.
+                let is_told = audience(&at.space) != Some(Audience::CloseFriends);
                 let allowed = quote.0.as_deref().filter(|_| post.violates != Some(true));
+                let allowed = allowed.filter(|_| is_told);
                 let sort_at = created.as_str().min(time.as_str());
                 notify::post(txn, record, root.0.as_deref(), allowed, sort_at).await?;
             }
@@ -1012,7 +1091,71 @@ async fn put(
             let statement = txn.prepare_cached(&statement).await?;
             txn.execute(&statement, &[&gated]).await?;
         }
+        Kind::CloseFriend(friend) => choose(txn, record, &friend, tells).await?,
         Kind::Other => {}
+    }
+    Ok(())
+}
+
+/// Stores the owner's choice of a close friend, unless the list is full, and if `tells` notifies the one chosen: once, and again only when they are chosen anew by other follows.
+async fn choose(
+    txn: &Transaction<'_>,
+    record: &Record,
+    friend: &CloseFriend,
+    tells: bool,
+) -> Result<(), WintermuteError> {
+    let (at, space) = (&record.at, record.at.space.to_string());
+    let [follow, followed_by] = &friend.follows;
+    let statement = txn
+        .prepare_cached(
+            "SELECT (SELECT ARRAY[\"followUri\", \"followedByUri\"] \
+                     FROM space_close_friend WHERE uri = $1), \
+               (SELECT count(*) FROM (SELECT 1 FROM space_close_friend \
+                  WHERE creator = $2 AND \"spaceUri\" = $3 AND uri <> $1 LIMIT $4) others)",
+        )
+        .await?;
+    let params: [&(dyn ToSql + Sync); 4] = [&at.uri, &at.did, &space, &MAX_CLOSE_FRIENDS];
+    let row = txn.query_one(&statement, &params).await?;
+    let (was, others): (Option<Vec<String>>, i64) = (row.get(0), row.get(1));
+    if was.is_none() && others >= MAX_CLOSE_FRIENDS {
+        tracing::warn!("{} chooses no one: the list is full", at.uri);
+        metrics::SPACE_STREAM_ERRORS_TOTAL
+            .with_label_values(&["full"])
+            .inc();
+        return Ok(());
+    }
+    let created = created(record);
+    let statement = txn
+        .prepare_cached(
+            "INSERT INTO space_close_friend (uri, \"spaceUri\", creator, \"subjectDid\", \
+               \"followUri\", \"followedByUri\", \"createdAt\", \"indexedAt\") \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+             ON CONFLICT (uri) DO UPDATE SET \"followUri\" = EXCLUDED.\"followUri\", \
+               \"followedByUri\" = EXCLUDED.\"followedByUri\", \
+               \"createdAt\" = EXCLUDED.\"createdAt\", \"indexedAt\" = EXCLUDED.\"indexedAt\"",
+        )
+        .await?;
+    txn.execute(
+        &statement,
+        &[
+            &at.uri,
+            &space,
+            &at.did,
+            &friend.subject,
+            follow,
+            followed_by,
+            &created,
+            &record.time,
+        ],
+    )
+    .await?;
+    let is_anew = was.is_some_and(|was| was != friend.follows);
+    if is_anew {
+        notify::forget_all(txn, &at.uri).await?;
+    }
+    if tells {
+        let sort_at = created.as_str().min(record.time.as_str());
+        notify::chosen(txn, record, &friend.subject, &friend.follows, sort_at).await?;
     }
     Ok(())
 }
