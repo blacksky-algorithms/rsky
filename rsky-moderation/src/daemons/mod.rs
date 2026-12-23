@@ -2521,32 +2521,44 @@ VALUES ('appview_takedown', $1, $3, 'BSKY-TAKEDOWN-3'),
             )
             .await?;
 
-            // Manual partial reverse removes only blob_keep from status.blobCids.
+            // Manual record reverseTakedown replaces subjectBlobCids with all stored status.blobCids
+            // (matching upstream Ozone emitEvent.ts + status.ts), resetting both blob_push_event rows.
             h.emit_event(
                 &VerifiedCaller::LegacyBasicAdmin,
                 EmitEventCmd::new(
                     json!({
                         "$type": "tools.ozone.moderation.defs#modEventReverseTakedown",
-                        "comment": "partial"
+                        "comment": "manual reverse without blob cids"
                     }),
                     subject.clone(),
                     raw_subject.clone(),
                     Did::parse("did:plc:mod")?,
-                    vec![blob_keep.to_owned()],
+                    vec![],
                     None,
                     None,
                 )?,
             )
             .await?;
             let client = pool.get().await?;
-            let after_partial: Value = client
+            let after_manual: Value = client
                 .query_one(
                     r#"SELECT "blobCids" FROM public.moderation_subject_status WHERE did = $1 AND "recordPath" = 'app.bsky.feed.post/timed1'"#,
                     &[&did],
                 )
                 .await?
                 .get(0);
-            assert_eq!(after_partial, json!([blob_rev]));
+            assert_eq!(after_manual, json!([blob_rev, blob_keep]));
+            for blob_cid in [blob_rev, blob_keep] {
+                let row = client
+                    .query_one(
+                        r#"SELECT "takedownRef", "confirmedAt" IS NOT NULL, attempts FROM public.blob_push_event WHERE "subjectDid" = $1 AND "subjectBlobCid" = $2 AND "eventType" = 'pds_takedown'"#,
+                        &[&did, &blob_cid],
+                    )
+                    .await?;
+                assert_eq!(row.get::<_, Option<String>>(0), None);
+                assert!(!row.get::<_, bool>(1));
+                assert_eq!(row.get::<_, i32>(2), 0);
+            }
 
             // Re-takedown with durationInHours=1 and blob_rev, advance clock past expiry, run reverser.
             h.emit_event(
@@ -2586,7 +2598,7 @@ VALUES ('appview_takedown', $1, $3, 'BSKY-TAKEDOWN-3'),
                 )
                 .await?
                 .get(0);
-            assert_eq!(after_exp, json!([]));
+            assert_eq!(after_exp, json!([blob_rev]));
             Ok(())
         }
 

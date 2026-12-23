@@ -2602,4 +2602,126 @@ async fn oracle_pr393_remediation_parity() {
         (200, 200),
         "owner reasonAppeal must succeed on both: ts={ts_body} rs={rs_body}"
     );
+
+    // Record reverseTakedown blob replacement (Fix #3): omitting subjectBlobCids (and passing
+    // partial/different subjectBlobCids) replaces with all status.blobCids on BOTH TS and rsky,
+    // matching upstream Ozone emitEvent.ts + status.ts and resetting all blob_push_event rows.
+    let blob_did = "did:plc:pr393blobrev00000000001";
+    let blob_post = format!("at://{blob_did}/app.bsky.feed.post/blobrev1");
+    let blob_a = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+    let blob_b = "bafkreigaknpexyvxt76zgkitavbwx6ejgfheup5oybpm77f3pxzrvwpfdi";
+    let blob_other = "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for (case_label, rev_blobs) in [
+        ("omitted_subject_blob_cids", None),
+        ("partial_subject_blob_cids", Some(json!([blob_other]))),
+    ] {
+        let td_body = json!({
+            "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": case_label },
+            "subject": { "$type": "com.atproto.repo.strongRef", "uri": blob_post, "cid": valid_cid },
+            "subjectBlobCids": [blob_a, blob_b],
+            "createdBy": LABELER_DID,
+        });
+        let (ts_st, ts_td) = send_ts(
+            &client,
+            ts,
+            "POST",
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            &auth,
+            Some(&td_body),
+        )
+        .await;
+        let (rs_st, rs_td) = send_json(
+            &rsky_app,
+            "POST",
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            Some(&auth),
+            Some(td_body),
+        )
+        .await;
+        assert_eq!(
+            (ts_st, rs_st.as_u16()),
+            (200, 200),
+            "{case_label} takedown: ts={ts_td} rs={rs_td}"
+        );
+
+        let mut rev_body = json!({
+            "event": { "$type": "tools.ozone.moderation.defs#modEventReverseTakedown", "comment": case_label },
+            "subject": { "$type": "com.atproto.repo.strongRef", "uri": blob_post, "cid": valid_cid },
+            "createdBy": LABELER_DID,
+        });
+        if let Some(blobs) = rev_blobs {
+            rev_body["subjectBlobCids"] = blobs;
+        }
+        let (ts_st, ts_rev) = send_ts(
+            &client,
+            ts,
+            "POST",
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            &auth,
+            Some(&rev_body),
+        )
+        .await;
+        let (rs_st, rs_rev) = send_json(
+            &rsky_app,
+            "POST",
+            "/xrpc/tools.ozone.moderation.emitEvent",
+            Some(&auth),
+            Some(rev_body),
+        )
+        .await;
+        assert_eq!(
+            (ts_st, rs_st.as_u16()),
+            (200, 200),
+            "{case_label} reverse: ts={ts_rev} rs={rs_rev}"
+        );
+        assert_eq!(
+            ts_rev["subjectBlobCids"],
+            json!([blob_a, blob_b]),
+            "{case_label}: TS reverse event must carry stored subjectBlobCids"
+        );
+        assert_eq!(
+            rs_rev["subjectBlobCids"], ts_rev["subjectBlobCids"],
+            "{case_label}: rsky reverse event subjectBlobCids must match TS"
+        );
+        for (label, pool) in [("ts", &ts_pool), ("rsky", &rsky_pool)] {
+            let conn = pool.get().await.expect("pg");
+            let status_blobs: Value = conn
+                .query_one(
+                    r#"SELECT "blobCids" FROM public.moderation_subject_status WHERE did = $1 AND "recordPath" = 'app.bsky.feed.post/blobrev1'"#,
+                    &[&blob_did],
+                )
+                .await
+                .expect("blob status")
+                .get(0);
+            assert_eq!(
+                status_blobs,
+                json!([blob_a, blob_b]),
+                "{label} {case_label}: status.blobCids must match upstream Ozone status.ts"
+            );
+            let active_push_rows: i64 = conn
+                .query_one(
+                    r#"SELECT count(*) FROM public.blob_push_event WHERE "subjectDid" = $1 AND "takedownRef" IS NOT NULL"#,
+                    &[&blob_did],
+                )
+                .await
+                .expect("blob push rows")
+                .get(0);
+            assert_eq!(
+                active_push_rows, 0,
+                "{label} {case_label}: all blob_push_event rows must have takedownRef reset to NULL"
+            );
+            let reset_rows: i64 = conn
+                .query_one(
+                    r#"SELECT count(*) FROM public.blob_push_event WHERE "subjectDid" = $1 AND "takedownRef" IS NULL AND "lastAttempted" IS NULL AND attempts = 0"#,
+                    &[&blob_did],
+                )
+                .await
+                .expect("reset blob push rows")
+                .get(0);
+            assert!(
+                reset_rows >= 2,
+                "{label} {case_label}: expected >=2 reset blob_push_event rows, got {reset_rows}"
+            );
+        }
+    }
 }

@@ -1489,7 +1489,57 @@ impl OzonePgStore {
             tx.commit().await?;
             return Ok(None);
         }
-        let event_row = insert_moderation_event_in_tx(&tx, event).await?;
+        let effective_event = if let Ok(kind) =
+            rsky_moderation_core::ozone_sm::OzoneEventType::parse(&event.action)
+        {
+            if kind == rsky_moderation_core::ozone_sm::OzoneEventType::ReverseTakedown
+                && event.subject_uri.is_some()
+                && current.as_ref().is_some_and(|c| c.takendown)
+            {
+                let stored_blobs: Option<Vec<String>> = current
+                    .as_ref()
+                    .and_then(|c| c.blob_cids.as_ref())
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    });
+                let requested_blobs: Vec<String> = event
+                    .subject_blob_cids
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let resolved = rsky_moderation_core::ozone_sm::resolve_event_blob_cids_from_parts(
+                    kind,
+                    true,
+                    true,
+                    stored_blobs.as_deref(),
+                    &requested_blobs,
+                );
+                let mut cloned = event.clone();
+                cloned.subject_blob_cids = if resolved.is_empty() {
+                    None
+                } else {
+                    Some(Value::Array(
+                        resolved.into_iter().map(Value::String).collect(),
+                    ))
+                };
+                std::borrow::Cow::Owned(cloned)
+            } else {
+                std::borrow::Cow::Borrowed(event)
+            }
+        } else {
+            std::borrow::Cow::Borrowed(event)
+        };
+        let event_row = insert_moderation_event_in_tx(&tx, &effective_event).await?;
 
         let effects = compute(&event_row, current.as_ref())?;
         // Upstream reports subject-state conflicts ahead of a duplicate external ID.

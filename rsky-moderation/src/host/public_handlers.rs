@@ -1656,7 +1656,6 @@ mod pg_bridge {
         let uri_owned = subject_uri.map(ToOwned::to_owned);
         let msg_id_owned = subject_message_id.map(ToOwned::to_owned);
         let cid_owned = subject_cid.map(ToOwned::to_owned);
-        let blob_cids_owned: Vec<String> = dedup_blob_cids;
         let actor_owned = created_by.to_owned();
         let now_owned = now_iso.to_owned();
         let tenant_owned = tenant.clone();
@@ -1688,27 +1687,21 @@ mod pg_bridge {
                             }
                         }
                     }
-                    if !blob_cids_owned.is_empty() {
-                        if is_reverse_takedown {
-                            if let Some(blobs) = transition.next_status.blob_cids.as_mut() {
-                                let remove_set: std::collections::HashSet<&str> =
-                                    blob_cids_owned.iter().map(String::as_str).collect();
-                                blobs.retain(|c| !remove_set.contains(c.as_str()));
-                            }
-                        } else {
-                            let blobs = transition
-                                .next_status
-                                .blob_cids
-                                .get_or_insert_with(Vec::new);
-                            let mut existing: std::collections::HashSet<String> =
-                                blobs.iter().cloned().collect();
-                            for c in &blob_cids_owned {
-                                if existing.insert(c.clone()) {
-                                    blobs.push(c.clone());
-                                }
-                            }
-                        }
-                    }
+                    let effective_blob_cids: Vec<String> = ev_row
+                        .subject_blob_cids
+                        .as_ref()
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    rsky_moderation_core::ozone_sm::apply_blob_cids_to_status(
+                        &mut transition.next_status,
+                        &effective_blob_cids,
+                    );
                     let status = if transition.persist_status {
                         Some(sm_record_to_upsert(
                             &transition.next_status,
@@ -1750,7 +1743,7 @@ mod pg_bridge {
                                 }
                             }
                         }
-                    } else if is_record_subject && !blob_cids_owned.is_empty() {
+                    } else if is_record_subject && !effective_blob_cids.is_empty() {
                         if let Some(op) = transition.repo_push_op {
                             match op {
                                 RepoPushOp::Takedown {
@@ -1760,7 +1753,7 @@ mod pg_bridge {
                                     for event_type in
                                         tenant_owned.resolve_takedown_push_targets(&target_services)
                                     {
-                                        for cid in &blob_cids_owned {
+                                        for cid in &effective_blob_cids {
                                             blob_push.push(BlobPushWrite {
                                                 event_type: event_type.to_owned(),
                                                 subject_did: ev_row.subject_did.clone(),
@@ -1774,7 +1767,7 @@ mod pg_bridge {
                                 RepoPushOp::ReverseTakedown { .. } => {
                                     reset_blob_push = Some(BlobPushReset {
                                         subject_did: ev_row.subject_did.clone(),
-                                        blob_cids: blob_cids_owned.clone(),
+                                        blob_cids: effective_blob_cids.clone(),
                                     });
                                 }
                             }

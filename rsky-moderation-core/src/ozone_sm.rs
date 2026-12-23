@@ -361,6 +361,48 @@ pub fn report_tag(reason_type: &str) -> String {
     out
 }
 
+/// Resolves the effective `subjectBlobCids` from raw status fields.
+pub fn resolve_event_blob_cids_from_parts(
+    kind: OzoneEventType,
+    is_record: bool,
+    current_takendown: bool,
+    current_blob_cids: Option<&[String]>,
+    requested: &[String],
+) -> Vec<String> {
+    if kind == OzoneEventType::ReverseTakedown && is_record && current_takendown {
+        return current_blob_cids
+            .map(<[String]>::to_vec)
+            .unwrap_or_default();
+    }
+    requested.to_vec()
+}
+
+/// Resolves the effective `subjectBlobCids` for a moderation event, matching upstream
+/// Ozone's `emitEvent.ts` behavior: reversing a record takedown replaces `subjectBlobCids`
+/// with the status row's stored `blobCids` so all taken-down blobs are restored together.
+pub fn resolve_event_blob_cids(
+    kind: OzoneEventType,
+    is_record: bool,
+    current: Option<&SubjectStatusRecord>,
+    requested: &[String],
+) -> Vec<String> {
+    resolve_event_blob_cids_from_parts(
+        kind,
+        is_record,
+        current.is_some_and(|s| s.takendown),
+        current.and_then(|s| s.blob_cids.as_deref()),
+        requested,
+    )
+}
+
+/// Applies the effective `subjectBlobCids` of an event onto `status.blob_cids`,
+/// matching upstream Ozone `status.ts` (`if (blobCids?.length) status.blobCids = blobCids`).
+pub fn apply_blob_cids_to_status(status: &mut SubjectStatusRecord, effective_blob_cids: &[String]) {
+    if !effective_blob_cids.is_empty() {
+        status.blob_cids = Some(effective_blob_cids.to_vec());
+    }
+}
+
 pub fn is_appeal_report(reason_type: Option<&str>) -> bool {
     reason_type.is_some_and(|r| APPEAL_REASON_TYPES.contains(&r))
 }
@@ -1454,5 +1496,58 @@ mod tests {
             })
         );
         Ok(())
+    }
+
+    #[test]
+    fn resolve_and_apply_blob_cids_replaces_with_stored_blobs_on_record_reverse_takedown() {
+        let mut status =
+            SubjectStatusRecord::new_row(DID, "app.bsky.feed.post/1", Some("bafyrec"), NOW);
+        status.takendown = true;
+        apply_blob_cids_to_status(
+            &mut status,
+            &["bafyblob1".to_owned(), "bafyblob2".to_owned()],
+        );
+        assert_eq!(
+            status.blob_cids,
+            Some(vec!["bafyblob1".to_owned(), "bafyblob2".to_owned()])
+        );
+
+        // Omitting subjectBlobCids on record reverseTakedown resolves to all stored blobCids.
+        let resolved_empty =
+            resolve_event_blob_cids(OzoneEventType::ReverseTakedown, true, Some(&status), &[]);
+        assert_eq!(
+            resolved_empty,
+            vec!["bafyblob1".to_owned(), "bafyblob2".to_owned()]
+        );
+
+        // Passing a partial or different list is also replaced with all stored blobCids.
+        let resolved_partial = resolve_event_blob_cids(
+            OzoneEventType::ReverseTakedown,
+            true,
+            Some(&status),
+            &["bafyother".to_owned()],
+        );
+        assert_eq!(
+            resolved_partial,
+            vec!["bafyblob1".to_owned(), "bafyblob2".to_owned()]
+        );
+
+        // Account subjects keep requested CIDs untouched.
+        let account_res = resolve_event_blob_cids(
+            OzoneEventType::ReverseTakedown,
+            false,
+            Some(&status),
+            &["bafyother".to_owned()],
+        );
+        assert_eq!(account_res, vec!["bafyother".to_owned()]);
+
+        // Matches upstream Ozone status.ts: non-empty effective_blob_cids replaces status.blob_cids.
+        apply_blob_cids_to_status(&mut status, &resolved_empty);
+        assert_eq!(
+            status.blob_cids,
+            Some(vec!["bafyblob1".to_owned(), "bafyblob2".to_owned()])
+        );
+        apply_blob_cids_to_status(&mut status, &["bafyblob1".to_owned()]);
+        assert_eq!(status.blob_cids, Some(vec!["bafyblob1".to_owned()]));
     }
 }
