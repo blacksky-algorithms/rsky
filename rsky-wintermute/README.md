@@ -366,6 +366,10 @@ names the follow between the two accounts in each direction. A list keeps
 A record past them is stored and waits, and takes a place when one is freed.
 In a `close-friends` space a repost gets no row.
 
+Records that a version before 0.22.0 stored in a `lists` or `close-friends`
+space are indexed by these rules once, the next time their syncer's stream
+is read. No one is notified of them.
+
 #### Removal
 
 Only the syncer that sent a record removes it. That happens when the record
@@ -399,8 +403,9 @@ already notified of the post for another reason gets no second row.
 
 A stored choice of a close friend notifies the account it chooses, with the
 reason `close-friend-added`, when both follows it names exist and that
-account has not left. A new version of the record notifies again only when
-it names another follow.
+account has not left. A new version of a kept choice notifies again only
+when it names another follow. A choice that waits for a place in a full list
+keeps its row, so taking a place again notifies no one a second time.
 
 For every other recipient wintermute does not check whether they may see the
 record. The appview checks each row when it reads it and before it sends a

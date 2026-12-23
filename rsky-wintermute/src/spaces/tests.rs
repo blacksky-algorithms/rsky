@@ -338,6 +338,23 @@ impl World {
             .unwrap();
     }
 
+    /// Stores the record of `who` at `path` in `space` as the test syncer's, with no row derived from it; returns its address.
+    async fn keeps(&self, space: &str, who: &str, path: &str, value: &Value) -> String {
+        let (did, json) = (self.did(who), value.to_string());
+        let (collection, rkey) = path.split_once('/').unwrap();
+        let uri = format!("{space}/{did}/{path}");
+        let client = self.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO space_record (uri, cid, \"spaceUri\", did, collection, rkey, rev, \
+                   json, source, \"indexedAt\") VALUES ($1, 'c', $2, $3, $4, $5, 'v', $6, $7, 't')",
+                &[&uri, &space, &did, &collection, &rkey, &json, &self.source],
+            )
+            .await
+            .unwrap();
+        uri
+    }
+
     /// Claims the stream of `source`, waiting for any earlier holder to release it.
     async fn claimed(&self, source: &str) -> Stream {
         let limits = Limits::default();
@@ -1787,11 +1804,12 @@ async fn a_list_keeps_no_more_close_friends_than_it_may() {
     assert!(errors("full") > before);
     assert_eq!(w.count().await, 3);
 
-    // Bob's comes before Dana's, whose choice now waits and tells her nothing.
+    // Bob's comes before Dana's, whose choice now waits; the notification she had stays for when it is kept again.
     let earlier = [chooses(&w, 7, "lists", "bob")];
     stream.store(&events(&earlier), &limits).await.unwrap();
     assert_eq!(kept().await, ["lists bob", "lists carol"]);
-    assert_eq!(told().await, ["bob", "carol"]);
+    assert_eq!(told().await, ["bob", "carol", "dana"]);
+    let tellings = w.tellings().await;
 
     // When a choice is deleted, the waiting one with the smallest URI takes its place. A stored record that chooses no one is passed over.
     let stray = w.did("dan");
@@ -1810,6 +1828,10 @@ async fn a_list_keeps_no_more_close_friends_than_it_may() {
     stream.store(&events(&gone), &limits).await.unwrap();
     assert_eq!(kept().await, ["lists bob", "lists dana"]);
     assert_eq!(told().await, ["bob", "dana"]);
+    // Dana, who was notified before her choice waited, is not notified again.
+    let again = w.tellings().await;
+    assert_eq!(again.len(), 2);
+    assert!(again.iter().all(|id| tellings.contains(id)));
 
     // One already chosen can still be chosen anew, and a later list starts empty.
     let frames = [
@@ -1819,6 +1841,87 @@ async fn a_list_keeps_no_more_close_friends_than_it_may() {
     stream.store(&events(&frames), &limits).await.unwrap();
     assert_eq!(w.chosen().await.len(), 1001);
     assert_eq!(told().await, ["bob", "dana", "erin"]);
+}
+
+#[tokio::test]
+async fn records_stored_under_earlier_rules_are_indexed_once_and_tell_no_one() {
+    let w = world("earlier").await;
+    let limits = Limits::default();
+    let (lists, friends) = (w.shared("lists"), w.shared("close-friends"));
+    for who in ["bob", "carol"] {
+        w.follows("owner", who).await;
+        w.follows(who, "owner").await;
+    }
+    drop(w.stream().await);
+
+    // An earlier version stored a choice as a record alone, indexed a post in a list, and kept a repost of what is shared with close friends.
+    let choice = |who: &str| format!("{CLOSE_FRIEND}/{}", w.did(who));
+    for who in ["bob", "carol"] {
+        w.keeps(&lists, "owner", &choice(who), &w.choice(who)).await;
+    }
+    let chooses_no_one = w.keeps(&lists, "owner", &choice("dan"), &json!({})).await;
+    let listed = "app.bsky.feed.post/p1";
+    let listed = w.keeps(&lists, "owner", listed, &post("hi")).await;
+    let shared = "app.bsky.feed.post/p2";
+    let shared = w.keeps(&friends, "owner", shared, &post("hi")).await;
+    let repost = about("repost", &shared);
+    let repost = w
+        .keeps(&friends, "bob", "app.bsky.feed.repost/r1", &repost)
+        .await;
+    // More records than one transaction indexes.
+    w.seed(&w.source, &lists, "owner", 201).await;
+    let client = w.pool.get().await.unwrap();
+    for (post, space) in [(&listed, &lists), (&shared, &friends)] {
+        client
+            .execute(
+                "INSERT INTO space_post (uri, cid, \"spaceUri\", creator, \"createdAt\", \
+                   \"indexedAt\") VALUES ($1, 'c', $2, $3, 't', 't')",
+                &[post, space, &w.owner],
+            )
+            .await
+            .unwrap();
+    }
+    client
+        .batch_execute(&format!(
+            "INSERT INTO space_repost (uri, cid, \"spaceUri\", creator, subject, \
+               \"subjectCid\", \"createdAt\", \"indexedAt\") \
+             VALUES ('{repost}', 'c', '{friends}', '{bob}', '{shared}', 'c', 't', 't'); \
+             INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \
+               \"reasonSubject\", \"sortAt\") \
+             VALUES ('{owner}', '{bob}', '{repost}', 'c', 'repost', '{shared}', 't'); \
+             UPDATE wintermute.space_source SET rules = 0 WHERE source = '{source}'",
+            bob = w.did("bob"),
+            owner = w.owner,
+            source = w.source,
+        ))
+        .await
+        .unwrap();
+
+    // When the stream is next adopted, each record is indexed as it would be now.
+    let mut stream = w.stream().await.telling(true);
+    assert_eq!(w.chosen().await, ["lists bob", "lists carol"]);
+    assert!(w.told().await.is_empty());
+    assert_eq!(w.count().await, 205);
+    for gone in [&chooses_no_one, &repost] {
+        assert_eq!(w.row("space_record", gone).await, None);
+    }
+    assert_eq!(w.row("space_repost", &repost).await, None);
+    assert_eq!(w.row("space_post", &listed).await, None);
+    assert!(w.row("space_record", &listed).await.is_some());
+    assert!(w.row("space_post", &shared).await.is_some());
+
+    // A choice deleted afterwards finds no stored choice waiting, so no one is notified of an old one.
+    let gone = [commit(1, &lists, &w.owner, &choice("carol"), None)];
+    stream.store(&events(&gone), &limits).await.unwrap();
+    assert_eq!(w.chosen().await, ["lists bob"]);
+    assert!(w.told().await.is_empty());
+    drop(stream);
+
+    // It is done once: a record stored that way later stays as it is.
+    w.keeps(&lists, "owner", &choice("carol"), &w.choice("carol"))
+        .await;
+    drop(w.stream().await);
+    assert_eq!(w.chosen().await, ["lists bob"]);
 }
 
 #[tokio::test]

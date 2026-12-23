@@ -100,6 +100,13 @@ CREATE TABLE IF NOT EXISTS wintermute.space_source (
     archive text,
     cursor bigint NOT NULL DEFAULT 0
 );
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute
+                   WHERE attrelid = 'wintermute.space_source'::regclass
+                     AND attname = 'rules' AND NOT attisdropped) THEN
+        ALTER TABLE wintermute.space_source ADD COLUMN rules integer NOT NULL DEFAULT 0;
+    END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS wintermute.space_duplicate (
     uri text PRIMARY KEY,
     duplicate_of text NOT NULL
