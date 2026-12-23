@@ -174,6 +174,17 @@ pub(crate) async fn do_aux_command(
                         return Ok(format_member_view(&member));
                     }
                     AuxOp::TeamDelete => {
+                        if grant
+                            .actor_did
+                            .as_ref()
+                            .map(rsky_moderation_core::Did::as_str)
+                            == Some(did.as_str())
+                        {
+                            return Err(ModError::Conflict {
+                                code: "CannotDeleteSelf",
+                                msg: "You can not delete yourself from the team".to_owned(),
+                            });
+                        }
                         ozone.delete_member(&did).await?;
                         return Ok(json!({}));
                     }

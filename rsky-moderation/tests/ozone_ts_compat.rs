@@ -566,7 +566,7 @@ async fn oracle_member_rbac_matrix_parity() {
 
     let clock: Arc<dyn rsky_moderation::clock::Clock> =
         Arc::new(rsky_moderation::clock::SystemClock);
-    let (app, ozone, _pool) = build_rsky_app_with_clock(&harness.pg_url, clock).await;
+    let (app, ozone, pool) = build_rsky_app_with_clock(&harness.pg_url, clock).await;
     let now = Utc::now();
     let iat = now.timestamp() - 5;
     let exp = now.timestamp() + 120;
@@ -607,6 +607,21 @@ async fn oracle_member_rbac_matrix_parity() {
             json!({
                 "event": { "$type": "tools.ozone.moderation.defs#modEventEscalate", "comment": "triage" },
                 "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": "did:plc:rbactri22222222222222222" },
+                "createdBy": TRIAGE_DID
+            }),
+            (200u16, 200u16, None),
+        ),
+        (
+            "triage_mute_allowed",
+            &triage_jwt,
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventMute", "durationInHours": 24, "comment": "triage mute" },
+                "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": "did:plc:rbactrimut11111111111111" },
+                "createdBy": TRIAGE_DID
+            }),
+            json!({
+                "event": { "$type": "tools.ozone.moderation.defs#modEventMute", "durationInHours": 24, "comment": "triage mute" },
+                "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": "did:plc:rbactrimut22222222222222" },
                 "createdBy": TRIAGE_DID
             }),
             (200u16, 200u16, None),
@@ -739,6 +754,219 @@ async fn oracle_member_rbac_matrix_parity() {
             );
         }
     }
+
+    // A4: tools.ozone.set.querySets requires Moderator (triage denied, moderator allowed).
+    let triage_set_jwt = format!(
+        "Bearer {}",
+        make_jwt_with_times(TRIAGE_DID, "tools.ozone.set.querySets", iat, exp)
+    );
+    let mod_set_jwt = format!(
+        "Bearer {}",
+        make_jwt_with_times(MOD_DID, "tools.ozone.set.querySets", iat, exp)
+    );
+    let (rs_st, _) = send_json(
+        &app,
+        "GET",
+        "/xrpc/tools.ozone.set.querySets",
+        Some(&triage_set_jwt),
+        None,
+    )
+    .await;
+    let (ts_st, _) = send_ts(
+        &client,
+        &harness.ozone_url,
+        "GET",
+        "/xrpc/tools.ozone.set.querySets",
+        &triage_set_jwt,
+        None,
+    )
+    .await;
+    assert_eq!((rs_st.as_u16(), ts_st), (403, 401));
+    let (rs_st, _) = send_json(
+        &app,
+        "GET",
+        "/xrpc/tools.ozone.set.querySets",
+        Some(&mod_set_jwt),
+        None,
+    )
+    .await;
+    let (ts_st, _) = send_ts(
+        &client,
+        &harness.ozone_url,
+        "GET",
+        "/xrpc/tools.ozone.set.querySets",
+        &mod_set_jwt,
+        None,
+    )
+    .await;
+    assert_eq!((rs_st.as_u16(), ts_st), (200, 200));
+
+    // A5: admin cannot delete self via tools.ozone.team.deleteMember (400 CannotDeleteSelf).
+    let admin_del_jwt = format!(
+        "Bearer {}",
+        make_jwt_with_times(ADMIN_DID, "tools.ozone.team.deleteMember", iat, exp)
+    );
+    let del_self = json!({ "did": ADMIN_DID });
+    let (rs_st, rs_b) = send_json(
+        &app,
+        "POST",
+        "/xrpc/tools.ozone.team.deleteMember",
+        Some(&admin_del_jwt),
+        Some(del_self.clone()),
+    )
+    .await;
+    let (ts_st, ts_b) = send_ts(
+        &client,
+        &harness.ozone_url,
+        "POST",
+        "/xrpc/tools.ozone.team.deleteMember",
+        &admin_del_jwt,
+        Some(&del_self),
+    )
+    .await;
+    assert_eq!(
+        (rs_st.as_u16(), ts_st),
+        (400, 400),
+        "delete self must be 400: rs={rs_b} ts={ts_b}"
+    );
+    assert_eq!(rs_b["error"], "CannotDeleteSelf");
+    assert_eq!(ts_b["error"], "CannotDeleteSelf");
+
+    // A2: Protected tags enforce tag management (modEventTag) and actions on tagged subjects.
+    let pg = pool.get().await.expect("pg");
+    let now_ts = chrono::Utc::now();
+    pg.execute(
+        r#"INSERT INTO public.setting (key, did, value, description, "createdAt", "updatedAt", "managerRole", scope, "createdBy", "lastUpdatedBy")
+           VALUES ('tools.ozone.setting.protectedTags', $1, $2, 'test protected tags', $3, $3, 'tools.ozone.team.defs#roleAdmin', 'instance', $4, $4)"#,
+        &[
+            &LABELER_DID,
+            &json!({ "vip-protected": { "roles": ["tools.ozone.team.defs#roleAdmin"] } }),
+            &now_ts,
+            &ADMIN_DID,
+        ],
+    )
+    .await
+    .expect("insert protectedTags setting");
+    let ptag_did_rs = "did:plc:ptagsubjrsky000000000001";
+    let ptag_did_ts = "did:plc:ptagsubjts00000000000001";
+    for (use_ts, did_s) in [(false, ptag_did_rs), (true, ptag_did_ts)] {
+        let tag_body = json!({
+            "event": { "$type": "tools.ozone.moderation.defs#modEventTag", "add": ["vip-protected"], "remove": [] },
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did_s },
+            "createdBy": ADMIN_DID,
+        });
+        let st = if use_ts {
+            send_ts(
+                &client,
+                &harness.ozone_url,
+                "POST",
+                "/xrpc/tools.ozone.moderation.emitEvent",
+                &admin_jwt,
+                Some(&tag_body),
+            )
+            .await
+            .0
+        } else {
+            send_json(
+                &app,
+                "POST",
+                "/xrpc/tools.ozone.moderation.emitEvent",
+                Some(&admin_jwt),
+                Some(tag_body),
+            )
+            .await
+            .0
+            .as_u16()
+        };
+        assert_eq!(st, 200, "admin tagging protected tag must succeed");
+    }
+    let mod_rem_tag = |did_s: &str| {
+        json!({
+            "event": { "$type": "tools.ozone.moderation.defs#modEventTag", "add": [], "remove": ["vip-protected"] },
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did_s },
+            "createdBy": MOD_DID,
+        })
+    };
+    let (rs_st, rs_b) = send_json(
+        &app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&mod_jwt),
+        Some(mod_rem_tag(ptag_did_rs)),
+    )
+    .await;
+    let (ts_st, ts_b) = send_ts(
+        &client,
+        &harness.ozone_url,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &mod_jwt,
+        Some(&mod_rem_tag(ptag_did_ts)),
+    )
+    .await;
+    assert_eq!(
+        (rs_st.as_u16(), ts_st),
+        (400, 400),
+        "mod removing protected tag must be 400: rs={rs_b} ts={ts_b}"
+    );
+    let mod_td_ptag = |did_s: &str| {
+        json!({
+            "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "blocked" },
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did_s },
+            "createdBy": MOD_DID,
+        })
+    };
+    let (rs_st, rs_b) = send_json(
+        &app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&mod_jwt),
+        Some(mod_td_ptag(ptag_did_rs)),
+    )
+    .await;
+    let (ts_st, ts_b) = send_ts(
+        &client,
+        &harness.ozone_url,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &mod_jwt,
+        Some(&mod_td_ptag(ptag_did_ts)),
+    )
+    .await;
+    assert_eq!(
+        (rs_st.as_u16(), ts_st),
+        (400, 400),
+        "mod takedown on protected-tagged subject must be 400: rs={rs_b} ts={ts_b}"
+    );
+    let admin_td_ptag = |did_s: &str| {
+        json!({
+            "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "allowed" },
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did_s },
+            "createdBy": ADMIN_DID,
+        })
+    };
+    let (rs_st, rs_b) = send_json(
+        &app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&admin_jwt),
+        Some(admin_td_ptag(ptag_did_rs)),
+    )
+    .await;
+    let (ts_st, ts_b) = send_ts(
+        &client,
+        &harness.ozone_url,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &admin_jwt,
+        Some(&admin_td_ptag(ptag_did_ts)),
+    )
+    .await;
+    assert_eq!(
+        (rs_st.as_u16(), ts_st),
+        (200, 200),
+        "admin takedown on protected-tagged subject must succeed: rs={rs_b} ts={ts_b}"
+    );
 }
 
 #[tokio::test]

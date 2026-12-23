@@ -1342,6 +1342,22 @@ RETURNING uri"#,
             .collect()
     }
 
+    pub async fn get_instance_setting_value(
+        &self,
+        key: &str,
+        did: &str,
+    ) -> Result<Option<Value>, ModError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                r#"SELECT value FROM public.setting WHERE key = $1 AND scope = 'instance' AND did = $2 ORDER BY id DESC LIMIT 1"#,
+                &[&key, &did],
+            )
+            .await
+            .map_err(pg_err)?;
+        row.map(|r| r.try_get("value").map_err(pg_err)).transpose()
+    }
+
     pub async fn list_setting_options(
         &self,
         q: &SettingQuery,

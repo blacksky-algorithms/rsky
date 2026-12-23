@@ -8,7 +8,8 @@ use rsky_moderation_core::{
     ActionKind, AuthzDecision, DenyReason, Did, GrantSpec, ModError, ModSubject, ReadDecision,
     SpaceReadFilter, VerifiedCaller,
 };
-use std::collections::{BTreeSet, HashMap};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -16,8 +17,122 @@ pub const ROLE_ADMIN: &str = "tools.ozone.team.defs#roleAdmin";
 pub const ROLE_MODERATOR: &str = "tools.ozone.team.defs#roleModerator";
 pub const ROLE_TRIAGE: &str = "tools.ozone.team.defs#roleTriage";
 pub const ROLE_VERIFIER: &str = "tools.ozone.team.defs#roleVerifier";
+pub const PROTECTED_TAG_SETTING_KEY: &str = "tools.ozone.setting.protectedTags";
 
 const FEED_GENERATOR_COLLECTION: &str = "app.bsky.feed.generator";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProtectedTagRule {
+    pub roles: Option<Vec<String>>,
+    pub moderators: Option<Vec<String>>,
+}
+
+pub type ProtectedTagSetting = BTreeMap<String, ProtectedTagRule>;
+
+pub fn parse_protected_tags(val: &Value) -> Option<ProtectedTagSetting> {
+    let obj = val.as_object()?;
+    let mut out = BTreeMap::new();
+    for (tag, cfg) in obj {
+        let Some(cfg_obj) = cfg.as_object() else {
+            continue;
+        };
+        let roles = cfg_obj.get("roles").and_then(Value::as_array).map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        });
+        let moderators = cfg_obj
+            .get("moderators")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            });
+        out.insert(tag.clone(), ProtectedTagRule { roles, moderators });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+pub fn assert_protected_tag_action(
+    protected_tags: &ProtectedTagSetting,
+    subject_tags: &[String],
+    action_author: &str,
+    flags: RoleFlags,
+) -> Result<(), ModError> {
+    for tag in subject_tags {
+        let Some(rule) = protected_tags.get(tag) else {
+            continue;
+        };
+        if let Some(mods) = &rule.moderators {
+            if !mods.iter().any(|m| m == action_author) {
+                return Err(ModError::InvalidRequest(format!(
+                    "Not allowed to action on protected tag: {tag}"
+                )));
+            }
+        }
+        if let Some(roles) = &rule.roles {
+            if flags.is_admin {
+                if !roles.iter().any(|r| r == ROLE_ADMIN) {
+                    return Err(ModError::InvalidRequest(format!(
+                        "Not allowed to action on protected tag: {tag}"
+                    )));
+                }
+            } else if flags.is_moderator {
+                if !roles.iter().any(|r| r == ROLE_MODERATOR) {
+                    return Err(ModError::InvalidRequest(format!(
+                        "Not allowed to action on protected tag: {tag}"
+                    )));
+                }
+            } else if flags.is_triage && !roles.iter().any(|r| r == ROLE_TRIAGE) {
+                return Err(ModError::InvalidRequest(format!(
+                    "Not allowed to action on protected tag: {tag}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn assert_tag_auth(
+    protected_tags: &ProtectedTagSetting,
+    add: &[String],
+    remove: &[String],
+    caller_did: Option<&str>,
+    flags: RoleFlags,
+) -> Result<(), ModError> {
+    if flags.is_admin {
+        return Ok(());
+    }
+    for (tag, rule) in protected_tags {
+        if !add.iter().any(|t| t == tag) && !remove.iter().any(|t| t == tag) {
+            continue;
+        }
+        if let Some(mods) = &rule.moderators {
+            if caller_did.is_none_or(|d| !mods.iter().any(|m| m == d)) {
+                return Err(ModError::InvalidRequest(format!(
+                    "Not allowed to manage tag: {tag}"
+                )));
+            }
+        }
+        if let Some(roles) = &rule.roles {
+            if flags.is_moderator {
+                if !roles.iter().any(|r| r == ROLE_MODERATOR) {
+                    return Err(ModError::InvalidRequest(format!(
+                        "Can not manage tag {tag} with moderator role"
+                    )));
+                }
+            } else if flags.is_triage && !roles.iter().any(|r| r == ROLE_TRIAGE) {
+                return Err(ModError::InvalidRequest(format!(
+                    "Can not manage tag {tag} with triage role"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RoleFlags {
@@ -76,7 +191,8 @@ fn required_access(action: ActionKind) -> Access {
         ActionKind::TeamWrite => Access::Admin,
         ActionKind::CommunicationRead
         | ActionKind::CommunicationWrite
-        | ActionKind::SafelinkWrite => Access::Moderator,
+        | ActionKind::SafelinkWrite
+        | ActionKind::SetRead => Access::Moderator,
         ActionKind::VerificationWrite => Access::Verifier,
         ActionKind::EmitEvent(_)
         | ActionKind::InboxReadOther
@@ -91,8 +207,7 @@ fn required_access(action: ActionKind) -> Access {
         | ActionKind::AppViewProxy
         | ActionKind::SafelinkRead
         | ActionKind::VerificationRead
-        | ActionKind::SettingRead
-        | ActionKind::SetRead => Access::Staff,
+        | ActionKind::SettingRead => Access::Staff,
     }
 }
 
@@ -141,13 +256,31 @@ pub fn check_emit_event(
         | OzoneEventType::Comment
         | OzoneEventType::Tag
         | OzoneEventType::Report
-        | OzoneEventType::PriorityScore => Ok(()),
-        OzoneEventType::Takedown | OzoneEventType::ReverseTakedown | OzoneEventType::Divert => {
+        | OzoneEventType::PriorityScore
+        | OzoneEventType::Mute
+        | OzoneEventType::Unmute
+        | OzoneEventType::MuteReporter
+        | OzoneEventType::UnmuteReporter
+        | OzoneEventType::Email
+        | OzoneEventType::ResolveAppeal
+        | OzoneEventType::ScheduleTakedown
+        | OzoneEventType::CancelScheduledTakedown
+        | OzoneEventType::AgeAssurance
+        | OzoneEventType::Account
+        | OzoneEventType::Record
+        | OzoneEventType::Identity => Ok(()),
+        OzoneEventType::Takedown | OzoneEventType::ReverseTakedown => {
             if !flags.is_moderator {
                 return deny("Must be a full moderator to take this type of action");
             }
             if !flags.is_admin && is_feed_generator(subject) {
                 return deny("Must be a full admin to take this type of action on feed generators");
+            }
+            Ok(())
+        }
+        OzoneEventType::Divert => {
+            if !flags.is_moderator {
+                return deny("Must be a full moderator to take this type of action");
             }
             Ok(())
         }
@@ -157,44 +290,15 @@ pub fn check_emit_event(
             }
             Ok(())
         }
-        OzoneEventType::Email => {
+        OzoneEventType::AgeAssuranceOverride => {
             if !flags.is_moderator {
-                return deny("Must be a full moderator to send emails");
+                return deny("Must be a full moderator to override age assurance");
             }
             Ok(())
         }
-        OzoneEventType::ResolveAppeal => {
+        OzoneEventType::AgeAssurancePurge => {
             if !flags.is_moderator {
-                return deny("Must be a full moderator to resolve appeals");
-            }
-            Ok(())
-        }
-        OzoneEventType::Mute
-        | OzoneEventType::Unmute
-        | OzoneEventType::MuteReporter
-        | OzoneEventType::UnmuteReporter => {
-            if !flags.is_moderator {
-                return deny("Must be a full moderator to mute or unmute subjects");
-            }
-            Ok(())
-        }
-        OzoneEventType::ScheduleTakedown | OzoneEventType::CancelScheduledTakedown => {
-            if !flags.is_moderator {
-                return deny("Must be a full moderator to manage scheduled actions");
-            }
-            Ok(())
-        }
-        OzoneEventType::AgeAssurance
-        | OzoneEventType::AgeAssuranceOverride
-        | OzoneEventType::AgeAssurancePurge => {
-            if !flags.is_moderator {
-                return deny("Must be a full moderator to manage age assurance");
-            }
-            Ok(())
-        }
-        OzoneEventType::Account | OzoneEventType::Record | OzoneEventType::Identity => {
-            if !flags.is_moderator {
-                return deny("Must be a full moderator to emit lifecycle events");
+                return deny("Must be a moderator to purge age assurance events");
             }
             Ok(())
         }
@@ -440,9 +544,11 @@ mod tests {
             (TRIAGE, ActionKind::QueryStatuses, true),
             (TRIAGE, ActionKind::TeamRead, true),
             (TRIAGE, ActionKind::TeamWrite, false),
+            (TRIAGE, ActionKind::SetRead, false),
             (TRIAGE, ActionKind::CommunicationWrite, false),
             (TRIAGE, ActionKind::VerificationWrite, false),
             (MODERATOR, ActionKind::TeamWrite, false),
+            (MODERATOR, ActionKind::SetRead, true),
             (MODERATOR, ActionKind::SafelinkWrite, true),
             (MODERATOR, ActionKind::VerificationWrite, false),
             (VERIFIER, ActionKind::VerificationWrite, true),
@@ -517,22 +623,22 @@ mod tests {
             (OzoneEventType::PriorityScore, true, true, true),
             (OzoneEventType::Takedown, false, true, false),
             (OzoneEventType::ReverseTakedown, false, true, false),
-            (OzoneEventType::Divert, false, true, false),
+            (OzoneEventType::Divert, false, true, true),
             (OzoneEventType::Label, false, true, true),
-            (OzoneEventType::Email, false, true, true),
-            (OzoneEventType::ResolveAppeal, false, true, true),
-            (OzoneEventType::Mute, false, true, true),
-            (OzoneEventType::Unmute, false, true, true),
-            (OzoneEventType::MuteReporter, false, true, true),
-            (OzoneEventType::UnmuteReporter, false, true, true),
-            (OzoneEventType::ScheduleTakedown, false, true, true),
-            (OzoneEventType::CancelScheduledTakedown, false, true, true),
-            (OzoneEventType::AgeAssurance, false, true, true),
+            (OzoneEventType::Email, true, true, true),
+            (OzoneEventType::ResolveAppeal, true, true, true),
+            (OzoneEventType::Mute, true, true, true),
+            (OzoneEventType::Unmute, true, true, true),
+            (OzoneEventType::MuteReporter, true, true, true),
+            (OzoneEventType::UnmuteReporter, true, true, true),
+            (OzoneEventType::ScheduleTakedown, true, true, true),
+            (OzoneEventType::CancelScheduledTakedown, true, true, true),
+            (OzoneEventType::AgeAssurance, true, true, true),
             (OzoneEventType::AgeAssuranceOverride, false, true, true),
             (OzoneEventType::AgeAssurancePurge, false, true, true),
-            (OzoneEventType::Account, false, true, true),
-            (OzoneEventType::Record, false, true, true),
-            (OzoneEventType::Identity, false, true, true),
+            (OzoneEventType::Account, true, true, true),
+            (OzoneEventType::Record, true, true, true),
+            (OzoneEventType::Identity, true, true, true),
             (
                 OzoneEventType::RevokeAccountCredentials,
                 false,
@@ -618,5 +724,69 @@ mod tests {
             .can_read_public
         );
         Ok(())
+    }
+
+    #[test]
+    fn protected_tag_action_and_tag_auth_match_upstream_rules() {
+        let parsed = parse_protected_tags(&serde_json::json!({
+            "vip": { "roles": [ROLE_ADMIN] },
+            "partner": { "moderators": [ADMIN] },
+        }))
+        .expect("parsed");
+
+        assert!(assert_protected_tag_action(
+            &parsed,
+            &["vip".to_owned()],
+            ADMIN,
+            RoleFlags::from_role(ROLE_ADMIN)
+        )
+        .is_ok());
+        assert!(assert_protected_tag_action(
+            &parsed,
+            &["vip".to_owned()],
+            MODERATOR,
+            RoleFlags::from_role(ROLE_MODERATOR)
+        )
+        .is_err());
+        assert!(assert_protected_tag_action(
+            &parsed,
+            &["partner".to_owned()],
+            MODERATOR,
+            RoleFlags::from_role(ROLE_ADMIN)
+        )
+        .is_err());
+        assert!(assert_protected_tag_action(
+            &parsed,
+            &["partner".to_owned()],
+            ADMIN,
+            RoleFlags::ADMIN_TOKEN
+        )
+        .is_ok());
+
+        // Admins bypass tag management restrictions; moderators/triage are enforced.
+        assert!(assert_tag_auth(
+            &parsed,
+            &["vip".to_owned()],
+            &[],
+            Some(ADMIN),
+            RoleFlags::from_role(ROLE_ADMIN)
+        )
+        .is_ok());
+        assert!(assert_tag_auth(
+            &parsed,
+            &["vip".to_owned()],
+            &[],
+            Some(MODERATOR),
+            RoleFlags::from_role(ROLE_MODERATOR)
+        )
+        .is_err());
+        assert!(assert_tag_auth(
+            &parsed,
+            &[],
+            &["partner".to_owned()],
+            Some(MODERATOR),
+            RoleFlags::from_role(ROLE_MODERATOR)
+        )
+        .is_err());
     }
 }

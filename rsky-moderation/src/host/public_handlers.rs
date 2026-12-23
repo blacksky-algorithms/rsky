@@ -81,6 +81,7 @@ pub(crate) async fn do_create_report(
                     created_by: &reported_by,
                     now_iso: &created_at,
                     tenant: host.tenant(),
+                    protected_tags: None,
                 },
             )
             .await?;
@@ -204,6 +205,64 @@ where
                 }
                 _ => {}
             }
+            let protected_tags_check = if matches!(
+                ev_kind,
+                OzoneEventType::Takedown
+                    | OzoneEventType::ReverseTakedown
+                    | OzoneEventType::Label
+                    | OzoneEventType::Tag
+            ) {
+                let raw = ozone
+                    .get_instance_setting_value(
+                        crate::authz::ozone_member::PROTECTED_TAG_SETTING_KEY,
+                        host.tenant().labeler_did.as_str(),
+                    )
+                    .await?;
+                if let Some(protected) = raw
+                    .as_ref()
+                    .and_then(crate::authz::ozone_member::parse_protected_tags)
+                {
+                    let flags = match grant.actor_did.as_ref() {
+                        Some(actor_did) => ozone
+                            .get_member(actor_did.as_str())
+                            .await?
+                            .map(|m| crate::authz::ozone_member::RoleFlags::from_role(&m.role))
+                            .unwrap_or_default(),
+                        None => crate::authz::ozone_member::RoleFlags::ADMIN_TOKEN,
+                    };
+                    if ev_kind == OzoneEventType::Tag {
+                        let str_vec = |key: &str| -> Vec<String> {
+                            cmd.event
+                                .get(key)
+                                .and_then(Value::as_array)
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(ToOwned::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        };
+                        crate::authz::ozone_member::assert_tag_auth(
+                            &protected,
+                            &str_vec("add"),
+                            &str_vec("remove"),
+                            grant
+                                .actor_did
+                                .as_ref()
+                                .map(rsky_moderation_core::Did::as_str),
+                            flags,
+                        )?;
+                        None
+                    } else {
+                        Some((protected, flags))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let commit = commit_public_event_if(
                 ozone,
                 PublicEventInput {
@@ -215,6 +274,7 @@ where
                     created_by: cmd.created_by.as_str(),
                     now_iso: &now_iso,
                     tenant: host.tenant(),
+                    protected_tags: protected_tags_check,
                 },
                 precondition,
             )
@@ -1490,6 +1550,10 @@ mod pg_bridge {
         pub created_by: &'a str,
         pub now_iso: &'a str,
         pub tenant: &'a crate::config::TenantConfig,
+        pub protected_tags: Option<(
+            crate::authz::ozone_member::ProtectedTagSetting,
+            crate::authz::ozone_member::RoleFlags,
+        )>,
     }
 
     pub(super) async fn commit_public_event(
@@ -1520,6 +1584,7 @@ mod pg_bridge {
             created_by,
             now_iso,
             tenant,
+            protected_tags,
         } = input;
         let subject_type = subject.subject_type.as_str();
         let subject_did = subject.subject_did.as_str();
@@ -1703,6 +1768,26 @@ mod pg_bridge {
                 &new_event,
                 precondition,
                 move |ev_row, current_row| {
+                    if let Some((ref protected, flags)) = protected_tags {
+                        if let Some(tags) = current_row
+                            .and_then(|r| r.tags.as_ref())
+                            .and_then(Value::as_array)
+                        {
+                            let subject_tags: Vec<String> = tags
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .collect();
+                            if !subject_tags.is_empty() {
+                                crate::authz::ozone_member::assert_protected_tag_action(
+                                    protected,
+                                    &subject_tags,
+                                    &actor_owned,
+                                    flags,
+                                )?;
+                            }
+                        }
+                    }
                     let current_sm = current_row.map(row_to_sm_record);
                     let mut transition = compute_transition(
                         current_sm.as_ref(),
