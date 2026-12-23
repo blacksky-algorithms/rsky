@@ -40,8 +40,17 @@ pub fn sha256_to_cid(hash: Vec<u8>) -> Cid {
     cid
 }
 
-pub fn verify_cid_sha256(cid_str: &str, bytes: &[u8]) -> Result<()> {
+fn verify_cid_sha256_with_codec(
+    cid_str: &str,
+    bytes: &[u8],
+    expected_codec: Option<u64>,
+) -> Result<()> {
     let cid = parse_cid(cid_str)?;
+    if let Some(codec) = expected_codec {
+        if cid.codec() != codec {
+            bail!("unsupported CID codec");
+        }
+    }
     let hash = cid.hash();
     if hash.code() != SHA2_256 || hash.digest().len() != 32 {
         bail!("unsupported CID multihash");
@@ -53,20 +62,12 @@ pub fn verify_cid_sha256(cid_str: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub fn verify_cid_sha256(cid_str: &str, bytes: &[u8]) -> Result<()> {
+    verify_cid_sha256_with_codec(cid_str, bytes, None)
+}
+
 pub fn verify_raw_cid_sha256(cid_str: &str, bytes: &[u8]) -> Result<()> {
-    let cid = parse_cid(cid_str)?;
-    if cid.codec() != RAWCODEC {
-        bail!("unsupported CID codec");
-    }
-    let hash = cid.hash();
-    if hash.code() != SHA2_256 || hash.digest().len() != 32 {
-        bail!("unsupported CID multihash");
-    }
-    let actual = Sha256::digest(bytes);
-    if actual.as_slice() != hash.digest() {
-        bail!("CID digest mismatch");
-    }
-    Ok(())
+    verify_cid_sha256_with_codec(cid_str, bytes, Some(RAWCODEC))
 }
 
 #[cfg(test)]

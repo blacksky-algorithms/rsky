@@ -34,7 +34,6 @@ pub const REQUIRED_OZONE_TABLES: &[&str] = &[
 
 pub const REQUIRED_OZONE_MATVIEWS: &[&str] = &[
     "account_events_stats",
-    "record_events_stats",
     "account_record_events_stats",
     "account_record_status_stats",
 ];
@@ -303,7 +302,7 @@ mod tests {
     #[test]
     fn required_object_lists_have_expected_counts() {
         assert_eq!(REQUIRED_OZONE_TABLES.len(), 22);
-        assert_eq!(REQUIRED_OZONE_MATVIEWS.len(), 4);
+        assert_eq!(REQUIRED_OZONE_MATVIEWS.len(), 3);
     }
 
     #[test]

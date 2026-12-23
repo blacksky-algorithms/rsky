@@ -7,7 +7,7 @@ wildcards = "allow"
 deny = [
     { name = "secp256k1", wrappers = ["rsky-crypto", "rsky-oauth", "rsky-common", "rsky-space", "rsky-lexicon", "rsky-identity"] },
     { name = "p256", wrappers = ["rsky-crypto", "rsky-oauth", "rsky-space"] },
-    { name = "k256", wrappers = ["rsky-crypto", "rsky-oauth", "rsky-space"] },
+    { name = "k256" },
     { name = "hmac", wrappers = ["rsky-oauth", "rsky-space", "postgres-protocol", "hkdf", "rfc6979"] },
     { name = "hkdf", wrappers = ["rsky-space", "elliptic-curve"] },
     { name = "serde_cbor", wrappers = ["rsky-lexicon"] },

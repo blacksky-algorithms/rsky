@@ -102,6 +102,10 @@ The following Ozone `0.10.9` routes are not implemented in `rsky-moderation`. Un
 - **`/xrpc/_health`:** Returns the static crate version without executing a live database `SELECT 1` readiness probe.
 - **Scheduled actions (`scheduled_action`):** `scheduled_action` rows are **not** executed (no scheduler routes or executor daemon). At startup, `rsky-ozone` fails closed if pending `scheduled_action` rows exist in Postgres; setting `RSKY_MOD_ALLOW_PENDING_SCHEDULED_ACTIONS=1` (or `true`/`TRUE`/`yes`) overrides the boot guard and logs an `ERROR` warning.
 - **`modTool` and `externalId` on `emitEvent`:** Public `emitEvent` parses, persists, and renders `modTool` and deduplicates `externalId`. Permissioned-space moderation events do not carry `modTool` or `externalId`.
+- **Service JWT temporal bounds:** `verify_service_jwt` caps remaining TTL at `3600s` (matching PDS `getServiceAuth` limits) and validates `iat` (`iat <= now + 60`, `iat <= exp`) when present, whereas upstream `@atproto/xrpc-server` checks `exp` only.
+- **DID `iss` fragment routing:** Bare DIDs and `#atproto` resolve `#atproto`, `#atproto_labeler` resolves `#atproto_label`, and any other fragment is rejected with `BadJwtIss`. This is purely additive over Ozone `0.10.9` (which fails DID resolution on any `#fragment`), so rollback would be one-way only if callers start relying on fragment-bearing `iss`.
+- **Negative `durationInHours`:** Rejected with `400 InvalidRequest` rather than matching upstream Ozone `0.10.9`'s `200` past-timestamp behavior.
+- **Queue router lookback:** Scans a bounded `1,000`-ID lookback with `NOT EXISTS` and monotonic cursor advancement; a report transaction held open while more than `1,000` subsequent reports commit falls outside the lookback window.
 
 ## Environment Variables
 
