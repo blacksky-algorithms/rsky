@@ -81,6 +81,7 @@ impl World {
         for (table, column, like) in [
             ("record", "did", &dids),
             ("follow", "creator", &dids),
+            ("activity_subscription", "creator", &dids),
             ("list_item", "creator", &dids),
             ("wintermute.space_duplicate", "uri", &spaces),
             ("wintermute.space_awaited", "uri", &spaces),
@@ -180,6 +181,21 @@ impl World {
                    \"indexedAt\") \
                  VALUES ('at://' || $1 || '/app.bsky.graph.follow/' || $2, 'c', $1, $2, 't', 't')",
                 &[&who, &whom],
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Makes `who` ask to hear of the posts of `whom`, and of their replies too if `replies`.
+    async fn subscribes(&self, who: &str, whom: &str, replies: bool) {
+        let (who, whom) = (self.did(who), self.did(whom));
+        let client = self.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO activity_subscription \
+                   (creator, \"subjectDid\", key, \"indexedAt\", post, reply) \
+                 VALUES ($1, $2, $2, 't', true, $3)",
+                &[&who, &whom, &replies],
             )
             .await
             .unwrap();
@@ -298,7 +314,7 @@ impl World {
 
 async fn world_at(name: &'static str, url: &str) -> World {
     drop(tracing_subscriber::fmt().with_env_filter("info").try_init());
-    let pool = crate::config::create_pg_pool(url, crate::config::pg_pool_config(4)).unwrap();
+    let pool = crate::config::create_plain_pg_pool(url, crate::config::pg_pool_config(4)).unwrap();
     let owner = format!("did:plc:{name}0owner");
     let world = World {
         pool,
@@ -1335,6 +1351,111 @@ async fn no_one_is_told_unless_it_is_asked_for() {
     let mut stream = w.stream().await;
     stream.store(&events(&second), &limits).await.unwrap();
     assert_eq!(w.told().await, Vec::<String>::new());
+}
+
+/// `frame` as if its record were written and synced now.
+fn fresh(frame: &str) -> String {
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let frame = with(frame, "/payload/time", json!(now));
+    with(&frame, "/payload/record/createdAt", json!(now))
+}
+
+#[tokio::test]
+async fn those_who_asked_for_an_authors_posts_are_told_of_new_ones_they_may_read() {
+    let w = world("subs").await;
+    for (who, whom) in [
+        ("bob", "owner"),
+        ("owner", "bob"),
+        ("carol", "owner"),
+        ("owner", "carol"),
+        ("frank", "owner"),
+        ("owner", "frank"),
+        ("dana", "owner"),
+        ("carol", "bob"),
+        ("dana", "bob"),
+    ] {
+        w.follows(who, whom).await;
+    }
+    for (who, whom, replies) in [
+        ("bob", "owner", false),
+        ("carol", "owner", true),
+        ("dana", "owner", true),
+        ("frank", "owner", true),
+        ("carol", "bob", true),
+        ("dana", "bob", true),
+        ("owner", "bob", true),
+    ] {
+        w.subscribes(who, whom, replies).await;
+    }
+    let at = |who: &str, rkey: &str| w.uri(who, &format!("app.bsky.feed.post/{rkey}"));
+    let p1 = at("owner", "p1");
+    let chain = |seq: i64, rkey: &str, parent: &str| {
+        let path = format!("app.bsky.feed.post/{rkey}");
+        let parent = at("carol", parent);
+        let record = Some(reply(&p1, &parent));
+        commit(seq, &w.space, &w.did("carol"), &path, record)
+    };
+    let put = |seq: i64, who: &str, rkey: &str, record: Value| {
+        let path = format!("app.bsky.feed.post/{rkey}");
+        commit(seq, &w.space, &w.did(who), &path, Some(record))
+    };
+    let frames = [
+        fresh(&put(
+            1,
+            "owner",
+            "p1",
+            mentioning(post("new"), &[&w.did("frank")]),
+        )),
+        fresh(&put(3, "bob", "r1", reply(&p1, &p1))),
+        fresh(&put(5, "owner", "r2", reply(&p1, &p1))),
+        put(7, "owner", "old", post("old")),
+        put(9, "carol", "c1", reply(&p1, &p1)),
+        chain(11, "c2", "c1"),
+        chain(13, "c3", "c2"),
+        chain(15, "c4", "c3"),
+        chain(17, "c5", "c4"),
+        fresh(&put(19, "bob", "deep", reply(&p1, &at("carol", "c5")))),
+    ];
+    let limits = Limits::default();
+    let mut stream = w.stream().await.telling(true);
+    stream.store(&events(&frames), &limits).await.unwrap();
+    // Dana is no mutual of the owner, Bob did not ask for replies, Frank is told of his mention, and each of the others is told of a reply to them.
+    let told = [
+        "bob subscribed-post owner/post/p1 -",
+        "carol reply bob/post/deep carol/post/c5",
+        "carol subscribed-post bob/post/r1 -",
+        "carol subscribed-post owner/post/p1 -",
+        "carol subscribed-post owner/post/r2 -",
+        "frank mention owner/post/p1 -",
+        "frank subscribed-post owner/post/r2 -",
+        "owner reply bob/post/r1 owner/post/p1",
+        "owner reply carol/post/c1 owner/post/p1",
+        "owner reply carol/post/c2 owner/post/p1",
+        "owner reply carol/post/c3 owner/post/p1",
+        "owner reply carol/post/c4 owner/post/p1",
+        "owner subscribed-post bob/post/deep -",
+    ];
+    assert_eq!(w.told().await, told);
+
+    // A replay of the same versions tells no one again.
+    let tellings = w.tellings().await;
+    stream.store(&events(&frames), &limits).await.unwrap();
+    assert_eq!(w.tellings().await, tellings);
+    drop(stream);
+
+    // Who may read a space of another type is not known, so no subscriber is told of a post there.
+    let group = w.space_of("owner", "com.example.group");
+    let grouped = fresh(&commit(
+        21,
+        &group,
+        &w.owner,
+        "app.bsky.feed.post/g1",
+        Some(post("group")),
+    ));
+    let mut stream = w.stream().await.telling(true);
+    stream.store(&events(&[grouped]), &limits).await.unwrap();
+    assert_eq!(w.count().await, 11);
+    assert_eq!(w.told().await, told);
 }
 
 #[tokio::test]
@@ -2693,7 +2814,13 @@ async fn strict(name: &'static str) -> World {
     let w = world(name).await;
     let tables: Vec<String> = TABLES
         .iter()
-        .chain(&["record", "notification", "follow", "list_item"])
+        .chain(&[
+            "record",
+            "notification",
+            "follow",
+            "list_item",
+            "activity_subscription",
+        ])
         .map(|table| format!("CREATE TABLE {schema}.{table} (LIKE public.{table} INCLUDING ALL);"))
         .collect();
     let ddl = format!(
@@ -2798,6 +2925,43 @@ async fn a_record_that_cannot_be_stored_is_removed_and_a_failure_stops_the_strea
         .batch_execute("DROP SCHEMA spaces_refused CASCADE")
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_claimed_stream_keeps_no_temporary_tables() {
+    let w = world("plain").await;
+    let (urls, dids) = (
+        vec!["http://127.0.0.1:9".to_owned()],
+        vec![w.source.clone()],
+    );
+    let url = database_url();
+    let manager = SpaceStreamManager::new(&urls, &dids, Some(SUBSCRIBER), Some(KEY), false, &url);
+    let pool = manager.unwrap().unwrap().pool().unwrap();
+    let held = Stream::claim(&pool, &w.source, &Limits::default()).await;
+    let held = held.unwrap().expect("no other test claims this stream");
+
+    // A temporary schema is named after the backend number that leads a lock's virtual transaction.
+    let kept = "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_locks l ON n.nspname = 'pg_temp_' || split_part(l.virtualtransaction, '/', 1) \
+         WHERE l.locktype = 'advisory' AND l.granted AND l.classid = 4 \
+           AND l.objid = hashtext($1)::oid";
+    let holder = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted \
+         AND classid = 4 AND objid = hashtext($1)::oid";
+    let name = format!("spaces:{}", w.source);
+    let client = w.pool.get().await.unwrap();
+    let count = |sql: &'static str| {
+        let (client, name) = (&client, &name);
+        async move {
+            client
+                .query_one(sql, &[name])
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        }
+    };
+    assert_eq!(count(holder).await, 1);
+    assert_eq!(count(kept).await, 0);
+    drop(held);
 }
 
 #[test]

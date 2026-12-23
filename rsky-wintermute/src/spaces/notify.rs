@@ -1,6 +1,8 @@
-//! Writes notifications for space records; whether a recipient may see the record is checked when the notification is read.
+//! Writes notifications for space records; whether a recipient may see the record is checked when the notification is read, and only subscribers are also narrowed here to the owner's mutuals.
 
 use super::message::{MAX_URI_BYTES, Record};
+use super::store::AUDIENCE;
+use crate::indexer::bulk::SUBSCRIBERS;
 use crate::metrics;
 use crate::types::WintermuteError;
 use deadpool_postgres::Transaction;
@@ -8,6 +10,7 @@ use rsky_syntax::aturi::AtUri;
 use rsky_syntax::did::ensure_valid_did;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 const MENTION: &str = "app.bsky.richtext.facet#mention";
 const THREADGATE: &str = "app.bsky.feed.threadgate";
@@ -43,6 +46,25 @@ WHERE a.creator <> b.creator AND b.allowed AND (b.depth = 0 OR a.height = 0 OR N
                   WHERE n.did = a.creator AND n.\"recordUri\" = b.uri) \
 ORDER BY a.creator, b.uri, a.height \
 ON CONFLICT (did, \"recordUri\", reason) DO NOTHING";
+
+/// Inserts `subscribed-post` notifications for the post `$2` by `$1` in the audience of `$6`: only to a subscriber who is `$6` or whom `$6` follows and is followed by, since anyone else could not open the post, and to no one already notified of that record.
+static SUBSCRIBED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \"sortAt\") \
+         SELECT a.creator, s.did, s.uri, s.cid, 'subscribed-post', s.sort_at \
+         FROM (VALUES ($1::varchar, $2::varchar, $3::varchar, $4::varchar, $5::bool)) \
+           AS s(did, uri, cid, sort_at, is_reply) \
+         {SUBSCRIBERS} \
+           AND (a.creator = $6::varchar OR ( \
+             EXISTS (SELECT 1 FROM follow f \
+                     WHERE f.creator = a.creator AND f.\"subjectDid\" = $6::varchar) \
+             AND EXISTS (SELECT 1 FROM follow f \
+                         WHERE f.creator = $6::varchar AND f.\"subjectDid\" = a.creator))) \
+           AND NOT EXISTS (SELECT 1 FROM notification n \
+                           WHERE n.did = a.creator AND n.\"recordUri\" = s.uri) \
+         ON CONFLICT (did, \"recordUri\", reason) DO NOTHING"
+    )
+});
 
 /// Deletes the notifications for `uri` if no record is stored there any more, and stops waiting for a resend of it.
 pub async fn forget_gone(txn: &Transaction<'_>, uri: &str) -> Result<(), WintermuteError> {
@@ -209,7 +231,36 @@ async fn hidden(txn: &Transaction<'_>, root: &str) -> Result<Vec<String>, Winter
     Ok(hidden.map(str::to_owned).collect())
 }
 
-/// Writes the notifications for a stored post: mentions and quote first, then replies; `root` is the thread's root when the post is a reply.
+/// Notifies those who asked to hear of the author's posts; only in an audience space, the one kind whose readers are known here.
+async fn subscribers(
+    txn: &Transaction<'_>,
+    record: &Record,
+    is_reply: bool,
+    sort_at: &str,
+) -> Result<(), WintermuteError> {
+    let (at, space) = (&record.at, &record.at.space);
+    if space.space_type != AUDIENCE {
+        return Ok(());
+    }
+    let statement = txn.prepare_cached(&SUBSCRIBED).await?;
+    let told = txn
+        .execute(
+            &statement,
+            &[
+                &at.did,
+                &at.uri,
+                &record.cid,
+                &sort_at,
+                &is_reply,
+                &space.space_did,
+            ],
+        )
+        .await?;
+    count("subscribed-post", told);
+    Ok(())
+}
+
+/// Writes the notifications for a stored post: mentions and quote first, then replies, then subscribers; `root` is the thread's root when the post is a reply.
 pub async fn post(
     txn: &Transaction<'_>,
     record: &Record,
@@ -228,7 +279,7 @@ pub async fn post(
         )
         .await?;
     count("reply", told);
-    Ok(())
+    subscribers(txn, record, root.is_some(), sort_at).await
 }
 
 /// Notifies the subject's author of a like or repost with `reasons[0]` and the author of the `via` repost with `reasons[1]`; never the actor, one person only once, and no one whom `from`, the like or repost it replaces, already notified.

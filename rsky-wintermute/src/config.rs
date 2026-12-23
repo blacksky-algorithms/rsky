@@ -304,8 +304,24 @@ pub fn create_pg_pool(
     database_url: &str,
     pool_config: deadpool_postgres::PoolConfig,
 ) -> Result<deadpool_postgres::Pool, crate::types::WintermuteError> {
+    aging_pg_pool(database_url, pool_config, true)
+}
+
+/// Build a pool without staging tables, for a session kept longer than the maximum connection age: a temporary table on it would hold back the database's oldest transaction ID.
+pub fn create_plain_pg_pool(
+    database_url: &str,
+    pool_config: deadpool_postgres::PoolConfig,
+) -> Result<deadpool_postgres::Pool, crate::types::WintermuteError> {
+    aging_pg_pool(database_url, pool_config, false)
+}
+
+fn aging_pg_pool(
+    database_url: &str,
+    pool_config: deadpool_postgres::PoolConfig,
+    staging: bool,
+) -> Result<deadpool_postgres::Pool, crate::types::WintermuteError> {
     let max_age = *DB_MAX_CONNECTION_AGE;
-    let pool = build_pg_pool(database_url, pool_config, max_age)?;
+    let pool = build_pg_pool(database_url, pool_config, max_age, staging)?;
     if let Some(max_age) = max_age {
         drop(spawn_connection_reaper(&pool, max_age));
     }
@@ -356,6 +372,7 @@ fn build_pg_pool(
     database_url: &str,
     pool_config: deadpool_postgres::PoolConfig,
     max_age: Option<Duration>,
+    staging: bool,
 ) -> Result<deadpool_postgres::Pool, crate::types::WintermuteError> {
     use crate::types::WintermuteError;
 
@@ -391,13 +408,15 @@ fn build_pg_pool(
                 Ok(())
             })
         }))
-        .post_create(deadpool_postgres::Hook::async_fn(|client, _| {
+        .post_create(deadpool_postgres::Hook::async_fn(move |client, _| {
             Box::pin(async move {
+                let staging = if staging {
+                    crate::indexer::bulk::BULK_STAGING_DDL
+                } else {
+                    ""
+                };
                 client
-                    .batch_execute(&format!(
-                        "{SESSION_SETUP_SQL}{}",
-                        crate::indexer::bulk::BULK_STAGING_DDL
-                    ))
+                    .batch_execute(&format!("{SESSION_SETUP_SQL}{staging}"))
                     .await
                     .map_err(|e| {
                         deadpool_postgres::HookError::message(format!(
@@ -651,8 +670,32 @@ mod tests {
     }
 
     fn test_pool(max_size: usize, max_age: Option<Duration>) -> deadpool_postgres::Pool {
-        build_pg_pool(&test_database_url(), pg_pool_config(max_size), max_age)
-            .expect("test pool builds")
+        build_pg_pool(
+            &test_database_url(),
+            pg_pool_config(max_size),
+            max_age,
+            true,
+        )
+        .expect("test pool builds")
+    }
+
+    async fn temporary_tables(client: &deadpool_postgres::Client) -> i64 {
+        let held = "SELECT count(*) FROM pg_class WHERE relnamespace = pg_my_temp_schema()";
+        client.query_one(held, &[]).await.unwrap().get(0)
+    }
+
+    #[tokio::test]
+    async fn only_a_staging_pool_gives_its_connections_temporary_tables() {
+        let config = || pg_pool_config(1);
+        let staging = create_pg_pool(&test_database_url(), config()).unwrap();
+        assert!(temporary_tables(&staging.get().await.unwrap()).await > 0);
+
+        let plain = create_plain_pg_pool(&test_database_url(), config()).unwrap();
+        let plain = plain.get().await.unwrap();
+        assert_eq!(temporary_tables(&plain).await, 0);
+        // The rest of the session setup, which the schema DDL follows, still runs on it.
+        let level = plain.query_one("SHOW client_min_messages", &[]);
+        assert_eq!(level.await.unwrap().get::<_, String>(0), "warning");
     }
 
     async fn checkouts_survived(pool: &deadpool_postgres::Pool) -> usize {
