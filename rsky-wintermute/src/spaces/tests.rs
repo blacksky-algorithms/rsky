@@ -1743,37 +1743,82 @@ fn with_field(mut record: Value, name: &str, value: Value) -> Value {
 #[tokio::test]
 async fn a_list_keeps_no_more_close_friends_than_it_may() {
     let w = world("full").await;
-    let mut stream = w.stream().await;
+    let mut stream = w.stream().await.telling(true);
     let limits = Limits::default();
     let lists = w.shared("lists");
     let client = w.pool.get().await.unwrap();
+    // These sort before every record that chooses a close friend.
     client
         .execute(
             "INSERT INTO space_close_friend (uri, \"spaceUri\", creator, \"subjectDid\", \
                \"followUri\", \"followedByUri\", \"createdAt\", \"indexedAt\") \
-             SELECT $1 || '/' || $2 || '/x/' || n, $1, $2, 'did:example:' || n, 'f', 'b', 't', 't' \
-             FROM generate_series(1, 999) n",
+             SELECT $1 || '/' || $2 || '/a/' || n, $1, $2, 'did:example:' || n, 'f', 'b', 't', 't' \
+             FROM generate_series(1, 998) n",
             &[&lists, &w.owner],
         )
         .await
         .unwrap();
+    for who in ["bob", "carol", "dana", "erin"] {
+        w.follows("owner", who).await;
+        w.follows(who, "owner").await;
+    }
+    let kept = || async {
+        let chosen = w.chosen().await;
+        assert_eq!(chosen.len(), 1000);
+        let named = chosen.into_iter().filter(|one| !one.contains("example"));
+        named.collect::<Vec<_>>()
+    };
+    let told = || async {
+        let told = w.told().await;
+        let who = told.iter().filter_map(|one| one.split(' ').next());
+        who.map(str::to_owned).collect::<Vec<_>>()
+    };
+
+    // A full list keeps the choices with the smallest URIs: Erin's waits.
     let before = errors("full");
     let frames = [
-        chooses(&w, 1, "lists", "bob"),
-        chooses(&w, 3, "lists", "carol"),
+        chooses(&w, 1, "lists", "carol"),
+        chooses(&w, 3, "lists", "dana"),
+        chooses(&w, 5, "lists", "erin"),
     ];
     stream.store(&events(&frames), &limits).await.unwrap();
-    assert_eq!(w.chosen().await.len(), 1000);
+    assert_eq!(kept().await, ["lists carol", "lists dana"]);
+    assert_eq!(told().await, ["carol", "dana"]);
     assert!(errors("full") > before);
-    assert_eq!(w.count().await, 2);
+    assert_eq!(w.count().await, 3);
+
+    // Bob's comes before Dana's, whose choice now waits and tells her nothing.
+    let earlier = [chooses(&w, 7, "lists", "bob")];
+    stream.store(&events(&earlier), &limits).await.unwrap();
+    assert_eq!(kept().await, ["lists bob", "lists carol"]);
+    assert_eq!(told().await, ["bob", "carol"]);
+
+    // When a choice is deleted, the waiting one with the smallest URI takes its place. A stored record that chooses no one is passed over.
+    let stray = w.did("dan");
+    client
+        .execute(
+            "INSERT INTO space_record (uri, cid, \"spaceUri\", did, collection, rkey, rev, \
+               json, source, \"indexedAt\") \
+             VALUES ($1 || '/' || $2 || '/' || $3 || '/' || $4, 'c', $1, $2, $3, $4, 'v', '{}', \
+               's', 't')",
+            &[&lists, &w.owner, &CLOSE_FRIEND, &stray],
+        )
+        .await
+        .unwrap();
+    let path = format!("{CLOSE_FRIEND}/{}", w.did("carol"));
+    let gone = [commit(8, &lists, &w.owner, &path, None)];
+    stream.store(&events(&gone), &limits).await.unwrap();
+    assert_eq!(kept().await, ["lists bob", "lists dana"]);
+    assert_eq!(told().await, ["bob", "dana"]);
 
     // One already chosen can still be chosen anew, and a later list starts empty.
     let frames = [
-        chooses(&w, 4, "lists", "bob"),
-        chooses(&w, 5, "lists-3kabc2defgh2a", "carol"),
+        chooses(&w, 10, "lists", "bob"),
+        chooses(&w, 11, "lists-3kabc2defgh2a", "erin"),
     ];
     stream.store(&events(&frames), &limits).await.unwrap();
     assert_eq!(w.chosen().await.len(), 1001);
+    assert_eq!(told().await, ["bob", "dana", "erin"]);
 }
 
 #[tokio::test]

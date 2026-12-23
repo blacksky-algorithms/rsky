@@ -34,8 +34,18 @@ const POSTGATE: &str = "app.bsky.feed.postgate";
 const LABEL: &str = "com.atproto.label.record";
 const CLOSE_FRIEND: &str = "community.blacksky.audience.closeFriend";
 const FOLLOW: &str = "app.bsky.graph.follow";
-/// The most close friends kept of one list; a record past them is stored and chooses no one.
+/// The most close friends kept of one list: the records with the smallest URIs, so that any order of arrival keeps the same ones. A record past them is stored and waits for room.
 const MAX_CLOSE_FRIENDS: i64 = 1000;
+
+/// The records after `$5` of the list `$1` of `$4` that wait for room, smallest URI first, as many as the list has room for.
+const WAITING: &str = "\
+SELECT r.uri, r.cid, r.\"spaceUri\", r.did, r.collection, r.rkey, r.rev, r.json, r.\"indexedAt\" \
+FROM space_record r WHERE r.\"spaceUri\" = $1 AND r.did = $4 AND r.collection = $2 \
+  AND r.uri COLLATE \"C\" > $5 \
+  AND NOT EXISTS (SELECT 1 FROM space_close_friend c WHERE c.uri = r.uri) \
+ORDER BY r.uri COLLATE \"C\" \
+LIMIT greatest(0, $3 - (SELECT count(*) FROM space_close_friend \
+  WHERE creator = $4 AND \"spaceUri\" = $1))";
 const MAX_LABEL_VALUE_BYTES: usize = 128;
 const DISABLE_RULE: &str = "app.bsky.feed.postgate#disableRule";
 const LIST_RULE: &str = "app.bsky.feed.threadgate#listRule";
@@ -762,7 +772,41 @@ async fn delete(
     let (_, orphans) = purge(txn, own, &[&at.uri, &source], true).await?;
     promote_all(txn, &orphans, tells).await?;
     // A resend keeps a record's notifications while the record is absent, so a delete removes them here.
-    notify::forget_gone(txn, &at.uri).await
+    notify::forget_gone(txn, &at.uri).await?;
+    if at.collection == CLOSE_FRIEND && audience(&at.space) == Some(Audience::Lists) {
+        refill(txn, &at.space, tells).await?;
+    }
+    Ok(())
+}
+
+/// Chooses the waiting records with the smallest URIs while the list `space` has room.
+async fn refill(
+    txn: &Transaction<'_>,
+    space: &SpaceRef,
+    tells: bool,
+) -> Result<(), WintermuteError> {
+    let statement = txn.prepare_cached(WAITING).await?;
+    let (list, mut after) = (space.to_string(), String::new());
+    loop {
+        let params: [&(dyn ToSql + Sync); 5] = [
+            &list,
+            &CLOSE_FRIEND,
+            &MAX_CLOSE_FRIENDS,
+            &space.space_did,
+            &after,
+        ];
+        let waiting = txn.query(&statement, &params).await?;
+        let Some(seen) = waiting.last() else {
+            return Ok(());
+        };
+        // A stored record that chooses no one is passed over, so the search goes on after it.
+        after = seen.get("uri");
+        for record in waiting.iter().filter_map(record_of) {
+            if let Ok(Kind::CloseFriend(friend)) = kind(&record) {
+                choose(txn, &record, &friend, tells).await?;
+            }
+        }
+    }
 }
 
 /// Whether the threadgate of the thread that starts at `root` stops `replier` from replying, by the rules the reference appview applies when it indexes a reply.
@@ -1097,7 +1141,7 @@ async fn put(
     Ok(())
 }
 
-/// Stores the owner's choice of a close friend, unless the list is full, and if `tells` notifies the one chosen: once, and again only when they are chosen anew by other follows.
+/// Stores the owner's choice of a close friend, and if `tells` notifies the one chosen: once, and again only when they are chosen anew by other follows. In a full list it takes the place of the choice with the largest URI, or waits if its own is larger.
 async fn choose(
     txn: &Transaction<'_>,
     record: &Record,
@@ -1111,18 +1155,32 @@ async fn choose(
             "SELECT (SELECT ARRAY[\"followUri\", \"followedByUri\"] \
                      FROM space_close_friend WHERE uri = $1), \
                (SELECT count(*) FROM (SELECT 1 FROM space_close_friend \
-                  WHERE creator = $2 AND \"spaceUri\" = $3 AND uri <> $1 LIMIT $4) others)",
+                  WHERE creator = $2 AND \"spaceUri\" = $3 AND uri <> $1 LIMIT $4) others), \
+               (SELECT max(uri COLLATE \"C\") FROM space_close_friend \
+                  WHERE creator = $2 AND \"spaceUri\" = $3 AND uri <> $1)",
         )
         .await?;
     let params: [&(dyn ToSql + Sync); 4] = [&at.uri, &at.did, &space, &MAX_CLOSE_FRIENDS];
     let row = txn.query_one(&statement, &params).await?;
     let (was, others): (Option<Vec<String>>, i64) = (row.get(0), row.get(1));
+    let last: Option<String> = row.get(2);
     if was.is_none() && others >= MAX_CLOSE_FRIENDS {
-        tracing::warn!("{} chooses no one: the list is full", at.uri);
-        metrics::SPACE_STREAM_ERRORS_TOTAL
-            .with_label_values(&["full"])
-            .inc();
-        return Ok(());
+        let Some(last) = last.filter(|last| at.uri < *last) else {
+            tracing::warn!("{} waits: the list is full", at.uri);
+            metrics::SPACE_STREAM_ERRORS_TOTAL
+                .with_label_values(&["full"])
+                .inc();
+            return Ok(());
+        };
+        tracing::warn!(
+            "{last} waits: the list is full and {} comes before it",
+            at.uri
+        );
+        let statement = txn
+            .prepare_cached("DELETE FROM space_close_friend WHERE uri = $1")
+            .await?;
+        txn.execute(&statement, &[&last]).await?;
+        notify::forget_all(txn, &last).await?;
     }
     let created = created(record);
     let statement = txn

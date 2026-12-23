@@ -356,6 +356,16 @@ the stored record is deleted or changes its subject, the smallest of them
 takes the row. The reference appview keeps the record it indexed first
 instead; the smallest key gives the same rows in any order of arrival.
 
+A `community.blacksky.audience` space is for one audience, named by its space
+key: `mutuals`, `close-friends` or `lists`, alone or followed by `-` and a
+TID. In a `lists` space the only records with a table of their own are the
+owner's `community.blacksky.audience.closeFriend` records, which go to
+`space_close_friend`. Each has the chosen account's DID as its record key and
+names the follow between the two accounts in each direction. A list keeps
+1,000 of them: those with the smallest record keys, in any order of arrival.
+A record past them is stored and waits, and takes a place when one is freed.
+In a `close-friends` space a repost gets no row.
+
 #### Removal
 
 Only the syncer that sent a record removes it. That happens when the record
@@ -370,20 +380,27 @@ writes rows to the appview's `notification` table. The recipients match those
 of a public record: the accounts a post mentions, the author of a quoted
 public post, the authors of the four posts above a reply, the author of a
 liked or reposted post, and the author of the repost a like or repost came
-through. A recipient gets one row per record and none for their own record.
+through. In a `close-friends` space the author of a quoted public post is not
+told. A recipient gets one row per record and none for their own record.
 A reply marked as violating its threadgate notifies only the accounts it
 mentions, the author of a post it quotes and its author's subscribers. A
 duplicate like or repost notifies no one. When it takes the place of the
 stored record, that record's rows become its own, so no one is notified a
 second time.
 
-A post in a `community.blacksky.audience` space also notifies the accounts
+A post in a `mutuals` or `close-friends` space also notifies the accounts
 that subscribed to its author's posts, or to their replies when it is a
 reply. The rules are those of a public post: the subscriber follows the
 author, the author's declaration allows the subscription, and the post is
 less than a day old. Only the space's owner and accounts that follow the
-owner and are followed back are notified this way. A subscriber already
-notified of the post for another reason gets no second row.
+owner and are followed back are notified this way, and in a `close-friends`
+space only those of them the owner chose who have not left. A subscriber
+already notified of the post for another reason gets no second row.
+
+A stored choice of a close friend notifies the account it chooses, with the
+reason `close-friend-added`, when both follows it names exist and that
+account has not left. A new version of the record notifies again only when
+it names another follow.
 
 For every other recipient wintermute does not check whether they may see the
 record. The appview checks each row when it reads it and before it sends a
@@ -392,7 +409,8 @@ triggers a push as soon as it is written.
 
 Each version of a record writes its rows once. Replaying a stream from its
 start writes no new rows, and neither does a syncer that resends an author's
-records. A new version of a record replaces the rows of the previous version.
+records. A new version of a post, like or repost replaces the rows of the
+previous version.
 Rows are deleted with their record, a removed writer, a deleted space or a
 deleted account, whether or not the setting is on.
 
