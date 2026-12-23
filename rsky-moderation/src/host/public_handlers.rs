@@ -60,6 +60,21 @@ pub(crate) async fn do_create_report(
         }
         #[cfg(feature = "postgres")]
         ModerationStorage::Postgres { ozone } => {
+            if let Some(reporter_status) = ozone.get_repo_status(&reported_by).await? {
+                if rsky_moderation_core::ozone_sm::is_appeal_report(Some(&cmd.reason_type)) {
+                    if reporter_status.appealed == Some(true) {
+                        return Err(ModError::ForbiddenCoded {
+                            code: "AlreadyAppealed",
+                            msg: "Awaiting decision on previous appeal".to_owned(),
+                        });
+                    }
+                } else if reporter_status.takendown {
+                    return Err(ModError::ForbiddenCoded {
+                        code: "AccountTakedown",
+                        msg: "Report not accepted from takendown account".to_owned(),
+                    });
+                }
+            }
             let mut event = json!({
                 "$type": "tools.ozone.moderation.defs#modEventReport",
                 "reportType": cmd.reason_type,

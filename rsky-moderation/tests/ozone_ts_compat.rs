@@ -3065,4 +3065,123 @@ async fn oracle_pr393_remediation_parity() {
             "{label}: zero events/labels must be written"
         );
     }
+
+    // Batch 1 #4: Reporter standing guard (AccountTakedown + AlreadyAppealed).
+    let td_reporter = "did:plc:auditreportertd000000001";
+    let victim_did = "did:plc:auditvictim0000000000001";
+    let td_rep_ev = json!({
+        "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "td reporter" },
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": td_reporter },
+        "createdBy": LABELER_DID,
+    });
+    let (ts_st, _) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        &auth,
+        Some(&td_rep_ev),
+    )
+    .await;
+    let (rs_st, _) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/tools.ozone.moderation.emitEvent",
+        Some(&auth),
+        Some(td_rep_ev),
+    )
+    .await;
+    assert_eq!((ts_st, rs_st.as_u16()), (200, 200));
+
+    let td_rep_auth = format!(
+        "Bearer {}",
+        make_jwt_with_times(
+            td_reporter,
+            "com.atproto.moderation.createReport",
+            now_unix - 5,
+            now_unix + 60,
+        )
+    );
+    let spam_report = json!({
+        "reasonType": "com.atproto.moderation.defs#reasonSpam",
+        "reason": "blocked report from takendown account",
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": victim_did },
+    });
+    let (ts_st, ts_b) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/com.atproto.moderation.createReport",
+        &td_rep_auth,
+        Some(&spam_report),
+    )
+    .await;
+    let (rs_st, rs_b) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/com.atproto.moderation.createReport",
+        Some(&td_rep_auth),
+        Some(spam_report),
+    )
+    .await;
+    assert_eq!(
+        (ts_st, rs_st.as_u16()),
+        (403, 403),
+        "takendown account non-appeal report must be 403: ts={ts_b} rs={rs_b}"
+    );
+    assert_eq!(ts_b["error"], "AccountTakedown");
+    assert_eq!(rs_b["error"], "AccountTakedown");
+
+    let self_appeal = json!({
+        "reasonType": "com.atproto.moderation.defs#reasonAppeal",
+        "reason": "first appeal",
+        "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": td_reporter },
+    });
+    let (ts_st, ts_b) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/com.atproto.moderation.createReport",
+        &td_rep_auth,
+        Some(&self_appeal),
+    )
+    .await;
+    let (rs_st, rs_b) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/com.atproto.moderation.createReport",
+        Some(&td_rep_auth),
+        Some(self_appeal.clone()),
+    )
+    .await;
+    assert_eq!(
+        (ts_st, rs_st.as_u16()),
+        (200, 200),
+        "first self-appeal from takendown account must succeed: ts={ts_b} rs={rs_b}"
+    );
+
+    let (ts_st, ts_b) = send_ts(
+        &client,
+        ts,
+        "POST",
+        "/xrpc/com.atproto.moderation.createReport",
+        &td_rep_auth,
+        Some(&self_appeal),
+    )
+    .await;
+    let (rs_st, rs_b) = send_json(
+        &rsky_app,
+        "POST",
+        "/xrpc/com.atproto.moderation.createReport",
+        Some(&td_rep_auth),
+        Some(self_appeal),
+    )
+    .await;
+    assert_eq!(
+        (ts_st, rs_st.as_u16()),
+        (403, 403),
+        "duplicate appeal must be 403 AlreadyAppealed: ts={ts_b} rs={rs_b}"
+    );
+    assert_eq!(ts_b["error"], "AlreadyAppealed");
+    assert_eq!(rs_b["error"], "AlreadyAppealed");
 }

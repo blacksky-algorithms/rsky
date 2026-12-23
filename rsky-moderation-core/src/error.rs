@@ -9,6 +9,8 @@ pub enum ModError {
     #[error("forbidden: {0}")]
     Forbidden(String),
     #[error("{code}: {msg}")]
+    ForbiddenCoded { code: &'static str, msg: String },
+    #[error("{code}: {msg}")]
     NotFound { code: &'static str, msg: String },
     #[error("{code}: {msg}")]
     HttpNotFound { code: &'static str, msg: String },
@@ -33,7 +35,7 @@ impl ModError {
         match self {
             Self::InvalidRequest(_) => 400,
             Self::AuthRequired(_) => 401,
-            Self::Forbidden(_) => 403,
+            Self::Forbidden(_) | Self::ForbiddenCoded { .. } => 403,
             Self::NotFound { .. } => 400,
             Self::HttpNotFound { .. } => 404,
             Self::Conflict { .. } => 400,
@@ -51,6 +53,7 @@ impl ModError {
             Self::InvalidRequest(_) => "InvalidRequest",
             Self::AuthRequired(_) => "AuthenticationRequired",
             Self::Forbidden(_) => "Forbidden",
+            Self::ForbiddenCoded { code, .. } => code,
             Self::NotFound { code, .. } | Self::HttpNotFound { code, .. } => code,
             Self::Conflict { code, .. } => code,
             Self::NotImplemented(_) => "NotImplemented",
@@ -73,6 +76,7 @@ impl ModError {
             | Self::RateLimited(m) => m.clone(),
             Self::NotFound { msg, .. }
             | Self::HttpNotFound { msg, .. }
+            | Self::ForbiddenCoded { msg, .. }
             | Self::Conflict { msg, .. } => msg.clone(),
             Self::NotImplemented(op) => format!("not implemented: {op}"),
             Self::Internal(_) => "internal server error".to_owned(),
@@ -108,5 +112,12 @@ mod tests {
         assert_eq!(umt.http_status_code(), 415);
         assert_eq!(umt.xrpc_error_name(), "UnsupportedMediaType");
         assert_eq!(umt.client_message(), "bad media");
+        let fc = ModError::ForbiddenCoded {
+            code: "AlreadyAppealed",
+            msg: "Awaiting decision on previous appeal".to_owned(),
+        };
+        assert_eq!(fc.http_status_code(), 403);
+        assert_eq!(fc.xrpc_error_name(), "AlreadyAppealed");
+        assert_eq!(fc.client_message(), "Awaiting decision on previous appeal");
     }
 }
