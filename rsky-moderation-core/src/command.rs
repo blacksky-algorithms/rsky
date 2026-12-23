@@ -61,6 +61,27 @@ impl CreateReportCmd {
         }
         Ok(())
     }
+
+    pub fn validate_reporter_status(
+        &self,
+        reporter_appealed: bool,
+        reporter_takendown: bool,
+    ) -> Result<(), ModError> {
+        if crate::ozone_sm::is_appeal_report(Some(&self.reason_type)) {
+            if reporter_appealed {
+                return Err(ModError::ForbiddenCoded {
+                    code: "AlreadyAppealed",
+                    msg: "Awaiting decision on previous appeal".to_owned(),
+                });
+            }
+        } else if reporter_takendown {
+            return Err(ModError::ForbiddenCoded {
+                code: "AccountTakedown",
+                msg: "Report not accepted from takendown account".to_owned(),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl ModCommand for CreateReportCmd {
@@ -573,5 +594,55 @@ mod tests {
             None,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn validate_reporter_status_covers_appeal_and_non_appeal_matrix() {
+        let actor =
+            Did::parse("did:plc:ewvi7nxzyoun6zhxrhs64oiz").unwrap_or_else(|_| unreachable!());
+        let subject = ModSubject::Account(actor.clone());
+        let raw =
+            serde_json::json!({"$type": "com.atproto.admin.defs#repoRef", "did": actor.as_str()});
+
+        for appeal_reason in [
+            "com.atproto.moderation.defs#reasonAppeal",
+            "tools.ozone.report.defs#reasonAppeal",
+        ] {
+            let cmd =
+                CreateReportCmd::new(appeal_reason.to_owned(), None, subject.clone(), raw.clone())
+                    .unwrap_or_else(|_| unreachable!());
+            assert!(cmd.validate_reporter_status(false, false).is_ok());
+            assert!(cmd.validate_reporter_status(false, true).is_ok());
+            for takendown in [false, true] {
+                let err = cmd.validate_reporter_status(true, takendown);
+                assert_eq!(
+                    err,
+                    Err(ModError::ForbiddenCoded {
+                        code: "AlreadyAppealed",
+                        msg: "Awaiting decision on previous appeal".to_owned(),
+                    })
+                );
+            }
+        }
+
+        let spam = CreateReportCmd::new(
+            "com.atproto.moderation.defs#reasonSpam".to_owned(),
+            None,
+            subject,
+            raw,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert!(spam.validate_reporter_status(false, false).is_ok());
+        assert!(spam.validate_reporter_status(true, false).is_ok());
+        for appealed in [false, true] {
+            let err = spam.validate_reporter_status(appealed, true);
+            assert_eq!(
+                err,
+                Err(ModError::ForbiddenCoded {
+                    code: "AccountTakedown",
+                    msg: "Report not accepted from takendown account".to_owned(),
+                })
+            );
+        }
     }
 }

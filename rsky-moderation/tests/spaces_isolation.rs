@@ -50,7 +50,7 @@ use rsky_moderation_core::command::{
 use rsky_moderation_core::cursor::SortDirection;
 use rsky_moderation_core::space_sm::{
     compute_space_transition, deterministic_label_rkey, merge_sorted_pages, NullsLastKey,
-    SpaceLabelRecord, EVT_LABEL, EVT_REVERSE_TAKEDOWN, EVT_TAKEDOWN,
+    SpaceLabelRecord, EVT_LABEL, EVT_RESOLVE_APPEAL, EVT_REVERSE_TAKEDOWN, EVT_TAKEDOWN,
     OUTBOX_OP_APPVIEW_REVERSE_TAKEDOWN, OUTBOX_OP_APPVIEW_TAKEDOWN, OUTBOX_OP_DELETE,
     OUTBOX_OP_PUT, TAKEDOWN_LABEL_VAL,
 };
@@ -2600,4 +2600,122 @@ async fn pg_space_outbox_lane_isolation_and_deterministic_4xx_and_unconfigured_a
         ("failed_permanent".to_owned(), 1),
         "unconfigured appview_push must settle failed_permanent in 1 attempt"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires-postgres"]
+async fn pg_space_repeat_appeal_returns_already_appealed_until_resolved() {
+    struct AllowAllReporters;
+
+    #[async_trait]
+    impl ReporterAccessChecker for AllowAllReporters {
+        async fn can_report(
+            &self,
+            _: &Did,
+            _: &ModSubject,
+            _: bool,
+        ) -> Result<ReporterStanding, ModError> {
+            Ok(ReporterStanding::Verified)
+        }
+    }
+
+    let pool = test_pool();
+    migrate_once(&pool).await;
+    let p = pid();
+    let tenant_did = did(&format!("did:plc:spcappl{p:017}"));
+    let mod_did = did("did:plc:spcapplmod1111111111111");
+    let author_did = did(&format!("did:plc:spcapplau{p:015}"));
+    let space = space_ref(
+        &format!("did:plc:spcapplsp{p:015}"),
+        "community.blacksky.space",
+        "s1",
+    );
+    let (rec_subject, rec_raw) = space_record(&space, author_did.as_str(), "3k2yihcrp6f2z");
+
+    let start: DateTime<Utc> = Utc
+        .with_ymd_and_hms(2099, 4, 1, 0, 0, 0)
+        .single()
+        .expect("time");
+    let clock = Arc::new(FakeClock::new(start));
+    let delegated = Arc::new(FakeDelegated {
+        down: AtomicBool::new(false),
+        scope: SpaceReadFilter::AllForTenant,
+    });
+    let authz = Arc::new(CompositeAuthorizer::new(
+        Arc::new(OzoneMemberAuthorizer::with_members([(
+            mod_did.clone(),
+            MemberRecord {
+                role: ROLE_ADMIN.to_owned(),
+                disabled: false,
+            },
+        )])),
+        Some(delegated),
+        PeerModPolicy::default(),
+    ));
+    let ozone = Arc::new(OzonePgStore::new(pool.clone()));
+    let gate = Arc::new(SpaceReportGate::new(Arc::new(AllowAllReporters), None));
+    let host = OzoneHost::new(
+        tenant(&tenant_did),
+        authz,
+        clock,
+        ModerationStorage::Postgres { ozone },
+    )
+    .with_space_report_gate(gate);
+
+    let author_caller = VerifiedCaller::ServiceAuth {
+        did: author_did.clone(),
+        lxm: Nsid::parse("com.atproto.moderation.createReport").expect("nsid"),
+    };
+    let appeal_cmd = || {
+        CreateReportCmd::new(
+            "com.atproto.moderation.defs#reasonAppeal".to_owned(),
+            Some("please reconsider".to_owned()),
+            rec_subject.clone(),
+            rec_raw.clone(),
+        )
+        .expect("appeal cmd")
+    };
+
+    // 1. Appeal #1 succeeds.
+    host.create_report(&author_caller, appeal_cmd())
+        .await
+        .expect("appeal 1 must succeed");
+
+    // 2. Repeat appeal #2 while pending returns 403 AlreadyAppealed.
+    let err = host
+        .create_report(&author_caller, appeal_cmd())
+        .await
+        .expect_err("repeat appeal must fail");
+    assert_eq!(
+        err,
+        ModError::ForbiddenCoded {
+            code: "AlreadyAppealed",
+            msg: "Awaiting decision on previous appeal".to_owned(),
+        }
+    );
+    assert_eq!(err.http_status_code(), 403);
+    assert_eq!(err.xrpc_error_name(), "AlreadyAppealed");
+
+    // 3. Moderator resolves appeal.
+    let mod_caller = app(&mod_did);
+    host.emit_event(
+        &mod_caller,
+        EmitEventCmd::new(
+            json!({"$type": EVT_RESOLVE_APPEAL}),
+            rec_subject.clone(),
+            rec_raw.clone(),
+            mod_did,
+            Vec::new(),
+            None,
+            None,
+        )
+        .expect("resolve cmd"),
+    )
+    .await
+    .expect("resolve appeal must succeed");
+
+    // 4. Appeal #3 succeeds after resolution.
+    host.create_report(&author_caller, appeal_cmd())
+        .await
+        .expect("appeal 3 after resolution must succeed");
 }

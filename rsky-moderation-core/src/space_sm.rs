@@ -459,6 +459,12 @@ pub fn compute_space_transition(
         EVT_REPORT => {
             let reason_type = str_field(event, "reportType")
                 .ok_or_else(|| ModError::InvalidRequest("reportType is required".to_owned()))?;
+            if is_appeal_reason(&reason_type) && current.is_some_and(|c| c.appealed == Some(true)) {
+                return Err(ModError::ForbiddenCoded {
+                    code: "AlreadyAppealed",
+                    msg: "Awaiting decision on previous appeal".to_owned(),
+                });
+            }
             status.report_count = status.report_count.saturating_add(1);
             status.last_reported_at = Some(now_iso.to_owned());
             if is_appeal_reason(&reason_type) {
@@ -1678,5 +1684,61 @@ mod tests {
         append_appview_record_takedown(&mut lbl_plan, TENANT, &rec, EVT_LABEL)
             .expect("append noop");
         assert_eq!(lbl_plan.outbox_items.len(), 1);
+    }
+
+    #[test]
+    fn space_repeat_appeal_rejected_until_resolved() {
+        let rec = record();
+        let appeal_event = json!({
+            "$type": EVT_REPORT,
+            "reportType": "com.atproto.moderation.defs#reasonAppeal",
+            "comment": "please review",
+        });
+
+        let p1 = compute_space_transition(None, TENANT, &rec, &appeal_event, "did:plc:author", NOW)
+            .expect("appeal 1");
+        let s1 = p1.next_status.expect("s1");
+        assert_eq!(s1.appealed, Some(true));
+
+        let dup = compute_space_transition(
+            Some(&s1),
+            TENANT,
+            &rec,
+            &appeal_event,
+            "did:plc:author",
+            NOW,
+        )
+        .expect_err("repeat appeal must fail");
+        assert_eq!(
+            dup,
+            ModError::ForbiddenCoded {
+                code: "AlreadyAppealed",
+                msg: "Awaiting decision on previous appeal".to_owned(),
+            }
+        );
+
+        let resolved = compute_space_transition(
+            Some(&s1),
+            TENANT,
+            &rec,
+            &json!({"$type": EVT_RESOLVE_APPEAL}),
+            "did:plc:mod",
+            NOW,
+        )
+        .expect("resolve appeal");
+        let s2 = resolved.next_status.expect("s2");
+        assert_eq!(s2.appealed, Some(false));
+
+        let p3 = compute_space_transition(
+            Some(&s2),
+            TENANT,
+            &rec,
+            &appeal_event,
+            "did:plc:author",
+            NOW,
+        )
+        .expect("appeal 3 after resolve");
+        let s3 = p3.next_status.expect("s3");
+        assert_eq!(s3.appealed, Some(true));
     }
 }
