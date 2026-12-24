@@ -68,6 +68,7 @@
 
 pub mod config;
 pub mod error;
+pub mod http;
 pub mod purge_record;
 pub mod schedule;
 pub mod scope;
@@ -78,6 +79,7 @@ pub mod xrpc;
 
 pub use config::Config;
 pub use error::{ReaperError, Result};
+pub use http::{router, AppState};
 pub use purge_record::{Purge, PurgeRecord, Rejection};
 pub use schedule::{Batch, Entry, Guard, Margin, Schedule};
 pub use scope::{Enrolment, Grant, Refusal, SpaceSource};
