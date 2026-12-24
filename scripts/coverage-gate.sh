@@ -145,9 +145,32 @@ def test_module_lines(source):
                 break
     return inside
 
+def summary_key(rel):
+    """The report's row for a repo-relative source path, or None.
+
+    llvm-cov strips the longest common prefix from the filenames in its
+    summary table. Over several crates that prefix is the workspace root, so a
+    row is `rsky-pds/src/foo.rs` and matching by suffix is enough. Over a
+    single crate it is that crate's `src/`, so the row is a bare `foo.rs` and
+    the suffix test runs the wrong way round. Try both, and refuse to guess
+    when a bare filename could belong to more than one changed file -- a gate
+    that matched the wrong row would report somebody else's coverage.
+
+    The "Uncovered Lines:" section below the table is unaffected: it prints
+    absolute paths whatever the table does.
+    """
+    hits = {k for k in summary if k == rel or k.endswith("/" + rel) or rel.endswith("/" + k)}
+    if len(hits) > 1:
+        print(f"FAIL {rel}: ambiguous in the coverage report ({sorted(hits)})")
+        return False
+    return next(iter(hits), None)
+
 ok = True
 for rel in changed:
-    key = next((k for k in summary if k.endswith(rel)), None)
+    key = summary_key(rel)
+    if key is False:
+        ok = False
+        continue
     if key is None:
         print(f"WARN: {rel} not in the coverage report (no instrumented code?)")
         continue
