@@ -8679,6 +8679,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "clap",
  "rsky-lexicon",
  "rsky-oauth",
  "rsky-oauth-client",

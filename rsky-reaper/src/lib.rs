@@ -66,6 +66,7 @@
 //! lexicon, not who may use it, so anyone may write these records, on any PDS,
 //! in any space, and anyone may run a service that acts on them.
 
+pub mod config;
 pub mod error;
 pub mod purge_record;
 pub mod schedule;
@@ -74,6 +75,7 @@ pub mod space;
 pub mod store;
 pub mod xrpc;
 
+pub use config::Config;
 pub use error::{ReaperError, Result};
 pub use purge_record::{Purge, PurgeRecord, Rejection};
 pub use schedule::{Batch, Entry, Guard, Margin, Schedule};
