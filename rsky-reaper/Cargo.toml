@@ -14,4 +14,8 @@ repository = "https://github.com/blacksky-algorithms/rsky/tree/main/rsky-reaper"
 # to link.
 
 [dependencies]
+chrono = { version = "0.4.26", features = ["serde"] }
+rsky-syntax = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = "1.0"

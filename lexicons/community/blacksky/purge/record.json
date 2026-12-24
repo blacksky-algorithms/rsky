@@ -1,0 +1,42 @@
+{
+  "lexicon": 1,
+  "id": "community.blacksky.purge.record",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "An instruction to delete one record in the same repo, at or after a given time.",
+      "key": "tid",
+      "record": {
+        "type": "object",
+        "required": ["collection", "rkey", "purgeAt", "createdAt"],
+        "properties": {
+          "collection": {
+            "type": "string",
+            "format": "nsid",
+            "description": "The collection of the record to delete. The record is in the same repo and the same space as this one."
+          },
+          "rkey": {
+            "type": "string",
+            "format": "record-key",
+            "description": "The record key of the record to delete."
+          },
+          "cid": {
+            "type": "string",
+            "format": "cid",
+            "description": "If present, the record is deleted only while its current CID still matches, so that editing it cancels the purge."
+          },
+          "purgeAt": {
+            "type": "string",
+            "format": "datetime",
+            "description": "The instant at or after which the record is to be deleted."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "datetime",
+            "description": "When this purge record was written."
+          }
+        }
+      }
+    }
+  }
+}

@@ -30,6 +30,16 @@ pub enum ReaperError {
     /// that they need to.
     #[error("store error: {0}")]
     Store(String),
+
+    /// A purge record cannot be acted on, and no retry will change that.
+    ///
+    /// Always a bug in whatever *wrote* the record rather than anything the
+    /// service did, and the user will not find out: there is no channel from a
+    /// purge service back to the account whose instruction it could not carry
+    /// out. The operator is the only one who can act, so this is reported
+    /// rather than swallowed.
+    #[error("unusable purge record: {0}")]
+    PurgeRecord(String),
 }
 
 pub type Result<T> = std::result::Result<T, ReaperError>;

@@ -8677,6 +8677,10 @@ dependencies = [
 name = "rsky-reaper"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "rsky-syntax",
+ "serde",
+ "serde_json",
  "thiserror 1.0.69",
 ]
 

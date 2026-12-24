@@ -67,5 +67,7 @@
 //! in any space, and anyone may run a service that acts on them.
 
 pub mod error;
+pub mod purge_record;
 
 pub use error::{ReaperError, Result};
+pub use purge_record::{Purge, PurgeRecord, Rejection};
