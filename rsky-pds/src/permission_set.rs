@@ -505,9 +505,16 @@ impl PermissionSetResolver {
     }
 }
 
+/// Override from `PDS_LEXICON_AUTHORITY_DID`, when set to a non-blank DID.
+fn lexicon_authority_did_override() -> Option<String> {
+    env_str("PDS_LEXICON_AUTHORITY_DID")
+        .map(|did| did.trim().to_string())
+        .filter(|did| !did.is_empty())
+}
+
 async fn fetch(nsid: &str) -> anyhow::Result<Definition> {
     let parsed = Nsid::parse(nsid).map_err(|error| anyhow::anyhow!("invalid nsid: {error}"))?;
-    let did = match env_str("PDS_LEXICON_AUTHORITY_DID") {
+    let did = match lexicon_authority_did_override() {
         Some(did) => did,
         None => resolve_lexicon_authority(&parsed.authority()).await?,
     };
@@ -1057,6 +1064,29 @@ mod tests {
             Definition::from_record(nsid, &record).unwrap(),
             "the published set no longer matches the vendored fixture"
         );
+    }
+
+    #[test]
+    fn blank_lexicon_authority_did_env_is_unset() {
+        const VAR: &str = "PDS_LEXICON_AUTHORITY_DID";
+        let saved = std::env::var(VAR).ok();
+        for value in ["", "   ", "\t"] {
+            std::env::set_var(VAR, value);
+            assert_eq!(
+                lexicon_authority_did_override(),
+                None,
+                "expected {VAR}={value:?} to be unset"
+            );
+        }
+        std::env::set_var(VAR, " did:plc:lexicons ");
+        assert_eq!(
+            lexicon_authority_did_override().as_deref(),
+            Some("did:plc:lexicons")
+        );
+        match saved {
+            Some(value) => std::env::set_var(VAR, value),
+            None => std::env::remove_var(VAR),
+        }
     }
 
     #[test]
