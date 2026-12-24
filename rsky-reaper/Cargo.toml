@@ -23,7 +23,7 @@ rsky-oauth = { path = "../rsky-oauth", version = "2.1.0" }
 rsky-identity = { workspace = true }
 rsky-oauth-client = { path = "../rsky-oauth-client", version = "0.1.0" }
 rsky-syntax = { workspace = true }
-reqwest = { version = "0.12", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

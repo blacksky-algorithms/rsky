@@ -69,6 +69,7 @@
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod lifecycle;
 pub mod purge_record;
 pub mod runner;
 pub mod schedule;
@@ -81,6 +82,7 @@ pub mod xrpc;
 pub use config::Config;
 pub use error::{ReaperError, Result};
 pub use http::{router, AppState};
+pub use lifecycle::{check, PublicTransport, Standing};
 pub use purge_record::{Purge, PurgeRecord, Rejection};
 pub use runner::{PassReport, Runner};
 pub use schedule::{Batch, Entry, Guard, Margin, Schedule};
