@@ -1,0 +1,692 @@
+//! The `com.atproto.space.*` calls a purge service makes, and no others.
+//!
+//! Five of them read and one writes. The service never creates, never updates,
+//! and never calls `clearRecords` — which empties a repo, and is not what a
+//! purge record asked for even when every record in the repo happens to have
+//! one.
+//!
+//! # Paging by cursor, never by count
+//!
+//! A lexicon's `limit` maximum bounds what a caller may **ask for**, never what
+//! a host must **return**. One of the two implementations this is written
+//! against clamps `listRecords` to a tenth of its own lexicon's maximum, so a
+//! service that stopped paging when a page came back short of what it requested
+//! would silently truncate its own enumeration — which, of everything, is the
+//! one thing it must not do, because a purge record never seen is a record
+//! never deleted and nothing will ever say so.
+//!
+//! So every listing here follows the cursor and ignores the page size entirely.
+//!
+//! # No response MACs
+//!
+//! Several of these can authenticate their answers with a MAC, requested by an
+//! `Accept-Signature` header. None is asked for. The MAC exists so a reader
+//! holding a space credential can satisfy itself that relayed data is genuine;
+//! this service reads only its own enrollee's repo, directly from the PDS that
+//! issued its session, over TLS. There is nothing the MAC would tell it that
+//! the session does not.
+
+use crate::xrpc::{classify, Benign, Failure, Transport, XrpcRequest, XrpcResponse};
+use rsky_lexicon::com::atproto::space::{
+    ApplyWritesInput, ApplyWritesOp, ListRecordsOutput, ListSpacesOutput, Record, RepoOp, SpaceInfo,
+};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+
+/// The most writes one `applyWrites` may carry. The lexicon declares no
+/// maximum; the handlers enforce this, and a service clearing a backlog chunks
+/// at it.
+pub const MAX_WRITES: usize = 200;
+
+/// The most pages one listing will follow before it gives up, unless a
+/// deployment says otherwise.
+///
+/// The repeating-cursor check below catches the obvious way a listing fails to
+/// terminate. This catches the rest: a host that advanced its cursor forever
+/// would otherwise be followed forever. At a thousand records a page it is
+/// more than any real repo holds and far short of forever.
+pub const MAX_PAGES: usize = 10_000;
+
+/// What a purge service asks for per page. Hosts may serve less, and the
+/// paging does not care.
+const PAGE_LIMIT: &str = "1000";
+
+/// The ops a host reports for one repo since a revision.
+///
+/// Deliberately not the lexicon's output type. That carries a `commit`, whose
+/// shape differs between the two generations of the space lexicons, and which
+/// a purge service has no use for: verifying it means holding a set hash over
+/// every record in the repo, and a service that held one would have turned
+/// itself into a copy of its users' private spaces for no reason. Ignoring the
+/// field means neither generation can break this call.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+pub struct RepoOps {
+    #[serde(default)]
+    pub ops: Vec<RepoOp>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// One record, named the way everything that is not a URI names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordRef {
+    pub collection: String,
+    pub rkey: String,
+}
+
+/// `at:space/{authority}/{spaceType}/{skey}`.
+///
+/// Built only for a grant that pins all three — everything else arrives
+/// already formatted, in a listing. `authority` must already be a DID: a
+/// reference carrying the literal string `self` fails every call with
+/// `SpaceNotFound`, on the one path that has no listing to fall back to.
+pub fn space_ref(authority: &str, space_type: &str, skey: &str) -> String {
+    format!("at:space/{authority}/{space_type}/{skey}")
+}
+
+/// The calls, over whatever can send them.
+pub struct SpaceClient<T: Transport> {
+    transport: T,
+    max_pages: usize,
+}
+
+impl<T: Transport> SpaceClient<T> {
+    pub fn new(transport: T) -> Self {
+        Self {
+            transport,
+            max_pages: MAX_PAGES,
+        }
+    }
+
+    /// Follow fewer pages than [`MAX_PAGES`] before giving up.
+    pub fn with_max_pages(mut self, max_pages: usize) -> Self {
+        self.max_pages = max_pages;
+        self
+    }
+
+    async fn call<O: DeserializeOwned>(
+        &self,
+        pds: &str,
+        request: XrpcRequest,
+    ) -> Result<O, Failure> {
+        let response: XrpcResponse = self.transport.send(pds, request).await?;
+        if !response.is_success() {
+            return Err(classify(&response));
+        }
+        serde_json::from_slice(&response.body)
+            .map_err(|error| Failure::undecodable(response.status, error.to_string()))
+    }
+
+    /// Follow a cursor to the end, collecting every page.
+    ///
+    /// `benign_empty` is the refusal that means "there is nothing here", which
+    /// for a listing is an empty result rather than a failure.
+    async fn paged<O, I, F>(
+        &self,
+        pds: &str,
+        build: F,
+        take: impl Fn(O) -> (Vec<I>, Option<String>),
+        benign_empty: Option<Benign>,
+    ) -> Result<Vec<I>, Failure>
+    where
+        O: DeserializeOwned,
+        F: Fn(Option<String>) -> XrpcRequest,
+    {
+        let mut collected = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..self.max_pages {
+            let page: O = match self.call(pds, build(cursor.clone())).await {
+                Ok(page) => page,
+                Err(failure) if failure.benign() == benign_empty && benign_empty.is_some() => {
+                    return Ok(collected)
+                }
+                Err(failure) => return Err(failure),
+            };
+            let (items, next) = take(page);
+            collected.extend(items);
+            match next {
+                // A host that keeps handing back the cursor it was given is
+                // not making progress, and following it is how a poll becomes
+                // an outage.
+                Some(next) if Some(&next) == cursor.as_ref() => {
+                    return Err(Failure::undecodable(200, "the cursor did not advance"))
+                }
+                Some(next) => cursor = Some(next),
+                None => return Ok(collected),
+            }
+        }
+        Err(Failure::undecodable(
+            200,
+            format!("a listing ran past {} pages", self.max_pages),
+        ))
+    }
+
+    /// The spaces the account holds a repo in or is the authority of.
+    ///
+    /// The filters must be covered by the grant: a narrow grant does not
+    /// authorize an unfiltered listing, and this is the first call the service
+    /// makes, so getting it wrong is the first thing a bad enrolment does.
+    pub async fn list_spaces(
+        &self,
+        pds: &str,
+        space_type: Option<&str>,
+        authority: Option<&str>,
+    ) -> Result<Vec<SpaceInfo>, Failure> {
+        self.paged::<ListSpacesOutput, _, _>(
+            pds,
+            |cursor| {
+                XrpcRequest::get("com.atproto.space.listSpaces")
+                    .maybe("spaceType", space_type)
+                    .maybe("spaceDid", authority)
+                    .maybe("cursor", cursor)
+            },
+            |page| (page.spaces, page.cursor),
+            None,
+        )
+        .await
+    }
+
+    /// Every record of one collection in one repo in one space.
+    ///
+    /// This is the source of truth for the schedule, and it is run on a bounded
+    /// cycle rather than only at startup: a host may truncate its operation
+    /// log, and in the form this service uses a truncated log is not an error
+    /// but a page that is silently short. A service that trusted the cheap
+    /// incremental path alone would lose purge records, delete nothing, and
+    /// look perfectly healthy while doing it.
+    pub async fn list_records(
+        &self,
+        pds: &str,
+        space: &str,
+        repo: &str,
+        collection: &str,
+    ) -> Result<Vec<Record>, Failure> {
+        self.paged::<ListRecordsOutput, _, _>(
+            pds,
+            |cursor| {
+                XrpcRequest::get("com.atproto.space.listRecords")
+                    .param("space", space)
+                    .param("repo", repo)
+                    .param("collection", collection)
+                    .param("limit", PAGE_LIMIT)
+                    .maybe("cursor", cursor)
+            },
+            |page| (page.records, page.cursor),
+            // An account that has not written into this space yet has no repo
+            // in it. That is the ordinary state before a first write, not a
+            // fault, and one implementation reports it where another answers
+            // an empty listing.
+            Some(Benign::NoRepoYet),
+        )
+        .await
+    }
+
+    /// The operations on one repo since a revision — the cheap path between
+    /// re-enumerations, and never a replacement for one.
+    pub async fn list_repo_ops(
+        &self,
+        pds: &str,
+        space: &str,
+        repo: &str,
+        since: Option<&str>,
+    ) -> Result<Vec<RepoOp>, Failure> {
+        self.paged::<RepoOps, _, _>(
+            pds,
+            |cursor| {
+                XrpcRequest::get("com.atproto.space.listRepoOps")
+                    .param("space", space)
+                    .param("repo", repo)
+                    .param("limit", PAGE_LIMIT)
+                    .maybe("since", since)
+                    .maybe("cursor", cursor)
+            },
+            |page| (page.ops, page.cursor),
+            Some(Benign::NoRepoYet),
+        )
+        .await
+    }
+
+    /// Re-read a subject to check a `cid` guard.
+    ///
+    /// `Ok(None)` means the record is not there, which for something about to
+    /// be purged is the wanted outcome reached by another route.
+    pub async fn get_record_cid(
+        &self,
+        pds: &str,
+        space: &str,
+        repo: &str,
+        subject: &RecordRef,
+    ) -> Result<Option<String>, Failure> {
+        #[derive(Deserialize)]
+        struct Output {
+            #[serde(default)]
+            cid: Option<String>,
+        }
+        let request = XrpcRequest::get("com.atproto.space.getRecord")
+            .param("space", space)
+            .param("repo", repo)
+            .param("collection", &subject.collection)
+            .param("rkey", &subject.rkey);
+        match self.call::<Output>(pds, request).await {
+            Ok(output) => Ok(output.cid),
+            Err(failure) if failure.benign() == Some(Benign::RecordNotFound) => Ok(None),
+            Err(failure) => Err(failure),
+        }
+    }
+
+    /// Delete records, in one repo in one space, in one commit.
+    ///
+    /// `repo` is always the enrollee's own DID, because it must be: a write
+    /// names the repo it targets and the handler refuses anything that is not
+    /// the authenticated account. There is no delegated writing into somebody
+    /// else's permissioned repo, which is what makes "purge anybody else's
+    /// records" impossible rather than merely forbidden.
+    pub async fn delete(
+        &self,
+        pds: &str,
+        space: &str,
+        repo: &str,
+        records: &[RecordRef],
+    ) -> Result<(), Failure> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        if records.len() > MAX_WRITES {
+            return Err(Failure::bug(format!(
+                "{} writes in one batch, which is more than the {MAX_WRITES} a commit may carry",
+                records.len()
+            )));
+        }
+        let input = ApplyWritesInput {
+            space: space.to_string(),
+            repo: repo.to_string(),
+            validate: None,
+            writes: records
+                .iter()
+                .map(|record| ApplyWritesOp {
+                    r#type: Some("com.atproto.space.applyWrites#delete".to_string()),
+                    action: String::new(),
+                    collection: record.collection.clone(),
+                    rkey: Some(record.rkey.clone()),
+                    value: None,
+                })
+                .collect(),
+        };
+        let body = serde_json::to_vec(&input)
+            .map_err(|error| Failure::bug(format!("applyWrites would not serialize: {error}")))?;
+        let request = XrpcRequest::post("com.atproto.space.applyWrites", body);
+        let response = self.transport.send(pds, request).await?;
+        if response.is_success() {
+            return Ok(());
+        }
+        match classify(&response) {
+            // Deleting a record that is already gone is the outcome, reached
+            // by another route. Somebody got there first, or the user did it
+            // by hand.
+            failure if failure.benign() == Some(Benign::RecordNotFound) => Ok(()),
+            failure => Err(failure),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xrpc::tests::FakeTransport;
+    use crate::xrpc::{Disposition, Method};
+    use serde_json::json;
+
+    const PDS: &str = "https://pds.example.com";
+    const SPACE: &str = "at:space/did:plc:alice/community.blacksky.status/close-friends";
+    const ALICE: &str = "did:plc:alice";
+    const PURGE: &str = "community.blacksky.purge.record";
+
+    fn client(replies: Vec<Result<XrpcResponse, Failure>>) -> SpaceClient<FakeTransport> {
+        SpaceClient::new(FakeTransport::new(replies))
+    }
+
+    fn param<'a>(request: &'a XrpcRequest, key: &str) -> Option<&'a str> {
+        request
+            .query
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn a_pinned_space_reference_is_built_from_its_parts() {
+        assert_eq!(
+            space_ref(ALICE, "community.blacksky.status", "close-friends"),
+            "at:space/did:plc:alice/community.blacksky.status/close-friends"
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_spaces_passes_only_the_filters_it_was_given() {
+        let client = client(vec![FakeTransport::ok(json!({ "spaces": [] }))]);
+        client
+            .list_spaces(PDS, Some("community.blacksky.status"), None)
+            .await
+            .expect("should list");
+        let calls = client.transport.taken();
+        assert_eq!(calls[0].nsid, "com.atproto.space.listSpaces");
+        assert_eq!(calls[0].method, Method::Get);
+        assert_eq!(
+            param(&calls[0], "spaceType"),
+            Some("community.blacksky.status")
+        );
+        assert_eq!(param(&calls[0], "spaceDid"), None);
+    }
+
+    /// The page size is never assumed: a short page with a cursor is followed,
+    /// which is the whole defence against a host that serves fewer records
+    /// than its own lexicon's maximum.
+    #[tokio::test]
+    async fn a_listing_follows_the_cursor_however_short_the_pages_are() {
+        let page = |rkey: &str, cursor: Option<&str>| {
+            let mut body = json!({
+                "records": [{ "collection": PURGE, "rkey": rkey, "cid": "bafy" }]
+            });
+            if let Some(cursor) = cursor {
+                body["cursor"] = json!(cursor);
+            }
+            FakeTransport::ok(body)
+        };
+        let client = client(vec![
+            page("one", Some("c1")),
+            page("two", Some("c2")),
+            page("three", None),
+        ]);
+        let records = client
+            .list_records(PDS, SPACE, ALICE, PURGE)
+            .await
+            .expect("should list");
+        assert_eq!(records.len(), 3);
+        let calls = client.transport.taken();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(param(&calls[0], "cursor"), None);
+        assert_eq!(param(&calls[1], "cursor"), Some("c1"));
+        assert_eq!(param(&calls[2], "cursor"), Some("c2"));
+        assert_eq!(param(&calls[0], "collection"), Some(PURGE));
+    }
+
+    /// A host that keeps handing back the cursor it was given is not making
+    /// progress, and following it would turn a poll into an outage.
+    #[tokio::test]
+    async fn a_cursor_that_does_not_advance_is_refused_rather_than_followed() {
+        let page = FakeTransport::ok(json!({ "records": [], "cursor": "stuck" }));
+        let client = client(vec![page.clone(), page]);
+        let failure = client
+            .list_records(PDS, SPACE, ALICE, PURGE)
+            .await
+            .expect_err("should refuse");
+        assert!(failure.to_string().contains("did not advance"));
+    }
+
+    /// The ordinary state before an account's first write into a space. One
+    /// implementation reports it, another answers an empty listing, and a
+    /// service must accept either and distinguish neither.
+    #[tokio::test]
+    async fn a_repo_that_does_not_exist_yet_lists_as_empty() {
+        let reports_it = client(vec![FakeTransport::err(400, "RepoNotFound")]);
+        let records = reports_it
+            .list_records(PDS, SPACE, ALICE, PURGE)
+            .await
+            .expect("should be empty, not an error");
+        assert!(records.is_empty());
+
+        let answers_empty = client(vec![FakeTransport::ok(json!({ "records": [] }))]);
+        assert!(answers_empty
+            .list_records(PDS, SPACE, ALICE, PURGE)
+            .await
+            .expect("should be empty")
+            .is_empty());
+    }
+
+    /// The other way a listing can fail to terminate: a cursor that advances
+    /// every time and never ends.
+    #[tokio::test]
+    async fn a_listing_that_never_ends_is_given_up_on() {
+        let page =
+            |n: usize| FakeTransport::ok(json!({ "records": [], "cursor": format!("c{n}") }));
+        let client = SpaceClient::new(FakeTransport::new((0..10).map(page).collect::<Vec<_>>()))
+            .with_max_pages(3);
+        let failure = client
+            .list_records(PDS, SPACE, ALICE, PURGE)
+            .await
+            .expect_err("should give up");
+        assert!(failure.to_string().contains("ran past 3 pages"));
+        assert_eq!(client.transport.taken().len(), 3, "and stops there");
+    }
+
+    #[tokio::test]
+    async fn a_refused_guard_read_keeps_its_classification() {
+        let client = client(vec![FakeTransport::err(400, "RepoTakendown")]);
+        let failure = client
+            .get_record_cid(
+                PDS,
+                SPACE,
+                ALICE,
+                &RecordRef {
+                    collection: "c.d.e".to_string(),
+                    rkey: "f".to_string(),
+                },
+            )
+            .await
+            .expect_err("should fail");
+        assert_eq!(failure.disposition, Disposition::Pause);
+    }
+
+    #[tokio::test]
+    async fn listing_spaces_does_not_treat_a_missing_repo_as_empty() {
+        let client = client(vec![FakeTransport::err(400, "RepoNotFound")]);
+        let failure = client
+            .list_spaces(PDS, None, None)
+            .await
+            .expect_err("a listing of spaces has no repo to be missing");
+        assert_eq!(failure.benign(), Some(Benign::NoRepoYet));
+    }
+
+    #[tokio::test]
+    async fn repo_ops_are_read_without_the_commit_either_generation_carries() {
+        let client = client(vec![FakeTransport::ok(json!({
+            "ops": [
+                { "rev": "3m2k", "collection": PURGE, "rkey": "a", "cid": "bafy", "prev": null },
+                { "rev": "3m2l", "collection": PURGE, "rkey": "b", "cid": null, "prev": "bafy" },
+            ],
+            "commit": { "ver": 1, "rev": "3m2l", "anything": "a shape this does not read" },
+        }))]);
+        let ops = client
+            .list_repo_ops(PDS, SPACE, ALICE, Some("3m2j"))
+            .await
+            .expect("should read");
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[1].cid, None, "a null cid is a delete");
+        assert_eq!(param(&client.transport.taken()[0], "since"), Some("3m2j"));
+    }
+
+    #[tokio::test]
+    async fn repo_ops_without_a_since_ask_from_the_beginning() {
+        let client = client(vec![FakeTransport::ok(json!({ "ops": [] }))]);
+        client
+            .list_repo_ops(PDS, SPACE, ALICE, None)
+            .await
+            .expect("should read");
+        assert_eq!(param(&client.transport.taken()[0], "since"), None);
+    }
+
+    #[tokio::test]
+    async fn getting_a_record_returns_its_cid_and_names_the_subject_by_parts() {
+        let client = client(vec![FakeTransport::ok(json!({
+            "uri": "at:space/…/community.blacksky.status.text/self",
+            "cid": "bafyguard",
+            "value": { "text": "the service never keeps this" },
+        }))]);
+        let subject = RecordRef {
+            collection: "community.blacksky.status.text".to_string(),
+            rkey: "self".to_string(),
+        };
+        let cid = client
+            .get_record_cid(PDS, SPACE, ALICE, &subject)
+            .await
+            .expect("should read");
+        assert_eq!(cid.as_deref(), Some("bafyguard"));
+        let calls = client.transport.taken();
+        assert_eq!(
+            param(&calls[0], "collection"),
+            Some("community.blacksky.status.text")
+        );
+        assert_eq!(param(&calls[0], "rkey"), Some("self"));
+    }
+
+    /// A subject that is already gone is the outcome the service wanted,
+    /// reached by another route.
+    #[tokio::test]
+    async fn a_subject_that_is_already_gone_reads_as_absent_rather_than_failing() {
+        let client = client(vec![FakeTransport::err(400, "RecordNotFound")]);
+        let cid = client
+            .get_record_cid(
+                PDS,
+                SPACE,
+                ALICE,
+                &RecordRef {
+                    collection: "c.d.e".to_string(),
+                    rkey: "f".to_string(),
+                },
+            )
+            .await
+            .expect("absent is not a failure");
+        assert_eq!(cid, None);
+    }
+
+    #[tokio::test]
+    async fn deleting_sends_one_commit_naming_both_records() {
+        let client = client(vec![FakeTransport::ok(json!({ "results": [{}, {}] }))]);
+        let records = vec![
+            RecordRef {
+                collection: "community.blacksky.status.text".to_string(),
+                rkey: "self".to_string(),
+            },
+            RecordRef {
+                collection: PURGE.to_string(),
+                rkey: "3m2kqf7u1c3d".to_string(),
+            },
+        ];
+        client
+            .delete(PDS, SPACE, ALICE, &records)
+            .await
+            .expect("should delete");
+        let calls = client.transport.taken();
+        assert_eq!(calls.len(), 1, "one commit, not two calls");
+        assert_eq!(calls[0].nsid, "com.atproto.space.applyWrites");
+        let input: serde_json::Value =
+            serde_json::from_slice(calls[0].body.as_ref().expect("a body")).expect("json");
+        assert_eq!(input["repo"], json!(ALICE));
+        assert_eq!(input["space"], json!(SPACE));
+        assert_eq!(input["writes"].as_array().expect("writes").len(), 2);
+        assert_eq!(
+            input["writes"][0]["$type"],
+            json!("com.atproto.space.applyWrites#delete")
+        );
+        assert_eq!(input["writes"][1]["rkey"], json!("3m2kqf7u1c3d"));
+        assert!(
+            input["writes"][0].get("value").is_none(),
+            "a delete carries no value"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_nothing_sends_nothing() {
+        let client = client(vec![]);
+        client.delete(PDS, SPACE, ALICE, &[]).await.expect("no-op");
+        assert!(client.transport.taken().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_batch_larger_than_a_commit_may_carry_is_a_bug_in_this_service() {
+        let client = client(vec![]);
+        let records: Vec<RecordRef> = (0..=MAX_WRITES)
+            .map(|n| RecordRef {
+                collection: PURGE.to_string(),
+                rkey: format!("r{n}"),
+            })
+            .collect();
+        let failure = client
+            .delete(PDS, SPACE, ALICE, &records)
+            .await
+            .expect_err("should refuse before sending");
+        assert_eq!(failure.disposition, Disposition::Permanent);
+        assert!(failure.to_string().contains("ServiceBug"));
+        assert!(client.transport.taken().is_empty(), "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn deleting_an_already_absent_record_succeeds() {
+        let client = client(vec![FakeTransport::err(400, "RecordNotFound")]);
+        client
+            .delete(
+                PDS,
+                SPACE,
+                ALICE,
+                &[RecordRef {
+                    collection: PURGE.to_string(),
+                    rkey: "gone".to_string(),
+                }],
+            )
+            .await
+            .expect("already gone is success");
+    }
+
+    #[tokio::test]
+    async fn a_refused_delete_keeps_its_classification() {
+        let client = client(vec![FakeTransport::err(400, "RepoTakendown")]);
+        let failure = client
+            .delete(
+                PDS,
+                SPACE,
+                ALICE,
+                &[RecordRef {
+                    collection: PURGE.to_string(),
+                    rkey: "x".to_string(),
+                }],
+            )
+            .await
+            .expect_err("should fail");
+        assert_eq!(failure.disposition, Disposition::Pause);
+    }
+
+    #[tokio::test]
+    async fn a_body_that_will_not_decode_is_retryable_rather_than_fatal() {
+        let client = client(vec![Ok(XrpcResponse {
+            status: 200,
+            body: b"not json".to_vec(),
+            retry_after: None,
+        })]);
+        let failure = client
+            .list_spaces(PDS, None, None)
+            .await
+            .expect_err("should fail");
+        assert!(failure.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn a_transport_failure_reaches_the_caller_unchanged() {
+        let client = client(vec![Err(Failure::transport("connection refused"))]);
+        let failure = client
+            .list_spaces(PDS, None, None)
+            .await
+            .expect_err("should fail");
+        assert!(failure.to_string().contains("connection refused"));
+    }
+
+    #[tokio::test]
+    async fn every_call_goes_to_the_pds_it_was_given() {
+        let client = client(vec![FakeTransport::ok(json!({ "spaces": [] }))]);
+        client
+            .list_spaces(PDS, None, None)
+            .await
+            .expect("should list");
+        let calls = client.transport.calls.lock().expect("lock");
+        assert_eq!(calls[0].0, PDS);
+    }
+}
