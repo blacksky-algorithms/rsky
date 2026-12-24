@@ -92,17 +92,17 @@ fn typed_router_rejects_non_allowlisted_public_route() {
         .expect("/internal/space/blob must not be registered as public");
     assert!(matches!(err, ModError::Forbidden(_)));
 
-    let router = TypedRouter::new(test_state());
-    let err = router
-        .public(
-            "/xrpc/community.blacksky.moderation.getSpaceBlob",
-            get(|| async { "nope" }),
-        )
-        .err()
-        .expect(
-            "/xrpc/community.blacksky.moderation.getSpaceBlob must not be registered as public",
-        );
-    assert!(matches!(err, ModError::Forbidden(_)));
+    for path in [
+        "/xrpc/community.blacksky.moderation.getSpaceBlob",
+        "/xrpc/community.blacksky.moderation.getSpaceVideo",
+    ] {
+        let router = TypedRouter::new(test_state());
+        let err = router
+            .public(path, get(|| async { "nope" }))
+            .err()
+            .expect("space media routes must not be registered as public");
+        assert!(matches!(err, ModError::Forbidden(_)), "{path}");
+    }
 }
 
 const GOLDEN_PUBLIC_ROUTES: &[&str] = &[
@@ -173,6 +173,10 @@ const GOLDEN_MANIFEST: &[(&str, RouteClass)] = &[
     ("/xrpc/app.bsky.feed.getAuthorFeed", RouteClass::ModCommand),
     (
         "/xrpc/community.blacksky.moderation.getSpaceBlob",
+        RouteClass::ModCommand,
+    ),
+    (
+        "/xrpc/community.blacksky.moderation.getSpaceVideo",
         RouteClass::ModCommand,
     ),
     (
@@ -265,7 +269,7 @@ fn registered_public_routes_match_exact_golden_allowlist() {
         .iter()
         .map(|(path, class)| (*path, class_name(*class)))
         .collect();
-    assert_eq!(GOLDEN_MANIFEST.len(), 38);
+    assert_eq!(GOLDEN_MANIFEST.len(), 39);
     assert_eq!(actual_manifest, expected_manifest);
 }
 
@@ -364,7 +368,7 @@ async fn unauthenticated_requests_rejected_on_protected_routes_and_allowed_on_he
 }
 
 #[tokio::test]
-async fn legacy_basic_admin_is_rejected_on_get_space_blob() {
+async fn legacy_basic_admin_is_rejected_on_space_media_routes() {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
 
@@ -391,26 +395,30 @@ async fn legacy_basic_admin_is_rejected_on_get_space_blob() {
         Arc::new(SystemClock),
         ModerationStorage::InMemoryStub,
     ));
-    let app = build_router(AppState {
-        host,
-        key_resolver: Arc::new(DummyResolver),
-        sequencer: None,
-    })
-    .expect("router");
-
     let basic = format!("Basic {}", STANDARD.encode("admin:admin-secret"));
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri(SPACE_BLOB_URI)
-                .header("authorization", basic)
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("resp");
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    for uri in [
+        SPACE_BLOB_URI.to_owned(),
+        SPACE_BLOB_URI.replace("getSpaceBlob", "getSpaceVideo"),
+    ] {
+        let app = build_router(AppState {
+            host: Arc::clone(&host),
+            key_resolver: Arc::new(DummyResolver),
+            sequencer: None,
+        })
+        .expect("router");
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&uri)
+                    .header("authorization", &basic)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri}");
+    }
 }
 
 const CORS_ORIGIN: &str = "https://ozone.example.test";

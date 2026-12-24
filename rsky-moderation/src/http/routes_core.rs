@@ -8,7 +8,7 @@ use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{RawQuery, State};
 use axum::http::{header, HeaderValue, StatusCode, Uri};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
 use rsky_moderation_core::command::{
@@ -68,6 +68,10 @@ pub fn register_core_routes(mut router: TypedRouter) -> Result<TypedRouter, ModE
         .mod_command(
             "/xrpc/community.blacksky.moderation.getSpaceBlob",
             get(get_space_blob),
+        )?
+        .mod_command(
+            "/xrpc/community.blacksky.moderation.getSpaceVideo",
+            get(get_space_video),
         )?;
 
     Ok(router)
@@ -539,11 +543,10 @@ async fn get_records(
     Ok(Json(out))
 }
 
-async fn get_space_blob(
-    State(state): State<AppState>,
-    Caller(caller): Caller,
-    RawQuery(raw): RawQuery,
-) -> Result<Response, ApiError> {
+fn space_blob_query(
+    caller: &VerifiedCaller,
+    raw: Option<&str>,
+) -> Result<(ModSubject, String), ApiError> {
     if matches!(caller, VerifiedCaller::Public) {
         return Err(ApiError(ModError::AuthRequired(
             "authentication required".to_owned(),
@@ -554,7 +557,7 @@ async fn get_space_blob(
             "basic admin cannot access spaces".to_owned(),
         )));
     }
-    let q = QueryParams::parse(raw.as_deref());
+    let q = QueryParams::parse(raw);
     let subject_uri = q
         .first("subjectUri")
         .filter(|s| !s.trim().is_empty())
@@ -564,7 +567,31 @@ async fn get_space_blob(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ApiError(ModError::InvalidRequest("missing cid".to_owned())))?;
     let subject = ModSubject::parse_record_uri(subject_uri, None)?;
-    let blob = state.host.get_space_blob(&caller, subject, cid).await?;
+    Ok((subject, cid.to_owned()))
+}
+
+async fn get_space_video(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let (subject, cid) = space_blob_query(&caller, raw.as_deref())?;
+    let video = state.host.get_space_video(&caller, subject, &cid).await?;
+    let mut response = Json(video).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    Ok(response)
+}
+
+async fn get_space_blob(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let (subject, cid) = space_blob_query(&caller, raw.as_deref())?;
+    let blob = state.host.get_space_blob(&caller, subject, &cid).await?;
     let content_type = HeaderValue::from_str(&blob.content_type)
         .map_err(|e| ApiError(ModError::Internal(format!("invalid content type: {e}"))))?;
     Response::builder()

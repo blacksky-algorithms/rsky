@@ -30,6 +30,7 @@ Upstream Ozone only models public repositories and public label streams. `rsky-m
 - **Unified moderator queue:** `queryStatuses` and `queryEvents` merge public and authorized space items with 2-way keyset pagination (`asc` / `desc`) and shared filter semantics (`reviewState`, `tags`/`excludeTags`, `collections`, `appealed`, `takendown`, `muted`, `comment`, `types`, `reportTypes`, `createdBy`, `lastReviewedBy`, time bounds).
 - **Safe reporting and snapshotting (`SpaceReportGate`):** Incoming space reports pass through per-reporter sliding-window rate limits (`429 RateLimitExceeded`), tiered standing verification (`ReporterAccessChecker` for policy/membership lookup, or a rate-limited CID-capability check verifying `hydrated_record.cid == strongRef.cid`), and record snapshotting via `com.atproto.space.getRecord` so moderators can review reported posts even if the author deletes them.
 - **Authenticated media previews (`GET /xrpc/community.blacksky.moderation.getSpaceBlob`):** Streams blobs on demand for reported space records after checking caller authorization (`ModCommand` with explicit `lxm`, rejecting legacy Basic admin), verifying the requested CID appears in the reported record's `snapshot_json` (preventing arbitrary space-blob browsing), enforcing a streaming 10 MiB cap, and verifying the raw-CID (`0x55`) SHA-256 digest before returning bytes with `Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: default-src 'none'`.
+- **Streamed video previews (`GET /xrpc/community.blacksky.moderation.getSpaceVideo`):** Returns `{ playlist, thumbnail }` https links for a reported video whose host serves it as a stream rather than a blob. Same authorization and snapshot CID binding as `getSpaceBlob`; hosts that do not implement `LabelerXrpcClient::space_get_video` answer `404`.
 - **Durable label delivery (`SpaceLabelOutboxWorker`):** Space labels and `!takedown` actions (including optional `exp` from `durationInHours`) are written back to the space repository as `com.atproto.label.record` records via a head-of-line FIFO PostgreSQL outbox with lease reclaim, CAS settlement, and idempotent retries.
 
 ### 2. Peer Moderation, Delegated UIs & Pluggable Extension Seams
@@ -181,7 +182,7 @@ All scripts run from the workspace root and target Rust `1.86`:
 - **`ModCommand`** — moderator endpoints accepting service JWTs, library-embedded delegated operator UI / peer moderator tokens, or legacy HTTP Basic admin credentials (restricted to public moderation; rejected for space operations).
 - **CORS:** applied to `/xrpc/*` routes only (including `GET /xrpc/community.blacksky.moderation.getSpaceBlob`). Non-XRPC routes registered via `TypedRouter::mod_command_with_lxm` are excluded from CORS.
 
-### Registered Routes (38)
+### Registered Routes (39)
 
 | Namespace / Group | Method & Path | Auth Class | Notes |
 |---|---|---|---|
@@ -223,6 +224,7 @@ All scripts run from the workspace root and target Rust `1.86`:
 | `app.bsky` (AppView proxy) | `GET /xrpc/app.bsky.actor.getProfiles` | `ModCommand` | Proxied to configured AppView |
 | `app.bsky` (AppView proxy) | `GET /xrpc/app.bsky.feed.getAuthorFeed` | `ModCommand` | Proxied to configured AppView |
 | `community.blacksky.moderation` | `GET /xrpc/community.blacksky.moderation.getSpaceBlob` | `ModCommand` | Explicit `lxm` on Bearer auth; no legacy Basic admin; CID-bound to reported snapshot |
+| `community.blacksky.moderation` | `GET /xrpc/community.blacksky.moderation.getSpaceVideo` | `ModCommand` | Explicit `lxm` on Bearer auth; no legacy Basic admin; CID-bound to reported snapshot |
 
 ### Not-Yet-Implemented Ozone `0.10.9` Route Families
 
