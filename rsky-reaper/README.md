@@ -96,10 +96,11 @@ capability it needs.
 
 BOSS-2 — *AT Protocol Record Purging*.
 
-Nothing in it is Blacksky-specific. An NSID's authority names whoever **defined** a lexicon, not who
-may use it, in the same way that accounts outside Bluesky publish `app.bsky.feed.post` records.
-Anyone may write `community.blacksky.purge.record` records, on any PDS, in any space, and anyone may
-run a service that acts on them.
+https://github.com/blacksky-algorithms/blacksky-proposals/blob/master/boss/2/README.md
+
+Nothing in it is Blacksky-specific.
+An NSID's authority names whoever **defined** a lexicon, not who may use it, in the same way that accounts outside Bluesky publish `app.bsky.feed.post` records.
+Anyone may write `community.blacksky.purge.record` records, on any PDS, in any space, and anyone may run a service that acts on them.
 
 ## Licence
 
