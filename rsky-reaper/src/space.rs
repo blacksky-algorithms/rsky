@@ -68,7 +68,10 @@ pub struct RepoOps {
 }
 
 /// One record, named the way everything that is not a URI names it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Ordered so a schedule can key on it: the order is arbitrary but stable,
+/// which is what makes a pass over a schedule reproducible.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RecordRef {
     pub collection: String,
     pub rkey: String,
