@@ -54,10 +54,24 @@
 //! index of what is about to vanish is a gift to archivers that it is not
 //! inside a space — and are deferred.
 //!
+//! # The pieces
+//!
+//! [`purge_record`] is the instruction and the parse that makes deleting early
+//! hard. [`scope`] reads the grant an account actually gave and refuses the
+//! dangerous ones. [`xrpc`] and [`space`] are the calls, and the judgement
+//! about what a refusal means. [`schedule`] decides what is due and in what
+//! grouping it may be deleted; [`runner`] does it. [`store`] holds the one
+//! thing that cannot be rebuilt. [`config`] and [`http`] are the client's
+//! identity and the surface an enrolment arrives through, [`transport`] is
+//! how a session reaches a PDS, [`lifecycle`] notices when an account moves or
+//! goes away, and [`supervisor`] decides when any of it is worth doing.
+//!
 //! # Status
 //!
-//! Under construction, in reviewable stages. This crate currently carries its
-//! error type and nothing else; each stage adds one coherent piece.
+//! Early. It runs, enrols accounts, and deletes what their purge records name.
+//! It has not been deployed anywhere, and no OAuth-authenticated, unattended
+//! deletion service for atproto appears to have existed before, so expect the
+//! first deployment to find things this one does not anticipate.
 //!
 //! # Specification
 //!

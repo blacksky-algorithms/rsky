@@ -33,6 +33,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+anyhow = "1"
+base64 = "0.22"
+tempfile = "3"
 tower = { version = "0.4", features = ["util"] }
 url = "2"
 # 0.6.4+ needs let-chains (Rust 1.88); the workspace toolchain is 1.86.

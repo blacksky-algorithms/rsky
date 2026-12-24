@@ -3,8 +3,11 @@
 An AT Protocol **purge service**: it deletes a user's own records, in the user's own space repos, at
 the time the user asked for.
 
-> **Status: under construction.** The crate is being built in reviewable stages and does not run
-> yet. This README describes what it is for and how it will work; it will grow as the pieces land.
+> **Status: early.**
+> The service runs, enrols accounts, and deletes what their purge records name.
+> It has not been deployed anywhere, and nobody appears to have built an OAuth-authenticated,
+> unattended deletion service for ATProto before, so expect the first deployment to find things
+> this one does not anticipate.
 
 ## The problem
 
@@ -91,6 +94,73 @@ application list is the whole of un-enrolling.
 The grant asks for `read_self` and never `read` — `read` would hand the service the key to every
 repo in the space, including the repos of people who never enrolled it, in exchange for no
 capability it needs.
+
+## Running it
+
+Two files matter, and they are not alike.
+
+**The client key** (`REAPER_CLIENT_KEY_PATH`) is an ES256 private key as a JWK — a P-256 key with
+its `d` present.
+It is what this client authenticates with.
+Replacing it without publishing the new one first ends **every** enrolment at once, because an
+authorization server revokes any session whose key has left the client's published metadata.
+
+**The database** (`REAPER_DB_PATH`) holds the enrolments: one refresh token and one session key per
+account.
+Nothing can re-derive them.
+Losing the file means every user must authorize the service again, by hand, and nothing in the
+protocol will tell them so.
+
+Everything else the service holds is a cache and is rebuilt by reading the purge records again.
+
+```sh
+rsky-reaper   --public-url https://reaper.example.com   --client-key-path /etc/reaper/client.jwk   --db-path /var/lib/reaper/reaper.db   --space-type community.blacksky.status   --collection community.blacksky.status.text
+```
+
+`rsky-reaper --help` lists the rest; every flag has a `REAPER_`-prefixed environment variable.
+
+The scope it asks accounts for is **derived** from `--space-type` and `--collection` rather than
+configured directly, because the parts that are easy to get wrong are the parts you would have to
+type.
+Naming no space type asks for every one, which is the widest grant the protocol can express and
+should be a deliberate choice.
+The service refuses to start on a grant it would refuse to accept.
+
+### What it serves
+
+| Path | For |
+|---|---|
+| `/client-metadata.json` | the authorization server, which fetches it at the `client_id` |
+| `/jwks.json` | the same, for the client's public key |
+| `/enroll?account=<handle or did>` | a person starting an enrolment |
+| `/oauth/callback` | the browser coming back from one |
+| `/_health` | an operator, and anyone wanting the shortest fuse this deployment can honour |
+
+Nothing calls it on a schedule.
+While it is down nobody can enrol; existing enrolments are untouched, nothing lapses, and the
+schedule keeps running.
+
+### Running more than one
+
+Don't, yet — not of the same deployment.
+Multi-tenant is not multi-instance: one process serving many accounts is fine, two processes
+serving the **same** account are not, because a refresh token rotates and is single use.
+A second instance needs shared implementations of the session lock and the DPoP nonce cache first.
+
+## Operating it
+
+The user cannot be told anything.
+There is no channel from a purge service back to the account whose records it failed to delete, so
+the operator is the only one who can act on any of the following.
+
+- **A refused delete** is logged with the account, the space, the subject and whether it is worth
+  retrying.
+- **An entry the service has given up on** is written to the `abandoned` table rather than
+  dropped: it is a record its author believes is scheduled for deletion and which will now never be
+  deleted.
+- **A lost enrolment** — revoked, expired, or the account moved — is marked rather than removed, so
+  it is still visible as something that stopped and when.
+- **An unusable purge record** is always a fault in whatever wrote it, and never clears by itself.
 
 ## Specification
 

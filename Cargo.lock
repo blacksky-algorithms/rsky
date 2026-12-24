@@ -8677,8 +8677,10 @@ dependencies = [
 name = "rsky-reaper"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "axum 0.7.9",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "reqwest 0.12.23",
@@ -8690,6 +8692,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tower 0.4.13",
