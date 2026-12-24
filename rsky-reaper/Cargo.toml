@@ -17,10 +17,13 @@ repository = "https://github.com/blacksky-algorithms/rsky/tree/main/rsky-reaper"
 async-trait = "0.1"
 chrono = { version = "0.4.26", features = ["serde"] }
 rsky-lexicon = { workspace = true }
+rsky-oauth-client = { path = "../rsky-oauth-client", version = "0.1.0" }
 rsky-syntax = { workspace = true }
+rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = "1.0"
 
 [dev-dependencies]
+rsky-oauth = { path = "../rsky-oauth", version = "2.1.0" }
 tokio = { workspace = true }
