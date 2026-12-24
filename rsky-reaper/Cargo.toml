@@ -9,9 +9,9 @@ license = "Apache-2.0"
 homepage = "https://blackskyweb.xyz"
 repository = "https://github.com/blacksky-algorithms/rsky/tree/main/rsky-reaper"
 
-# There is no `[[bin]]` yet: until the runner lands this crate is a library of
-# the pieces a purge service is assembled from, and `cargo build` has nothing
-# to link.
+[[bin]]
+name = "rsky-reaper"
+path = "src/main.rs"
 
 [dependencies]
 async-trait = "0.1"
@@ -24,14 +24,15 @@ rsky-identity = { workspace = true }
 rsky-oauth-client = { path = "../rsky-oauth-client", version = "0.1.0" }
 rsky-syntax = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+tokio = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = "1.0"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
-tokio = { workspace = true }
 tower = { version = "0.4", features = ["util"] }
 url = "2"
 # 0.6.4+ needs let-chains (Rust 1.88); the workspace toolchain is 1.86.

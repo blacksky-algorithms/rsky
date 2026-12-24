@@ -91,11 +91,17 @@ pub struct Runner<T: Transport> {
     client: SpaceClient<T>,
     margin: Margin,
     reenumerate_after: Duration,
-    /// The schedules held between passes, keyed by space reference.
+    /// The schedules held between passes, keyed by account **and** space.
     ///
-    /// A cache in the strong sense: losing it costs one full enumeration,
-    /// which is a thing this already does on a timer.
-    schedules: Mutex<HashMap<String, Schedule>>,
+    /// Both halves of the key are needed. A space holds one repo per writer,
+    /// so two enrolled accounts that have both written into the same space --
+    /// a reply in somebody's forum, a message in a shared thread -- have
+    /// different purge records in the same place. Keyed by space alone, the
+    /// second account's pass would act on the first account's schedule.
+    ///
+    /// A cache in the strong sense otherwise: losing it costs one full
+    /// enumeration, which is a thing this already does on a timer.
+    schedules: Mutex<HashMap<(String, String), Schedule>>,
 }
 
 impl<T: Transport> Runner<T> {
@@ -195,7 +201,8 @@ impl<T: Transport> Runner<T> {
         let cursor = store
             .cursor(did, space)
             .map_err(|error| Failure::transport(error.to_string()))?;
-        let held = self.schedules.lock().expect("lock").contains_key(space);
+        let key = (did.to_string(), space.to_string());
+        let held = self.schedules.lock().expect("lock").contains_key(&key);
         let stale = cursor.enumerated_at.is_none_or(|at| {
             now.signed_duration_since(at).to_std().unwrap_or_default() >= self.reenumerate_after
         });
@@ -210,7 +217,7 @@ impl<T: Transport> Runner<T> {
                 .await?;
             let outcome = {
                 let mut schedules = self.schedules.lock().expect("lock");
-                let schedule = schedules.entry(space.to_string()).or_default();
+                let schedule = schedules.entry(key.clone()).or_default();
                 schedule.apply(&ops)
             };
             for unusable in &outcome.unusable {
@@ -234,7 +241,7 @@ impl<T: Transport> Runner<T> {
 
         let batches = {
             let schedules = self.schedules.lock().expect("lock");
-            let schedule = schedules.get(space).expect("just populated");
+            let schedule = schedules.get(&key).expect("just populated");
             plan(&schedule.due(now, self.margin))
         };
         for batch in batches {
@@ -247,7 +254,7 @@ impl<T: Transport> Runner<T> {
             .schedules
             .lock()
             .expect("lock")
-            .get(space)
+            .get(&key)
             .and_then(|schedule| schedule.next_due(self.margin));
         Ok(report)
     }
@@ -272,7 +279,7 @@ impl<T: Transport> Runner<T> {
         self.schedules
             .lock()
             .expect("lock")
-            .insert(space.to_string(), schedule);
+            .insert((did.to_string(), space.to_string()), schedule);
         // The revision is cleared along with it. A full read supersedes
         // whatever the incremental path was following, and a stale revision
         // kept beside a fresh enumeration is how a service convinces itself it
@@ -310,7 +317,7 @@ impl<T: Transport> Runner<T> {
                     // cancelled: nothing is deleted, not the subject and not
                     // any instruction naming it.
                     tracing::info!(did, space, subject = ?guard.subject, "a guard no longer matches; purge cancelled");
-                    self.forget(space, &guard.subject);
+                    self.forget(target, &guard.subject);
                     report.cancelled += 1;
                     return Ok(());
                 }
@@ -326,7 +333,7 @@ impl<T: Transport> Runner<T> {
             Ok(()) => {
                 report.deleted_records += batch.records.len();
                 for record in &batch.records {
-                    self.forget(space, record);
+                    self.forget(target, record);
                 }
                 tracing::info!(did, space, records = batch.records.len(), "deleted");
                 Ok(())
@@ -369,7 +376,7 @@ impl<T: Transport> Runner<T> {
                     // against dropping these is about.
                     tracing::error!(did, space, %error, "could not record an abandoned entry");
                 }
-                self.forget(space, record);
+                self.forget(target, record);
             }
             report.abandoned += 1;
             return Ok(());
@@ -381,8 +388,9 @@ impl<T: Transport> Runner<T> {
 
     /// Drop whatever in this space's schedule names `record`, whether it is a
     /// subject or an instruction.
-    fn forget(&self, space: &str, record: &RecordRef) {
-        if let Some(schedule) = self.schedules.lock().expect("lock").get_mut(space) {
+    fn forget(&self, target: Target<'_>, record: &RecordRef) {
+        let key = (target.did.to_string(), target.space.to_string());
+        if let Some(schedule) = self.schedules.lock().expect("lock").get_mut(&key) {
             schedule.forget(record);
         }
     }
@@ -922,7 +930,7 @@ mod tests {
             FakeTransport::err(400, "InvalidRequest"),
         ]);
         let store = store();
-        store.break_abandoned_table();
+        store.break_table("abandoned");
         let report = runner
             .pass(&store, ALICE, PDS, &listing_source(), at(9))
             .await

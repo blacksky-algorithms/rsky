@@ -325,12 +325,13 @@ impl SqliteStore {
 
 #[cfg(test)]
 impl SqliteStore {
-    /// Make [`SqliteStore::abandon`] fail, so a caller's handling of that
-    /// failure can be exercised. Test-only: nothing in the service removes a
-    /// table.
-    pub(crate) fn break_abandoned_table(&self) {
+    /// Remove one of the store's tables, so that a caller's handling of a
+    /// store failure can be exercised. Test-only: nothing in the service
+    /// removes a table, and the failures this stands in for -- a full disk, a
+    /// corrupted file -- cannot be arranged on demand.
+    pub(crate) fn break_table(&self, name: &str) {
         self.lock()
-            .execute_batch("DROP TABLE abandoned")
+            .execute_batch(&format!("DROP TABLE {name}"))
             .expect("drop the table");
     }
 }
@@ -731,7 +732,7 @@ mod tests {
     #[test]
     fn a_broken_table_makes_abandoning_fail_rather_than_pretend() {
         let store = store();
-        store.break_abandoned_table();
+        store.break_table("abandoned");
         let error = store
             .abandon(&Abandoned {
                 did: ALICE.to_string(),
