@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# Coverage gate for rsky-pds, rsky-oauth, rsky-oauth-client, rsky-space,
-# rsky-space-host, rsky-daemon and rsky-lexicon: every line a change adds or
-# rewrites must be covered by the tests. The crate-wide floor is enforced
-# separately by CI's cargo llvm-cov --fail-under-lines step.
+# Coverage gate: every line a change adds or rewrites must be covered by the
+# tests. The crate-wide floor is enforced separately by CI's cargo llvm-cov
+# --fail-under-lines step.
 #
 #   scripts/coverage-gate.sh [<base-ref>]
+#
+# The crates gated default to the PDS stack -- rsky-pds, rsky-oauth,
+# rsky-oauth-client, rsky-space, rsky-space-host, rsky-daemon and rsky-lexicon
+# -- which is the set CI's coverage-pds job reports. COVERAGE_GATE_CRATES
+# overrides it with a space-separated list, so a crate whose coverage runs as
+# its own parallel CI job gates itself and nothing else. Keeping these apart is
+# what stops a new crate lengthening the workflow's longest job.
 #
 # <base-ref> defaults to origin/main; the working tree (uncommitted edits
 # included) is compared with its merge base, so the line numbers match the
@@ -23,7 +29,8 @@
 # instead of running the tests again.
 set -euo pipefail
 BASE=$(git merge-base "${1:-origin/main}" HEAD)
-CRATES=(rsky-pds rsky-oauth rsky-oauth-client rsky-space rsky-space-host rsky-daemon rsky-lexicon)
+# `read -r -a` rather than readarray, which bash 3 does not have.
+read -r -a CRATES <<< "${COVERAGE_GATE_CRATES:-rsky-pds rsky-oauth rsky-oauth-client rsky-space rsky-space-host rsky-daemon rsky-lexicon}"
 OUT=$(mktemp -t rsky-cov.XXXXXX.txt)
 trap 'rm -f "$OUT"' EXIT
 
@@ -42,12 +49,9 @@ cargo llvm-cov report --show-missing-lines "${args[@]}" > "$OUT" 2>/dev/null
 # A binary's entry point is exercised by running the binary, not by unit
 # tests, so `main.rs` is not gated. Logic worth testing is kept out of it
 # -- see rsky-space-host's `Config::policy`.
-CHANGED=$(git diff --name-only "$BASE" -- 'rsky-pds/src/**/*.rs' 'rsky-pds/src/*.rs' 'rsky-oauth/src/**/*.rs' 'rsky-oauth/src/*.rs' \
-  'rsky-oauth-client/src/**/*.rs' 'rsky-oauth-client/src/*.rs' \
-  'rsky-space/src/**/*.rs' 'rsky-space/src/*.rs' \
-  'rsky-space-host/src/**/*.rs' 'rsky-space-host/src/*.rs' \
-  'rsky-daemon/src/**/*.rs' 'rsky-daemon/src/*.rs' \
-  'rsky-lexicon/src/**/*.rs' 'rsky-lexicon/src/*.rs' 2>/dev/null \
+pathspecs=()
+for c in "${CRATES[@]}"; do pathspecs+=("$c/src/**/*.rs" "$c/src/*.rs"); done
+CHANGED=$(git diff --name-only "$BASE" -- "${pathspecs[@]}" 2>/dev/null \
   | grep -vE '(^|/)tests?/|_tests?\.rs$|(^|/)main\.rs$' || true)
 
 python3 - "$OUT" "$BASE" $CHANGED <<'PY'

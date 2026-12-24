@@ -57,6 +57,7 @@ We developed rsky so that any community on the network can run their own infrast
 - `rsky-wintermute`: Indexer and backfiller for the app view.
 - `rsky-space-host`: Authority for a permissioned space. It issues space credentials, manages the space, and routes write notifications to members.
 - `rsky-daemon`: Syncer for permissioned data. It pulls each member's permissioned repo from their PDS, verifies it, and indexes it so a space can be read as one whole.
+- `rsky-reaper`: Purge service for permissioned data. It holds an OAuth grant from a user, watches that user's own space repos for records saying when another record should be deleted, and deletes them when the time comes. Nothing else can: a write names the repo it targets and that repo must be the authenticated one, so each account's records leave on that account's own schedule.
 - `rsky-video`: Video processing and serving.
 - `rsky-satnav`: "Structured Archive Traversal, Navigation & Verification." Explores DASL CAR files and AT Protocol repos.
 

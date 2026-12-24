@@ -15,6 +15,7 @@ members = [
   "rsky-oauth-client",
   "rsky-pds",
   "rsky-pds-router",
+  "rsky-reaper",
   "rsky-relay",
   "rsky-repo",
   "rsky-satnav",

@@ -1,0 +1,71 @@
+//! `rsky-reaper` — an atproto **purge service**, as specified by BOSS-2.
+//!
+//! An atproto record never goes away on its own. There is no expiry, no
+//! time-to-live and no scheduled deletion anywhere in the protocol: a record
+//! stays in its repository until somebody deletes it. Sixty-eight published
+//! record types carry a field saying when they stop being *current* — most of
+//! them spelled `expiresAt` — and not one of them causes a deletion, because
+//! nothing in atproto can.
+//!
+//! A purge service is the missing half. A user, or the client acting for them,
+//! writes a small `community.blacksky.purge.record` beside the record they want
+//! gone, saying which record and at what time. The service holds an OAuth grant
+//! from that user, watches their own repos for those instructions, and deletes
+//! what they name when the time arrives.
+//!
+//! # What it is, and what it deliberately is not
+//!
+//! > A service that holds an OAuth grant from a user, watches that user's own
+//! > repos for `community.blacksky.purge.record` records, and deletes the
+//! > records they name when the time in them arrives — acting as the user, in
+//! > the user's own repos, and nowhere else.
+//!
+//! It is **not a syncer**: it holds no space credential, is not in any writer
+//! set, is named in no policy, and a space host that has never heard of it
+//! behaves identically. It serves no XRPC method. It is an OAuth client and a
+//! scheduler, and that is the whole of it.
+//!
+//! The smallness is deliberate and it is load-bearing. Everything the service
+//! needs already exists: OAuth with `space:` scopes, `com.atproto.space`'s
+//! `listSpaces`, `listRecords`, `listRepoOps`, `getRecord` and `applyWrites`.
+//! No PDS has to change, no lexicon upstream has to change, and no space host
+//! has to cooperate.
+//!
+//! # The two rules everything else is written around
+//!
+//! **A write names the repo it targets, and that repo must be the authenticated
+//! one.** There is no delegated writing into someone else's permissioned repo —
+//! both rsky and the reference implementation refuse it in every write handler.
+//! So the service is account-scoped rather than space-scoped: it can only ever
+//! delete in repos whose owners enrolled it, which is also why it never needs
+//! to read anybody else's repo and so never needs a space credential.
+//!
+//! **Deleting early is unrecoverable; deleting late is a nuisance.** The
+//! protocol keeps no copy and leaves no tombstone. Every rule here that looks
+//! over-cautious — parsing `purgeAt` to an instant rather than comparing
+//! strings, the non-zero grace margin, re-checking a `cid` guard on every retry
+//! rather than once — exists because the two directions of error are not
+//! symmetric.
+//!
+//! # Scope of this implementation
+//!
+//! atproto Spaces only. Public repositories need entirely different discovery
+//! machinery — a firehose exists, backfill is unbounded, and an enumerable
+//! index of what is about to vanish is a gift to archivers that it is not
+//! inside a space — and are deferred.
+//!
+//! # Status
+//!
+//! Under construction, in reviewable stages. This crate currently carries its
+//! error type and nothing else; each stage adds one coherent piece.
+//!
+//! # Specification
+//!
+//! BOSS-2 — *atproto Record Purging*, in `blacksky-proposals`. Nothing in it or
+//! here is Blacksky-specific: an NSID's authority names whoever *defined* a
+//! lexicon, not who may use it, so anyone may write these records, on any PDS,
+//! in any space, and anyone may run a service that acts on them.
+
+pub mod error;
+
+pub use error::{ReaperError, Result};

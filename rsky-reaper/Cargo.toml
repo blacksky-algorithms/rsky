@@ -1,0 +1,17 @@
+[package]
+name = "rsky-reaper"
+version = "0.1.0"
+authors = ["Charles Iliya Krempeaux <iamreiver@gmail.com>"]
+description = "atproto purge service: deletes a user's own records, in their own space repos, at the time their purge records name"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+homepage = "https://blackskyweb.xyz"
+repository = "https://github.com/blacksky-algorithms/rsky/tree/main/rsky-reaper"
+
+# There is no `[[bin]]` yet: until the runner lands this crate is a library of
+# the pieces a purge service is assembled from, and `cargo build` has nothing
+# to link.
+
+[dependencies]
+thiserror = "1.0"
