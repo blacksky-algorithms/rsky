@@ -101,6 +101,10 @@ impl<T: Transport> SpaceClient<T> {
         }
     }
 
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
     /// Follow fewer pages than [`MAX_PAGES`] before giving up.
     pub fn with_max_pages(mut self, max_pages: usize) -> Self {
         self.max_pages = max_pages;

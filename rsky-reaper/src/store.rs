@@ -323,6 +323,18 @@ impl SqliteStore {
     }
 }
 
+#[cfg(test)]
+impl SqliteStore {
+    /// Make [`SqliteStore::abandon`] fail, so a caller's handling of that
+    /// failure can be exercised. Test-only: nothing in the service removes a
+    /// table.
+    pub(crate) fn break_abandoned_table(&self) {
+        self.lock()
+            .execute_batch("DROP TABLE abandoned")
+            .expect("drop the table");
+    }
+}
+
 fn oauth_store_error<E: std::fmt::Display>(
     context: &'static str,
 ) -> impl FnOnce(E) -> OAuthClientError {
@@ -714,6 +726,24 @@ mod tests {
                 .as_deref(),
             Some("3m2a")
         );
+    }
+
+    #[test]
+    fn a_broken_table_makes_abandoning_fail_rather_than_pretend() {
+        let store = store();
+        store.break_abandoned_table();
+        let error = store
+            .abandon(&Abandoned {
+                did: ALICE.to_string(),
+                space: SPACE.to_string(),
+                collection: "c.d.e".to_string(),
+                rkey: "f".to_string(),
+                reason: "refused".to_string(),
+                at: at(10),
+            })
+            .expect_err("should fail");
+        assert!(error.to_string().contains("recording an abandoned entry"));
+        assert!(store.abandoned(10).is_err());
     }
 
     #[test]

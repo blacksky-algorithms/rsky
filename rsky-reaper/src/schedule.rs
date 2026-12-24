@@ -306,6 +306,20 @@ impl Schedule {
             .push(instruction);
     }
 
+    /// Forget whatever `record` names: the entry whose subject it is, or the
+    /// instruction whose key it is.
+    ///
+    /// Called once a record has actually been deleted, or once the service has
+    /// given up on it, so that the rest of the pass does not act on something
+    /// that is no longer there and the next pass does not retry it until a
+    /// fresh enumeration says otherwise.
+    pub fn forget(&mut self, record: &RecordRef) {
+        if record.collection == PURGE_COLLECTION {
+            self.remove_instruction(&record.rkey);
+        }
+        self.entries.remove(record);
+    }
+
     /// Drop one purge record wherever it is, and the entry with it if that was
     /// the last instruction naming its subject.
     fn remove_instruction(&mut self, rkey: &str) {
@@ -881,6 +895,37 @@ mod tests {
             batches[1].guard.is_none(),
             "the subject is already gone; there is nothing left to check"
         );
+    }
+
+    #[test]
+    fn forgetting_a_subject_removes_its_entry_and_forgetting_an_instruction_removes_only_that() {
+        let (mut schedule, _) = Schedule::rebuild(&[
+            record("p1", body(TEXT, "self", "2026-12-27T01:00:00.000Z", None)),
+            record("p2", body(TEXT, "self", "2026-12-27T05:00:00.000Z", None)),
+            record("p3", body(TEXT, "other", "2026-12-27T01:00:00.000Z", None)),
+        ]);
+        schedule.forget(&RecordRef {
+            collection: PURGE_COLLECTION.to_string(),
+            rkey: "p2".to_string(),
+        });
+        assert_eq!(schedule.len(), 2);
+        assert_eq!(
+            schedule
+                .entries()
+                .find(|entry| entry.subject == subject("self"))
+                .expect("still there")
+                .instructions
+                .len(),
+            1
+        );
+
+        schedule.forget(&subject("self"));
+        assert_eq!(schedule.len(), 1);
+        assert_eq!(schedule.entries().next().unwrap().subject, subject("other"));
+
+        // Something the schedule never held.
+        schedule.forget(&subject("nothing"));
+        assert_eq!(schedule.len(), 1);
     }
 
     #[test]
