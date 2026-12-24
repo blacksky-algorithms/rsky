@@ -73,6 +73,7 @@ pub mod schedule;
 pub mod scope;
 pub mod space;
 pub mod store;
+pub mod transport;
 pub mod xrpc;
 
 pub use config::Config;
@@ -82,4 +83,5 @@ pub use schedule::{Batch, Entry, Guard, Margin, Schedule};
 pub use scope::{Enrolment, Grant, Refusal, SpaceSource};
 pub use space::{RecordRef, SpaceClient};
 pub use store::{Abandoned, Cursor, SqliteStore};
+pub use transport::OAuthTransport;
 pub use xrpc::{Benign, Disposition, Failure, Transport};

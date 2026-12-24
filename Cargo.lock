@@ -8680,6 +8680,8 @@ dependencies = [
  "async-trait",
  "chrono",
  "clap",
+ "reqwest 0.12.23",
+ "rsky-identity",
  "rsky-lexicon",
  "rsky-oauth",
  "rsky-oauth-client",
@@ -8689,6 +8691,7 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+ "wiremock",
 ]
 
 [[package]]
