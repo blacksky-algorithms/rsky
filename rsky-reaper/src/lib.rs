@@ -68,6 +68,8 @@
 
 pub mod error;
 pub mod purge_record;
+pub mod scope;
 
 pub use error::{ReaperError, Result};
 pub use purge_record::{Purge, PurgeRecord, Rejection};
+pub use scope::{Enrolment, Grant, Refusal, SpaceSource};

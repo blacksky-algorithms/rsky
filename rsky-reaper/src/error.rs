@@ -40,6 +40,15 @@ pub enum ReaperError {
     /// rather than swallowed.
     #[error("unusable purge record: {0}")]
     PurgeRecord(String),
+
+    /// The grant an account gave is not one the service will act under.
+    ///
+    /// Permanent in the same way: no retry changes a grant, and only
+    /// re-authorization with a different one does. Reported to the operator as
+    /// a misconfigured enrolment, because the account that granted it has no
+    /// way of finding out on its own.
+    #[error("enrolment refused: {0}")]
+    Enrolment(String),
 }
 
 pub type Result<T> = std::result::Result<T, ReaperError>;
