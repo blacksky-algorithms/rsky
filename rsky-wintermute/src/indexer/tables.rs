@@ -221,6 +221,23 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
     },
 ];
 
+/// Collections with one record per repository, under the key `self`.
+const SELF_KEYED: [&str; 2] = ["app.bsky.actor.profile", "app.bsky.labeler.service"];
+
+/// Whether a record under `rkey` has a row in its collection's own table.
+///
+/// ```
+/// use rsky_wintermute::indexer::tables::has_own_row;
+///
+/// assert!(has_own_row("app.bsky.labeler.service", "self"));
+/// assert!(!has_own_row("app.bsky.labeler.service", "other"));
+/// assert!(has_own_row("app.bsky.feed.post", "other"));
+/// ```
+#[must_use]
+pub fn has_own_row(collection: &str, rkey: &str) -> bool {
+    rkey == "self" || !SELF_KEYED.contains(&collection)
+}
+
 /// The tables `collection` is indexed into, if it has any beyond `record`.
 #[must_use]
 pub fn tables_for(collection: &str) -> Option<&'static CollectionTables> {

@@ -4927,6 +4927,10 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
+        if rkey != "self" {
+            return Ok(());
+        }
+
         let uri = record_uri(did, "app.bsky.labeler.service", rkey)?.to_string();
         let created_at = record
             .get("createdAt")

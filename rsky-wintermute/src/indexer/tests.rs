@@ -4691,6 +4691,56 @@ mod indexer_tests {
     }
 
     #[tokio::test]
+    async fn only_the_self_record_has_a_row_in_a_self_keyed_table() {
+        use crate::indexer::tables::tables_for;
+        use serde_json::json;
+
+        let pool = setup_test_pool();
+        let did = "did:plc:pruneselfkeyed";
+        prune_reset(&pool, did).await;
+        let client = pool.get().await.unwrap();
+        let records = [
+            (
+                "app.bsky.labeler.service",
+                json!({"policies": {"labelValues": []}, "createdAt": PRUNE_OLD}),
+            ),
+            (
+                "app.bsky.actor.profile",
+                json!({"displayName": "n", "createdAt": PRUNE_OLD}),
+            ),
+        ];
+        let mut repo = Vec::new();
+        for (collection, record) in records {
+            let jobs = ["self", "other"]
+                .map(|rkey| prune_seed(did, collection, rkey, record.clone(), PRUNE_OLD, "3a"));
+            for job in &jobs {
+                IndexerManager::process_job(&pool, job, true).await.unwrap();
+            }
+
+            let table = tables_for(collection).unwrap().own.name;
+            let sql = format!("SELECT uri FROM {table} WHERE creator = $1");
+            let rows = client.query(&sql, &[&did]).await.unwrap();
+            let uris: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
+            assert_eq!(uris, [jobs[0].uri.clone()], "{collection}");
+
+            // The other record is stored all the same and is owed no row.
+            repo.extend(jobs.iter().map(|job| (job.uri.clone(), job.cid.clone())));
+            let diff = prune_diff(&pool, did, &repo, PRUNE_CUTOFF).await;
+            assert!(
+                diff.write.is_empty() && diff.delete.is_empty(),
+                "{collection}"
+            );
+        }
+        let stored: i64 = client
+            .query_one("SELECT count(*) FROM record WHERE did = $1", &[&did])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(stored, 4);
+        prune_reset(&pool, did).await;
+    }
+
+    #[tokio::test]
     async fn an_outdated_profile_row_is_written_again() {
         use serde_json::json;
 

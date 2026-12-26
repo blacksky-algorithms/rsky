@@ -4,7 +4,7 @@
 //! deletes go through the same path the firehose uses.
 
 use super::{Provenance, Source, current_generation};
-use crate::indexer::tables::{COLLECTIONS, tables_for, uri_collection};
+use crate::indexer::tables::{COLLECTIONS, has_own_row, tables_for, uri_collection};
 use crate::indexer::{IndexerManager, graph};
 use crate::types::{IndexJob, WintermuteError, WriteAction};
 use deadpool_postgres::Pool;
@@ -160,7 +160,9 @@ impl Indexed {
         let collection = uri_collection(uri).unwrap_or_default();
         let stored = (skip_boilerplate && crate::config::boilerplate_collection(&collection))
             || self.stored.get(uri).is_some_and(|row| row.cid == cid);
-        let Some(tables) = tables_for(&collection).filter(|_| own_table(&collection).is_some())
+        let rkey = uri.rsplit('/').next().unwrap_or_default();
+        let Some(tables) = tables_for(&collection)
+            .filter(|_| own_table(&collection).is_some() && has_own_row(&collection, rkey))
         else {
             return stored;
         };
