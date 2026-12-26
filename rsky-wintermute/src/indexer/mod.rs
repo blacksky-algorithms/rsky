@@ -2939,6 +2939,7 @@ impl IndexerManager {
         let mut jobs: Vec<&&ParsedJob<'_>> = jobs
             .iter()
             .rev()
+            .filter(|pj| tables::has_own_row(&pj.collection, &pj.rkey))
             .filter(|pj| seen.insert(pj.uri.to_string()))
             .collect();
         jobs.reverse();
@@ -4692,7 +4693,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        if rkey != "self" {
+        if !tables::has_own_row("app.bsky.actor.profile", rkey) {
             return Ok(());
         }
 
@@ -4927,7 +4928,7 @@ impl IndexerManager {
         cid: &str,
         indexed_at: &str,
     ) -> Result<(), WintermuteError> {
-        if rkey != "self" {
+        if !tables::has_own_row("app.bsky.labeler.service", rkey) {
             return Ok(());
         }
 
