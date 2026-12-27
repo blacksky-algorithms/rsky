@@ -33,6 +33,9 @@ pub struct CollectionTables {
     /// Whether an edited record replaces its row there. Where it does not,
     /// the row keeps the CID of the version first indexed.
     pub edit_replaces_own_row: bool,
+    /// Whether a repository has one record here, under the key `self`. A
+    /// record under any other key has no row in the own table.
+    pub self_keyed: bool,
     /// Tables whose rows exist because of that row and go when it goes.
     pub dependents: &'static [RecordTable],
 }
@@ -53,6 +56,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: false,
+        self_keyed: false,
         dependents: &[
             RecordTable {
                 name: "feed_item",
@@ -79,6 +83,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: false,
+        self_keyed: false,
         dependents: &[RecordTable {
             name: "feed_item",
             uri_column: "uri",
@@ -91,6 +96,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: false,
+        self_keyed: false,
         dependents: &[],
     },
     CollectionTables {
@@ -100,6 +106,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: true,
+        self_keyed: false,
         dependents: &[],
     },
     CollectionTables {
@@ -109,6 +116,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: true,
+        self_keyed: false,
         dependents: &[],
     },
     CollectionTables {
@@ -118,6 +126,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: true,
+        self_keyed: true,
         dependents: &[],
     },
     CollectionTables {
@@ -127,6 +136,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: true,
+        self_keyed: false,
         dependents: &[],
     },
     CollectionTables {
@@ -136,6 +146,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: true,
+        self_keyed: false,
         dependents: &[],
     },
     CollectionTables {
@@ -145,6 +156,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: true,
+        self_keyed: false,
         dependents: &[],
     },
     CollectionTables {
@@ -154,6 +166,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: false,
+        self_keyed: false,
         dependents: &[],
     },
     CollectionTables {
@@ -163,6 +176,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: false,
+        self_keyed: false,
         dependents: &[],
     },
     CollectionTables {
@@ -172,6 +186,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: true,
+        self_keyed: false,
         dependents: &[],
     },
     CollectionTables {
@@ -181,6 +196,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: false,
+        self_keyed: true,
         dependents: &[],
     },
     CollectionTables {
@@ -190,6 +206,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: true,
+        self_keyed: false,
         dependents: &[],
     },
     CollectionTables {
@@ -199,6 +216,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: false,
+        self_keyed: false,
         dependents: &[],
     },
     CollectionTables {
@@ -208,6 +226,7 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: true,
+        self_keyed: false,
         dependents: &[],
     },
     CollectionTables {
@@ -217,9 +236,25 @@ pub const COLLECTIONS: [CollectionTables; 17] = [
             uri_column: "uri",
         },
         edit_replaces_own_row: true,
+        self_keyed: false,
         dependents: &[],
     },
 ];
+
+/// Whether a record under `rkey` has a row in its collection's own table.
+///
+/// ```
+/// use rsky_wintermute::indexer::tables::has_own_row;
+///
+/// assert!(has_own_row("app.bsky.labeler.service", "self"));
+/// assert!(!has_own_row("app.bsky.labeler.service", "other"));
+/// assert!(has_own_row("app.bsky.feed.post", "other"));
+/// assert!(!has_own_row("com.example.custom", "self"));
+/// ```
+#[must_use]
+pub fn has_own_row(collection: &str, rkey: &str) -> bool {
+    tables_for(collection).is_some_and(|tables| !tables.self_keyed || rkey == "self")
+}
 
 /// The tables `collection` is indexed into, if it has any beyond `record`.
 #[must_use]
@@ -229,9 +264,16 @@ pub fn tables_for(collection: &str) -> Option<&'static CollectionTables> {
         .find(|tables| tables.collection == collection)
 }
 
+/// The collection and record key of a record's AT URI.
+#[must_use]
+pub fn uri_collection_and_rkey(uri: &str) -> Option<(String, String)> {
+    let uri = AtUri::new(uri.to_owned(), None).ok()?;
+    let collection = uri.get_collection();
+    (!collection.is_empty()).then(|| (collection, uri.get_rkey()))
+}
+
 /// The collection of a record's AT URI.
 #[must_use]
 pub fn uri_collection(uri: &str) -> Option<String> {
-    let collection = AtUri::new(uri.to_owned(), None).ok()?.get_collection();
-    (!collection.is_empty()).then_some(collection)
+    uri_collection_and_rkey(uri).map(|(collection, _)| collection)
 }
