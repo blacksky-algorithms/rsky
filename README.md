@@ -39,14 +39,16 @@ We developed rsky so that any community on the network can run their own infrast
 | `rsky-crypto` | Signing and key serialization | [README](./rsky-crypto/README.md) | [![Crate](https://img.shields.io/crates/v/rsky-crypto?logo=rust&style=flat-square&logoColor=E05D44&color=E05D44)](https://crates.io/crates/rsky-crypto) |
 | `rsky-identity` | DID and handle resolution | [README](./rsky-identity/README.md) | [![Crate](https://img.shields.io/crates/v/rsky-identity?logo=rust&style=flat-square&logoColor=E05D44&color=E05D44)](https://crates.io/crates/rsky-identity) |
 | `rsky-lexicon` | Lexicon schema types | [README](./rsky-lexicon/README.md) | [![Crate](https://img.shields.io/crates/v/rsky-lexicon?logo=rust&style=flat-square&logoColor=E05D44&color=E05D44)](https://crates.io/crates/rsky-lexicon) |
+| `rsky-moderation-core` | The moderation rules behind `rsky-moderation`, with no I/O | [docs.rs](https://docs.rs/rsky-moderation-core) | [![Crate](https://img.shields.io/crates/v/rsky-moderation-core?logo=rust&style=flat-square&logoColor=E05D44&color=E05D44)](https://crates.io/crates/rsky-moderation-core) |
 | `rsky-oauth` | OAuth provider core. JOSE, JWK and DPoP for AT Protocol services | [README](./rsky-oauth/README.md) | [![Crate](https://img.shields.io/crates/v/rsky-oauth?logo=rust&style=flat-square&logoColor=E05D44&color=E05D44)](https://crates.io/crates/rsky-oauth) |
+| `rsky-oauth-client` | Confidential OAuth client, with DPoP | [docs.rs](https://docs.rs/rsky-oauth-client) | [![Crate](https://img.shields.io/crates/v/rsky-oauth-client?logo=rust&style=flat-square&logoColor=E05D44&color=E05D44)](https://crates.io/crates/rsky-oauth-client) |
 | `rsky-repo` | Repository storage, including the MST | [README](./rsky-repo/README.md) | [![Crate](https://img.shields.io/crates/v/rsky-repo?logo=rust&style=flat-square&logoColor=E05D44&color=E05D44)](https://crates.io/crates/rsky-repo) |
 | `rsky-syntax` | Parsers for handles, DIDs, NSIDs and other identifiers | [README](./rsky-syntax/README.md) | [![Crate](https://img.shields.io/crates/v/rsky-syntax?logo=rust&style=flat-square&logoColor=E05D44&color=E05D44)](https://crates.io/crates/rsky-syntax) |
 | `rsky-space` | Permissioned-data primitives. LtHash commits, credentials and space repos for access controlled or private records that only members can read | [README](./rsky-space/README.md) | [![Crate](https://img.shields.io/crates/v/rsky-space?logo=rust&style=flat-square&logoColor=E05D44&color=E05D44)](https://crates.io/crates/rsky-space) |
 
 **Services** (the things we deploy):
 
-- `rsky-pds`: Personal Data Server. It hosts accounts and their repos. Each account's data lives in its own SQLite store on disk, blobs go to local disk or an S3 bucket, and email goes out through Mailgun or any SMTP server.
+- `rsky-pds`: Personal Data Server. It hosts accounts, their repos and their permissioned spaces. Each account's data lives in its own SQLite store on disk, blobs go to local disk or an S3 bucket, and email goes out through Mailgun or any SMTP server.
 - `rsky-pds-router`: Stateless HTTP router that sits in front of two PDS implementations sharing one data directory. It pins each account to one writer, lets reads move to the second implementation one account at a time, and journals every write before forwarding it, so accounts can migrate between implementations while both stay live.
 - `rsky-pdsadmin`: Admin tooling for a running PDS.
 - `rsky-relay`: Crawls the network and emits one stream of everything it finds. The "big world" piece.
@@ -54,9 +56,10 @@ We developed rsky so that any community on the network can run their own infrast
 - `rsky-jetstream-subscriber`: Firehose consumer for Jetstream.
 - `rsky-feedgen`: Feed generator, built around the Blacksky community's feeds.
 - `rsky-labeler`: Firehose consumer that labels content for moderation.
-- `rsky-wintermute`: Indexer and backfiller for the app view.
+- `rsky-moderation`: Moderation and labeling service that runs on an Ozone 0.10.9 compatible database. It also moderates permissioned spaces, with labels that stay in the space.
+- `rsky-wintermute`: Indexer and backfiller for the app view, for public and permissioned records.
 - `rsky-space-host`: Authority for a permissioned space. It issues space credentials, manages the space, and routes write notifications to members.
-- `rsky-daemon`: Syncer for permissioned data. It pulls each member's permissioned repo from their PDS, verifies it, and indexes it so a space can be read as one whole.
+- `rsky-daemon`: Syncer and relay for permissioned data, built to follow many spaces across many accounts. It pulls each writer's permissioned repo from their PDS, verifies it, and serves the spaces it follows as one stream.
 - `rsky-video`: Video processing and serving.
 - `rsky-satnav`: "Structured Archive Traversal, Navigation & Verification." Explores DASL CAR files and AT Protocol repos.
 
