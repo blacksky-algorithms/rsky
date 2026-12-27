@@ -56,7 +56,7 @@ We developed rsky so that any community on the network can run their own infrast
 - `rsky-jetstream-subscriber`: Firehose consumer for Jetstream.
 - `rsky-feedgen`: Feed generator, built around the Blacksky community's feeds.
 - `rsky-labeler`: Firehose consumer that labels content for moderation.
-- `rsky-moderation`: Moderation and labeling service that runs on an Ozone 0.10.9 compatible database. It also moderates permissioned spaces, with labels that stay in the space.
+- `rsky-moderation`: Moderation and labeling service that runs on an Ozone 0.10.9 compatible database. Embedded as a library, it also moderates permissioned spaces, with labels that stay in the space.
 - `rsky-wintermute`: Indexer and backfiller for the app view, for public and permissioned records.
 - `rsky-space-host`: Authority for a permissioned space. It issues space credentials, manages the space, and routes write notifications to members.
 - `rsky-daemon`: Syncer and relay for permissioned data, built to follow many spaces across many accounts. It pulls each writer's permissioned repo from their PDS, verifies it, and serves the spaces it follows as one stream.
