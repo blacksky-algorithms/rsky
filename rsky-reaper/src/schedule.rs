@@ -9,15 +9,20 @@
 //!
 //! # The three rules that are easy to get wrong
 //!
-//! **The latest `purgeAt` wins, and it wins completely.** Several purge records
-//! may name one subject. The one with the greatest `purgeAt` supersedes the
-//! rest entirely: its time, its `cid` guard *or its absence of one*, and its
+//! **The most recently written purge record wins, and it wins completely.**
+//! Several purge records may name one subject. The one with the greatest
+//! **record key** — a TID, which the PDS assigns in order — supersedes the rest
+//! entirely: its time, its `cid` guard *or its absence of one*, and its
 //! cancellation. A guard belonging to a superseded record does not apply —
 //! otherwise a stale `cid` would let an old instruction cancel a deadline the
 //! user set afterwards. And if the winner's guard cancels the purge, nothing is
 //! deleted at all, not even by the older unguarded records naming the same
 //! subject, which would otherwise delete the very record the user's edit was
 //! meant to save.
+//!
+//! Write order rather than the greater `purgeAt`, because the deadline cannot
+//! express a user *shortening* one, and because a single far-future record with
+//! an unmatchable guard would otherwise cancel a subject's purges for good.
 //!
 //! **A deleted subject does not remove the entry.** An instruction that has
 //! outlived its subject is still an instruction, and clearing it is the
@@ -102,17 +107,23 @@ impl Instruction {
         }
     }
 
-    /// Later `purgeAt` wins; a tie goes to the later record key.
+    /// The greater record key wins: a purge record's key is a TID, which the
+    /// PDS assigns in order, so the greater key is the later-written
+    /// instruction.
     ///
-    /// The tie-break is this implementation's, not the specification's, which
-    /// says only "the greatest `purgeAt`". Ties are ordinary — a client
-    /// rewriting an instruction without moving its deadline produces one — and
-    /// two records with the same time may carry different guards, so somebody
-    /// has to choose. A purge record's key is a TID, which is monotonic, so
-    /// the greater key is the later-written instruction, which is the same
-    /// reasoning that makes the later time win in the first place.
+    /// **Write order, and deliberately not the greater `purgeAt`.** The
+    /// deadline is the obvious thing to sort on and it is wrong twice. It
+    /// makes *shortening* a deadline unexpressible — the older, longer
+    /// instruction keeps winning, so the user writes a new purge record,
+    /// watches nothing happen, and has no way to tell why. And it opens a
+    /// denial of purge: one record carrying a far-future date and a `cid` that
+    /// can never match cancels every purge of that subject, permanently and
+    /// silently, with nothing for §11 to report because nothing failed.
+    ///
+    /// Write order does what the other rule was chosen for — a stale record
+    /// cannot defeat a deliberate extension — and these two as well.
     fn supersedes(&self, other: &Instruction) -> bool {
-        (self.purge.purge_at, &self.rkey) > (other.purge.purge_at, &other.rkey)
+        self.rkey > other.rkey
     }
 }
 
@@ -513,7 +524,7 @@ mod tests {
     /// The winner supersedes the rest entirely: its time, and its guard or its
     /// absence of one.
     #[test]
-    fn the_latest_purge_at_wins_and_brings_its_own_lack_of_a_guard() {
+    fn the_latest_written_instruction_brings_its_own_lack_of_a_guard() {
         let (schedule, _) = Schedule::rebuild(&[
             record(
                 "p1",
@@ -532,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn the_latest_purge_at_brings_its_own_guard_too() {
+    fn the_latest_written_instruction_brings_its_own_guard_too() {
         let (schedule, _) = Schedule::rebuild(&[
             record("p1", body(TEXT, "self", "2026-12-27T01:00:00.000Z", None)),
             record(
@@ -545,29 +556,36 @@ mod tests {
         assert!(entry.is_guarded());
     }
 
-    /// The winner is whichever instruction has the greatest time, not
-    /// whichever the listing happened to return last. `listRecords` orders by
-    /// record key, so the later deadline arriving first is the ordinary case
-    /// rather than the odd one.
+    /// The winner is whichever instruction has the greatest key, not whichever
+    /// the listing happened to return last. A rebuild sees them in key order
+    /// and an incremental apply sees them in whatever order they were written,
+    /// so both must reach the same answer.
     #[test]
     fn the_winner_does_not_depend_on_the_order_records_arrive_in() {
-        let later = record(
-            "p1",
-            body(TEXT, "self", "2026-12-27T05:00:00.000Z", Some("bafywinner")),
+        let written_first = record(
+            "3m2kqf7u1c3d",
+            body(TEXT, "self", "2026-12-27T05:00:00.000Z", None),
         );
-        let earlier = record("p2", body(TEXT, "self", "2026-12-27T01:00:00.000Z", None));
-        for records in [vec![later.clone(), earlier.clone()], vec![earlier, later]] {
+        let written_later = record(
+            "3m2kqf7u1c3e",
+            body(TEXT, "self", "2026-12-27T01:00:00.000Z", Some("bafywinner")),
+        );
+        for records in [
+            vec![written_first.clone(), written_later.clone()],
+            vec![written_later, written_first],
+        ] {
             let (schedule, _) = Schedule::rebuild(&records);
             let entry = schedule.entries().next().expect("one entry");
-            assert_eq!(entry.purge_at(), at(5));
+            assert_eq!(entry.purge_at(), at(1));
             assert_eq!(entry.guard(), Some("bafywinner"));
         }
     }
 
-    /// Ties are ordinary: a client rewriting an instruction without moving its
-    /// deadline produces one, and the two may carry different guards.
+    /// Two instructions sharing a deadline are ordinary — a client rewriting
+    /// one without moving its time produces a pair — and they may carry
+    /// different guards. The key decides, as it does everywhere else.
     #[test]
-    fn a_tie_on_purge_at_goes_to_the_later_record_key() {
+    fn instructions_sharing_a_deadline_are_still_ordered_by_key() {
         let (schedule, _) = Schedule::rebuild(&[
             record(
                 "3m2kqf7u1c3d",
@@ -585,6 +603,61 @@ mod tests {
         ]);
         let entry = schedule.entries().next().expect("one entry");
         assert_eq!(entry.guard(), Some("bafylater"));
+    }
+
+    /// §6.5: the most recently written instruction wins, and the record key
+    /// is what says which that is. Shortening a deadline is the first thing
+    /// §0's motivating user tries, and under a greatest-`purgeAt` rule it is
+    /// simply unexpressible — the old, longer instruction keeps winning, the
+    /// user watches nothing happen, and has no way to tell why.
+    #[test]
+    fn a_later_instruction_may_shorten_a_deadline() {
+        let (schedule, _) = Schedule::rebuild(&[
+            record(
+                "3m2kqf7u1c3d",
+                body(TEXT, "self", "2026-12-27T05:00:00.000Z", None),
+            ),
+            record(
+                "3m2kqf7u1c3e",
+                body(TEXT, "self", "2026-12-27T01:00:00.000Z", None),
+            ),
+        ]);
+        let entry = schedule.entries().next().expect("one entry");
+        assert_eq!(
+            entry.purge_at(),
+            at(1),
+            "the later-written instruction wins, although it is the earlier deadline"
+        );
+    }
+
+    /// §6.5: and it closes a denial of purge. Under a greatest-`purgeAt` rule
+    /// a single record carrying a far-future date and a `cid` that can never
+    /// match cancels **every** purge of that subject, permanently and
+    /// silently — §11 has no row for it, because nothing failed.
+    #[test]
+    fn a_far_future_guard_cannot_cancel_a_later_instruction() {
+        let (schedule, _) = Schedule::rebuild(&[
+            record(
+                "3m2kqf7u1c3d",
+                body(
+                    TEXT,
+                    "self",
+                    "2099-01-01T00:00:00.000Z",
+                    Some("bafynevermatches"),
+                ),
+            ),
+            record(
+                "3m2kqf7u1c3e",
+                body(TEXT, "self", "2026-12-27T01:00:00.000Z", None),
+            ),
+        ]);
+        let entry = schedule.entries().next().expect("one entry");
+        assert_eq!(entry.purge_at(), at(1));
+        assert_eq!(
+            entry.guard(),
+            None,
+            "a guard belonging to a superseded record must not apply"
+        );
     }
 
     #[test]
