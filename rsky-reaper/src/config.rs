@@ -25,7 +25,8 @@
 
 use crate::error::ReaperError;
 use crate::purge_record::NSID as PURGE_COLLECTION;
-use crate::schedule::Margin;
+use crate::runner::DEFAULT_GIVE_UP_AFTER;
+use crate::schedule::{BatchSize, Margin, DEFAULT_BATCH_SIZE};
 use crate::scope::{self, ATPROTO_SCOPE};
 use clap::Parser;
 use rsky_oauth::jwk::{EcCurve, Jwk, JwkSet};
@@ -116,6 +117,26 @@ pub struct Config {
     #[arg(long, env = "REAPER_REENUMERATE_SECONDS", default_value_t = 21_600)]
     pub reenumerate_seconds: u64,
 
+    /// How many records one `applyWrites` carries.
+    ///
+    /// Batching buys one commit, one revision and one notification — not a
+    /// cheaper request. And a batch is all-or-nothing: one subject that has
+    /// already gone rolls the whole call back and the work is re-driven one
+    /// record at a time, so the size that suits the ordinary case beats the
+    /// 200 the protocol allows. Clamped into `1..=200`.
+    #[arg(long, env = "REAPER_BATCH_SIZE", default_value_t = DEFAULT_BATCH_SIZE)]
+    pub batch_size: usize,
+
+    /// How long one entry's retryable failures are tolerated before it is
+    /// given up on and written to the store. `0` keeps retrying for as long as
+    /// the service runs.
+    ///
+    /// Retrying forever is not patience; it is a condition nobody is watching
+    /// made indistinguishable from working. Giving up writes the entry down,
+    /// where `--db-path`'s `abandoned` table and the log both show it.
+    #[arg(long, env = "REAPER_GIVE_UP_AFTER_SECONDS", default_value_t = DEFAULT_GIVE_UP_AFTER.as_secs())]
+    pub give_up_after_seconds: u64,
+
     /// The name an account sees on the consent screen.
     #[arg(long, env = "REAPER_CLIENT_NAME", default_value = "rsky-reaper")]
     pub client_name: String,
@@ -196,6 +217,15 @@ impl Config {
 
     pub fn reenumerate_interval(&self) -> Duration {
         Duration::from_secs(self.reenumerate_seconds)
+    }
+
+    pub fn batch(&self) -> BatchSize {
+        BatchSize::new(self.batch_size)
+    }
+
+    /// `None` means never give up, which an operator chooses explicitly.
+    pub fn give_up_after(&self) -> Option<Duration> {
+        (self.give_up_after_seconds > 0).then(|| Duration::from_secs(self.give_up_after_seconds))
     }
 
     /// The document served at `client_id`, which is how an authorization
@@ -380,9 +410,35 @@ mod tests {
             clock_uncertainty_seconds: 5,
             poll_seconds: 900,
             reenumerate_seconds: 21_600,
+            batch_size: DEFAULT_BATCH_SIZE,
+            give_up_after_seconds: DEFAULT_GIVE_UP_AFTER.as_secs(),
             client_name: "rsky-reaper".to_string(),
             plc_url: "https://plc.directory".to_string(),
         }
+    }
+
+    /// Zero is the operator saying "never give up", which is a choice and not
+    /// the default: §11's rule is that a service SHOULD NOT retry forever
+    /// unless it was told to.
+    #[test]
+    fn giving_up_is_bounded_unless_an_operator_says_otherwise() {
+        let mut config = config();
+        assert_eq!(config.give_up_after(), Some(DEFAULT_GIVE_UP_AFTER));
+        config.give_up_after_seconds = 0;
+        assert_eq!(config.give_up_after(), None);
+        config.give_up_after_seconds = 60;
+        assert_eq!(config.give_up_after(), Some(Duration::from_secs(60)));
+    }
+
+    /// Whatever is configured, the host's commit limit still holds.
+    #[test]
+    fn a_configured_batch_size_cannot_exceed_a_commit() {
+        let mut config = config();
+        assert_eq!(config.batch().get(), DEFAULT_BATCH_SIZE);
+        config.batch_size = 10_000;
+        assert_eq!(config.batch().get(), crate::space::MAX_WRITES);
+        config.batch_size = 0;
+        assert_eq!(config.batch().get(), 1);
     }
 
     #[test]

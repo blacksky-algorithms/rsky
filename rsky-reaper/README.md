@@ -161,6 +161,10 @@ the operator is the only one who can act on any of the following.
 - **An entry the service has given up on** is written to the `abandoned` table rather than
   dropped: it is a record its author believes is scheduled for deletion and which will now never be
   deleted.
+  An entry is given up on when a refusal cannot be fixed by retrying, or when it has been failing
+  for longer than `--give-up-after-seconds` (a week by default).
+  Setting that to `0` retries for as long as the service runs, which is a choice worth making
+  deliberately: a retry nobody is watching looks exactly like working.
 - **A lost enrolment** — revoked, expired, or the account moved — is marked rather than removed, so
   it is still visible as something that stopped and when.
 - **An unusable purge record** is always a fault in whatever wrote it, and never clears by itself.

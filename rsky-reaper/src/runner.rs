@@ -23,7 +23,7 @@
 //! can tell them. The operator is the only one who can act.
 
 use crate::purge_record::NSID as PURGE_COLLECTION;
-use crate::schedule::{plan, Batch, Margin, Schedule};
+use crate::schedule::{plan, Batch, BatchSize, Margin, Schedule};
 use crate::scope::SpaceSource;
 use crate::space::{space_ref, RecordRef, SpaceClient};
 use crate::store::{Abandoned, SqliteStore};
@@ -71,6 +71,15 @@ impl PassReport {
     }
 }
 
+/// How long one entry's retryable failures are tolerated before it is given
+/// up on.
+///
+/// A week: long enough to outlast an outage, a migration or a weekend, short
+/// enough that an entry nobody is watching does not stay unreported forever.
+/// §11's rule is that a service SHOULD NOT retry forever by default, and the
+/// reason is that an unbounded retry is indistinguishable from working.
+pub const DEFAULT_GIVE_UP_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
+
 /// A space this pass will visit, and what was already known about it before
 /// anything inside it was read.
 struct Found {
@@ -102,6 +111,12 @@ pub struct Runner<T: Transport> {
     client: SpaceClient<T>,
     margin: Margin,
     reenumerate_after: Duration,
+    /// How many records one commit carries.
+    batch: BatchSize,
+    /// How long a retryable failure on an entry is tolerated before the entry
+    /// is given up on and written down. `None` retries for as long as the
+    /// service runs, which is a deliberate choice an operator has to make.
+    give_up_after: Option<Duration>,
     /// The schedules held between passes, keyed by account **and** space.
     ///
     /// Both halves of the key are needed. A space holds one repo per writer,
@@ -121,8 +136,25 @@ impl<T: Transport> Runner<T> {
             client,
             margin,
             reenumerate_after,
+            batch: BatchSize::default(),
+            give_up_after: Some(DEFAULT_GIVE_UP_AFTER),
             schedules: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// How many records to put in one commit.
+    pub fn with_batch_size(mut self, batch: BatchSize) -> Self {
+        self.batch = batch;
+        self
+    }
+
+    /// How long to keep retrying one entry. `None` is forever, which an
+    /// operator may choose and which is not the default: a service that
+    /// retries forever by default turns a condition nobody is watching into
+    /// one nobody ever will.
+    pub fn with_give_up_after(mut self, after: Option<Duration>) -> Self {
+        self.give_up_after = after;
+        self
     }
 
     /// One pass over one account.
@@ -265,7 +297,7 @@ impl<T: Transport> Runner<T> {
         let batches = {
             let schedules = self.schedules.lock().expect("lock");
             let schedule = schedules.get(&key).expect("just populated");
-            plan(&schedule.due(now, self.margin))
+            plan(&schedule.due(now, self.margin), self.batch)
         };
         for batch in batches {
             self.act(store, target, &batch, now, &mut report).await?;
@@ -363,6 +395,10 @@ impl<T: Transport> Runner<T> {
             Ok(()) => {
                 report.deleted_records += batch.records.len();
                 for record in &batch.records {
+                    // Whatever it had been through, it is through now.
+                    if let Err(error) = store.clear_failure(did, space, record) {
+                        tracing::warn!(did, space, %error, "could not clear a failure");
+                    }
                     self.forget(target, record);
                 }
                 tracing::info!(did, space, records = batch.records.len(), "deleted");
@@ -389,7 +425,9 @@ impl<T: Transport> Runner<T> {
         report: &mut PassReport,
     ) -> Result<(), Failure> {
         let Target { did, space, .. } = target;
-        if matches!(failure.disposition, Disposition::Permanent) {
+        if matches!(failure.disposition, Disposition::Permanent)
+            || self.out_of_time(store, target, batch, now)
+        {
             tracing::error!(did, space, %failure, "giving up on an entry");
             for record in &batch.records {
                 let entry = Abandoned {
@@ -414,6 +452,40 @@ impl<T: Transport> Runner<T> {
         tracing::warn!(did, space, %failure, "a delete will be retried");
         report.retryable.push(failure);
         Ok(())
+    }
+
+    /// Whether this batch has been failing for longer than it is worth
+    /// retrying.
+    ///
+    /// Each record carries its own first-failure time, and the oldest decides:
+    /// a batch that cannot go through has not gone through for whichever of
+    /// its records has been stuck the longest. A store that will not answer is
+    /// not taken as a reason to give up -- that would turn a local problem
+    /// into deleted-record bookkeeping -- so it reads as "keep trying".
+    fn out_of_time(
+        &self,
+        store: &SqliteStore,
+        target: Target<'_>,
+        batch: &Batch,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let Some(limit) = self.give_up_after else {
+            return false;
+        };
+        let Target { did, space, .. } = target;
+        batch
+            .records
+            .iter()
+            .any(|record| match store.note_failure(did, space, record, now) {
+                Ok(since) => now
+                    .signed_duration_since(since)
+                    .to_std()
+                    .is_ok_and(|failing| failing >= limit),
+                Err(error) => {
+                    tracing::warn!(did, space, %error, "could not note a failure");
+                    false
+                }
+            })
     }
 
     /// Drop whatever in this space's schedule names `record`, whether it is a
@@ -949,6 +1021,199 @@ mod tests {
             Some(PURGE_COLLECTION),
             "filtered to the purge collection, never the whole repo"
         );
+    }
+
+    /// A failure that keeps being retryable still has to end somewhere. The
+    /// entry is given up on once it has been failing for longer than the
+    /// limit, and written where an operator can find it — abandoning it
+    /// silently is the one outcome the reporting rules exist to prevent.
+    #[tokio::test]
+    async fn an_entry_that_keeps_failing_is_eventually_given_up_on() {
+        let runner = runner(vec![
+            listed_space(),
+            listed(vec![purge_record(
+                "p1",
+                "self",
+                "2026-12-27T01:00:00.000Z",
+                None,
+            )]),
+            FakeTransport::err(503, ""),
+            // The second pass, two hours later.
+            listed_space(),
+            FakeTransport::ok(json!({ "ops": [] })),
+            FakeTransport::err(503, ""),
+        ])
+        .with_give_up_after(Some(Duration::from_secs(3600)));
+        let store = store();
+
+        let first = runner
+            .pass(&store, ALICE, PDS, &listing_source(), at(9))
+            .await
+            .expect("first pass");
+        assert_eq!(first.abandoned, 0, "a first failure is given time");
+        assert_eq!(first.retryable.len(), 1);
+
+        let later = runner
+            .pass(&store, ALICE, PDS, &listing_source(), at(11))
+            .await
+            .expect("second pass");
+        assert_eq!(later.abandoned, 1, "two hours against a one-hour limit");
+        let abandoned = store.abandoned(10).expect("abandoned");
+        assert_eq!(abandoned.len(), 2, "the subject and its instruction");
+        assert!(abandoned[0].reason.contains("503"), "{:?}", abandoned[0]);
+    }
+
+    /// The limit measures how long a thing has been failing, so a delete that
+    /// goes through has to reset it. Otherwise an entry that failed once
+    /// months ago is abandoned on its next bad day.
+    #[tokio::test]
+    async fn a_delete_that_goes_through_clears_the_failure_behind_it() {
+        let runner = runner(vec![
+            listed_space(),
+            listed(vec![purge_record(
+                "p1",
+                "self",
+                "2026-12-27T01:00:00.000Z",
+                None,
+            )]),
+            FakeTransport::err(503, ""),
+            listed_space(),
+            FakeTransport::ok(json!({ "ops": [] })),
+            FakeTransport::ok(json!({ "results": [{}, {}] })),
+        ])
+        .with_give_up_after(Some(Duration::from_secs(3600)));
+        let store = store();
+        runner
+            .pass(&store, ALICE, PDS, &listing_source(), at(9))
+            .await
+            .expect("first pass");
+        let later = runner
+            .pass(&store, ALICE, PDS, &listing_source(), at(11))
+            .await
+            .expect("second pass");
+        assert_eq!(later.deleted_records, 2);
+        assert_eq!(later.abandoned, 0);
+        assert!(store
+            .note_failure(ALICE, SPACE, &subject_ref(), at(11))
+            .is_ok_and(|since| since == at(11)));
+    }
+
+    /// Nothing says a service must batch at the protocol's maximum, and an
+    /// operator who wants one commit per record can have it.
+    #[tokio::test]
+    async fn the_configured_batch_size_is_what_the_pass_sends() {
+        let runner = runner(vec![
+            listed_space(),
+            listed(vec![purge_record(
+                "p1",
+                "self",
+                "2026-12-27T01:00:00.000Z",
+                None,
+            )]),
+            FakeTransport::ok(json!({ "results": [{}] })),
+            FakeTransport::ok(json!({ "results": [{}] })),
+        ])
+        .with_batch_size(BatchSize::new(1));
+        let report = runner
+            .pass(&store(), ALICE, PDS, &listing_source(), at(9))
+            .await
+            .expect("should pass");
+        assert_eq!(report.deleted_records, 2);
+        let writes = runner
+            .client
+            .transport()
+            .taken()
+            .iter()
+            .filter(|call| call.nsid == "com.atproto.space.applyWrites")
+            .count();
+        assert_eq!(writes, 2, "one commit per record");
+    }
+
+    /// Retrying forever is a choice an operator can make, and the service
+    /// honours it rather than quietly bounding it anyway.
+    #[tokio::test]
+    async fn without_a_limit_an_entry_is_never_given_up_on() {
+        let runner = runner(vec![
+            listed_space(),
+            listed(vec![purge_record(
+                "p1",
+                "self",
+                "2026-12-27T01:00:00.000Z",
+                None,
+            )]),
+            FakeTransport::err(503, ""),
+            listed_space(),
+            FakeTransport::ok(json!({ "ops": [] })),
+            FakeTransport::err(503, ""),
+        ])
+        .with_give_up_after(None);
+        let store = store();
+        runner
+            .pass(&store, ALICE, PDS, &listing_source(), at(9))
+            .await
+            .expect("first pass");
+        // The same two hours that give up above, with no limit configured.
+        let later = runner
+            .pass(&store, ALICE, PDS, &listing_source(), at(11))
+            .await
+            .expect("second pass");
+        assert_eq!(later.abandoned, 0, "still trying");
+        assert_eq!(later.retryable.len(), 1);
+    }
+
+    /// A store that will not answer is a problem with this service, not a
+    /// verdict on the user's records. It is logged, and the entry keeps its
+    /// place rather than being given up on over local bookkeeping.
+    #[tokio::test]
+    async fn a_store_that_cannot_track_failures_does_not_cause_a_give_up() {
+        let runner = runner(vec![
+            listed_space(),
+            listed(vec![purge_record(
+                "p1",
+                "self",
+                "2026-12-27T01:00:00.000Z",
+                None,
+            )]),
+            FakeTransport::err(503, ""),
+        ]);
+        let store = store();
+        store.break_table("failing");
+        let report = runner
+            .pass(&store, ALICE, PDS, &listing_source(), at(9))
+            .await
+            .expect("the pass survives it");
+        assert_eq!(report.abandoned, 0);
+        assert_eq!(report.retryable.len(), 1);
+    }
+
+    /// The same when a delete goes through: clearing the failure is
+    /// bookkeeping, and failing to clear it must not fail the delete.
+    #[tokio::test]
+    async fn a_store_that_cannot_clear_a_failure_still_reports_the_delete() {
+        let runner = runner(vec![
+            listed_space(),
+            listed(vec![purge_record(
+                "p1",
+                "self",
+                "2026-12-27T01:00:00.000Z",
+                None,
+            )]),
+            FakeTransport::ok(json!({ "results": [{}, {}] })),
+        ]);
+        let store = store();
+        store.break_table("failing");
+        let report = runner
+            .pass(&store, ALICE, PDS, &listing_source(), at(9))
+            .await
+            .expect("the delete still happened");
+        assert_eq!(report.deleted_records, 2);
+    }
+
+    fn subject_ref() -> RecordRef {
+        RecordRef {
+            collection: TEXT.to_string(),
+            rkey: "self".to_string(),
+        }
     }
 
     /// The expensive path is not an optimisation that can be skipped: a

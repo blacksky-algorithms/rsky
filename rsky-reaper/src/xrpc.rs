@@ -236,10 +236,16 @@ impl fmt::Display for Failure {
 
 /// Decide what a non-success response means.
 ///
-/// The error **name** decides, not the status: every one of these arrives as a
-/// 400, and two 400s can mean opposite things. The status is consulted only
-/// for the cases that carry no name — rate limiting, and a server that is
-/// simply unwell.
+/// The error **name** decides where there is one to go on: every one of these
+/// arrives as a 400, and two 400s can mean opposite things. The status is
+/// consulted for the cases that carry no name — rate limiting, and a server
+/// that is simply unwell.
+///
+/// What is left over is retried rather than abandoned. Some of these
+/// conditions have no declared name anywhere, and two implementations already
+/// word them differently, so an unrecognised answer says nothing about whether
+/// trying again can work. Backoff makes being wrong about that cost requests;
+/// the other direction costs a record its user believed was scheduled.
 pub fn classify(response: &XrpcResponse) -> Failure {
     let body: ErrorBody = serde_json::from_slice(&response.body).unwrap_or_default();
     let disposition = match body.error.as_str() {
@@ -250,10 +256,15 @@ pub fn classify(response: &XrpcResponse) -> Failure {
 
         // Reversible states of the account. The schedule stays.
         "RepoTakendown" | "RepoSuspended" | "RepoDeactivated" => Disposition::Pause,
-        // The space is gone, or was never there. Possibly permanent, but a
-        // re-enumeration is cheap and finding out costs nothing; if it stays
-        // gone the records are gone with it.
-        "SpaceNotFound" | "SpaceDeleted" => Disposition::Pause,
+        // Gone, or never there: a re-enumeration is cheap and finding out
+        // costs nothing.
+        "SpaceNotFound" => Disposition::Pause,
+        // Deleted by the authority, which is not a state that reverses.
+        // Members' records survive in their own repos, become unreadable, and
+        // can no longer be deleted by anybody -- so the purge records naming
+        // them will never be acted on, and the right answer is to surface that
+        // rather than retry it quietly forever.
+        "SpaceDeleted" => Disposition::Permanent,
 
         // Nothing retrying can fix.
         //
@@ -277,10 +288,19 @@ pub fn classify(response: &XrpcResponse) -> Failure {
             },
             401 | 403 => Disposition::Permanent,
             status if (500..600).contains(&status) => Disposition::Retry { after: None },
-            // An unrecognised 4xx is treated as permanent: a service that
-            // retried everything it did not recognise would hammer a host over
-            // a request that is never going to be accepted.
-            _ => Disposition::Permanent,
+            // Anything this does not recognise is retried with backoff rather
+            // than given up on. The set of conditions above is not exhaustive,
+            // and the ones that matter most here carry no declared name at all
+            // -- a repo mismatch and a scope miss are undeclared errors whose
+            // wording already differs between the two implementations this is
+            // written against, so a name is the one thing not to depend on.
+            //
+            // The cost of being wrong in this direction is requests against a
+            // host that will keep refusing them, which backoff bounds and the
+            // give-up limit ends. The cost of being wrong in the other is an
+            // entry silently abandoned, which is the single outcome the
+            // reporting rules exist to prevent.
+            _ => Disposition::Retry { after: None },
         },
     };
     Failure {
@@ -430,6 +450,33 @@ pub(crate) mod tests {
         }
     }
 
+    /// A space the authority deleted is gone for good. Members' records
+    /// survive in their own repos and become unreadable, and nothing can
+    /// delete them — so there is nothing to come back for, and the entries
+    /// are surfaced rather than retried in silence.
+    #[test]
+    fn a_deleted_space_is_not_something_to_wait_out() {
+        let failure = classify(&response(400, "SpaceDeleted"));
+        assert_eq!(failure.disposition, Disposition::Permanent);
+        assert!(!failure.is_retryable());
+    }
+
+    /// The table of conditions is not exhaustive, and a second implementation
+    /// spells undeclared errors its own way. Backing off and trying again
+    /// costs a request; treating the unknown as permanent abandons an entry
+    /// the user believes is scheduled, over a name nobody standardised.
+    #[test]
+    fn an_unrecognised_condition_is_retried_rather_than_given_up_on() {
+        for status in [400, 409, 418, 422] {
+            let failure = classify(&response(status, "SomethingNobodyDeclared"));
+            assert!(
+                failure.is_retryable(),
+                "{status} should be retried, not abandoned"
+            );
+            assert!(failure.benign().is_none(), "{status} is not success either");
+        }
+    }
+
     /// Reversible, so the schedule stays.
     #[test]
     fn an_unwritable_account_or_space_pauses() {
@@ -438,7 +485,6 @@ pub(crate) mod tests {
             "RepoSuspended",
             "RepoDeactivated",
             "SpaceNotFound",
-            "SpaceDeleted",
         ] {
             let failure = classify(&response(400, error));
             assert_eq!(failure.disposition, Disposition::Pause, "{error}");
@@ -483,15 +529,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_unwell_server_is_retried_and_an_unknown_refusal_is_not() {
-        for status in [500, 502, 503] {
+    fn an_unwell_server_is_retried_and_a_rejected_session_is_not() {
+        for status in [400, 404, 418, 500, 502, 503] {
             assert_eq!(
                 classify(&response(status, "")).disposition,
                 Disposition::Retry { after: None },
                 "{status}"
             );
         }
-        for status in [400, 404, 418, 401, 403] {
+        // The two that mean the session itself was refused. Only
+        // re-enrolment fixes those, so retrying is the thing that looks
+        // healthy and does nothing.
+        for status in [401, 403] {
             assert_eq!(
                 classify(&response(status, "")).disposition,
                 Disposition::Permanent,
@@ -500,8 +549,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The name decides, not the status: a 400 carrying `RepoNotFound` is not
-    /// a failure and a 400 carrying nothing is permanent.
+    /// The name decides where there is one: a 400 carrying `RepoNotFound` is
+    /// not a failure at all, and a 500 carrying `RepoTakendown` is the account
+    /// being unwritable rather than the host being unwell.
     #[test]
     fn the_error_name_outranks_the_status() {
         assert_eq!(

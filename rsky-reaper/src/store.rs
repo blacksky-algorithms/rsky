@@ -42,6 +42,7 @@
 //! there should not put this there either.
 
 use crate::error::ReaperError;
+use crate::space::RecordRef;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use rsky_oauth_client::error::OAuthClientError;
@@ -104,6 +105,14 @@ CREATE TABLE IF NOT EXISTS cursor (
     rev            TEXT,
     enumerated_at  INTEGER,
     PRIMARY KEY (did, space)
+);
+CREATE TABLE IF NOT EXISTS failing (
+    did         TEXT NOT NULL,
+    space       TEXT NOT NULL,
+    collection  TEXT NOT NULL,
+    rkey        TEXT NOT NULL,
+    since       INTEGER NOT NULL,
+    PRIMARY KEY (did, space, collection, rkey)
 );
 CREATE TABLE IF NOT EXISTS abandoned (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -274,6 +283,58 @@ impl SqliteStore {
             rusqlite::params![did, space, rev, seconds(at)],
         )
         .map_err(store_error("writing a cursor"))?;
+        Ok(())
+    }
+
+    /// Note that a record could not be deleted, and say how long that has
+    /// been true.
+    ///
+    /// The first failure is remembered rather than counted, because what the
+    /// limit bounds is **time**, not attempts: a service polling every minute
+    /// and one polling every hour should give up after the same outage, not
+    /// after the same number of requests. It is durable for the same reason —
+    /// a service that restarts would otherwise begin every outage again and
+    /// never reach any limit at all.
+    pub fn note_failure(
+        &self,
+        did: &str,
+        space: &str,
+        record: &RecordRef,
+        now: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>, ReaperError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO failing (did, space, collection, rkey, since)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![did, space, record.collection, record.rkey, seconds(now)],
+        )
+        .map_err(store_error("noting a failure"))?;
+        let since: i64 = conn
+            .query_row(
+                "SELECT since FROM failing
+                 WHERE did = ?1 AND space = ?2 AND collection = ?3 AND rkey = ?4",
+                rusqlite::params![did, space, record.collection, record.rkey],
+                |row| row.get(0),
+            )
+            .map_err(store_error("reading a failure"))?;
+        Ok(instant(since))
+    }
+
+    /// Forget that a record was ever failing, which a delete that goes through
+    /// -- or an entry that leaves for any other reason -- makes true.
+    pub fn clear_failure(
+        &self,
+        did: &str,
+        space: &str,
+        record: &RecordRef,
+    ) -> Result<(), ReaperError> {
+        self.lock()
+            .execute(
+                "DELETE FROM failing
+                 WHERE did = ?1 AND space = ?2 AND collection = ?3 AND rkey = ?4",
+                rusqlite::params![did, space, record.collection, record.rkey],
+            )
+            .map_err(store_error("clearing a failure"))?;
         Ok(())
     }
 

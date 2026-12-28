@@ -128,6 +128,8 @@ async fn purging(
                     margin,
                     config.reenumerate_interval(),
                 )
+                .with_batch_size(config.batch())
+                .with_give_up_after(config.give_up_after())
             });
 
             let visit = supervisor::visit(

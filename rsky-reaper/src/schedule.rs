@@ -183,6 +183,39 @@ impl Entry {
     }
 }
 
+/// How many records one `applyWrites` may carry.
+///
+/// The commit limit is 200, and sizing every batch at it is the wrong
+/// instinct. A batch is all-or-nothing: one subject that has already gone
+/// rolls the whole call back, and the work is re-driven one record at a time
+/// anyway. Batching buys one commit, one revision and one notification — not a
+/// cheaper request — so the size to pick is the one that suits the ordinary
+/// case rather than the maximum the protocol allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchSize(usize);
+
+impl BatchSize {
+    /// Clamped into `1..=MAX_WRITES`: zero would plan nothing and more than a
+    /// commit may carry would be refused by the host.
+    pub fn new(records: usize) -> Self {
+        Self(records.clamp(1, MAX_WRITES))
+    }
+
+    pub fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for BatchSize {
+    fn default() -> Self {
+        Self::new(DEFAULT_BATCH_SIZE)
+    }
+}
+
+/// Small enough that a rolled-back batch costs little to re-drive, large
+/// enough that clearing a backlog is not one commit per record.
+pub const DEFAULT_BATCH_SIZE: usize = 25;
+
 /// One `applyWrites` the runner should send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Batch {
@@ -387,7 +420,8 @@ fn validate(value: Option<&serde_json::Value>, rkey: &str) -> Result<Instruction
 /// together, counting **records** rather than entries: one entry is a subject
 /// plus however many instructions name it, so a batch counted in entries would
 /// overrun a commit's limit without ever looking like it.
-pub fn plan(due: &[&Entry]) -> Vec<Batch> {
+pub fn plan(due: &[&Entry], batch: BatchSize) -> Vec<Batch> {
+    let limit = batch.get();
     let mut batches = Vec::new();
     let mut packing: Vec<RecordRef> = Vec::new();
     for entry in due {
@@ -399,7 +433,7 @@ pub fn plan(due: &[&Entry]) -> Vec<Batch> {
             };
             // Only the first chunk is guarded, and it carries the subject:
             // once the subject is gone there is nothing left to check.
-            for (n, chunk) in records.chunks(MAX_WRITES).enumerate() {
+            for (n, chunk) in records.chunks(limit).enumerate() {
                 batches.push(Batch {
                     guard: (n == 0).then(|| guard.clone()),
                     records: chunk.to_vec(),
@@ -408,7 +442,7 @@ pub fn plan(due: &[&Entry]) -> Vec<Batch> {
             continue;
         }
         for record in records {
-            if packing.len() == MAX_WRITES {
+            if packing.len() == limit {
                 batches.push(Batch {
                     guard: None,
                     records: std::mem::take(&mut packing),
@@ -891,7 +925,7 @@ mod tests {
                 body(TEXT, "c", "2026-12-27T01:00:00.000Z", Some("bafyguard")),
             ),
         ]);
-        let batches = plan(&schedule.due(at(9), margin()));
+        let batches = plan(&schedule.due(at(9), margin()), BatchSize::default());
         assert_eq!(batches.len(), 2);
 
         let guarded: Vec<&Batch> = batches.iter().filter(|b| b.guard.is_some()).collect();
@@ -935,7 +969,7 @@ mod tests {
         }
         let (schedule, outcome) = Schedule::rebuild(&records);
         assert!(outcome.unusable.is_empty());
-        let batches = plan(&schedule.due(at(9), margin()));
+        let batches = plan(&schedule.due(at(9), margin()), BatchSize::new(MAX_WRITES));
         let total: usize = batches.iter().map(|batch| batch.records.len()).sum();
         assert_eq!(total, 450);
         assert_eq!(batches.len(), 3);
@@ -943,6 +977,36 @@ mod tests {
             assert!(batch.records.len() <= MAX_WRITES, "a commit's limit holds");
             assert!(batch.guard.is_none());
         }
+    }
+
+    /// The size is a choice, not the protocol's maximum: every record still
+    /// goes, in batches of whatever was asked for.
+    #[test]
+    fn the_batch_size_is_what_was_configured() {
+        let records: Vec<Record> = (0..10)
+            .map(|n| {
+                record(
+                    &format!("p{n:04}"),
+                    body(TEXT, &format!("s{n}"), "2026-12-27T01:00:00.000Z", None),
+                )
+            })
+            .collect();
+        let (schedule, _) = Schedule::rebuild(&records);
+        let batches = plan(&schedule.due(at(9), margin()), BatchSize::new(3));
+        assert_eq!(batches.len(), 7, "20 records in threes");
+        let total: usize = batches.iter().map(|batch| batch.records.len()).sum();
+        assert_eq!(total, 20, "a subject and an instruction each");
+        assert!(batches.iter().all(|batch| batch.records.len() <= 3));
+    }
+
+    /// Zero would plan nothing and would quietly stop the service deleting
+    /// anything; more than a commit may carry would be refused by the host.
+    #[test]
+    fn a_batch_size_is_clamped_to_something_a_commit_can_carry() {
+        assert_eq!(BatchSize::new(0).get(), 1);
+        assert_eq!(BatchSize::new(MAX_WRITES + 1).get(), MAX_WRITES);
+        assert_eq!(BatchSize::new(7).get(), 7);
+        assert_eq!(BatchSize::default().get(), DEFAULT_BATCH_SIZE);
     }
 
     /// Pathological but expressible: one subject with more instructions than a
@@ -959,7 +1023,7 @@ mod tests {
             })
             .collect();
         let (schedule, _) = Schedule::rebuild(&records);
-        let batches = plan(&schedule.due(at(9), margin()));
+        let batches = plan(&schedule.due(at(9), margin()), BatchSize::new(MAX_WRITES));
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].records.len(), MAX_WRITES);
         assert_eq!(batches[0].records[0], subject("self"));
@@ -1004,6 +1068,6 @@ mod tests {
 
     #[test]
     fn nothing_due_plans_nothing() {
-        assert!(plan(&[]).is_empty());
+        assert!(plan(&[], BatchSize::default()).is_empty());
     }
 }

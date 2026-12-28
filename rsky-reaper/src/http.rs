@@ -305,6 +305,8 @@ mod tests {
             clock_uncertainty_seconds: 5,
             poll_seconds: 900,
             reenumerate_seconds: 21_600,
+            batch_size: crate::schedule::DEFAULT_BATCH_SIZE,
+            give_up_after_seconds: crate::runner::DEFAULT_GIVE_UP_AFTER.as_secs(),
             client_name: "rsky-reaper".to_string(),
             plc_url: "https://plc.directory".to_string(),
         }
