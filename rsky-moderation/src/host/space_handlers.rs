@@ -2,7 +2,7 @@ use crate::authz::Authorized;
 use crate::host::OzoneHost;
 #[cfg(any(feature = "postgres", test))]
 use crate::space_remote::BlobIntegrity;
-use crate::space_remote::{SpaceBlob, SpaceReportGate};
+use crate::space_remote::{SpaceBlob, SpaceReportGate, SpaceVideo};
 use crate::store::ModerationStorage;
 use rsky_moderation_core::command::{CreateReportCmd, CreateReportOutput, EmitEventCmd};
 use rsky_moderation_core::{enforce_label_allowlist, ModError, ModSubject};
@@ -46,6 +46,20 @@ pub(crate) fn map_space_blob_error(err: crate::space_remote::LabelerCallError) -
         | crate::space_remote::LabelerCallError::Permanent(_) => {
             ModError::Internal("space blob fetch failed".to_owned())
         }
+    }
+}
+
+#[cfg(any(feature = "postgres", test))]
+pub(crate) fn validate_space_video(video: SpaceVideo) -> Result<SpaceVideo, ModError> {
+    if [&video.playlist, &video.thumbnail]
+        .iter()
+        .all(|link| link.starts_with("https://"))
+    {
+        Ok(video)
+    } else {
+        Err(ModError::BadGateway(
+            "space video link is not https".to_owned(),
+        ))
     }
 }
 
@@ -240,6 +254,23 @@ pub(crate) async fn do_space_get_blob(
     }
 }
 
+pub(crate) async fn do_space_get_video(
+    host: &OzoneHost,
+    scope: &crate::authz::ReadScope,
+    subject: &ModSubject,
+    cid: &str,
+) -> Result<SpaceVideo, ModError> {
+    #[cfg(feature = "postgres")]
+    {
+        pg::get_space_video(host, scope, subject, cid).await
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = (host, scope, subject, cid);
+        Err(storage_unavailable("do_space_get_video"))
+    }
+}
+
 #[cfg(feature = "postgres")]
 mod pg {
     use crate::authz::ReadScope;
@@ -262,7 +293,7 @@ mod pg {
         LabelView, ModEventDetail, ModEventView, ModSubjectView, RecordViewDetail,
         RepoModerationView, RepoViewStub, SubjectStatusView,
     };
-    use rsky_moderation_core::{Did, ModError, ModSubject};
+    use rsky_moderation_core::{Did, ModError, ModSubject, SpaceRef};
     use serde_json::{json, Value};
 
     fn space_of(subject: &ModSubject) -> Option<String> {
@@ -700,12 +731,19 @@ mod pg {
         serde_json::to_value(space_event_view(row)).unwrap_or(Value::Null)
     }
 
-    pub(super) async fn get_space_blob(
-        host: &OzoneHost,
+    struct ReportedBlob<'a> {
+        client: &'a dyn crate::space_remote::LabelerXrpcClient,
+        labeler_did: &'a Did,
+        space: &'a SpaceRef,
+        author: &'a Did,
+    }
+
+    async fn reported_blob<'a>(
+        host: &'a OzoneHost,
         scope: &ReadScope,
-        subject: &ModSubject,
+        subject: &'a ModSubject,
         cid: &str,
-    ) -> Result<crate::space_remote::SpaceBlob, ModError> {
+    ) -> Result<ReportedBlob<'a>, ModError> {
         let ModSubject::SpaceRecord { space, author, .. } = subject else {
             return Err(ModError::InvalidRequest(
                 "space blob requires a space record subject".to_owned(),
@@ -722,11 +760,53 @@ mod pg {
         }) {
             return Err(super::space_blob_not_found());
         }
-        let Some((labeler_client, labeler_did)) = host.space_client() else {
+        let Some((client, labeler_did)) = host.space_client() else {
             return Err(ModError::Unavailable(
                 "space blob client is not configured".to_owned(),
             ));
         };
+        Ok(ReportedBlob {
+            client,
+            labeler_did,
+            space,
+            author,
+        })
+    }
+
+    pub(super) async fn get_space_video(
+        host: &OzoneHost,
+        scope: &ReadScope,
+        subject: &ModSubject,
+        cid: &str,
+    ) -> Result<crate::space_remote::SpaceVideo, ModError> {
+        let reported = reported_blob(host, scope, subject, cid).await?;
+        let req = crate::space_remote::SpaceGetVideo {
+            space: reported.space.to_string(),
+            repo: reported.author.to_string(),
+            cid: cid.to_owned(),
+            subject_uri: subject.canonical_key(),
+        };
+        let video = reported
+            .client
+            .space_get_video(reported.labeler_did, req)
+            .await
+            .map_err(super::map_space_blob_error)?
+            .ok_or_else(super::space_blob_not_found)?;
+        super::validate_space_video(video)
+    }
+
+    pub(super) async fn get_space_blob(
+        host: &OzoneHost,
+        scope: &ReadScope,
+        subject: &ModSubject,
+        cid: &str,
+    ) -> Result<crate::space_remote::SpaceBlob, ModError> {
+        let ReportedBlob {
+            client: labeler_client,
+            labeler_did,
+            space,
+            author,
+        } = reported_blob(host, scope, subject, cid).await?;
         let req = crate::space_remote::SpaceGetBlob {
             space: space.to_string(),
             repo: author.to_string(),
@@ -747,6 +827,33 @@ mod pg {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn video_links_must_both_be_https() {
+        let video = |playlist: &str, thumbnail: &str| SpaceVideo {
+            playlist: playlist.to_owned(),
+            thumbnail: thumbnail.to_owned(),
+        };
+        let secure = video(
+            "https://video.example.test/playlist.m3u8",
+            "https://video.example.test/thumbnail.jpg",
+        );
+        assert_eq!(validate_space_video(secure.clone()).ok(), Some(secure));
+        for insecure in [
+            video(
+                "http://video.example.test/playlist.m3u8",
+                "https://video.example.test/thumbnail.jpg",
+            ),
+            video(
+                "https://video.example.test/playlist.m3u8",
+                "data:image/png,",
+            ),
+            video("", ""),
+        ] {
+            let err = validate_space_video(insecure).expect_err("insecure link");
+            assert_eq!(err.http_status_code(), 502);
+        }
+    }
 
     #[test]
     fn blob_mime_validation_allows_safe_media_and_rejects_unsafe() {
