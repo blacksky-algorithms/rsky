@@ -1,0 +1,286 @@
+//! An upload is answered at once and scanned behind the request; a blob the
+//! scanner rejects stops being served, cannot be uploaded again, and comes
+//! back only when a moderator reverses the takedown.
+
+mod common;
+
+use common::{create_active_account, get_admin_token, get_client_in};
+use rocket::http::{ContentType, Header, Status};
+use rocket::local::asynchronous::Client;
+use rocket::serde::json::json;
+use serde_json::Value;
+use std::time::{Duration, Instant};
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+const DID: &str = "did:plc:blobscanauthoraaaaaaaaaa";
+const KEY: &str = "bsk_scan_test_0123456789abcdef";
+
+// a one-pixel PNG; bytes after its end make a different blob of the same type
+const PNG: [u8; 69] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+    0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+fn png(suffix: &[u8]) -> Vec<u8> {
+    [&PNG[..], suffix].concat()
+}
+
+/// Rejects a blob that ends in `MATCH`, slowly when it ends in `LATE MATCH`.
+fn verdict(request: &Request) -> ResponseTemplate {
+    let rejected = request.body.ends_with(b"MATCH");
+    let body = match rejected {
+        true => json!({
+            "scanId": "scn_test", "verdict": "reject", "reason": "csam_match",
+            "rule": "photodna_csam", "referenceId": "trk-1",
+        }),
+        false => json!({"scanId": "scn_test", "verdict": "allow"}),
+    };
+    let delay = match request.body.ends_with(b"LATE MATCH") {
+        true => Duration::from_millis(1500),
+        false => Duration::ZERO,
+    };
+    ResponseTemplate::new(200)
+        .set_body_json(body)
+        .set_delay(delay)
+}
+
+async fn upload(client: &Client, token: &str, bytes: Vec<u8>) -> (Status, Value) {
+    let response = client
+        .post("/xrpc/com.atproto.repo.uploadBlob")
+        .header(ContentType::PNG)
+        .header(Header::new("Authorization", token.to_owned()))
+        .header(Header::new("X-Forwarded-For", "203.0.113.7"))
+        .body(bytes)
+        .dispatch()
+        .await;
+    let status = response.status();
+    (status, response.into_json().await.unwrap_or(Value::Null))
+}
+
+async fn post_with(client: &Client, token: &str, rkey: &str, blob: &Value) -> (Status, Value) {
+    let record = json!({
+        "repo": DID,
+        "collection": "app.bsky.feed.post",
+        "rkey": rkey,
+        "record": {
+            "$type": "app.bsky.feed.post",
+            "text": "with blob",
+            "createdAt": "2024-01-01T00:00:00.000Z",
+            "embed": {
+                "$type": "app.bsky.embed.images",
+                "images": [{"alt": "", "image": blob["blob"]}],
+            },
+        },
+    });
+    post_json(client, "/xrpc/com.atproto.repo.createRecord", token, record).await
+}
+
+async fn post_json(client: &Client, path: &str, token: &str, body: Value) -> (Status, Value) {
+    let response = client
+        .post(path)
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", token.to_owned()))
+        .body(body.to_string())
+        .dispatch()
+        .await;
+    let status = response.status();
+    (status, response.into_json().await.unwrap_or(Value::Null))
+}
+
+async fn served_in(client: &Client, token: &str, space: &str, blob: &Value) -> Status {
+    let cid = blob["blob"]["ref"]["$link"].as_str().unwrap();
+    client
+        .get(format!(
+            "/xrpc/com.atproto.space.getBlob?space={space}&repo={DID}&cid={cid}"
+        ))
+        .header(Header::new("Authorization", token.to_owned()))
+        .dispatch()
+        .await
+        .status()
+}
+
+async fn served(client: &Client, blob: &Value) -> Status {
+    let cid = blob["blob"]["ref"]["$link"].as_str().unwrap();
+    client
+        .get(format!(
+            "/xrpc/com.atproto.sync.getBlob?did={DID}&cid={cid}"
+        ))
+        .dispatch()
+        .await
+        .status()
+}
+
+/// Waits until the scan queue holds exactly `left` jobs.
+async fn queue_settles_at(dir: &std::path::Path, left: i64) {
+    let queue = rusqlite::Connection::open(dir.join("rsky/blob-scans.sqlite")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let jobs: i64 = queue
+            .query_row("SELECT count(*) FROM blob_scan_job", [], |row| row.get(0))
+            .unwrap();
+        if jobs == left {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{jobs} scan jobs left, not {left}"
+        );
+        rocket::tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn uploads_are_scanned_behind_the_request_and_rejected_blobs_are_taken_down() {
+    let scanner = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/scans"))
+        .and(header("authorization", format!("Bearer {KEY}").as_str()))
+        .and(header("x-blob-did", DID))
+        .and(header("x-caller-ip", "203.0.113.7"))
+        .respond_with(verdict)
+        .mount(&scanner)
+        .await;
+    std::env::set_var("RSKY_BLOB_SCAN_ENABLED", "true");
+    std::env::set_var("RSKY_BLOB_SCAN_URL", format!("{}/v1/scans", scanner.uri()));
+    std::env::set_var("RSKY_BLOB_SCAN_API_KEY", KEY);
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = get_client_in(dir.path()).await;
+    let token = format!(
+        "Bearer {}",
+        create_active_account(&client, DID, "blobscan").await
+    );
+
+    // a clean image is scanned, forgotten by the queue, and served
+    let (status, clean) = upload(&client, &token, png(b"")).await;
+    assert_eq!(status, Status::Ok, "{clean}");
+    let (status, json) = post_with(&client, &token, "3lfixtureaa2a", &clean).await;
+    assert_eq!(status, Status::Ok, "{json}");
+    queue_settles_at(dir.path(), 0).await;
+    assert_eq!(served(&client, &clean).await, Status::Ok);
+    let scans = scanner.received_requests().await.unwrap();
+    assert_eq!(scans.len(), 1);
+    assert_eq!(scans[0].body, png(b""));
+    assert_eq!(
+        scans[0].headers["x-blob-cid"],
+        clean["blob"]["ref"]["$link"].as_str().unwrap()
+    );
+    assert_eq!(scans[0].headers["content-type"], "image/png");
+
+    // a match that no record names yet is taken down where it was uploaded
+    let (status, untethered) = upload(&client, &token, png(b"MATCH")).await;
+    assert_eq!(status, Status::Ok, "the upload is answered before the scan");
+    queue_settles_at(dir.path(), 0).await;
+    let (status, json) = upload(&client, &token, png(b"MATCH")).await;
+    assert_ne!(status, Status::Ok, "{json}");
+    queue_settles_at(dir.path(), 0).await;
+    let (status, json) = post_with(&client, &token, "3lfixtureaa2b", &untethered).await;
+    assert_ne!(status, Status::Ok, "{json}");
+    assert_eq!(served(&client, &untethered).await, Status::BadRequest);
+
+    // a match already in a post is served until the scanner answers
+    let (status, posted) = upload(&client, &token, png(b"LATE MATCH")).await;
+    assert_eq!(status, Status::Ok);
+    let (status, json) = post_with(&client, &token, "3lfixtureaa2c", &posted).await;
+    assert_eq!(status, Status::Ok, "{json}");
+    assert_eq!(served(&client, &posted).await, Status::Ok);
+    queue_settles_at(dir.path(), 0).await;
+    assert_eq!(served(&client, &posted).await, Status::BadRequest);
+    assert_eq!(served(&client, &clean).await, Status::Ok);
+
+    // blobs of space records are scanned and taken down the same way
+    let (status, body) = post_json(
+        &client,
+        "/xrpc/com.atproto.space.createSpace",
+        &token,
+        json!({
+            "spaceType": "com.example.forum",
+            "skey": "main",
+            "policy": {"$type": "com.atproto.memberspace.policy"},
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let space = body["uri"].as_str().unwrap().to_owned();
+    let (_, private_clean) = upload(&client, &token, png(b"SPACE")).await;
+    let (_, private_match) = upload(&client, &token, png(b"SPACE LATE MATCH")).await;
+    for (rkey, blob) in [("3kclean", &private_clean), ("3kmatch", &private_match)] {
+        let (status, body) = post_json(
+            &client,
+            "/xrpc/com.atproto.space.createRecord",
+            &token,
+            json!({
+                "space": space,
+                "repo": DID,
+                "collection": "com.example.post",
+                "rkey": rkey,
+                "record": {"text": "for my friends", "photo": blob["blob"]},
+            }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+    }
+    assert_eq!(
+        served_in(&client, &token, &space, &private_match).await,
+        Status::Ok
+    );
+    queue_settles_at(dir.path(), 0).await;
+    assert_eq!(
+        served_in(&client, &token, &space, &private_match).await,
+        Status::BadRequest
+    );
+    assert_eq!(
+        served_in(&client, &token, &space, &private_clean).await,
+        Status::Ok
+    );
+
+    // a moderator reversing the takedown brings the blob back
+    let response = client
+        .post("/xrpc/com.atproto.admin.updateSubjectStatus")
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", get_admin_token()))
+        .body(
+            json!({
+                "subject": {
+                    "$type": "com.atproto.admin.defs#repoBlobRef",
+                    "did": DID,
+                    "cid": posted["blob"]["ref"]["$link"],
+                },
+                "takedown": {"applied": false},
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    assert_eq!(served(&client, &posted).await, Status::Ok);
+
+    // the reversed blob uploaded again is not scanned again
+    let (status, json) = upload(&client, &token, png(b"LATE MATCH")).await;
+    assert_eq!(status, Status::Ok, "{json}");
+    queue_settles_at(dir.path(), 0).await;
+    assert_eq!(served(&client, &posted).await, Status::Ok);
+    assert_eq!(scanner.received_requests().await.unwrap().len(), 5);
+
+    let metrics = client
+        .get("/metrics")
+        .dispatch()
+        .await
+        .into_string()
+        .await
+        .unwrap();
+    for line in [
+        "pds_blob_scan_enqueued_total 5",
+        "pds_blob_scan_outcomes_total{verdict=\"allow\"} 2",
+        "pds_blob_scan_outcomes_total{verdict=\"reject\"} 3",
+        "pds_blob_scan_queue_depth{state=\"pending\"} 0",
+        "pds_blob_scan_queue_depth{state=\"failed\"} 0",
+        "pds_blob_scan_duration_seconds_count 5",
+    ] {
+        assert!(metrics.contains(line), "missing {line}\n{metrics}");
+    }
+}

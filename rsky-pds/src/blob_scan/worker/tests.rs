@@ -1,0 +1,751 @@
+use super::*;
+use crate::actor_store::blob::apply_write_blobs_in;
+use crate::actor_store::ActorStoreTransactor;
+use crate::background::BackgroundQueue;
+use crate::blob_scan::client::{BlobScanClient, ScanResult};
+use crate::blob_scan::queue::{QueueDepth, ScanQueue};
+use crate::config::{ActorStoreConfig, BlobstoreConfig};
+use crate::lifecycle::LifecycleStore;
+use async_trait::async_trait;
+use rsky_common::ipld::sha256_to_cid;
+use rsky_lexicon::blob_refs::BlobRef;
+use rsky_lexicon::com::atproto::admin::StatusAttr;
+use rsky_repo::types::{
+    BlobConstraint, PreparedBlobRef, PreparedCreateOrUpdate, PreparedDelete, PreparedWrite,
+    WriteOpAction,
+};
+use secp256k1::{Keypair, Secp256k1, SecretKey};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const DID: &str = "did:example:alice";
+const POST: &str = "at://did:example:alice/app.bsky.feed.post/1";
+const IP: &str = "203.0.113.7";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    did: String,
+    cid: String,
+    mime_type: String,
+    caller_ip: Option<String>,
+    body: Vec<u8>,
+}
+
+type Hook = Box<dyn Fn() + Send + Sync>;
+
+/// A scanner that answers from a script, allowing whatever is not scripted.
+struct ScriptedScanner {
+    answers: Mutex<VecDeque<Result<ScanResult, ScanClientError>>>,
+    seen: Mutex<Vec<Seen>>,
+    max_size: u64,
+    delay: Duration,
+    inflight: AtomicUsize,
+    peak: AtomicUsize,
+    hook: Mutex<Option<Hook>>,
+}
+
+impl ScriptedScanner {
+    fn new() -> Arc<Self> {
+        Arc::new(ScriptedScanner {
+            answers: Mutex::default(),
+            seen: Mutex::default(),
+            max_size: 1024,
+            delay: Duration::ZERO,
+            inflight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            hook: Mutex::default(),
+        })
+    }
+
+    fn slow(delay: Duration) -> Arc<Self> {
+        let mut scanner = Self::new();
+        Arc::get_mut(&mut scanner).unwrap().delay = delay;
+        scanner
+    }
+
+    fn answer(&self, answer: Result<ScanVerdict, ScanClientError>) {
+        self.answers
+            .lock()
+            .unwrap()
+            .push_back(answer.map(|verdict| ScanResult {
+                scan_id: "scn_1".to_owned(),
+                verdict,
+            }));
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl BlobScanClient for ScriptedScanner {
+    fn accepts(&self, size: u64) -> bool {
+        size <= self.max_size
+    }
+
+    async fn scan(
+        &self,
+        req: &BlobScanRequest,
+        body: Bytes,
+    ) -> Result<ScanResult, ScanClientError> {
+        let inflight = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(inflight, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
+        self.seen.lock().unwrap().push(Seen {
+            did: req.did.clone(),
+            cid: req.cid.to_string(),
+            mime_type: req.mime_type.clone(),
+            caller_ip: req.caller_ip.clone(),
+            body: body.to_vec(),
+        });
+        if let Some(hook) = self.hook.lock().unwrap().as_ref() {
+            hook();
+        }
+        self.answers.lock().unwrap().pop_front().unwrap_or_else(|| {
+            Ok(ScanResult {
+                scan_id: "scn_0".to_owned(),
+                verdict: ScanVerdict::Allow,
+            })
+        })
+    }
+}
+
+struct World {
+    dir: tempfile::TempDir,
+    store: ActorStore,
+    blobstores: BlobstoreFactory,
+    queue: ScanQueue,
+    scanner: Arc<ScriptedScanner>,
+    worker: Arc<Scanner>,
+}
+
+fn rejection() -> Result<ScanVerdict, ScanClientError> {
+    Ok(ScanVerdict::Reject {
+        reason: "csam_match".to_owned(),
+        rule: Some("photodna_csam".to_owned()),
+        reference_id: Some("trk-1".to_owned()),
+    })
+}
+
+async fn world_with(scanner: Arc<ScriptedScanner>, max_concurrency: usize) -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let lifecycle = LifecycleStore::open(dir.path().join("rsky/lifecycle.sqlite"))
+        .await
+        .unwrap();
+    let store = ActorStore::new(
+        &ActorStoreConfig {
+            directory: dir.path().join("actors").to_string_lossy().to_string(),
+            cache_size: 10,
+        },
+        BackgroundQueue::default(),
+        lifecycle,
+    );
+    let keypair =
+        Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[7; 32]).unwrap());
+    store.create(DID, &keypair).await.unwrap();
+    let blobstores = BlobstoreFactory::new(
+        BlobstoreConfig::Disk {
+            location: dir.path().join("blobs").to_string_lossy().to_string(),
+            tmp_location: None,
+        },
+        aws_config::SdkConfig::builder().build(),
+    );
+    let queue = ScanQueue::open(dir.path().join("rsky/blob-scans.sqlite"))
+        .await
+        .unwrap();
+    let scans = BlobScans::new(queue.clone(), scanner.clone(), true);
+    let worker = Arc::new(Scanner::new(
+        scans,
+        store.clone(),
+        blobstores.clone(),
+        max_concurrency,
+    ));
+    let world = World {
+        dir,
+        store,
+        blobstores,
+        queue,
+        scanner,
+        worker,
+    };
+    world.alice().await.create_repo(vec![], true).await.unwrap();
+    world
+}
+
+async fn world() -> World {
+    world_with(ScriptedScanner::new(), 4).await
+}
+
+fn cid_of(bytes: &[u8]) -> Cid {
+    sha256_to_cid(Sha256::digest(bytes).to_vec())
+}
+
+fn prepared(blob: &BlobRef) -> PreparedBlobRef {
+    PreparedBlobRef {
+        cid: blob.get_cid().unwrap(),
+        mime_type: blob.get_mime_type().to_string(),
+        constraints: BlobConstraint {
+            max_size: None,
+            accept: None,
+        },
+    }
+}
+
+impl World {
+    fn blobstore(&self) -> Arc<dyn BlobStore> {
+        self.blobstores.blobstore(DID.to_owned())
+    }
+
+    async fn alice(&self) -> ActorStoreTransactor {
+        self.store
+            .transact(DID.to_owned(), self.blobstore())
+            .await
+            .unwrap()
+    }
+
+    /// What the upload route does: store, queue, register.
+    async fn upload(&self, bytes: &[u8]) -> BlobRef {
+        let alice = self.alice().await;
+        let metadata = alice
+            .blob
+            .upload_blob_and_get_metadata("image/jpeg".to_owned(), bytes.to_vec())
+            .await
+            .unwrap();
+        let mod_version = alice.blob.moderation_version(metadata.cid).await.unwrap();
+        self.worker
+            .scans
+            .enqueue(DID, &metadata, mod_version, IP)
+            .await
+            .unwrap();
+        alice.blob.track_untethered_blob(metadata).await.unwrap()
+    }
+
+    async fn write(&self, writes: Vec<PreparedWrite>) {
+        let alice = self.alice().await;
+        let promoted = alice
+            .blob
+            .promote_write_blobs(&writes, false)
+            .await
+            .unwrap();
+        alice
+            .blob
+            .db
+            .tx(move |tx| apply_write_blobs_in(tx, &writes, &promoted, false, &rsky_common::now()))
+            .await
+            .unwrap();
+    }
+
+    async fn post(&self, blob: &BlobRef) {
+        self.write(vec![PreparedWrite::Create(PreparedCreateOrUpdate {
+            action: WriteOpAction::Create,
+            uri: POST.to_owned(),
+            cid: blob.get_cid().unwrap(),
+            swap_cid: None,
+            record: serde_json::from_value(serde_json::json!({
+                "$type": "app.bsky.feed.post",
+                "text": "with blob",
+                "createdAt": "2023-01-01T00:00:00.000Z",
+            }))
+            .unwrap(),
+            blobs: vec![prepared(blob)],
+        })])
+        .await;
+    }
+
+    async fn delete_post(&self) {
+        self.write(vec![PreparedWrite::Delete(PreparedDelete {
+            action: WriteOpAction::Delete,
+            uri: POST.to_owned(),
+            swap_cid: None,
+        })])
+        .await;
+    }
+
+    async fn takedown_ref(&self, cid: Cid) -> Option<String> {
+        let alice = self.alice().await;
+        alice
+            .blob
+            .get_blob_takedown_status(cid)
+            .await
+            .unwrap()
+            .and_then(|status| status.r#ref)
+    }
+
+    async fn served(&self, cid: Cid) -> bool {
+        self.alice().await.blob.get_blob(cid).await.is_ok()
+    }
+
+    async fn depth(&self) -> (i64, i64) {
+        let QueueDepth { pending, failed } = self.queue.depth().await.unwrap();
+        (pending, failed)
+    }
+}
+
+#[tokio::test]
+async fn a_clean_blob_is_scanned_once_and_forgotten() {
+    let w = world().await;
+    let blob = w.upload(b"a clean jpeg").await;
+    let cid = blob.get_cid().unwrap();
+    w.post(&blob).await;
+    assert_eq!(w.depth().await, (1, 0));
+
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    assert_eq!(
+        w.scanner.seen(),
+        vec![Seen {
+            did: DID.to_owned(),
+            cid: cid.to_string(),
+            mime_type: "image/jpeg".to_owned(),
+            caller_ip: Some(IP.to_owned()),
+            body: b"a clean jpeg".to_vec(),
+        }]
+    );
+    assert_eq!(w.depth().await, (0, 0));
+    assert_eq!(w.takedown_ref(cid).await, None);
+    assert!(w.served(cid).await);
+    assert_eq!(w.worker.pass().await.unwrap(), 0);
+    assert_eq!(w.scanner.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn a_blob_the_scanner_skips_is_forgotten_and_stays_served() {
+    let w = world().await;
+    w.scanner.answer(Ok(ScanVerdict::Skipped));
+    let blob = w.upload(b"plain text").await;
+    let cid = blob.get_cid().unwrap();
+    w.post(&blob).await;
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    assert_eq!(w.depth().await, (0, 0));
+    assert!(w.served(cid).await);
+}
+
+#[tokio::test]
+async fn a_rejected_upload_no_record_names_is_quarantined_from_temporary_storage() {
+    let w = world().await;
+    w.scanner.answer(rejection());
+    let cid = w.upload(b"untethered match").await.get_cid().unwrap();
+    assert!(w.scanner.seen().is_empty());
+
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    assert_eq!(w.takedown_ref(cid).await.as_deref(), Some("scn_1"));
+    let blobstore = w.blobstore();
+    assert!(blobstore.has_quarantined(cid).await.unwrap());
+    assert!(!blobstore.has_stored(cid).await.unwrap());
+    assert_eq!(
+        blobstore
+            .list_objects(blobstore.object_key(ObjectKind::Temp, "", 0))
+            .await
+            .unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(w.depth().await, (0, 0));
+
+    // the same content cannot be uploaded or posted again
+    let alice = w.alice().await;
+    let again = alice
+        .blob
+        .upload_blob_and_get_metadata("image/jpeg".to_owned(), b"untethered match".to_vec())
+        .await
+        .unwrap();
+    assert!(alice.blob.track_untethered_blob(again).await.is_err());
+}
+
+#[tokio::test]
+async fn a_rejected_blob_in_a_record_is_quarantined_from_permanent_storage() {
+    let w = world().await;
+    w.scanner.answer(rejection());
+    let blob = w.upload(b"posted match").await;
+    let cid = blob.get_cid().unwrap();
+    w.post(&blob).await;
+    assert!(w.served(cid).await);
+
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    assert_eq!(w.scanner.seen()[0].body, b"posted match");
+    assert!(!w.served(cid).await);
+    assert_eq!(w.takedown_ref(cid).await.as_deref(), Some("scn_1"));
+    assert!(w.blobstore().has_quarantined(cid).await.unwrap());
+    assert!(!w.blobstore().has_stored(cid).await.unwrap());
+    assert_eq!(w.depth().await, (0, 0));
+
+    // deleting the post does not lift the takedown
+    w.delete_post().await;
+    assert_eq!(w.takedown_ref(cid).await.as_deref(), Some("scn_1"));
+}
+
+#[tokio::test]
+async fn a_blob_whose_record_was_deleted_mid_scan_is_still_taken_down() {
+    let w = world().await;
+    let blob = w.upload(b"deleted mid scan").await;
+    let cid = blob.get_cid().unwrap();
+    w.post(&blob).await;
+    w.scanner.answer(rejection());
+    // the post is deleted after the scanner read the bytes
+    let location = w.store.get_location(DID).unwrap();
+    *w.scanner.hook.lock().unwrap() = Some(Box::new(move || {
+        let conn = rusqlite::Connection::open(&location.db_location).unwrap();
+        conn.execute("DELETE FROM record_blob", []).unwrap();
+        conn.execute("DELETE FROM blob", []).unwrap();
+    }));
+
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    assert_eq!(w.takedown_ref(cid).await.as_deref(), Some("scn_1"));
+    assert!(w.blobstore().has_quarantined(cid).await.unwrap());
+    assert_eq!(w.depth().await, (0, 0));
+    let alice = w.alice().await;
+    let again = alice
+        .blob
+        .upload_blob_and_get_metadata("image/jpeg".to_owned(), b"deleted mid scan".to_vec())
+        .await
+        .unwrap();
+    let refused = alice.blob.track_untethered_blob(again).await.unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "Blob has been takendown, cannot re-upload"
+    );
+}
+
+#[tokio::test]
+async fn a_late_rejection_does_not_override_a_moderators_reversal() {
+    let w = world().await;
+    let blob = w.upload(b"false positive").await;
+    let cid = blob.get_cid().unwrap();
+    w.post(&blob).await;
+    for applied in [true, false] {
+        w.alice()
+            .await
+            .blob
+            .update_blob_takedown_status(
+                cid,
+                StatusAttr {
+                    applied,
+                    r#ref: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    w.scanner.answer(rejection());
+
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    assert_eq!(w.scanner.seen().len(), 1);
+    assert_eq!(w.takedown_ref(cid).await, None);
+    assert!(w.served(cid).await);
+    assert!(!w.blobstore().has_quarantined(cid).await.unwrap());
+    assert_eq!(w.depth().await, (0, 0));
+}
+
+#[tokio::test]
+async fn a_busy_scanner_is_asked_again_when_it_said_to() {
+    let w = world().await;
+    w.scanner.answer(Err(ScanClientError::Transient {
+        message: "scanner answered 429".to_owned(),
+        retry_after: Some(Duration::from_secs(120)),
+    }));
+    w.scanner.answer(Err(ScanClientError::Transient {
+        message: "scanner answered 503".to_owned(),
+        retry_after: None,
+    }));
+    w.scanner.answer(rejection());
+    let blob = w.upload(b"scanned on the third attempt").await;
+    let cid = blob.get_cid().unwrap();
+    w.post(&blob).await;
+    let queued = Utc::now();
+
+    assert_eq!(w.worker.pass_at(queued).await.unwrap(), 1);
+    assert_eq!(w.depth().await, (1, 0));
+    assert!(w.served(cid).await, "served until a scan rejects it");
+    // not before the two minutes the scanner asked for
+    assert_eq!(
+        w.worker
+            .pass_at(queued + chrono::Duration::seconds(119))
+            .await
+            .unwrap(),
+        0
+    );
+    let second = queued + chrono::Duration::seconds(120);
+    assert_eq!(w.worker.pass_at(second).await.unwrap(), 1);
+    // the second failure named no delay: one attempt was made, so ten seconds
+    assert_eq!(
+        w.worker
+            .pass_at(second + chrono::Duration::seconds(9))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        w.worker
+            .pass_at(second + chrono::Duration::seconds(10))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(w.scanner.seen().len(), 3);
+    assert_eq!(w.depth().await, (0, 0));
+    assert!(!w.served(cid).await);
+    assert_eq!(w.takedown_ref(cid).await.as_deref(), Some("scn_1"));
+}
+
+#[test]
+fn retries_back_off_to_a_ceiling() {
+    let seconds = |attempts| retry_delay(attempts, None).as_secs();
+    assert_eq!(
+        [0, 1, 2, 3, 7, 8, 40].map(seconds),
+        [5, 10, 20, 40, 640, 900, 900]
+    );
+    assert_eq!(
+        retry_delay(9, Some(Duration::from_secs(3))),
+        Duration::from_secs(3)
+    );
+    assert_eq!(
+        retry_delay(0, Some(Duration::from_secs(86_400))),
+        Duration::from_secs(3600)
+    );
+}
+
+#[tokio::test]
+async fn a_refused_scan_is_kept_as_failed_and_not_attempted_again() {
+    let w = world().await;
+    w.scanner.answer(Err(ScanClientError::Permanent(
+        "scanner answered 401".into(),
+    )));
+    let blob = w.upload(b"never scanned").await;
+    let cid = blob.get_cid().unwrap();
+    w.post(&blob).await;
+
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    assert_eq!(w.depth().await, (0, 1));
+    assert_eq!(
+        w.worker
+            .pass_at(Utc::now() + chrono::Duration::days(30))
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(w.served(cid).await);
+    // uploading it again asks the scanner again
+    w.upload(b"never scanned").await;
+    assert_eq!(w.depth().await, (1, 0));
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    assert_eq!(w.depth().await, (0, 0));
+}
+
+#[tokio::test]
+async fn a_blob_removed_before_its_scan_is_forgotten_without_asking() {
+    let w = world().await;
+    let cid = w.upload(b"gone before the scan").await.get_cid().unwrap();
+    let blobstore = w.blobstore();
+    for key in blobstore
+        .list_objects(blobstore.object_key(ObjectKind::Temp, "", 0))
+        .await
+        .unwrap()
+    {
+        blobstore.delete_object(key).await.unwrap();
+    }
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    assert!(w.scanner.seen().is_empty());
+    assert_eq!(w.depth().await, (0, 0));
+    assert_eq!(w.takedown_ref(cid).await, None);
+
+    // a row that names no blob at all is refused rather than retried
+    let unreadable = ScanJob {
+        did: DID.to_owned(),
+        cid: "not-a-cid".to_owned(),
+        temp_key: None,
+        mime_type: "image/jpeg".to_owned(),
+        size: 1,
+        mod_version: 0,
+        attempts: 0,
+        caller_ip: None,
+    };
+    w.queue.enqueue(unreadable, Utc::now()).await.unwrap();
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    assert_eq!(w.depth().await, (0, 1));
+}
+
+#[tokio::test]
+async fn a_rejection_for_a_deleted_account_is_dropped() {
+    let w = world().await;
+    w.scanner.answer(rejection());
+    w.upload(b"account deleted mid scan").await;
+    let store = w.store.clone();
+    let location = store.get_location(DID).unwrap();
+    *w.scanner.hook.lock().unwrap() = Some(Box::new(move || {
+        std::fs::remove_file(&location.db_location).unwrap();
+    }));
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    assert_eq!(w.scanner.seen().len(), 1);
+    assert_eq!(w.depth().await, (0, 0));
+}
+
+#[tokio::test]
+async fn a_rejection_that_cannot_be_applied_yet_is_retried() {
+    let w = world().await;
+    w.scanner.answer(rejection());
+    w.scanner.answer(rejection());
+    let blob = w.upload(b"store closed to writes").await;
+    let cid = blob.get_cid().unwrap();
+    w.post(&blob).await;
+    let closed = Arc::new(Scanner::new(
+        w.worker.scans.clone(),
+        w.store.clone().with_read_only(true),
+        w.blobstores.clone(),
+        1,
+    ));
+    let now = Utc::now();
+    assert_eq!(closed.pass_at(now).await.unwrap(), 1);
+    assert_eq!(w.depth().await, (1, 0));
+    assert_eq!(w.takedown_ref(cid).await, None);
+
+    assert_eq!(
+        w.worker
+            .pass_at(now + chrono::Duration::seconds(5))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(w.takedown_ref(cid).await.as_deref(), Some("scn_1"));
+    assert_eq!(w.depth().await, (0, 0));
+}
+
+#[tokio::test]
+async fn a_blob_too_large_for_the_scanner_is_not_queued() {
+    let w = world().await;
+    let alice = w.alice().await;
+    let large = alice
+        .blob
+        .upload_blob_and_get_metadata("image/jpeg".to_owned(), vec![7; 1025])
+        .await
+        .unwrap();
+    w.worker.scans.enqueue(DID, &large, 0, IP).await.unwrap();
+    assert_eq!(w.depth().await, (0, 0));
+
+    // an address that is not one, or that is not to be forwarded, is left out
+    let small = alice
+        .blob
+        .upload_blob_and_get_metadata("image/jpeg".to_owned(), vec![7; 1024])
+        .await
+        .unwrap();
+    w.worker.scans.enqueue(DID, &small, 0, "").await.unwrap();
+    assert_eq!(w.queue.due(Utc::now(), 1).await.unwrap()[0].caller_ip, None);
+    let private = BlobScans::new(w.queue.clone(), w.scanner.clone(), false);
+    private.enqueue(DID, &small, 0, IP).await.unwrap();
+    assert_eq!(w.queue.due(Utc::now(), 1).await.unwrap()[0].caller_ip, None);
+    private.withdraw(DID, &small.cid.to_string()).await;
+    assert_eq!(w.depth().await, (0, 0));
+    assert_eq!(cid_of(&[7; 1024]), small.cid);
+}
+
+#[tokio::test]
+async fn no_more_scans_run_at_once_than_the_worker_allows() {
+    let w = world_with(ScriptedScanner::slow(Duration::from_millis(40)), 2).await;
+    for n in 0..7u8 {
+        w.upload(&[n; 16]).await;
+    }
+    assert_eq!(w.worker.pass().await.unwrap(), 7);
+    assert_eq!(w.scanner.seen().len(), 7);
+    assert_eq!(w.scanner.peak.load(Ordering::SeqCst), 2);
+    assert_eq!(w.depth().await, (0, 0));
+}
+
+#[tokio::test]
+async fn a_pass_that_cannot_settle_its_jobs_stops_with_an_error() {
+    let w = world().await;
+    w.upload(b"queue lost mid scan").await;
+    let path = w.dir.path().join("rsky/blob-scans.sqlite");
+    *w.scanner.hook.lock().unwrap() = Some(Box::new(move || {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("DROP TABLE blob_scan_job", []).unwrap();
+    }));
+    assert!(w.worker.pass().await.is_err());
+    assert_eq!(w.scanner.seen().len(), 1);
+    assert!(w.worker.pass().await.is_err());
+    assert_eq!(w.scanner.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn a_started_worker_scans_what_is_queued_and_stops_when_told() {
+    let w = world().await;
+    let World {
+        dir: _dir,
+        store,
+        blobstores,
+        queue,
+        scanner,
+        worker,
+    } = w;
+    let scans = worker.scans.clone();
+    drop(worker);
+    let running = Scanner::new(scans.clone(), store.clone(), blobstores.clone(), 2).spawn();
+
+    let alice = store
+        .transact(DID.to_owned(), blobstores.blobstore(DID.to_owned()))
+        .await
+        .unwrap();
+    let metadata = alice
+        .blob
+        .upload_blob_and_get_metadata("image/jpeg".to_owned(), b"woken by the upload".to_vec())
+        .await
+        .unwrap();
+    scans.enqueue(DID, &metadata, 0, IP).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while scanner.seen().is_empty() || queue.depth().await.unwrap().pending > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the worker never scanned the upload"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(running.stop(STOP_GRACE).await);
+    assert!(running.stop(STOP_GRACE).await);
+
+    // a worker held up by a scan in flight is abandoned after the grace
+    let stuck = ScriptedScanner::slow(Duration::from_secs(30));
+    let slow_scans = BlobScans::new(queue.clone(), stuck.clone(), true);
+    slow_scans.enqueue(DID, &metadata, 0, IP).await.unwrap();
+    let running = Scanner::new(slow_scans, store, blobstores, 1).spawn();
+    while stuck.inflight.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the worker never started the scan"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!running.stop(Duration::from_millis(50)).await);
+    assert_eq!(queue.depth().await.unwrap().pending, 1);
+    drop(running);
+}
+
+#[tokio::test]
+async fn a_worker_sweeps_for_retries_that_came_due() {
+    let w = world().await;
+    w.upload(b"swept").await;
+    let worker = w.worker.clone();
+    let stop = worker.stop.clone();
+    let run = tokio::spawn(worker.run(Duration::from_millis(20)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while w.scanner.seen().is_empty() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // with nothing to wake it, the next read of the queue is the sweep
+    let job = ScanJob {
+        did: DID.to_owned(),
+        cid: cid_of(b"swept").to_string(),
+        temp_key: None,
+        mime_type: "image/jpeg".to_owned(),
+        size: 5,
+        mod_version: 0,
+        attempts: 0,
+        caller_ip: None,
+    };
+    w.queue.enqueue(job, Utc::now()).await.unwrap();
+    while w.depth().await.0 > 0 {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    stop.cancel();
+    run.await.unwrap();
+}

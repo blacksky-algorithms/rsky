@@ -3,6 +3,7 @@ use crate::actor_store::ActorStore;
 use crate::apis::ApiError;
 use crate::auth_verifier::scope::{BlobUpload, Scoped};
 use crate::auth_verifier::AccessOrUserServiceAuth;
+use crate::blob_scan::BlobScans;
 use crate::config::ServerConfig;
 use crate::metrics::record_blob_upload;
 use crate::rate_limits::{Caller, RateLimits};
@@ -46,6 +47,7 @@ async fn inner_upload_blob(
     blobstore_factory: &State<BlobstoreFactory>,
     actor_store: &State<ActorStore>,
     cfg: &State<ServerConfig>,
+    scans: Option<(&BlobScans, &str)>,
 ) -> Result<BlobOutput, ApiError> {
     let requester = auth.did().await?;
 
@@ -72,7 +74,30 @@ async fn inner_upload_blob(
         .blob
         .upload_blob_from_path(content_type.name, spool.path().to_path_buf())
         .await?;
-    let blobref = actor_store.blob.track_untethered_blob(metadata).await?;
+    // queued before the blob is registered, so no registered blob is ever
+    // left without its scan; a blob a moderator has already ruled on is not
+    // scanned again, or a reversed takedown would be applied anew
+    let cid = metadata.cid;
+    let mut queued = None;
+    if let Some((scans, caller_ip)) = scans {
+        let mod_version = actor_store.blob.moderation_version(cid).await?;
+        let taken_down = actor_store
+            .blob
+            .get_blob_takedown_status(cid)
+            .await?
+            .is_some_and(|status| status.applied);
+        if mod_version == 0 && !taken_down {
+            scans
+                .enqueue(&requester, &metadata, mod_version, caller_ip)
+                .await?;
+            queued = Some(scans);
+        }
+    }
+    let tracked = actor_store.blob.track_untethered_blob(metadata).await;
+    if let (Err(_), Some(scans)) = (&tracked, queued) {
+        scans.withdraw(&requester, &cid.to_string()).await;
+    }
+    let blobref = tracked?;
 
     // Make the blob permanent if a record already references it, in the
     // public repo or in any space. A migration imports the repo and copies
@@ -128,6 +153,7 @@ pub async fn upload_blob(
     blobstore_factory: &State<BlobstoreFactory>,
     actor_store: &State<ActorStore>,
     cfg: &State<ServerConfig>,
+    scans: &State<Option<BlobScans>>,
     limits: &State<RateLimits>,
     caller: Caller,
 ) -> Result<Json<BlobOutput>, ApiError> {
@@ -146,6 +172,10 @@ pub async fn upload_blob(
         blobstore_factory,
         actor_store,
         cfg,
+        scans
+            .inner()
+            .as_ref()
+            .map(|scans| (scans, caller.ip.as_str())),
     )
     .await
     {

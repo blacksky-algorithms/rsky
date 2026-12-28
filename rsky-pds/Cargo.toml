@@ -1,6 +1,6 @@
 [package]
 name = "rsky-pds"
-version = "1.16.0"
+version = "1.17.0"
 authors = ["Rudy Fraser <him@rudyfraser.com>"]
 description = "Rust reference implementation of an atproto PDS."
 license = "Apache-2.0"
@@ -23,6 +23,7 @@ aws-sdk-s3 = "1.29.0"
 base64 = "0.22.0"
 base64-url = "2.0.2"
 base64ct = "1.6.0"
+bytes = "1"
 chrono = "0.4.26"
 data-encoding = "2.5.0"
 dotenvy = "0.15"
@@ -89,6 +90,7 @@ tracing-subscriber = { version = "0.3.19", features = ["env-filter", "json"] }
 prometheus = "0.13"
 url = "2.5.2"
 ws = { package = "rocket_ws", version = "0.1.1" }
+zeroize = "1"
 scrypt = { version = "0.12.0", default-features = false }
 subtle = "2.6.1"
 
