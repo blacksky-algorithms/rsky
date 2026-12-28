@@ -268,8 +268,7 @@ impl BlobStore for DiskBlobStore {
     fn delete_all(&self) -> Option<BoxFuture<'_, Result<()>>> {
         Some(Box::pin(async move {
             remove_dir_if_exists(&self.location.join(&self.did)).await?;
-            remove_dir_if_exists(&self.tmp_location.join(&self.did)).await?;
-            remove_dir_if_exists(&self.quarantine_location.join(&self.did)).await
+            remove_dir_if_exists(&self.tmp_location.join(&self.did)).await
         }))
     }
 
@@ -589,7 +588,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_all_removes_every_per_did_dir() {
+    async fn delete_all_removes_stored_and_temp_but_preserves_quarantine() {
         let dir = tempfile::tempdir().unwrap();
         let store = test_store(dir.path());
         let stored = b"stored".to_vec();
@@ -606,7 +605,7 @@ mod tests {
         store.delete_all().unwrap().await.unwrap();
         assert!(!store.has_stored(stored_cid).await.unwrap());
         assert!(!store.has_temp(temp_key).await.unwrap());
-        assert!(!store.quarantine_path(quarantined_cid).exists());
+        assert!(store.quarantine_path(quarantined_cid).exists());
 
         // deleting again is a no-op
         store.delete_all().unwrap().await.unwrap();

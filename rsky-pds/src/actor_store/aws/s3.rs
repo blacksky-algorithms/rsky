@@ -183,16 +183,17 @@ impl S3BlobStore {
     }
 
     pub async fn make_permanent(&self, key: String, cid: Cid) -> Result<()> {
-        let already_has = self.has_stored(cid).await?;
-        if !already_has {
-            self.move_object(MoveObject {
-                from: self.get_tmp_path(&key),
-                to: self.get_stored_path(cid),
-            })
-            .await
-        } else {
-            // already saved, so we no-op & just delete the temp
-            self.delete_key(self.get_tmp_path(&key)).await
+        let from = self.get_tmp_path(&key);
+        let to = self.get_stored_path(cid);
+        match self.move_object(MoveObject { from: from.clone(), to }).await {
+            Ok(()) => Ok(()),
+            Err(move_err) => {
+                if self.has_stored(cid).await.unwrap_or(false) {
+                    self.delete_key(from).await
+                } else {
+                    Err(move_err)
+                }
+            }
         }
     }
 
@@ -708,5 +709,72 @@ mod tests {
         assert!(bare.delete_many(vec![cid]).await.is_err());
         assert!(bare.make_permanent("k".to_owned(), cid).await.is_err());
         assert!(bare.quarantine(cid).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn has_key_and_get_object_distinguish_404_from_errors() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let cfg = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url(server.uri())
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::SharedCredentialsProvider::new(
+                aws_sdk_s3::config::Credentials::new("k", "s", None, None, "test"),
+            ))
+            .build();
+        let store = S3BlobStore::new(
+            "did:example:alice".to_owned(),
+            &cfg,
+            Some("bucket".to_owned()),
+            false,
+        );
+
+        Mock::given(method("HEAD"))
+            .and(path("/bucket/present"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/bucket/missing"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/bucket/broken"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bucket/missing"))
+            .respond_with(
+                ResponseTemplate::new(404).set_body_string(
+                    "<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>",
+                ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bucket/present"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello".to_vec()))
+            .mount(&server)
+            .await;
+
+        assert!(store.object_exists("present".to_owned()).await.unwrap());
+        assert!(!store.object_exists("missing".to_owned()).await.unwrap());
+        assert!(store.object_exists("broken".to_owned()).await.is_err());
+
+        let missing = BlobStore::get_object(&store, "missing".to_owned())
+            .await
+            .unwrap_err();
+        assert!(missing.downcast_ref::<BlobNotFoundError>().is_some());
+        assert_eq!(
+            BlobStore::get_object(&store, "present".to_owned())
+                .await
+                .unwrap(),
+            b"hello"
+        );
     }
 }

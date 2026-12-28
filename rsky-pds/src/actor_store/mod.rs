@@ -774,9 +774,18 @@ impl ActorStore {
             return Ok(None);
         }
         let db = self.open_db(did, OpenMode::Write).await?;
-        let mut blob = BlobReader::new(blobstore.clone(), db, self.coexistence);
+        Ok(Some((self.blob_reader(blobstore.clone(), db, did), locks)))
+    }
+
+    pub(crate) fn blob_reader(
+        &self,
+        blobstore: Arc<dyn BlobStore>,
+        db: ActorDb,
+        did: &str,
+    ) -> BlobReader {
+        let mut blob = BlobReader::new(blobstore, db, self.coexistence);
         blob.scan_hold = self.blob_scans.clone().map(|queue| (queue, did.to_owned()));
-        Ok(Some((blob, locks)))
+        blob
     }
 
     async fn open_db(&self, did: &str, mode: OpenMode) -> Result<ActorDb> {

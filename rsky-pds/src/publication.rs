@@ -148,10 +148,10 @@ pub async fn publish_pending(
         seqs.push(seq);
     }
     let root_current = sync_account_root(&db, account_manager, did).await?;
-    let blob = BlobReader::new(
+    let blob = actor_store.blob_reader(
         crate::actor_store::blobstore::unavailable(),
         db.clone(),
-        actor_store.coexistence,
+        did,
     );
     settle_pending_work(&actor_store.lifecycle, &db, &blob, did, root_current).await?;
     Ok(seqs)
