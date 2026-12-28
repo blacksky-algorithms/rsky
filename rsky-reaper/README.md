@@ -125,6 +125,9 @@ type.
 Naming no space type asks for every one, which is the widest grant the protocol can express and
 should be a deliberate choice.
 The service refuses to start on a grant it would refuse to accept.
+The granted scope is checked again when an account enrols, and a grant carrying `manage` —
+authority over the space itself, up to deleting it — is refused to the user's face rather
+than quietly left unused.
 
 ### What it serves
 

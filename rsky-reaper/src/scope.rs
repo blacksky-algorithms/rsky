@@ -174,6 +174,9 @@ pub enum Refusal {
     NoAction(String),
     /// The grant confers a write the service never performs.
     GrantsWrite { scope: String, action: Action },
+    /// The grant carries `manage`, which is authority over the space itself
+    /// rather than over the records in it.
+    GrantsManage { scope: String, ops: Vec<String> },
     /// The grant does not confer `read_self`, so the service cannot read the
     /// account's own repo.
     NoReadSelf(String),
@@ -221,6 +224,13 @@ impl std::fmt::Display for Refusal {
                 f,
                 "`{scope}` confers `{}`, which this service never performs",
                 action.as_str()
+            ),
+            Refusal::GrantsManage { scope, ops } => write!(
+                f,
+                "`{scope}` carries `manage={}`, which is authority over the space itself and \
+                 not over the records in it: `manage=delete` would let its holder delete the \
+                 space. A purge service deletes records and manages nothing",
+                ops.join("`, `manage=")
             ),
             Refusal::NoReadSelf(scope) => write!(
                 f,
@@ -388,6 +398,18 @@ impl Grant {
     /// resolves to.
     pub fn accept(&self, enrollee: &str) -> std::result::Result<SpaceSource, Refusal> {
         let scope = self.to_string();
+        // First, because it is the most dangerous thing a grant can carry and
+        // because an operator reading one refusal should read this one.
+        // `manage` is a separate parameter from `action` and disjoint from it:
+        // it confers create, update and delete over the *space*, so
+        // `manage=delete` lets its holder delete the space and everything
+        // every member ever wrote into it. The service manages nothing.
+        if !self.manage.is_empty() {
+            return Err(Refusal::GrantsManage {
+                scope,
+                ops: self.manage.clone(),
+            });
+        }
         let Some(actions) = &self.actions else {
             return Err(Refusal::NoAction(scope));
         };
@@ -665,6 +687,36 @@ mod tests {
         assert!(matches!(accept(&scope, ALICE), Err(Refusal::NoAction(_))));
     }
 
+    /// `manage` is a separate parameter from `action`, disjoint from it, and
+    /// carries create, update and delete over the **space itself**. A grant
+    /// with `manage=delete` lets its holder delete the space — orders of
+    /// magnitude beyond purging a record, and the one thing §16.2 says nobody
+    /// should be able to do casually. A purge service needs none of it.
+    #[test]
+    fn a_grant_carrying_manage_is_refused() {
+        for op in ["create", "update", "delete"] {
+            let scope = format!(
+                "atproto space:{STATUS}?authority=*&action=read_self&action=delete\
+                 &collection={PURGE_COLLECTION}&manage={op}"
+            );
+            assert!(
+                matches!(accept(&scope, ALICE), Err(Refusal::GrantsManage { .. })),
+                "manage={op} should be refused"
+            );
+        }
+    }
+
+    /// Refused for carrying `manage`, not for anything else it happens to get
+    /// wrong: the dangerous parameter is the one the operator is told about.
+    #[test]
+    fn manage_is_refused_before_anything_else_about_the_grant() {
+        let scope = format!("atproto space:{STATUS}?manage=delete");
+        assert!(matches!(
+            accept(&scope, ALICE),
+            Err(Refusal::GrantsManage { .. })
+        ));
+    }
+
     #[test]
     fn a_grant_conferring_read_is_refused() {
         let scope = format!(
@@ -883,6 +935,14 @@ mod tests {
         }
         .to_string()
         .contains("create"));
+        let managing = Refusal::GrantsManage {
+            scope: scope.clone(),
+            ops: vec!["create".to_string(), "delete".to_string()],
+        }
+        .to_string();
+        assert!(managing.contains("manage=create"), "{managing}");
+        assert!(managing.contains("manage=delete"), "{managing}");
+        assert!(managing.contains("delete the space"), "{managing}");
         assert!(Refusal::NoReadSelf(scope.clone())
             .to_string()
             .contains("read_self"));
