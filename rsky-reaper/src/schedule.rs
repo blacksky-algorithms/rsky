@@ -289,10 +289,11 @@ impl Schedule {
                     self.remove_instruction(&op.rkey);
                     self.insert(instruction);
                 }
-                // A host omits an op's value when the record has since changed,
-                // so a missing body is not a malformed record and must not be
-                // reported as one. It does mean the incremental view has a hole
-                // in it.
+                // No body. The poll asks for none, so this is the ordinary
+                // answer and not an error -- and a host omits one anyway for a
+                // record that has changed again since. The op has said which
+                // purge record moved, which is all it was asked for; the body
+                // is read back from a filtered listing.
                 Err(unusable) if unusable.reason == MISSING_VALUE => {
                     outcome.needs_reenumeration = true;
                 }

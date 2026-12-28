@@ -31,6 +31,15 @@
 //!
 //! So every listing here follows the cursor and ignores the page size entirely.
 //!
+//! # The poll never reads a record body
+//!
+//! `listRepoOps` inlines record values by default and takes no collection
+//! filter, so the cheap path would otherwise stream this service the plaintext
+//! of everything its enrollee writes in every space the grant reaches. It is
+//! asked for ops without values. An op says that a purge record changed; the
+//! record itself is read back from a listing filtered to the purge collection,
+//! which is the same call the mandatory re-enumeration already makes.
+//!
 //! # No response MACs
 //!
 //! Several of these can authenticate their answers with a MAC, requested by an
@@ -259,6 +268,13 @@ impl<T: Transport> SpaceClient<T> {
                     .param("space", space)
                     .param("repo", repo)
                     .param("limit", PAGE_LIMIT)
+                    // Without this the host inlines the body of every record
+                    // in the op log, and this call has no collection filter --
+                    // so the default hands the service the plaintext of
+                    // everything the enrollee writes anywhere the grant
+                    // reaches. It needs to know *which* purge records changed,
+                    // never what any other record says.
+                    .param("excludeValues", "true")
                     .maybe("since", since)
                     .maybe("cursor", cursor)
             },
@@ -607,6 +623,25 @@ mod tests {
             .await
             .expect("should read");
         assert_eq!(param(&client.transport.taken()[0], "since"), None);
+    }
+
+    /// `listRepoOps` has no collection filter and `excludeValues` defaults to
+    /// `false`, so the default streams the service the plaintext of every
+    /// record the enrollee writes in every space the grant covers — which it
+    /// has no business holding and no use for. The op says *that* a purge
+    /// record changed; the body is read back from a filtered listing.
+    #[tokio::test]
+    async fn polling_never_asks_for_the_bodies_of_records() {
+        let client = client(vec![FakeTransport::ok(json!({ "ops": [] }))]);
+        client
+            .list_repo_ops(PDS, SPACE, ALICE, None)
+            .await
+            .expect("should read");
+        assert_eq!(
+            param(&client.transport.taken()[0], "excludeValues"),
+            Some("true"),
+            "the default is false, so it has to be asked for"
+        );
     }
 
     #[tokio::test]

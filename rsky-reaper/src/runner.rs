@@ -71,6 +71,13 @@ impl PassReport {
     }
 }
 
+/// A space this pass will visit, and what was already known about it before
+/// anything inside it was read.
+struct Found {
+    space: String,
+    rev: Option<String>,
+}
+
 /// One account's repo in one space, on one host: what every step below needs
 /// to say where it is acting.
 #[derive(Debug, Clone, Copy)]
@@ -78,6 +85,10 @@ struct Target<'a> {
     did: &'a str,
     pds: &'a str,
     space: &'a str,
+    /// The repo's revision as `listSpaces` reported it, which is from
+    /// **before** anything in this pass was read. `None` for a grant that
+    /// names one space outright, because that path makes no listing.
+    rev: Option<&'a str>,
 }
 
 /// A purge record that cannot be acted on, which is always a fault in
@@ -128,11 +139,12 @@ impl<T: Transport> Runner<T> {
         now: DateTime<Utc>,
     ) -> Result<PassReport, Failure> {
         let mut report = PassReport::default();
-        for space in self.spaces(pds, did, sources).await? {
+        for found in self.spaces(pds, did, sources).await? {
             let target = Target {
                 did,
                 pds,
-                space: &space,
+                space: &found.space,
+                rev: found.rev.as_deref(),
             };
             report.absorb(self.pass_over_space(store, target, now).await?);
         }
@@ -151,8 +163,9 @@ impl<T: Transport> Runner<T> {
         pds: &str,
         did: &str,
         sources: &[SpaceSource],
-    ) -> Result<Vec<String>, Failure> {
-        let mut spaces: Vec<String> = Vec::new();
+    ) -> Result<Vec<Found>, Failure> {
+        let mut spaces: Vec<Found> = Vec::new();
+        let seen = |spaces: &[Found], space: &str| spaces.iter().any(|f| f.space == space);
         for source in sources {
             match source {
                 SpaceSource::Pinned {
@@ -160,9 +173,10 @@ impl<T: Transport> Runner<T> {
                     space_type,
                     skey,
                 } => {
-                    let reference = space_ref(authority, space_type, skey);
-                    if !spaces.contains(&reference) {
-                        spaces.push(reference);
+                    let space = space_ref(authority, space_type, skey);
+                    if !seen(&spaces, &space) {
+                        // Nothing answered, so there is no revision to keep.
+                        spaces.push(Found { space, rev: None });
                     }
                 }
                 SpaceSource::List {
@@ -175,9 +189,14 @@ impl<T: Transport> Runner<T> {
                         .await?;
                     for space in listed {
                         // A space with no repo for this account holds nothing
-                        // this service could have been asked to delete.
-                        if space.repo_rev.is_some() && !spaces.contains(&space.space) {
-                            spaces.push(space.space);
+                        // this service could have been asked to delete -- and
+                        // the revision that says so is the one a later
+                        // enumeration will poll on from.
+                        if space.repo_rev.is_some() && !seen(&spaces, &space.space) {
+                            spaces.push(Found {
+                                space: space.space,
+                                rev: space.repo_rev,
+                            });
                         }
                     }
                 }
@@ -193,7 +212,9 @@ impl<T: Transport> Runner<T> {
         target: Target<'_>,
         now: DateTime<Utc>,
     ) -> Result<PassReport, Failure> {
-        let Target { did, pds, space } = target;
+        let Target {
+            did, pds, space, ..
+        } = target;
         let mut report = PassReport {
             spaces: 1,
             ..PassReport::default()
@@ -229,11 +250,13 @@ impl<T: Transport> Runner<T> {
                     .set_rev(did, space, rev)
                     .map_err(|error| Failure::transport(error.to_string()))?;
             }
-            // A host leaves an op's value out when the record has changed
-            // since, so the incremental view now has a hole in it that only a
-            // full read closes.
+            // An op with no body. That is the ordinary answer now -- the poll
+            // asks for no values -- and it is also what a host sends for a
+            // record that has changed again since. Either way the op says only
+            // *that* a purge record moved, and the body comes from a listing
+            // filtered to the purge collection.
             if outcome.needs_reenumeration {
-                tracing::info!(did, space, "an op had no value; re-enumerating");
+                tracing::debug!(did, space, "a purge record changed; reading it back");
                 report.unusable += self.reenumerate(store, target, now).await?;
                 report.reenumerated += 1;
             }
@@ -266,7 +289,9 @@ impl<T: Transport> Runner<T> {
         target: Target<'_>,
         now: DateTime<Utc>,
     ) -> Result<usize, Failure> {
-        let Target { did, pds, space } = target;
+        let Target {
+            did, pds, space, ..
+        } = target;
         let records = self
             .client
             .list_records(pds, space, did, PURGE_COLLECTION)
@@ -280,14 +305,17 @@ impl<T: Transport> Runner<T> {
             .lock()
             .expect("lock")
             .insert((did.to_string(), space.to_string()), schedule);
-        // The revision is cleared along with it. A full read supersedes
-        // whatever the incremental path was following, and a stale revision
-        // kept beside a fresh enumeration is how a service convinces itself it
-        // is up to date when it is not. The next pass asks for the log from
-        // its start, which is one oversized call per cycle and is applied
-        // idempotently.
+        // The revision stored beside it is the one `listSpaces` answered with,
+        // from **before** this listing was read. That ordering is the whole
+        // point: a revision read afterwards would silently skip anything
+        // written while the enumeration was in flight, and nothing would ever
+        // say so. One taken beforehand only re-reads ops this enumeration has
+        // already accounted for, which is applied idempotently.
+        //
+        // A grant naming one space outright makes no listing, so it has no
+        // revision to keep and the next poll reads the log from its start.
         store
-            .set_enumerated(did, space, now, None)
+            .set_enumerated(did, space, now, target.rev)
             .map_err(|error| Failure::transport(error.to_string()))?;
         Ok(outcome.unusable.len())
     }
@@ -301,7 +329,9 @@ impl<T: Transport> Runner<T> {
         now: DateTime<Utc>,
         report: &mut PassReport,
     ) -> Result<(), Failure> {
-        let Target { did, pds, space } = target;
+        let Target {
+            did, pds, space, ..
+        } = target;
         if let Some(guard) = &batch.guard {
             // Re-read immediately before the write it authorizes, and on every
             // attempt rather than once: a guard checked before a failed
@@ -543,6 +573,63 @@ mod tests {
             json!(PURGE_COLLECTION),
             "the instruction is gone from the repo, not merely from the schedule"
         );
+    }
+
+    /// The revision the next poll asks from is the `repoRev` `listSpaces`
+    /// already answered with — captured **before** the enumeration ran, so a
+    /// purge record written while the enumeration was in flight is seen by the
+    /// next poll rather than skipped.
+    #[tokio::test]
+    async fn the_revision_to_poll_from_is_captured_before_the_enumeration() {
+        let runner = runner(vec![
+            listed_space(),
+            listed(vec![purge_record(
+                "p1",
+                "self",
+                "2026-12-27T05:00:00.000Z",
+                None,
+            )]),
+        ]);
+        let store = store();
+        runner
+            .pass(&store, ALICE, PDS, &listing_source(), at(1))
+            .await
+            .expect("should pass");
+        let cursor = store.cursor(ALICE, SPACE).expect("a cursor");
+        assert_eq!(
+            cursor.rev.as_deref(),
+            Some("3m2a"),
+            "the revision listSpaces gave, from before the listing was read"
+        );
+        assert!(cursor.enumerated_at.is_some());
+    }
+
+    /// A grant that names one space outright never calls `listSpaces`, so
+    /// there is no revision to capture and the next poll reads the log from
+    /// its start. Oversized, and applied idempotently; the alternative is a
+    /// revision read *after* the enumeration, which is the one thing that
+    /// silently loses writes.
+    #[tokio::test]
+    async fn a_pinned_space_has_no_revision_to_capture() {
+        let runner = runner(vec![listed(vec![purge_record(
+            "p1",
+            "self",
+            "2026-12-27T05:00:00.000Z",
+            None,
+        )])]);
+        let store = store();
+        let pinned = vec![SpaceSource::Pinned {
+            authority: ALICE.to_string(),
+            space_type: TYPE.to_string(),
+            skey: "close-friends".to_string(),
+        }];
+        runner
+            .pass(&store, ALICE, PDS, &pinned, at(1))
+            .await
+            .expect("should pass");
+        let cursor = store.cursor(ALICE, SPACE).expect("a cursor");
+        assert_eq!(cursor.rev, None);
+        assert!(cursor.enumerated_at.is_some());
     }
 
     #[tokio::test]
@@ -804,6 +891,64 @@ mod tests {
         );
         let calls = runner.client.transport().taken();
         assert_eq!(calls[3].nsid, "com.atproto.space.listRepoOps");
+    }
+
+    /// The ordinary shape of a change, now that the poll asks for no values:
+    /// the op says a purge record was written, and the record itself is read
+    /// back from a listing filtered to the purge collection. The service
+    /// learns what changed without ever being handed a record body it did not
+    /// ask for.
+    #[tokio::test]
+    async fn a_purge_record_written_since_the_last_poll_is_read_back() {
+        let runner = runner(vec![
+            listed_space(),
+            listed(vec![]),
+            // The second pass: the op carries no value, as a host answering
+            // `excludeValues=true` sends it.
+            listed_space(),
+            FakeTransport::ok(json!({ "ops": [{
+                "rev": "3m2b",
+                "collection": PURGE_COLLECTION,
+                "rkey": "p1",
+                "cid": "bafynew",
+                "prev": null,
+            }] })),
+            listed(vec![purge_record(
+                "p1",
+                "self",
+                "2026-12-27T05:00:00.000Z",
+                None,
+            )]),
+        ]);
+        let store = store();
+        runner
+            .pass(&store, ALICE, PDS, &listing_source(), at(1))
+            .await
+            .expect("first pass");
+        let report = runner
+            .pass(&store, ALICE, PDS, &listing_source(), at(2))
+            .await
+            .expect("second pass");
+
+        assert_eq!(report.reenumerated, 1, "the op sent it back for the body");
+        assert_eq!(report.unusable, 0, "a valueless op is not a bad record");
+        assert_eq!(
+            report.next_due,
+            Some(at(5) + chrono::Duration::seconds(60)),
+            "the record read back is scheduled"
+        );
+        let calls = runner.client.transport().taken();
+        assert_eq!(calls[3].nsid, "com.atproto.space.listRepoOps");
+        assert_eq!(calls[4].nsid, "com.atproto.space.listRecords");
+        assert_eq!(
+            calls[4]
+                .query
+                .iter()
+                .find(|(name, _)| name == "collection")
+                .map(|(_, value)| value.as_str()),
+            Some(PURGE_COLLECTION),
+            "filtered to the purge collection, never the whole repo"
+        );
     }
 
     /// The expensive path is not an optimisation that can be skipped: a
