@@ -1,5 +1,5 @@
 // based on https://github.com/bluesky-social/atproto/blob/main/packages/aws/src/s3.ts
-use crate::actor_store::blobstore::{BlobStore, DeleteError, ObjectKind};
+use crate::actor_store::blobstore::{BlobNotFoundError, BlobStore, DeleteError, ObjectKind};
 use crate::blob_attempts::{AttemptJournal, AttemptOutcome};
 use anyhow::Result;
 use aws_config::retry::RetryConfig;
@@ -458,7 +458,15 @@ impl BlobStore for S3BlobStore {
                 .key(key)
                 .send()
                 .await
-                .map_err(classify)?;
+                .map_err(|err| match &err {
+                    SdkError::ServiceError(refused)
+                        if refused.err().is_no_such_key()
+                            || refused.raw().status().as_u16() == 404 =>
+                    {
+                        BlobNotFoundError.into()
+                    }
+                    _ => classify(err),
+                })?;
             Ok(object.body.collect().await?.into_bytes().to_vec())
         })
     }

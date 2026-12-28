@@ -1,10 +1,3 @@
-//! Scanning uploaded blobs with an operator's scanner, off unless
-//! configured.
-//!
-//! An upload is queued and answered at once; a worker sends each queued blob
-//! to the scanner and takes down the ones it rejects. Nothing here knows
-//! what the scanner looks for.
-
 pub mod client;
 pub mod queue;
 pub mod worker;
@@ -14,7 +7,7 @@ use crate::metrics;
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use client::{BlobScanClient, HttpBlobScanClient};
-use queue::{ScanJob, ScanQueue};
+use queue::{stamp, ScanJob, ScanQueue};
 use rsky_common::env::{env_bool, env_int, env_str};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -24,12 +17,10 @@ use zeroize::Zeroizing;
 
 const DEFAULT_MAX_SIZE_BYTES: usize = 10 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENCY: usize = 4;
-const DEFAULT_TIMEOUT_MS: usize = 15_000;
+const DEFAULT_TIMEOUT_MS: usize = 30_000;
 
-/// What a blob's readers see while its scan is outstanding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServePolicy {
-    /// The blob is served until a scan rejects it.
     Optimistic,
 }
 
@@ -43,6 +34,7 @@ pub struct BlobScanEnv {
     pub max_concurrency: Option<usize>,
     pub timeout_ms: Option<usize>,
     pub forward_ip: Option<bool>,
+    pub allow_http: Option<bool>,
 }
 
 impl BlobScanEnv {
@@ -56,6 +48,7 @@ impl BlobScanEnv {
             max_concurrency: env_int("RSKY_BLOB_SCAN_MAX_CONCURRENCY"),
             timeout_ms: env_int("RSKY_BLOB_SCAN_TIMEOUT_MS"),
             forward_ip: env_bool("RSKY_BLOB_SCAN_FORWARD_IP"),
+            allow_http: env_bool("RSKY_BLOB_SCAN_ALLOW_HTTP"),
         }
     }
 }
@@ -70,8 +63,8 @@ pub struct BlobScanConfig {
     pub forward_ip: bool,
 }
 
-/// The scanning configuration, or nothing when scanning is off. Scanning
-/// that is turned on but cannot run is an error rather than silently off.
+/// Scanning that is turned on but cannot run is an error rather than
+/// silently off.
 pub fn config_from(env: BlobScanEnv) -> Result<Option<BlobScanConfig>> {
     if !env.enabled.unwrap_or(false) {
         return Ok(None);
@@ -79,6 +72,7 @@ pub fn config_from(env: BlobScanEnv) -> Result<Option<BlobScanConfig>> {
     let url = env
         .url
         .context("RSKY_BLOB_SCAN_ENABLED is set without RSKY_BLOB_SCAN_URL")?;
+    assert_scanner_url(&url, env.allow_http.unwrap_or(false))?;
     let api_key = Zeroizing::new(
         env.api_key
             .context("RSKY_BLOB_SCAN_ENABLED is set without RSKY_BLOB_SCAN_API_KEY")?,
@@ -97,11 +91,27 @@ pub fn config_from(env: BlobScanEnv) -> Result<Option<BlobScanConfig>> {
             .unwrap_or(DEFAULT_MAX_CONCURRENCY)
             .max(1),
         timeout: Duration::from_millis(env.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS) as u64),
-        forward_ip: env.forward_ip.unwrap_or(true),
+        forward_ip: env.forward_ip.unwrap_or(false),
     }))
 }
 
-/// The queue an upload is added to and the scanner its worker asks.
+/// Uploads and the key leave the host in this request, so it goes over TLS
+/// unless the scanner is on this machine or plain HTTP was asked for.
+fn assert_scanner_url(raw: &str, allow_http: bool) -> Result<()> {
+    let url = url::Url::parse(raw).context("RSKY_BLOB_SCAN_URL is not a URL")?;
+    let loopback = match url.host() {
+        Some(url::Host::Domain(domain)) => domain == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if loopback || allow_http => Ok(()),
+        _ => bail!("RSKY_BLOB_SCAN_URL must be https"),
+    }
+}
+
 #[derive(Clone)]
 pub struct BlobScans {
     pub(crate) queue: ScanQueue,
@@ -130,22 +140,21 @@ impl BlobScans {
         Ok(Self::new(queue, Arc::new(client), cfg.forward_ip))
     }
 
-    /// Queues an upload for a scan and wakes the worker. A blob the scanner
-    /// does not take is counted and left unscanned; an empty one has
-    /// nothing to scan.
+    /// Answers the queued job, or nothing for a blob that is not scanned:
+    /// an empty one, or one larger than the scanner takes.
     pub async fn enqueue(
         &self,
         did: &str,
         upload: &BlobMetadata,
         mod_version: i64,
         caller_ip: &str,
-    ) -> Result<()> {
+    ) -> Result<Option<ScanJob>> {
         if upload.size <= 0 {
-            return Ok(());
+            return Ok(None);
         }
         if !self.client.accepts(upload.size as u64) {
             metrics::record_blob_scan_outcome("oversize");
-            return Ok(());
+            return Ok(None);
         }
         let job = ScanJob {
             did: did.to_owned(),
@@ -160,17 +169,17 @@ impl BlobScans {
                 .ok()
                 .filter(|_| self.forward_ip)
                 .map(|ip| ip.to_string()),
+            uploaded_at: stamp(Utc::now()),
         };
-        self.queue.enqueue(job, Utc::now()).await?;
+        self.queue.enqueue(job.clone()).await?;
         metrics::METRICS.blob_scan_enqueued.inc();
         self.wake.notify_one();
-        Ok(())
+        Ok(Some(job))
     }
 
-    /// Withdraws a queued upload that was not accepted after all.
-    pub async fn withdraw(&self, did: &str, cid: &str) {
-        if let Err(error) = self.queue.complete(did, cid).await {
-            tracing::error!(%error, did, cid, "could not withdraw a queued blob scan");
+    pub async fn withdraw(&self, job: &ScanJob) {
+        if let Err(error) = self.queue.complete(job).await {
+            tracing::error!(%error, did = %job.did, cid = %job.cid, "could not withdraw a queued blob scan");
         }
     }
 }
@@ -206,15 +215,15 @@ mod tests {
         assert_eq!(cfg.max_size_bytes, 10 * 1024 * 1024);
         assert_eq!(cfg.serve_policy, ServePolicy::Optimistic);
         assert_eq!(cfg.max_concurrency, 4);
-        assert_eq!(cfg.timeout, Duration::from_secs(15));
-        assert!(cfg.forward_ip);
+        assert_eq!(cfg.timeout, Duration::from_secs(30));
+        assert!(!cfg.forward_ip);
 
         let cfg = config_from(BlobScanEnv {
             max_size_bytes: Some(1024),
             serve_policy: Some("optimistic".to_owned()),
             max_concurrency: Some(0),
             timeout_ms: Some(250),
-            forward_ip: Some(false),
+            forward_ip: Some(true),
             ..enabled()
         })
         .unwrap()
@@ -222,7 +231,37 @@ mod tests {
         assert_eq!(cfg.max_size_bytes, 1024);
         assert_eq!(cfg.max_concurrency, 1);
         assert_eq!(cfg.timeout, Duration::from_millis(250));
-        assert!(!cfg.forward_ip);
+        assert!(cfg.forward_ip);
+    }
+
+    #[test]
+    fn the_scanner_is_reached_over_tls_unless_it_is_local_or_plain_http_is_asked_for() {
+        let with_url = |url: &str, allow_http| {
+            config_from(BlobScanEnv {
+                url: Some(url.to_owned()),
+                allow_http,
+                ..enabled()
+            })
+            .map(|cfg| cfg.is_some())
+        };
+        for local in [
+            "http://127.0.0.1:8080/v1/scans",
+            "http://localhost/v1/scans",
+            "http://[::1]:8080/v1/scans",
+        ] {
+            assert!(with_url(local, None).unwrap(), "{local}");
+        }
+        for refused in [
+            "http://scanner.test/v1/scans",
+            "http://10.0.0.8/v1/scans",
+            "ftp://scanner.test/v1/scans",
+            "scanner.test/v1/scans",
+        ] {
+            let error = with_url(refused, None).unwrap_err().to_string();
+            assert!(error.contains("RSKY_BLOB_SCAN_URL"), "{refused}: {error}");
+        }
+        assert!(with_url("http://scanner.test/v1/scans", Some(true)).unwrap());
+        assert!(with_url("ftp://scanner.test/v1/scans", Some(true)).is_err());
     }
 
     #[test]

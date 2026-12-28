@@ -1,4 +1,4 @@
-use crate::actor_store::blobstore::BlobStore;
+use crate::actor_store::blobstore::{BlobStore, ObjectKind};
 use crate::actor_store::db::{ActorDb, Blob as BlobRow};
 use crate::actor_store::repo::sql_repo::placeholders;
 use crate::image;
@@ -34,6 +34,8 @@ pub struct BlobReader {
     /// nothing is deleted from object storage; dereferenced objects are
     /// journaled for a collector that runs once that is no longer true.
     pub coexistence: bool,
+    /// Blobs of this actor still queued for a scan are not deleted.
+    pub scan_hold: Option<(crate::blob_scan::queue::ScanQueue, String)>,
 }
 
 /// The state of one journaled unit of object-storage work. Every variant
@@ -467,6 +469,7 @@ impl BlobReader {
             blobstore,
             db,
             coexistence,
+            scan_hold: None,
         }
     }
 
@@ -593,6 +596,8 @@ impl BlobReader {
         })
         .await??;
         let (sha256, size, head) = hashed;
+        let cid = sha256_to_cid(sha256);
+        self.refuse_taken_down(cid).await?;
         let (temp_key, img_info, sniffed_mime) = try_join!(
             self.blobstore.put_temp_from_path(path.clone()),
             image::maybe_get_info_from_path(path),
@@ -601,11 +606,79 @@ impl BlobReader {
         Ok(BlobMetadata {
             temp_key,
             size,
-            cid: sha256_to_cid(sha256),
+            cid,
             mime_type: sniffed_mime.unwrap_or(user_suggested_mime),
             width: img_info.as_ref().map(|info| info.width as i32),
             height: img_info.map(|info| info.height as i32),
         })
+    }
+
+    async fn refuse_taken_down(&self, cid: Cid) -> Result<()> {
+        let taken_down = self
+            .get_blob_takedown_status(cid)
+            .await?
+            .is_some_and(|status| status.applied);
+        if taken_down {
+            bail!("Blob has been takendown, cannot re-upload")
+        }
+        Ok(())
+    }
+
+    /// Gets rid of a temporary object no registration names: deleted, or
+    /// left for the collector while another implementation shares the store.
+    pub async fn discard_temp(&self, temp_key: &str, cid: Cid) -> Result<()> {
+        let (key, cid_str, stamp) = (temp_key.to_owned(), cid.to_string(), now());
+        let coexistence = self.coexistence;
+        let named: bool = self
+            .db
+            .run(move |conn| {
+                let named = conn
+                    .query_row(
+                        "SELECT 1 FROM blob WHERE \"tempKey\" = ?1 LIMIT 1",
+                        [&key],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if !named && coexistence {
+                    insert_blob_work_in(
+                        conn,
+                        BlobWorkKind::Temp,
+                        &key,
+                        Some(&cid_str),
+                        BlobWorkState::GcDeferred,
+                        None,
+                        &stamp,
+                    )?;
+                }
+                Ok(named)
+            })
+            .await?;
+        if named || coexistence {
+            return Ok(());
+        }
+        let object = self.blobstore.object_key(ObjectKind::Temp, temp_key, 0);
+        self.blobstore
+            .delete_object(object)
+            .await
+            .map_err(anyhow::Error::new)
+    }
+
+    /// The temporary key the blob is registered under, if it is still
+    /// temporary.
+    pub async fn temp_key_of(&self, cid: Cid) -> Result<Option<String>> {
+        self.db
+            .run(move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT \"tempKey\" FROM blob WHERE cid = ?1",
+                        [cid.to_string()],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten())
+            })
+            .await
     }
 
     pub async fn track_untethered_blob(&self, metadata: BlobMetadata) -> Result<BlobRef> {
@@ -619,7 +692,8 @@ impl BlobReader {
         } = metadata;
         let mime_type_clone = mime_type.clone();
         let temp_key_for_row = temp_key.clone();
-        self.db
+        let superseded: Option<String> = self
+            .db
             .run(move |conn| {
                 let found: Option<BlobRow> = conn
                     .query_row(
@@ -628,10 +702,8 @@ impl BlobReader {
                         blob_from_row,
                     )
                     .optional()?;
-                if let Some(found) = found {
-                    if found.takedown_ref.is_some() {
-                        bail!("Blob has been takendown, cannot re-upload")
-                    }
+                if found.as_ref().is_some_and(|found| found.takedown_ref.is_some()) {
+                    bail!("Blob has been takendown, cannot re-upload")
                 }
                 conn.execute(
                     "INSERT INTO blob (cid, \"mimeType\", size, \"tempKey\", width, height, \"createdAt\") \
@@ -648,41 +720,18 @@ impl BlobReader {
                         now()
                     ],
                 )?;
-                Ok(())
+                Ok(found
+                    .and_then(|found| found.temp_key)
+                    .filter(|earlier| *earlier != temp_key_for_row))
             })
             .await?;
-        // A re-upload of a blob that is already permanent adopts nothing:
-        // the fresh temporary object is never referenced, and under
-        // coexistence it is left for the collector rather than deleted.
-        if self.coexistence {
-            let cid_str = cid.to_string();
-            let temp_key = temp_key.clone();
-            let stamp = now();
-            self.db
-                .run(move |conn| {
-                    let adopted: bool = conn
-                        .query_row(
-                            "SELECT COALESCE(\"tempKey\" = ?1, 0) FROM blob WHERE cid = ?2",
-                            rusqlite::params![temp_key, cid_str],
-                            |row| row.get(0),
-                        )
-                        .optional()?
-                        .unwrap_or(false);
-                    if !adopted {
-                        insert_blob_work_in(
-                            conn,
-                            BlobWorkKind::Temp,
-                            &temp_key,
-                            Some(&cid_str),
-                            BlobWorkState::GcDeferred,
-                            None,
-                            &stamp,
-                        )?;
-                    }
-                    Ok(())
-                })
-                .await?;
+        // The temporary object an earlier upload of the same content left
+        // is no longer named, and a re-upload of a blob that is already
+        // permanent adopts nothing: neither object is kept.
+        if let Some(earlier) = superseded {
+            self.discard_temp(&earlier, cid).await?;
         }
+        self.discard_temp(&temp_key, cid).await?;
         // A blob uploaded after the record referencing it was imported is
         // already associated; promote it now or it stays temp forever.
         let cid_str = cid.to_string();
@@ -859,6 +908,12 @@ impl BlobReader {
     /// Deletes one released object, unless a record or an upload has named
     /// its content again since.
     async fn run_delete(&self, work: &BlobWork) -> Result<()> {
+        if let Some((queue, did)) = &self.scan_hold {
+            // deleted before its scan, the content would never be reported
+            if queue.is_pending(did, &work.key).await? {
+                return Ok(());
+            }
+        }
         let state = if self.is_referenced(&work.key).await? {
             BlobWorkState::Superseded
         } else {

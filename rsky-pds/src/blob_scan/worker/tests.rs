@@ -3,7 +3,7 @@ use crate::actor_store::blob::apply_write_blobs_in;
 use crate::actor_store::ActorStoreTransactor;
 use crate::background::BackgroundQueue;
 use crate::blob_scan::client::{BlobScanClient, ScanResult};
-use crate::blob_scan::queue::{QueueDepth, ScanQueue};
+use crate::blob_scan::queue::{stamp, QueueDepth, ScanQueue};
 use crate::config::{ActorStoreConfig, BlobstoreConfig};
 use crate::lifecycle::LifecycleStore;
 use async_trait::async_trait;
@@ -120,6 +120,17 @@ struct World {
     queue: ScanQueue,
     scanner: Arc<ScriptedScanner>,
     worker: Arc<Scanner>,
+}
+
+fn at(now: DateTime<Utc>) -> impl Fn() -> DateTime<Utc> + Clone + Send + 'static {
+    move || now
+}
+
+fn busy() -> Result<ScanVerdict, ScanClientError> {
+    Err(ScanClientError::Transient {
+        message: "scanner answered 503".to_owned(),
+        retry_after: None,
+    })
 }
 
 fn rejection() -> Result<ScanVerdict, ScanClientError> {
@@ -476,30 +487,30 @@ async fn a_busy_scanner_is_asked_again_when_it_said_to() {
     w.post(&blob).await;
     let queued = Utc::now();
 
-    assert_eq!(w.worker.pass_at(queued).await.unwrap(), 1);
+    assert_eq!(w.worker.pass_at(at(queued)).await.unwrap(), 1);
     assert_eq!(w.depth().await, (1, 0));
     assert!(w.served(cid).await, "served until a scan rejects it");
     // not before the two minutes the scanner asked for
     assert_eq!(
         w.worker
-            .pass_at(queued + chrono::Duration::seconds(119))
+            .pass_at(at(queued + chrono::Duration::seconds(119)))
             .await
             .unwrap(),
         0
     );
     let second = queued + chrono::Duration::seconds(120);
-    assert_eq!(w.worker.pass_at(second).await.unwrap(), 1);
+    assert_eq!(w.worker.pass_at(at(second)).await.unwrap(), 1);
     // the second failure named no delay: one attempt was made, so ten seconds
     assert_eq!(
         w.worker
-            .pass_at(second + chrono::Duration::seconds(9))
+            .pass_at(at(second + chrono::Duration::seconds(9)))
             .await
             .unwrap(),
         0
     );
     assert_eq!(
         w.worker
-            .pass_at(second + chrono::Duration::seconds(10))
+            .pass_at(at(second + chrono::Duration::seconds(10)))
             .await
             .unwrap(),
         1
@@ -517,16 +528,20 @@ fn retries_back_off_to_a_ceiling() {
         [0, 1, 2, 3, 7, 8, 40].map(seconds),
         [5, 10, 20, 40, 640, 900, 900]
     );
+    // the scanner can lengthen the wait, never shorten it
     assert_eq!(
         retry_delay(9, Some(Duration::from_secs(3))),
-        Duration::from_secs(3)
+        Duration::from_secs(900)
+    );
+    assert_eq!(
+        retry_delay(0, Some(Duration::from_secs(120))),
+        Duration::from_secs(120)
     );
     assert_eq!(
         retry_delay(0, Some(Duration::from_secs(86_400))),
         Duration::from_secs(3600)
     );
-    // a scanner that asks for no wait is not asked again at once
-    assert_eq!(retry_delay(0, Some(Duration::ZERO)), Duration::from_secs(1));
+    assert_eq!(retry_delay(0, Some(Duration::ZERO)), Duration::from_secs(5));
 }
 
 #[tokio::test]
@@ -543,7 +558,7 @@ async fn a_refused_scan_is_kept_as_failed_and_not_attempted_again() {
     assert_eq!(w.depth().await, (0, 1));
     assert_eq!(
         w.worker
-            .pass_at(Utc::now() + chrono::Duration::days(30))
+            .pass_at(at(Utc::now() + chrono::Duration::days(30)))
             .await
             .unwrap(),
         0
@@ -583,8 +598,9 @@ async fn a_blob_removed_before_its_scan_is_forgotten_without_asking() {
         mod_version: 0,
         attempts: 0,
         caller_ip: None,
+        uploaded_at: stamp(Utc::now()),
     };
-    w.queue.enqueue(unreadable, Utc::now()).await.unwrap();
+    w.queue.enqueue(unreadable).await.unwrap();
     assert_eq!(w.worker.pass().await.unwrap(), 1);
     assert_eq!(w.depth().await, (0, 1));
 }
@@ -619,13 +635,13 @@ async fn a_rejection_that_cannot_be_applied_yet_is_retried() {
         1,
     ));
     let now = Utc::now();
-    assert_eq!(closed.pass_at(now).await.unwrap(), 1);
+    assert_eq!(closed.pass_at(at(now)).await.unwrap(), 1);
     assert_eq!(w.depth().await, (1, 0));
     assert_eq!(w.takedown_ref(cid).await, None);
 
     assert_eq!(
         w.worker
-            .pass_at(now + chrono::Duration::seconds(5))
+            .pass_at(at(now + chrono::Duration::seconds(5)))
             .await
             .unwrap(),
         1
@@ -655,9 +671,14 @@ async fn a_blob_too_large_for_the_scanner_is_not_queued() {
     w.worker.scans.enqueue(DID, &small, 0, "").await.unwrap();
     assert_eq!(w.queue.due(Utc::now(), 1).await.unwrap()[0].caller_ip, None);
     let private = BlobScans::new(w.queue.clone(), w.scanner.clone(), false);
-    private.enqueue(DID, &small, 0, IP).await.unwrap();
+    let job = private.enqueue(DID, &small, 0, IP).await.unwrap().unwrap();
     assert_eq!(w.queue.due(Utc::now(), 1).await.unwrap()[0].caller_ip, None);
-    private.withdraw(DID, &small.cid.to_string()).await;
+    // withdrawing an upload that a later one replaced leaves the later one
+    let mut earlier = job.clone();
+    earlier.temp_key = Some("replaced".to_owned());
+    private.withdraw(&earlier).await;
+    assert_eq!(w.depth().await, (1, 0));
+    private.withdraw(&job).await;
     assert_eq!(w.depth().await, (0, 0));
     assert_eq!(cid_of(&[7; 1024]), small.cid);
 }
@@ -764,12 +785,132 @@ async fn a_worker_sweeps_for_retries_that_came_due() {
         mod_version: 0,
         attempts: 0,
         caller_ip: None,
+        uploaded_at: stamp(Utc::now()),
     };
-    w.queue.enqueue(job, Utc::now()).await.unwrap();
+    w.queue.enqueue(job).await.unwrap();
     while w.depth().await.0 > 0 {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     stop.cancel();
     run.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_blob_the_scanner_never_answers_for_is_given_up_on() {
+    let w = world().await;
+    for _ in 0..3 {
+        w.scanner.answer(busy());
+    }
+    let cid = w.upload(b"poison").await.get_cid().unwrap();
+    let uploaded = Utc::now();
+    assert_eq!(w.worker.pass_at(at(uploaded)).await.unwrap(), 1);
+    assert_eq!(w.depth().await, (1, 0));
+    // still retried a day later, given up on after three
+    let day = chrono::Duration::days(1);
+    assert_eq!(w.worker.pass_at(at(uploaded + day)).await.unwrap(), 1);
+    assert_eq!(w.depth().await, (1, 0));
+    assert_eq!(w.worker.pass_at(at(uploaded + day * 4)).await.unwrap(), 1);
+    assert_eq!(w.depth().await, (0, 1));
+    assert_eq!(w.scanner.seen().len(), 3);
+    assert_eq!(w.takedown_ref(cid).await, None);
+
+    let mut worn = ScanJob {
+        did: DID.to_owned(),
+        cid: cid.to_string(),
+        temp_key: None,
+        mime_type: "image/jpeg".to_owned(),
+        size: 6,
+        mod_version: 0,
+        attempts: 299,
+        caller_ip: None,
+        uploaded_at: "not a time".to_owned(),
+    };
+    assert!(given_up(&worn, Utc::now()));
+    worn.attempts = 298;
+    assert!(!given_up(&worn, Utc::now()));
+}
+
+#[tokio::test]
+async fn a_deleted_post_does_not_take_its_blob_out_of_the_scan() {
+    let w = world().await;
+    w.scanner.answer(rejection());
+    let blob = w.upload(b"posted then deleted at once").await;
+    let cid = blob.get_cid().unwrap();
+    w.post(&blob).await;
+    w.delete_post().await;
+    let held = w.store.clone().with_blob_scans(Some(w.queue.clone()));
+    held.queue_blob_work(DID, w.blobstore());
+    held.background_queue.process_all().await;
+    assert!(
+        w.blobstore().has_stored(cid).await.unwrap(),
+        "kept for the scan"
+    );
+
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    assert_eq!(w.scanner.seen()[0].body, b"posted then deleted at once");
+    assert_eq!(w.takedown_ref(cid).await.as_deref(), Some("scn_1"));
+    assert!(w.blobstore().has_quarantined(cid).await.unwrap());
+
+    // a clean blob's deletion goes ahead once its scan is settled
+    let clean = w.upload(b"clean then deleted").await;
+    let clean_cid = clean.get_cid().unwrap();
+    w.post(&clean).await;
+    w.delete_post().await;
+    held.queue_blob_work(DID, w.blobstore());
+    held.background_queue.process_all().await;
+    assert!(w.blobstore().has_stored(clean_cid).await.unwrap());
+    let holding = Arc::new(Scanner::new(
+        w.worker.scans.clone(),
+        held.clone(),
+        w.blobstores.clone(),
+        1,
+    ));
+    assert_eq!(holding.pass().await.unwrap(), 1);
+    held.background_queue.process_all().await;
+    assert!(!w.blobstore().has_stored(clean_cid).await.unwrap());
+}
+
+#[tokio::test]
+async fn uploading_the_same_content_again_keeps_one_copy_and_one_scan() {
+    let w = world().await;
+    let temp_objects = || async {
+        let blobstore = w.blobstore();
+        blobstore
+            .list_objects(blobstore.object_key(ObjectKind::Temp, "", 0))
+            .await
+            .unwrap()
+            .len()
+    };
+    let cid = w.upload(b"uploaded twice").await.get_cid().unwrap();
+    w.upload(b"uploaded twice").await;
+    assert_eq!(temp_objects().await, 1);
+    assert_eq!(w.depth().await, (1, 0));
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    assert_eq!(w.scanner.seen()[0].body, b"uploaded twice");
+
+    // a copy of a blob that is already permanent is not kept either, and
+    // its scan reads the permanent object
+    let blob = w.upload(b"uploaded twice").await;
+    w.post(&blob).await;
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    w.upload(b"uploaded twice").await;
+    assert_eq!(temp_objects().await, 0);
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    assert_eq!(w.scanner.seen().len(), 3);
+    assert!(w.served(cid).await);
+
+    // a job that names a copy since replaced reads the one registered now
+    let again = w
+        .upload(b"replaced before the scan")
+        .await
+        .get_cid()
+        .unwrap();
+    let mut stale = w.queue.due(Utc::now(), 1).await.unwrap().remove(0);
+    w.queue.complete(&stale).await.unwrap();
+    stale.temp_key = Some("replaced".to_owned());
+    w.queue.enqueue(stale).await.unwrap();
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    assert_eq!(w.scanner.seen()[3].body, b"replaced before the scan");
+    assert_eq!(w.takedown_ref(again).await, None);
 }
