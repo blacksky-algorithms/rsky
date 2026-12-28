@@ -147,6 +147,7 @@ async fn uploads_are_scanned_behind_the_request_and_rejected_blobs_are_taken_dow
     std::env::set_var("RSKY_BLOB_SCAN_ENABLED", "true");
     std::env::set_var("RSKY_BLOB_SCAN_URL", format!("{}/v1/scans", scanner.uri()));
     std::env::set_var("RSKY_BLOB_SCAN_API_KEY", KEY);
+    std::env::set_var("RSKY_BLOB_SCAN_FORWARD_IP", "true");
 
     let dir = tempfile::tempdir().unwrap();
     let client = get_client_in(dir.path()).await;
@@ -170,6 +171,8 @@ async fn uploads_are_scanned_behind_the_request_and_rejected_blobs_are_taken_dow
         clean["blob"]["ref"]["$link"].as_str().unwrap()
     );
     assert_eq!(scans[0].headers["content-type"], "image/png");
+    let uploaded_at = scans[0].headers["x-blob-uploaded-at"].to_str().unwrap();
+    assert!(chrono::DateTime::parse_from_rfc3339(uploaded_at).is_ok());
 
     // a match that no record names yet is taken down where it was uploaded
     let (status, untethered) = upload(&client, &token, png(b"MATCH")).await;

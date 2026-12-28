@@ -1,6 +1,3 @@
-//! The scanner a queued blob is sent to: one HTTP request per blob, answered
-//! with a verdict.
-
 use async_trait::async_trait;
 use bytes::Bytes;
 use lexicon_cid::Cid;
@@ -15,6 +12,7 @@ pub struct BlobScanRequest {
     pub cid: Cid,
     pub mime_type: String,
     pub caller_ip: Option<String>,
+    pub uploaded_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,13 +34,11 @@ pub struct ScanResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ScanClientError {
-    /// The scan may succeed later.
     #[error("scan not completed: {message}")]
     Transient {
         message: String,
         retry_after: Option<Duration>,
     },
-    /// The scanner will never accept this request.
     #[error("scan refused: {0}")]
     Permanent(String),
 }
@@ -58,7 +54,6 @@ impl ScanClientError {
 
 #[async_trait]
 pub trait BlobScanClient: Send + Sync {
-    /// Whether a blob of `size` bytes is one the scanner takes.
     fn accepts(&self, size: u64) -> bool;
     async fn scan(&self, req: &BlobScanRequest, body: Bytes)
         -> Result<ScanResult, ScanClientError>;
@@ -160,7 +155,8 @@ impl BlobScanClient for HttpBlobScanClient {
             .header(CONTENT_TYPE, &req.mime_type)
             .header("Idempotency-Key", format!("{}:{}", req.did, req.cid))
             .header("X-Blob-Cid", req.cid.to_string())
-            .header("X-Blob-Did", &req.did);
+            .header("X-Blob-Did", &req.did)
+            .header("X-Blob-Uploaded-At", &req.uploaded_at);
         if let Some(caller_ip) = &req.caller_ip {
             request = request.header("X-Caller-Ip", caller_ip);
         }
@@ -218,6 +214,7 @@ mod tests {
             cid: sha256_to_cid(Sha256::digest(bytes).to_vec()),
             mime_type: "image/jpeg".to_owned(),
             caller_ip: caller_ip.map(str::to_owned),
+            uploaded_at: "2026-12-28T19:36:27.287Z".to_owned(),
         }
     }
 
@@ -248,6 +245,7 @@ mod tests {
             .and(header("x-blob-cid", req.cid.to_string().as_str()))
             .and(header("x-blob-did", "did:plc:alice"))
             .and(header("x-caller-ip", "203.0.113.7"))
+            .and(header("x-blob-uploaded-at", "2026-12-28T19:36:27.287Z"))
             .and(body_bytes(b"jpeg bytes".to_vec()))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "scanId": "scn_1", "verdict": "allow"

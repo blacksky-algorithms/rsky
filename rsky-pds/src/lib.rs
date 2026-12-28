@@ -739,12 +739,27 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
     let lock_dir =
         locks::LockDir::new(&cfg.service_db.lock_dir).expect("Failed to create the lock directory");
     let account_manager = account_manager.with_admission(admission.clone());
+    let blob_scan_cfg = blob_scan::config_from(blob_scan::BlobScanEnv::from_env())
+        .expect("the blob scan environment must be usable");
+    let blob_scans = match &blob_scan_cfg {
+        Some(scan_cfg) if !read_only => {
+            let queue = blob_scan::queue::ScanQueue::open(&cfg.service_db.blob_scans_db_location)
+                .await
+                .expect("Failed to open the blob scan queue");
+            Some(
+                blob_scan::BlobScans::from_config(queue, scan_cfg)
+                    .expect("Failed to build the blob scan client"),
+            )
+        }
+        _ => None,
+    };
     let actor_store = ActorStore::new(&cfg.actor_store, background_queue, lifecycle.clone())
         .with_coexistence(cfg.service.coexistence)
         .with_admission(admission.clone())
         .with_account_manager(account_manager.clone())
         .with_lock_dir(lock_dir)
-        .with_read_only(read_only);
+        .with_read_only(read_only)
+        .with_blob_scans(blob_scans.as_ref().map(|scans| scans.queue.clone()));
     let write_notices = write_notices::WriteNotices::new(
         account_manager.clone(),
         actor_store.clone(),
@@ -797,24 +812,17 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
             tracing::warn!(count = republished.len(), "resumed publication");
         }
     }
-    let blob_scan_cfg = blob_scan::config_from(blob_scan::BlobScanEnv::from_env())
-        .expect("the blob scan environment must be usable");
-    let (blob_scans, blob_scanner) = match blob_scan_cfg {
-        Some(scan_cfg) if !read_only => {
-            let queue = blob_scan::queue::ScanQueue::open(&cfg.service_db.blob_scans_db_location)
-                .await
-                .expect("Failed to open the blob scan queue");
-            let scans = blob_scan::BlobScans::from_config(queue, &scan_cfg)
-                .expect("Failed to build the blob scan client");
-            let scanner = blob_scan::worker::Scanner::new(
+    let blob_scanner = match (&blob_scans, &blob_scan_cfg) {
+        (Some(scans), Some(scan_cfg)) => Some(
+            blob_scan::worker::Scanner::new(
                 scans.clone(),
                 actor_store.clone(),
                 blobstore_factory.clone(),
                 scan_cfg.max_concurrency,
-            );
-            (Some(scans), Some(scanner.spawn()))
-        }
-        _ => (None, None),
+            )
+            .spawn(),
+        ),
+        _ => None,
     };
     let enabled = cfg.spaces_migration.state == spaces_migration::MigrationState::Enabled;
     let publisher = if enabled && !read_only {

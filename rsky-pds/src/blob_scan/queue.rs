@@ -1,11 +1,3 @@
-//! The queue of uploaded blobs waiting to be scanned.
-//!
-//! It lives in a database of its own, outside every actor store, so turning
-//! scanning on changes no actor's schema. A row is deleted as soon as its
-//! scan is settled, which keeps the file the size of the work in flight and
-//! forgets the uploader's address with it. A row the scanner refused for
-//! good stays as `failed` for an operator to see.
-
 use crate::db::migrator::{migrate_to_latest, Migration, MigrationSet};
 use crate::db::sqlite::Db;
 use anyhow::Result;
@@ -44,22 +36,19 @@ const MIGRATION_SET: MigrationSet = MigrationSet {
 const PENDING: &str = "pending";
 const FAILED: &str = "failed";
 
-/// One uploaded blob to scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanJob {
     pub did: String,
     pub cid: String,
-    /// Where the upload was first stored; it may have been promoted since.
     pub temp_key: Option<String>,
     pub mime_type: String,
     pub size: i64,
-    /// The blob's moderation version when it was queued.
     pub mod_version: i64,
     pub attempts: u32,
     pub caller_ip: Option<String>,
+    pub uploaded_at: String,
 }
 
-/// How many jobs wait for a scan and how many were refused for good.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueueDepth {
     pub pending: i64,
@@ -71,7 +60,7 @@ pub struct ScanQueue {
     db: Db,
 }
 
-fn stamp(at: DateTime<Utc>) -> String {
+pub fn stamp(at: DateTime<Utc>) -> String {
     at.format(RFC3339_VARIANT).to_string()
 }
 
@@ -89,10 +78,9 @@ impl ScanQueue {
         Ok(ScanQueue { db })
     }
 
-    /// Queues a job due at once. The same blob uploaded again takes the
-    /// earlier row's place, whatever state it was left in.
-    pub async fn enqueue(&self, job: ScanJob, now: DateTime<Utc>) -> Result<()> {
-        let now = stamp(now);
+    /// The same blob uploaded again takes the earlier row's place, whatever
+    /// state it was left in.
+    pub async fn enqueue(&self, job: ScanJob) -> Result<()> {
         self.db
             .run(move |conn| {
                 conn.execute(
@@ -106,7 +94,7 @@ impl ScanQueue {
                      state = excluded.state, attempts = 0, \
                      next_attempt_at = excluded.next_attempt_at, \
                      caller_ip = excluded.caller_ip, last_error = NULL, \
-                     updated_at = excluded.updated_at",
+                     created_at = excluded.created_at, updated_at = excluded.updated_at",
                     params![
                         job.did,
                         job.cid,
@@ -115,7 +103,7 @@ impl ScanQueue {
                         job.size,
                         job.mod_version,
                         PENDING,
-                        now,
+                        job.uploaded_at,
                         job.caller_ip
                     ],
                 )?;
@@ -124,13 +112,13 @@ impl ScanQueue {
             .await
     }
 
-    /// The pending jobs whose next attempt is due, earliest first.
     pub async fn due(&self, now: DateTime<Utc>, limit: usize) -> Result<Vec<ScanJob>> {
         let now = stamp(now);
         self.db
             .run(move |conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT did, cid, temp_key, mime_type, size, mod_version, attempts, caller_ip \
+                    "SELECT did, cid, temp_key, mime_type, size, mod_version, attempts, \
+                     caller_ip, created_at \
                      FROM blob_scan_job WHERE state = ?1 AND next_attempt_at <= ?2 \
                      ORDER BY next_attempt_at LIMIT ?3",
                 )?;
@@ -145,6 +133,7 @@ impl ScanQueue {
                             mod_version: row.get(5)?,
                             attempts: row.get(6)?,
                             caller_ip: row.get(7)?,
+                            uploaded_at: row.get(8)?,
                         })
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -153,62 +142,77 @@ impl ScanQueue {
             .await
     }
 
-    /// Forgets a settled job.
-    pub async fn complete(&self, did: &str, cid: &str) -> Result<()> {
-        let (did, cid) = (did.to_owned(), cid.to_owned());
+    /// Every change to a row names the upload it was read for, so settling
+    /// one upload never touches the row a later upload of the same blob put
+    /// in its place.
+    async fn change(
+        &self,
+        job: &ScanJob,
+        statement: &'static str,
+        extra: Vec<Option<String>>,
+    ) -> Result<()> {
+        let mut values = vec![
+            Some(job.did.clone()),
+            Some(job.cid.clone()),
+            job.temp_key.clone(),
+        ];
+        values.extend(extra);
         self.db
             .run(move |conn| {
-                conn.execute(
-                    "DELETE FROM blob_scan_job WHERE did = ?1 AND cid = ?2",
-                    params![did, cid],
-                )?;
+                let sql = format!("{statement} WHERE did = ?1 AND cid = ?2 AND temp_key IS ?3");
+                conn.execute(&sql, rusqlite::params_from_iter(values.iter()))?;
                 Ok(())
             })
             .await
     }
 
-    /// Leaves a job for another attempt at `next_attempt_at`.
+    pub async fn complete(&self, job: &ScanJob) -> Result<()> {
+        self.change(job, "DELETE FROM blob_scan_job", Vec::new())
+            .await
+    }
+
     pub async fn retry(
         &self,
-        did: &str,
-        cid: &str,
+        job: &ScanJob,
         next_attempt_at: DateTime<Utc>,
         error: &str,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        self.settle(did, cid, PENDING, Some(next_attempt_at), error, now)
-            .await
+        self.change(
+            job,
+            "UPDATE blob_scan_job SET attempts = attempts + 1, next_attempt_at = ?4, \
+             last_error = ?5, updated_at = ?6",
+            vec![
+                Some(stamp(next_attempt_at)),
+                Some(error.to_owned()),
+                Some(stamp(now)),
+            ],
+        )
+        .await
     }
 
-    /// Marks a job the scanner refused for good; it is not attempted again
-    /// unless the blob is uploaded again, and the uploader's address is
-    /// forgotten.
-    pub async fn fail(&self, did: &str, cid: &str, error: &str, now: DateTime<Utc>) -> Result<()> {
-        self.settle(did, cid, FAILED, None, error, now).await
+    /// A failed job is not attempted again unless the blob is uploaded
+    /// again, and no longer holds the uploader's address.
+    pub async fn fail(&self, job: &ScanJob, error: &str, now: DateTime<Utc>) -> Result<()> {
+        self.change(
+            job,
+            "UPDATE blob_scan_job SET state = 'failed', attempts = attempts + 1, \
+             caller_ip = NULL, last_error = ?4, updated_at = ?5",
+            vec![Some(error.to_owned()), Some(stamp(now))],
+        )
+        .await
     }
 
-    async fn settle(
-        &self,
-        did: &str,
-        cid: &str,
-        state: &'static str,
-        next_attempt_at: Option<DateTime<Utc>>,
-        error: &str,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
-        let (did, cid, error) = (did.to_owned(), cid.to_owned(), error.to_owned());
-        let (next_attempt_at, now) = (next_attempt_at.map(stamp), stamp(now));
+    pub async fn is_pending(&self, did: &str, cid: &str) -> Result<bool> {
+        let (did, cid) = (did.to_owned(), cid.to_owned());
         self.db
             .run(move |conn| {
-                conn.execute(
-                    "UPDATE blob_scan_job SET state = ?1, attempts = attempts + 1, \
-                     next_attempt_at = COALESCE(?2, next_attempt_at), last_error = ?3, \
-                     updated_at = ?4, \
-                     caller_ip = CASE WHEN ?1 = 'failed' THEN NULL ELSE caller_ip END \
-                     WHERE did = ?5 AND cid = ?6",
-                    params![state, next_attempt_at, error, now, did, cid],
-                )?;
-                Ok(())
+                Ok(conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM blob_scan_job \
+                     WHERE did = ?1 AND cid = ?2 AND state = ?3)",
+                    params![did, cid, PENDING],
+                    |row| row.get(0),
+                )?)
             })
             .await
     }
@@ -241,7 +245,7 @@ mod tests {
         Utc.timestamp_opt(1_800_000_000 + seconds, 0).unwrap()
     }
 
-    fn job(cid: &str) -> ScanJob {
+    fn job(cid: &str, uploaded: i64) -> ScanJob {
         ScanJob {
             did: "did:plc:alice".to_owned(),
             cid: cid.to_owned(),
@@ -251,6 +255,7 @@ mod tests {
             mod_version: 0,
             attempts: 0,
             caller_ip: Some("203.0.113.7".to_owned()),
+            uploaded_at: stamp(at(uploaded)),
         }
     }
 
@@ -266,13 +271,13 @@ mod tests {
     async fn a_job_is_due_at_once_and_forgotten_when_settled() {
         let (dir, queue) = queue().await;
         assert!(ScanQueue::open("/").await.is_err());
-        queue.enqueue(job("bafy1"), at(0)).await.unwrap();
-        queue.enqueue(job("bafy2"), at(1)).await.unwrap();
+        queue.enqueue(job("bafy1", 0)).await.unwrap();
+        queue.enqueue(job("bafy2", 1)).await.unwrap();
         assert!(queue.due(at(-1), 10).await.unwrap().is_empty());
-        assert_eq!(queue.due(at(0), 10).await.unwrap(), vec![job("bafy1")]);
+        assert_eq!(queue.due(at(0), 10).await.unwrap(), vec![job("bafy1", 0)]);
         let due = queue.due(at(5), 10).await.unwrap();
-        assert_eq!(due, vec![job("bafy1"), job("bafy2")]);
-        assert_eq!(queue.due(at(5), 1).await.unwrap(), vec![job("bafy1")]);
+        assert_eq!(due, vec![job("bafy1", 0), job("bafy2", 1)]);
+        assert_eq!(queue.due(at(5), 1).await.unwrap(), vec![job("bafy1", 0)]);
         assert_eq!(
             queue.depth().await.unwrap(),
             QueueDepth {
@@ -280,33 +285,36 @@ mod tests {
                 failed: 0
             }
         );
+        assert!(queue.is_pending("did:plc:alice", "bafy1").await.unwrap());
+        assert!(!queue.is_pending("did:plc:alice", "other").await.unwrap());
 
-        queue.complete("did:plc:alice", "bafy1").await.unwrap();
-        queue
-            .complete("did:plc:alice", "never-queued")
-            .await
-            .unwrap();
-        assert_eq!(queue.due(at(5), 10).await.unwrap(), vec![job("bafy2")]);
+        queue.complete(&job("bafy1", 0)).await.unwrap();
+        queue.complete(&job("never-queued", 0)).await.unwrap();
+        assert!(!queue.is_pending("did:plc:alice", "bafy1").await.unwrap());
+        assert_eq!(queue.due(at(5), 10).await.unwrap(), vec![job("bafy2", 1)]);
 
         // the queue survives a restart
         drop(queue);
         let reopened = ScanQueue::open(dir.path().join("rsky/blob-scans.sqlite"))
             .await
             .unwrap();
-        assert_eq!(reopened.due(at(5), 10).await.unwrap(), vec![job("bafy2")]);
+        assert_eq!(
+            reopened.due(at(5), 10).await.unwrap(),
+            vec![job("bafy2", 1)]
+        );
     }
 
     #[tokio::test]
     async fn a_retried_job_waits_and_a_failed_one_is_left_alone() {
         let (_dir, queue) = queue().await;
-        queue.enqueue(job("bafy1"), at(0)).await.unwrap();
-        queue.enqueue(job("bafy2"), at(0)).await.unwrap();
+        queue.enqueue(job("bafy1", 0)).await.unwrap();
+        queue.enqueue(job("bafy2", 0)).await.unwrap();
         queue
-            .retry("did:plc:alice", "bafy1", at(60), "scanner busy", at(1))
+            .retry(&job("bafy1", 0), at(60), "scanner busy", at(1))
             .await
             .unwrap();
         queue
-            .fail("did:plc:alice", "bafy2", "refused", at(1))
+            .fail(&job("bafy2", 0), "refused", at(1))
             .await
             .unwrap();
         assert!(queue.due(at(59), 10).await.unwrap().is_empty());
@@ -314,6 +322,7 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!((due[0].cid.as_str(), due[0].attempts), ("bafy1", 1));
         assert!(queue.due(at(100_000), 10).await.unwrap().len() == 1);
+        assert!(!queue.is_pending("did:plc:alice", "bafy2").await.unwrap());
         assert_eq!(
             queue.depth().await.unwrap(),
             QueueDepth {
@@ -335,18 +344,22 @@ mod tests {
         assert_eq!(kept, vec![Some("203.0.113.7".to_owned()), None]);
 
         // uploading the blob again queues a fresh attempt
-        let mut again = job("bafy2");
+        let mut again = job("bafy2", 70);
         again.temp_key = Some("temp-again".to_owned());
         again.mod_version = 3;
-        queue.enqueue(again.clone(), at(70)).await.unwrap();
+        queue.enqueue(again.clone()).await.unwrap();
         let due = queue.due(at(70), 10).await.unwrap();
-        assert_eq!(due, vec![job("bafy1").with_attempts(1), again]);
-    }
+        let mut retried = job("bafy1", 0);
+        retried.attempts = 1;
+        assert_eq!(due, vec![retried, again.clone()]);
 
-    impl ScanJob {
-        fn with_attempts(mut self, attempts: u32) -> Self {
-            self.attempts = attempts;
-            self
-        }
+        // settling the earlier upload leaves the later one queued
+        queue.complete(&job("bafy2", 0)).await.unwrap();
+        queue.fail(&job("bafy2", 0), "late", at(71)).await.unwrap();
+        queue
+            .retry(&job("bafy2", 0), at(500), "late", at(71))
+            .await
+            .unwrap();
+        assert_eq!(queue.due(at(70), 10).await.unwrap()[1], again);
     }
 }

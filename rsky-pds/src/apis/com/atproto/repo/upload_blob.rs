@@ -1,8 +1,10 @@
-use crate::actor_store::blobstore::{BlobstoreFactory, ObjectKind};
-use crate::actor_store::ActorStore;
+use crate::actor_store::blob::BlobMetadata;
+use crate::actor_store::blobstore::BlobstoreFactory;
+use crate::actor_store::{ActorStore, ActorStoreTransactor};
 use crate::apis::ApiError;
 use crate::auth_verifier::scope::{BlobUpload, Scoped};
 use crate::auth_verifier::AccessOrUserServiceAuth;
+use crate::blob_scan::queue::ScanJob;
 use crate::blob_scan::BlobScans;
 use crate::config::ServerConfig;
 use crate::metrics::record_blob_upload;
@@ -14,6 +16,7 @@ use rocket::request::{FromRequest, Outcome};
 use rocket::serde::json::Json;
 use rocket::{Request, State};
 use rsky_common::BadContentTypeError;
+use rsky_lexicon::blob_refs::BlobRef;
 use rsky_lexicon::com::atproto::repo::{Blob, BlobOutput};
 use rsky_repo::types::{BlobConstraint, PreparedBlobRef};
 
@@ -74,39 +77,23 @@ async fn inner_upload_blob(
         .blob
         .upload_blob_from_path(content_type.name, spool.path().to_path_buf())
         .await?;
-    // queued before the blob is registered, so no registered blob is ever
-    // left without its scan; a blob a moderator has already ruled on is not
-    // scanned again, or a reversed takedown would be applied anew
-    let cid = metadata.cid;
-    let temp_key = metadata.temp_key.clone();
+    let (cid, temp_key) = (metadata.cid, metadata.temp_key.clone());
     let mut queued = None;
-    if let Some((scans, caller_ip)) = scans {
-        let mod_version = actor_store.blob.moderation_version(cid).await?;
-        let taken_down = actor_store
-            .blob
-            .get_blob_takedown_status(cid)
-            .await?
-            .is_some_and(|status| status.applied);
-        if mod_version == 0 && !taken_down {
-            scans
-                .enqueue(&requester, &metadata, mod_version, caller_ip)
-                .await?;
-            queued = Some(scans);
-        }
-    }
-    let tracked = actor_store.blob.track_untethered_blob(metadata).await;
-    if tracked.is_err() && !actor_store.blob.coexistence {
-        // a refused upload leaves no copy of its bytes behind
-        let blobstore = &actor_store.blob.blobstore;
-        let key = blobstore.object_key(ObjectKind::Temp, &temp_key, 0);
-        if let Err(error) = blobstore.delete_object(key).await {
+    let registered = register(&actor_store, &requester, metadata, scans, &mut queued).await;
+    if registered.is_err() {
+        // a refused upload leaves no copy of its bytes and, unless an
+        // earlier upload registered the blob, no scan job either
+        if let Err(error) = actor_store.blob.discard_temp(&temp_key, cid).await {
             tracing::error!(%error, "could not remove a refused upload");
         }
+        if let (Some((scans, job)), Ok(None)) = (
+            &queued,
+            actor_store.blob.get_blob_takedown_status(cid).await,
+        ) {
+            scans.withdraw(job).await;
+        }
     }
-    if let (Err(_), Some(scans)) = (&tracked, queued) {
-        scans.withdraw(&requester, &cid.to_string()).await;
-    }
-    let blobref = tracked?;
+    let blobref = registered?;
 
     // Make the blob permanent if a record already references it, in the
     // public repo or in any space. A migration imports the repo and copies
@@ -147,6 +134,28 @@ async fn inner_upload_blob(
             original: None,
         },
     })
+}
+
+/// Queued before the blob is registered, so no registered blob is ever left
+/// without its scan. A blob a moderator has already ruled on is not scanned
+/// again, or a reversed takedown would be applied anew.
+async fn register<'a>(
+    actor_store: &ActorStoreTransactor,
+    requester: &str,
+    metadata: BlobMetadata,
+    scans: Option<(&'a BlobScans, &str)>,
+    queued: &mut Option<(&'a BlobScans, ScanJob)>,
+) -> anyhow::Result<BlobRef> {
+    if let Some((scans, caller_ip)) = scans {
+        let mod_version = actor_store.blob.moderation_version(metadata.cid).await?;
+        if mod_version == 0 {
+            let job = scans
+                .enqueue(requester, &metadata, mod_version, caller_ip)
+                .await?;
+            *queued = job.map(|job| (scans, job));
+        }
+    }
+    actor_store.blob.track_untethered_blob(metadata).await
 }
 
 #[allow(clippy::too_many_arguments)]

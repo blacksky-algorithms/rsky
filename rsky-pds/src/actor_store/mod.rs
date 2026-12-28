@@ -353,6 +353,8 @@ pub struct ActorStore {
     account_manager: Option<AccountManager>,
     /// Actors whose queued blob work has not started yet.
     queued_blob_work: Arc<Mutex<HashSet<String>>>,
+    /// Blobs still queued here for a scan are not deleted.
+    blob_scans: Option<crate::blob_scan::queue::ScanQueue>,
 }
 
 /// What every write to an actor's store holds: its turn among this process's
@@ -460,7 +462,12 @@ impl ActorStore {
             inflight: Arc::new(Mutex::new(HashMap::new())),
             account_manager: None,
             queued_blob_work: Arc::default(),
+            blob_scans: None,
         }
+    }
+    pub fn with_blob_scans(mut self, queue: Option<crate::blob_scan::queue::ScanQueue>) -> Self {
+        self.blob_scans = queue;
+        self
     }
     pub fn with_account_manager(mut self, account_manager: AccountManager) -> Self {
         self.account_manager = Some(account_manager);
@@ -767,7 +774,8 @@ impl ActorStore {
             return Ok(None);
         }
         let db = self.open_db(did, OpenMode::Write).await?;
-        let blob = BlobReader::new(blobstore.clone(), db, self.coexistence);
+        let mut blob = BlobReader::new(blobstore.clone(), db, self.coexistence);
+        blob.scan_hold = self.blob_scans.clone().map(|queue| (queue, did.to_owned()));
         Ok(Some((blob, locks)))
     }
 
@@ -848,6 +856,17 @@ impl ActorStore {
             admission.admit_mutation(did)
         })
         .await
+    }
+
+    /// A write by this process's own background work, admitted in every
+    /// state a worker is.
+    pub async fn transact_worker(
+        &self,
+        did: String,
+        blobstore: Arc<dyn BlobStore>,
+    ) -> Result<ActorStoreTransactor> {
+        self.transact_admitted(did, blobstore, |admission, did| admission.admit_worker(did))
+            .await
     }
 
     /// A write by the maintenance workflow the actor's allowlist entry
