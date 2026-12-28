@@ -81,17 +81,7 @@ async fn inner_upload_blob(
     let mut queued = None;
     let registered = register(&actor_store, &requester, metadata, scans, &mut queued).await;
     if registered.is_err() {
-        // a refused upload leaves no copy of its bytes and, unless an
-        // earlier upload registered the blob, no scan job either
-        if let Err(error) = actor_store.blob.discard_temp(&temp_key, cid).await {
-            tracing::error!(%error, "could not remove a refused upload");
-        }
-        if let (Some((scans, job)), Ok(None)) = (
-            &queued,
-            actor_store.blob.get_blob_takedown_status(cid).await,
-        ) {
-            scans.withdraw(job).await;
-        }
+        cleanup_failed_register(&actor_store, &temp_key, cid, &queued).await;
     }
     let blobref = registered?;
 
@@ -139,6 +129,22 @@ async fn inner_upload_blob(
 /// Queued before the blob is registered, so no registered blob is ever left
 /// without its scan. A blob a moderator has already ruled on is not scanned
 /// again, or a reversed takedown would be applied anew.
+async fn cleanup_failed_register(
+    actor_store: &ActorStoreTransactor,
+    temp_key: &str,
+    cid: lexicon_cid::Cid,
+    queued: &Option<(&BlobScans, ScanJob)>,
+) {
+    if let Err(error) = actor_store.blob.discard_temp(temp_key, cid).await {
+        tracing::error!(%error, "could not remove a refused upload");
+    }
+    if let (Some((scans, job)), Ok(None)) =
+        (queued, actor_store.blob.get_blob_takedown_status(cid).await)
+    {
+        scans.withdraw(job).await;
+    }
+}
+
 async fn register<'a>(
     actor_store: &ActorStoreTransactor,
     requester: &str,
@@ -202,5 +208,117 @@ pub async fn upload_blob(
             tracing::error!("{error:?}");
             Err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actor_store::blobstore::BlobStore;
+    use crate::actor_store::disk_blobstore::DiskBlobStore;
+    use crate::blob_scan::client::{
+        BlobScanClient, BlobScanRequest, ScanClientError, ScanResult, ScanVerdict,
+    };
+    use crate::blob_scan::queue::ScanQueue;
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use std::sync::Arc;
+
+    struct DummyScanner;
+
+    #[async_trait]
+    impl BlobScanClient for DummyScanner {
+        fn accepts(&self, _size: u64) -> bool {
+            true
+        }
+
+        async fn scan(
+            &self,
+            _req: &BlobScanRequest,
+            _body: Bytes,
+        ) -> std::result::Result<ScanResult, ScanClientError> {
+            Ok(ScanResult {
+                scan_id: "scn".to_owned(),
+                verdict: ScanVerdict::Allow,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_failed_register_removes_temp_and_withdraws_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let lifecycle = crate::lifecycle::LifecycleStore::open(dir.path().join("lifecycle.sqlite"))
+            .await
+            .unwrap();
+        let actor_store = ActorStore::new(
+            &crate::config::ActorStoreConfig {
+                directory: dir.path().join("actors").to_string_lossy().to_string(),
+                cache_size: 10,
+            },
+            crate::background::BackgroundQueue::default(),
+            lifecycle,
+        );
+        let did = "did:plc:cleanup";
+        let keypair = secp256k1::Keypair::from_secret_key(
+            &secp256k1::Secp256k1::new(),
+            &secp256k1::SecretKey::from_slice(&[7; 32]).unwrap(),
+        );
+        actor_store.create(did, &keypair).await.unwrap();
+        let blobs_dir = dir.path().join("blobs");
+        let tmp_dir = dir.path().join("tmp");
+        let q_dir = dir.path().join("quarantine");
+        let bs = Arc::new(DiskBlobStore::new(
+            did.to_owned(),
+            &blobs_dir,
+            Some(&tmp_dir),
+            Some(&q_dir),
+        ));
+        let queue = ScanQueue::open(dir.path().join("scans.sqlite"))
+            .await
+            .unwrap();
+        let scans = BlobScans::new(queue.clone(), Arc::new(DummyScanner), false);
+
+        let temp_key = bs.put_temp(b"orphan".to_vec()).await.unwrap();
+        let cid = rsky_common::ipld::sha256_to_cid(vec![1; 32]);
+        let job = ScanJob {
+            did: did.to_owned(),
+            cid: cid.to_string(),
+            temp_key: Some(temp_key.clone()),
+            mime_type: "image/jpeg".to_owned(),
+            size: 6,
+            mod_version: 0,
+            attempts: 0,
+            caller_ip: None,
+            uploaded_at: "2026-12-28T00:00:00Z".to_owned(),
+        };
+        queue.enqueue(job.clone()).await.unwrap();
+
+        let tx = actor_store
+            .transact(did.to_owned(), bs.clone())
+            .await
+            .unwrap();
+        cleanup_failed_register(&tx, &temp_key, cid, &Some((&scans, job))).await;
+        drop(tx);
+        assert!(!bs.has_temp(temp_key).await.unwrap());
+        let depth = queue.depth().await.unwrap();
+        assert_eq!((depth.pending, depth.failed), (0, 0));
+
+        // also cover the error log branch when discard_temp fails
+        let bad_cfg = aws_config::SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .endpoint_url("http://127.0.0.1:1")
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::SharedCredentialsProvider::new(
+                aws_sdk_s3::config::Credentials::new("k", "s", None, None, "test"),
+            ))
+            .build();
+        let bad_bs = Arc::new(crate::actor_store::aws::s3::S3BlobStore::new(
+            did.to_owned(),
+            &bad_cfg,
+            Some("bucket".to_owned()),
+            false,
+        ));
+        let bad_tx = actor_store.transact(did.to_owned(), bad_bs).await.unwrap();
+        cleanup_failed_register(&bad_tx, "missing", cid, &None).await;
     }
 }

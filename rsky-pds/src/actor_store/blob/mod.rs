@@ -729,9 +729,13 @@ impl BlobReader {
         // is no longer named, and a re-upload of a blob that is already
         // permanent adopts nothing: neither object is kept.
         if let Some(earlier) = superseded {
-            self.discard_temp(&earlier, cid).await?;
+            if let Err(error) = self.discard_temp(&earlier, cid).await {
+                tracing::warn!(%error, cid = %cid, "could not discard superseded temp blob");
+            }
         }
-        self.discard_temp(&temp_key, cid).await?;
+        if let Err(error) = self.discard_temp(&temp_key, cid).await {
+            tracing::warn!(%error, cid = %cid, "could not discard unadopted temp blob");
+        }
         // A blob uploaded after the record referencing it was imported is
         // already associated; promote it now or it stays temp forever.
         let cid_str = cid.to_string();

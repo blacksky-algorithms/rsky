@@ -255,6 +255,7 @@ mod tests {
             "http://scanner.test/v1/scans",
             "http://10.0.0.8/v1/scans",
             "ftp://scanner.test/v1/scans",
+            "data:text/plain,hi",
             "scanner.test/v1/scans",
         ] {
             let error = with_url(refused, None).unwrap_err().to_string();
@@ -293,5 +294,62 @@ mod tests {
             assert!(error.contains(names), "{error}");
             assert!(!error.contains("bsk_scan_k_secret"));
         }
+    }
+
+    struct AcceptAll;
+
+    #[async_trait::async_trait]
+    impl BlobScanClient for AcceptAll {
+        fn accepts(&self, _size: u64) -> bool {
+            true
+        }
+        async fn scan(
+            &self,
+            _req: &client::BlobScanRequest,
+            _body: bytes::Bytes,
+        ) -> std::result::Result<client::ScanResult, client::ScanClientError> {
+            Ok(client::ScanResult {
+                scan_id: "scn".to_owned(),
+                verdict: client::ScanVerdict::Allow,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn enqueue_skips_empty_and_withdraw_logs_queue_errors() {
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("scans.sqlite");
+        let queue = ScanQueue::open(&db_path).await.unwrap();
+        let scans = BlobScans::new(queue.clone(), Arc::new(AcceptAll), false);
+        let empty = BlobMetadata {
+            temp_key: "t0".to_owned(),
+            size: 0,
+            cid: rsky_common::ipld::sha256_to_cid(vec![0; 32]),
+            mime_type: "image/jpeg".to_owned(),
+            width: None,
+            height: None,
+        };
+        assert!(scans
+            .enqueue("did:plc:alice", &empty, 0, "127.0.0.1")
+            .await
+            .unwrap()
+            .is_none());
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DROP TABLE blob_scan_job", []).unwrap();
+        drop(conn);
+        let job = ScanJob {
+            did: "did:plc:alice".to_owned(),
+            cid: empty.cid.to_string(),
+            temp_key: Some("t0".to_owned()),
+            mime_type: "image/jpeg".to_owned(),
+            size: 1,
+            mod_version: 0,
+            attempts: 0,
+            caller_ip: None,
+            uploaded_at: "2026-12-28T00:00:00Z".to_owned(),
+        };
+        scans.withdraw(&job).await;
     }
 }

@@ -139,6 +139,10 @@ impl Scanner {
         while failure.is_none() && !self.stop.is_cancelled() {
             let jobs = self.scans.queue.due(clock(), BATCH).await?;
             if jobs.is_empty() {
+                if attempted == 0 {
+                    let depth = self.scans.queue.depth().await?;
+                    metrics::set_blob_scan_queue_depth(depth.pending, depth.failed);
+                }
                 break;
             }
             let mut tasks = JoinSet::new();

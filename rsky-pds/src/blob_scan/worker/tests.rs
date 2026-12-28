@@ -914,3 +914,68 @@ async fn uploading_the_same_content_again_keeps_one_copy_and_one_scan() {
     assert_eq!(w.scanner.seen()[3].body, b"replaced before the scan");
     assert_eq!(w.takedown_ref(again).await, None);
 }
+
+#[tokio::test]
+async fn worker_propagates_read_errors_and_logs_failed_passes() {
+    assert!(present(Err(anyhow::anyhow!("boom"))).is_err());
+
+    let w = world().await;
+    w.upload(b"will fail on broken queue").await;
+
+    let queue_path = w.dir.path().join("rsky/blob-scans.sqlite");
+    let conn = rusqlite::Connection::open(&queue_path).unwrap();
+    conn.execute("DROP TABLE blob_scan_job", []).unwrap();
+    drop(conn);
+
+    // pass() fails when the queue table is missing, and run() logs it without panicking
+    assert!(w.worker.pass().await.is_err());
+    let running = Scanner::new(
+        w.worker.scans.clone(),
+        w.store.clone(),
+        w.blobstores.clone(),
+        1,
+    )
+    .spawn();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    running.stop(Duration::from_secs(2)).await;
+
+    // pass_at() surfaces a task settlement failure (Some(error) => Err(error))
+    let w2 = world().await;
+    w2.upload(b"breaks during settlement").await;
+    let queue_path2 = w2.dir.path().join("rsky/blob-scans.sqlite");
+    let drop_during_scan = Arc::new(DropQueueScanner {
+        queue_path: queue_path2,
+    });
+    let scans2 = BlobScans::new(w2.queue.clone(), drop_during_scan, false);
+    let worker2 = Arc::new(Scanner::new(
+        scans2,
+        w2.store.clone(),
+        w2.blobstores.clone(),
+        1,
+    ));
+    assert!(worker2.pass().await.is_err());
+}
+
+struct DropQueueScanner {
+    queue_path: std::path::PathBuf,
+}
+
+#[async_trait]
+impl BlobScanClient for DropQueueScanner {
+    fn accepts(&self, _size: u64) -> bool {
+        true
+    }
+
+    async fn scan(
+        &self,
+        _req: &BlobScanRequest,
+        _body: Bytes,
+    ) -> std::result::Result<ScanResult, ScanClientError> {
+        let conn = rusqlite::Connection::open(&self.queue_path).unwrap();
+        let _ = conn.execute("DROP TABLE blob_scan_job", []);
+        Ok(ScanResult {
+            scan_id: "scn-drop".to_owned(),
+            verdict: ScanVerdict::Allow,
+        })
+    }
+}

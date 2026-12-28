@@ -412,7 +412,17 @@ impl BlobStore for GenerationAware {
         self.inner.quarantine_temp(temp_key, cid)
     }
     fn unquarantine(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
-        self.inner.unquarantine(cid)
+        Box::pin(async move {
+            let generation = self.generation(cid).await?;
+            if generation == 0 {
+                return self.inner.unquarantine(cid).await;
+            }
+            let source = self
+                .inner
+                .object_key(ObjectKind::Quarantine, &cid.to_string(), 0);
+            let target = self.key(cid, generation);
+            move_object(self.inner.as_ref(), source, target).await
+        })
     }
     fn get_bytes(&self, cid: Cid) -> BoxFuture<'_, Result<Vec<u8>>> {
         Box::pin(async move {
@@ -492,7 +502,21 @@ impl BlobStore for GenerationAware {
         self.inner.has_quarantined(cid)
     }
     fn restore_copy_only(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
-        self.inner.restore_copy_only(cid)
+        Box::pin(async move {
+            let generation = self.generation(cid).await?;
+            if generation == 0 {
+                return self.inner.restore_copy_only(cid).await;
+            }
+            let target = self.key(cid, generation);
+            if !self.inner.object_exists(target.clone()).await? {
+                let source = self
+                    .inner
+                    .object_key(ObjectKind::Quarantine, &cid.to_string(), 0);
+                let bytes = self.inner.get_object(source).await?;
+                self.inner.put_object(target, bytes).await?;
+            }
+            Ok(())
+        })
     }
     fn namespace_prefixes(&self) -> Vec<String> {
         self.inner.namespace_prefixes()
@@ -1372,5 +1396,67 @@ mod tests {
             .blobstore("did:example:alice".to_owned())
             .delete_all()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn generation_aware_quarantine_unquarantine_and_restore_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let gens =
+            crate::blob_generations::Generations::open(dir.path().join("gen.sqlite"))
+                .await
+                .unwrap();
+        let inner = Arc::new(MemoryBlobStore::default());
+        let did = "did:example:alice";
+        let store = GenerationAware {
+            did: did.to_owned(),
+            inner: inner.clone(),
+            generations: gens.clone(),
+            attempts: None,
+        };
+
+        // Generation 0 and Generation 1 both round-trip quarantine -> unquarantine -> get_bytes
+        // and quarantine -> restore_copy_only -> get_bytes
+        for (label, advance) in [(b"gen0".as_slice(), false), (b"gen1".as_slice(), true)] {
+            let cid = sha256_to_cid(Sha256::digest(label).to_vec());
+            if advance {
+                let retired = inner.object_key(ObjectKind::Permanent, &cid.to_string(), 0);
+                gens.retire(did, &cid.to_string(), &retired).await.unwrap();
+            }
+            store.put_permanent(cid, label.to_vec()).await.unwrap();
+            assert_eq!(store.get_bytes(cid).await.unwrap(), label);
+
+            store.quarantine(cid).await.unwrap();
+            assert!(store.has_quarantined(cid).await.unwrap());
+            assert!(!store.has_stored(cid).await.unwrap());
+
+            store.restore_copy_only(cid).await.unwrap();
+            assert!(store.has_stored(cid).await.unwrap());
+            assert_eq!(store.get_bytes(cid).await.unwrap(), label);
+            assert!(store.has_quarantined(cid).await.unwrap());
+
+            // delete restored copy, then test unquarantine (move back)
+            store.delete(cid).await.unwrap();
+            assert!(!store.has_stored(cid).await.unwrap());
+            store.unquarantine(cid).await.unwrap();
+            assert!(!store.has_quarantined(cid).await.unwrap());
+            assert!(store.has_stored(cid).await.unwrap());
+            assert_eq!(store.get_bytes(cid).await.unwrap(), label);
+        }
+
+        // DiskBlobStore::delete_all preserves quarantined blobs
+        let blobs_dir = dir.path().join("blobs");
+        let tmp_dir = dir.path().join("tmp");
+        let q_dir = dir.path().join("quarantine");
+        let disk = crate::actor_store::disk_blobstore::DiskBlobStore::new(
+            did.to_owned(),
+            &blobs_dir,
+            Some(&tmp_dir),
+            Some(&q_dir),
+        );
+        let qcid = sha256_to_cid(Sha256::digest(b"preserve").to_vec());
+        disk.put_permanent(qcid, b"preserve".to_vec()).await.unwrap();
+        disk.quarantine(qcid).await.unwrap();
+        disk.delete_all().unwrap().await.unwrap();
+        assert!(disk.has_quarantined(qcid).await.unwrap());
     }
 }

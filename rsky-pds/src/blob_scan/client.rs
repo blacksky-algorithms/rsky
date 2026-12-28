@@ -173,18 +173,22 @@ impl BlobScanClient for HttpBlobScanClient {
                 .map_err(|error| ScanClientError::transient(error.without_url().to_string()))?;
             return verdict_of(parsed);
         }
-        let transient = status == StatusCode::TOO_MANY_REQUESTS
-            || status == StatusCode::REQUEST_TIMEOUT
-            || status.is_server_error();
-        if transient {
-            return Err(ScanClientError::Transient {
-                message: format!("scanner answered {status}"),
-                retry_after: retry_after(response.headers()),
-            });
+        let permanent = matches!(
+            status,
+            StatusCode::BAD_REQUEST
+                | StatusCode::PAYLOAD_TOO_LARGE
+                | StatusCode::UNSUPPORTED_MEDIA_TYPE
+                | StatusCode::UNPROCESSABLE_ENTITY
+        );
+        if permanent {
+            return Err(ScanClientError::Permanent(format!(
+                "scanner answered {status}"
+            )));
         }
-        Err(ScanClientError::Permanent(format!(
-            "scanner answered {status}"
-        )))
+        Err(ScanClientError::Transient {
+            message: format!("scanner answered {status}"),
+            retry_after: retry_after(response.headers()),
+        })
     }
 }
 
@@ -331,7 +335,7 @@ mod tests {
                 retry_after: Some(Duration::from_secs(7)),
             }
         );
-        for status in [500, 502, 503, 408] {
+        for status in [500, 502, 503, 408, 401, 403, 404, 302] {
             let error = answer(ResponseTemplate::new(status)).await.unwrap_err();
             assert!(
                 matches!(
@@ -357,7 +361,7 @@ mod tests {
                 ..
             }
         ));
-        for status in [400, 401, 403, 404, 413, 302] {
+        for status in [400, 413, 415, 422] {
             let error = answer(ResponseTemplate::new(status)).await.unwrap_err();
             assert!(
                 matches!(error, ScanClientError::Permanent(_)),
