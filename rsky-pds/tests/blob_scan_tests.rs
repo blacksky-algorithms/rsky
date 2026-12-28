@@ -177,6 +177,14 @@ async fn uploads_are_scanned_behind_the_request_and_rejected_blobs_are_taken_dow
     queue_settles_at(dir.path(), 0).await;
     let (status, json) = upload(&client, &token, png(b"MATCH")).await;
     assert_ne!(status, Status::Ok, "{json}");
+    let temp = std::path::PathBuf::from(std::env::var("PDS_BLOBSTORE_DISK_LOCATION").unwrap())
+        .join("tempt")
+        .join(DID);
+    assert_eq!(
+        std::fs::read_dir(&temp).unwrap().count(),
+        0,
+        "no copy is kept"
+    );
     queue_settles_at(dir.path(), 0).await;
     let (status, json) = post_with(&client, &token, "3lfixtureaa2b", &untethered).await;
     assert_ne!(status, Status::Ok, "{json}");

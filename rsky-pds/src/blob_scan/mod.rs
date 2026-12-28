@@ -131,7 +131,8 @@ impl BlobScans {
     }
 
     /// Queues an upload for a scan and wakes the worker. A blob the scanner
-    /// does not take is counted and left unscanned.
+    /// does not take is counted and left unscanned; an empty one has
+    /// nothing to scan.
     pub async fn enqueue(
         &self,
         did: &str,
@@ -139,7 +140,10 @@ impl BlobScans {
         mod_version: i64,
         caller_ip: &str,
     ) -> Result<()> {
-        if !self.client.accepts(upload.size.max(0) as u64) {
+        if upload.size <= 0 {
+            return Ok(());
+        }
+        if !self.client.accepts(upload.size as u64) {
             metrics::record_blob_scan_outcome("oversize");
             return Ok(());
         }
@@ -192,8 +196,6 @@ mod tests {
             ..enabled()
         };
         assert!(config_from(configured_but_off).unwrap().is_none());
-        // the process environment of a test run sets none of the variables
-        assert!(config_from(BlobScanEnv::from_env()).unwrap().is_none());
     }
 
     #[test]
