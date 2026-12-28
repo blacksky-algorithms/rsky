@@ -17,6 +17,7 @@ pub mod auth_verifier;
 pub mod background;
 pub mod blob_attempts;
 pub mod blob_generations;
+pub mod blob_scan;
 pub mod cli;
 pub mod collector;
 pub mod config;
@@ -201,6 +202,10 @@ impl Fairing for Telemetry {
         let publisher = rocket.state::<Option<spaces_migration::Running>>();
         if let Some(publisher) = publisher.and_then(Option::as_ref) {
             publisher.stop(spaces_migration::STOP_GRACE).await;
+        }
+        let scanner = rocket.state::<Option<blob_scan::worker::Running>>();
+        if let Some(scanner) = scanner.and_then(Option::as_ref) {
+            scanner.stop(blob_scan::worker::STOP_GRACE).await;
         }
         if let Some(sequencer) = rocket.state::<SharedSequencer>() {
             sequencer.sequencer.write().await.destroy().await;
@@ -792,6 +797,25 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
             tracing::warn!(count = republished.len(), "resumed publication");
         }
     }
+    let blob_scan_cfg = blob_scan::config_from(blob_scan::BlobScanEnv::from_env())
+        .expect("the blob scan environment must be usable");
+    let (blob_scans, blob_scanner) = match blob_scan_cfg {
+        Some(scan_cfg) if !read_only => {
+            let queue = blob_scan::queue::ScanQueue::open(&cfg.service_db.blob_scans_db_location)
+                .await
+                .expect("Failed to open the blob scan queue");
+            let scans = blob_scan::BlobScans::from_config(queue, &scan_cfg)
+                .expect("Failed to build the blob scan client");
+            let scanner = blob_scan::worker::Scanner::new(
+                scans.clone(),
+                actor_store.clone(),
+                blobstore_factory.clone(),
+                scan_cfg.max_concurrency,
+            );
+            (Some(scans), Some(scanner.spawn()))
+        }
+        _ => (None, None),
+    };
     let enabled = cfg.spaces_migration.state == spaces_migration::MigrationState::Enabled;
     let publisher = if enabled && !read_only {
         let publisher = spaces_migration::Publisher {
@@ -1020,6 +1044,8 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .manage(permission_sets)
         .manage(actor_store)
         .manage(publisher)
+        .manage(blob_scans)
+        .manage(blob_scanner)
         .manage(exports::Exports::from_env())
         .manage(rate_limits::RateLimits::connect_from_env().await)
         .manage(lifecycle)

@@ -8573,6 +8573,7 @@ dependencies = [
  "base64 0.22.1",
  "base64-url",
  "base64ct",
+ "bytes",
  "chrono",
  "cid",
  "clap",
@@ -8642,6 +8643,7 @@ dependencies = [
  "url",
  "urlencoding",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]

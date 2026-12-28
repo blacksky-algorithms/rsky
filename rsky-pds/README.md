@@ -239,6 +239,30 @@ Mount a volume at `PDS_DATA_DIRECTORY` to persist data.
 | `PDS_ENTRYWAY_URL`, `PDS_ENTRYWAY_DID` | Entryway, if used |
 | `PDS_CRAWLERS` | Comma-separated relay hosts to request crawls from |
 
+### Blob scanning
+
+Off unless `RSKY_BLOB_SCAN_ENABLED=true`. An upload is answered at once and
+queued; a worker sends each queued blob to the scanner with one
+`POST` (the blob as the body, `Authorization: Bearer <key>`, `X-Blob-Cid`,
+`X-Blob-Did`, `Idempotency-Key: <did>:<cid>` and, when forwarded,
+`X-Caller-Ip`) and reads a JSON answer whose `verdict` is `allow`, `skipped`
+or `reject`. A rejected blob is taken down and can not be uploaded again
+until a moderator reverses the takedown. `429`, `408` and `5xx` answers are
+retried with backoff, honoring `Retry-After`; any other refusal leaves the
+job as `failed` in the queue. A read-only process never scans.
+
+| Variable | Description |
+|---|---|
+| `RSKY_BLOB_SCAN_ENABLED` | `true` to scan uploads (default `false`); requires the URL and the key |
+| `RSKY_BLOB_SCAN_URL` | The scanner's endpoint |
+| `RSKY_BLOB_SCAN_API_KEY` | The bearer key sent to the scanner |
+| `RSKY_BLOB_SCAN_MAX_SIZE_BYTES` | Larger blobs are not sent (default `10485760`) |
+| `RSKY_BLOB_SCAN_SERVE_POLICY` | `optimistic` (default, and the only policy): a blob is served until a scan rejects it |
+| `RSKY_BLOB_SCAN_MAX_CONCURRENCY` | Scans in flight at once (default `4`) |
+| `RSKY_BLOB_SCAN_TIMEOUT_MS` | Time allowed for one scan (default `15000`) |
+| `RSKY_BLOB_SCAN_FORWARD_IP` | Send the uploader's address with the blob (default `true`) |
+| `RSKY_BLOB_SCAN_DB` | The scan queue (default `<PDS_DATA_DIRECTORY>/rsky/blob-scans.sqlite`) |
+
 ### Invites, mail, subscription
 
 | Variable | Description |

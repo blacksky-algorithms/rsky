@@ -53,6 +53,14 @@ pub trait BlobStore: Send + Sync {
     fn make_permanent(&self, key: String, cid: Cid) -> BoxFuture<'_, Result<()>>;
     fn put_permanent(&self, cid: Cid, bytes: Vec<u8>) -> BoxFuture<'_, Result<()>>;
     fn quarantine(&self, cid: Cid) -> BoxFuture<'_, Result<()>>;
+    /// Moves a temporary object straight to the content's quarantine key.
+    /// Repeating it after the move completed, or after it stopped between
+    /// the copy and the delete, succeeds.
+    fn quarantine_temp(&self, temp_key: &str, cid: Cid) -> BoxFuture<'_, Result<()>> {
+        let source = self.object_key(ObjectKind::Temp, temp_key, 0);
+        let target = self.object_key(ObjectKind::Quarantine, &cid.to_string(), 0);
+        Box::pin(move_object(self, source, target))
+    }
     fn unquarantine(&self, cid: Cid) -> BoxFuture<'_, Result<()>>;
     fn get_bytes(&self, cid: Cid) -> BoxFuture<'_, Result<Vec<u8>>>;
     fn get_stream(&self, cid: Cid) -> BoxFuture<'_, Result<ByteStream>>;
@@ -113,6 +121,23 @@ pub trait BlobStore: Send + Sync {
             bail!("writing {key} is not supported by this store")
         })
     }
+}
+
+/// Moves an object between physical keys by copy then delete. A target
+/// that already exists is kept, and only the source is removed.
+async fn move_object<S: BlobStore + ?Sized>(
+    store: &S,
+    source: String,
+    target: String,
+) -> Result<()> {
+    if !store.object_exists(target.clone()).await? {
+        let bytes = store.get_object(source.clone()).await?;
+        store.put_object(target, bytes).await?;
+    }
+    store
+        .delete_object(source)
+        .await
+        .map_err(anyhow::Error::new)
 }
 
 /// A blob store for code paths that only read a store's journal and never
@@ -367,7 +392,24 @@ impl BlobStore for GenerationAware {
         })
     }
     fn quarantine(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
-        self.inner.quarantine(cid)
+        Box::pin(async move {
+            let generation = self.generation(cid).await?;
+            let source = self.key(cid, generation);
+            let quarantined = self.inner.has_quarantined(cid).await?;
+            if generation == 0 && !quarantined {
+                return self.inner.quarantine(cid).await;
+            }
+            if quarantined && !self.inner.object_exists(source.clone()).await? {
+                return Ok(());
+            }
+            let target = self
+                .inner
+                .object_key(ObjectKind::Quarantine, &cid.to_string(), 0);
+            move_object(self.inner.as_ref(), source, target).await
+        })
+    }
+    fn quarantine_temp(&self, temp_key: &str, cid: Cid) -> BoxFuture<'_, Result<()>> {
+        self.inner.quarantine_temp(temp_key, cid)
     }
     fn unquarantine(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
         self.inner.unquarantine(cid)
@@ -647,7 +689,11 @@ impl BlobStore for MemoryBlobStore {
     }
     fn put_object(&self, key: String, bytes: Vec<u8>) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            self.lock().named.insert(key, bytes);
+            let mut state = self.lock();
+            match key.strip_prefix("quarantine/") {
+                Some(name) => state.quarantined.insert(name.to_owned(), bytes),
+                None => state.named.insert(key, bytes),
+            };
             Ok(())
         })
     }
@@ -881,6 +927,76 @@ mod tests {
         store.unquarantine(cid).await.unwrap();
         assert!(store.has_stored(cid).await.unwrap());
         assert!(store.unquarantine(cid).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_temp_object_is_quarantined_once_however_often_it_is_asked() {
+        let store = MemoryBlobStore::default();
+        let bytes = b"never promoted".to_vec();
+        let cid = cid_for(&bytes);
+        assert!(store.quarantine_temp("missing", cid).await.is_err());
+        let key = store.put_temp(bytes.clone()).await.unwrap();
+        store.quarantine_temp(&key, cid).await.unwrap();
+        assert!(!store.has_temp(&key));
+        assert!(store.has_quarantined(&cid));
+        assert!(!store.has_stored(cid).await.unwrap());
+        store.quarantine_temp(&key, cid).await.unwrap();
+        // a move that stopped after the copy only has its source left to remove
+        let again = store.put_temp(bytes.clone()).await.unwrap();
+        store.quarantine_temp(&again, cid).await.unwrap();
+        assert!(!store.has_temp(&again));
+        assert_eq!(
+            BlobStore::get_object(&store, format!("quarantine/{cid}"))
+                .await
+                .unwrap(),
+            bytes
+        );
+        store.unquarantine(cid).await.unwrap();
+        assert_eq!(BlobStore::get_bytes(&store, cid).await.unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn a_generation_aware_quarantine_follows_the_registry_and_repeats() {
+        let dir = tempfile::tempdir().unwrap();
+        let did = "did:plc:quarantine";
+        let registry = crate::blob_generations::Generations::open(dir.path().join("gen.sqlite"))
+            .await
+            .unwrap();
+        let inner = Arc::new(MemoryBlobStore::default());
+        let store = BlobstoreFactory::new(disk_config(dir.path()), SdkConfig::builder().build())
+            .with_generations(registry.clone())
+            .generation_aware(did.to_owned(), inner.clone());
+        let bytes = b"retired then taken down".to_vec();
+        let cid = cid_for(&bytes);
+
+        assert!(store.quarantine(cid).await.is_err());
+        store.put_permanent(cid, bytes.clone()).await.unwrap();
+        store.quarantine(cid).await.unwrap();
+        assert!(inner.has_quarantined(&cid));
+        store.quarantine(cid).await.unwrap();
+        // the same content stored again after the takedown is removed too
+        store.put_permanent(cid, bytes.clone()).await.unwrap();
+        store.quarantine(cid).await.unwrap();
+        assert!(!store.has_stored(cid).await.unwrap());
+        inner
+            .delete_object(format!("quarantine/{cid}"))
+            .await
+            .unwrap();
+
+        let base = store.object_key(ObjectKind::Permanent, &cid.to_string(), 0);
+        registry.retire(did, &cid.to_string(), &base).await.unwrap();
+        let g1 = store.object_key(ObjectKind::Permanent, &cid.to_string(), 1);
+        assert!(store.quarantine(cid).await.is_err());
+        store.put_permanent(cid, bytes.clone()).await.unwrap();
+        assert!(store.object_exists(g1.clone()).await.unwrap());
+        store.quarantine(cid).await.unwrap();
+        assert!(!store.object_exists(g1).await.unwrap());
+        assert!(inner.has_quarantined(&cid));
+        store.quarantine(cid).await.unwrap();
+
+        let key = store.put_temp(bytes).await.unwrap();
+        store.quarantine_temp(&key, cid).await.unwrap();
+        assert!(!inner.has_temp(&key));
     }
 
     #[tokio::test]
