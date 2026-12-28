@@ -354,6 +354,28 @@ async fn a_rejected_upload_no_record_names_is_quarantined_from_temporary_storage
 }
 
 #[tokio::test]
+async fn a_rejected_upload_that_was_never_registered_is_quarantined_too() {
+    let w = world().await;
+    w.scanner.answer(rejection());
+    let alice = w.alice().await;
+    let metadata = alice
+        .blob
+        .upload_blob_and_get_metadata("image/jpeg".to_owned(), b"stored, then a crash".to_vec())
+        .await
+        .unwrap();
+    let cid = metadata.cid;
+    w.worker.scans.enqueue(DID, &metadata, 0, IP).await.unwrap();
+    drop(alice);
+
+    assert_eq!(w.worker.pass().await.unwrap(), 1);
+    assert_eq!(w.takedown_ref(cid).await.as_deref(), Some("scn_1"));
+    let blobstore = w.blobstore();
+    assert!(blobstore.has_quarantined(cid).await.unwrap());
+    assert!(!blobstore.has_temp(metadata.temp_key).await.unwrap());
+    assert_eq!(w.depth().await, (0, 0));
+}
+
+#[tokio::test]
 async fn a_rejected_blob_in_a_record_is_quarantined_from_permanent_storage() {
     let w = world().await;
     w.scanner.answer(rejection());
@@ -503,6 +525,8 @@ fn retries_back_off_to_a_ceiling() {
         retry_delay(0, Some(Duration::from_secs(86_400))),
         Duration::from_secs(3600)
     );
+    // a scanner that asks for no wait is not asked again at once
+    assert_eq!(retry_delay(0, Some(Duration::ZERO)), Duration::from_secs(1));
 }
 
 #[tokio::test]

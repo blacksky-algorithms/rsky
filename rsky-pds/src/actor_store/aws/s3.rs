@@ -262,11 +262,11 @@ impl S3BlobStore {
     }
 
     pub async fn has_stored(&self, cid: Cid) -> Result<bool> {
-        Ok(self.has_key(self.get_stored_path(cid)).await)
+        self.has_key(self.get_stored_path(cid)).await
     }
 
     pub async fn has_temp(&self, key: String) -> Result<bool> {
-        Ok(self.has_key(self.get_tmp_path(&key)).await)
+        self.has_key(self.get_tmp_path(&key)).await
     }
 
     /// Every key under `prefix`, across pages.
@@ -314,7 +314,10 @@ impl S3BlobStore {
         }
     }
 
-    async fn has_key(&self, key: String) -> bool {
+    /// Whether the object exists. Only the store saying it does not is an
+    /// absence; a request that failed any other way is an error, so that an
+    /// unreachable store is never mistaken for a missing object.
+    async fn has_key(&self, key: String) -> Result<bool> {
         let res = self
             .client
             .head_object()
@@ -322,7 +325,15 @@ impl S3BlobStore {
             .key(key)
             .send()
             .await;
-        res.is_ok()
+        match res {
+            Ok(_) => Ok(true),
+            Err(SdkError::ServiceError(refused))
+                if refused.err().is_not_found() || refused.raw().status().as_u16() == 404 =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(classify(err)),
+        }
     }
 
     async fn delete_key(&self, key: String) -> Result<()> {
@@ -398,7 +409,7 @@ impl S3BlobStore {
     }
 
     pub async fn has_quarantined(&self, cid: Cid) -> Result<bool> {
-        Ok(self.has_key(self.get_quarantined_path(cid)).await)
+        self.has_key(self.get_quarantined_path(cid)).await
     }
 
     pub async fn restore_copy_only(&self, cid: Cid) -> Result<()> {
@@ -436,7 +447,7 @@ impl BlobStore for S3BlobStore {
         Box::pin(async move { self.delete_physical(key).await })
     }
     fn object_exists(&self, key: String) -> BoxFuture<'_, Result<bool>> {
-        Box::pin(async move { Ok(self.has_key(key).await) })
+        Box::pin(async move { self.has_key(key).await })
     }
     fn get_object(&self, key: String) -> BoxFuture<'_, Result<Vec<u8>>> {
         Box::pin(async move {
@@ -605,6 +616,11 @@ mod tests {
         assert!(store.put_temp(b"unreachable".to_vec()).await.is_err());
         assert!(store.delete(cid).await.is_err());
         assert!(store.delete_many(vec![cid]).await.is_err());
+        // whether an object exists is unknown, not "no", and nothing is
+        // copied on the strength of it
+        assert!(store.has_stored(cid).await.is_err());
+        assert!(store.has_temp("key".to_owned()).await.is_err());
+        assert!(store.has_quarantined(cid).await.is_err());
         assert!(store.restore_copy_only(cid).await.is_err());
         let stored = store.get_stored_path(cid);
         let attempts = journal
@@ -616,7 +632,7 @@ mod tests {
                 .iter()
                 .map(|attempt| attempt.operation.as_str())
                 .collect::<Vec<_>>(),
-            ["put", "delete", "delete", "copy"]
+            ["put", "delete", "delete"]
         );
         // an endpoint that never answers leaves every attempt unconfirmed:
         // the request may still take effect
@@ -626,14 +642,14 @@ mod tests {
             .unwrap_or("")
             .starts_with("ambiguous")));
         let unresolved = journal.unresolved("did:example:alice").await.unwrap();
-        assert_eq!(unresolved.len(), 5, "{unresolved:?}");
+        assert_eq!(unresolved.len(), 4, "{unresolved:?}");
         assert!(unresolved.iter().all(|attempt| attempt.is_unresolved()));
         assert_eq!(
             unresolved
                 .iter()
                 .filter(|attempt| attempt.is_write())
                 .count(),
-            3
+            2
         );
         // the physical-key operations the collector uses
         assert_eq!(
@@ -661,7 +677,7 @@ mod tests {
             store.delete_object(stored.clone()).await,
             Err(DeleteError::Ambiguous(_))
         ));
-        assert!(!store.object_exists(stored.clone()).await.unwrap());
+        assert!(store.object_exists(stored.clone()).await.is_err());
         assert!(BlobStore::get_object(&store, stored.clone()).await.is_err());
         assert!(store
             .put_object(stored.clone(), b"x".to_vec())

@@ -181,7 +181,8 @@ impl ScanQueue {
     }
 
     /// Marks a job the scanner refused for good; it is not attempted again
-    /// unless the blob is uploaded again.
+    /// unless the blob is uploaded again, and the uploader's address is
+    /// forgotten.
     pub async fn fail(&self, did: &str, cid: &str, error: &str, now: DateTime<Utc>) -> Result<()> {
         self.settle(did, cid, FAILED, None, error, now).await
     }
@@ -202,7 +203,9 @@ impl ScanQueue {
                 conn.execute(
                     "UPDATE blob_scan_job SET state = ?1, attempts = attempts + 1, \
                      next_attempt_at = COALESCE(?2, next_attempt_at), last_error = ?3, \
-                     updated_at = ?4 WHERE did = ?5 AND cid = ?6",
+                     updated_at = ?4, \
+                     caller_ip = CASE WHEN ?1 = 'failed' THEN NULL ELSE caller_ip END \
+                     WHERE did = ?5 AND cid = ?6",
                     params![state, next_attempt_at, error, now, did, cid],
                 )?;
                 Ok(())
@@ -318,6 +321,18 @@ mod tests {
                 failed: 1
             }
         );
+        let kept: Vec<Option<String>> = queue
+            .db
+            .run(|conn| {
+                let mut stmt = conn.prepare("SELECT caller_ip FROM blob_scan_job ORDER BY cid")?;
+                let ips = stmt
+                    .query_map([], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                Ok(ips)
+            })
+            .await
+            .unwrap();
+        assert_eq!(kept, vec![Some("203.0.113.7".to_owned()), None]);
 
         // uploading the blob again queues a fresh attempt
         let mut again = job("bafy2");

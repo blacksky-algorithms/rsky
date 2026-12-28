@@ -1,4 +1,4 @@
-use crate::actor_store::blobstore::BlobstoreFactory;
+use crate::actor_store::blobstore::{BlobstoreFactory, ObjectKind};
 use crate::actor_store::ActorStore;
 use crate::apis::ApiError;
 use crate::auth_verifier::scope::{BlobUpload, Scoped};
@@ -78,6 +78,7 @@ async fn inner_upload_blob(
     // left without its scan; a blob a moderator has already ruled on is not
     // scanned again, or a reversed takedown would be applied anew
     let cid = metadata.cid;
+    let temp_key = metadata.temp_key.clone();
     let mut queued = None;
     if let Some((scans, caller_ip)) = scans {
         let mod_version = actor_store.blob.moderation_version(cid).await?;
@@ -94,6 +95,14 @@ async fn inner_upload_blob(
         }
     }
     let tracked = actor_store.blob.track_untethered_blob(metadata).await;
+    if tracked.is_err() && !actor_store.blob.coexistence {
+        // a refused upload leaves no copy of its bytes behind
+        let blobstore = &actor_store.blob.blobstore;
+        let key = blobstore.object_key(ObjectKind::Temp, &temp_key, 0);
+        if let Err(error) = blobstore.delete_object(key).await {
+            tracing::error!(%error, "could not remove a refused upload");
+        }
+    }
     if let (Err(_), Some(scans)) = (&tracked, queued) {
         scans.withdraw(&requester, &cid.to_string()).await;
     }

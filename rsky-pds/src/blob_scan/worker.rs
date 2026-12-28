@@ -28,13 +28,14 @@ pub const STOP_GRACE: Duration = Duration::from_secs(3);
 const BATCH: usize = 64;
 const FIRST_RETRY: Duration = Duration::from_secs(5);
 const MAX_RETRY: Duration = Duration::from_secs(15 * 60);
+const MIN_RETRY_AFTER: Duration = Duration::from_secs(1);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// How long a job waits before its next attempt: what the scanner asked
 /// for, or twice as long as last time.
 pub fn retry_delay(attempts: u32, retry_after: Option<Duration>) -> Duration {
     match retry_after {
-        Some(asked) => asked.min(MAX_RETRY_AFTER),
+        Some(asked) => asked.clamp(MIN_RETRY_AFTER, MAX_RETRY_AFTER),
         None => FIRST_RETRY
             .saturating_mul(2u32.saturating_pow(attempts))
             .min(MAX_RETRY),
@@ -253,6 +254,7 @@ impl Scanner {
             .blob
             .reject_scanned(
                 cid,
+                job.temp_key.clone(),
                 job.mod_version,
                 scan_id.to_owned(),
                 job.mime_type.clone(),

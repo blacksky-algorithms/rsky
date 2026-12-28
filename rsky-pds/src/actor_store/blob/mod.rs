@@ -1182,11 +1182,13 @@ impl BlobReader {
     /// was made on it since `mod_version` was read. A blob whose record was
     /// deleted while it was scanned is registered again as taken down, so
     /// the content cannot be uploaded again. Outside coexistence the object
-    /// is moved to quarantine from wherever it is. The caller holds the
-    /// actor's write lock, and every step is safe to repeat.
+    /// is moved to quarantine from wherever it is, as is the temporary
+    /// object it was uploaded as. The caller holds the actor's write lock,
+    /// and every step is safe to repeat.
     pub async fn reject_scanned(
         &self,
         cid: Cid,
+        uploaded_as: Option<String>,
         mod_version: i64,
         takedown_ref: String,
         mime_type: String,
@@ -1243,6 +1245,12 @@ impl BlobReader {
                     Ok(())
                 })
                 .await?;
+        }
+        // the upload that was scanned may be a copy no registration names
+        if let Some(uploaded_as) = uploaded_as {
+            if self.blobstore.has_temp(uploaded_as.clone()).await? {
+                self.blobstore.quarantine_temp(&uploaded_as, cid).await?;
+            }
         }
         if self.blobstore.has_stored(cid).await? {
             self.blobstore.quarantine(cid).await?;
@@ -2049,6 +2057,7 @@ mod tests {
         t.reader
             .reject_scanned(
                 cid,
+                None,
                 mod_version,
                 "scn_1".to_owned(),
                 "image/jpeg".to_owned(),
@@ -2167,6 +2176,29 @@ mod tests {
         assert_eq!(reject(&t, gone, 0).await, ScanRejection::Applied);
         assert!(row(&t, gone).await.unwrap().takedown_ref.is_some());
         assert!(!t.store.has_quarantined(&gone));
+
+        // an upload whose registration was never written is quarantined too
+        let bytes = b"stored but never registered".to_vec();
+        let lost = t
+            .reader
+            .upload_blob_and_get_metadata("image/jpeg".to_owned(), bytes)
+            .await
+            .unwrap();
+        let rejection = t
+            .reader
+            .reject_scanned(
+                lost.cid,
+                Some(lost.temp_key.clone()),
+                0,
+                "scn_2".to_owned(),
+                "image/jpeg".to_owned(),
+                27,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejection, ScanRejection::Applied);
+        assert!(!t.store.has_temp(&lost.temp_key));
+        assert!(t.store.has_quarantined(&lost.cid));
     }
 
     #[tokio::test]
