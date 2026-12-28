@@ -1,9 +1,23 @@
 //! The `com.atproto.space.*` calls a purge service makes, and no others.
 //!
-//! Five of them read and one writes. The service never creates, never updates,
+//! Five of them read and two write. The service never creates, never updates,
 //! and never calls `clearRecords` — which empties a repo, and is not what a
 //! purge record asked for even when every record in the repo happens to have
 //! one.
+//!
+//! # Why there are two ways to delete
+//!
+//! `applyWrites` puts a subject and the instructions naming it in one commit,
+//! which is what the service wants: one revision, one notification, one op pair
+//! for a syncer to see. But it is **not** idempotent — the guard against
+//! deleting an absent record lives in the `deleteRecord` handler, not in the
+//! store — so a batch holding one delete of something already gone raises
+//! `RecordNotFound` and rolls the entire call back, succeeding writes included.
+//!
+//! A subject the user already deleted by hand is the ordinary case, so this is
+//! routine traffic and not an incident. `deleteRecord` **is** guarded and is
+//! idempotent, so a rolled-back batch is re-driven through it one record at a
+//! time. The batch is never re-sent unchanged.
 //!
 //! # Paging by cursor, never by count
 //!
@@ -28,7 +42,8 @@
 
 use crate::xrpc::{classify, Benign, Failure, Transport, XrpcRequest, XrpcResponse};
 use rsky_lexicon::com::atproto::space::{
-    ApplyWritesInput, ApplyWritesOp, ListRecordsOutput, ListSpacesOutput, Record, RepoOp, SpaceInfo,
+    ApplyWritesInput, ApplyWritesOp, DeleteRecordInput, ListRecordsOutput, ListSpacesOutput,
+    Record, RepoOp, SpaceInfo,
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -327,9 +342,80 @@ impl<T: Transport> SpaceClient<T> {
             return Ok(());
         }
         match classify(&response) {
-            // Deleting a record that is already gone is the outcome, reached
-            // by another route. Somebody got there first, or the user did it
-            // by hand.
+            // `applyWrites` is **not** idempotent, and this is the one place
+            // it matters. The guard against deleting an absent record lives in
+            // the `deleteRecord` handler, not in the store, so a batch holding
+            // such a delete raises `RecordNotFound` and rolls the whole call
+            // back: nothing in it was deleted, including the writes that would
+            // have succeeded.
+            //
+            // The case is ordinary rather than exotic -- a subject the user
+            // deleted by hand, or another service winning the race -- so it is
+            // routine and not an incident. The batch is never sent again;
+            // the records are re-driven one at a time through `deleteRecord`,
+            // which is handler-guarded and is idempotent. Probing each one
+            // with `getRecord` first would cost a request on every delete and
+            // would still race.
+            failure if failure.benign() == Some(Benign::RecordNotFound) => {
+                tracing::debug!(space, "batch rolled back; re-driving");
+                self.delete_each(pds, space, repo, records).await
+            }
+            failure => Err(failure),
+        }
+    }
+
+    /// Re-drive a rolled-back batch, one record at a time, in the order the
+    /// batch carried: the subject before the instructions naming it.
+    ///
+    /// These calls are not atomic with each other. Subject first means a
+    /// failure part-way leaves an orphaned purge record, which the next pass
+    /// clears harmlessly; the other order leaves a subject with nothing left
+    /// to delete it and nothing that will ever notice.
+    async fn delete_each(
+        &self,
+        pds: &str,
+        space: &str,
+        repo: &str,
+        records: &[RecordRef],
+    ) -> Result<(), Failure> {
+        for record in records {
+            self.delete_one(pds, space, repo, record).await?;
+        }
+        Ok(())
+    }
+
+    /// Delete one record.
+    ///
+    /// Idempotent, unlike `applyWrites`: the handler checks whether the record
+    /// is there and answers success if it is not.
+    async fn delete_one(
+        &self,
+        pds: &str,
+        space: &str,
+        repo: &str,
+        record: &RecordRef,
+    ) -> Result<(), Failure> {
+        let input = DeleteRecordInput {
+            space: space.to_string(),
+            repo: repo.to_string(),
+            collection: record.collection.clone(),
+            rkey: record.rkey.clone(),
+            // No published lexicon declares this field, and an undeclared
+            // input is silently ignored by a host that does not implement it.
+            // A guard sent this way would not degrade to *no guard*; it would
+            // degrade to believed-safe-and-in-fact-unguarded, which is worse
+            // than never having asked.
+            swap_record: None,
+        };
+        let body = serde_json::to_vec(&input)
+            .map_err(|error| Failure::bug(format!("deleteRecord would not serialize: {error}")))?;
+        let request = XrpcRequest::post("com.atproto.space.deleteRecord", body);
+        let response = self.transport.send(pds, request).await?;
+        if response.is_success() {
+            return Ok(());
+        }
+        match classify(&response) {
+            // Already gone is the outcome, reached by another route.
             failure if failure.benign() == Some(Benign::RecordNotFound) => Ok(()),
             failure => Err(failure),
         }
@@ -347,6 +433,7 @@ mod tests {
     const SPACE: &str = "at:space/did:plc:alice/community.blacksky.status/close-friends";
     const ALICE: &str = "did:plc:alice";
     const PURGE: &str = "community.blacksky.purge.record";
+    const TEXT: &str = "community.blacksky.status.text";
 
     fn client(replies: Vec<Result<XrpcResponse, Failure>>) -> SpaceClient<FakeTransport> {
         SpaceClient::new(FakeTransport::new(replies))
@@ -627,9 +714,15 @@ mod tests {
         assert!(client.transport.taken().is_empty(), "nothing was sent");
     }
 
+    /// Already gone is still success — but not for free. Even a batch of one
+    /// is rolled back rather than ignored, so reaching that answer costs the
+    /// fallback call.
     #[tokio::test]
-    async fn deleting_an_already_absent_record_succeeds() {
-        let client = client(vec![FakeTransport::err(400, "RecordNotFound")]);
+    async fn deleting_an_already_absent_record_succeeds_through_the_fallback() {
+        let client = client(vec![
+            FakeTransport::err(400, "RecordNotFound"),
+            FakeTransport::err(400, "RecordNotFound"),
+        ]);
         client
             .delete(
                 PDS,
@@ -642,6 +735,161 @@ mod tests {
             )
             .await
             .expect("already gone is success");
+        let sent = client.transport.taken();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].nsid, "com.atproto.space.deleteRecord");
+    }
+
+    /// `applyWrites` is **not** idempotent. A batch holding a delete of a
+    /// record that is not there raises `RecordNotFound` and rolls the whole
+    /// call back, so nothing in it was deleted — including the writes that
+    /// would have succeeded. The records must be re-driven one at a time
+    /// through `deleteRecord`, which is handler-guarded and is idempotent.
+    #[tokio::test]
+    async fn a_rolled_back_batch_is_re_driven_one_record_at_a_time() {
+        let client = client(vec![
+            FakeTransport::err(400, "RecordNotFound"),
+            FakeTransport::ok(json!({})),
+            FakeTransport::ok(json!({})),
+        ]);
+        let records = [
+            RecordRef {
+                collection: TEXT.to_string(),
+                rkey: "self".to_string(),
+            },
+            RecordRef {
+                collection: PURGE.to_string(),
+                rkey: "3m2kqf7u2c3dk".to_string(),
+            },
+        ];
+        client
+            .delete(PDS, SPACE, ALICE, &records)
+            .await
+            .expect("the fallback completes what the batch did not");
+
+        let sent = client.transport.taken();
+        assert_eq!(sent.len(), 3, "the batch, then one deleteRecord per record");
+        assert_eq!(sent[0].nsid, "com.atproto.space.applyWrites");
+        for (request, record) in sent[1..].iter().zip(records.iter()) {
+            assert_eq!(request.nsid, "com.atproto.space.deleteRecord");
+            assert_eq!(request.method, Method::Post);
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body.as_ref().expect("a body")).expect("json");
+            assert_eq!(body["space"], SPACE);
+            assert_eq!(body["repo"], ALICE);
+            assert_eq!(body["collection"], record.collection);
+            assert_eq!(body["rkey"], record.rkey);
+            assert!(
+                body.get("swapRecord").is_none(),
+                "no undeclared compare-and-delete"
+            );
+        }
+    }
+
+    /// The order is the one the batch carried: the subject before the
+    /// instructions that name it. Two `deleteRecord` calls are not atomic, and
+    /// a crash between them must leave the recoverable half.
+    #[tokio::test]
+    async fn the_fallback_keeps_the_subject_first() {
+        let client = client(vec![
+            FakeTransport::err(400, "RecordNotFound"),
+            FakeTransport::ok(json!({})),
+            FakeTransport::ok(json!({})),
+        ]);
+        client
+            .delete(
+                PDS,
+                SPACE,
+                ALICE,
+                &[
+                    RecordRef {
+                        collection: TEXT.to_string(),
+                        rkey: "self".to_string(),
+                    },
+                    RecordRef {
+                        collection: PURGE.to_string(),
+                        rkey: "3m2kqf7u2c3dk".to_string(),
+                    },
+                ],
+            )
+            .await
+            .expect("the fallback completes it");
+        let sent = client.transport.taken();
+        let collection = |request: &XrpcRequest| -> String {
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body.as_ref().expect("a body")).expect("json");
+            body["collection"]
+                .as_str()
+                .expect("a collection")
+                .to_string()
+        };
+        assert_eq!(collection(&sent[1]), TEXT);
+        assert_eq!(collection(&sent[2]), PURGE);
+    }
+
+    /// A record already gone is the outcome reached by another route, and
+    /// through `deleteRecord` it is a no-op rather than an error. The fallback
+    /// therefore finishes even when every record in it has gone.
+    #[tokio::test]
+    async fn the_fallback_tolerates_a_record_that_is_already_gone() {
+        let client = client(vec![
+            FakeTransport::err(400, "RecordNotFound"),
+            FakeTransport::err(400, "RecordNotFound"),
+            FakeTransport::ok(json!({})),
+        ]);
+        client
+            .delete(
+                PDS,
+                SPACE,
+                ALICE,
+                &[
+                    RecordRef {
+                        collection: TEXT.to_string(),
+                        rkey: "self".to_string(),
+                    },
+                    RecordRef {
+                        collection: PURGE.to_string(),
+                        rkey: "3m2kqf7u2c3dk".to_string(),
+                    },
+                ],
+            )
+            .await
+            .expect("an absent record is a no-op through deleteRecord");
+        assert_eq!(client.transport.taken().len(), 3);
+    }
+
+    /// The fallback is one attempt, not a second batch. A refusal that is not
+    /// about an absent record still means what it meant.
+    #[tokio::test]
+    async fn a_refusal_during_the_fallback_is_reported() {
+        let client = client(vec![
+            FakeTransport::err(400, "RecordNotFound"),
+            FakeTransport::err(400, "RepoTakendown"),
+        ]);
+        let failure = client
+            .delete(
+                PDS,
+                SPACE,
+                ALICE,
+                &[
+                    RecordRef {
+                        collection: TEXT.to_string(),
+                        rkey: "self".to_string(),
+                    },
+                    RecordRef {
+                        collection: PURGE.to_string(),
+                        rkey: "3m2kqf7u2c3dk".to_string(),
+                    },
+                ],
+            )
+            .await
+            .expect_err("the account is not writable");
+        assert_eq!(failure.disposition, Disposition::Pause);
+        assert_eq!(
+            client.transport.taken().len(),
+            2,
+            "it stops at the refusal rather than carrying on"
+        );
     }
 
     #[tokio::test]

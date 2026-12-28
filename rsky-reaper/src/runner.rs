@@ -503,6 +503,48 @@ mod tests {
         assert_eq!(input["writes"].as_array().expect("writes").len(), 2);
     }
 
+    /// The user deleted the subject by hand, which §10.1 calls the normal
+    /// state. The batch therefore holds a delete of a record that is not
+    /// there, and `applyWrites` rolls the whole call back — so the orphaned
+    /// purge record is still in the repo when the refusal arrives, and the
+    /// pass has to finish the job one record at a time.
+    #[tokio::test]
+    async fn an_orphaned_instruction_is_cleared_after_its_batch_rolls_back() {
+        let runner = runner(vec![
+            listed_space(),
+            listed(vec![purge_record(
+                "p1",
+                "self",
+                "2026-12-27T01:00:00.000Z",
+                None,
+            )]),
+            FakeTransport::err(400, "RecordNotFound"),
+            FakeTransport::err(400, "RecordNotFound"),
+            FakeTransport::ok(json!({})),
+        ]);
+        let report = runner
+            .pass(&store(), ALICE, PDS, &listing_source(), at(9))
+            .await
+            .expect("a rolled-back batch is routine, not a failure");
+
+        assert_eq!(report.deleted_records, 2);
+        assert_eq!(report.abandoned, 0);
+        assert!(report.retryable.is_empty(), "nothing to retry");
+
+        let calls = runner.client.transport().taken();
+        assert_eq!(calls.len(), 5, "the batch, then both records singly");
+        assert_eq!(calls[2].nsid, "com.atproto.space.applyWrites");
+        assert_eq!(calls[3].nsid, "com.atproto.space.deleteRecord");
+        assert_eq!(calls[4].nsid, "com.atproto.space.deleteRecord");
+        let cleared: serde_json::Value =
+            serde_json::from_slice(calls[4].body.as_ref().expect("a body")).expect("json");
+        assert_eq!(
+            cleared["collection"],
+            json!(PURGE_COLLECTION),
+            "the instruction is gone from the repo, not merely from the schedule"
+        );
+    }
+
     #[tokio::test]
     async fn nothing_due_deletes_nothing_and_says_when_to_come_back() {
         let runner = runner(vec![
