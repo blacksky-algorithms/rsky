@@ -22,7 +22,7 @@ use rsky_moderation::space_remote::outbox_worker::{OutboxWorkerConfig, SpaceLabe
 use rsky_moderation::space_remote::{
     ClientAttestation, CreateRecordOutput, LabelerCallError, LabelerXrpcClient,
     ReporterAccessChecker, ReporterStanding, SpaceCreateRecord, SpaceDeleteRecord, SpaceGetRecord,
-    SpacePutRecord, SpaceReportGate,
+    SpaceGetVideo, SpacePutRecord, SpaceReportGate, SpaceVideo,
 };
 use rsky_moderation::store::ozone_pg::aux::{
     SQL_LIST_COMMUNICATION_TEMPLATES, SQL_LIST_MEMBERS, SQL_QUERY_SAFELINK_EVENTS,
@@ -67,6 +67,7 @@ use tokio_postgres::NoTls;
 
 const SK: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const SPACE_TYPE: &str = "app.example.space";
+const MOD_APP_TOKEN: &str = "moderator-app-test-secret-token";
 
 fn test_pool() -> Pool {
     let url = std::env::var("RSKY_MOD_TEST_DATABASE_URL")
@@ -111,7 +112,10 @@ fn tenant(labeler: &Did) -> TenantConfig {
         pds_url: None,
         pds_did: None,
         signing_key_hex: None,
-        service_tokens: ServiceTokens::default(),
+        service_tokens: ServiceTokens {
+            moderator_app_token: Some(MOD_APP_TOKEN.to_owned()),
+            ..ServiceTokens::default()
+        },
         peer_mod_policy: PeerModPolicy::default(),
         daemons: DaemonConfig::default(),
     }
@@ -225,9 +229,12 @@ impl ReporterAccessChecker for FakeReporterAccess {
     }
 }
 
+type VideoOutcome = fn() -> Result<Option<SpaceVideo>, LabelerCallError>;
+
 struct CountingHydratorClient {
     calls: AtomicUsize,
     snapshot: Value,
+    video: Option<VideoOutcome>,
 }
 
 #[async_trait]
@@ -283,6 +290,14 @@ impl LabelerXrpcClient for CountingHydratorClient {
         _: rsky_moderation::space_remote::SpaceGetBlob,
     ) -> Result<Option<rsky_moderation::space_remote::SpaceBlob>, LabelerCallError> {
         Ok(None)
+    }
+
+    async fn space_get_video(
+        &self,
+        _: &Did,
+        _: SpaceGetVideo,
+    ) -> Result<Option<SpaceVideo>, LabelerCallError> {
+        self.video.map_or(Ok(None), |outcome| outcome())
     }
 }
 
@@ -591,6 +606,7 @@ async fn pg_zero_public_leak_and_anti_oracle() {
     let hydrator = Arc::new(CountingHydratorClient {
         calls: AtomicUsize::new(0),
         snapshot: json!({"text": format!("snapshot {canary}")}),
+        video: None,
     });
     let allow_gate = Arc::new(SpaceReportGate::new(
         Arc::new(FakeReporterAccess {
@@ -901,6 +917,7 @@ async fn pg_zero_public_leak_and_anti_oracle() {
     let hydrator = Arc::new(CountingHydratorClient {
         calls: AtomicUsize::new(0),
         snapshot: json!({}),
+        video: None,
     });
     let deny_gate = Arc::new(SpaceReportGate::new(
         deny_checker.clone(),
@@ -1136,6 +1153,263 @@ async fn pg_record_and_blob_reads_enforce_read_scope_even_when_command_is_allowe
         .expect_err("out of scope blob");
     assert!(matches!(blob, ModError::HttpNotFound { .. }), "{blob:?}");
     assert_eq!(blob.http_status_code(), 404);
+}
+
+const VIDEO_CID: &str = "bafkreivideoclip";
+
+fn streamed_video() -> Result<Option<SpaceVideo>, LabelerCallError> {
+    Ok(Some(SpaceVideo {
+        playlist: "https://video.example.test/clip/playlist.m3u8".to_owned(),
+        thumbnail: "https://video.example.test/clip/thumbnail.jpg".to_owned(),
+    }))
+}
+
+fn insecure_video() -> Result<Option<SpaceVideo>, LabelerCallError> {
+    Ok(Some(SpaceVideo {
+        playlist: "http://video.example.test/clip/playlist.m3u8".to_owned(),
+        thumbnail: "https://video.example.test/clip/thumbnail.jpg".to_owned(),
+    }))
+}
+
+fn unreachable_video() -> Result<Option<SpaceVideo>, LabelerCallError> {
+    Err(LabelerCallError::Transient("video host down".to_owned()))
+}
+
+async fn video_host(
+    pool: &Pool,
+    labeler: &Did,
+    admin: &Did,
+    scope: SpaceReadFilter,
+    video: Option<VideoOutcome>,
+) -> OzoneHost {
+    let hydrator = Arc::new(CountingHydratorClient {
+        calls: AtomicUsize::new(0),
+        snapshot: json!({
+            "text": "clip",
+            "embed": {
+                "$type": "app.bsky.embed.video",
+                "video": {
+                    "$type": "blob",
+                    "ref": {"$link": VIDEO_CID},
+                    "mimeType": "video/mp4",
+                    "size": 1,
+                },
+            },
+        }),
+        video,
+    });
+    let gate = Arc::new(SpaceReportGate::new(
+        Arc::new(FakeReporterAccess {
+            allow: true,
+            ..Default::default()
+        }),
+        Some((hydrator as Arc<dyn LabelerXrpcClient>, labeler.clone())),
+    ));
+    fixture(pool, labeler, admin, scope, PeerModPolicy::default())
+        .await
+        .host
+        .with_space_report_gate(gate)
+}
+
+#[cfg(feature = "http")]
+mod video_route {
+    use super::{MOD_APP_TOKEN, VIDEO_CID};
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt as _;
+    use rsky_moderation::host::OzoneHost;
+    use rsky_moderation::http::auth_extract::{HEADER_MODERATOR_DID, HEADER_MOD_SERVICE_TOKEN};
+    use rsky_moderation::http::{build_router, AppState};
+    use rsky_moderation_core::{Did, ModSubject};
+    use rsky_oauth::service_jwt::{ServiceJwtError, SigningKeyResolver};
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
+
+    struct NoKeys;
+
+    #[async_trait]
+    impl SigningKeyResolver for NoKeys {
+        async fn resolve_signing_key(&self, _: &str, _: bool) -> Result<String, ServiceJwtError> {
+            Err(ServiceJwtError::KeyResolution("unused".to_owned()))
+        }
+    }
+
+    pub(super) async fn assert_served(host: OzoneHost, moderator: &Did, subject: &ModSubject) {
+        let router = build_router(AppState {
+            host: Arc::new(host),
+            key_resolver: Arc::new(NoKeys),
+            sequencer: None,
+        })
+        .expect("router");
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/xrpc/community.blacksky.moderation.getSpaceVideo?subjectUri={}&cid={VIDEO_CID}",
+                        subject.canonical_key()
+                    ))
+                    .header(HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN)
+                    .header(HEADER_MODERATOR_DID, moderator.as_str())
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        let body = resp.into_body().collect().await.expect("body").to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).expect("json"),
+            json!({
+                "playlist": "https://video.example.test/clip/playlist.m3u8",
+                "thumbnail": "https://video.example.test/clip/thumbnail.jpg",
+            })
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires-postgres"]
+async fn pg_space_video_links_require_reported_cid_read_scope_and_https() {
+    let pool = test_pool();
+    let p = pid();
+    let labeler = did(&format!("did:plc:vidlabeler{p}"));
+    let admin = did(&format!("did:plc:vidadmin{p}"));
+    let reporter = did(&format!("did:plc:vidreporter{p}"));
+    let space_did = format!("did:plc:vidspace{p}");
+    let space_a = space_ref(&space_did, SPACE_TYPE, "alpha");
+    let space_b = space_ref(&space_did, SPACE_TYPE, "beta");
+    let only = |space: &SpaceRef| SpaceReadFilter::Allow {
+        allowed_authority_types: Vec::new(),
+        allowed_space_uris: vec![space.to_string()],
+    };
+    let author = format!("did:plc:vidauthor{p}");
+    let (subject, raw) = space_record(&space_a, &author, "3k2yihcrp6f2c");
+    let caller = app(&admin);
+
+    let streamed = video_host(
+        &pool,
+        &labeler,
+        &admin,
+        only(&space_a),
+        Some(streamed_video),
+    )
+    .await;
+    streamed
+        .create_report(
+            &service(&reporter),
+            report(
+                &subject,
+                &raw,
+                "com.atproto.moderation.defs#reasonSpam",
+                "video report",
+            ),
+        )
+        .await
+        .expect("space report");
+
+    let links = streamed
+        .get_space_video(&caller, subject.clone(), VIDEO_CID)
+        .await
+        .expect("reported video");
+    assert_eq!(Some(links), streamed_video().expect("links"));
+
+    let unreported = streamed
+        .get_space_video(&caller, subject.clone(), "bafkreinotreported")
+        .await
+        .expect_err("unreported cid");
+    assert_eq!(unreported.http_status_code(), 404);
+
+    let out_of_scope = video_host(
+        &pool,
+        &labeler,
+        &admin,
+        only(&space_b),
+        Some(streamed_video),
+    )
+    .await
+    .get_space_video(&caller, subject.clone(), VIDEO_CID)
+    .await
+    .expect_err("out of scope");
+    assert_eq!(err_shape(&out_of_scope), err_shape(&unreported));
+
+    let not_streamed = video_host(&pool, &labeler, &admin, only(&space_a), None)
+        .await
+        .get_space_video(&caller, subject.clone(), VIDEO_CID)
+        .await
+        .expect_err("host without streaming links");
+    assert_eq!(err_shape(&not_streamed), err_shape(&unreported));
+
+    for (outcome, status) in [
+        (insecure_video as VideoOutcome, 502),
+        (unreachable_video as VideoOutcome, 503),
+    ] {
+        let err = video_host(&pool, &labeler, &admin, only(&space_a), Some(outcome))
+            .await
+            .get_space_video(&caller, subject.clone(), VIDEO_CID)
+            .await
+            .expect_err("unusable video");
+        assert_eq!(err.http_status_code(), status, "{err:?}");
+    }
+
+    let unconfigured = fixture(
+        &pool,
+        &labeler,
+        &admin,
+        only(&space_a),
+        PeerModPolicy::default(),
+    )
+    .await
+    .host;
+    let err = unconfigured
+        .get_space_video(&caller, subject.clone(), VIDEO_CID)
+        .await
+        .expect_err("no space client");
+    assert!(matches!(err, ModError::Unavailable(_)), "{err:?}");
+
+    let blank = streamed
+        .get_space_video(&caller, subject.clone(), "  ")
+        .await
+        .expect_err("blank cid");
+    assert!(matches!(blank, ModError::InvalidRequest(_)), "{blank:?}");
+    let public_subject = ModSubject::parse_record_uri(
+        &format!("at://{author}/app.bsky.feed.post/3k2yihcrp6f2c"),
+        None,
+    )
+    .expect("public subject");
+    let public = streamed
+        .get_space_video(&caller, public_subject, VIDEO_CID)
+        .await
+        .expect_err("public record");
+    assert!(matches!(public, ModError::InvalidRequest(_)), "{public:?}");
+    let anonymous = streamed
+        .get_space_video(&VerifiedCaller::Public, subject.clone(), VIDEO_CID)
+        .await
+        .expect_err("anonymous");
+    assert!(
+        matches!(anonymous, ModError::AuthRequired(_)),
+        "{anonymous:?}"
+    );
+    let basic = streamed
+        .get_space_video(
+            &VerifiedCaller::LegacyBasicAdmin,
+            subject.clone(),
+            VIDEO_CID,
+        )
+        .await
+        .expect_err("basic admin");
+    assert!(matches!(basic, ModError::Forbidden(_)), "{basic:?}");
+
+    #[cfg(feature = "http")]
+    video_route::assert_served(streamed, &admin, &subject).await;
 }
 
 #[tokio::test]

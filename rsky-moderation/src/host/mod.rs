@@ -465,6 +465,30 @@ impl OzoneHost {
         subject: ModSubject,
         cid: &str,
     ) -> Result<crate::space_remote::SpaceBlob, ModError> {
+        let (scope, cid) = self
+            .authorize_space_blob_read(caller, &subject, cid)
+            .await?;
+        space_handlers::do_space_get_blob(self, &scope, &subject, cid).await
+    }
+
+    pub async fn get_space_video(
+        &self,
+        caller: &VerifiedCaller,
+        subject: ModSubject,
+        cid: &str,
+    ) -> Result<crate::space_remote::SpaceVideo, ModError> {
+        let (scope, cid) = self
+            .authorize_space_blob_read(caller, &subject, cid)
+            .await?;
+        space_handlers::do_space_get_video(self, &scope, &subject, cid).await
+    }
+
+    async fn authorize_space_blob_read<'a>(
+        &self,
+        caller: &VerifiedCaller,
+        subject: &ModSubject,
+        cid: &'a str,
+    ) -> Result<(ReadScope, &'a str), ModError> {
         match caller {
             VerifiedCaller::Public => {
                 return Err(ModError::AuthRequired("authentication required".to_owned()));
@@ -480,7 +504,7 @@ impl OzoneHost {
         if cid.is_empty() {
             return Err(ModError::InvalidRequest("cid is required".to_owned()));
         }
-        let ModSubject::SpaceRecord { ref space, .. } = subject else {
+        let ModSubject::SpaceRecord { space, .. } = subject else {
             return Err(ModError::InvalidRequest(
                 "space blob requires a space record subject".to_owned(),
             ));
@@ -489,7 +513,7 @@ impl OzoneHost {
         if !scope.space_access().allows_space(space) {
             return Err(space_handlers::space_blob_not_found());
         }
-        space_handlers::do_space_get_blob(self, &scope, &subject, cid).await
+        Ok((scope, cid))
     }
 
     pub async fn get_config(&self, caller: &VerifiedCaller) -> Result<serde_json::Value, ModError> {

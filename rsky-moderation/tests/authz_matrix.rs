@@ -879,10 +879,11 @@ fn state_with(authorizer: Arc<dyn ModerationAuthorizer>) -> AppState {
 }
 
 #[expect(clippy::expect_used, reason = "test HTTP request helper")]
-async fn get_space_blob_status(headers: &[(&str, &str)]) -> (StatusCode, usize) {
+async fn space_media_status(method: &str, headers: &[(&str, &str)]) -> (StatusCode, usize) {
     let deny = Arc::new(DenyAllAuthorizer::new());
     let app = build_router(state_with(deny.clone())).expect("router");
-    let mut req = Request::builder().method("GET").uri(SPACE_BLOB_URI);
+    let uri = SPACE_BLOB_URI.replace("getSpaceBlob", method);
+    let mut req = Request::builder().method("GET").uri(uri);
     for (name, value) in headers {
         req = req.header(*name, *value);
     }
@@ -894,45 +895,51 @@ async fn get_space_blob_status(headers: &[(&str, &str)]) -> (StatusCode, usize) 
 }
 
 #[tokio::test]
-async fn get_space_blob_bearer_is_bound_to_get_space_blob_lxm() {
-    for wrong_lxm in [
-        "com.atproto.moderation.createReport",
-        "tools.ozone.moderation.getRecord",
-        "tools.ozone.moderation.getSpaceBlob",
+async fn space_media_bearer_is_bound_to_its_own_lxm() {
+    for (method, sibling) in [
+        ("getSpaceBlob", "getSpaceVideo"),
+        ("getSpaceVideo", "getSpaceBlob"),
     ] {
-        let wrong = format!("Bearer {}", make_jwt(MOD_DID, LABELER_DID, wrong_lxm));
-        assert_eq!(
-            get_space_blob_status(&[("authorization", &wrong)]).await,
-            (StatusCode::UNAUTHORIZED, 0),
-            "a JWT minted for {wrong_lxm} must fail before authorization"
+        for wrong_lxm in [
+            "com.atproto.moderation.createReport".to_owned(),
+            "tools.ozone.moderation.getRecord".to_owned(),
+            format!("tools.ozone.moderation.{method}"),
+            format!("community.blacksky.moderation.{sibling}"),
+        ] {
+            let wrong = format!("Bearer {}", make_jwt(MOD_DID, LABELER_DID, &wrong_lxm));
+            assert_eq!(
+                space_media_status(method, &[("authorization", &wrong)]).await,
+                (StatusCode::UNAUTHORIZED, 0),
+                "a JWT minted for {wrong_lxm} must fail {method} before authorization"
+            );
+        }
+
+        let right = format!(
+            "Bearer {}",
+            make_jwt(
+                MOD_DID,
+                LABELER_DID,
+                &format!("community.blacksky.moderation.{method}"),
+            )
+        );
+        let (status, authz_calls) = space_media_status(method, &[("authorization", &right)]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(authz_calls >= 1, "{method} JWT must reach the authorizer");
+
+        let (status, authz_calls) = space_media_status(
+            method,
+            &[
+                (HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN),
+                (HEADER_MODERATOR_DID, MOD_DID),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            authz_calls >= 1,
+            "delegated caller must reach the authorizer for {method}"
         );
     }
-
-    let right = format!(
-        "Bearer {}",
-        make_jwt(
-            MOD_DID,
-            LABELER_DID,
-            "community.blacksky.moderation.getSpaceBlob",
-        )
-    );
-    let (status, authz_calls) = get_space_blob_status(&[("authorization", &right)]).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(
-        authz_calls >= 1,
-        "getSpaceBlob JWT must reach the authorizer"
-    );
-
-    let (status, authz_calls) = get_space_blob_status(&[
-        (HEADER_MOD_SERVICE_TOKEN, MOD_APP_TOKEN),
-        (HEADER_MODERATOR_DID, MOD_DID),
-    ])
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(
-        authz_calls >= 1,
-        "delegated caller must reach the authorizer"
-    );
 }
 
 #[tokio::test]

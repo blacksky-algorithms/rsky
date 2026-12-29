@@ -96,6 +96,21 @@ pub struct SpaceGetBlob {
     pub subject_uri: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceGetVideo {
+    pub space: String,
+    pub repo: String,
+    pub cid: String,
+    pub subject_uri: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceVideo {
+    pub playlist: String,
+    pub thumbnail: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BlobIntegrity {
     /// Raw bytes from an untrusted host (e.g. a user PDS): `validate_space_blob`
@@ -182,6 +197,16 @@ pub trait LabelerXrpcClient: Send + Sync {
         labeler_did: &Did,
         req: SpaceGetBlob,
     ) -> Result<Option<SpaceBlob>, LabelerCallError>;
+
+    /// Streaming links for a video blob. Hosts whose video is only reachable
+    /// as a plain blob keep this default and serve it through `space_get_blob`.
+    async fn space_get_video(
+        &self,
+        _labeler_did: &Did,
+        _req: SpaceGetVideo,
+    ) -> Result<Option<SpaceVideo>, LabelerCallError> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,6 +369,14 @@ impl LabelerXrpcClient for RemoteAtprotoSpaceAdapter {
             b.integrity = BlobIntegrity::RawCid;
             b
         }))
+    }
+
+    async fn space_get_video(
+        &self,
+        labeler_did: &Did,
+        req: SpaceGetVideo,
+    ) -> Result<Option<SpaceVideo>, LabelerCallError> {
+        self.inner.space_get_video(labeler_did, req).await
     }
 }
 
@@ -1165,6 +1198,16 @@ mod tests {
                     "image/jpeg".to_owned(),
                 )))
             }
+            async fn space_get_video(
+                &self,
+                _: &Did,
+                req: SpaceGetVideo,
+            ) -> Result<Option<SpaceVideo>, LabelerCallError> {
+                Ok(Some(SpaceVideo {
+                    playlist: format!("https://video.example.test/{}/playlist.m3u8", req.cid),
+                    thumbnail: format!("https://video.example.test/{}/thumbnail.jpg", req.cid),
+                }))
+            }
         }
 
         let parsed: SpaceGetBlob = serde_json::from_value(serde_json::json!({
@@ -1190,6 +1233,31 @@ mod tests {
             .expect("blob ok")
             .expect("some blob");
         assert_eq!(blob.integrity, BlobIntegrity::RawCid);
+
+        let video_req = || {
+            SpaceGetVideo {
+            space: "at:space/did:plc:space0000000000000000001/app.example.space/s1".to_owned(),
+            repo: "did:plc:author000000000000000001".to_owned(),
+            cid: "bafkreivideo".to_owned(),
+            subject_uri: "at:space/did:plc:space0000000000000000001/app.example.space/s1/did:plc:author000000000000000001/app.example.post/1".to_owned(),
+        }
+        };
+        let video = rt
+            .block_on(adapter.space_get_video(&labeler_did, video_req()))
+            .expect("video ok");
+        assert_eq!(
+            video,
+            Some(SpaceVideo {
+                playlist: "https://video.example.test/bafkreivideo/playlist.m3u8".to_owned(),
+                thumbnail: "https://video.example.test/bafkreivideo/thumbnail.jpg".to_owned(),
+            })
+        );
+
+        let without_streaming = FailingHydrator("unused".to_owned());
+        let absent = rt
+            .block_on(without_streaming.space_get_video(&labeler_did, video_req()))
+            .expect("default ok");
+        assert_eq!(absent, None);
         Ok(())
     }
 }
