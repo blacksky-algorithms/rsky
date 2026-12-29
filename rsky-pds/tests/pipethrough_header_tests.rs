@@ -2,9 +2,11 @@
 //!
 //! Written for blacksky-algorithms/rsky#411 as a safety net *before* the body
 //! headers move, so that the current behaviour of every path is pinned and an
-//! unintended change fails loudly. Every test here passes against the code as
-//! it stands today; the one assertion expected to change when #411 is fixed is
-//! marked at its definition.
+//! unintended change fails loudly. They were committed first, in `b36e5ac2`,
+//! where every one of them passed against the unchanged code. The assertions
+//! the change deliberately inverts were rewritten at that point and say so at
+//! their definitions, so against the base branch today the bodyless
+//! `content-type` tests fail -- that difference is what this file records.
 //!
 //! The PDS relays through three functions, and the body is optional in two:
 //!
@@ -301,8 +303,9 @@ async fn post_report(client: &Client, token: &str) -> Value {
 
 /// The guard for #411: this path rebuilds the body itself, so whatever happens
 /// to the shared forward list, the upstream must still be told the body is
-/// JSON. Today that comes from the caller's forwarded header; after #411 it
-/// must come from the path that serialized it. Either way, this must hold.
+/// JSON. Before #411 that came from the caller's forwarded header, which was
+/// accurate only by luck; it now comes from the path that serialized the body
+/// and therefore knows what it produced. Either way, this must hold.
 #[tokio::test]
 async fn a_proxied_report_tells_the_upstream_the_body_is_json() {
     let (_dir, client, token) = signed_in_client().await;
