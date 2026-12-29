@@ -1,0 +1,369 @@
+//! What headers actually reach an upstream, on each of the three relay paths.
+//!
+//! Written for blacksky-algorithms/rsky#411 as a safety net *before* the body
+//! headers move, so that the current behaviour of every path is pinned and an
+//! unintended change fails loudly. Every test here passes against the code as
+//! it stands today; the one assertion expected to change when #411 is fixed is
+//! marked at its definition.
+//!
+//! The PDS relays through three functions, and the body is optional in two:
+//!
+//! | function                   | caller                        | body            |
+//! |----------------------------|-------------------------------|-----------------|
+//! | `pipethrough`              | `get_record`, `get_feed`, ... | none            |
+//! | `pipethrough_procedure`    | the catch-all GET forwarder   | none            |
+//! | `pipethrough_procedure`    | `createReport`                | re-serialized   |
+//! | `pipethrough_procedure_post` | the catch-all POST forwarder | caller's bytes |
+//!
+//! Byte-level fidelity of the POST path is covered by
+//! `pipethrough_post_body_tests.rs`; this file is only about headers.
+
+mod common;
+
+use rocket::http::{ContentType, Header, Status};
+use rocket::local::asynchronous::Client;
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::Once;
+
+const ACCOUNT_DID: &str = "did:plc:khvyd3oiw46vif5gm7hijslk";
+/// A method this PDS does not serve itself, so a catch-all forwarder takes it.
+const PING: &str = "/xrpc/xyz.example.ping";
+
+static UPSTREAM: Once = Once::new();
+
+/// Echoes the request back as JSON: the method, the path, and every header it
+/// arrived with, lowercased. Repeated headers are joined with `, ` so a test
+/// can tell "absent" from "present twice".
+fn start_mock_upstream() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut raw: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 4096];
+            let head_end = loop {
+                if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break raw.len();
+                }
+                raw.extend_from_slice(&buf[..n]);
+            };
+            let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+            let mut headers = serde_json::Map::new();
+            for line in head.lines().skip(1) {
+                let Some((key, value)) = line.split_once(':') else {
+                    continue;
+                };
+                let key = key.trim().to_ascii_lowercase();
+                let value = value.trim().to_string();
+                match headers.get(&key) {
+                    Some(Value::String(prev)) => {
+                        headers.insert(key, Value::String(format!("{prev}, {value}")));
+                    }
+                    _ => {
+                        headers.insert(key, Value::String(value));
+                    }
+                }
+            }
+            let want: usize = headers
+                .get("content-length")
+                .and_then(|v| v.as_str())
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let mut body: Vec<u8> = raw[head_end..].to_vec();
+            while body.len() < want {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buf[..n]);
+            }
+            let mut words = head.split_whitespace();
+            let method = words.next().unwrap_or("").to_string();
+            let path = words.next().unwrap_or("").to_string();
+            let echo = json!({
+                "method": method,
+                "path": path,
+                "headers": Value::Object(headers),
+                "body": String::from_utf8_lossy(&body).to_string(),
+                "bodyLen": body.len(),
+            })
+            .to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{echo}",
+                echo.len()
+            );
+        }
+    });
+    port
+}
+
+/// One mock stands in for the appview, the mod service and the report service,
+/// so every relay path in this file lands on the same echo.
+fn configure_upstreams() {
+    UPSTREAM.call_once(|| {
+        let port = start_mock_upstream();
+        let url = format!("http://127.0.0.1:{port}");
+        // lets the outbound safe-client reach a plain-http loopback address
+        std::env::set_var("PDS_DEV_MODE", "true");
+        std::env::set_var("PDS_BSKY_APP_VIEW_URL", &url);
+        std::env::set_var("PDS_BSKY_APP_VIEW_DID", "did:web:upstream.invalid");
+        std::env::set_var("PDS_MOD_SERVICE_URL", &url);
+        std::env::set_var("PDS_MOD_SERVICE_DID", "did:web:upstream.invalid");
+        std::env::set_var("PDS_REPORT_SERVICE_URL", &url);
+        std::env::set_var("PDS_REPORT_SERVICE_DID", "did:web:upstream.invalid");
+    });
+}
+
+async fn signed_in_client() -> (tempfile::TempDir, Client, String) {
+    configure_upstreams();
+    let (dir, client) = common::get_client().await;
+    let (identifier, password) = common::create_account(&client).await;
+    client
+        .rocket()
+        .state::<rsky_pds::account_manager::AccountManager>()
+        .unwrap()
+        .activate_account(ACCOUNT_DID)
+        .await
+        .unwrap();
+    let response = client
+        .post("/xrpc/com.atproto.server.createSession")
+        .header(ContentType::JSON)
+        .body(json!({ "identifier": identifier, "password": password }).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let body: Value = response.into_json().await.unwrap();
+    let token = body["accessJwt"].as_str().unwrap().to_owned();
+    (dir, client, token)
+}
+
+fn auth(token: &str) -> Header<'static> {
+    Header::new("Authorization", format!("Bearer {token}"))
+}
+
+/// The header as the upstream saw it, or `None` if it never arrived.
+fn seen<'a>(echo: &'a Value, name: &str) -> Option<&'a str> {
+    echo["headers"][name].as_str()
+}
+
+// ---------------------------------------------------------------------------
+// the catch-all GET forwarder -> pipethrough_procedure with no body
+// ---------------------------------------------------------------------------
+
+/// A proxied GET carries no body, so there is nothing for a body header to
+/// describe. Pinning the whole shape here: method, path and empty body.
+#[tokio::test]
+async fn a_proxied_get_reaches_the_upstream_with_no_body() {
+    let (_dir, client, token) = signed_in_client().await;
+    let response = client.get(PING).header(auth(&token)).dispatch().await;
+    assert_eq!(response.status(), Status::Ok);
+    let echo: Value = response.into_json().await.unwrap();
+    assert_eq!(echo["method"], json!("GET"));
+    assert_eq!(echo["path"], json!(PING));
+    assert_eq!(echo["bodyLen"], json!(0));
+}
+
+/// The shared forward list is not only about the body headers. These three
+/// must keep arriving however the body headers are rearranged.
+#[tokio::test]
+async fn a_proxied_get_forwards_the_shared_request_headers() {
+    let (_dir, client, token) = signed_in_client().await;
+    let response = client
+        .get(PING)
+        .header(auth(&token))
+        .header(Header::new("accept-language", "en-GB"))
+        .header(Header::new(
+            "atproto-accept-labelers",
+            "did:web:labeler.invalid",
+        ))
+        .header(Header::new("x-bsky-topics", "topic-a"))
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let echo: Value = response.into_json().await.unwrap();
+    assert_eq!(seen(&echo, "accept-language"), Some("en-GB"));
+    assert_eq!(
+        seen(&echo, "atproto-accept-labelers"),
+        Some("did:web:labeler.invalid")
+    );
+    assert_eq!(seen(&echo, "x-bsky-topics"), Some("topic-a"));
+}
+
+/// **This is the assertion #411 is expected to invert.**
+///
+/// Today `content-type` sits in the shared forward list, so a GET that happens
+/// to carry one relays it to the upstream even though no body is being sent.
+/// When the body headers move next to the body, this becomes `None` — at which
+/// point this test should be rewritten to assert absence, not deleted.
+#[tokio::test]
+async fn a_proxied_get_currently_forwards_a_pointless_content_type() {
+    let (_dir, client, token) = signed_in_client().await;
+    let response = client
+        .get(PING)
+        .header(auth(&token))
+        .header(ContentType::JSON)
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let echo: Value = response.into_json().await.unwrap();
+    assert_eq!(
+        seen(&echo, "content-type"),
+        Some("application/json"),
+        "current behaviour changed; see rsky#411"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// createReport -> pipethrough_procedure with a re-serialized body
+// ---------------------------------------------------------------------------
+
+fn report_input() -> Value {
+    json!({
+        "reasonType": "com.atproto.moderation.defs#reasonSpam",
+        "reason": "spam",
+        "subject": {
+            "$type": "com.atproto.admin.defs#repoRef",
+            "did": "did:plc:khvyd3oiw46vif5gm7hijslk"
+        }
+    })
+}
+
+async fn post_report(client: &Client, token: &str) -> Value {
+    let response = client
+        .post("/xrpc/com.atproto.moderation.createReport")
+        .header(auth(token))
+        .header(ContentType::JSON)
+        .body(report_input().to_string())
+        .dispatch()
+        .await;
+    assert_eq!(
+        response.status(),
+        Status::Ok,
+        "createReport did not reach the mock upstream"
+    );
+    response.into_json().await.unwrap()
+}
+
+/// The guard for #411: this path rebuilds the body itself, so whatever happens
+/// to the shared forward list, the upstream must still be told the body is
+/// JSON. Today that comes from the caller's forwarded header; after #411 it
+/// must come from the path that serialized it. Either way, this must hold.
+#[tokio::test]
+async fn a_proxied_report_tells_the_upstream_the_body_is_json() {
+    let (_dir, client, token) = signed_in_client().await;
+    let echo = post_report(&client, &token).await;
+    assert_eq!(
+        seen(&echo, "content-type"),
+        Some("application/json"),
+        "the upstream was not told the re-serialized body is JSON"
+    );
+}
+
+/// What reaches the upstream is this PDS's re-serialization of the typed
+/// input, not the caller's bytes. Pinned so that moving the headers does not
+/// quietly change the body alongside them.
+#[tokio::test]
+async fn a_proxied_report_sends_the_reserialized_input() {
+    let (_dir, client, token) = signed_in_client().await;
+    let echo = post_report(&client, &token).await;
+    let sent: Value = serde_json::from_str(echo["body"].as_str().unwrap())
+        .expect("upstream did not receive a JSON body");
+    assert_eq!(sent["reasonType"], report_input()["reasonType"]);
+    assert_eq!(sent["subject"]["did"], report_input()["subject"]["did"]);
+    assert!(echo["bodyLen"].as_u64().unwrap() > 0);
+}
+
+/// A body is being sent, so the upstream must be able to tell how long it is.
+/// `reqwest` derives this from the real bytes rather than relaying the
+/// caller's value; #411 should not change that.
+#[tokio::test]
+async fn a_proxied_report_sends_a_content_length_matching_the_body() {
+    let (_dir, client, token) = signed_in_client().await;
+    let echo = post_report(&client, &token).await;
+    let declared: u64 = seen(&echo, "content-length")
+        .expect("no content-length reached the upstream")
+        .parse()
+        .expect("content-length was not a number");
+    assert_eq!(declared, echo["bodyLen"].as_u64().unwrap());
+}
+
+/// The shared headers must survive on this path too.
+#[tokio::test]
+async fn a_proxied_report_forwards_the_shared_request_headers() {
+    let (_dir, client, token) = signed_in_client().await;
+    let response = client
+        .post("/xrpc/com.atproto.moderation.createReport")
+        .header(auth(&token))
+        .header(ContentType::JSON)
+        .header(Header::new("accept-language", "en-GB"))
+        .body(report_input().to_string())
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let echo: Value = response.into_json().await.unwrap();
+    assert_eq!(seen(&echo, "accept-language"), Some("en-GB"));
+}
+
+// ---------------------------------------------------------------------------
+// the catch-all POST forwarder -> pipethrough_procedure_post, caller's bytes
+// ---------------------------------------------------------------------------
+
+/// The caller's own `content-type` describes the caller's bytes, which is what
+/// this path relays. It must keep arriving unchanged.
+#[tokio::test]
+async fn a_proxied_post_forwards_the_callers_content_type() {
+    let (_dir, client, token) = signed_in_client().await;
+    let response = client
+        .post(PING)
+        .header(auth(&token))
+        .header(ContentType::Plain)
+        .body("hello world")
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let echo: Value = response.into_json().await.unwrap();
+    assert_eq!(
+        seen(&echo, "content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(echo["body"], json!("hello world"));
+}
+
+/// Added by #392 and set beside the body there. It must stay set beside the
+/// body when `content-type` joins it.
+#[tokio::test]
+async fn a_proxied_post_forwards_the_callers_content_encoding() {
+    let (_dir, client, token) = signed_in_client().await;
+    let response = client
+        .post(PING)
+        .header(auth(&token))
+        .header(ContentType::Plain)
+        .header(Header::new("Content-Encoding", "gzip"))
+        .body("hello world")
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let echo: Value = response.into_json().await.unwrap();
+    assert_eq!(seen(&echo, "content-encoding"), Some("gzip"));
+}
+
+/// A bodyless POST is a valid call (see #372). Nothing should claim an
+/// encoding for a body that is not there.
+#[tokio::test]
+async fn a_proxied_post_with_no_body_claims_no_content_encoding() {
+    let (_dir, client, token) = signed_in_client().await;
+    let response = client.post(PING).header(auth(&token)).dispatch().await;
+    assert_eq!(response.status(), Status::Ok);
+    let echo: Value = response.into_json().await.unwrap();
+    assert_eq!(seen(&echo, "content-encoding"), None);
+    assert_eq!(echo["bodyLen"], json!(0));
+}
