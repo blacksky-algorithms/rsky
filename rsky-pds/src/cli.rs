@@ -219,6 +219,7 @@ pub struct Maintenance {
     pub lock_dir: LockDir,
     blobstores: BlobstoreFactory,
     generations_location: String,
+    blob_scans_db_location: String,
     coexistence: bool,
 }
 
@@ -271,6 +272,7 @@ impl Maintenance {
             lock_dir,
             blobstores,
             generations_location: cfg.service_db.blob_generations_db_location.clone(),
+            blob_scans_db_location: cfg.service_db.blob_scans_db_location.clone(),
             coexistence: cfg.service.coexistence,
         })
     }
@@ -351,14 +353,6 @@ struct RepairFile {
 
 /// The command's JSON result and the process exit code it warrants.
 pub async fn run(command: Command) -> Result<(serde_json::Value, i32)> {
-    if matches!(command, Command::RequeueFailedBlobScans) {
-        let cfg = env_to_cfg();
-        let queue =
-            crate::blob_scan::queue::ScanQueue::open(&cfg.service_db.blob_scans_db_location)
-                .await?;
-        let requeued = queue.requeue_failed(chrono::Utc::now()).await?;
-        return Ok((serde_json::json!({ "requeued": requeued }), 0));
-    }
     let maintenance = Maintenance::from_env().await?;
     match command {
         Command::Drain { did, timeout } => {
@@ -529,7 +523,13 @@ pub async fn run(command: Command) -> Result<(serde_json::Value, i32)> {
                 code,
             ))
         }
-        Command::RequeueFailedBlobScans => unreachable!(),
+        Command::RequeueFailedBlobScans => {
+            let queue =
+                crate::blob_scan::queue::ScanQueue::open(&maintenance.blob_scans_db_location)
+                    .await?;
+            let requeued = queue.requeue_failed(chrono::Utc::now()).await?;
+            Ok((serde_json::json!({ "requeued": requeued }), 0))
+        }
     }
 }
 
@@ -665,6 +665,10 @@ mod tests {
             Command::RecordRestore {
                 did: "did:plc:a".to_owned()
             }
+        );
+        assert_eq!(
+            parse(&["--requeue-failed-blob-scans"]).unwrap().unwrap(),
+            Command::RequeueFailedBlobScans
         );
     }
 

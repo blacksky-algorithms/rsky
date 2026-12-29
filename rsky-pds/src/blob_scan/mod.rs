@@ -78,9 +78,6 @@ impl MimeAllowlist {
             .split(',')
             .map(MimePattern::parse)
             .collect::<Result<Vec<_>>>()?;
-        if patterns.is_empty() {
-            bail!("PDS_BLOB_SCAN_MIME_TYPES must list at least one MIME pattern");
-        }
         Ok(MimeAllowlist(patterns))
     }
 
@@ -620,5 +617,10 @@ mod tests {
             .await
             .unwrap();
         scans.withdraw(&job).await;
+
+        let any = MimeAllowlist::parse("*/*").unwrap();
+        assert!(any.matches("application/octet-stream"));
+        assert!(MimeAllowlist::parse("*/png").is_err());
+        assert!(MimeAllowlist::parse("image/png/extra").is_err());
     }
 }

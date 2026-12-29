@@ -1477,5 +1477,24 @@ mod tests {
         disk.quarantine(qcid).await.unwrap();
         disk.delete_all().unwrap().await.unwrap();
         assert!(disk.has_quarantined(qcid).await.unwrap());
+
+        // GenerationAware forwards copy_object, move_object, and delete_temp
+        let tmp_key = store.put_temp(b"ga-tmp".to_vec()).await.unwrap();
+        let src = store.object_key(ObjectKind::Temp, &tmp_key, 0);
+        let copied = store.object_key(ObjectKind::Temp, "ga-copy", 0);
+        let moved = store.object_key(ObjectKind::Temp, "ga-move", 0);
+        store
+            .copy_object(src.clone(), copied.clone())
+            .await
+            .unwrap();
+        assert_eq!(store.get_object(copied.clone()).await.unwrap(), b"ga-tmp");
+        store
+            .move_object(copied.clone(), moved.clone())
+            .await
+            .unwrap();
+        assert!(!store.object_exists(copied).await.unwrap());
+        assert_eq!(store.get_object(moved).await.unwrap(), b"ga-tmp");
+        store.delete_temp(tmp_key).await.unwrap();
+        assert!(!store.object_exists(src).await.unwrap());
     }
 }

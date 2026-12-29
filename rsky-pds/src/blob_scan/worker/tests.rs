@@ -1132,3 +1132,207 @@ async fn deleted_actor_blobs_are_quarantined_on_reject_and_cleaned_on_allow() {
     assert!(!store.has_stored(ok_cid).await.unwrap());
     assert!(!store.has_quarantined(ok_cid).await.unwrap());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edge_paths_for_worker_and_blob_deletion() {
+    use aws_sdk_s3::primitives::ByteStream;
+    use futures::future::BoxFuture;
+
+    struct FailingDeleteAndGetStore {
+        inner: Arc<dyn BlobStore>,
+        fail_get_bytes: bool,
+        fail_deletes: bool,
+    }
+
+    impl BlobStore for FailingDeleteAndGetStore {
+        fn put_temp(&self, bytes: Vec<u8>) -> BoxFuture<'_, Result<String>> {
+            self.inner.put_temp(bytes)
+        }
+        fn put_temp_from_path(&self, path: std::path::PathBuf) -> BoxFuture<'_, Result<String>> {
+            self.inner.put_temp_from_path(path)
+        }
+        fn make_permanent(&self, key: String, cid: Cid) -> BoxFuture<'_, Result<()>> {
+            self.inner.make_permanent(key, cid)
+        }
+        fn put_permanent(&self, cid: Cid, bytes: Vec<u8>) -> BoxFuture<'_, Result<()>> {
+            self.inner.put_permanent(cid, bytes)
+        }
+        fn quarantine(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
+            self.inner.quarantine(cid)
+        }
+        fn unquarantine(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
+            self.inner.unquarantine(cid)
+        }
+        fn get_bytes(&self, cid: Cid) -> BoxFuture<'_, Result<Vec<u8>>> {
+            if self.fail_get_bytes {
+                Box::pin(async { anyhow::bail!("500 storage error") })
+            } else {
+                self.inner.get_bytes(cid)
+            }
+        }
+        fn get_stream(&self, cid: Cid) -> BoxFuture<'_, Result<ByteStream>> {
+            self.inner.get_stream(cid)
+        }
+        fn has_temp(&self, key: String) -> BoxFuture<'_, Result<bool>> {
+            self.inner.has_temp(key)
+        }
+        fn has_stored(&self, cid: Cid) -> BoxFuture<'_, Result<bool>> {
+            self.inner.has_stored(cid)
+        }
+        fn delete(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
+            if self.fail_deletes {
+                Box::pin(async { anyhow::bail!("delete failed") })
+            } else {
+                self.inner.delete(cid)
+            }
+        }
+        fn delete_temp(&self, key: String) -> BoxFuture<'_, Result<()>> {
+            if self.fail_deletes {
+                Box::pin(async { anyhow::bail!("delete_temp failed") })
+            } else {
+                self.inner.delete_temp(key)
+            }
+        }
+        fn delete_many(&self, cids: Vec<Cid>) -> BoxFuture<'_, Result<()>> {
+            self.inner.delete_many(cids)
+        }
+        fn make_permanent_copy_only(&self, key: String, cid: Cid) -> BoxFuture<'_, Result<()>> {
+            self.inner.make_permanent_copy_only(key, cid)
+        }
+        fn has_quarantined(&self, cid: Cid) -> BoxFuture<'_, Result<bool>> {
+            self.inner.has_quarantined(cid)
+        }
+        fn restore_copy_only(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
+            self.inner.restore_copy_only(cid)
+        }
+        fn object_key(&self, kind: ObjectKind, id: &str, generation: u32) -> String {
+            self.inner.object_key(kind, id, generation)
+        }
+        fn get_object(&self, _key: String) -> BoxFuture<'_, Result<Vec<u8>>> {
+            Box::pin(async { anyhow::bail!("403 temp forbidden") })
+        }
+    }
+
+    // 1. ActorStore::delete_blobs deletes non-pending blobs while skipping pending ones,
+    //    and track_untethered_blob logs warnings when discard_temp fails for superseded & unadopted temps.
+    let w = world().await;
+    let failing_store: Arc<dyn BlobStore> = Arc::new(FailingDeleteAndGetStore {
+        inner: w.blobstore(),
+        fail_get_bytes: false,
+        fail_deletes: true,
+    });
+    let tx = w
+        .store
+        .transact(DID.to_owned(), failing_store.clone())
+        .await
+        .unwrap();
+    let m1 = tx
+        .blob
+        .upload_blob_and_get_metadata("image/jpeg".to_owned(), b"dup-bytes".to_vec())
+        .await
+        .unwrap();
+    tx.blob.track_untethered_blob(m1).await.unwrap();
+    let m2 = tx
+        .blob
+        .upload_blob_and_get_metadata("image/jpeg".to_owned(), b"dup-bytes".to_vec())
+        .await
+        .unwrap();
+    let (m2_temp, m2_cid) = (m2.temp_key.clone(), m2.cid);
+    tx.blob.track_untethered_blob(m2).await.unwrap();
+    // Promote to permanent and upload again to trigger unadopted temp discard warning.
+    failing_store.make_permanent(m2_temp, m2_cid).await.unwrap();
+    let m3 = tx
+        .blob
+        .upload_blob_and_get_metadata("image/jpeg".to_owned(), b"dup-bytes".to_vec())
+        .await
+        .unwrap();
+    tx.blob.track_untethered_blob(m3).await.unwrap();
+    drop(tx);
+
+    // Upload a pending blob and destroy the actor: non-pending dup-bytes gets deleted,
+    // pending blob is skipped and then quarantined from permanent storage.
+    let pending_blob = w.upload(b"perm-before-delete").await;
+    let pending_cid = pending_blob.get_cid().unwrap();
+    let job = w.queue.due(Utc::now(), 1).await.unwrap().pop().unwrap();
+    w.blobstore()
+        .make_permanent(job.temp_key.clone().unwrap(), pending_cid)
+        .await
+        .unwrap();
+    w.store.destroy(DID, w.blobstore()).await.unwrap();
+    assert!(!w.blobstore().has_stored(m2_cid).await.unwrap());
+    assert!(w.blobstore().has_stored(pending_cid).await.unwrap());
+
+    // Reject for deleted actor with permanent stored blob quarantines from stored.
+    w.scanner.answer(Ok(ScanVerdict::Reject {
+        reason: "csam".to_owned(),
+        rule: None,
+        reference_id: None,
+    }));
+    w.worker.pass().await.unwrap();
+    assert!(w.blobstore().has_quarantined(pending_cid).await.unwrap());
+
+    // cleanup_deleted_actor_blob logs both delete_temp and delete errors on a deleted actor.
+    w.worker
+        .cleanup_deleted_actor_blob(&job, pending_cid, &failing_store)
+        .await;
+
+    // 2. read() returns temp_error when stored is NotFound, and returns stored error when get_bytes fails.
+    let w2 = world().await;
+    let cid2 = w2.upload(b"only-temp").await.get_cid().unwrap();
+    let job2 = w2.queue.due(Utc::now(), 1).await.unwrap().pop().unwrap();
+    let temp_err_store: Arc<dyn BlobStore> = Arc::new(FailingDeleteAndGetStore {
+        inner: w2.blobstore(),
+        fail_get_bytes: false,
+        fail_deletes: false,
+    });
+    assert!(w2.worker.read(&temp_err_store, &job2, cid2).await.is_err());
+
+    let get_err_store: Arc<dyn BlobStore> = Arc::new(FailingDeleteAndGetStore {
+        inner: w2.blobstore(),
+        fail_get_bytes: true,
+        fail_deletes: false,
+    });
+    assert!(w2.worker.read(&get_err_store, &job2, cid2).await.is_err());
+
+    // 3. scan() returns "gone" when reject() finds deleted actor with no remaining blobs.
+    let w3 = world().await;
+    let cid3 = w3.upload(b"vanish-mid-scan").await.get_cid().unwrap();
+    let job3 = w3.queue.due(Utc::now(), 1).await.unwrap().pop().unwrap();
+    let temp3 = job3.temp_key.clone().unwrap();
+    let store3 = w3.store.clone();
+    let bs3 = w3.blobstore();
+    let handle = tokio::runtime::Handle::current();
+    *w3.scanner.hook.lock().unwrap() = Some(Box::new(move || {
+        let store3 = store3.clone();
+        let bs3 = bs3.clone();
+        let temp3 = temp3.clone();
+        tokio::task::block_in_place(|| {
+            handle.block_on(async {
+                store3.unlink(DID).await.unwrap();
+                let _ = bs3.delete_temp(temp3).await;
+                let _ = bs3.delete(cid3).await;
+            });
+        });
+    }));
+    w3.scanner.answer(Ok(ScanVerdict::Reject {
+        reason: "csam".to_owned(),
+        rule: None,
+        reference_id: None,
+    }));
+    w3.worker.pass().await.unwrap();
+    assert_eq!(w3.depth().await, (0, 0));
+
+    // 4. drain_once returns Err(failure) when process fails to settle while depth() still succeeds.
+    let w4 = world().await;
+    w4.upload(b"delete-blocked").await;
+    let db_path = w4.dir.path().join("rsky/blob-scans.sqlite");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "CREATE TRIGGER block_delete BEFORE DELETE ON blob_scan_job \
+         BEGIN SELECT RAISE(ABORT, 'delete blocked'); END;",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    assert!(w4.worker.pass().await.is_err());
+}

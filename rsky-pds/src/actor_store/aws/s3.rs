@@ -837,5 +837,99 @@ mod tests {
             .await;
         let err = store.get_bytes(broken_cid).await.unwrap_err();
         assert!(err.downcast_ref::<BlobNotFoundError>().is_none());
+
+        // Non-ServiceError (connection refused) propagates without panicking
+        let bad_cfg = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url("http://127.0.0.1:1")
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::SharedCredentialsProvider::new(
+                aws_sdk_s3::config::Credentials::new("k", "s", None, None, "test"),
+            ))
+            .build();
+        let bad_store = S3BlobStore::new(
+            "did:example:alice".to_owned(),
+            &bad_cfg,
+            Some("bucket".to_owned()),
+            false,
+        );
+        assert!(bad_store.get_bytes(broken_cid).await.is_err());
+
+        // BlobStore::copy_object, BlobStore::move_object, and S3BlobStore::make_permanent
+        Mock::given(method("HEAD"))
+            .and(path("/bucket/move-dst"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/bucket/copy-dst"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<CopyObjectResult><ETag>\"1\"</ETag></CopyObjectResult>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/bucket/move-dst"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<CopyObjectResult><ETag>\"2\"</ETag></CopyObjectResult>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/bucket/move-src"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        BlobStore::copy_object(&store, "copy-src".to_owned(), "copy-dst".to_owned())
+            .await
+            .unwrap();
+        BlobStore::move_object(&store, "move-src".to_owned(), "move-dst".to_owned())
+            .await
+            .unwrap();
+
+        let ok_cid =
+            rsky_common::ipld::sha256_to_cid(sha2::Sha256::digest(b"make-perm-ok").to_vec());
+        Mock::given(method("PUT"))
+            .and(wiremock::matchers::path_regex(format!("{ok_cid}$")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<CopyObjectResult><ETag>\"3\"</ETag></CopyObjectResult>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(wiremock::matchers::path_regex("tmp-ok$"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        store
+            .make_permanent("tmp-ok".to_owned(), ok_cid)
+            .await
+            .unwrap();
+
+        let dup_cid =
+            rsky_common::ipld::sha256_to_cid(sha2::Sha256::digest(b"make-perm-dup").to_vec());
+        Mock::given(method("PUT"))
+            .and(wiremock::matchers::path_regex(format!("{dup_cid}$")))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(wiremock::matchers::path_regex(format!("{dup_cid}$")))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(wiremock::matchers::path_regex("tmp-dup$"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        store
+            .make_permanent("tmp-dup".to_owned(), dup_cid)
+            .await
+            .unwrap();
     }
 }
