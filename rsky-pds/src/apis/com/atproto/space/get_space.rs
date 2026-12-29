@@ -4,7 +4,7 @@ use crate::apis::com::atproto::simplespace::adapters::policy_to_config;
 use crate::apis::com::atproto::space::host::{def_to_policy, local_space_def};
 use crate::apis::com::atproto::space::{deleted_as_not_found, parse_space_uri, require_read_self};
 use crate::apis::ApiError;
-use crate::space_auth::SpaceReadAuth;
+use crate::space_auth::{SpaceMetaAuth, SpaceReadAuth};
 use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::space::GetSpaceOutput;
@@ -21,12 +21,12 @@ fn authority_only() -> ApiError {
 #[rocket::get("/xrpc/com.atproto.space.getSpace?<space>")]
 pub async fn space_get_space(
     space: String,
-    auth: SpaceReadAuth,
+    auth: SpaceMetaAuth,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
 ) -> Result<Json<GetSpaceOutput>, ApiError> {
     let space_id = parse_space_uri(&space)?;
-    match &auth {
+    match &auth.0 {
         // Not admin-readable. The reference guards `getSpace` with an
         // OAuth-only verifier (`getSpace.ts`: "the policy is the authority's
         // own state, so a space credential does not reach it"), which leaves
