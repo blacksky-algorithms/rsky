@@ -345,7 +345,7 @@ async fn a_rejected_upload_no_record_names_is_quarantined_from_temporary_storage
     assert_eq!(w.worker.pass().await.unwrap(), 1);
     assert_eq!(w.takedown_ref(cid).await.as_deref(), Some("scn_1"));
     let blobstore = w.blobstore();
-    assert!(blobstore.has_quarantined(cid).await.unwrap());
+    assert!(blobstore.has_preserved(cid).await.unwrap());
     assert!(!blobstore.has_stored(cid).await.unwrap());
     assert_eq!(
         blobstore
@@ -383,7 +383,7 @@ async fn a_rejected_upload_that_was_never_registered_is_quarantined_too() {
     assert_eq!(w.worker.pass().await.unwrap(), 1);
     assert_eq!(w.takedown_ref(cid).await.as_deref(), Some("scn_1"));
     let blobstore = w.blobstore();
-    assert!(blobstore.has_quarantined(cid).await.unwrap());
+    assert!(blobstore.has_preserved(cid).await.unwrap());
     assert!(!blobstore.has_temp(metadata.temp_key).await.unwrap());
     assert_eq!(w.depth().await, (0, 0));
 }
@@ -401,7 +401,7 @@ async fn a_rejected_blob_in_a_record_is_quarantined_from_permanent_storage() {
     assert_eq!(w.scanner.seen()[0].body, b"posted match");
     assert!(!w.served(cid).await);
     assert_eq!(w.takedown_ref(cid).await.as_deref(), Some("scn_1"));
-    assert!(w.blobstore().has_quarantined(cid).await.unwrap());
+    assert!(w.blobstore().has_preserved(cid).await.unwrap());
     assert!(!w.blobstore().has_stored(cid).await.unwrap());
     assert_eq!(w.depth().await, (0, 0));
 
@@ -427,7 +427,7 @@ async fn a_blob_whose_record_was_deleted_mid_scan_is_still_taken_down() {
 
     assert_eq!(w.worker.pass().await.unwrap(), 1);
     assert_eq!(w.takedown_ref(cid).await.as_deref(), Some("scn_1"));
-    assert!(w.blobstore().has_quarantined(cid).await.unwrap());
+    assert!(w.blobstore().has_preserved(cid).await.unwrap());
     assert_eq!(w.depth().await, (0, 0));
     let alice = w.alice().await;
     let again = alice
@@ -468,7 +468,7 @@ async fn a_late_rejection_does_not_override_a_moderators_reversal() {
     assert_eq!(w.scanner.seen().len(), 1);
     assert_eq!(w.takedown_ref(cid).await, None);
     assert!(w.served(cid).await);
-    assert!(!w.blobstore().has_quarantined(cid).await.unwrap());
+    assert!(!w.blobstore().has_preserved(cid).await.unwrap());
     assert_eq!(w.depth().await, (0, 0));
 }
 
@@ -857,7 +857,7 @@ async fn a_deleted_post_does_not_take_its_blob_out_of_the_scan() {
     assert_eq!(w.worker.pass().await.unwrap(), 1);
     assert_eq!(w.scanner.seen()[0].body, b"posted then deleted at once");
     assert_eq!(w.takedown_ref(cid).await.as_deref(), Some("scn_1"));
-    assert!(w.blobstore().has_quarantined(cid).await.unwrap());
+    assert!(w.blobstore().has_preserved(cid).await.unwrap());
 
     // a clean blob's deletion goes ahead once its scan is settled
     let clean = w.upload(b"clean then deleted").await;
@@ -1127,10 +1127,10 @@ async fn deleted_actor_blobs_are_quarantined_on_reject_and_cleaned_on_allow() {
 
     let store = w.blobstore();
     // Rejected blob is still quarantined for preservation.
-    assert!(store.has_quarantined(bad_cid).await.unwrap());
+    assert!(store.has_preserved(bad_cid).await.unwrap());
     // Clean blob is cleaned up with zero leak.
     assert!(!store.has_stored(ok_cid).await.unwrap());
-    assert!(!store.has_quarantined(ok_cid).await.unwrap());
+    assert!(!store.has_preserved(ok_cid).await.unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1239,8 +1239,21 @@ async fn edge_paths_for_worker_and_blob_deletion() {
         .unwrap();
     let (m2_temp, m2_cid) = (m2.temp_key.clone(), m2.cid);
     tx.blob.track_untethered_blob(m2).await.unwrap();
-    // Promote to permanent and upload again to trigger unadopted temp discard warning.
+    // Promote to permanent (clearing tempKey in SQLite too) and upload again to trigger
+    // unadopted temp discard warning (blob/mod.rs:733).
     failing_store.make_permanent(m2_temp, m2_cid).await.unwrap();
+    let m2_cid_str = m2_cid.to_string();
+    tx.blob
+        .db
+        .run(move |conn| {
+            conn.execute(
+                "UPDATE blob SET \"tempKey\" = NULL WHERE cid = ?1",
+                [&m2_cid_str],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     let m3 = tx
         .blob
         .upload_blob_and_get_metadata("image/jpeg".to_owned(), b"dup-bytes".to_vec())
@@ -1269,7 +1282,7 @@ async fn edge_paths_for_worker_and_blob_deletion() {
         reference_id: None,
     }));
     w.worker.pass().await.unwrap();
-    assert!(w.blobstore().has_quarantined(pending_cid).await.unwrap());
+    assert!(w.blobstore().has_preserved(pending_cid).await.unwrap());
 
     // cleanup_deleted_actor_blob logs both delete_temp and delete errors on a deleted actor.
     w.worker

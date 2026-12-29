@@ -36,6 +36,7 @@ pub enum ObjectKind {
     Permanent,
     Temp,
     Quarantine,
+    ScanQuarantine,
 }
 
 /// Object storage for blob bytes, keyed by actor.
@@ -53,13 +54,31 @@ pub trait BlobStore: Send + Sync {
     fn make_permanent(&self, key: String, cid: Cid) -> BoxFuture<'_, Result<()>>;
     fn put_permanent(&self, cid: Cid, bytes: Vec<u8>) -> BoxFuture<'_, Result<()>>;
     fn quarantine(&self, cid: Cid) -> BoxFuture<'_, Result<()>>;
-    /// Moves a temporary object straight to the content's quarantine key.
+    /// Moves a temporary object straight to the content's scan-quarantine key.
     /// Repeating it after the move completed, or after it stopped between
     /// the copy and the delete, succeeds.
-    fn quarantine_temp(&self, temp_key: &str, cid: Cid) -> BoxFuture<'_, Result<()>> {
+    fn preserve_temp(&self, temp_key: &str, cid: Cid) -> BoxFuture<'_, Result<()>> {
         let source = self.object_key(ObjectKind::Temp, temp_key, 0);
-        let target = self.object_key(ObjectKind::Quarantine, &cid.to_string(), 0);
+        let target = self.object_key(ObjectKind::ScanQuarantine, &cid.to_string(), 0);
         Box::pin(move_object(self, source, target))
+    }
+    /// Moves a permanent object to scan-quarantine (excluded from account
+    /// deletion and collector purges). Idempotent if already preserved.
+    fn preserve(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
+        let source = self.object_key(ObjectKind::Permanent, &cid.to_string(), 0);
+        let target = self.object_key(ObjectKind::ScanQuarantine, &cid.to_string(), 0);
+        Box::pin(async move {
+            if self.object_exists(target.clone()).await?
+                && !self.object_exists(source.clone()).await?
+            {
+                return Ok(());
+            }
+            move_object(self, source, target).await
+        })
+    }
+    fn has_preserved(&self, cid: Cid) -> BoxFuture<'_, Result<bool>> {
+        let key = self.object_key(ObjectKind::ScanQuarantine, &cid.to_string(), 0);
+        self.object_exists(key)
     }
     fn unquarantine(&self, cid: Cid) -> BoxFuture<'_, Result<()>>;
     fn get_bytes(&self, cid: Cid) -> BoxFuture<'_, Result<Vec<u8>>>;
@@ -94,6 +113,7 @@ pub trait BlobStore: Send + Sync {
             ObjectKind::Permanent => format!("permanent/{name}"),
             ObjectKind::Temp => format!("temp/{name}"),
             ObjectKind::Quarantine => format!("quarantine/{name}"),
+            ObjectKind::ScanQuarantine => format!("scan-quarantine/{name}"),
         }
     }
     /// Every physical key under `prefix`.
@@ -408,11 +428,23 @@ impl BlobStore for GenerationAware {
         Box::pin(async move {
             let generation = self.generation(cid).await?;
             let source = self.key(cid, generation);
-            let quarantined = self.inner.has_quarantined(cid).await?;
-            if generation == 0 && !quarantined {
-                return self.inner.quarantine(cid).await;
+            if generation == 0 {
+                return match self.inner.quarantine(cid).await {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        if self.inner.has_quarantined(cid).await.unwrap_or(false)
+                            && !self.inner.object_exists(source).await.unwrap_or(true)
+                        {
+                            Ok(())
+                        } else {
+                            Err(err)
+                        }
+                    }
+                };
             }
-            if quarantined && !self.inner.object_exists(source.clone()).await? {
+            if self.inner.has_quarantined(cid).await?
+                && !self.inner.object_exists(source.clone()).await?
+            {
                 return Ok(());
             }
             let target = self
@@ -421,8 +453,26 @@ impl BlobStore for GenerationAware {
             move_object(self.inner.as_ref(), source, target).await
         })
     }
-    fn quarantine_temp(&self, temp_key: &str, cid: Cid) -> BoxFuture<'_, Result<()>> {
-        self.inner.quarantine_temp(temp_key, cid)
+    fn preserve_temp(&self, temp_key: &str, cid: Cid) -> BoxFuture<'_, Result<()>> {
+        self.inner.preserve_temp(temp_key, cid)
+    }
+    fn preserve(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let generation = self.generation(cid).await?;
+            let source = self.key(cid, generation);
+            let target = self
+                .inner
+                .object_key(ObjectKind::ScanQuarantine, &cid.to_string(), 0);
+            if self.inner.object_exists(target.clone()).await?
+                && !self.inner.object_exists(source.clone()).await?
+            {
+                return Ok(());
+            }
+            move_object(self.inner.as_ref(), source, target).await
+        })
+    }
+    fn has_preserved(&self, cid: Cid) -> BoxFuture<'_, Result<bool>> {
+        self.inner.has_preserved(cid)
     }
     fn unquarantine(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
@@ -430,11 +480,18 @@ impl BlobStore for GenerationAware {
             if generation == 0 {
                 return self.inner.unquarantine(cid).await;
             }
-            let source = self
-                .inner
-                .object_key(ObjectKind::Quarantine, &cid.to_string(), 0);
             let target = self.key(cid, generation);
-            move_object(self.inner.as_ref(), source, target).await
+            if self.inner.has_quarantined(cid).await? {
+                let source = self
+                    .inner
+                    .object_key(ObjectKind::Quarantine, &cid.to_string(), 0);
+                move_object(self.inner.as_ref(), source, target).await
+            } else {
+                let source = self
+                    .inner
+                    .object_key(ObjectKind::ScanQuarantine, &cid.to_string(), 0);
+                self.inner.copy_object(source, target).await
+            }
         })
     }
     fn get_bytes(&self, cid: Cid) -> BoxFuture<'_, Result<Vec<u8>>> {
@@ -519,9 +576,12 @@ impl BlobStore for GenerationAware {
             }
             let target = self.key(cid, generation);
             if !self.inner.object_exists(target.clone()).await? {
-                let source = self
-                    .inner
-                    .object_key(ObjectKind::Quarantine, &cid.to_string(), 0);
+                let kind = if self.inner.has_quarantined(cid).await? {
+                    ObjectKind::Quarantine
+                } else {
+                    ObjectKind::ScanQuarantine
+                };
+                let source = self.inner.object_key(kind, &cid.to_string(), 0);
                 self.inner.copy_object(source, target).await?;
             }
             Ok(())
@@ -783,10 +843,16 @@ impl BlobStore for MemoryBlobStore {
     fn restore_copy_only(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let mut state = self.lock();
-            let Some(bytes) = state.quarantined.get(&cid.to_string()).cloned() else {
+            let key = cid.to_string();
+            let bytes = state
+                .quarantined
+                .get(&key)
+                .or_else(|| state.named.get(&format!("scan-quarantine/{key}")))
+                .cloned();
+            let Some(bytes) = bytes else {
                 bail!("quarantined blob not found: {cid}")
             };
-            state.stored.entry(cid.to_string()).or_insert(bytes);
+            state.stored.entry(key).or_insert(bytes);
             Ok(())
         })
     }
@@ -814,10 +880,15 @@ impl BlobStore for MemoryBlobStore {
         Box::pin(async move {
             self.destructive();
             let mut state = self.lock();
-            let Some(bytes) = state.quarantined.remove(&cid.to_string()) else {
+            let key = cid.to_string();
+            let bytes = state
+                .quarantined
+                .remove(&key)
+                .or_else(|| state.named.get(&format!("scan-quarantine/{key}")).cloned());
+            let Some(bytes) = bytes else {
                 bail!("quarantined blob not found: {cid}")
             };
-            state.stored.insert(cid.to_string(), bytes);
+            state.stored.insert(key, bytes);
             Ok(())
         })
     }
@@ -976,25 +1047,35 @@ mod tests {
         let store = MemoryBlobStore::default();
         let bytes = b"never promoted".to_vec();
         let cid = cid_for(&bytes);
-        assert!(store.quarantine_temp("missing", cid).await.is_err());
+        assert!(store.preserve_temp("missing", cid).await.is_err());
         let key = store.put_temp(bytes.clone()).await.unwrap();
-        store.quarantine_temp(&key, cid).await.unwrap();
+        store.preserve_temp(&key, cid).await.unwrap();
         assert!(!store.has_temp(&key));
-        assert!(store.has_quarantined(&cid));
+        assert!(store.has_preserved(cid).await.unwrap());
         assert!(!store.has_stored(cid).await.unwrap());
-        store.quarantine_temp(&key, cid).await.unwrap();
+        store.preserve_temp(&key, cid).await.unwrap();
         // a move that stopped after the copy only has its source left to remove
         let again = store.put_temp(bytes.clone()).await.unwrap();
-        store.quarantine_temp(&again, cid).await.unwrap();
+        store.preserve_temp(&again, cid).await.unwrap();
         assert!(!store.has_temp(&again));
         assert_eq!(
-            BlobStore::get_object(&store, format!("quarantine/{cid}"))
+            BlobStore::get_object(&store, format!("scan-quarantine/{cid}"))
                 .await
                 .unwrap(),
             bytes
         );
+        // unquarantine copies from scan-quarantine (copy-on-restore)
         store.unquarantine(cid).await.unwrap();
         assert_eq!(BlobStore::get_bytes(&store, cid).await.unwrap(), bytes);
+        assert!(store.has_preserved(cid).await.unwrap());
+        // restore_copy_only also falls back to scan-quarantine
+        store.delete(cid).await.unwrap();
+        store.restore_copy_only(cid).await.unwrap();
+        assert_eq!(BlobStore::get_bytes(&store, cid).await.unwrap(), bytes);
+        // preserve on permanent object is idempotent
+        store.preserve(cid).await.unwrap();
+        store.preserve(cid).await.unwrap();
+        assert!(store.has_preserved(cid).await.unwrap());
     }
 
     #[tokio::test]
@@ -1036,9 +1117,19 @@ mod tests {
         assert!(inner.has_quarantined(&cid));
         store.quarantine(cid).await.unwrap();
 
-        let key = store.put_temp(bytes).await.unwrap();
-        store.quarantine_temp(&key, cid).await.unwrap();
+        let key = store.put_temp(bytes.clone()).await.unwrap();
+        store.preserve_temp(&key, cid).await.unwrap();
         assert!(!inner.has_temp(&key));
+        assert!(store.has_preserved(cid).await.unwrap());
+        // GenerationAware preserve + copy-on-restore unquarantine & restore_copy_only at gen 1
+        store.unquarantine(cid).await.unwrap();
+        assert_eq!(store.get_bytes(cid).await.unwrap(), bytes);
+        assert!(store.has_preserved(cid).await.unwrap());
+        store.delete(cid).await.unwrap();
+        store.restore_copy_only(cid).await.unwrap();
+        assert_eq!(store.get_bytes(cid).await.unwrap(), bytes);
+        store.preserve(cid).await.unwrap();
+        store.preserve(cid).await.unwrap();
     }
 
     #[tokio::test]
@@ -1460,7 +1551,7 @@ mod tests {
             assert_eq!(store.get_bytes(cid).await.unwrap(), label);
         }
 
-        // DiskBlobStore::delete_all preserves quarantined blobs
+        // DiskBlobStore::delete_all removes quarantine/ but preserves scan-quarantine/
         let blobs_dir = dir.path().join("blobs");
         let tmp_dir = dir.path().join("tmp");
         let q_dir = dir.path().join("quarantine");
@@ -1474,9 +1565,17 @@ mod tests {
         disk.put_permanent(qcid, b"preserve".to_vec())
             .await
             .unwrap();
-        disk.quarantine(qcid).await.unwrap();
+        disk.preserve(qcid).await.unwrap();
         disk.delete_all().unwrap().await.unwrap();
-        assert!(disk.has_quarantined(qcid).await.unwrap());
+        assert!(disk.has_preserved(qcid).await.unwrap());
+        // copy-on-restore from scan-quarantine leaves preserved copy intact
+        disk.unquarantine(qcid).await.unwrap();
+        assert_eq!(disk.get_bytes(qcid).await.unwrap(), b"preserve");
+        assert!(disk.has_preserved(qcid).await.unwrap());
+        disk.delete(qcid).await.unwrap();
+        disk.restore_copy_only(qcid).await.unwrap();
+        assert_eq!(disk.get_bytes(qcid).await.unwrap(), b"preserve");
+        assert!(disk.has_preserved(qcid).await.unwrap());
 
         // GenerationAware forwards copy_object, move_object, and delete_temp
         let tmp_key = store.put_temp(b"ga-tmp".to_vec()).await.unwrap();

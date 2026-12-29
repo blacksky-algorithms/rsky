@@ -1177,7 +1177,8 @@ impl BlobReader {
         let restore_needed = coexistence
             && !takedown.applied
             && !self.blobstore.has_stored(blob).await?
-            && self.blobstore.has_quarantined(blob).await?;
+            && (self.blobstore.has_quarantined(blob).await?
+                || self.blobstore.has_preserved(blob).await?);
         let flag_now = takedown.applied || !restore_needed;
         let stamp = now();
         self.db
@@ -1288,7 +1289,7 @@ impl BlobReader {
         }
         if let Some(temp_key) = temp_key {
             if self.blobstore.has_temp(temp_key.clone()).await? {
-                self.blobstore.quarantine_temp(&temp_key, cid).await?;
+                self.blobstore.preserve_temp(&temp_key, cid).await?;
             }
             let key = cid.to_string();
             self.db
@@ -1304,11 +1305,11 @@ impl BlobReader {
         // the upload that was scanned may be a copy no registration names
         if let Some(uploaded_as) = uploaded_as {
             if self.blobstore.has_temp(uploaded_as.clone()).await? {
-                self.blobstore.quarantine_temp(&uploaded_as, cid).await?;
+                self.blobstore.preserve_temp(&uploaded_as, cid).await?;
             }
         }
         if self.blobstore.has_stored(cid).await? {
-            self.blobstore.quarantine(cid).await?;
+            self.blobstore.preserve(cid).await?;
         }
         Ok(ScanRejection::Applied)
     }
@@ -2134,10 +2135,10 @@ mod tests {
         assert_eq!(taken_down.takedown_ref.as_deref(), Some("scn_1"));
         assert_eq!(taken_down.temp_key, None);
         assert!(!t.store.has_temp(&temp_key));
-        assert!(t.store.has_quarantined(&cid));
+        assert!(t.store.has_preserved(cid).await.unwrap());
         // applying the same rejection again changes nothing
         assert_eq!(reject(&t, cid, 0).await, ScanRejection::Applied);
-        assert!(t.store.has_quarantined(&cid));
+        assert!(t.store.has_preserved(cid).await.unwrap());
 
         let again = t
             .reader
@@ -2168,7 +2169,7 @@ mod tests {
         assert!(t.reader.get_blob_metadata(cid).await.is_ok());
 
         assert_eq!(reject(&t, cid, 0).await, ScanRejection::Applied);
-        assert!(t.store.has_quarantined(&cid));
+        assert!(t.store.has_preserved(cid).await.unwrap());
         assert!(!BlobStore::has_stored(t.store.as_ref(), cid).await.unwrap());
         assert!(t.reader.get_blob_metadata(cid).await.is_err());
 
@@ -2204,10 +2205,10 @@ mod tests {
         assert_eq!(tombstone.takedown_ref.as_deref(), Some("scn_1"));
         assert_eq!(tombstone.mime_type, "image/jpeg");
         assert_eq!(tombstone.size, 9);
-        assert!(t.store.has_quarantined(&cid));
+        assert!(t.store.has_preserved(cid).await.unwrap());
         // the deletion journaled with the record finds the content named again
         t.run_pending().await;
-        assert!(t.store.has_quarantined(&cid));
+        assert!(t.store.has_preserved(cid).await.unwrap());
         let again = t
             .reader
             .upload_blob_and_get_metadata("text/plain".to_owned(), b"deleted mid scan".to_vec())
@@ -2230,7 +2231,7 @@ mod tests {
             .unwrap();
         assert_eq!(reject(&t, gone, 0).await, ScanRejection::Applied);
         assert!(row(&t, gone).await.unwrap().takedown_ref.is_some());
-        assert!(!t.store.has_quarantined(&gone));
+        assert!(!t.store.has_preserved(gone).await.unwrap());
 
         // an upload whose registration was never written is quarantined too
         let bytes = b"stored but never registered".to_vec();
@@ -2253,7 +2254,7 @@ mod tests {
             .unwrap();
         assert_eq!(rejection, ScanRejection::Applied);
         assert!(!t.store.has_temp(&lost.temp_key));
-        assert!(t.store.has_quarantined(&lost.cid));
+        assert!(t.store.has_preserved(lost.cid).await.unwrap());
     }
 
     #[tokio::test]

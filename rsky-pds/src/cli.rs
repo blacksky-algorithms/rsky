@@ -236,6 +236,14 @@ impl Maintenance {
             crate::account_manager::db::get_migrated_db(&cfg.service_db.account_db_location)
                 .await?,
         );
+        let blob_scans = if std::path::Path::new(&cfg.service_db.blob_scans_db_location).exists() {
+            Some(
+                crate::blob_scan::queue::ScanQueue::open(&cfg.service_db.blob_scans_db_location)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let actor_store = ActorStore::new(
             &cfg.actor_store,
             BackgroundQueue::default(),
@@ -244,7 +252,8 @@ impl Maintenance {
         .with_coexistence(cfg.service.coexistence)
         .with_admission(admission)
         .with_account_manager(account_manager.clone())
-        .with_lock_dir(lock_dir.clone());
+        .with_lock_dir(lock_dir.clone())
+        .with_blob_scans(blob_scans);
         let sequencer = SharedSequencer {
             sequencer: RwLock::new(Sequencer::new(
                 crate::sequencer::db::get_migrated_db(&cfg.service_db.sequencer_db_location)

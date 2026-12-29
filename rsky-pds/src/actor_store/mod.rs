@@ -1019,7 +1019,7 @@ impl ActorStore {
     pub async fn delete_blobs(&self, did: &str, blobstore: Arc<dyn BlobStore>) -> Result<()> {
         self.admission.admit_worker(did)?;
         let has_pending_scans = match &self.blob_scans {
-            Some(scans) => scans.has_pending_for_did(did).await.unwrap_or(false),
+            Some(scans) => scans.has_pending_for_did(did).await.unwrap_or(true),
             None => false,
         };
         if !has_pending_scans {
@@ -1039,7 +1039,7 @@ impl ActorStore {
                     if !scans
                         .is_pending(did, &cid.to_string())
                         .await
-                        .unwrap_or(false)
+                        .unwrap_or(true)
                     {
                         filtered.push(cid);
                     }
