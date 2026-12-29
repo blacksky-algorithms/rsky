@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use client::{BlobScanClient, HttpBlobScanClient, PdsServiceSigner};
 use queue::{stamp, ScanJob, ScanQueue};
-use secp256k1::Keypair;
+use secp256k1::{Keypair, Secp256k1, SecretKey};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -86,7 +86,7 @@ impl MimeAllowlist {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct BlobScanEnv {
     pub enabled: Option<String>,
     pub url: Option<String>,
@@ -98,6 +98,8 @@ pub struct BlobScanEnv {
     pub timeout_ms: Option<String>,
     pub forward_ip: Option<String>,
     pub allow_http: Option<String>,
+    pub signing_key: Option<String>,
+    pub quarantine_retention_days: Option<String>,
 }
 
 fn raw_env(name: &str) -> Option<String> {
@@ -117,19 +119,24 @@ impl BlobScanEnv {
             timeout_ms: raw_env("PDS_BLOB_SCAN_TIMEOUT_MS"),
             forward_ip: raw_env("PDS_BLOB_SCAN_FORWARD_IP"),
             allow_http: raw_env("PDS_BLOB_SCAN_ALLOW_HTTP"),
+            signing_key: raw_env("PDS_SERVICE_SIGNING_KEY_K256_PRIVATE_KEY_HEX"),
+            quarantine_retention_days: raw_env("PDS_BLOB_SCAN_QUARANTINE_RETENTION_DAYS"),
         }
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct BlobScanConfig {
     pub url: String,
     pub did: String,
+    pub signing_key: Keypair,
     pub max_size_bytes: u64,
     pub mime_types: MimeAllowlist,
     pub serve_policy: ServePolicy,
     pub max_concurrency: usize,
     pub timeout: Duration,
     pub forward_ip: bool,
+    pub quarantine_retention_days: u64,
 }
 
 fn parse_bool_strict(name: &str, raw: Option<&str>) -> Result<bool> {
@@ -181,6 +188,28 @@ pub fn config_from(env: BlobScanEnv) -> Result<Option<BlobScanConfig>> {
     if !did.starts_with("did:") || did.len() <= 4 || did.chars().any(char::is_whitespace) {
         bail!("PDS_BLOB_SCAN_DID {did:?} is not a valid DID");
     }
+    let signing_key = parse_non_empty_strict(
+        "PDS_SERVICE_SIGNING_KEY_K256_PRIVATE_KEY_HEX",
+        env.signing_key,
+    )?
+    .context("PDS_BLOB_SCAN_ENABLED is set without PDS_SERVICE_SIGNING_KEY_K256_PRIVATE_KEY_HEX")?;
+    let signing_key = hex::decode(signing_key.trim())
+        .ok()
+        .and_then(|bytes| SecretKey::from_slice(&bytes).ok())
+        .map(|secret| Keypair::from_secret_key(&Secp256k1::new(), &secret))
+        .context(
+            "PDS_SERVICE_SIGNING_KEY_K256_PRIVATE_KEY_HEX is not a secp256k1 private key in hex",
+        )?;
+    let retention = parse_non_empty_strict(
+        "PDS_BLOB_SCAN_QUARANTINE_RETENTION_DAYS",
+        env.quarantine_retention_days,
+    )?
+    .context("PDS_BLOB_SCAN_ENABLED is set without PDS_BLOB_SCAN_QUARANTINE_RETENTION_DAYS")?;
+    let quarantine_retention_days = parse_positive_usize_strict(
+        "PDS_BLOB_SCAN_QUARANTINE_RETENTION_DAYS",
+        Some(&retention),
+        0,
+    )? as u64;
     let serve_policy =
         match parse_non_empty_strict("PDS_BLOB_SCAN_SERVE_POLICY", env.serve_policy)?.as_deref() {
             None | Some("optimistic") => ServePolicy::Optimistic,
@@ -208,12 +237,14 @@ pub fn config_from(env: BlobScanEnv) -> Result<Option<BlobScanConfig>> {
     Ok(Some(BlobScanConfig {
         url,
         did,
+        signing_key,
         max_size_bytes,
         mime_types,
         serve_policy,
         max_concurrency,
         timeout: Duration::from_millis(timeout_ms as u64),
         forward_ip,
+        quarantine_retention_days,
     }))
 }
 
@@ -266,12 +297,11 @@ impl BlobScans {
         queue: ScanQueue,
         cfg: &BlobScanConfig,
         service_did: String,
-        keypair: Keypair,
     ) -> Result<Self> {
         let client = HttpBlobScanClient::new(
             cfg.url.clone(),
             cfg.did.clone(),
-            Arc::new(PdsServiceSigner::new(service_did, keypair)),
+            Arc::new(PdsServiceSigner::new(service_did, cfg.signing_key)),
             cfg.max_size_bytes,
             cfg.timeout,
         )?;
@@ -345,6 +375,8 @@ mod tests {
             enabled: Some("true".to_owned()),
             url: Some("https://scanner.test".to_owned()),
             did: Some("did:web:scanner.test".to_owned()),
+            signing_key: Some("22".repeat(32)),
+            quarantine_retention_days: Some("365".to_owned()),
             ..Default::default()
         }
     }
@@ -364,6 +396,10 @@ mod tests {
         let cfg = config_from(enabled()).unwrap().unwrap();
         assert_eq!(cfg.url, "https://scanner.test");
         assert_eq!(cfg.did, "did:web:scanner.test");
+        assert_eq!(
+            cfg.signing_key.secret_key(),
+            SecretKey::from_slice(&[0x22; 32]).unwrap()
+        );
         assert_eq!(cfg.max_size_bytes, 10 * 1024 * 1024);
         assert!(cfg.mime_types.matches("image/jpeg"));
         assert!(!cfg.mime_types.matches("video/mp4"));
@@ -371,6 +407,7 @@ mod tests {
         assert_eq!(cfg.max_concurrency, 4);
         assert_eq!(cfg.timeout, Duration::from_secs(30));
         assert!(!cfg.forward_ip);
+        assert_eq!(cfg.quarantine_retention_days, 365);
 
         let cfg = config_from(BlobScanEnv {
             max_size_bytes: Some("1024".to_owned()),
@@ -472,6 +509,55 @@ mod tests {
                 },
                 "PDS_BLOB_SCAN_ALLOW_HTTP",
             ),
+            (
+                BlobScanEnv {
+                    signing_key: None,
+                    ..enabled()
+                },
+                "PDS_SERVICE_SIGNING_KEY_K256_PRIVATE_KEY_HEX",
+            ),
+            (
+                BlobScanEnv {
+                    signing_key: Some(" ".to_owned()),
+                    ..enabled()
+                },
+                "PDS_SERVICE_SIGNING_KEY_K256_PRIVATE_KEY_HEX",
+            ),
+            (
+                BlobScanEnv {
+                    signing_key: Some("not-a-key".to_owned()),
+                    ..enabled()
+                },
+                "PDS_SERVICE_SIGNING_KEY_K256_PRIVATE_KEY_HEX",
+            ),
+            (
+                BlobScanEnv {
+                    signing_key: Some("00".repeat(32)),
+                    ..enabled()
+                },
+                "PDS_SERVICE_SIGNING_KEY_K256_PRIVATE_KEY_HEX",
+            ),
+            (
+                BlobScanEnv {
+                    quarantine_retention_days: Some("".to_owned()),
+                    ..enabled()
+                },
+                "PDS_BLOB_SCAN_QUARANTINE_RETENTION_DAYS",
+            ),
+            (
+                BlobScanEnv {
+                    quarantine_retention_days: Some("0".to_owned()),
+                    ..enabled()
+                },
+                "PDS_BLOB_SCAN_QUARANTINE_RETENTION_DAYS",
+            ),
+            (
+                BlobScanEnv {
+                    quarantine_retention_days: Some("abc".to_owned()),
+                    ..enabled()
+                },
+                "PDS_BLOB_SCAN_QUARANTINE_RETENTION_DAYS",
+            ),
         ] {
             let error = config_from(bad_env).err().unwrap().to_string();
             assert!(error.contains(expected_var), "{expected_var}: {error}");
@@ -524,6 +610,13 @@ mod tests {
                     ..enabled()
                 },
                 "PDS_BLOB_SCAN_DID",
+            ),
+            (
+                BlobScanEnv {
+                    quarantine_retention_days: None,
+                    ..enabled()
+                },
+                "PDS_BLOB_SCAN_QUARANTINE_RETENTION_DAYS",
             ),
             (
                 BlobScanEnv {

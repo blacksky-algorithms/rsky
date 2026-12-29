@@ -10,7 +10,7 @@ use rocket::local::asynchronous::Client;
 use rocket::serde::json::json;
 use serde_json::Value;
 use std::time::{Duration, Instant};
-use wiremock::matchers::{header, method, path, query_param};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const DID: &str = "did:plc:blobscanauthoraaaaaaaaaa";
@@ -139,16 +139,22 @@ async fn uploads_are_scanned_behind_the_request_and_rejected_blobs_are_taken_dow
     Mock::given(method("POST"))
         .and(path("/xrpc/community.blacksky.moderation.scanBlob"))
         .and(query_param("did", DID))
-        .and(header("x-caller-ip", "203.0.113.7"))
+        .and(query_param("callerIp", "203.0.113.7"))
         .respond_with(verdict)
         .mount(&scanner)
         .await;
     std::env::set_var("PDS_BLOB_SCAN_ENABLED", "true");
     std::env::set_var("PDS_BLOB_SCAN_URL", scanner.uri());
     std::env::set_var("PDS_BLOB_SCAN_DID", SCANNER_DID);
+    std::env::set_var(
+        "PDS_SERVICE_SIGNING_KEY_K256_PRIVATE_KEY_HEX",
+        "22".repeat(32),
+    );
     std::env::set_var("PDS_BLOB_SCAN_FORWARD_IP", "true");
+    std::env::set_var("PDS_BLOB_SCAN_QUARANTINE_RETENTION_DAYS", "365");
 
     let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("PDS_DATA_DIRECTORY", dir.path());
     let client = get_client_in(dir.path()).await;
     let token = format!(
         "Bearer {}",
@@ -298,9 +304,120 @@ async fn uploads_are_scanned_behind_the_request_and_rejected_blobs_are_taken_dow
         assert!(metrics.contains(line), "missing {line}\n{metrics}");
     }
 
+    let queue = rusqlite::Connection::open(dir.path().join("rsky/blob-scans.sqlite")).unwrap();
+    let given_up = "INSERT INTO blob_scan_job \
+        (did, cid, mime_type, size, state, next_attempt_at, queued_at, created_at, updated_at) \
+        VALUES ('did:plc:nobody', 'cid', 'image/png', 1, 'failed', '', '', '', '')";
+    queue.execute(given_up, []).unwrap();
     let (requeued, code) = rsky_pds::cli::run(rsky_pds::cli::Command::RequeueFailedBlobScans)
         .await
         .unwrap();
     assert_eq!(code, 0);
-    assert_eq!(requeued["requeued"], 0);
+    assert_eq!(requeued["requeued"], 1);
+
+    use rsky_pds::cli::{run, Command};
+    let cid_of = |blob: &Value| blob["blob"]["ref"]["$link"].as_str().unwrap().to_owned();
+    let list = || async { run(Command::ListScanQuarantine).await.unwrap().0 };
+    let purge = |one, expired, confirm| {
+        run(Command::PurgeScanQuarantine {
+            one,
+            expired,
+            confirm,
+        })
+    };
+    let cids_in = |objects: &Value| {
+        let objects = objects.as_array().unwrap().iter();
+        let mut cids: Vec<String> = objects
+            .map(|o| o["cid"].as_str().unwrap().to_owned())
+            .collect();
+        cids.sort();
+        cids
+    };
+
+    let listed = list().await;
+    let mut rejected = vec![cid_of(&untethered), cid_of(&posted), cid_of(&private_match)];
+    rejected.sort();
+    assert_eq!(cids_in(&listed), rejected);
+    for object in listed.as_array().unwrap() {
+        assert_eq!(object["did"], DID);
+        assert_eq!(object["expired"], false);
+        assert!(object["quarantinedAt"].as_str().unwrap() < object["expiresAt"].as_str().unwrap());
+    }
+
+    let (dry, code) = purge(None, false, false).await.unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(dry["deleted"], false);
+    assert_eq!(cids_in(&dry["objects"]), rejected);
+    assert_eq!(cids_in(&list().await), rejected);
+
+    let one = Some((DID.to_owned(), cid_of(&untethered)));
+    let (gone, _) = purge(one.clone(), false, false).await.unwrap();
+    assert_eq!(gone["deleted"], true);
+    assert_eq!(cids_in(&gone["objects"]), [cid_of(&untethered)]);
+    assert!(purge(one, false, false).await.is_err());
+
+    let (expired, _) = purge(None, true, false).await.unwrap();
+    assert_eq!(expired["deleted"], true);
+    assert!(cids_in(&expired["objects"]).is_empty());
+    let mut old = listed.as_array().unwrap().iter();
+    let old = old.find(|o| o["cid"] == cid_of(&posted)).unwrap();
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(366 * 86_400);
+    let file = std::fs::File::options()
+        .write(true)
+        .open(old["key"].as_str().unwrap());
+    file.unwrap().set_modified(long_ago).unwrap();
+    assert_eq!(
+        list()
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["expired"] == true)
+            .count(),
+        1
+    );
+    let (expired, _) = purge(None, true, false).await.unwrap();
+    assert_eq!(cids_in(&expired["objects"]), [cid_of(&posted)]);
+    assert_eq!(cids_in(&list().await), [cid_of(&private_match)]);
+
+    assert_eq!(served(&client, &posted).await, Status::Ok);
+
+    std::env::remove_var("PDS_BLOB_SCAN_ENABLED");
+    let unknown = list().await;
+    assert_eq!(unknown[0]["expiresAt"], Value::Null);
+    assert_eq!(unknown[0]["expired"], false);
+    let refused = purge(None, true, false).await.unwrap_err().to_string();
+    assert!(
+        refused.contains("PDS_BLOB_SCAN_QUARANTINE_RETENTION_DAYS"),
+        "{refused}"
+    );
+
+    std::env::set_var("PDS_COEXISTENCE", "true");
+    let refused = purge(None, false, true).await.unwrap_err().to_string();
+    assert!(refused.contains("PDS_COEXISTENCE"), "{refused}");
+    std::env::remove_var("PDS_COEXISTENCE");
+
+    let (all, _) = purge(None, false, true).await.unwrap();
+    assert_eq!(all["deleted"], true);
+    assert_eq!(cids_in(&all["objects"]), [cid_of(&private_match)]);
+    assert!(cids_in(&list().await).is_empty());
+
+    Mock::given(method("GET"))
+        .and(query_param("list-type", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<ListBucketResult/>"))
+        .mount(&scanner)
+        .await;
+    std::env::remove_var("PDS_BLOBSTORE_DISK_LOCATION");
+    std::env::set_var("PDS_ACTOR_STORE_DIRECTORY", dir.path().join("actors"));
+    std::env::set_var("PDS_BLOBSTORE_S3_ENDPOINT", scanner.uri());
+    std::env::set_var("PDS_BLOBSTORE_S3_REGION", "us-east-1");
+    std::env::set_var("PDS_BLOBSTORE_S3_ACCESS_KEY_ID", "k");
+    std::env::set_var("PDS_BLOBSTORE_S3_SECRET_ACCESS_KEY", "s");
+    assert!(cids_in(&list().await).is_empty());
+    let listings = scanner.received_requests().await.unwrap();
+    let listings = listings.iter().filter(|r| r.method.as_str() == "GET");
+    assert_eq!(listings.count(), 1);
+
+    std::env::set_var("PDS_BLOB_SCAN_DB", dir.path().join("absent.sqlite"));
+    assert!(cids_in(&list().await).is_empty());
 }

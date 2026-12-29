@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const SCAN_BLOB_NSID: &str = "community.blacksky.moderation.scanBlob";
+const UNPROCESSABLE_BLOB: &str = "UnprocessableBlob";
 
 pub struct BlobScanRequest {
     pub did: String,
@@ -24,11 +25,7 @@ pub struct BlobScanRequest {
 pub enum ScanVerdict {
     Allow,
     Skipped,
-    Reject {
-        reason: String,
-        rule: Option<String>,
-        reference_id: Option<String>,
-    },
+    Reject,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,9 +120,11 @@ pub struct HttpBlobScanClient {
 struct ScanResponse {
     scan_id: String,
     verdict: String,
-    reason: Option<String>,
-    rule: Option<String>,
-    reference_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ErrorResponse {
+    error: String,
 }
 
 impl HttpBlobScanClient {
@@ -155,11 +154,7 @@ fn verdict_of(response: ScanResponse) -> Result<ScanResult, ScanClientError> {
     let verdict = match response.verdict.as_str() {
         "allow" => ScanVerdict::Allow,
         "skipped" => ScanVerdict::Skipped,
-        "reject" => ScanVerdict::Reject {
-            reason: response.reason.unwrap_or_default(),
-            rule: response.rule,
-            reference_id: response.reference_id,
-        },
+        "reject" => ScanVerdict::Reject,
         other => {
             return Err(ScanClientError::transient(format!(
                 "unknown verdict: {other}"
@@ -199,21 +194,20 @@ impl BlobScanClient for HttpBlobScanClient {
             .auth_header(&self.scanner_did, SCAN_BLOB_NSID)
             .await?;
         let cid_str = req.cid.to_string();
-        let mut request = self
+        let mut query = vec![
+            ("did", req.did.as_str()),
+            ("cid", cid_str.as_str()),
+            ("uploadedAt", req.uploaded_at.as_str()),
+        ];
+        if let Some(caller_ip) = &req.caller_ip {
+            query.push(("callerIp", caller_ip.as_str()));
+        }
+        let response = self
             .http
             .post(&self.endpoint)
-            .query(&[
-                ("did", req.did.as_str()),
-                ("cid", cid_str.as_str()),
-                ("uploadedAt", req.uploaded_at.as_str()),
-            ])
+            .query(&query)
             .header(AUTHORIZATION, auth)
             .header(CONTENT_TYPE, &req.mime_type)
-            .header("Idempotency-Key", format!("{}:{}", req.did, cid_str));
-        if let Some(caller_ip) = &req.caller_ip {
-            request = request.header("X-Caller-Ip", caller_ip);
-        }
-        let response = request
             .body(body)
             .send()
             .await
@@ -226,10 +220,16 @@ impl BlobScanClient for HttpBlobScanClient {
                 .map_err(|error| ScanClientError::transient(error.without_url().to_string()))?;
             return verdict_of(parsed);
         }
+        let retry_after = retry_after(response.headers());
+        let error_name = response
+            .json::<ErrorResponse>()
+            .await
+            .ok()
+            .map(|body| body.error);
         let permanent = matches!(
             status,
             StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNSUPPORTED_MEDIA_TYPE
-        );
+        ) || error_name.as_deref() == Some(UNPROCESSABLE_BLOB);
         if permanent {
             return Err(ScanClientError::Permanent(format!(
                 "scanner answered {status}"
@@ -237,7 +237,7 @@ impl BlobScanClient for HttpBlobScanClient {
         }
         Err(ScanClientError::Transient {
             message: format!("scanner answered {status}"),
-            retry_after: retry_after(response.headers()),
+            retry_after,
             rate_limited: status == StatusCode::TOO_MANY_REQUESTS,
         })
     }
@@ -310,11 +310,7 @@ mod tests {
             .and(query_param("uploadedAt", req.uploaded_at.as_str()))
             .and(header("authorization", expected_auth.as_str()))
             .and(header("content-type", "image/jpeg"))
-            .and(header(
-                "idempotency-key",
-                format!("{}:{}", req.did, req.cid).as_str(),
-            ))
-            .and(header("x-caller-ip", "203.0.113.7"))
+            .and(query_param("callerIp", "203.0.113.7"))
             .and(body_bytes(bytes.as_slice()))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "scanId": "scan_1",
@@ -335,11 +331,7 @@ mod tests {
             result,
             ScanResult {
                 scan_id: "scan_1".to_owned(),
-                verdict: ScanVerdict::Reject {
-                    reason: "csam".to_owned(),
-                    rule: Some("photodna".to_owned()),
-                    reference_id: Some("ncmec-42".to_owned()),
-                },
+                verdict: ScanVerdict::Reject,
             }
         );
 
@@ -415,6 +407,21 @@ mod tests {
                 "{code}: {error:?}"
             );
         }
+
+        server.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
+                "error": "UnprocessableBlob",
+                "message": "scan backend refused this blob"
+            })))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client.scan(&req, Bytes::from_static(bytes)).await,
+            Err(ScanClientError::Permanent(
+                "scanner answered 422 Unprocessable Entity".to_owned()
+            ))
+        );
 
         for bad_body in ["not json", r#"{"scanId":"1","verdict":"maybe"}"#] {
             server.reset().await;

@@ -1,6 +1,5 @@
 use crate::account_manager::AccountManager;
 use crate::config::ServerConfig;
-use crate::context::PDS_SERVICE_SIGNING_KEYPAIR;
 use anyhow::Result;
 use rocket::http::Status;
 use rocket::request::{FromRequest, Outcome};
@@ -37,12 +36,15 @@ pub fn service_did_document(did: &str, public_url: &str, keypair: &secp256k1::Ke
 }
 
 #[rocket::get("/.well-known/did.json")]
-pub fn well_known_did_doc(cfg: &State<ServerConfig>) -> Json<Value> {
-    Json(service_did_document(
-        &cfg.service.did,
-        &cfg.service.public_url,
-        &PDS_SERVICE_SIGNING_KEYPAIR,
-    ))
+pub fn well_known_did_doc(cfg: &State<ServerConfig>) -> Option<Json<Value>> {
+    let scan = cfg.blob_scan.as_ref()?;
+    (cfg.service.did == format!("did:web:{}", cfg.service.hostname)).then(|| {
+        Json(service_did_document(
+            &cfg.service.did,
+            &cfg.service.public_url,
+            &scan.signing_key,
+        ))
+    })
 }
 
 pub struct HostHeader(pub String);
@@ -92,20 +94,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn well_known_did_doc_route_serves_service_did_json() {
-        if std::env::var("PDS_REPO_SIGNING_KEY_K256_PRIVATE_KEY_HEX").is_err() {
-            std::env::set_var("PDS_REPO_SIGNING_KEY_K256_PRIVATE_KEY_HEX", "11".repeat(32));
-        }
-        let mut cfg = env_to_cfg();
-        cfg.service.did = "did:web:pds.test".to_owned();
-        cfg.service.public_url = "https://pds.test".to_owned();
-        let rocket = rocket::build()
-            .manage(cfg)
-            .mount("/", rocket::routes![well_known_did_doc]);
-        let client = Client::tracked(rocket).await.unwrap();
-        let res = client.get("/.well-known/did.json").dispatch().await;
-        assert_eq!(res.status(), Status::Ok);
-        let doc: Value = res.into_json().await.unwrap();
+    async fn well_known_did_doc_is_served_only_for_a_scanning_did_web_host() {
+        let scanning = crate::blob_scan::config_from(crate::blob_scan::BlobScanEnv {
+            enabled: Some("true".to_owned()),
+            url: Some("https://scanner.test".to_owned()),
+            did: Some("did:web:scanner.test".to_owned()),
+            signing_key: Some("22".repeat(32)),
+            quarantine_retention_days: Some("365".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        let get = |did: &str, blob_scan| {
+            let mut cfg = env_to_cfg();
+            cfg.service.did = did.to_owned();
+            cfg.service.hostname = "pds.test".to_owned();
+            cfg.service.public_url = "https://pds.test".to_owned();
+            cfg.blob_scan = blob_scan;
+            async move {
+                let rocket = rocket::build()
+                    .manage(cfg)
+                    .mount("/", rocket::routes![well_known_did_doc]);
+                let client = Client::tracked(rocket).await.unwrap();
+                let res = client.get("/.well-known/did.json").dispatch().await;
+                (res.status(), res.into_json::<Value>().await)
+            }
+        };
+        assert_eq!(get("did:web:pds.test", None).await.0, Status::NotFound);
+        assert_eq!(
+            get("did:plc:pds", scanning.clone()).await.0,
+            Status::NotFound
+        );
+        let (status, doc) = get("did:web:pds.test", scanning).await;
+        assert_eq!(status, Status::Ok);
+        let doc = doc.unwrap();
         assert_eq!(doc["id"], "did:web:pds.test");
         assert_eq!(doc["service"][0]["serviceEndpoint"], "https://pds.test");
     }

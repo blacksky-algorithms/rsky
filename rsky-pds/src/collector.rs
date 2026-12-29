@@ -38,11 +38,20 @@ pub enum PurgeOutcome {
     /// Every prefix is empty but another implementation wrote here, or
     /// the namespace has no attempt history: a delayed legacy write cannot
     /// be excluded, so the namespace is listed again at `next_relist_at`.
-    ObservedEmptyLegacyUncertain { next_relist_at: String },
+    ObservedEmptyLegacyUncertain {
+        next_relist_at: String,
+    },
     /// Something still stands in the way.
-    Open { reason: String },
+    Open {
+        reason: String,
+    },
     /// An observed-empty namespace whose next listing is not due.
-    Skipped { until: String },
+    Skipped {
+        until: String,
+    },
+    Held {
+        scan_quarantined: usize,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -377,6 +386,14 @@ impl Collector {
                     "{unconfirmed_writes} writes to the namespace were never confirmed"
                 ),
             });
+        }
+        let scan_quarantined = blobstore
+            .list_objects(blobstore.object_key(ObjectKind::ScanQuarantine, "", 0))
+            .await?
+            .len();
+        if scan_quarantined > 0 {
+            count("purge-held");
+            return Ok(PurgeOutcome::Held { scan_quarantined });
         }
         let namespace = self.attempts.namespace_of(did).await?;
         let legacy_possible = namespace
@@ -1003,6 +1020,18 @@ mod tests {
             .resolve(pending, AttemptOutcome::Failed("rejected".into()))
             .await
             .unwrap();
+
+        let held = format!("scan-quarantine/{CID}");
+        world.store.put_named(&held, b"evidence".to_vec());
+        let report = world.collect().await;
+        assert_eq!(
+            serde_json::to_value(&report.purge).unwrap(),
+            serde_json::json!({"outcome": "held", "scan_quarantined": 1})
+        );
+        assert_eq!(world.store.physical_keys(), vec![held.clone()]);
+        let obligations = world.lifecycle.open_purge_obligations().await.unwrap();
+        assert_eq!(obligations.len(), 1);
+        world.store.delete_object(held).await.unwrap();
 
         // with every write confirmed and no legacy writer, the purge is proven
         let report = world.collect().await;

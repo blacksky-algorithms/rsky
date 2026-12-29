@@ -54,13 +54,18 @@ impl CircuitBreaker {
 
     fn record_success(&mut self) {
         self.consecutive_failures = 0;
-        self.open_until = None;
+        if self.open_until.take().is_some() {
+            tracing::info!("blob scanner answered again; scanning resumed");
+        }
     }
 
     fn record_scanner_failure(&mut self, now: DateTime<Utc>) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         if self.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD || self.open_until.is_some() {
-            self.open_until = Some(now + CIRCUIT_BREAKER_PROBE_INTERVAL);
+            let paused_until = now + CIRCUIT_BREAKER_PROBE_INTERVAL;
+            if self.open_until.replace(paused_until).is_none() {
+                tracing::warn!(%paused_until, "blob scanner keeps failing; scanning paused");
+            }
         }
     }
 }
@@ -366,7 +371,7 @@ impl Scanner {
                 self.cleanup_deleted_actor_blob(job, cid, &blobstore).await;
                 return Ok("skipped");
             }
-            ScanVerdict::Reject { .. } => {}
+            ScanVerdict::Reject => {}
         };
         let rejection = self
             .reject(job, cid, blobstore, &result.scan_id)

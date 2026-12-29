@@ -135,11 +135,7 @@ fn busy() -> Result<ScanVerdict, ScanClientError> {
 }
 
 fn rejection() -> Result<ScanVerdict, ScanClientError> {
-    Ok(ScanVerdict::Reject {
-        reason: "csam_match".to_owned(),
-        rule: Some("photodna_csam".to_owned()),
-        reference_id: Some("trk-1".to_owned()),
-    })
+    Ok(ScanVerdict::Reject)
 }
 
 async fn world_with(scanner: Arc<ScriptedScanner>, max_concurrency: usize) -> World {
@@ -1023,6 +1019,21 @@ async fn circuit_breaker_pauses_queue_drain_on_outage_and_probes_after_cooldown(
     assert_eq!(w.queue.depth().await.unwrap().pending, 0);
 }
 
+#[test]
+fn a_failed_probe_keeps_the_breaker_open_until_a_scan_succeeds() {
+    let mut breaker = CircuitBreaker::default();
+    let now = Utc::now();
+    for _ in 0..CIRCUIT_BREAKER_THRESHOLD {
+        breaker.record_scanner_failure(now);
+    }
+    let probe = now + CIRCUIT_BREAKER_PROBE_INTERVAL;
+    assert_eq!(breaker.poll(probe), BreakerState::HalfOpen);
+    breaker.record_scanner_failure(probe);
+    assert_eq!(breaker.poll(probe), BreakerState::Open);
+    breaker.record_success();
+    assert_eq!(breaker.poll(probe), BreakerState::Closed);
+}
+
 #[tokio::test]
 async fn temp_read_error_falls_back_to_permanent_storage() {
     use crate::actor_store::blobstore::BlobStore;
@@ -1115,11 +1126,7 @@ async fn deleted_actor_blobs_are_quarantined_on_reject_and_cleaned_on_allow() {
     assert!(!w.store.exists(DID).await.unwrap());
 
     // First scan rejects, second scan allows.
-    w.scanner.answer(Ok(ScanVerdict::Reject {
-        reason: "csam_match".to_owned(),
-        rule: Some("photodna_csam".to_owned()),
-        reference_id: Some("trk-del".to_owned()),
-    }));
+    w.scanner.answer(Ok(ScanVerdict::Reject));
     w.scanner.answer(Ok(ScanVerdict::Allow));
 
     w.worker.pass().await.unwrap();
@@ -1276,11 +1283,7 @@ async fn edge_paths_for_worker_and_blob_deletion() {
     assert!(w.blobstore().has_stored(pending_cid).await.unwrap());
 
     // Reject for deleted actor with permanent stored blob quarantines from stored.
-    w.scanner.answer(Ok(ScanVerdict::Reject {
-        reason: "csam".to_owned(),
-        rule: None,
-        reference_id: None,
-    }));
+    w.scanner.answer(Ok(ScanVerdict::Reject));
     w.worker.pass().await.unwrap();
     assert!(w.blobstore().has_preserved(pending_cid).await.unwrap());
 
@@ -1327,11 +1330,7 @@ async fn edge_paths_for_worker_and_blob_deletion() {
             });
         });
     }));
-    w3.scanner.answer(Ok(ScanVerdict::Reject {
-        reason: "csam".to_owned(),
-        rule: None,
-        reference_id: None,
-    }));
+    w3.scanner.answer(Ok(ScanVerdict::Reject));
     w3.worker.pass().await.unwrap();
     assert_eq!(w3.depth().await, (0, 0));
 

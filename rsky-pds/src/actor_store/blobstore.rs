@@ -4,6 +4,7 @@ use crate::config::{BlobstoreConfig, S3Config};
 use anyhow::{bail, Result};
 use aws_config::SdkConfig;
 use aws_sdk_s3::primitives::ByteStream;
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use lexicon_cid::Cid;
 use std::collections::HashMap;
@@ -131,6 +132,9 @@ pub trait BlobStore: Send + Sync {
     }
     fn object_exists(&self, key: String) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async move { bail!("checking {key} is not supported by this store") })
+    }
+    fn object_modified(&self, key: String) -> BoxFuture<'_, Result<DateTime<Utc>>> {
+        Box::pin(async move { bail!("dating {key} is not supported by this store") })
     }
     fn get_object(&self, key: String) -> BoxFuture<'_, Result<Vec<u8>>> {
         Box::pin(async move { bail!("reading {key} is not supported by this store") })
@@ -329,6 +333,32 @@ impl BlobstoreFactory {
             }
         };
         self.generation_aware(did, inner)
+    }
+
+    pub async fn scan_quarantine_dids(&self) -> Result<Option<Vec<String>>> {
+        let mut dids = Vec::new();
+        match &self.cfg {
+            BlobstoreConfig::Disk { location, .. } => {
+                let root = DiskBlobStore::new(String::new(), Path::new(location), None, None)
+                    .scan_quarantine_location;
+                let Ok(mut entries) = tokio::fs::read_dir(root).await else {
+                    return Ok(Some(dids));
+                };
+                while let Some(entry) = entries.next_entry().await? {
+                    dids.push(entry.file_name().to_string_lossy().to_string());
+                }
+            }
+            BlobstoreConfig::S3(s3) if s3.bucket.is_some() => {
+                let store = self.blobstore(String::new());
+                for key in store.list_objects("scan-quarantine/".to_owned()).await? {
+                    dids.extend(key.split('/').nth(1).map(str::to_owned));
+                }
+            }
+            BlobstoreConfig::S3(_) => return Ok(None),
+        }
+        dids.sort();
+        dids.dedup();
+        Ok(Some(dids))
     }
 }
 
@@ -601,6 +631,9 @@ impl BlobStore for GenerationAware {
     }
     fn object_exists(&self, key: String) -> BoxFuture<'_, Result<bool>> {
         self.inner.object_exists(key)
+    }
+    fn object_modified(&self, key: String) -> BoxFuture<'_, Result<DateTime<Utc>>> {
+        self.inner.object_modified(key)
     }
     fn get_object(&self, key: String) -> BoxFuture<'_, Result<Vec<u8>>> {
         self.inner.get_object(key)
@@ -1198,6 +1231,7 @@ mod tests {
             Err(DeleteError::Definitive(_))
         ));
         assert!(store.object_exists("k".to_owned()).await.is_err());
+        assert!(store.object_modified("k".to_owned()).await.is_err());
         assert!(store.get_object("k".to_owned()).await.is_err());
         assert!(store.put_object("k".to_owned(), vec![]).await.is_err());
     }
@@ -1417,9 +1451,22 @@ mod tests {
             },
             SdkConfig::builder().build(),
         );
+        assert_eq!(factory.scan_quarantine_dids().await.unwrap(), Some(vec![]));
         let store = factory.blobstore("did:example:alice".to_owned());
         let bytes = b"factory blob".to_vec();
         let cid = cid_for(&bytes);
+        for did in ["did:example:bob", "did:example:alice"] {
+            let other = factory.blobstore(did.to_owned());
+            other.put_permanent(cid, bytes.clone()).await.unwrap();
+            other.preserve(cid).await.unwrap();
+        }
+        assert_eq!(
+            factory.scan_quarantine_dids().await.unwrap(),
+            Some(vec![
+                "did:example:alice".to_owned(),
+                "did:example:bob".to_owned()
+            ])
+        );
         store.put_permanent(cid, bytes.clone()).await.unwrap();
         // bytes landed on disk under {location}/{did}/{cid}
         let stored_path = location.join("did:example:alice").join(cid.to_string());
@@ -1496,6 +1543,7 @@ mod tests {
 
         let legacy =
             BlobstoreFactory::new(BlobstoreConfig::S3(S3Config::default()), aws_cfg.clone());
+        assert_eq!(legacy.scan_quarantine_dids().await.unwrap(), None);
         let store = legacy.blobstore("did:example:alice".to_owned());
         assert!(store.delete_all().is_none());
 
@@ -1599,6 +1647,7 @@ mod tests {
         assert!(!store.object_exists(copied).await.unwrap());
         assert_eq!(store.get_object(moved).await.unwrap(), b"ga-tmp");
         store.delete_temp(tmp_key).await.unwrap();
-        assert!(!store.object_exists(src).await.unwrap());
+        assert!(!store.object_exists(src.clone()).await.unwrap());
+        assert!(store.object_modified(src).await.is_err());
     }
 }
