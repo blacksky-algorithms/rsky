@@ -9505,16 +9505,18 @@ async fn a_space_deleted_after_a_write_reads_as_not_found() {
 /// `SpaceNotFound`, which they do declare but which the reference reserves
 /// for a missing host account. Both passed every other test in this file.
 ///
-/// **It covers session-authenticated reads only.** Every request below
-/// carries `s.author_token`. A read carrying a *space credential* takes a
-/// different path -- the request guard in `space_auth.rs`, which still
-/// answers `SpaceDeleted`, a name none of these seven declares -- and this
-/// sweep does not reach it. Do not read a pass here as "the wire is
-/// conformant"; read it as "the session path is". Closing the credential
-/// path, and widening this sweep to drive each case twice, is tracked with
-/// the write-side work rather than done here.
+/// **It covers both ways of authenticating a read.** Each case is driven
+/// twice, once with `s.author_token` and once with a space credential minted
+/// before the delete, and the two are required to answer the same name: a
+/// read gate and a request guard that both answer a legal name, but not the
+/// same one, give a caller two answers for one condition depending on how it
+/// authenticated, and a declared-name check alone cannot see that.
+///
+/// It does not cover every route a credential can reach -- `listWriters`,
+/// `listRepos`, `registerNotify` and the `getRepoState` alias are in
+/// `a_deleted_space_answers_one_name_on_every_route_a_credential_reaches`.
 #[tokio::test]
-async fn sweep_session_read_refusals_against_their_lexicons() {
+async fn sweep_read_refusals_against_their_lexicons() {
     let s = setup().await;
 
     // A space deleted after it was written to: its repo row survives as a
@@ -9726,4 +9728,152 @@ async fn sweep_session_read_refusals_against_their_lexicons() {
             }
         }
     }
+}
+
+/// Every route a space credential can reach, against one deleted space.
+///
+/// The sweep above covers the seven read methods that take either a session
+/// or a credential. Three more routes take a credential and nothing else --
+/// `listWriters`, `listRepos`, `registerNotify` -- and one more, the
+/// `getRepoState` alias of `getLatestCommit`, takes both. None of those four
+/// is in the sweep, and each reaches the deleted space by a different path:
+/// the three credential-only routes through `local_space_def`, the alias
+/// through the read gate.
+///
+/// Two things are asserted. Every refusal carries a name that route's own
+/// lexicon declares -- `getRepoState` has no lexicon, so it is held to its
+/// alias instead. And an alias answers what it is an alias *of*: a caller
+/// cannot be told `RepoNotFound` by `getLatestCommit` and `SpaceNotFound` by
+/// the same method under its older name.
+#[rocket::async_test]
+async fn a_deleted_space_answers_one_name_on_every_route_a_credential_reaches() {
+    let s = setup().await;
+
+    let skey = "credroutes";
+    let space = format!("at:space/{AUTHOR_DID}/{SPACE_TYPE}/{skey}");
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createSpace",
+        &s.author_token,
+        json!({"spaceType": SPACE_TYPE, "skey": skey,
+               "policy": {"$type": "com.atproto.memberspace.policy"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.createRecord",
+        &s.author_token,
+        json!({"space": space, "repo": AUTHOR_DID, "collection": COLLECTION,
+               "rkey": "3kcredroutes", "record": {"text": "x"}}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    // Minted before the delete: the credential a syncer is already holding.
+    let credential = mint_credential_for(&s, &space)
+        .await
+        .expect("a credential must mint before the delete, or this test is vacuous");
+
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.deleteSpace",
+        &s.author_token,
+        json!({"space": space}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    // -- the alias must answer as the method it aliases -------------------
+    let mut alias_names: Vec<(&str, &str, String)> = Vec::new();
+    for (auth, token) in [
+        ("session", s.author_token.as_str()),
+        ("credential", credential.as_str()),
+    ] {
+        for method in ["getLatestCommit", "getRepoState"] {
+            let (status, body) = get_json(
+                &s.client,
+                &format!("/xrpc/com.atproto.space.{method}?space={space}&repo={AUTHOR_DID}"),
+                token,
+            )
+            .await;
+            assert_ne!(
+                status,
+                Status::Ok,
+                "{method} ({auth}) answered 200 for a deleted space: {body}"
+            );
+            let name = body["error"].as_str().unwrap_or_default().to_string();
+            alias_names.push((auth, method, name));
+        }
+    }
+    for auth in ["session", "credential"] {
+        let of = |m: &str| {
+            alias_names
+                .iter()
+                .find(|(a, method, _)| *a == auth && *method == m)
+                .map(|(_, _, name)| name.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            of("getRepoState"),
+            of("getLatestCommit"),
+            "getRepoState ({auth}) answers `{}` where getLatestCommit answers `{}`; \
+             an alias answers what it is an alias of",
+            of("getRepoState"),
+            of("getLatestCommit"),
+        );
+    }
+
+    // -- one route per guard type, each held to its own lexicon -----------
+    // `getSpace` is here because it is the only route behind `SpaceMetaAuth`:
+    // without it, that guard's name is asserted nowhere.
+    for method in ["listWriters", "listRepos", "getSpace"] {
+        let declared = declared_errors("space", method);
+        assert!(
+            !declared.is_empty(),
+            "{method}'s lexicon declares no errors at all, so this check is vacuous"
+        );
+        let (status, body) = get_json(
+            &s.client,
+            &format!("/xrpc/com.atproto.space.{method}?space={space}"),
+            &credential,
+        )
+        .await;
+        assert_ne!(
+            status,
+            Status::Ok,
+            "{method} answered 200 for a deleted space: {body}"
+        );
+        let name = body["error"].as_str().unwrap_or_default().to_string();
+        assert!(
+            declared.contains(&name),
+            "{method} answered `{name}`, which com.atproto.space.{method} does not \
+             declare. Declared: {declared:?}. Body: {body}"
+        );
+    }
+
+    let declared = declared_errors("space", "registerNotify");
+    assert!(
+        !declared.is_empty(),
+        "registerNotify's lexicon declares no errors at all, so this check is vacuous"
+    );
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.space.registerNotify",
+        &credential,
+        json!({"space": space, "service": "did:web:syncer.invalid"}),
+    )
+    .await;
+    assert_ne!(
+        status,
+        Status::Ok,
+        "registerNotify answered 200 for a deleted space: {body}"
+    );
+    let name = body["error"].as_str().unwrap_or_default().to_string();
+    assert!(
+        declared.contains(&name),
+        "registerNotify answered `{name}`, which com.atproto.space.registerNotify \
+         does not declare. Declared: {declared:?}. Body: {body}"
+    );
 }
