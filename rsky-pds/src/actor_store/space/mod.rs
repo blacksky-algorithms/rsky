@@ -788,9 +788,9 @@ impl SpaceStore {
     /// §Space deletion); whether new ones may still be written is not settled
     /// here, and this is `main`'s behaviour, not this branch's.
     ///
-    /// The exception is a caller holding a space credential: `space_auth.rs`
-    /// refuses in the request guard, before any handler runs, and does answer
-    /// `SpaceDeleted`.
+    /// A caller holding a space credential is no exception: the credential
+    /// guard checks the credential and nothing else, so a credential read
+    /// reaches the same gates and takes the same names as a session read.
     ///
     /// Together, because `deleteSpace` answers a retry from the tombstone
     /// alone. Were the two separate, a delete that stopped between them would

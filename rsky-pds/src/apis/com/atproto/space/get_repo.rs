@@ -159,9 +159,8 @@ pub async fn space_get_repo(
     // A deleted space answers `RepoNotFound` as well, from the read gate in
     // `readable_repo_state_in`, which `export_repo` reaches through
     // `live_repo_state_in`: the reference drops the `space_repo` row on
-    // delete, so the repo is simply gone. A caller holding a space credential
-    // is the exception and still sees `SpaceDeleted`, because the request
-    // guard in `space_auth.rs` refuses before this handler runs.
+    // delete, so the repo is simply gone. A caller holding a space
+    // credential arrives at the same gate and so sees the same name.
     let accepts = |format: &str| {
         accept.is_some_and(|accept| {
             accept
