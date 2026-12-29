@@ -8,7 +8,7 @@
 //! managed is the three values `ProxyRequest` reads.
 //!
 //! Each test calls the function directly and asserts on what reached the
-//! upstream. They fail today.
+//! upstream.
 
 use rocket::http::{ContentType, Status};
 use rocket::local::asynchronous::Client;
@@ -207,8 +207,8 @@ async fn a_text_body_is_forwarded_unparsed() {
     );
 }
 
-/// The control: JSON already works. Here so a failure above cannot be read as
-/// the harness itself being broken.
+/// The control: JSON worked before the fix as well. Here so a failure above
+/// cannot be read as the harness itself being broken.
 #[tokio::test]
 async fn a_json_body_is_forwarded() {
     let (_dir, client) = client().await;
@@ -227,7 +227,7 @@ async fn a_json_body_is_forwarded() {
     );
 }
 
-/// The failure the issue reports, pinned at the function's own boundary: an
+/// The failure the issue reported, pinned at the function's own boundary: an
 /// empty body must not be an `ApiError::RuntimeError`.
 #[tokio::test]
 async fn an_empty_body_is_not_an_internal_error() {
