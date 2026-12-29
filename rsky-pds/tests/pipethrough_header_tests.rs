@@ -198,14 +198,13 @@ async fn a_proxied_get_forwards_the_shared_request_headers() {
     assert_eq!(seen(&echo, "x-bsky-topics"), Some("topic-a"));
 }
 
-/// **This is the assertion #411 is expected to invert.**
-///
-/// Today `content-type` sits in the shared forward list, so a GET that happens
-/// to carry one relays it to the upstream even though no body is being sent.
-/// When the body headers move next to the body, this becomes `None` — at which
-/// point this test should be rewritten to assert absence, not deleted.
+/// A GET sends no body, so there is nothing for a `content-type` to describe.
+/// Before #411 this header sat in the shared forward list and was relayed on
+/// every request, body or not; a caller who set one had it passed to the
+/// upstream pointlessly. The reference PDS omits the body headers entirely on
+/// its bodyless path, and so does this now.
 #[tokio::test]
-async fn a_proxied_get_currently_forwards_a_pointless_content_type() {
+async fn a_proxied_get_sends_no_content_type() {
     let (_dir, client, token) = signed_in_client().await;
     let response = client
         .get(PING)
@@ -217,9 +216,23 @@ async fn a_proxied_get_currently_forwards_a_pointless_content_type() {
     let echo: Value = response.into_json().await.unwrap();
     assert_eq!(
         seen(&echo, "content-type"),
-        Some("application/json"),
-        "current behaviour changed; see rsky#411"
+        None,
+        "a bodyless GET still described a body to the upstream"
     );
+}
+
+/// The same for the other bodyless path: the catch-all GET forwarder reaches
+/// the upstream through `pipethrough_procedure` with `None`, which must not
+/// claim its (absent) body is JSON just because the path can serialize one.
+#[tokio::test]
+async fn a_proxied_get_is_not_labelled_json_by_the_serializing_path() {
+    let (_dir, client, token) = signed_in_client().await;
+    let response = client.get(PING).header(auth(&token)).dispatch().await;
+    assert_eq!(response.status(), Status::Ok);
+    let echo: Value = response.into_json().await.unwrap();
+    assert_eq!(seen(&echo, "content-type"), None);
+    assert_eq!(seen(&echo, "content-encoding"), None);
+    assert_eq!(echo["bodyLen"], json!(0));
 }
 
 // ---------------------------------------------------------------------------
