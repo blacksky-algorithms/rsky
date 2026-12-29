@@ -60,6 +60,20 @@ impl<S: SpaceStore> SpaceSyncer<S> {
                     self.mark_deleted_and_purge().await?;
                     return Err(DaemonError::SpaceDeleted);
                 }
+                // `listWriters` declares `SpaceNotFound`, not `SpaceDeleted`,
+                // so a deleted space reaches us under the same name as a host
+                // that does not answer for this space at all. Only the
+                // authority may confirm a deletion (0016 beta, §Space
+                // deletion), through `authorizeSpaceSync`, which does declare
+                // it -- so ask before purging a member's records, and park as
+                // before when the answer is no.
+                Err(DaemonError::SpaceNotFound(detail)) => {
+                    return if self.confirm_deleted().await? {
+                        Err(DaemonError::SpaceDeleted)
+                    } else {
+                        Err(DaemonError::SpaceNotFound(detail))
+                    };
+                }
                 Err(e) => return Err(e),
             }
         };
@@ -247,6 +261,116 @@ mod tests {
                 signing_key: None,
             })
         }
+    }
+
+    /// A deleted space answers `listWriters` with `SpaceNotFound`.
+    ///
+    /// `listWriters.json` declares `SpaceNotFound`, `RepoTakendown` and
+    /// `RepoDeactivated` -- not `SpaceDeleted` -- and the reference PDS sends
+    /// `SpaceNotFound` here too. So the name a deleted space arrives under on
+    /// this route is the same name a host that never answered for the space
+    /// would send, and the syncer cannot tell them apart from the name alone.
+    ///
+    /// Only the authority may confirm a deletion (0016 beta, §Space
+    /// deletion), through `authorizeSpaceSync`, which does declare
+    /// `SpaceDeleted`. So the syncer asks before it decides: confirmed, it
+    /// purges; unconfirmed, `SpaceNotFound` parks as it always did.
+    ///
+    /// Without that confirmation the syncer parks and keeps every member's
+    /// records in a space its authority has deleted.
+    #[tokio::test]
+    async fn space_not_found_from_list_writers_purges_once_the_authority_confirms() {
+        let server = MockServer::start().await;
+        let url = Url::parse(&server.uri()).unwrap();
+        let space = SpaceId::parse("at:space/did:plc:auth/com.example.f/main").unwrap();
+        let (_, kem) = rsky_space::generate_credential_key();
+
+        let resources = SyncerResources {
+            recovery_limiter: Arc::new(Semaphore::new(2)),
+            blob_transfer_limiter: Arc::new(Semaphore::new(2)),
+            safe_http: SafeClient::new(
+                NetworkPolicy::PERMISSIVE,
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap(),
+            resolver: Arc::new(StaticResolver {
+                url: url.clone(),
+                kem,
+            }),
+            metrics: Arc::new(NoopMetrics),
+            max_blob_bytes: crate::sync::DEFAULT_MAX_BLOB_BYTES,
+        };
+
+        let space_ref = space.space_ref();
+        let authority = space.authority.clone();
+        let issue_credential = move |req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let kid = body["credentialKey"].as_str().unwrap().to_string();
+            let h = base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                serde_json::to_vec(
+                    &json!({"typ": "atproto-space-credential+jwt", "alg": "ES256K"}),
+                )
+                .unwrap(),
+            );
+            let p = base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                serde_json::to_vec(&json!({
+                    "iss": authority,
+                    "sub": space_ref,
+                    "jti": "j1",
+                    "iat": 1,
+                    "exp": 4102444800u64,
+                    "cnf": {"kid": kid}
+                }))
+                .unwrap(),
+            );
+            ResponseTemplate::new(200).set_body_json(json!({"credential": format!("{h}.{p}.sig")}))
+        };
+
+        // The credential the syncer is already holding when the space is
+        // deleted underneath it: the first authorization succeeds, and the
+        // confirmation that follows `SpaceNotFound` does not.
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.space.authorizeSpaceSync"))
+            .respond_with(issue_credential)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.space.authorizeSpaceSync"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_json(json!({"error": "SpaceDeleted", "message": "gone"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.listWriters"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_json(json!({"error": "SpaceNotFound", "message": "gone"})),
+            )
+            .mount(&server)
+            .await;
+
+        let store = Arc::new(InMemoryStore::new(space.clone()));
+        let syncer = SpaceSyncer::new(
+            SpaceSyncerConfig::new(space.clone()),
+            store.clone(),
+            Arc::new(NoopAuthProvider),
+            resources,
+        );
+
+        assert!(
+            matches!(syncer.sweep().await, Err(DaemonError::SpaceDeleted)),
+            "a listWriters SpaceNotFound the authority confirms as a deletion must \
+             end the sweep as a deletion"
+        );
+        assert!(
+            store.is_purged(),
+            "the space was confirmed deleted and its records were not purged"
+        );
     }
 
     #[tokio::test]
