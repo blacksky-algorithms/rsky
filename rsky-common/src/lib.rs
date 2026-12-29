@@ -123,7 +123,7 @@ pub fn get_notif_endpoint(doc: DidDocument) -> Option<String> {
 
 #[tracing::instrument(skip_all)]
 pub fn get_service_endpoint(doc: DidDocument, opts: GetServiceEndpointOpts) -> Option<String> {
-    tracing::info!(
+    tracing::debug!(
         "@LOG: common::get_service_endpoint() doc: {:?}; opts: {:?}",
         doc,
         opts
@@ -170,6 +170,7 @@ pub mod env;
 pub mod explicit_slurs;
 pub mod ipld;
 pub mod sign;
+pub mod stream;
 pub mod tid;
 pub mod time;
 

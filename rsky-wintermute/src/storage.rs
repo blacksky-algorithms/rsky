@@ -999,6 +999,7 @@ impl Storage {
         Ok(())
     }
 
+    /// The oldest label event, which stays queued until it is removed.
     pub fn dequeue_label_live(
         &self,
     ) -> Result<Option<(Vec<u8>, crate::types::LabelEvent)>, WintermuteError> {
@@ -1010,15 +1011,12 @@ impl Storage {
         let key_vec = key.to_vec();
         let event = ciborium::from_reader(value.as_ref())
             .map_err(|e| WintermuteError::Serialization(format!("failed to deserialize: {e}")))?;
-        // Remove immediately to prevent re-dequeue race condition
-        self.label_live.remove(&key_vec)?;
-        crate::metrics::INGESTER_LABEL_LIVE_LENGTH.dec();
         Ok(Some((key_vec, event)))
     }
 
-    #[allow(clippy::missing_const_for_fn)]
-    pub fn remove_label_live(&self, _key: &[u8]) -> Result<(), WintermuteError> {
-        // Item already removed in dequeue - this is now a no-op for compatibility
+    pub fn remove_label_live(&self, key: &[u8]) -> Result<(), WintermuteError> {
+        self.label_live.remove(key)?;
+        crate::metrics::INGESTER_LABEL_LIVE_LENGTH.dec();
         Ok(())
     }
 

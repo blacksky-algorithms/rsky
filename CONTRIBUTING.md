@@ -19,7 +19,7 @@ This project heavily involves the AT Protocol. There are resources attached to t
 document that you can use to gain a better understanding.
 
 At a high level, the **Authenticated Transfer Protocol** (aka AT Protocol, ATProto, atproto) is a generic, federated protocol for
-building open social media appliactions. **Personal Data Servers** (or PDSs) store user data
+building open social media applications. **Personal Data Servers** (or PDSs) store user data
 and handle identity. **Relays** aggregate and distribute data across the network. **App Views** aggregate data from
 the relays, for it to be used in feeds.
 

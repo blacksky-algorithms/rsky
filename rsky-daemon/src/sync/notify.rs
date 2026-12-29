@@ -90,15 +90,11 @@ impl<S: SpaceStore> SpaceSyncer<S> {
                     Ok(()) => {}
                     Err(err) => match err.disposition() {
                         ErrorDisposition::WriterUnavailable => {
-                            let status = match err {
-                                DaemonError::RepoTakendown => WriterStatus::Takendown,
-                                DaemonError::RepoDeactivated => WriterStatus::Deactivated,
-                                _ => WriterStatus::Suspended,
-                            };
+                            let status = WriterStatus::of(&err);
                             self.store.set_writer_status(&repo_did, status).await?;
                         }
                         ErrorDisposition::WriterEmpty => {
-                            self.store.remove_repo(&repo_did, None).await?;
+                            self.store.empty_repo(&repo_did).await?;
                         }
                         _ => return Err(err),
                     },
@@ -327,6 +323,7 @@ mod tests {
                 space_rev: Some(Tid::parse("3jzfcijpj2z2a").unwrap()),
                 last_synced_at: Some(chrono::Utc::now()),
                 authority_pds: Some(url.clone()),
+                listed_pds: None,
             })
             .await
             .unwrap();
@@ -447,6 +444,7 @@ mod tests {
                 space_rev: Some(Tid::parse(&rev_prev).unwrap()),
                 last_synced_at: Some(chrono::Utc::now()),
                 authority_pds: Some(url.clone()),
+                listed_pds: None,
             })
             .await
             .unwrap();

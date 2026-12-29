@@ -1,6 +1,7 @@
-//! The one database a host keeps every space in.
+//! The one database the daemon keeps every space in.
 
 use crate::error::DaemonError;
+use crate::host::stream::log::{Cause, Log, STREAM_VERSION};
 use crate::store::sqlite::db_err;
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use std::path::Path;
@@ -75,6 +76,13 @@ CREATE TABLE IF NOT EXISTS ledger (
 
 const SCHEMA_VERSION: i64 = 1;
 
+/// Columns added after the first schema, which an older daemon neither reads nor writes.
+const ADDED: [(&str, &str, &str); 3] = [
+    ("spaces", "listed_from", "TEXT"),
+    ("repo_heads", "host", "TEXT"),
+    ("records", "kept", "INTEGER NOT NULL DEFAULT 0"),
+];
+
 /// One connection writes and another reads, so a reader never waits for a
 /// space that is being recovered.
 #[derive(Clone)]
@@ -87,16 +95,29 @@ impl Db {
     pub fn open(path: &Path) -> Result<Self, DaemonError> {
         let writer = connect(path)?;
         writer.execute_batch(SCHEMA).map_err(db_err)?;
+        for (table, column, kind) in ADDED {
+            let has: bool = writer
+                .prepare(&format!(
+                    "SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{column}'"
+                ))
+                .and_then(|mut found| found.exists([]))
+                .map_err(db_err)?;
+            if !has {
+                writer
+                    .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))
+                    .map_err(db_err)?;
+            }
+        }
         let version: i64 = writer
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(db_err)?;
-        if version > SCHEMA_VERSION {
+        if version > STREAM_VERSION {
             return Err(DaemonError::Store(format!(
-                "database version {version} is newer than this daemon's {SCHEMA_VERSION}"
+                "database version {version} is newer than this daemon's {STREAM_VERSION}"
             )));
         }
         writer
-            .pragma_update(None, "user_version", SCHEMA_VERSION)
+            .pragma_update(None, "user_version", version.max(SCHEMA_VERSION))
             .map_err(db_err)?;
         Ok(Self {
             writer: Arc::new(Mutex::new(writer)),
@@ -198,7 +219,15 @@ pub fn wake(tx: &Transaction<'_>, id: i64, kind: Wake, at: i64) -> Result<(), Da
 
 /// Forget what a space held. Its ledger stays: a space made anew goes on from
 /// the revisions the destinations already have.
-pub fn purge(tx: &Transaction<'_>, id: i64) -> Result<(), DaemonError> {
+pub fn purge(
+    tx: &Transaction<'_>,
+    log: Option<Log<'_>>,
+    id: i64,
+    cause: Cause,
+) -> Result<(), DaemonError> {
+    if let Some(log) = log {
+        log.space_gone(id, cause)?;
+    }
     for table in ["records", "repo_heads", "outbox"] {
         tx.execute(&format!("DELETE FROM {table} WHERE space_id = ?1"), [id])
             .map_err(db_err)?;
@@ -215,6 +244,33 @@ pub fn purge(tx: &Transaction<'_>, id: i64) -> Result<(), DaemonError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_database_made_by_an_older_daemon_gets_its_new_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite");
+        drop(Db::open(&path).unwrap());
+        let columns = || -> i64 {
+            let query = "SELECT (SELECT COUNT(*) FROM pragma_table_info('spaces')
+                         WHERE name = 'listed_from') + (SELECT COUNT(*) FROM
+                         pragma_table_info('repo_heads') WHERE name = 'host') + (SELECT COUNT(*)
+                         FROM pragma_table_info('records') WHERE name = 'kept')";
+            let database = Connection::open(&path).unwrap();
+            database.query_row(query, [], |row| row.get(0)).unwrap()
+        };
+        let older = "ALTER TABLE spaces DROP COLUMN listed_from;
+                     ALTER TABLE repo_heads DROP COLUMN host;
+                     ALTER TABLE records DROP COLUMN kept;";
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(older)
+            .unwrap();
+        assert_eq!(columns(), 0);
+        for _ in 0..2 {
+            drop(Db::open(&path).unwrap());
+            assert_eq!(columns(), 3);
+        }
+    }
 
     #[tokio::test]
     async fn a_database_opens_again_and_keeps_its_numbers() {
@@ -241,7 +297,7 @@ mod tests {
         assert!(matches!(panicked, Err(DaemonError::Store(_))));
         rusqlite::Connection::open(&path)
             .unwrap()
-            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .pragma_update(None, "user_version", STREAM_VERSION + 1)
             .unwrap();
         assert!(matches!(Db::open(&path), Err(DaemonError::Store(_))));
     }

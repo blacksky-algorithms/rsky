@@ -1,6 +1,6 @@
 //! A service that syncs many spaces and tells other services what changed.
 
-pub mod acorn;
+pub mod accounts;
 pub mod config;
 pub mod db;
 pub mod deliver;
@@ -8,31 +8,37 @@ pub mod identity;
 pub mod import;
 pub mod metrics;
 pub mod outbox;
+pub mod relay;
 pub mod server;
+pub mod source;
 pub mod store;
+pub mod stream;
 
 use crate::driver::{FailureAction, FailurePolicy, FailureState};
 use crate::error::DaemonError;
-use crate::host::acorn::{Binding, ACK_DELETED, ACK_OBSERVED, ACTIVE, DELETING, REGISTERED};
 use crate::host::config::HostConfig;
 use crate::host::db::{Db, Wake};
 use crate::host::deliver::Destination;
 use crate::host::identity::ServiceIdentity;
 use crate::host::metrics::HostMetrics;
 use crate::host::outbox::{Projector, HOUR_SECS};
+use crate::host::source::{Binding, SpaceSource, Stage, Tools, ACTIVE, DELETING, REGISTERED};
 use crate::host::store::SpaceHandle;
-use crate::identity::RskyIdentityResolver;
+use crate::host::stream::log::{self, Cause, Log, DELETED};
+use crate::identity::{IdentityResolver, RskyIdentityResolver};
 use crate::store::sqlite::db_err;
 use crate::sync::{SpaceSyncer, SweepReport, SyncerResources, DEFAULT_MAX_BLOB_BYTES};
-use crate::types::{Clock, NotifyConfig, SpaceSyncerConfig};
+use crate::types::{Clock, Did, NotifyConfig, SpaceSyncerConfig};
+use bytes::Bytes;
+use lexicon_cid::Cid;
 use rsky_identity::safe_fetch::{NetworkPolicy, SafeClient};
 use rsky_space::SpaceId;
 use rusqlite::{params, OptionalExtension};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -44,6 +50,9 @@ pub(crate) const HOT_SECS: i64 = 1800;
 const LEASE_SECS: i64 = 900;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_WAIT: Duration = Duration::from_secs(1);
+const ACCOUNTS_WAIT: Duration = Duration::from_secs(60);
+/// Blob fetches allowed per PDS at once, so one slow PDS cannot use them all.
+const BLOBS_PER_HOST: usize = 2;
 
 const STATIC: i64 = 1;
 const LISTED: i64 = 2;
@@ -55,20 +64,36 @@ pub struct Host {
     db: Db,
     clock: Arc<dyn Clock>,
     http: reqwest::Client,
-    identity: ServiceIdentity,
+    identity: Arc<ServiceIdentity>,
+    source: Arc<dyn SpaceSource>,
     notify_secret: Vec<u8>,
     resources: SyncerResources,
     resolver: Arc<RskyIdentityResolver>,
     metrics: Arc<HostMetrics>,
     destinations: Vec<Arc<Destination>>,
+    /// Whether the database keeps the stream, whether or not it is served.
+    keeps_stream: bool,
     /// The syncers of the spaces in use, with their credentials.
     live: Mutex<HashMap<i64, Arc<Syncer>>>,
+    /// Limits how many blobs are in memory at once; a permit is held until its blob is sent.
+    blob_room: Arc<Semaphore>,
+    /// Blob fetches in progress, per PDS.
+    blob_turns: Mutex<HashMap<String, usize>>,
     running: Mutex<HashSet<i64>>,
     /// Whether the spaces were listed since the start.
     listed: AtomicBool,
     due: Notify,
+    /// Notified when a relay event names an account the daemon holds.
+    doubted: Notify,
     rediscover: Arc<Notify>,
     written: Arc<Notify>,
+}
+
+/// The outcome of a blob request.
+pub(crate) enum Blob {
+    Found(Bytes),
+    Missing,
+    Busy,
 }
 
 /// A space taken up to be synced.
@@ -76,6 +101,7 @@ struct Job {
     id: i64,
     space: SpaceId,
     generation: i64,
+    life: i64,
     wake: Wake,
     lease: i64,
     hot_until: i64,
@@ -92,13 +118,54 @@ impl Drop for Running<'_> {
     }
 }
 
+/// One blob fetch in progress at a PDS, counted until it is dropped.
+struct Turn<'a>(&'a Mutex<HashMap<String, usize>>, String);
+
+impl<'a> Turn<'a> {
+    fn take(turns: &'a Mutex<HashMap<String, usize>>, host: String) -> Option<Self> {
+        let mut taken = lock(turns);
+        if taken.get(&host) == Some(&BLOBS_PER_HOST) {
+            return None;
+        }
+        *taken.entry(host.clone()).or_default() += 1;
+        Some(Self(turns, host))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut taken = lock(self.0);
+        let left = taken.get(&self.1).map_or(0, |held| held - 1);
+        if left == 0 {
+            taken.remove(&self.1);
+        } else {
+            taken.insert(self.1.clone(), left);
+        }
+    }
+}
+
+/// A blob with its permit, which is released once the blob is sent.
+struct Kept {
+    blob: Bytes,
+    _room: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for Kept {
+    fn as_ref(&self) -> &[u8] {
+        &self.blob
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Host {
     pub async fn open(config: HostConfig, clock: Arc<dyn Clock>) -> Result<Arc<Self>, DaemonError> {
-        let identity = ServiceIdentity::new(&config.service_did, &config.signing_key)?;
+        let identity = Arc::new(ServiceIdentity::new(
+            &config.service_did,
+            &config.signing_key,
+        )?);
         let policy = if config.permissive_network {
             NetworkPolicy::PERMISSIVE
         } else {
@@ -112,7 +179,8 @@ impl Host {
         ));
         let resources = SyncerResources {
             recovery_limiter: Arc::new(Semaphore::new(2)),
-            blob_transfer_limiter: Arc::new(Semaphore::new(1)),
+            // Sized like `blob_room`, so a fetch that was let in never waits here.
+            blob_transfer_limiter: Arc::new(Semaphore::new(config.blobs_at_once.into())),
             safe_http: SafeClient::new(policy, HTTP_TIMEOUT)?,
             resolver: resolver.clone(),
             metrics: metrics.clone(),
@@ -123,6 +191,14 @@ impl Host {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| DaemonError::Store(error.to_string()))?;
+        let rediscover = Arc::new(Notify::new());
+        let tools = Tools {
+            http: http.clone(),
+            identity: identity.clone(),
+            clock: clock.clone(),
+            rediscover: rediscover.clone(),
+        };
+        let source = source::open(&config, tools)?;
         let mut destinations = Vec::new();
         for (projector, url, audience) in [
             (Projector::Feeds, &config.feeds_url, &config.feeds_did),
@@ -138,12 +214,33 @@ impl Host {
             destinations.push(Arc::new(Destination::new(projector, url, audience)));
         }
 
+        if let Some(bind) = config.stream_bind {
+            if !stream::is_private(bind.ip()) {
+                let message = format!("the stream may not be served on {bind}");
+                return Err(DaemonError::Identity(message));
+            }
+            if config.stream_subscribers.is_empty() {
+                let message = "the stream has an address but no subscribers";
+                return Err(DaemonError::Identity(message.into()));
+            }
+            if config.relay_urls.is_empty() {
+                let message = "the stream has an address but no relay to hear of accounts on";
+                return Err(DaemonError::Identity(message.into()));
+            }
+        }
+
         let db = Db::open(&config.db_path)?;
         if let Some(index) = config.index_db_path.clone().filter(|path| path.exists()) {
             let named = db.write(move |tx| import::import(tx, &index)).await?;
             tracing::info!(named, "read the earlier index");
         }
-        let now = clock.now().timestamp();
+        if config.stream_bind.is_some() {
+            let now = clock.now();
+            let filled = db.write(move |tx| Log::create(tx, now)).await?;
+            tracing::info!(filled, "the stream is kept");
+        }
+        let time = clock.now();
+        let now = time.timestamp();
         let fixed = config.space.as_deref().map(SpaceId::parse).transpose()?;
         db.write(move |tx| {
             tx.execute("UPDATE spaces SET sources = sources & ~?1", [STATIC])
@@ -160,9 +257,16 @@ impl Host {
             // Notices were missed while the daemon was down.
             tx.execute("UPDATE spaces SET due_at = ?1 WHERE hot_until > ?1", [now])
                 .map_err(db_err)?;
+            if let Some(log) = Log::of(tx, time)? {
+                let wanted = "SELECT space FROM spaces WHERE status = 'wanted'";
+                for space in rows(tx, wanted, |row| row.get::<_, String>(0))? {
+                    log.author(&SpaceId::parse(&space)?.authority)?;
+                }
+            }
             Ok(())
         })
         .await?;
+        let keeps_stream = db.read(move |tx| Ok(Log::of(tx, time)?.is_some())).await?;
 
         Ok(Arc::new(Self {
             notify_secret: match &config.notify_secret {
@@ -170,19 +274,24 @@ impl Host {
                 None => identity.notify_secret(),
             },
             listed: AtomicBool::new(config.spaces_url.is_none()),
+            blob_room: Arc::new(Semaphore::new(config.blobs_at_once.into())),
             config,
             db,
             clock,
             http,
             identity,
+            source,
             resources,
             resolver,
             metrics,
             destinations,
+            keeps_stream,
             live: Mutex::default(),
+            blob_turns: Mutex::default(),
             running: Mutex::default(),
             due: Notify::new(),
-            rediscover: Arc::new(Notify::new()),
+            doubted: Notify::new(),
+            rediscover,
             written: Arc::new(Notify::new()),
         }))
     }
@@ -201,6 +310,10 @@ impl Host {
         &self.destinations
     }
 
+    fn projectors(&self) -> Arc<[Projector]> {
+        self.destinations.iter().map(|to| to.projector).collect()
+    }
+
     /// Run until `stop`, then finish what is under way.
     pub async fn run(self: &Arc<Self>, stop: CancellationToken) {
         let mut loops = JoinSet::new();
@@ -208,6 +321,18 @@ impl Host {
         loops.spawn(async move { host.keep_listing(stopped).await });
         let (host, stopped) = (self.clone(), stop.clone());
         loops.spawn(async move { host.keep_syncing(stopped).await });
+        if self.keeps_stream {
+            let (host, stopped) = (self.clone(), stop.clone());
+            loops.spawn(async move { host.keep_checking_accounts(stopped).await });
+            let relays: BTreeSet<_> = self.config.relay_urls.iter().cloned().collect();
+            if relays.is_empty() {
+                tracing::warn!("no relay is named, so no account is known to be deleted");
+            }
+            for relay in relays {
+                let (host, stopped) = (self.clone(), stop.clone());
+                loops.spawn(async move { host.keep_hearing(relay, stopped).await });
+            }
+        }
         for destination in &self.destinations {
             let (host, to, stopped) = (self.clone(), destination.clone(), stop.clone());
             loops.spawn(async move { host.keep_delivering(&to, stopped).await });
@@ -254,6 +379,24 @@ impl Host {
         while jobs.join_next().await.is_some() {}
     }
 
+    async fn keep_checking_accounts(self: Arc<Self>, stop: CancellationToken) {
+        while !stop.is_cancelled() {
+            let wait = match self.check_accounts().await {
+                Ok(0) => ACCOUNTS_WAIT,
+                Ok(_) => IDLE_WAIT,
+                Err(error) => {
+                    tracing::error!(%error, "could not check the accounts");
+                    ACCOUNTS_WAIT
+                }
+            };
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = self.doubted.notified() => {}
+                () = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+
     async fn keep_delivering(&self, to: &Destination, stop: CancellationToken) {
         let pace = Duration::from_millis(self.config.request_interval_ms);
         while !stop.is_cancelled() {
@@ -277,20 +420,21 @@ impl Host {
         }
     }
 
-    /// List the spaces, take up the new ones and let go of those withdrawn.
-    /// A listing that fails changes nothing.
+    /// Start syncing newly listed spaces, and stop withdrawn ones if the source can end spaces; a failed listing changes nothing.
     pub async fn discover(&self) -> Result<(), DaemonError> {
-        let listing = self.list_spaces().await;
+        let listing = self.source.list().await;
         self.metrics.discovery(listing.is_ok());
         let Some(listing) = listing? else {
             return Ok(());
         };
         let (now, grace) = (self.now(), self.config.absent_grace_secs);
+        let (ends_spaces, time) = (self.source.ends_spaces(), self.clock.now());
         let (gone, owed) = self
             .db
             .write(move |tx| {
+                let log = Log::of(tx, time)?;
                 for binding in &listing {
-                    take_binding(tx, binding, now)?;
+                    take_binding(tx, log, binding, now)?;
                 }
                 let listed: HashSet<String> = listing
                     .iter()
@@ -305,10 +449,10 @@ impl Host {
                 let mut gone = Vec::new();
                 for (id, space, absent_since) in held {
                     match absent_since {
-                        _ if listed.contains(&space) => {}
+                        _ if !ends_spaces || listed.contains(&space) => {}
                         Some(since) if now - since > grace => {
                             tracing::warn!(space, "deleting the copy of a space no longer listed");
-                            db::purge(tx, id)?;
+                            db::purge(tx, log, id, Cause::Catalogue)?;
                             gone.push(id);
                         }
                         _ => {
@@ -340,23 +484,24 @@ impl Host {
             .await?;
         self.listed.store(true, Ordering::Release);
         self.due.notify_one();
+        self.written.notify_waiters();
         lock(&self.live).retain(|id, _| !gone.contains(id));
         for (id, space, generation, is_deleting) in owed {
-            let method = if is_deleting {
-                ACK_DELETED
+            let stage = if is_deleting {
+                Stage::Deleted
             } else {
-                ACK_OBSERVED
+                Stage::Observed
             };
             let space = SpaceId::parse(&space)?;
-            self.report(method, id, &space, generation).await;
+            self.report(stage, id, &space, generation).await;
         }
         Ok(())
     }
 
     /// Acknowledge a stage of a space's life. It is acknowledged again each
     /// time the spaces are listed, until it has moved on.
-    async fn report(&self, method: &'static str, id: i64, space: &SpaceId, generation: i64) {
-        let noted = match self.acknowledge(method, space, generation).await {
+    async fn report(&self, stage: Stage, id: i64, space: &SpaceId, generation: i64) {
+        let noted = match self.source.acknowledge(stage, space, generation).await {
             Ok(()) => {
                 self.db
                     .write(move |tx| {
@@ -374,10 +519,10 @@ impl Host {
         };
         match noted {
             Ok(()) => {
-                tracing::info!(space = %space.space_ref(), generation, method, "acknowledged")
+                tracing::info!(space = %space.space_ref(), generation, ?stage, "acknowledged")
             }
             Err(error) => {
-                tracing::warn!(space = %space.space_ref(), generation, method, %error, "not acknowledged");
+                tracing::warn!(space = %space.space_ref(), generation, ?stage, %error, "not acknowledged");
             }
         }
     }
@@ -397,10 +542,12 @@ impl Host {
 
     async fn take_due(&self, most: usize) -> Result<Vec<Job>, DaemonError> {
         let running = lock(&self.running).clone();
-        let now = self.now();
+        let time = self.clock.now();
+        let now = time.timestamp();
         let jobs = self
             .db
             .write(move |tx| {
+                let log = Log::of(tx, time)?;
                 let due: Vec<(Job, String)> = rows(
                     tx,
                     &format!(
@@ -416,6 +563,7 @@ impl Host {
                             id: row.get(0)?,
                             space: SpaceId::new("", "", ""),
                             generation: row.get(2)?,
+                            life: 0,
                             wake: Wake::from_number(row.get(3)?),
                             lease: now + LEASE_SECS,
                             hot_until: row.get(4)?,
@@ -431,6 +579,9 @@ impl Host {
                         continue;
                     }
                     job.space = SpaceId::parse(&space)?;
+                    if let Some(log) = log {
+                        job.life = log.life(job.id)?;
+                    }
                     tx.execute(
                         "UPDATE spaces SET due_at = ?2 WHERE id = ?1",
                         params![job.id, job.lease],
@@ -447,45 +598,108 @@ impl Host {
 
     async fn sync(&self, job: Job) {
         let _running = Running(&self.running, job.id);
-        let syncer = self.syncer(&job);
+        if job.wake == Wake::Deleted && self.keeps_stream {
+            // The space may have been recreated, so its syncer is dropped to list all writers again.
+            lock(&self.live).remove(&job.id);
+        }
+        let syncer = self.syncer(job.id, &job.space, job.generation, job.life);
         let outcome = bring_up_to_date(&syncer, job.wake).await;
         if let Err(error) = self.finish(&job, &syncer, outcome).await {
             tracing::error!(space = %job.space.space_ref(), %error, "could not note a sync");
         }
     }
 
-    fn syncer(&self, job: &Job) -> Arc<Syncer> {
+    /// Fetch a writer's blob in a synced space from the writer's PDS, storing none of it.
+    pub(crate) async fn blob(
+        &self,
+        space: &SpaceId,
+        repo: &Did,
+        cid: &Cid,
+    ) -> Result<Blob, DaemonError> {
+        let Ok(room) = self.blob_room.clone().try_acquire_owned() else {
+            return Ok(Blob::Busy);
+        };
+        let Some((id, generation, life)) = self.in_use(space).await? else {
+            return Ok(Blob::Missing);
+        };
+        let host = self.resolver.resolve(repo, false).await?.pds_url;
+        let Some(_turn) = Turn::take(&self.blob_turns, host.authority().to_string()) else {
+            return Ok(Blob::Busy);
+        };
+        let syncer = self.syncer(id, space, generation, life);
+        match syncer.fetch_blob_from(&host, repo, cid).await {
+            Ok(blob) => Ok(Blob::Found(Bytes::from_owner(Kept { blob, _room: room }))),
+            Err(DaemonError::BlobNotFound(_) | DaemonError::RepoNotFound) => Ok(Blob::Missing),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The id, generation and life of a space, if it is being synced.
+    async fn in_use(&self, space: &SpaceId) -> Result<Option<(i64, i64, i64)>, DaemonError> {
+        let (space, time) = (space.space_ref(), self.clock.now());
+        self.db
+            .read(move |tx| {
+                let found: Option<(i64, i64)> = tx
+                    .query_row(
+                        "SELECT id, generation FROM spaces WHERE space = ?1
+                         AND status = 'wanted' AND absent_since IS NULL AND sources != 0",
+                        [space],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                let Some((id, generation)) = found else {
+                    return Ok(None);
+                };
+                let life = match Log::of(tx, time)? {
+                    Some(log) => log.life(id)?,
+                    None => 0,
+                };
+                Ok(Some((id, generation, life)))
+            })
+            .await
+    }
+
+    fn syncer(&self, id: i64, space: &SpaceId, generation: i64, life: i64) -> Arc<Syncer> {
         let mut live = lock(&self.live);
-        if let Some(syncer) = live.get(&job.id) {
-            if syncer.store().generation == job.generation {
+        if let Some(syncer) = live.get(&id) {
+            let store = syncer.store();
+            if (store.generation, store.life) == (generation, life) {
                 return syncer.clone();
             }
         }
-        let mut config = SpaceSyncerConfig::new(job.space.clone());
+        let mut config = SpaceSyncerConfig::new(space.clone());
         config.clock = self.clock.clone();
+        if self.keeps_stream {
+            config.confirms_empty = true;
+            config.relist_after = Some(chrono::Duration::hours(self.config.cold_sweep_hours));
+        }
         config.notify = self
             .config
             .notify_endpoint
             .clone()
             .map(|endpoint| NotifyConfig {
                 endpoint,
-                token: self.notify_token(&job.space),
+                token: self.notify_token(space),
             });
         let handle = SpaceHandle {
             db: self.db.clone(),
-            id: job.id,
-            generation: job.generation,
-            space: job.space.clone(),
-            projectors: self.destinations.iter().map(|to| to.projector).collect(),
+            id,
+            generation,
+            life,
+            space: space.clone(),
+            projectors: self.projectors(),
             written: self.written.clone(),
+            clock: self.clock.clone(),
+            epochs: Arc::default(),
         };
         let syncer = Arc::new(SpaceSyncer::new(
             config,
             Arc::new(handle),
-            self.auth_provider(job.generation),
+            self.source.auth_provider(generation),
             self.resources.clone(),
         ));
-        live.insert(job.id, syncer.clone());
+        live.insert(id, syncer.clone());
         syncer
     }
 
@@ -521,7 +735,7 @@ impl Host {
                 tracing::info!(space, ?report, "swept");
                 (Some(next.max(now + 1)), None)
             }
-            // Bound anew meanwhile, and due already.
+            // The space was bound again or reopened meanwhile, and its next sync is already due.
             Err(DaemonError::LeaseLost(_)) => return Ok(()),
             Err(error) => {
                 self.resources.metrics.record_error(error.disposition());
@@ -571,7 +785,7 @@ impl Host {
             })
             .await?;
         if is_swept && job.unacknowledged {
-            self.report(ACK_OBSERVED, job.id, &job.space, job.generation)
+            self.report(Stage::Observed, job.id, &job.space, job.generation)
                 .await;
         }
         Ok(())
@@ -579,9 +793,10 @@ impl Host {
 
     /// Bring the gauges up to date.
     pub(crate) async fn measure(&self) -> Result<(), DaemonError> {
-        let (spaces, outbox) = self
+        let time = self.clock.now();
+        let (spaces, outbox, head) = self
             .db
-            .read(|tx| {
+            .read(move |tx| {
                 let spaces: Vec<(String, i64)> = rows(
                     tx,
                     "SELECT CASE WHEN status = 'wanted' AND absent_since IS NOT NULL
@@ -596,9 +811,16 @@ impl Host {
                      FROM outbox GROUP BY 1, 2",
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;
-                Ok((spaces, outbox))
+                let head = match Log::of(tx, time)? {
+                    Some(_) => Some(log::next_seq(tx)? - 1),
+                    None => None,
+                };
+                Ok((spaces, outbox, head))
             })
             .await?;
+        if let Some(head) = head {
+            self.metrics.stream.with_label_values(&["head"]).set(head);
+        }
         self.metrics.spaces.reset();
         for (state, count) in spaces {
             self.metrics.spaces.with_label_values(&[&state]).set(count);
@@ -638,6 +860,7 @@ fn rows<T>(
 /// Note what the listing says of one space.
 fn take_binding(
     tx: &rusqlite::Transaction<'_>,
+    log: Option<Log<'_>>,
     binding: &Binding,
     now: i64,
 ) -> Result<(), DaemonError> {
@@ -678,13 +901,20 @@ fn take_binding(
             params![id, binding.generation],
         )
         .map_err(db_err)?;
-        return db::purge(tx, id);
+        return db::purge(tx, log, id, Cause::Catalogue);
+    }
+    if let Some(log) = log {
+        let owner = &binding.space.authority;
+        if log.standing(owner)?.0 == DELETED {
+            return Ok(());
+        }
+        log.author(owner)?;
     }
     let (is_rebound, is_first_listed, is_deleted, retry_at) = match known {
         Some((_, generation, sources, status, retry_at)) => (
             generation != binding.generation,
             sources & LISTED == 0,
-            status == "deleted",
+            status != "wanted",
             retry_at.unwrap_or(0),
         ),
         None => (true, true, false, 0),
@@ -707,4 +937,29 @@ fn take_binding(
         return Ok(());
     }
     db::wake(tx, id, Wake::Sweep, now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_is_given_two_turns_and_is_forgotten_once_they_end() {
+        let turns = Mutex::default();
+        let take = |host: &str| Turn::take(&turns, host.to_string());
+        let (first, second) = (take("slow.test"), take("slow.test"));
+        assert!(first.is_some() && second.is_some());
+        assert!(take("slow.test").is_none());
+        let other = take("other.test");
+        assert!(other.is_some());
+        assert_eq!(lock(&turns).len(), 2);
+
+        drop(first);
+        assert_eq!(lock(&turns).get("slow.test"), Some(&1));
+        let again = take("slow.test");
+        assert!(again.is_some());
+        assert!(take("slow.test").is_none());
+        drop((second, again, other));
+        assert!(lock(&turns).is_empty());
+    }
 }

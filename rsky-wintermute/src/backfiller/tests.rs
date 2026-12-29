@@ -235,6 +235,47 @@ mod backfiller_tests {
     }
 
     #[tokio::test]
+    #[serial]
+    async fn a_service_is_the_pds_only_by_id_and_type_with_a_web_url() {
+        let did = "did:plc:r7fdhqmw3h2cifeakw5hmvy6";
+        let url = "https://pds.example";
+        let mut server = mockito::Server::new_async().await;
+        // SAFETY: serial test; nothing else reads the environment meanwhile.
+        unsafe { std::env::set_var("PLC_URL", server.url()) };
+        for (id, kind, endpoint, found) in [
+            ("#atproto_pds", "AtprotoPersonalDataServer", url, true),
+            (
+                "did:plc:r7fdhqmw3h2cifeakw5hmvy6#atproto_pds",
+                "AtprotoPersonalDataServer",
+                url,
+                true,
+            ),
+            ("#pds", "AtprotoPersonalDataServer", url, false),
+            ("#atproto_pds", "AtprotoLabeler", url, false),
+            (
+                "#atproto_pds",
+                "AtprotoPersonalDataServer",
+                "ftp://pds.example",
+                false,
+            ),
+        ] {
+            let service = json!({ "id": id, "type": kind, "serviceEndpoint": endpoint });
+            let plc = server
+                .mock("GET", mockito::Matcher::Any)
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(json!({ "id": did, "service": [service] }).to_string())
+                .create_async()
+                .await;
+            let resolved = crate::backfiller::resolve_pds(did).await.ok();
+            plc.remove_async().await;
+            assert_eq!(resolved.as_deref(), found.then_some(url), "{service}");
+        }
+        drop(server);
+        unsafe { std::env::remove_var("PLC_URL") };
+    }
+
+    #[tokio::test]
     async fn test_process_job_with_invalid_did() {
         let (storage, _dir) = setup_test_storage();
 

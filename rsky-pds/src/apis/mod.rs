@@ -176,7 +176,7 @@ pub fn assert_rpc_target(
 /// else the service the method reaches by default.
 pub fn rpc_audience(req: &crate::pipethrough::ProxyRequest<'_>, lxm: &str) -> Option<String> {
     service_audience(
-        req.headers.get("atproto-proxy").map(String::as_str),
+        req.header("atproto-proxy"),
         crate::pipethrough::default_service_for(req.cfg, lxm)
             .as_ref()
             .map(|service| service.did.as_str()),
