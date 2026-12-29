@@ -3,6 +3,7 @@ use crate::actor_store::blobstore::{DeleteError, ObjectKind};
 use crate::actor_store::blobstore::{BlobNotFoundError, BlobStore};
 use anyhow::{bail, Result};
 use aws_sdk_s3::primitives::ByteStream;
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use lexicon_cid::Cid;
 use rand::RngCore;
@@ -169,6 +170,12 @@ impl BlobStore for DiskBlobStore {
     }
     fn object_exists(&self, key: String) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async move { Ok(tokio::fs::try_exists(&key).await?) })
+    }
+    fn object_modified(&self, key: String) -> BoxFuture<'_, Result<DateTime<Utc>>> {
+        Box::pin(async move {
+            let metadata = tokio::fs::metadata(&key).await.map_err(translate_err)?;
+            Ok(metadata.modified()?.into())
+        })
     }
     fn get_object(&self, key: String) -> BoxFuture<'_, Result<Vec<u8>>> {
         Box::pin(async move { tokio::fs::read(&key).await.map_err(translate_err) })
@@ -659,6 +666,13 @@ mod tests {
         assert!(!store.has_temp(temp_key).await.unwrap());
         assert!(!store.quarantine_path(quarantined_cid).exists());
         assert!(store.scan_quarantine_path(preserved_cid).exists());
+        let preserved_key =
+            store.object_key(ObjectKind::ScanQuarantine, &preserved_cid.to_string(), 0);
+        let age = Utc::now() - store.object_modified(preserved_key).await.unwrap();
+        assert!(age.num_seconds().abs() < 60, "{age}");
+        let missing = store.object_key(ObjectKind::ScanQuarantine, "missing", 0);
+        let missing = store.object_modified(missing).await.unwrap_err();
+        assert!(missing.downcast_ref::<BlobNotFoundError>().is_some());
 
         // deleting again is a no-op
         store.delete_all().unwrap().await.unwrap();

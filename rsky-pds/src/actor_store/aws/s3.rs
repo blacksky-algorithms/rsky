@@ -1,7 +1,7 @@
 // based on https://github.com/bluesky-social/atproto/blob/main/packages/aws/src/s3.ts
 use crate::actor_store::blobstore::{BlobNotFoundError, BlobStore, DeleteError, ObjectKind};
 use crate::blob_attempts::{AttemptJournal, AttemptOutcome};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use aws_config::retry::RetryConfig;
 use aws_config::SdkConfig;
 use aws_sdk_s3 as s3;
@@ -9,6 +9,7 @@ use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::put_object::builders::PutObjectFluentBuilder;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use lexicon_cid::Cid;
 use rsky_common::get_random_str;
@@ -497,6 +498,15 @@ impl BlobStore for S3BlobStore {
     fn object_exists(&self, key: String) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async move { self.has_key(key).await })
     }
+    fn object_modified(&self, key: String) -> BoxFuture<'_, Result<DateTime<Utc>>> {
+        Box::pin(async move {
+            let head = self.client.head_object().bucket(&self.bucket).key(&key);
+            let head = head.send().await.map_err(classify)?;
+            head.last_modified()
+                .and_then(|at| DateTime::from_timestamp(at.secs(), at.subsec_nanos()))
+                .with_context(|| format!("{key} has no Last-Modified"))
+        })
+    }
     fn get_object(&self, key: String) -> BoxFuture<'_, Result<Vec<u8>>> {
         Box::pin(async move {
             let object = self
@@ -846,6 +856,49 @@ mod tests {
         assert!(store.object_exists("present".to_owned()).await.unwrap());
         assert!(!store.object_exists("missing".to_owned()).await.unwrap());
         assert!(store.object_exists("broken".to_owned()).await.is_err());
+
+        Mock::given(method("HEAD"))
+            .and(path("/bucket/dated"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Last-Modified", "Wed, 21 Oct 2026 07:28:00 GMT"),
+            )
+            .mount(&server)
+            .await;
+        let dated = store.object_modified("dated".to_owned()).await.unwrap();
+        assert_eq!(dated.to_rfc3339(), "2026-10-21T07:28:00+00:00");
+        let undated = store.object_modified("present".to_owned()).await;
+        assert!(undated.unwrap_err().to_string().contains("Last-Modified"));
+        assert!(store.object_modified("missing".to_owned()).await.is_err());
+
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex("^/bucket/?$"))
+            .and(wiremock::matchers::query_param("list-type", "2"))
+            .and(wiremock::matchers::query_param(
+                "prefix",
+                "scan-quarantine/",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<ListBucketResult><IsTruncated>false</IsTruncated>\
+                 <Contents><Key>scan-quarantine/did:example:bob/b</Key></Contents>\
+                 <Contents><Key>scan-quarantine/did:example:alice/a1</Key></Contents>\
+                 <Contents><Key>scan-quarantine/did:example:alice/a2</Key></Contents>\
+                 </ListBucketResult>",
+            ))
+            .mount(&server)
+            .await;
+        let shared = crate::config::BlobstoreConfig::S3(crate::config::S3Config {
+            bucket: Some("bucket".to_owned()),
+            ..Default::default()
+        });
+        let factory = crate::actor_store::blobstore::BlobstoreFactory::new(shared, cfg.clone());
+        assert_eq!(
+            factory.scan_quarantine_dids().await.unwrap(),
+            Some(vec![
+                "did:example:alice".to_owned(),
+                "did:example:bob".to_owned()
+            ])
+        );
 
         let missing = BlobStore::get_object(&store, "missing".to_owned())
             .await

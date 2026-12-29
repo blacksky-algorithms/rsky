@@ -23,6 +23,10 @@
             "type": "string",
             "format": "datetime",
             "description": "RFC 3339 timestamp when the PDS received the upload."
+          },
+          "callerIp": {
+            "type": "string",
+            "description": "IP address the blob was uploaded from, if the caller chooses to share it."
           }
         }
       },
@@ -38,12 +42,12 @@
           "properties": {
             "scanId": {
               "type": "string",
-              "description": "Opaque scanner-assigned identifier for this scan, stored as takedownRef on rejection."
+              "description": "Opaque scanner-assigned identifier for this scan."
             },
             "verdict": {
               "type": "string",
               "knownValues": ["allow", "skipped", "reject"],
-              "description": "Scan outcome. Only 'reject' causes the PDS to quarantine the blob."
+              "description": "Scan outcome: 'allow' if the blob was inspected and matched no policy, 'reject' if it matched one, 'skipped' if the scanner did not inspect it."
             },
             "reason": {
               "type": "string",
@@ -62,25 +66,8 @@
       },
       "errors": [
         {
-          "name": "AuthenticationRequired"
-        },
-        {
-          "name": "RateLimitExceeded"
-        },
-        {
-          "name": "PayloadTooLarge"
-        },
-        {
-          "name": "InvalidRequest"
-        },
-        {
-          "name": "UnprocessableBlob"
-        },
-        {
-          "name": "ServiceUnavailable"
-        },
-        {
-          "name": "InternalServerError"
+          "name": "UnprocessableBlob",
+          "description": "The scanner cannot process this blob, and sending the same bytes again will not succeed."
         }
       ]
     }

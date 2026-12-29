@@ -739,8 +739,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
     let lock_dir =
         locks::LockDir::new(&cfg.service_db.lock_dir).expect("Failed to create the lock directory");
     let account_manager = account_manager.with_admission(admission.clone());
-    let blob_scan_cfg = blob_scan::config_from(blob_scan::BlobScanEnv::from_env())
-        .expect("the blob scan environment must be usable");
+    let blob_scan_cfg = cfg.blob_scan.clone();
     validate_blob_scan_coexistence(cfg.service.coexistence, blob_scan_cfg.is_some())
         .expect("invalid coexistence + blob scan configuration");
     let blob_scan_queue = match &blob_scan_cfg {
@@ -760,13 +759,8 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .with_blob_scans(blob_scan_queue.clone());
     let blob_scans = match (&blob_scan_cfg, blob_scan_queue) {
         (Some(scan_cfg), Some(queue)) => Some(
-            blob_scan::BlobScans::from_config(
-                queue,
-                scan_cfg,
-                cfg.service.did.clone(),
-                *context::PDS_SERVICE_SIGNING_KEYPAIR,
-            )
-            .expect("Failed to build the blob scan client"),
+            blob_scan::BlobScans::from_config(queue, scan_cfg, cfg.service.did.clone())
+                .expect("Failed to build the blob scan client"),
         ),
         _ => None,
     };

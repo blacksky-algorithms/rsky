@@ -1,4 +1,5 @@
 use crate::account_manager::helpers::auth::ServiceJwtParams;
+use crate::blob_scan::{config_from as blob_scan_cfg_from, BlobScanConfig, BlobScanEnv};
 use crate::spaces_migration::MigrationConfig;
 use crate::xrpc_server::auth::create_service_auth_headers;
 use anyhow::{bail, Result};
@@ -20,6 +21,7 @@ pub struct ServerConfig {
     pub actor_store: ActorStoreConfig,
     pub service_db: ServiceDbConfig,
     pub blobstore: BlobstoreConfig,
+    pub blob_scan: Option<BlobScanConfig>,
     pub spaces_migration: MigrationConfig,
 }
 
@@ -401,6 +403,8 @@ pub fn env_to_cfg() -> ServerConfig {
         actor_store: actor_store_cfg,
         service_db: service_db_cfg,
         blobstore: blobstore_cfg,
+        blob_scan: blob_scan_cfg_from(BlobScanEnv::from_env())
+            .expect("invalid blob scan configuration"),
         spaces_migration: MigrationConfig::from_env(),
     }
 }
