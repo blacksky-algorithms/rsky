@@ -277,13 +277,8 @@ impl Scanner {
                             }
                             ScanClientError::Transient {
                                 rate_limited: true, ..
-                            } => {}
-                            ScanClientError::Permanent(_) => {
-                                self.breaker
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .record_success();
                             }
+                            | ScanClientError::Permanent(_) => {}
                         }
                         client_err
                     }
@@ -315,9 +310,22 @@ impl Scanner {
             }
         };
         metrics::record_blob_scan_outcome(outcome);
-        // a deletion held back for this scan can go ahead now
-        self.actor_store
-            .queue_blob_work(&job.did, self.blobstores.blobstore(job.did.clone()));
+        let blobstore = self.blobstores.blobstore(job.did.clone());
+        // If the account was deleted while this scan was pending and no other
+        // scans remain for it, finish sweeping blocks/, tmp/, and quarantine/
+        // (scan-quarantine/ is untouched by delete_all).
+        if !self.actor_store.exists(&job.did).await.unwrap_or(true)
+            && !queue.has_pending_for_did(&job.did).await.unwrap_or(true)
+        {
+            if let Some(delete_all) = blobstore.delete_all() {
+                if let Err(error) = delete_all.await {
+                    tracing::warn!(%error, did = %job.did, "failed to sweep blobs for deleted actor");
+                }
+            }
+        } else {
+            // a deletion held back for this scan can go ahead now
+            self.actor_store.queue_blob_work(&job.did, blobstore);
+        }
         Ok(())
     }
 
@@ -406,12 +414,12 @@ impl Scanner {
             let mut quarantined = false;
             if let Some(temp_key) = &job.temp_key {
                 if blobstore.has_temp(temp_key.clone()).await? {
-                    blobstore.quarantine_temp(temp_key, cid).await?;
+                    blobstore.preserve_temp(temp_key, cid).await?;
                     quarantined = true;
                 }
             }
             if blobstore.has_stored(cid).await? {
-                blobstore.quarantine(cid).await?;
+                blobstore.preserve(cid).await?;
                 quarantined = true;
             }
             return Ok(quarantined.then_some(ScanRejection::Applied));

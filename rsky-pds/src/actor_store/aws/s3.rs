@@ -224,11 +224,26 @@ impl S3BlobStore {
     }
 
     pub async fn unquarantine(&self, cid: Cid) -> Result<()> {
-        self.move_object(MoveObject {
-            from: self.get_quarantined_path(cid),
-            to: self.get_stored_path(cid),
-        })
-        .await
+        match self
+            .move_object(MoveObject {
+                from: self.get_quarantined_path(cid),
+                to: self.get_stored_path(cid),
+            })
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if self.has_preserved(cid).await.unwrap_or(false) {
+                    self.copy_object(MoveObject {
+                        from: self.get_scan_quarantined_path(cid),
+                        to: self.get_stored_path(cid),
+                    })
+                    .await
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     async fn get_object(&self, cid: Cid) -> Result<ByteStream> {
@@ -421,6 +436,10 @@ impl S3BlobStore {
         .await
     }
 
+    fn get_scan_quarantined_path(&self, cid: Cid) -> String {
+        format!("scan-quarantine/{}/{cid}", self.did)
+    }
+
     pub async fn has_quarantined(&self, cid: Cid) -> Result<bool> {
         self.has_key(self.get_quarantined_path(cid)).await
     }
@@ -429,11 +448,26 @@ impl S3BlobStore {
         if self.has_stored(cid).await? {
             return Ok(());
         }
-        self.copy_object(MoveObject {
-            from: self.get_quarantined_path(cid),
-            to: self.get_stored_path(cid),
-        })
-        .await
+        match self
+            .copy_object(MoveObject {
+                from: self.get_quarantined_path(cid),
+                to: self.get_stored_path(cid),
+            })
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if self.has_preserved(cid).await.unwrap_or(false) {
+                    self.copy_object(MoveObject {
+                        from: self.get_scan_quarantined_path(cid),
+                        to: self.get_stored_path(cid),
+                    })
+                    .await
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 }
 
@@ -442,6 +476,7 @@ impl BlobStore for S3BlobStore {
         vec![
             format!("blocks/{}/", self.did),
             format!("tmp/{}/", self.did),
+            format!("quarantine/{}/", self.did),
         ]
     }
     fn object_key(&self, kind: ObjectKind, name: &str, generation: u32) -> String {
@@ -450,6 +485,7 @@ impl BlobStore for S3BlobStore {
             ObjectKind::Permanent => format!("blocks/{}/{name}", self.did),
             ObjectKind::Temp => format!("tmp/{}/{name}", self.did),
             ObjectKind::Quarantine => format!("quarantine/{}/{name}", self.did),
+            ObjectKind::ScanQuarantine => format!("scan-quarantine/{}/{name}", self.did),
         }
     }
     fn list_objects(&self, prefix: String) -> BoxFuture<'_, Result<Vec<String>>> {
@@ -704,7 +740,11 @@ mod tests {
         // the physical-key operations the collector uses
         assert_eq!(
             store.namespace_prefixes(),
-            ["blocks/did:example:alice/", "tmp/did:example:alice/"]
+            [
+                "blocks/did:example:alice/",
+                "tmp/did:example:alice/",
+                "quarantine/did:example:alice/"
+            ]
         );
         assert_eq!(
             store.object_key(ObjectKind::Permanent, "bafy", 1),
@@ -717,6 +757,10 @@ mod tests {
         assert_eq!(
             store.object_key(ObjectKind::Quarantine, "q", 0),
             "quarantine/did:example:alice/q"
+        );
+        assert_eq!(
+            store.object_key(ObjectKind::ScanQuarantine, "sq", 0),
+            "scan-quarantine/did:example:alice/sq"
         );
         assert!(store.list_objects("blocks/".to_owned()).await.is_err());
         assert!(matches!(
@@ -931,5 +975,95 @@ mod tests {
             .make_permanent("tmp-dup".to_owned(), dup_cid)
             .await
             .unwrap();
+
+        // S3BlobStore unquarantine & restore_copy_only: quarantine move vs scan-quarantine copy-on-restore
+        let q_cid = rsky_common::ipld::sha256_to_cid(sha2::Sha256::digest(b"s3-q").to_vec());
+        Mock::given(method("HEAD"))
+            .and(wiremock::matchers::path_regex(format!(
+                "quarantine/.*/{q_cid}$"
+            )))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(wiremock::matchers::path_regex(format!(
+                "blocks/.*/{q_cid}$"
+            )))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(wiremock::matchers::path_regex(format!(
+                "blocks/.*/{q_cid}$"
+            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<CopyObjectResult><ETag>\"4\"</ETag></CopyObjectResult>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(wiremock::matchers::path_regex(format!(
+                "quarantine/.*/{q_cid}$"
+            )))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        store.restore_copy_only(q_cid).await.unwrap();
+        store.unquarantine(q_cid).await.unwrap();
+
+        let sq_cid = rsky_common::ipld::sha256_to_cid(sha2::Sha256::digest(b"s3-sq").to_vec());
+        Mock::given(method("HEAD"))
+            .and(wiremock::matchers::path_regex(format!(
+                "blocks/.*/{sq_cid}$"
+            )))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(wiremock::matchers::path_regex(format!(
+                "scan-quarantine/.*/{sq_cid}$"
+            )))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(wiremock::matchers::path_regex(format!(
+                "blocks/.*/{sq_cid}$"
+            )))
+            .and(wiremock::matchers::header_regex(
+                "x-amz-copy-source",
+                "scan-quarantine",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<CopyObjectResult><ETag>\"5\"</ETag></CopyObjectResult>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(wiremock::matchers::path_regex(format!(
+                "blocks/.*/{sq_cid}$"
+            )))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        store.restore_copy_only(sq_cid).await.unwrap();
+        store.unquarantine(sq_cid).await.unwrap();
+
+        let missing_q_cid =
+            rsky_common::ipld::sha256_to_cid(sha2::Sha256::digest(b"s3-missing-q").to_vec());
+        Mock::given(method("HEAD"))
+            .and(wiremock::matchers::path_regex(format!("{missing_q_cid}$")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(wiremock::matchers::path_regex(format!("{missing_q_cid}$")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        assert!(store.restore_copy_only(missing_q_cid).await.is_err());
+        assert!(store.unquarantine(missing_q_cid).await.is_err());
     }
 }

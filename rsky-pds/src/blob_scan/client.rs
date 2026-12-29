@@ -228,10 +228,7 @@ impl BlobScanClient for HttpBlobScanClient {
         }
         let permanent = matches!(
             status,
-            StatusCode::BAD_REQUEST
-                | StatusCode::PAYLOAD_TOO_LARGE
-                | StatusCode::UNSUPPORTED_MEDIA_TYPE
-                | StatusCode::UNPROCESSABLE_ENTITY
+            StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNSUPPORTED_MEDIA_TYPE
         );
         if permanent {
             return Err(ScanClientError::Permanent(format!(
@@ -387,7 +384,7 @@ mod tests {
             })
         );
 
-        for code in [401, 403, 404, 408, 500, 503, 302] {
+        for code in [400, 401, 403, 404, 408, 422, 500, 503, 302] {
             server.reset().await;
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(code))
@@ -403,7 +400,7 @@ mod tests {
             );
         }
 
-        for code in [400, 413, 415, 422] {
+        for code in [413, 415] {
             server.reset().await;
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(code))

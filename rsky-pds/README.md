@@ -254,8 +254,10 @@ identity (`iss = PDS_SERVICE_DID`, `aud = PDS_BLOB_SCAN_DID`,
 and optional `X-Caller-Ip`. The scanner returns a JSON answer whose `verdict` is
 `allow`, `skipped`, or `reject`.
 
-A rejected blob is quarantined on the PDS with `takedownRef = scanId` and
-cannot be uploaded again until a moderator reverses the takedown. Verdict audit
+A rejected blob is moved to `scan-quarantine/<did>/<cid>` (excluded from account
+deletion and collector purges, and restored by copy if a moderator reverses the
+takedown) with `takedownRef = scanId` and cannot be uploaded again until a
+moderator reverses the takedown. Verdict audit
 records, record takedowns/escalations in Ozone, and external reporting (such as
 NCMEC) are the scanner's responsibility; the PDS logs only `scanId` on
 rejection. Only per-blob refusals (`400`, `413`, `415`, `422`) mark a job

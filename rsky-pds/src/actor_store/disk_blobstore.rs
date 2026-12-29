@@ -17,6 +17,7 @@ pub struct DiskBlobStore {
     pub location: PathBuf,
     pub tmp_location: PathBuf,
     pub quarantine_location: PathBuf,
+    pub scan_quarantine_location: PathBuf,
 }
 
 impl DiskBlobStore {
@@ -26,15 +27,21 @@ impl DiskBlobStore {
         tmp_location: Option<&Path>,
         quarantine_location: Option<&Path>,
     ) -> Self {
+        let quarantine_location = quarantine_location
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| location.join("quarantine"));
+        let scan_quarantine_location = quarantine_location
+            .parent()
+            .unwrap_or(location)
+            .join("scan-quarantine");
         DiskBlobStore {
             did,
             location: location.to_path_buf(),
             tmp_location: tmp_location
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| location.join("tempt")),
-            quarantine_location: quarantine_location
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| location.join("quarantine")),
+            quarantine_location,
+            scan_quarantine_location,
         }
     }
 
@@ -54,6 +61,12 @@ impl DiskBlobStore {
 
     pub fn quarantine_path(&self, cid: Cid) -> PathBuf {
         self.quarantine_location
+            .join(&self.did)
+            .join(cid.to_string())
+    }
+
+    pub fn scan_quarantine_path(&self, cid: Cid) -> PathBuf {
+        self.scan_quarantine_location
             .join(&self.did)
             .join(cid.to_string())
     }
@@ -81,7 +94,20 @@ fn translate_err(err: std::io::Error) -> anyhow::Error {
 
 async fn copy_from_temp(tmp_path: &Path, stored_path: &Path) -> Result<()> {
     let data = tokio::fs::read(tmp_path).await.map_err(translate_err)?;
-    Ok(tokio::fs::write(stored_path, data).await?)
+    let staging = stored_path.with_file_name(format!(
+        ".{}.tmp-{}",
+        stored_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("blob"),
+        DiskBlobStore::gen_key()
+    ));
+    tokio::fs::write(&staging, data).await?;
+    if let Err(err) = tokio::fs::rename(&staging, stored_path).await {
+        let _ = remove_file_if_exists(&staging).await;
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 async fn remove_file_if_exists(path: &Path) -> Result<()> {
@@ -105,6 +131,7 @@ impl BlobStore for DiskBlobStore {
         vec![
             format!("{}/", self.location.join(&self.did).display()),
             format!("{}/", self.tmp_location.join(&self.did).display()),
+            format!("{}/", self.quarantine_location.join(&self.did).display()),
         ]
     }
     fn object_key(&self, kind: ObjectKind, name: &str, generation: u32) -> String {
@@ -113,6 +140,7 @@ impl BlobStore for DiskBlobStore {
             ObjectKind::Permanent => &self.location,
             ObjectKind::Temp => &self.tmp_location,
             ObjectKind::Quarantine => &self.quarantine_location,
+            ObjectKind::ScanQuarantine => &self.scan_quarantine_location,
         };
         root.join(&self.did).join(name).display().to_string()
     }
@@ -218,9 +246,13 @@ impl BlobStore for DiskBlobStore {
     fn unquarantine(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             self.ensure_dir().await?;
-            tokio::fs::rename(self.quarantine_path(cid), self.stored_path(cid))
-                .await
-                .map_err(translate_err)
+            if tokio::fs::try_exists(self.quarantine_path(cid)).await? {
+                tokio::fs::rename(self.quarantine_path(cid), self.stored_path(cid))
+                    .await
+                    .map_err(translate_err)
+            } else {
+                copy_from_temp(&self.scan_quarantine_path(cid), &self.stored_path(cid)).await
+            }
         })
     }
 
@@ -275,7 +307,8 @@ impl BlobStore for DiskBlobStore {
     fn delete_all(&self) -> Option<BoxFuture<'_, Result<()>>> {
         Some(Box::pin(async move {
             remove_dir_if_exists(&self.location.join(&self.did)).await?;
-            remove_dir_if_exists(&self.tmp_location.join(&self.did)).await
+            remove_dir_if_exists(&self.tmp_location.join(&self.did)).await?;
+            remove_dir_if_exists(&self.quarantine_location.join(&self.did)).await
         }))
     }
 
@@ -297,7 +330,12 @@ impl BlobStore for DiskBlobStore {
         Box::pin(async move {
             self.ensure_dir().await?;
             if !BlobStore::has_stored(self, cid).await? {
-                copy_from_temp(&self.quarantine_path(cid), &self.stored_path(cid)).await?;
+                let src = if tokio::fs::try_exists(self.quarantine_path(cid)).await? {
+                    self.quarantine_path(cid)
+                } else {
+                    self.scan_quarantine_path(cid)
+                };
+                copy_from_temp(&src, &self.stored_path(cid)).await?;
             }
             Ok(())
         })
@@ -526,7 +564,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = DiskBlobStore::new("did:plc:disk".into(), dir.path(), None, None);
         let prefixes = store.namespace_prefixes();
-        assert_eq!(prefixes.len(), 2);
+        assert_eq!(prefixes.len(), 3);
         let key = store.object_key(ObjectKind::Permanent, "bafycid", 2);
         assert!(key.ends_with("did:plc:disk/bafycid.g2"), "{key}");
         assert!(store
@@ -534,7 +572,10 @@ mod tests {
             .starts_with(&prefixes[1]));
         assert!(store
             .object_key(ObjectKind::Quarantine, "q", 0)
-            .contains("quarantine/did:plc:disk/q"));
+            .starts_with(&prefixes[2]));
+        assert!(store
+            .object_key(ObjectKind::ScanQuarantine, "sq", 0)
+            .contains("scan-quarantine/did:plc:disk/sq"));
         assert!(store
             .list_objects(prefixes[0].clone())
             .await
@@ -595,24 +636,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_all_removes_stored_and_temp_but_preserves_quarantine() {
+    async fn delete_all_removes_stored_temp_and_quarantine_but_preserves_scan_quarantine() {
         let dir = tempfile::tempdir().unwrap();
         let store = test_store(dir.path());
         let stored = b"stored".to_vec();
         let quarantined = b"quarantined".to_vec();
-        let (stored_cid, quarantined_cid) = (cid_for(&stored), cid_for(&quarantined));
+        let preserved = b"preserved".to_vec();
+        let (stored_cid, quarantined_cid, preserved_cid) =
+            (cid_for(&stored), cid_for(&quarantined), cid_for(&preserved));
         store.put_permanent(stored_cid, stored).await.unwrap();
         store
             .put_permanent(quarantined_cid, quarantined)
             .await
             .unwrap();
         store.quarantine(quarantined_cid).await.unwrap();
+        store.put_permanent(preserved_cid, preserved).await.unwrap();
+        store.preserve(preserved_cid).await.unwrap();
         let temp_key = store.put_temp(b"temp".to_vec()).await.unwrap();
 
         store.delete_all().unwrap().await.unwrap();
         assert!(!store.has_stored(stored_cid).await.unwrap());
         assert!(!store.has_temp(temp_key).await.unwrap());
-        assert!(store.quarantine_path(quarantined_cid).exists());
+        assert!(!store.quarantine_path(quarantined_cid).exists());
+        assert!(store.scan_quarantine_path(preserved_cid).exists());
 
         // deleting again is a no-op
         store.delete_all().unwrap().await.unwrap();
