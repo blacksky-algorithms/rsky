@@ -430,8 +430,13 @@ pub fn format_req_init(
     mut headers: HeaderMap,
     body: Option<ProxiedBody>,
 ) -> Result<RequestBuilder> {
-    let bytes = match (req.method, body) {
-        (Method::Post, Some(body)) => {
+    // Keyed on whether there is a body, not on the method: a body that was
+    // built for a request is the thing that decides whether these headers
+    // describe anything. Matching the method as well would silently drop both
+    // the bytes and their headers if a path ever relayed a body on another
+    // verb, which is the failure this type exists to prevent.
+    let bytes = match body {
+        Some(body) => {
             if let Some(content_type) = &body.content_type {
                 headers.insert(CONTENT_TYPE, HeaderValue::from_str(content_type)?);
             }

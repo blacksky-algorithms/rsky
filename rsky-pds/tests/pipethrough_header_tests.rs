@@ -17,6 +17,11 @@
 //!
 //! Byte-level fidelity of the POST path is covered by
 //! `pipethrough_post_body_tests.rs`; this file is only about headers.
+//!
+//! Some paths parse the upstream's response before returning it, so a test
+//! cannot always read the echo back out of the HTTP response. The mock also
+//! records every request it receives, and `last_seen()` reads the most recent
+//! one, which lets those paths be asserted on regardless.
 
 mod common;
 
@@ -32,6 +37,19 @@ const ACCOUNT_DID: &str = "did:plc:khvyd3oiw46vif5gm7hijslk";
 const PING: &str = "/xrpc/xyz.example.ping";
 
 static UPSTREAM: Once = Once::new();
+
+/// Every request the mock has received, most recent last. Needed for paths
+/// whose response this PDS consumes rather than passing back verbatim.
+static SEEN: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
+
+/// The most recent request the mock received.
+fn last_seen() -> Value {
+    SEEN.lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("the upstream received no request at all")
+}
 
 /// Echoes the request back as JSON: the method, the path, and every header it
 /// arrived with, lowercased. Repeated headers are joined with `, ` so a test
@@ -95,6 +113,9 @@ fn start_mock_upstream() -> u16 {
                 "bodyLen": body.len(),
             })
             .to_string();
+            if let Ok(parsed) = serde_json::from_str::<Value>(&echo) {
+                SEEN.lock().unwrap().push(parsed);
+            }
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
@@ -221,9 +242,11 @@ async fn a_proxied_get_sends_no_content_type() {
     );
 }
 
-/// The same for the other bodyless path: the catch-all GET forwarder reaches
-/// the upstream through `pipethrough_procedure` with `None`, which must not
-/// claim its (absent) body is JSON just because the path can serialize one.
+/// A guard against the tempting wrong fix rather than a check on this one:
+/// `pipethrough_procedure` serves both `createReport` and the catch-all GET
+/// forwarder, so "set `application/json` in `pipethrough_procedure`" would
+/// label every bodyless GET as JSON. This passes on the base branch too --
+/// it exists to fail if anyone makes that change later.
 #[tokio::test]
 async fn a_proxied_get_is_not_labelled_json_by_the_serializing_path() {
     let (_dir, client, token) = signed_in_client().await;
@@ -378,5 +401,47 @@ async fn a_proxied_post_with_no_body_claims_no_content_encoding() {
     assert_eq!(response.status(), Status::Ok);
     let echo: Value = response.into_json().await.unwrap();
     assert_eq!(seen(&echo, "content-encoding"), None);
+    assert_eq!(echo["bodyLen"], json!(0));
+}
+
+// ---------------------------------------------------------------------------
+// pipethrough() -- reached through the `HandlerPipeThrough` guard, not the
+// catch-all forwarders. `get_record` and `get_feed` use it too.
+// ---------------------------------------------------------------------------
+
+/// The third relay path, which the two tests above do not reach: both of those
+/// go through the catch-all GET forwarder and so through
+/// `pipethrough_procedure`. `pipethrough()` is a separate function with its own
+/// call to `format_req_init`, and it also stops forwarding `content-type` in
+/// this change, so it needs its own assertion.
+///
+/// This route consumes the upstream's response rather than returning it, so
+/// the request is read back from the mock's recorder instead of the response.
+#[tokio::test]
+async fn a_guarded_proxied_get_sends_no_content_type() {
+    let (_dir, client, token) = signed_in_client().await;
+    let before = SEEN.lock().unwrap().len();
+    // The response is not JSON this route can use, so it may well fail. What
+    // matters is what reached the upstream on the way, which the guard sends
+    // through `pipethrough()` before the handler runs at all.
+    let _ = client
+        .get(format!(
+            "/xrpc/app.bsky.feed.getActorLikes?actor={ACCOUNT_DID}"
+        ))
+        .header(auth(&token))
+        .header(ContentType::JSON)
+        .dispatch()
+        .await;
+    assert!(
+        SEEN.lock().unwrap().len() > before,
+        "the request never reached the upstream, so nothing was asserted"
+    );
+    let echo = last_seen();
+    assert_eq!(echo["method"], json!("GET"));
+    assert_eq!(
+        seen(&echo, "content-type"),
+        None,
+        "pipethrough() still described a body it was not sending"
+    );
     assert_eq!(echo["bodyLen"], json!(0));
 }
