@@ -741,10 +741,8 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
     let account_manager = account_manager.with_admission(admission.clone());
     let blob_scan_cfg = blob_scan::config_from(blob_scan::BlobScanEnv::from_env())
         .expect("the blob scan environment must be usable");
-    assert!(
-        !(cfg.service.coexistence && blob_scan_cfg.is_some()),
-        "PDS_BLOB_SCAN_ENABLED cannot be enabled while PDS_COEXISTENCE=true"
-    );
+    validate_blob_scan_coexistence(cfg.service.coexistence, blob_scan_cfg.is_some())
+        .expect("invalid coexistence + blob scan configuration");
     let blob_scan_queue = match &blob_scan_cfg {
         Some(_) if !read_only => Some(
             blob_scan::queue::ScanQueue::open(&cfg.service_db.blob_scans_db_location)
@@ -1074,9 +1072,19 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .manage(repairs)
 }
 
+fn validate_blob_scan_coexistence(
+    coexistence: bool,
+    blob_scan_enabled: bool,
+) -> anyhow::Result<()> {
+    if coexistence && blob_scan_enabled {
+        anyhow::bail!("PDS_BLOB_SCAN_ENABLED cannot be enabled while PDS_COEXISTENCE=true");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod open_file_limit_tests {
-    use super::raise_open_file_limit;
+    use super::{raise_open_file_limit, validate_blob_scan_coexistence};
 
     fn current() -> libc::rlimit {
         let mut limit = libc::rlimit {
@@ -1098,5 +1106,13 @@ mod open_file_limit_tests {
         let after = current();
         assert!(after.rlim_cur >= before.rlim_cur);
         assert_eq!(after.rlim_max, before.rlim_max);
+    }
+
+    #[test]
+    fn blob_scan_is_rejected_under_coexistence() {
+        assert!(validate_blob_scan_coexistence(false, false).is_ok());
+        assert!(validate_blob_scan_coexistence(true, false).is_ok());
+        assert!(validate_blob_scan_coexistence(false, true).is_ok());
+        assert!(validate_blob_scan_coexistence(true, true).is_err());
     }
 }

@@ -297,4 +297,10 @@ async fn uploads_are_scanned_behind_the_request_and_rejected_blobs_are_taken_dow
     ] {
         assert!(metrics.contains(line), "missing {line}\n{metrics}");
     }
+
+    let (requeued, code) = rsky_pds::cli::run(rsky_pds::cli::Command::RequeueFailedBlobScans)
+        .await
+        .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(requeued["requeued"], 0);
 }

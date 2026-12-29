@@ -77,13 +77,7 @@ async fn inner_upload_blob(
         .blob
         .upload_blob_from_path(content_type.name, spool.path().to_path_buf())
         .await?;
-    let (cid, temp_key) = (metadata.cid, metadata.temp_key.clone());
-    let mut queued = None;
-    let registered = register(&actor_store, &requester, metadata, scans, &mut queued).await;
-    if registered.is_err() {
-        cleanup_failed_register(&actor_store, &temp_key, cid, &queued).await;
-    }
-    let blobref = registered?;
+    let blobref = register_or_cleanup(&actor_store, &requester, metadata, scans).await?;
 
     // Make the blob permanent if a record already references it, in the
     // public repo or in any space. A migration imports the repo and copies
@@ -143,6 +137,21 @@ async fn cleanup_failed_register(
     {
         scans.withdraw(job).await;
     }
+}
+
+async fn register_or_cleanup(
+    actor_store: &ActorStoreTransactor,
+    requester: &str,
+    metadata: crate::actor_store::blob::BlobMetadata,
+    scans: Option<(&BlobScans, &str)>,
+) -> anyhow::Result<BlobRef> {
+    let (cid, temp_key) = (metadata.cid, metadata.temp_key.clone());
+    let mut queued = None;
+    let registered = register(actor_store, requester, metadata, scans, &mut queued).await;
+    if registered.is_err() {
+        cleanup_failed_register(actor_store, &temp_key, cid, &queued).await;
+    }
+    registered
 }
 
 async fn register<'a>(
@@ -321,5 +330,40 @@ mod tests {
         ));
         let bad_tx = actor_store.transact(did.to_owned(), bad_bs).await.unwrap();
         cleanup_failed_register(&bad_tx, "missing", cid, &None).await;
+        drop(bad_tx);
+
+        // cover register_or_cleanup error path when track_untethered_blob fails
+        let taken_down = bs.put_temp(b"blocked".to_vec()).await.unwrap();
+        let blocked_cid = rsky_common::ipld::sha256_to_cid(vec![9; 32]);
+        let tx = actor_store
+            .transact(did.to_owned(), bs.clone())
+            .await
+            .unwrap();
+        tx.blob
+            .reject_scanned(
+                blocked_cid,
+                None,
+                0,
+                "scn-blocked".to_owned(),
+                "image/jpeg".to_owned(),
+                7,
+            )
+            .await
+            .unwrap();
+        let meta = crate::actor_store::blob::BlobMetadata {
+            temp_key: taken_down.clone(),
+            size: 7,
+            cid: blocked_cid,
+            mime_type: "image/jpeg".to_owned(),
+            width: None,
+            height: None,
+        };
+        assert!(
+            register_or_cleanup(&tx, did, meta, Some((&scans, "127.0.0.1")))
+                .await
+                .is_err()
+        );
+        drop(tx);
+        assert!(!bs.has_temp(taken_down).await.unwrap());
     }
 }
