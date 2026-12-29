@@ -1104,7 +1104,7 @@ async fn temp_read_error_falls_back_to_permanent_storage() {
 
 #[tokio::test]
 async fn deleted_actor_blobs_are_quarantined_on_reject_and_cleaned_on_allow() {
-    let w = world().await;
+    let w = world_with(ScriptedScanner::new(), 1).await;
     let bad = b"bad-before-delete".to_vec();
     let ok = b"ok-before-delete".to_vec();
     let bad_cid = w.upload(&bad).await.get_cid().unwrap();
@@ -1348,4 +1348,18 @@ async fn edge_paths_for_worker_and_blob_deletion() {
     .unwrap();
     drop(conn);
     assert!(w4.worker.pass().await.is_err());
+
+    // 5. Post-delete sweep logs a warning if delete_all fails after the last scan settles.
+    let w5 = world_with(ScriptedScanner::new(), 1).await;
+    w5.upload(b"sweep-err").await;
+    w5.store.destroy(DID, w5.blobstore()).await.unwrap();
+    let blobs_root = w5.dir.path().join("blobs");
+    let _ = tokio::fs::remove_dir_all(blobs_root.join(DID)).await;
+    tokio::fs::create_dir_all(&blobs_root).await.unwrap();
+    tokio::fs::write(blobs_root.join(DID), b"not a dir")
+        .await
+        .unwrap();
+    w5.scanner.answer(Ok(ScanVerdict::Allow));
+    w5.worker.pass().await.unwrap();
+    assert_eq!(w5.depth().await, (0, 0));
 }

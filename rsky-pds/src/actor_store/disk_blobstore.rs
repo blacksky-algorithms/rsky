@@ -674,6 +674,13 @@ mod tests {
             .await
             .unwrap();
         assert!(store.delete_all().unwrap().await.is_err());
+
+        // copy_from_temp cleans up its staging file if rename fails (target is a directory)
+        let src = dir.path().join("src.bin");
+        let dst_dir = dir.path().join("dst-dir");
+        tokio::fs::write(&src, b"payload").await.unwrap();
+        tokio::fs::create_dir_all(&dst_dir).await.unwrap();
+        assert!(copy_from_temp(&src, &dst_dir).await.is_err());
     }
 
     #[tokio::test]

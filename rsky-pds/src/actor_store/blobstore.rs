@@ -1121,7 +1121,12 @@ mod tests {
         store.preserve_temp(&key, cid).await.unwrap();
         assert!(!inner.has_temp(&key));
         assert!(store.has_preserved(cid).await.unwrap());
-        // GenerationAware preserve + copy-on-restore unquarantine & restore_copy_only at gen 1
+        // Remove the normal quarantine entry so unquarantine & restore_copy_only at gen 1
+        // exercise the scan-quarantine copy-on-restore fallback.
+        inner
+            .delete_object(format!("quarantine/{cid}"))
+            .await
+            .unwrap();
         store.unquarantine(cid).await.unwrap();
         assert_eq!(store.get_bytes(cid).await.unwrap(), bytes);
         assert!(store.has_preserved(cid).await.unwrap());

@@ -260,9 +260,9 @@ takedown) with `takedownRef = scanId` and cannot be uploaded again until a
 moderator reverses the takedown. Verdict audit
 records, record takedowns/escalations in Ozone, and external reporting (such as
 NCMEC) are the scanner's responsibility; the PDS logs only `scanId` on
-rejection. Only per-blob refusals (`400`, `413`, `415`, `422`) mark a job
-`failed` immediately; all other non-200 answers (`401`, `403`, `404`, `408`,
-`429`, `5xx`, transport errors) are retried with backoff (honoring
+rejection. Only per-blob refusals (`413`, `415`) mark a job
+`failed` immediately; all other non-200 answers (`400`, `401`, `403`, `404`,
+`408`, `422`, `429`, `5xx`, transport errors) are retried with backoff (honoring
 `Retry-After`), pausing into a 60-second single-job probe after consecutive
 scanner failures. Failed jobs can be put back to `pending` with
 `rsky-pds --requeue-failed-blob-scans`. A blob is not deleted while its scan is
