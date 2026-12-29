@@ -8263,7 +8263,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-daemon"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "async-trait",
  "axum 0.7.9",
@@ -8559,7 +8559,7 @@ dependencies = [
 
 [[package]]
 name = "rsky-pds"
-version = "1.18.0"
+version = "1.19.0"
 dependencies = [
  "anyhow",
  "argon2",
