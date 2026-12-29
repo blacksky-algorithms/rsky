@@ -207,9 +207,20 @@ pub async fn pipethrough_procedure_post(
     } = format_url_and_aud(req, None)
         .await
         .map_err(|error| pipethrough_error(&error))?;
-    let headers = format_headers(req, aud, nsid, requester)
+    let mut headers = format_headers(req, aud, nsid, requester)
         .await
         .map_err(|error| pipethrough_error(&error))?;
+    // This is the one path that relays the caller's bytes untouched, so it is
+    // the one path where the caller's encoding still describes what is sent.
+    // The others forward no body or re-serialize one, and labelling those with
+    // an encoding the body no longer has would leave the upstream unable to
+    // read it. The reference PDS sets the body headers beside the body too.
+    if let Some(encoding) = req.header("content-encoding") {
+        headers.insert(
+            "content-encoding",
+            HeaderValue::from_str(encoding).map_err(anyhow::Error::from)?,
+        );
+    }
     // A lexicon procedure's `input` is optional, and when it is present its
     // encoding is whatever the schema says, so the body is forwarded as the
     // bytes it arrived as. Reading it to a string and parsing it as JSON, as
@@ -282,12 +293,9 @@ fn configured_audience(aud: Option<String>, path: &str) -> Result<String, ApiErr
 // Request setup/formatting
 // -------------------
 
-const REQ_HEADERS_TO_FORWARD: [&str; 5] = [
+const REQ_HEADERS_TO_FORWARD: [&str; 4] = [
     "accept-language",
     "content-type",
-    // the body is relayed as it arrived, so the upstream has to be told how
-    // it is encoded, as the reference PDS does
-    "content-encoding",
     "atproto-accept-labelers",
     "x-bsky-topics",
 ];
