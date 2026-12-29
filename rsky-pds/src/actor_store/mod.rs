@@ -1018,13 +1018,34 @@ impl ActorStore {
     /// because the store is going away regardless.
     pub async fn delete_blobs(&self, did: &str, blobstore: Arc<dyn BlobStore>) -> Result<()> {
         self.admission.admit_worker(did)?;
-        if let Some(delete_all) = blobstore.delete_all() {
-            if let Err(err) = delete_all.await {
-                tracing::error!(?err, did, "failed to delete blobs from blobstore");
+        let has_pending_scans = match &self.blob_scans {
+            Some(scans) => scans.has_pending_for_did(did).await.unwrap_or(false),
+            None => false,
+        };
+        if !has_pending_scans {
+            if let Some(delete_all) = blobstore.delete_all() {
+                if let Err(err) = delete_all.await {
+                    tracing::error!(?err, did, "failed to delete blobs from blobstore");
+                }
+                return Ok(());
             }
-        } else if self.exists(did).await? {
+        }
+        if self.exists(did).await? {
             let reader = self.read(did.to_string(), blobstore.clone()).await?;
-            let blob_cids = reader.blob.get_blob_cids().await?;
+            let mut blob_cids = reader.blob.get_blob_cids().await?;
+            if let Some(scans) = &self.blob_scans {
+                let mut filtered = Vec::with_capacity(blob_cids.len());
+                for cid in blob_cids {
+                    if !scans
+                        .is_pending(did, &cid.to_string())
+                        .await
+                        .unwrap_or(false)
+                    {
+                        filtered.push(cid);
+                    }
+                }
+                blob_cids = filtered;
+            }
             for chunk in blob_cids.chunks(500) {
                 if let Err(err) = blobstore.delete_many(chunk.to_vec()).await {
                     tracing::error!(?err, did, "failed to delete blobs from blobstore");

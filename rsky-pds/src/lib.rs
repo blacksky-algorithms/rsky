@@ -741,16 +741,16 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
     let account_manager = account_manager.with_admission(admission.clone());
     let blob_scan_cfg = blob_scan::config_from(blob_scan::BlobScanEnv::from_env())
         .expect("the blob scan environment must be usable");
-    let blob_scans = match &blob_scan_cfg {
-        Some(scan_cfg) if !read_only => {
-            let queue = blob_scan::queue::ScanQueue::open(&cfg.service_db.blob_scans_db_location)
+    assert!(
+        !(cfg.service.coexistence && blob_scan_cfg.is_some()),
+        "PDS_BLOB_SCAN_ENABLED cannot be enabled while PDS_COEXISTENCE=true"
+    );
+    let blob_scan_queue = match &blob_scan_cfg {
+        Some(_) if !read_only => Some(
+            blob_scan::queue::ScanQueue::open(&cfg.service_db.blob_scans_db_location)
                 .await
-                .expect("Failed to open the blob scan queue");
-            Some(
-                blob_scan::BlobScans::from_config(queue, scan_cfg)
-                    .expect("Failed to build the blob scan client"),
-            )
-        }
+                .expect("Failed to open the blob scan queue"),
+        ),
         _ => None,
     };
     let actor_store = ActorStore::new(&cfg.actor_store, background_queue, lifecycle.clone())
@@ -759,7 +759,19 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .with_account_manager(account_manager.clone())
         .with_lock_dir(lock_dir)
         .with_read_only(read_only)
-        .with_blob_scans(blob_scans.as_ref().map(|scans| scans.queue.clone()));
+        .with_blob_scans(blob_scan_queue.clone());
+    let blob_scans = match (&blob_scan_cfg, blob_scan_queue) {
+        (Some(scan_cfg), Some(queue)) => Some(
+            blob_scan::BlobScans::from_config(
+                queue,
+                scan_cfg,
+                cfg.service.did.clone(),
+                *context::PDS_SERVICE_SIGNING_KEYPAIR,
+            )
+            .expect("Failed to build the blob scan client"),
+        ),
+        _ => None,
+    };
     let write_notices = write_notices::WriteNotices::new(
         account_manager.clone(),
         actor_store.clone(),
@@ -1015,6 +1027,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
                 community::blacksky::pds::get_publication_frontier::get_publication_frontier,
                 community::lexicon::service::describe::service_describe,
                 well_known::well_known,
+                well_known::well_known_did_doc,
                 oauth::routes::oauth_par,
                 oauth::routes::oauth_token,
                 oauth::routes::oauth_revoke,

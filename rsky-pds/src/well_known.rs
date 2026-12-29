@@ -1,10 +1,49 @@
 use crate::account_manager::AccountManager;
 use crate::config::ServerConfig;
+use crate::context::PDS_SERVICE_SIGNING_KEYPAIR;
 use anyhow::Result;
 use rocket::http::Status;
 use rocket::request::{FromRequest, Outcome};
 use rocket::response::status;
+use rocket::serde::json::Json;
 use rocket::{Request, State};
+use serde_json::{json, Value};
+
+pub fn service_did_document(did: &str, public_url: &str, keypair: &secp256k1::Keypair) -> Value {
+    let did_key = rsky_crypto::utils::encode_did_key(&keypair.public_key());
+    let multibase = did_key.strip_prefix("did:key:").unwrap_or(&did_key);
+    json!({
+        "@context": [
+            "https://www.w3.org/ns/did/v1",
+            "https://w3id.org/security/multikey/v1"
+        ],
+        "id": did,
+        "verificationMethod": [
+            {
+                "id": format!("{did}#atproto"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": multibase
+            }
+        ],
+        "service": [
+            {
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": public_url
+            }
+        ]
+    })
+}
+
+#[rocket::get("/.well-known/did.json")]
+pub fn well_known_did_doc(cfg: &State<ServerConfig>) -> Json<Value> {
+    Json(service_did_document(
+        &cfg.service.did,
+        &cfg.service.public_url,
+        &PDS_SERVICE_SIGNING_KEYPAIR,
+    ))
+}
 
 pub struct HostHeader(pub String);
 

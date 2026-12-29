@@ -130,6 +130,7 @@ fn busy() -> Result<ScanVerdict, ScanClientError> {
     Err(ScanClientError::Transient {
         message: "scanner answered 503".to_owned(),
         retry_after: None,
+        rate_limited: false,
     })
 }
 
@@ -167,6 +168,7 @@ async fn world_with(scanner: Arc<ScriptedScanner>, max_concurrency: usize) -> Wo
     let queue = ScanQueue::open(dir.path().join("rsky/blob-scans.sqlite"))
         .await
         .unwrap();
+    let store = store.with_blob_scans(Some(queue.clone()));
     let scans = BlobScans::new(queue.clone(), scanner.clone(), true);
     let worker = Arc::new(Scanner::new(
         scans,
@@ -476,10 +478,12 @@ async fn a_busy_scanner_is_asked_again_when_it_said_to() {
     w.scanner.answer(Err(ScanClientError::Transient {
         message: "scanner answered 429".to_owned(),
         retry_after: Some(Duration::from_secs(120)),
+        rate_limited: true,
     }));
     w.scanner.answer(Err(ScanClientError::Transient {
         message: "scanner answered 503".to_owned(),
         retry_after: None,
+        rate_limited: false,
     }));
     w.scanner.answer(rejection());
     let blob = w.upload(b"scanned on the third attempt").await;
@@ -599,6 +603,7 @@ async fn a_blob_removed_before_its_scan_is_forgotten_without_asking() {
         attempts: 0,
         caller_ip: None,
         uploaded_at: stamp(Utc::now()),
+        queued_at: stamp(Utc::now()),
     };
     w.queue.enqueue(unreadable).await.unwrap();
     assert_eq!(w.worker.pass().await.unwrap(), 1);
@@ -786,6 +791,7 @@ async fn a_worker_sweeps_for_retries_that_came_due() {
         attempts: 0,
         caller_ip: None,
         uploaded_at: stamp(Utc::now()),
+        queued_at: stamp(Utc::now()),
     };
     w.queue.enqueue(job).await.unwrap();
     while w.depth().await.0 > 0 {
@@ -825,6 +831,7 @@ async fn a_blob_the_scanner_never_answers_for_is_given_up_on() {
         attempts: 299,
         caller_ip: None,
         uploaded_at: "not a time".to_owned(),
+        queued_at: "not a time".to_owned(),
     };
     assert!(given_up(&worn, Utc::now()));
     worn.attempts = 298;
@@ -978,4 +985,150 @@ impl BlobScanClient for DropQueueScanner {
             verdict: ScanVerdict::Allow,
         })
     }
+}
+
+#[tokio::test]
+async fn circuit_breaker_pauses_queue_drain_on_outage_and_probes_after_cooldown() {
+    let w = world_with(ScriptedScanner::new(), 1).await;
+    for i in 0..7u8 {
+        let payload = vec![i + 1; 8];
+        let _ = w.upload(&payload).await;
+    }
+
+    for _ in 0..5 {
+        w.scanner
+            .answer(Err(ScanClientError::transient("503 down")));
+    }
+
+    let offset_secs = Arc::new(AtomicUsize::new(0));
+    let clock_fn = {
+        let offset_secs = offset_secs.clone();
+        move || Utc::now() + chrono::Duration::seconds(offset_secs.load(Ordering::SeqCst) as i64)
+    };
+
+    // With concurrency=1, after 5 consecutive scanner failures the breaker opens
+    // mid-batch and stops reading the remaining 2 blobs from storage.
+    let first = w.worker.pass_at(clock_fn.clone()).await.unwrap();
+    assert_eq!(first, 5);
+
+    // 10s later (within 60s cooldown): breaker is open so zero jobs are read/sent.
+    offset_secs.store(10, Ordering::SeqCst);
+    assert_eq!(w.worker.pass_at(clock_fn.clone()).await.unwrap(), 0);
+
+    // 70s later (past cooldown): half-open probes 1 job, which succeeds and closes
+    // the breaker, allowing all remaining queued jobs to drain.
+    offset_secs.store(70, Ordering::SeqCst);
+    let drained = w.worker.pass_at(clock_fn).await.unwrap();
+    assert_eq!(drained, 7);
+    assert_eq!(w.queue.depth().await.unwrap().pending, 0);
+}
+
+#[tokio::test]
+async fn temp_read_error_falls_back_to_permanent_storage() {
+    use crate::actor_store::blobstore::BlobStore;
+    use futures::future::BoxFuture;
+
+    struct ForbiddenTempStore {
+        inner: Arc<dyn BlobStore>,
+    }
+
+    impl BlobStore for ForbiddenTempStore {
+        fn put_temp(&self, bytes: Vec<u8>) -> BoxFuture<'_, Result<String>> {
+            self.inner.put_temp(bytes)
+        }
+        fn make_permanent(&self, key: String, cid: Cid) -> BoxFuture<'_, Result<()>> {
+            self.inner.make_permanent(key, cid)
+        }
+        fn put_permanent(&self, cid: Cid, bytes: Vec<u8>) -> BoxFuture<'_, Result<()>> {
+            self.inner.put_permanent(cid, bytes)
+        }
+        fn quarantine(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
+            self.inner.quarantine(cid)
+        }
+        fn unquarantine(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
+            self.inner.unquarantine(cid)
+        }
+        fn get_bytes(&self, cid: Cid) -> BoxFuture<'_, Result<Vec<u8>>> {
+            self.inner.get_bytes(cid)
+        }
+        fn get_stream(
+            &self,
+            cid: Cid,
+        ) -> BoxFuture<'_, Result<aws_sdk_s3::primitives::ByteStream>> {
+            self.inner.get_stream(cid)
+        }
+        fn has_temp(&self, key: String) -> BoxFuture<'_, Result<bool>> {
+            self.inner.has_temp(key)
+        }
+        fn has_stored(&self, cid: Cid) -> BoxFuture<'_, Result<bool>> {
+            self.inner.has_stored(cid)
+        }
+        fn delete(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
+            self.inner.delete(cid)
+        }
+        fn delete_many(&self, cids: Vec<Cid>) -> BoxFuture<'_, Result<()>> {
+            self.inner.delete_many(cids)
+        }
+        fn make_permanent_copy_only(&self, key: String, cid: Cid) -> BoxFuture<'_, Result<()>> {
+            self.inner.make_permanent_copy_only(key, cid)
+        }
+        fn has_quarantined(&self, cid: Cid) -> BoxFuture<'_, Result<bool>> {
+            self.inner.has_quarantined(cid)
+        }
+        fn restore_copy_only(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
+            self.inner.restore_copy_only(cid)
+        }
+        fn object_key(&self, kind: ObjectKind, id: &str, generation: u32) -> String {
+            self.inner.object_key(kind, id, generation)
+        }
+        fn get_object(&self, _key: String) -> BoxFuture<'_, Result<Vec<u8>>> {
+            Box::pin(async { anyhow::bail!("403 Forbidden") })
+        }
+    }
+
+    let w = world().await;
+    let payload = b"promoted-blob".to_vec();
+    let blob = w.upload(&payload).await;
+    let cid = blob.get_cid().unwrap();
+    let real_store = w.blobstore();
+    real_store
+        .put_permanent(cid, payload.clone())
+        .await
+        .unwrap();
+
+    let wrapped: Arc<dyn BlobStore> = Arc::new(ForbiddenTempStore { inner: real_store });
+    let job = w.queue.due(Utc::now(), 1).await.unwrap().pop().unwrap();
+    let read = w.worker.read(&wrapped, &job, cid).await.unwrap();
+    assert_eq!(read, Some(payload));
+}
+
+#[tokio::test]
+async fn deleted_actor_blobs_are_quarantined_on_reject_and_cleaned_on_allow() {
+    let w = world().await;
+    let bad = b"bad-before-delete".to_vec();
+    let ok = b"ok-before-delete".to_vec();
+    let bad_cid = w.upload(&bad).await.get_cid().unwrap();
+    let ok_cid = w.upload(&ok).await.get_cid().unwrap();
+
+    // Actor deletes their account while both scans are still pending.
+    w.store.destroy(DID, w.blobstore()).await.unwrap();
+    assert!(!w.store.exists(DID).await.unwrap());
+
+    // First scan rejects, second scan allows.
+    w.scanner.answer(Ok(ScanVerdict::Reject {
+        reason: "csam_match".to_owned(),
+        rule: Some("photodna_csam".to_owned()),
+        reference_id: Some("trk-del".to_owned()),
+    }));
+    w.scanner.answer(Ok(ScanVerdict::Allow));
+
+    w.worker.pass().await.unwrap();
+    assert_eq!(w.queue.depth().await.unwrap().pending, 0);
+
+    let store = w.blobstore();
+    // Rejected blob is still quarantined for preservation.
+    assert!(store.has_quarantined(bad_cid).await.unwrap());
+    // Clean blob is cleaned up with zero leak.
+    assert!(!store.has_stored(ok_cid).await.unwrap());
+    assert!(!store.has_quarantined(ok_cid).await.unwrap());
 }

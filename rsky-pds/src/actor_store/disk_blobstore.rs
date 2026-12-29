@@ -105,7 +105,6 @@ impl BlobStore for DiskBlobStore {
         vec![
             format!("{}/", self.location.join(&self.did).display()),
             format!("{}/", self.tmp_location.join(&self.did).display()),
-            format!("{}/", self.quarantine_location.join(&self.did).display()),
         ]
     }
     fn object_key(&self, kind: ObjectKind, name: &str, generation: u32) -> String {
@@ -153,6 +152,14 @@ impl BlobStore for DiskBlobStore {
             }
             tokio::fs::write(&key, bytes).await?;
             Ok(())
+        })
+    }
+    fn copy_object(&self, source: String, target: String) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if let Some(parent) = Path::new(&target).parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            copy_from_temp(Path::new(&source), Path::new(&target)).await
         })
     }
     fn put_temp(&self, bytes: Vec<u8>) -> BoxFuture<'_, Result<String>> {
@@ -519,7 +526,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = DiskBlobStore::new("did:plc:disk".into(), dir.path(), None, None);
         let prefixes = store.namespace_prefixes();
-        assert_eq!(prefixes.len(), 3);
+        assert_eq!(prefixes.len(), 2);
         let key = store.object_key(ObjectKind::Permanent, "bafycid", 2);
         assert!(key.ends_with("did:plc:disk/bafycid.g2"), "{key}");
         assert!(store
@@ -527,7 +534,7 @@ mod tests {
             .starts_with(&prefixes[1]));
         assert!(store
             .object_key(ObjectKind::Quarantine, "q", 0)
-            .starts_with(&prefixes[2]));
+            .contains("quarantine/did:plc:disk/q"));
         assert!(store
             .list_objects(prefixes[0].clone())
             .await

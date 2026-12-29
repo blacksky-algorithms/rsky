@@ -6,99 +6,227 @@ use crate::actor_store::blob::BlobMetadata;
 use crate::metrics;
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
-use client::{BlobScanClient, HttpBlobScanClient};
+use client::{BlobScanClient, HttpBlobScanClient, PdsServiceSigner};
 use queue::{stamp, ScanJob, ScanQueue};
-use rsky_common::env::{env_bool, env_int, env_str};
+use secp256k1::Keypair;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
-use zeroize::Zeroizing;
 
 const DEFAULT_MAX_SIZE_BYTES: usize = 10 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENCY: usize = 4;
 const DEFAULT_TIMEOUT_MS: usize = 30_000;
+const DEFAULT_MIME_TYPES: &str = "image/*";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServePolicy {
     Optimistic,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MimePattern {
+    Any,
+    TypePrefix(String),
+    Exact(String),
+}
+
+impl MimePattern {
+    fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if trimmed == "*/*" {
+            return Ok(MimePattern::Any);
+        }
+        let Some((ty, sub)) = trimmed.split_once('/') else {
+            bail!("invalid MIME pattern {raw:?} (expected type/subtype, type/*, or */*)");
+        };
+        if ty.is_empty() || sub.is_empty() || ty == "*" || sub.contains('/') {
+            bail!("invalid MIME pattern {raw:?} (expected type/subtype, type/*, or */*)");
+        }
+        if sub == "*" {
+            Ok(MimePattern::TypePrefix(format!("{ty}/")))
+        } else {
+            Ok(MimePattern::Exact(trimmed))
+        }
+    }
+
+    fn matches(&self, mime: &str) -> bool {
+        let base = mime
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match self {
+            MimePattern::Any => !base.is_empty(),
+            MimePattern::TypePrefix(prefix) => base.starts_with(prefix),
+            MimePattern::Exact(exact) => base == *exact,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MimeAllowlist(Vec<MimePattern>);
+
+impl MimeAllowlist {
+    pub fn all() -> Self {
+        MimeAllowlist(vec![MimePattern::Any])
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        let patterns: Vec<MimePattern> = raw
+            .split(',')
+            .map(MimePattern::parse)
+            .collect::<Result<Vec<_>>>()?;
+        if patterns.is_empty() {
+            bail!("PDS_BLOB_SCAN_MIME_TYPES must list at least one MIME pattern");
+        }
+        Ok(MimeAllowlist(patterns))
+    }
+
+    pub fn matches(&self, mime: &str) -> bool {
+        self.0.iter().any(|pattern| pattern.matches(mime))
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct BlobScanEnv {
-    pub enabled: Option<bool>,
+    pub enabled: Option<String>,
     pub url: Option<String>,
-    pub api_key: Option<String>,
-    pub max_size_bytes: Option<usize>,
+    pub did: Option<String>,
+    pub max_size_bytes: Option<String>,
+    pub mime_types: Option<String>,
     pub serve_policy: Option<String>,
-    pub max_concurrency: Option<usize>,
-    pub timeout_ms: Option<usize>,
-    pub forward_ip: Option<bool>,
-    pub allow_http: Option<bool>,
+    pub max_concurrency: Option<String>,
+    pub timeout_ms: Option<String>,
+    pub forward_ip: Option<String>,
+    pub allow_http: Option<String>,
+}
+
+fn raw_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
 }
 
 impl BlobScanEnv {
     pub fn from_env() -> Self {
         BlobScanEnv {
-            enabled: env_bool("RSKY_BLOB_SCAN_ENABLED"),
-            url: env_str("RSKY_BLOB_SCAN_URL"),
-            api_key: env_str("RSKY_BLOB_SCAN_API_KEY"),
-            max_size_bytes: env_int("RSKY_BLOB_SCAN_MAX_SIZE_BYTES"),
-            serve_policy: env_str("RSKY_BLOB_SCAN_SERVE_POLICY"),
-            max_concurrency: env_int("RSKY_BLOB_SCAN_MAX_CONCURRENCY"),
-            timeout_ms: env_int("RSKY_BLOB_SCAN_TIMEOUT_MS"),
-            forward_ip: env_bool("RSKY_BLOB_SCAN_FORWARD_IP"),
-            allow_http: env_bool("RSKY_BLOB_SCAN_ALLOW_HTTP"),
+            enabled: raw_env("PDS_BLOB_SCAN_ENABLED"),
+            url: raw_env("PDS_BLOB_SCAN_URL"),
+            did: raw_env("PDS_BLOB_SCAN_DID"),
+            max_size_bytes: raw_env("PDS_BLOB_SCAN_MAX_SIZE_BYTES"),
+            mime_types: raw_env("PDS_BLOB_SCAN_MIME_TYPES"),
+            serve_policy: raw_env("PDS_BLOB_SCAN_SERVE_POLICY"),
+            max_concurrency: raw_env("PDS_BLOB_SCAN_MAX_CONCURRENCY"),
+            timeout_ms: raw_env("PDS_BLOB_SCAN_TIMEOUT_MS"),
+            forward_ip: raw_env("PDS_BLOB_SCAN_FORWARD_IP"),
+            allow_http: raw_env("PDS_BLOB_SCAN_ALLOW_HTTP"),
         }
     }
 }
 
 pub struct BlobScanConfig {
     pub url: String,
-    pub api_key: Zeroizing<String>,
+    pub did: String,
     pub max_size_bytes: u64,
+    pub mime_types: MimeAllowlist,
     pub serve_policy: ServePolicy,
     pub max_concurrency: usize,
     pub timeout: Duration,
     pub forward_ip: bool,
 }
 
-/// Scanning that is turned on but cannot run is an error rather than
-/// silently off.
+fn parse_bool_strict(name: &str, raw: Option<&str>) -> Result<bool> {
+    match raw {
+        None => Ok(false),
+        Some("true" | "1") => Ok(true),
+        Some("false" | "0") => Ok(false),
+        Some(other) => {
+            bail!("{name} has invalid boolean value {other:?} (expected true, false, 1, or 0)")
+        }
+    }
+}
+
+fn parse_positive_usize_strict(name: &str, raw: Option<&str>, default: usize) -> Result<usize> {
+    match raw {
+        None => Ok(default),
+        Some(value) => {
+            let parsed: usize = value
+                .parse()
+                .with_context(|| format!("{name} has invalid integer value {value:?}"))?;
+            if parsed == 0 {
+                bail!("{name} must be greater than 0");
+            }
+            Ok(parsed)
+        }
+    }
+}
+
+fn parse_non_empty_strict(name: &str, raw: Option<String>) -> Result<Option<String>> {
+    match raw {
+        None => Ok(None),
+        Some(value) if value.trim().is_empty() => bail!("{name} must not be empty"),
+        Some(value) => Ok(Some(value)),
+    }
+}
+
+/// Scanning that is turned on (or misconfigured with an unreadable setting)
+/// is an error rather than silently off.
 pub fn config_from(env: BlobScanEnv) -> Result<Option<BlobScanConfig>> {
-    if !env.enabled.unwrap_or(false) {
+    if !parse_bool_strict("PDS_BLOB_SCAN_ENABLED", env.enabled.as_deref())? {
         return Ok(None);
     }
-    let url = env
-        .url
-        .context("RSKY_BLOB_SCAN_ENABLED is set without RSKY_BLOB_SCAN_URL")?;
-    assert_scanner_url(&url, env.allow_http.unwrap_or(false))?;
-    let api_key = Zeroizing::new(
-        env.api_key
-            .context("RSKY_BLOB_SCAN_ENABLED is set without RSKY_BLOB_SCAN_API_KEY")?,
-    );
-    let serve_policy = match env.serve_policy.as_deref() {
-        None | Some("optimistic") => ServePolicy::Optimistic,
-        Some(other) => bail!("RSKY_BLOB_SCAN_SERVE_POLICY {other:?} is not supported"),
-    };
+    let allow_http = parse_bool_strict("PDS_BLOB_SCAN_ALLOW_HTTP", env.allow_http.as_deref())?;
+    let url = parse_non_empty_strict("PDS_BLOB_SCAN_URL", env.url)?
+        .context("PDS_BLOB_SCAN_ENABLED is set without PDS_BLOB_SCAN_URL")?;
+    assert_scanner_url(&url, allow_http)?;
+    let did = parse_non_empty_strict("PDS_BLOB_SCAN_DID", env.did)?
+        .context("PDS_BLOB_SCAN_ENABLED is set without PDS_BLOB_SCAN_DID")?;
+    if !did.starts_with("did:") || did.len() <= 4 || did.chars().any(char::is_whitespace) {
+        bail!("PDS_BLOB_SCAN_DID {did:?} is not a valid DID");
+    }
+    let serve_policy =
+        match parse_non_empty_strict("PDS_BLOB_SCAN_SERVE_POLICY", env.serve_policy)?.as_deref() {
+            None | Some("optimistic") => ServePolicy::Optimistic,
+            Some(other) => bail!("PDS_BLOB_SCAN_SERVE_POLICY {other:?} is not supported"),
+        };
+    let mime_raw = parse_non_empty_strict("PDS_BLOB_SCAN_MIME_TYPES", env.mime_types)?;
+    let mime_types = MimeAllowlist::parse(mime_raw.as_deref().unwrap_or(DEFAULT_MIME_TYPES))
+        .context("PDS_BLOB_SCAN_MIME_TYPES is invalid")?;
+    let max_size_bytes = parse_positive_usize_strict(
+        "PDS_BLOB_SCAN_MAX_SIZE_BYTES",
+        env.max_size_bytes.as_deref(),
+        DEFAULT_MAX_SIZE_BYTES,
+    )? as u64;
+    let max_concurrency = parse_positive_usize_strict(
+        "PDS_BLOB_SCAN_MAX_CONCURRENCY",
+        env.max_concurrency.as_deref(),
+        DEFAULT_MAX_CONCURRENCY,
+    )?;
+    let timeout_ms = parse_positive_usize_strict(
+        "PDS_BLOB_SCAN_TIMEOUT_MS",
+        env.timeout_ms.as_deref(),
+        DEFAULT_TIMEOUT_MS,
+    )?;
+    let forward_ip = parse_bool_strict("PDS_BLOB_SCAN_FORWARD_IP", env.forward_ip.as_deref())?;
     Ok(Some(BlobScanConfig {
         url,
-        api_key,
-        max_size_bytes: env.max_size_bytes.unwrap_or(DEFAULT_MAX_SIZE_BYTES) as u64,
+        did,
+        max_size_bytes,
+        mime_types,
         serve_policy,
-        max_concurrency: env
-            .max_concurrency
-            .unwrap_or(DEFAULT_MAX_CONCURRENCY)
-            .max(1),
-        timeout: Duration::from_millis(env.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS) as u64),
-        forward_ip: env.forward_ip.unwrap_or(false),
+        max_concurrency,
+        timeout: Duration::from_millis(timeout_ms as u64),
+        forward_ip,
     }))
 }
 
-/// Uploads and the key leave the host in this request, so it goes over TLS
-/// unless the scanner is on this machine or plain HTTP was asked for.
+/// Uploads and the service token leave the host in this request, so it goes
+/// over TLS unless the scanner is on this machine or plain HTTP was asked for.
 fn assert_scanner_url(raw: &str, allow_http: bool) -> Result<()> {
-    let url = url::Url::parse(raw).context("RSKY_BLOB_SCAN_URL is not a URL")?;
+    let url = url::Url::parse(raw).context("PDS_BLOB_SCAN_URL is not a URL")?;
+    if url.query().is_some() || url.fragment().is_some() {
+        bail!("PDS_BLOB_SCAN_URL must be a base URL without query or fragment");
+    }
     let loopback = match url.host() {
         Some(url::Host::Domain(domain)) => domain == "localhost",
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -108,7 +236,7 @@ fn assert_scanner_url(raw: &str, allow_http: bool) -> Result<()> {
     match url.scheme() {
         "https" => Ok(()),
         "http" if loopback || allow_http => Ok(()),
-        _ => bail!("RSKY_BLOB_SCAN_URL must be https"),
+        _ => bail!("PDS_BLOB_SCAN_URL must be https"),
     }
 }
 
@@ -117,6 +245,7 @@ pub struct BlobScans {
     pub(crate) queue: ScanQueue,
     pub(crate) client: Arc<dyn BlobScanClient>,
     pub(crate) wake: Arc<Notify>,
+    mime_types: MimeAllowlist,
     forward_ip: bool,
 }
 
@@ -126,22 +255,35 @@ impl BlobScans {
             queue,
             client,
             wake: Arc::default(),
+            mime_types: MimeAllowlist::all(),
             forward_ip,
         }
     }
 
-    pub fn from_config(queue: ScanQueue, cfg: &BlobScanConfig) -> Result<Self> {
+    pub fn with_mime_types(mut self, mime_types: MimeAllowlist) -> Self {
+        self.mime_types = mime_types;
+        self
+    }
+
+    pub fn from_config(
+        queue: ScanQueue,
+        cfg: &BlobScanConfig,
+        service_did: String,
+        keypair: Keypair,
+    ) -> Result<Self> {
         let client = HttpBlobScanClient::new(
             cfg.url.clone(),
-            cfg.api_key.clone(),
+            cfg.did.clone(),
+            Arc::new(PdsServiceSigner::new(service_did, keypair)),
             cfg.max_size_bytes,
             cfg.timeout,
         )?;
-        Ok(Self::new(queue, Arc::new(client), cfg.forward_ip))
+        Ok(Self::new(queue, Arc::new(client), cfg.forward_ip)
+            .with_mime_types(cfg.mime_types.clone()))
     }
 
     /// Answers the queued job, or nothing for a blob that is not scanned:
-    /// an empty one, or one larger than the scanner takes.
+    /// an empty one, an excluded MIME type, or one larger than the scanner takes.
     pub async fn enqueue(
         &self,
         did: &str,
@@ -152,10 +294,22 @@ impl BlobScans {
         if upload.size <= 0 {
             return Ok(None);
         }
+        if !self.mime_types.matches(&upload.mime_type) {
+            metrics::record_blob_scan_outcome("unmatched_mime");
+            return Ok(None);
+        }
         if !self.client.accepts(upload.size as u64) {
+            tracing::info!(
+                did,
+                cid = %upload.cid,
+                size = upload.size,
+                mime_type = %upload.mime_type,
+                "skipping blob scan: exceeds max size"
+            );
             metrics::record_blob_scan_outcome("oversize");
             return Ok(None);
         }
+        let now = stamp(Utc::now());
         let job = ScanJob {
             did: did.to_owned(),
             cid: upload.cid.to_string(),
@@ -169,7 +323,8 @@ impl BlobScans {
                 .ok()
                 .filter(|_| self.forward_ip)
                 .map(|ip| ip.to_string()),
-            uploaded_at: stamp(Utc::now()),
+            uploaded_at: now.clone(),
+            queued_at: now,
         };
         self.queue.enqueue(job.clone()).await?;
         metrics::METRICS.blob_scan_enqueued.inc();
@@ -190,9 +345,9 @@ mod tests {
 
     fn enabled() -> BlobScanEnv {
         BlobScanEnv {
-            enabled: Some(true),
-            url: Some("https://scanner.test/v1/scans".to_owned()),
-            api_key: Some("bsk_scan_k_secret".to_owned()),
+            enabled: Some("true".to_owned()),
+            url: Some("https://scanner.test".to_owned()),
+            did: Some("did:web:scanner.test".to_owned()),
             ..Default::default()
         }
     }
@@ -201,7 +356,7 @@ mod tests {
     fn scanning_is_off_unless_enabled() {
         assert!(config_from(BlobScanEnv::default()).unwrap().is_none());
         let configured_but_off = BlobScanEnv {
-            enabled: Some(false),
+            enabled: Some("false".to_owned()),
             ..enabled()
         };
         assert!(config_from(configured_but_off).unwrap().is_none());
@@ -210,122 +365,214 @@ mod tests {
     #[test]
     fn an_enabled_scanner_has_defaults_and_takes_overrides() {
         let cfg = config_from(enabled()).unwrap().unwrap();
-        assert_eq!(cfg.url, "https://scanner.test/v1/scans");
-        assert_eq!(cfg.api_key.as_str(), "bsk_scan_k_secret");
+        assert_eq!(cfg.url, "https://scanner.test");
+        assert_eq!(cfg.did, "did:web:scanner.test");
         assert_eq!(cfg.max_size_bytes, 10 * 1024 * 1024);
+        assert!(cfg.mime_types.matches("image/jpeg"));
+        assert!(!cfg.mime_types.matches("video/mp4"));
         assert_eq!(cfg.serve_policy, ServePolicy::Optimistic);
         assert_eq!(cfg.max_concurrency, 4);
         assert_eq!(cfg.timeout, Duration::from_secs(30));
         assert!(!cfg.forward_ip);
 
         let cfg = config_from(BlobScanEnv {
-            max_size_bytes: Some(1024),
+            max_size_bytes: Some("1024".to_owned()),
+            mime_types: Some("image/jpeg, video/*".to_owned()),
             serve_policy: Some("optimistic".to_owned()),
-            max_concurrency: Some(0),
-            timeout_ms: Some(250),
-            forward_ip: Some(true),
+            max_concurrency: Some("2".to_owned()),
+            timeout_ms: Some("250".to_owned()),
+            forward_ip: Some("true".to_owned()),
             ..enabled()
         })
         .unwrap()
         .unwrap();
         assert_eq!(cfg.max_size_bytes, 1024);
-        assert_eq!(cfg.max_concurrency, 1);
+        assert!(cfg.mime_types.matches("image/jpeg"));
+        assert!(!cfg.mime_types.matches("image/png"));
+        assert!(cfg.mime_types.matches("video/mp4"));
+        assert_eq!(cfg.max_concurrency, 2);
         assert_eq!(cfg.timeout, Duration::from_millis(250));
         assert!(cfg.forward_ip);
     }
 
     #[test]
+    fn typos_zeros_and_empty_values_refuse_to_start() {
+        for (bad_env, expected_var) in [
+            (
+                BlobScanEnv {
+                    enabled: Some("True".to_owned()),
+                    ..Default::default()
+                },
+                "PDS_BLOB_SCAN_ENABLED",
+            ),
+            (
+                BlobScanEnv {
+                    enabled: Some("yes".to_owned()),
+                    ..Default::default()
+                },
+                "PDS_BLOB_SCAN_ENABLED",
+            ),
+            (
+                BlobScanEnv {
+                    timeout_ms: Some("0".to_owned()),
+                    ..enabled()
+                },
+                "PDS_BLOB_SCAN_TIMEOUT_MS",
+            ),
+            (
+                BlobScanEnv {
+                    max_size_bytes: Some("0".to_owned()),
+                    ..enabled()
+                },
+                "PDS_BLOB_SCAN_MAX_SIZE_BYTES",
+            ),
+            (
+                BlobScanEnv {
+                    max_size_bytes: Some("10MB".to_owned()),
+                    ..enabled()
+                },
+                "PDS_BLOB_SCAN_MAX_SIZE_BYTES",
+            ),
+            (
+                BlobScanEnv {
+                    max_concurrency: Some("0".to_owned()),
+                    ..enabled()
+                },
+                "PDS_BLOB_SCAN_MAX_CONCURRENCY",
+            ),
+            (
+                BlobScanEnv {
+                    did: Some("".to_owned()),
+                    ..enabled()
+                },
+                "PDS_BLOB_SCAN_DID",
+            ),
+            (
+                BlobScanEnv {
+                    did: Some("not-a-did".to_owned()),
+                    ..enabled()
+                },
+                "PDS_BLOB_SCAN_DID",
+            ),
+            (
+                BlobScanEnv {
+                    mime_types: Some("image".to_owned()),
+                    ..enabled()
+                },
+                "PDS_BLOB_SCAN_MIME_TYPES",
+            ),
+            (
+                BlobScanEnv {
+                    forward_ip: Some("yes".to_owned()),
+                    ..enabled()
+                },
+                "PDS_BLOB_SCAN_FORWARD_IP",
+            ),
+            (
+                BlobScanEnv {
+                    allow_http: Some("TRUE".to_owned()),
+                    ..enabled()
+                },
+                "PDS_BLOB_SCAN_ALLOW_HTTP",
+            ),
+        ] {
+            let error = config_from(bad_env).err().unwrap().to_string();
+            assert!(error.contains(expected_var), "{expected_var}: {error}");
+        }
+    }
+
+    #[test]
     fn the_scanner_is_reached_over_tls_unless_it_is_local_or_plain_http_is_asked_for() {
-        let with_url = |url: &str, allow_http| {
+        let with_url = |url: &str, allow_http: Option<&str>| {
             config_from(BlobScanEnv {
                 url: Some(url.to_owned()),
-                allow_http,
+                allow_http: allow_http.map(str::to_owned),
                 ..enabled()
             })
             .map(|cfg| cfg.is_some())
         };
         for local in [
-            "http://127.0.0.1:8080/v1/scans",
-            "http://localhost/v1/scans",
-            "http://[::1]:8080/v1/scans",
+            "http://127.0.0.1:8080",
+            "http://localhost",
+            "http://[::1]:8080",
         ] {
             assert!(with_url(local, None).unwrap(), "{local}");
         }
+        assert!(with_url("http://scanner.internal", Some("true")).unwrap());
         for refused in [
-            "http://scanner.test/v1/scans",
-            "http://10.0.0.8/v1/scans",
-            "ftp://scanner.test/v1/scans",
+            "http://scanner.internal",
+            "ftp://scanner.test",
+            "not a url",
             "data:text/plain,hi",
-            "scanner.test/v1/scans",
+            "https://scanner.test?foo=bar",
         ] {
             let error = with_url(refused, None).unwrap_err().to_string();
-            assert!(error.contains("RSKY_BLOB_SCAN_URL"), "{refused}: {error}");
+            assert!(error.contains("PDS_BLOB_SCAN_URL"), "{refused}: {error}");
         }
-        assert!(with_url("http://scanner.test/v1/scans", Some(true)).unwrap());
-        assert!(with_url("ftp://scanner.test/v1/scans", Some(true)).is_err());
     }
 
     #[test]
-    fn an_enabled_scanner_that_cannot_run_is_refused() {
-        for (broken, names) in [
+    fn missing_or_unsupported_settings_are_rejected_with_their_names() {
+        for (bad, expected) in [
             (
                 BlobScanEnv {
                     url: None,
                     ..enabled()
                 },
-                "RSKY_BLOB_SCAN_URL",
+                "PDS_BLOB_SCAN_URL",
             ),
             (
                 BlobScanEnv {
-                    api_key: None,
+                    did: None,
                     ..enabled()
                 },
-                "RSKY_BLOB_SCAN_API_KEY",
+                "PDS_BLOB_SCAN_DID",
             ),
             (
                 BlobScanEnv {
-                    serve_policy: Some("quarantine".to_owned()),
+                    serve_policy: Some("hold".to_owned()),
                     ..enabled()
                 },
-                "RSKY_BLOB_SCAN_SERVE_POLICY",
+                "PDS_BLOB_SCAN_SERVE_POLICY",
             ),
         ] {
-            let error = config_from(broken).map(drop).unwrap_err().to_string();
-            assert!(error.contains(names), "{error}");
-            assert!(!error.contains("bsk_scan_k_secret"));
-        }
-    }
-
-    struct AcceptAll;
-
-    #[async_trait::async_trait]
-    impl BlobScanClient for AcceptAll {
-        fn accepts(&self, _size: u64) -> bool {
-            true
-        }
-        async fn scan(
-            &self,
-            _req: &client::BlobScanRequest,
-            _body: bytes::Bytes,
-        ) -> std::result::Result<client::ScanResult, client::ScanClientError> {
-            Ok(client::ScanResult {
-                scan_id: "scn".to_owned(),
-                verdict: client::ScanVerdict::Allow,
-            })
+            let error = config_from(bad).err().unwrap().to_string();
+            assert!(error.contains(expected), "{expected}: {error}");
         }
     }
 
     #[tokio::test]
-    async fn enqueue_skips_empty_and_withdraw_logs_queue_errors() {
+    async fn enqueue_filters_empty_and_mime_and_withdraw_logs_queue_errors() {
+        use async_trait::async_trait;
+        use bytes::Bytes;
+        use rsky_common::ipld::sha256_to_cid;
+        use sha2::{Digest, Sha256};
+
+        struct AcceptAll;
+        #[async_trait]
+        impl BlobScanClient for AcceptAll {
+            fn accepts(&self, _size: u64) -> bool {
+                true
+            }
+            async fn scan(
+                &self,
+                _req: &client::BlobScanRequest,
+                _body: Bytes,
+            ) -> Result<client::ScanResult, client::ScanClientError> {
+                unreachable!()
+            }
+        }
 
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("scans.sqlite");
+        let db_path = dir.path().join("blob-scans.sqlite");
         let queue = ScanQueue::open(&db_path).await.unwrap();
-        let scans = BlobScans::new(queue.clone(), Arc::new(AcceptAll), false);
+        let scans = BlobScans::new(queue.clone(), Arc::new(AcceptAll), false)
+            .with_mime_types(MimeAllowlist::parse("image/*").unwrap());
+
         let empty = BlobMetadata {
-            temp_key: "t0".to_owned(),
+            temp_key: "tmp-empty".to_owned(),
             size: 0,
-            cid: rsky_common::ipld::sha256_to_cid(vec![0; 32]),
+            cid: sha256_to_cid(Sha256::digest(b"").to_vec()),
             mime_type: "image/jpeg".to_owned(),
             width: None,
             height: None,
@@ -336,20 +583,42 @@ mod tests {
             .unwrap()
             .is_none());
 
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute("DROP TABLE blob_scan_job", []).unwrap();
-        drop(conn);
-        let job = ScanJob {
-            did: "did:plc:alice".to_owned(),
-            cid: empty.cid.to_string(),
-            temp_key: Some("t0".to_owned()),
-            mime_type: "image/jpeg".to_owned(),
-            size: 1,
-            mod_version: 0,
-            attempts: 0,
-            caller_ip: None,
-            uploaded_at: "2026-12-28T00:00:00Z".to_owned(),
+        let video = BlobMetadata {
+            temp_key: "tmp-video".to_owned(),
+            size: 1024,
+            cid: sha256_to_cid(Sha256::digest(b"mp4").to_vec()),
+            mime_type: "video/mp4".to_owned(),
+            width: None,
+            height: None,
         };
+        assert!(scans
+            .enqueue("did:plc:alice", &video, 0, "127.0.0.1")
+            .await
+            .unwrap()
+            .is_none());
+
+        let upload = BlobMetadata {
+            temp_key: "tmp-1".to_owned(),
+            size: 4,
+            cid: sha256_to_cid(Sha256::digest(b"test").to_vec()),
+            mime_type: "image/png".to_owned(),
+            width: None,
+            height: None,
+        };
+        let job = scans
+            .enqueue("did:plc:alice", &upload, 0, "127.0.0.1")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let raw_db = crate::db::sqlite::Db::open(&db_path).unwrap();
+        raw_db
+            .run(|conn| {
+                conn.execute("DROP TABLE blob_scan_job", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
         scans.withdraw(&job).await;
     }
 }

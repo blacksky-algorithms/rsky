@@ -1,0 +1,88 @@
+{
+  "lexicon": 1,
+  "id": "community.blacksky.moderation.scanBlob",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Submit an uploaded blob's bytes to a moderation scanner for automated policy inspection. Authenticated with an atproto service JWT signed by the calling PDS service identity (iss = PDS service DID, aud = scanner DID, lxm = community.blacksky.moderation.scanBlob).",
+      "parameters": {
+        "type": "params",
+        "required": ["did", "cid", "uploadedAt"],
+        "properties": {
+          "did": {
+            "type": "string",
+            "format": "did",
+            "description": "DID of the account that uploaded the blob."
+          },
+          "cid": {
+            "type": "string",
+            "format": "cid",
+            "description": "CID of the uploaded blob."
+          },
+          "uploadedAt": {
+            "type": "string",
+            "format": "datetime",
+            "description": "RFC 3339 timestamp when the PDS received the upload."
+          }
+        }
+      },
+      "input": {
+        "encoding": "*/*",
+        "description": "Raw blob bytes. Content-Type carries the PDS-sniffed MIME type."
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["scanId", "verdict"],
+          "properties": {
+            "scanId": {
+              "type": "string",
+              "description": "Opaque scanner-assigned identifier for this scan, stored as takedownRef on rejection."
+            },
+            "verdict": {
+              "type": "string",
+              "knownValues": ["allow", "skipped", "reject"],
+              "description": "Scan outcome. Only 'reject' causes the PDS to quarantine the blob."
+            },
+            "reason": {
+              "type": "string",
+              "description": "Optional machine-readable rejection reason."
+            },
+            "rule": {
+              "type": "string",
+              "description": "Optional identifier of the scanner rule that matched."
+            },
+            "referenceId": {
+              "type": "string",
+              "description": "Optional external reference identifier (e.g., report or case ID)."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "AuthenticationRequired"
+        },
+        {
+          "name": "RateLimitExceeded"
+        },
+        {
+          "name": "PayloadTooLarge"
+        },
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "UnprocessableBlob"
+        },
+        {
+          "name": "ServiceUnavailable"
+        },
+        {
+          "name": "InternalServerError"
+        }
+      ]
+    }
+  }
+}

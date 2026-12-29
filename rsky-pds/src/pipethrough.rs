@@ -628,6 +628,7 @@ lazy_static! {
         s.insert(Ids::ComAtprotoServerRequestEmailUpdate.as_str());
         s.insert(Ids::ComAtprotoServerRevokeAppPassword.as_str());
         s.insert(Ids::ComAtprotoServerUpdateEmail.as_str());
+        s.insert(crate::blob_scan::client::SCAN_BLOB_NSID);
         s
     };
 

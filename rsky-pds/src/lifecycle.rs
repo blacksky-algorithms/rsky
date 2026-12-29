@@ -776,11 +776,7 @@ async fn purge_obligation_for(ctx: &DeletionContext<'_>, did: &str) -> Result<Pu
     Ok(PurgeObligation {
         did: did.to_owned(),
         requested_at: rsky_common::now(),
-        namespace_prefixes: vec![
-            format!("blocks/{did}/"),
-            format!("tmp/{did}/"),
-            format!("quarantine/{did}/"),
-        ],
+        namespace_prefixes: vec![format!("blocks/{did}/"), format!("tmp/{did}/")],
         manifest: serde_json::json!({ "blobs": blobs }),
     })
 }
@@ -1291,11 +1287,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 obligation.namespace_prefixes,
-                vec![
-                    format!("blocks/{DID}/"),
-                    format!("tmp/{DID}/"),
-                    format!("quarantine/{DID}/")
-                ]
+                vec![format!("blocks/{DID}/"), format!("tmp/{DID}/")]
             );
             assert_eq!(obligation.manifest, serde_json::json!({"blobs": []}));
             assert!(resume_deletions(&world.ctx(None)).await.unwrap().is_empty());

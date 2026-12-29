@@ -290,6 +290,7 @@ mod tests {
             attempts: 0,
             caller_ip: None,
             uploaded_at: "2026-12-28T00:00:00Z".to_owned(),
+            queued_at: "2026-12-28T00:00:00Z".to_owned(),
         };
         queue.enqueue(job.clone()).await.unwrap();
 
