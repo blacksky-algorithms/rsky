@@ -1,16 +1,15 @@
 //! Reproduces blacksky-algorithms/rsky#372.
 //!
 //! The catch-all POST forwarder (`bsky_api_post_forwarder` →
-//! `pipethrough_procedure_post`) reads the request body into a `String` and
-//! parses it as JSON before proxying. A lexicon `procedure` may declare no
+//! `pipethrough_procedure_post`) used to read the request body into a `String`
+//! and parse it as JSON before proxying. A lexicon `procedure` may declare no
 //! `input` at all, and when it declares one its `encoding` may be any MIME
-//! type, so a bodyless POST and a binary POST are both valid calls. The
-//! reference PDS streams the body through untouched with the caller's own
-//! `content-type`.
+//! type, so a bodyless POST and a binary POST are both valid calls, and both
+//! were refused. The reference PDS streams the body through untouched with the
+//! caller's own `content-type`.
 //!
 //! These tests drive the real proxy path against a mock upstream that echoes
-//! back what it received, and assert the reference behaviour. They fail on the
-//! current implementation.
+//! back what it received, and assert the reference behaviour.
 
 mod common;
 
@@ -76,6 +75,7 @@ fn start_mock_appview() -> u16 {
                 "method": method,
                 "path": path,
                 "contentType": header("content-type"),
+                "contentEncoding": header("content-encoding"),
                 "contentLength": header("content-length"),
                 "bodyHex": body.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             })
@@ -187,8 +187,9 @@ async fn a_proxied_procedure_with_a_text_body_is_forwarded_unparsed() {
     assert_eq!(echo["contentType"], json!("text/plain; charset=utf-8"));
 }
 
-/// The control: a JSON body already works today. It is here so a failure of
-/// the three above cannot be read as the harness itself being broken.
+/// The control: a JSON body worked before the fix as well. It is here so a
+/// failure of the three above cannot be read as the harness itself being
+/// broken.
 #[tokio::test]
 async fn a_proxied_procedure_with_a_json_body_is_forwarded() {
     let (_dir, client, token) = signed_in_client().await;
@@ -204,10 +205,10 @@ async fn a_proxied_procedure_with_a_json_body_is_forwarded() {
     assert_eq!(echo["bodyHex"], json!(hex(br#"{"hello":"world"}"#)));
 }
 
-/// A further consequence of parsing instead of streaming: the body the
-/// upstream receives is a *re-encoding* of the caller's JSON, not the caller's
-/// bytes. `serde_json::Value` has no arbitrary-precision numbers, so an
-/// integer larger than `u64::MAX` is silently rewritten as a float.
+/// A further consequence of the parsing this replaced: the body the upstream
+/// received was a *re-encoding* of the caller's JSON, not the caller's bytes.
+/// `serde_json::Value` has no arbitrary-precision numbers, so an integer
+/// larger than `u64::MAX` was silently rewritten as a float.
 #[tokio::test]
 async fn a_proxied_json_body_reaches_the_upstream_unmodified() {
     let (_dir, client, token) = signed_in_client().await;
@@ -222,4 +223,26 @@ async fn a_proxied_json_body_reaches_the_upstream_unmodified() {
     assert_eq!(response.status(), Status::Ok);
     let echo: Value = response.into_json().await.unwrap();
     assert_eq!(echo["bodyHex"], json!(hex(body.as_bytes())));
+}
+
+/// The body is relayed as the bytes it arrived as, so the caller's
+/// `content-encoding` has to travel with it: without it the upstream has no
+/// way to read a compressed body. It rides with the body rather than in the
+/// shared forward list, because the paths that send no body, or that
+/// re-serialize one, must not claim an encoding their body does not have.
+#[tokio::test]
+async fn a_proxied_procedure_forwards_the_body_encoding() {
+    let (_dir, client, token) = signed_in_client().await;
+    let response = client
+        .post(PING)
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .header(ContentType::Plain)
+        .header(Header::new("Content-Encoding", "gzip"))
+        .body("hello world")
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let echo: Value = response.into_json().await.unwrap();
+    assert_eq!(echo["contentEncoding"], json!("gzip"));
+    assert_eq!(echo["bodyHex"], json!(hex(b"hello world")));
 }
