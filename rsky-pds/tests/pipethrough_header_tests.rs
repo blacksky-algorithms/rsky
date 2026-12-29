@@ -20,8 +20,8 @@
 //!
 //! Some paths parse the upstream's response before returning it, so a test
 //! cannot always read the echo back out of the HTTP response. The mock also
-//! records every request it receives, and `last_seen()` reads the most recent
-//! one, which lets those paths be asserted on regardless.
+//! records every request it receives, and `seen_for()` reads the one a given test sent
+//! by matching on its path, which lets those paths be asserted on regardless.
 
 mod common;
 
@@ -42,13 +42,23 @@ static UPSTREAM: Once = Once::new();
 /// whose response this PDS consumes rather than passing back verbatim.
 static SEEN: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
 
-/// The most recent request the mock received.
-fn last_seen() -> Value {
+/// The most recent request the mock received whose path contains `needle`.
+///
+/// Not "the last request": the tests in this binary run in parallel against
+/// one shared mock, so the most recent request overall belongs to whichever
+/// test reached it last. Matching on the path keeps each test reading its own.
+fn seen_for(needle: &str) -> Value {
     SEEN.lock()
         .unwrap()
-        .last()
+        .iter()
+        .rev()
+        .find(|seen| {
+            seen["path"]
+                .as_str()
+                .is_some_and(|path| path.contains(needle))
+        })
         .cloned()
-        .expect("the upstream received no request at all")
+        .unwrap_or_else(|| panic!("the upstream received no request for {needle}"))
 }
 
 /// Echoes the request back as JSON: the method, the path, and every header it
@@ -420,7 +430,6 @@ async fn a_proxied_post_with_no_body_claims_no_content_encoding() {
 #[tokio::test]
 async fn a_guarded_proxied_get_sends_no_content_type() {
     let (_dir, client, token) = signed_in_client().await;
-    let before = SEEN.lock().unwrap().len();
     // The response is not JSON this route can use, so it may well fail. What
     // matters is what reached the upstream on the way, which the guard sends
     // through `pipethrough()` before the handler runs at all.
@@ -432,11 +441,9 @@ async fn a_guarded_proxied_get_sends_no_content_type() {
         .header(ContentType::JSON)
         .dispatch()
         .await;
-    assert!(
-        SEEN.lock().unwrap().len() > before,
-        "the request never reached the upstream, so nothing was asserted"
-    );
-    let echo = last_seen();
+    // `seen_for` panics if nothing arrived, so a silently skipped request
+    // cannot pass as a success here.
+    let echo = seen_for("getActorLikes");
     assert_eq!(echo["method"], json!("GET"));
     assert_eq!(
         seen(&echo, "content-type"),
