@@ -10,11 +10,11 @@ use rocket::local::asynchronous::Client;
 use rocket::serde::json::json;
 use serde_json::Value;
 use std::time::{Duration, Instant};
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const DID: &str = "did:plc:blobscanauthoraaaaaaaaaa";
-const KEY: &str = "bsk_scan_test_0123456789abcdef";
+const SCANNER_DID: &str = "did:web:scanner.test";
 
 // a one-pixel PNG; bytes after its end make a different blob of the same type
 const PNG: [u8; 69] = [
@@ -137,17 +137,16 @@ async fn queue_settles_at(dir: &std::path::Path, left: i64) {
 async fn uploads_are_scanned_behind_the_request_and_rejected_blobs_are_taken_down() {
     let scanner = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/v1/scans"))
-        .and(header("authorization", format!("Bearer {KEY}").as_str()))
-        .and(header("x-blob-did", DID))
+        .and(path("/xrpc/community.blacksky.moderation.scanBlob"))
+        .and(query_param("did", DID))
         .and(header("x-caller-ip", "203.0.113.7"))
         .respond_with(verdict)
         .mount(&scanner)
         .await;
-    std::env::set_var("RSKY_BLOB_SCAN_ENABLED", "true");
-    std::env::set_var("RSKY_BLOB_SCAN_URL", format!("{}/v1/scans", scanner.uri()));
-    std::env::set_var("RSKY_BLOB_SCAN_API_KEY", KEY);
-    std::env::set_var("RSKY_BLOB_SCAN_FORWARD_IP", "true");
+    std::env::set_var("PDS_BLOB_SCAN_ENABLED", "true");
+    std::env::set_var("PDS_BLOB_SCAN_URL", scanner.uri());
+    std::env::set_var("PDS_BLOB_SCAN_DID", SCANNER_DID);
+    std::env::set_var("PDS_BLOB_SCAN_FORWARD_IP", "true");
 
     let dir = tempfile::tempdir().unwrap();
     let client = get_client_in(dir.path()).await;
@@ -166,13 +165,17 @@ async fn uploads_are_scanned_behind_the_request_and_rejected_blobs_are_taken_dow
     let scans = scanner.received_requests().await.unwrap();
     assert_eq!(scans.len(), 1);
     assert_eq!(scans[0].body, png(b""));
+    let auth = scans[0].headers["authorization"].to_str().unwrap();
+    let jwt = auth.strip_prefix("Bearer ").unwrap();
+    assert_eq!(jwt.split('.').count(), 3, "expected signed service JWT");
+    let query: std::collections::HashMap<_, _> = scans[0].url.query_pairs().into_owned().collect();
+    assert_eq!(query["did"], DID);
     assert_eq!(
-        scans[0].headers["x-blob-cid"],
+        query["cid"],
         clean["blob"]["ref"]["$link"].as_str().unwrap()
     );
     assert_eq!(scans[0].headers["content-type"], "image/png");
-    let uploaded_at = scans[0].headers["x-blob-uploaded-at"].to_str().unwrap();
-    assert!(chrono::DateTime::parse_from_rfc3339(uploaded_at).is_ok());
+    assert!(chrono::DateTime::parse_from_rfc3339(&query["uploadedAt"]).is_ok());
 
     // a match that no record names yet is taken down where it was uploaded
     let (status, untethered) = upload(&client, &token, png(b"MATCH")).await;

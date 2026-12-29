@@ -40,7 +40,8 @@ pub const USAGE: &str = "usage: rsky-pds [<maintenance command>]\n\
   --record-restore <did>               record an actor-store restore at the store's current revision\n\
   --converge-file <file>               one DID per line; reports the ones that diverge\n\
   --collect <did>                      run the blob collector for one actor (never in coexistence)\n\
-  --collect-all                        run the blob collector over every actor and open purge";
+  --collect-all                        run the blob collector over every actor and open purge\n\
+  --requeue-failed-blob-scans          put failed blob scan jobs back to pending";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -88,6 +89,7 @@ pub enum Command {
         did: String,
     },
     CollectAll,
+    RequeueFailedBlobScans,
 }
 
 /// `None` means run the server.
@@ -140,6 +142,7 @@ pub fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Option<Comma
         "--converge-file",
         "--collect",
         "--collect-all",
+        "--requeue-failed-blob-scans",
         "--record-restore",
         "--timeout-secs",
         "--did",
@@ -197,6 +200,8 @@ pub fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Option<Comma
         Command::Collect { did }
     } else if args.iter().any(|arg| arg == "--collect-all") {
         Command::CollectAll
+    } else if args.iter().any(|arg| arg == "--requeue-failed-blob-scans") {
+        Command::RequeueFailedBlobScans
     } else {
         bail!("no command given\n{USAGE}");
     };
@@ -346,6 +351,14 @@ struct RepairFile {
 
 /// The command's JSON result and the process exit code it warrants.
 pub async fn run(command: Command) -> Result<(serde_json::Value, i32)> {
+    if matches!(command, Command::RequeueFailedBlobScans) {
+        let cfg = env_to_cfg();
+        let queue =
+            crate::blob_scan::queue::ScanQueue::open(&cfg.service_db.blob_scans_db_location)
+                .await?;
+        let requeued = queue.requeue_failed(chrono::Utc::now()).await?;
+        return Ok((serde_json::json!({ "requeued": requeued }), 0));
+    }
     let maintenance = Maintenance::from_env().await?;
     match command {
         Command::Drain { did, timeout } => {
@@ -516,6 +529,7 @@ pub async fn run(command: Command) -> Result<(serde_json::Value, i32)> {
                 code,
             ))
         }
+        Command::RequeueFailedBlobScans => unreachable!(),
     }
 }
 

@@ -185,7 +185,13 @@ impl S3BlobStore {
     pub async fn make_permanent(&self, key: String, cid: Cid) -> Result<()> {
         let from = self.get_tmp_path(&key);
         let to = self.get_stored_path(cid);
-        match self.move_object(MoveObject { from: from.clone(), to }).await {
+        match self
+            .move_object(MoveObject {
+                from: from.clone(),
+                to,
+            })
+            .await
+        {
             Ok(()) => Ok(()),
             Err(move_err) => {
                 if self.has_stored(cid).await.unwrap_or(false) {
@@ -235,8 +241,14 @@ impl S3BlobStore {
             .await;
         match res {
             Ok(res) => Ok(res.body),
-            Err(SdkError::ServiceError(s)) => Err(anyhow::Error::new(s.into_err())),
-            Err(e) => Err(anyhow::Error::new(e.into_service_error())),
+            Err(SdkError::ServiceError(refused)) => {
+                if refused.err().is_no_such_key() || refused.raw().status().as_u16() == 404 {
+                    Err(BlobNotFoundError.into())
+                } else {
+                    Err(anyhow::Error::new(refused.into_err()))
+                }
+            }
+            Err(e) => Err(anyhow::Error::new(e)),
         }
     }
 
@@ -430,7 +442,6 @@ impl BlobStore for S3BlobStore {
         vec![
             format!("blocks/{}/", self.did),
             format!("tmp/{}/", self.did),
-            format!("quarantine/{}/", self.did),
         ]
     }
     fn object_key(&self, kind: ObjectKind, name: &str, generation: u32) -> String {
@@ -482,6 +493,36 @@ impl BlobStore for S3BlobStore {
             })
             .await
         })
+    }
+    fn copy_object(&self, source: String, target: String) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            S3BlobStore::copy_object(
+                self,
+                MoveObject {
+                    from: source,
+                    to: target,
+                },
+            )
+            .await
+        })
+    }
+    fn move_object(&self, source: String, target: String) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if !self.has_key(target.clone()).await? {
+                S3BlobStore::copy_object(
+                    self,
+                    MoveObject {
+                        from: source.clone(),
+                        to: target,
+                    },
+                )
+                .await?;
+            }
+            self.delete_key(source).await
+        })
+    }
+    fn delete_temp(&self, key: String) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move { self.delete_key(self.get_tmp_path(&key)).await })
     }
     fn put_temp(&self, bytes: Vec<u8>) -> BoxFuture<'_, Result<String>> {
         Box::pin(S3BlobStore::put_temp(self, bytes))
@@ -663,11 +704,7 @@ mod tests {
         // the physical-key operations the collector uses
         assert_eq!(
             store.namespace_prefixes(),
-            [
-                "blocks/did:example:alice/",
-                "tmp/did:example:alice/",
-                "quarantine/did:example:alice/"
-            ]
+            ["blocks/did:example:alice/", "tmp/did:example:alice/"]
         );
         assert_eq!(
             store.object_key(ObjectKind::Permanent, "bafy", 1),
@@ -776,5 +813,29 @@ mod tests {
                 .unwrap(),
             b"hello"
         );
+
+        let missing_cid =
+            rsky_common::ipld::sha256_to_cid(sha2::Sha256::digest(b"missing-cid").to_vec());
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex(format!("{missing_cid}$")))
+            .respond_with(
+                ResponseTemplate::new(404).set_body_string(
+                    "<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>",
+                ),
+            )
+            .mount(&server)
+            .await;
+        let err = store.get_bytes(missing_cid).await.unwrap_err();
+        assert!(err.downcast_ref::<BlobNotFoundError>().is_some());
+
+        let broken_cid =
+            rsky_common::ipld::sha256_to_cid(sha2::Sha256::digest(b"broken-cid").to_vec());
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex(format!("{broken_cid}$")))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let err = store.get_bytes(broken_cid).await.unwrap_err();
+        assert!(err.downcast_ref::<BlobNotFoundError>().is_none());
     }
 }

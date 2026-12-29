@@ -241,30 +241,45 @@ Mount a volume at `PDS_DATA_DIRECTORY` to persist data.
 
 ### Blob scanning
 
-Off unless `RSKY_BLOB_SCAN_ENABLED=true`. An upload is answered at once and
-queued; a worker sends each queued blob to the scanner with one
-`POST` (the blob as the body, `Authorization: Bearer <key>`, `X-Blob-Cid`,
-`X-Blob-Did`, `X-Blob-Uploaded-At`, `Idempotency-Key: <did>:<cid>` and, when
-forwarded, `X-Caller-Ip`) and reads a JSON answer whose `verdict` is `allow`, `skipped`
-or `reject`. A rejected blob is taken down and can not be uploaded again
-until a moderator reverses the takedown. `429`, `408` and `5xx` answers are
-retried with backoff, waiting longer when `Retry-After` asks; any other
-refusal, or three days without an answer, leaves the job as `failed` in the
-queue. A blob is not deleted while its scan is pending. A read-only process
-never scans.
+Off unless `PDS_BLOB_SCAN_ENABLED=true` (any unreadable, empty, or zero
+`PDS_BLOB_SCAN_*` value refuses to start). When enabled, `uploadBlob` writes a
+queue row before registering the blob; if the queue database cannot be written,
+`uploadBlob` returns an error so no blob is registered without a scan job.
+Otherwise the upload is answered at once and a worker calls the scanner's XRPC
+procedure `POST <PDS_BLOB_SCAN_URL>/xrpc/community.blacksky.moderation.scanBlob`
+with query parameters `did`, `cid`, and `uploadedAt`, raw blob bytes in the
+body, `Authorization: Bearer <service JWT>` signed per request by the PDS service
+identity (`iss = PDS_SERVICE_DID`, `aud = PDS_BLOB_SCAN_DID`,
+`lxm = community.blacksky.moderation.scanBlob`), `Idempotency-Key: <did>:<cid>`,
+and optional `X-Caller-Ip`. The scanner returns a JSON answer whose `verdict` is
+`allow`, `skipped`, or `reject`.
+
+A rejected blob is quarantined on the PDS with `takedownRef = scanId` and
+cannot be uploaded again until a moderator reverses the takedown. Verdict audit
+records, record takedowns/escalations in Ozone, and external reporting (such as
+NCMEC) are the scanner's responsibility; the PDS logs only `scanId` on
+rejection. Only per-blob refusals (`400`, `413`, `415`, `422`) mark a job
+`failed` immediately; all other non-200 answers (`401`, `403`, `404`, `408`,
+`429`, `5xx`, transport errors) are retried with backoff (honoring
+`Retry-After`), pausing into a 60-second single-job probe after consecutive
+scanner failures. Failed jobs can be put back to `pending` with
+`rsky-pds --requeue-failed-blob-scans`. A blob is not deleted while its scan is
+pending. A read-only process never scans.
 
 | Variable | Description |
 |---|---|
-| `RSKY_BLOB_SCAN_ENABLED` | `true` to scan uploads (default `false`); requires the URL and the key |
-| `RSKY_BLOB_SCAN_URL` | The scanner's endpoint; `https` unless it is on this machine |
-| `RSKY_BLOB_SCAN_ALLOW_HTTP` | `true` to allow a plain `http` scanner elsewhere (default `false`) |
-| `RSKY_BLOB_SCAN_API_KEY` | The bearer key sent to the scanner |
-| `RSKY_BLOB_SCAN_MAX_SIZE_BYTES` | Larger blobs are not sent (default `10485760`) |
-| `RSKY_BLOB_SCAN_SERVE_POLICY` | `optimistic` (default, and the only policy): a blob is served until a scan rejects it |
-| `RSKY_BLOB_SCAN_MAX_CONCURRENCY` | Scans in flight at once (default `4`) |
-| `RSKY_BLOB_SCAN_TIMEOUT_MS` | Time allowed for one scan (default `30000`) |
-| `RSKY_BLOB_SCAN_FORWARD_IP` | Send the uploader's address with the blob (default `false`) |
-| `RSKY_BLOB_SCAN_DB` | The scan queue (default `<PDS_DATA_DIRECTORY>/rsky/blob-scans.sqlite`) |
+| `PDS_BLOB_SCAN_ENABLED` | `true` to scan uploads (default `false`); requires URL and DID |
+| `PDS_BLOB_SCAN_URL` | Scanner base URL; `https` unless loopback or `PDS_BLOB_SCAN_ALLOW_HTTP=true` |
+| `PDS_BLOB_SCAN_DID` | Scanner service DID used as the service JWT `aud` (e.g. `did:web:scanner.example`) |
+| `PDS_BLOB_SCAN_ALLOW_HTTP` | `true` to allow a plain `http` scanner elsewhere (default `false`) |
+| `PDS_BLOB_SCAN_MAX_SIZE_BYTES` | Larger blobs are skipped and logged (default `10485760`) |
+| `PDS_BLOB_SCAN_MIME_TYPES` | Comma-separated MIME allowlist (`type/subtype`, `type/*`, `*/*`; default `image/*`) |
+| `PDS_BLOB_SCAN_SERVE_POLICY` | `optimistic` (default, and the only policy): a blob is served until a scan rejects it |
+| `PDS_BLOB_SCAN_MAX_CONCURRENCY` | Scans in flight at once (default `4`) |
+| `PDS_BLOB_SCAN_TIMEOUT_MS` | Time allowed for one scan (default `30000`) |
+| `PDS_BLOB_SCAN_FORWARD_IP` | Send the uploader's address in `X-Caller-Ip` (default `false`; only enable when the edge proxy overwrites `X-Forwarded-For`) |
+| `PDS_SERVICE_SIGNING_KEY_K256_PRIVATE_KEY_HEX` | Optional secp256k1 keypair used for `/.well-known/did.json` and PDS service JWTs (defaults to `PDS_REPO_SIGNING_KEY_K256_PRIVATE_KEY_HEX`) |
+| `PDS_BLOB_SCAN_DB` | The scan queue (default `<PDS_DATA_DIRECTORY>/rsky/blob-scans.sqlite`) |
 
 ### Invites, mail, subscription
 

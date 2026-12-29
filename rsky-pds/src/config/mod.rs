@@ -372,7 +372,7 @@ pub fn env_to_cfg() -> ServerConfig {
             blob_attempts_db_location: env_str("PDS_BLOB_ATTEMPTS_DB"),
             blob_generations_db_location: env_str("PDS_BLOB_GENERATIONS_DB"),
             repair_db_location: env_str("PDS_REPAIR_DB"),
-            blob_scans_db_location: env_str("RSKY_BLOB_SCAN_DB"),
+            blob_scans_db_location: env_str("PDS_BLOB_SCAN_DB"),
         },
     );
     let blobstore_cfg = blobstore_cfg_from(BlobstoreEnv {

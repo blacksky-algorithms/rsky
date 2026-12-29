@@ -20,6 +20,7 @@ const MIGRATIONS: &[Migration] = &[Migration {
             next_attempt_at TEXT NOT NULL, \
             caller_ip TEXT, \
             last_error TEXT, \
+            queued_at TEXT NOT NULL, \
             created_at TEXT NOT NULL, \
             updated_at TEXT NOT NULL, \
             PRIMARY KEY (did, cid)\
@@ -47,6 +48,7 @@ pub struct ScanJob {
     pub attempts: u32,
     pub caller_ip: Option<String>,
     pub uploaded_at: String,
+    pub queued_at: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,14 +88,15 @@ impl ScanQueue {
                 conn.execute(
                     "INSERT INTO blob_scan_job \
                      (did, cid, temp_key, mime_type, size, mod_version, state, attempts, \
-                      next_attempt_at, caller_ip, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?8, ?8) \
+                      next_attempt_at, caller_ip, queued_at, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?8, ?8) \
                      ON CONFLICT (did, cid) DO UPDATE SET \
                      temp_key = excluded.temp_key, mime_type = excluded.mime_type, \
                      size = excluded.size, mod_version = excluded.mod_version, \
                      state = excluded.state, attempts = 0, \
                      next_attempt_at = excluded.next_attempt_at, \
                      caller_ip = excluded.caller_ip, last_error = NULL, \
+                     queued_at = excluded.queued_at, \
                      created_at = excluded.created_at, updated_at = excluded.updated_at",
                     params![
                         job.did,
@@ -104,7 +107,8 @@ impl ScanQueue {
                         job.mod_version,
                         PENDING,
                         job.uploaded_at,
-                        job.caller_ip
+                        job.caller_ip,
+                        job.queued_at
                     ],
                 )?;
                 Ok(())
@@ -118,9 +122,9 @@ impl ScanQueue {
             .run(move |conn| {
                 let mut stmt = conn.prepare(
                     "SELECT did, cid, temp_key, mime_type, size, mod_version, attempts, \
-                     caller_ip, created_at \
+                     caller_ip, created_at, queued_at \
                      FROM blob_scan_job WHERE state = ?1 AND next_attempt_at <= ?2 \
-                     ORDER BY next_attempt_at LIMIT ?3",
+                     ORDER BY CASE WHEN attempts = 0 THEN 0 ELSE 1 END, next_attempt_at LIMIT ?3",
                 )?;
                 let jobs = stmt
                     .query_map(params![PENDING, now, limit as i64], |row| {
@@ -134,6 +138,7 @@ impl ScanQueue {
                             attempts: row.get(6)?,
                             caller_ip: row.get(7)?,
                             uploaded_at: row.get(8)?,
+                            queued_at: row.get(9)?,
                         })
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -203,6 +208,35 @@ impl ScanQueue {
         .await
     }
 
+    pub async fn requeue_failed(&self, now: DateTime<Utc>) -> Result<usize> {
+        let now = stamp(now);
+        self.db
+            .run(move |conn| {
+                let updated = conn.execute(
+                    "UPDATE blob_scan_job SET state = ?1, attempts = 0, \
+                     next_attempt_at = ?2, last_error = NULL, queued_at = ?2, updated_at = ?2 \
+                     WHERE state = ?3",
+                    params![PENDING, now, FAILED],
+                )?;
+                Ok(updated)
+            })
+            .await
+    }
+
+    pub async fn has_pending_for_did(&self, did: &str) -> Result<bool> {
+        let did = did.to_owned();
+        self.db
+            .run(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM blob_scan_job \
+                     WHERE did = ?1 AND state = ?2)",
+                    params![did, PENDING],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+    }
+
     pub async fn is_pending(&self, did: &str, cid: &str) -> Result<bool> {
         let (did, cid) = (did.to_owned(), cid.to_owned());
         self.db
@@ -256,6 +290,7 @@ mod tests {
             attempts: 0,
             caller_ip: Some("203.0.113.7".to_owned()),
             uploaded_at: stamp(at(uploaded)),
+            queued_at: stamp(at(uploaded)),
         }
     }
 
@@ -343,7 +378,7 @@ mod tests {
             .unwrap();
         assert_eq!(kept, vec![Some("203.0.113.7".to_owned()), None]);
 
-        // uploading the blob again queues a fresh attempt
+        // uploading the blob again queues a fresh attempt ahead of older retries
         let mut again = job("bafy2", 70);
         again.temp_key = Some("temp-again".to_owned());
         again.mod_version = 3;
@@ -351,7 +386,7 @@ mod tests {
         let due = queue.due(at(70), 10).await.unwrap();
         let mut retried = job("bafy1", 0);
         retried.attempts = 1;
-        assert_eq!(due, vec![retried, again.clone()]);
+        assert_eq!(due, vec![again.clone(), retried]);
 
         // settling the earlier upload leaves the later one queued
         queue.complete(&job("bafy2", 0)).await.unwrap();
@@ -360,6 +395,18 @@ mod tests {
             .retry(&job("bafy2", 0), at(500), "late", at(71))
             .await
             .unwrap();
-        assert_eq!(queue.due(at(70), 10).await.unwrap()[1], again);
+        assert_eq!(queue.due(at(70), 10).await.unwrap()[0], again);
+
+        // requeue_failed resets failed jobs back to pending
+        queue.fail(&again, "bad config", at(72)).await.unwrap();
+        assert_eq!(queue.depth().await.unwrap().failed, 1);
+        assert_eq!(queue.requeue_failed(at(73)).await.unwrap(), 1);
+        assert_eq!(
+            queue.depth().await.unwrap(),
+            QueueDepth {
+                pending: 2,
+                failed: 0
+            }
+        );
     }
 }

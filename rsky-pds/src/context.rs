@@ -14,6 +14,20 @@ pub static PDS_REPO_SIGNING_KEYPAIR: LazyLock<Keypair> = LazyLock::new(|| {
     Keypair::from_secret_key(&secp, &secret_key)
 });
 
+pub static PDS_SERVICE_SIGNING_KEYPAIR: LazyLock<Keypair> =
+    LazyLock::new(
+        || match env::var("PDS_SERVICE_SIGNING_KEY_K256_PRIVATE_KEY_HEX") {
+            Ok(private_key) if !private_key.trim().is_empty() => {
+                let secp = Secp256k1::new();
+                let secret_key =
+                    SecretKey::from_slice(&hex::decode(private_key.trim().as_bytes()).unwrap())
+                        .unwrap();
+                Keypair::from_secret_key(&secp, &secret_key)
+            }
+            _ => *PDS_REPO_SIGNING_KEYPAIR,
+        },
+    );
+
 pub async fn service_auth_headers(
     actor_store: &ActorStore,
     did: &str,

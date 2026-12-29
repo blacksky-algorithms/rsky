@@ -121,6 +121,26 @@ pub trait BlobStore: Send + Sync {
             bail!("writing {key} is not supported by this store")
         })
     }
+    fn copy_object(&self, source: String, target: String) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let bytes = self.get_object(source).await?;
+            self.put_object(target, bytes).await
+        })
+    }
+    fn move_object(&self, source: String, target: String) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if !self.object_exists(target.clone()).await? {
+                self.copy_object(source.clone(), target).await?;
+            }
+            self.delete_object(source).await.map_err(anyhow::Error::new)
+        })
+    }
+    fn delete_temp(&self, key: String) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let object = self.object_key(ObjectKind::Temp, &key, 0);
+            self.delete_object(object).await.map_err(anyhow::Error::new)
+        })
+    }
 }
 
 /// Moves an object between physical keys by copy then delete. A target
@@ -130,14 +150,7 @@ async fn move_object<S: BlobStore + ?Sized>(
     source: String,
     target: String,
 ) -> Result<()> {
-    if !store.object_exists(target.clone()).await? {
-        let bytes = store.get_object(source.clone()).await?;
-        store.put_object(target, bytes).await?;
-    }
-    store
-        .delete_object(source)
-        .await
-        .map_err(anyhow::Error::new)
+    store.move_object(source, target).await
 }
 
 /// A blob store for code paths that only read a store's journal and never
@@ -489,11 +502,8 @@ impl BlobStore for GenerationAware {
             }
             let target = self.key(cid, generation);
             if !self.inner.object_exists(target.clone()).await? {
-                let bytes = self
-                    .inner
-                    .get_object(self.inner.object_key(ObjectKind::Temp, &key, 0))
-                    .await?;
-                self.inner.put_object(target, bytes).await?;
+                let source = self.inner.object_key(ObjectKind::Temp, &key, 0);
+                self.inner.copy_object(source, target).await?;
             }
             Ok(())
         })
@@ -512,8 +522,7 @@ impl BlobStore for GenerationAware {
                 let source = self
                     .inner
                     .object_key(ObjectKind::Quarantine, &cid.to_string(), 0);
-                let bytes = self.inner.get_object(source).await?;
-                self.inner.put_object(target, bytes).await?;
+                self.inner.copy_object(source, target).await?;
             }
             Ok(())
         })
@@ -538,6 +547,15 @@ impl BlobStore for GenerationAware {
     }
     fn put_object(&self, key: String, bytes: Vec<u8>) -> BoxFuture<'_, Result<()>> {
         self.inner.put_object(key, bytes)
+    }
+    fn copy_object(&self, source: String, target: String) -> BoxFuture<'_, Result<()>> {
+        self.inner.copy_object(source, target)
+    }
+    fn move_object(&self, source: String, target: String) -> BoxFuture<'_, Result<()>> {
+        self.inner.move_object(source, target)
+    }
+    fn delete_temp(&self, key: String) -> BoxFuture<'_, Result<()>> {
+        self.inner.delete_temp(key)
     }
 }
 
@@ -1401,10 +1419,9 @@ mod tests {
     #[tokio::test]
     async fn generation_aware_quarantine_unquarantine_and_restore_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let gens =
-            crate::blob_generations::Generations::open(dir.path().join("gen.sqlite"))
-                .await
-                .unwrap();
+        let gens = crate::blob_generations::Generations::open(dir.path().join("gen.sqlite"))
+            .await
+            .unwrap();
         let inner = Arc::new(MemoryBlobStore::default());
         let did = "did:example:alice";
         let store = GenerationAware {
@@ -1454,7 +1471,9 @@ mod tests {
             Some(&q_dir),
         );
         let qcid = sha256_to_cid(Sha256::digest(b"preserve").to_vec());
-        disk.put_permanent(qcid, b"preserve".to_vec()).await.unwrap();
+        disk.put_permanent(qcid, b"preserve".to_vec())
+            .await
+            .unwrap();
         disk.quarantine(qcid).await.unwrap();
         disk.delete_all().unwrap().await.unwrap();
         assert!(disk.has_quarantined(qcid).await.unwrap());

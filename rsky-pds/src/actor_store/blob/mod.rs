@@ -1,4 +1,4 @@
-use crate::actor_store::blobstore::{BlobStore, ObjectKind};
+use crate::actor_store::blobstore::BlobStore;
 use crate::actor_store::db::{ActorDb, Blob as BlobRow};
 use crate::actor_store::repo::sql_repo::placeholders;
 use crate::image;
@@ -657,11 +657,7 @@ impl BlobReader {
         if named || coexistence {
             return Ok(());
         }
-        let object = self.blobstore.object_key(ObjectKind::Temp, temp_key, 0);
-        self.blobstore
-            .delete_object(object)
-            .await
-            .map_err(anyhow::Error::new)
+        self.blobstore.delete_temp(temp_key.to_owned()).await
     }
 
     /// The temporary key the blob is registered under, if it is still
