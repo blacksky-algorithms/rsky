@@ -39,6 +39,10 @@ pub trait SpaceStore: Send + Sync {
         new_head: &RepoHead,
     ) -> Result<(), DaemonError>;
     async fn remove_repo(&self, repo: &Did, space_rev: Option<&Tid>) -> Result<(), DaemonError>;
+    /// The writer has emptied its repo.
+    async fn empty_repo(&self, repo: &Did) -> Result<(), DaemonError> {
+        self.remove_repo(repo, None).await
+    }
     async fn set_writer_status(&self, repo: &Did, status: WriterStatus) -> Result<(), DaemonError>;
     async fn list_repos(&self) -> Result<Vec<Did>, DaemonError>;
     async fn purge_space(&self) -> Result<(), DaemonError>;
@@ -129,6 +133,12 @@ impl<S: SpaceStore> SpaceStore for NotifyingStore<S> {
         Ok(())
     }
 
+    async fn empty_repo(&self, repo: &Did) -> Result<(), DaemonError> {
+        self.inner.empty_repo(repo).await?;
+        self.notify.notify_waiters();
+        Ok(())
+    }
+
     async fn set_writer_status(&self, repo: &Did, status: WriterStatus) -> Result<(), DaemonError> {
         self.inner.set_writer_status(repo, status).await?;
         self.notify.notify_waiters();
@@ -188,6 +198,7 @@ mod tests {
             data: lt.hash(),
             lthash_state: lt.state_bytes(),
             status: WriterStatus::Active,
+            host: None,
         };
         let delta = VerifiedRepoDelta {
             ops: vec![RecordOp::Create(rec.clone())],
@@ -217,6 +228,12 @@ mod tests {
             store.repo_head(&repo).await.unwrap().unwrap().status,
             WriterStatus::Takendown
         );
+
+        let woke = notify.notified();
+        store.empty_repo(&repo).await.unwrap();
+        woke.await;
+        assert!(store.repo_head(&repo).await.unwrap().is_none());
+        store.commit_repo_delta(&repo, &delta, &head).await.unwrap();
 
         let sr = Tid::parse("3jzfcijpj2z2c").unwrap();
         store.remove_repo(&repo, Some(&sr)).await.unwrap();

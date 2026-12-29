@@ -2,6 +2,16 @@ use crate::error::ErrorDisposition;
 use crate::host::outbox::Projector;
 use crate::metrics::SyncMetrics;
 use prometheus::{Encoder, IntCounter, IntCounterVec, IntGaugeVec, Opts, Registry, TextEncoder};
+use url::Url;
+
+/// The label value for a relay in metrics.
+fn name_of(relay: &Url) -> String {
+    format!(
+        "{}{}",
+        relay.authority(),
+        relay.path().trim_end_matches('/')
+    )
+}
 
 /// Counts without a label for each space, of which there may be many.
 pub struct HostMetrics {
@@ -16,6 +26,13 @@ pub struct HostMetrics {
     sent: IntCounterVec,
     pub(crate) spaces: IntGaugeVec,
     pub(crate) outbox: IntGaugeVec,
+    streamed: IntCounterVec,
+    pub(crate) stream: IntGaugeVec,
+    blobs: IntCounterVec,
+    relay_accounts: IntCounterVec,
+    relay_identities: IntCounterVec,
+    relay_gaps: IntCounterVec,
+    relay: IntGaugeVec,
 }
 
 impl Default for HostMetrics {
@@ -73,6 +90,33 @@ impl Default for HostMetrics {
                 "Records a destination is yet to be told of",
                 &["destination", "reason"],
             ),
+            streamed: counters(
+                "daemon_stream_messages_total",
+                "Messages sent to subscribers",
+                &[],
+            ),
+            stream: gauges("daemon_stream", "State of the stream", &["value"]),
+            blobs: counters("daemon_blobs_total", "Blobs asked for", &["result"]),
+            relay_accounts: counters(
+                "daemon_relay_account_events_total",
+                "Account events heard on the relay",
+                &["held"],
+            ),
+            relay_identities: counters(
+                "daemon_relay_identity_events_total",
+                "Identity events heard on the relay",
+                &[],
+            ),
+            relay_gaps: counters(
+                "daemon_relay_gaps_total",
+                "Times every account was to be asked about as the relay was not heard throughout",
+                &[],
+            ),
+            relay: gauges(
+                "daemon_relay",
+                "State of the connection to a relay",
+                &["relay", "value"],
+            ),
             registry,
         }
     }
@@ -101,6 +145,45 @@ impl HostMetrics {
         self.sent
             .with_label_values(&[projector.name(), result(succeeded)])
             .inc_by(ops as u64);
+    }
+
+    pub(crate) fn streamed(&self, messages: u64) {
+        self.streamed.with_label_values(&[]).inc_by(messages);
+    }
+
+    pub(crate) fn relay_account(&self, relay: &Url, is_held: bool, seq: i64) {
+        let held = if is_held { "yes" } else { "no" };
+        self.relay_accounts.with_label_values(&[held]).inc();
+        self.relay_seq(relay, seq);
+    }
+
+    pub(crate) fn relay_seq(&self, relay: &Url, seq: i64) {
+        let relay = name_of(relay);
+        self.relay.with_label_values(&[&relay, "seq"]).set(seq);
+    }
+
+    pub(crate) fn relay_identity(&self) {
+        self.relay_identities.with_label_values(&[]).inc();
+    }
+
+    pub(crate) fn relay_gap(&self) {
+        self.relay_gaps.with_label_values(&[]).inc();
+    }
+
+    pub(crate) fn is_relay_connected(&self, relay: &Url) -> bool {
+        let relay = name_of(relay);
+        self.relay.with_label_values(&[&relay, "connected"]).get() == 1
+    }
+
+    pub(crate) fn relay_connected(&self, relay: &Url, is_connected: bool) {
+        let (relay, connected) = (name_of(relay), i64::from(is_connected));
+        self.relay
+            .with_label_values(&[&relay, "connected"])
+            .set(connected);
+    }
+
+    pub(crate) fn blob(&self, result: &str) {
+        self.blobs.with_label_values(&[result]).inc();
     }
 
     pub(crate) fn render(&self) -> String {

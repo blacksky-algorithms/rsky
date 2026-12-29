@@ -35,6 +35,7 @@ impl InMemoryStore {
                     space_rev: None,
                     last_synced_at: None,
                     authority_pds: None,
+                    listed_pds: None,
                 },
                 heads: BTreeMap::new(),
                 records: BTreeMap::new(),
@@ -188,6 +189,7 @@ impl SpaceStore for InMemoryStore {
                     data: rsky_space::LtHash::new().hash(),
                     lthash_state: rsky_space::LtHash::new().state_bytes(),
                     status,
+                    host: None,
                 },
             );
         }
@@ -254,6 +256,7 @@ mod tests {
             data: lt.hash(),
             lthash_state: lt.state_bytes(),
             status: WriterStatus::Active,
+            host: None,
         };
         let delta = VerifiedRepoDelta {
             ops: vec![

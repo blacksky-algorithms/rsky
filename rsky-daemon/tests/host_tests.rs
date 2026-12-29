@@ -18,6 +18,7 @@ use rsky_daemon::{NotifyToken, SpaceId, SystemClock};
 use rsky_lexicon::com::atproto::space::SpaceUpdateEvent;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -998,6 +999,44 @@ async fn only_the_refresher_has_the_spaces_listed_anew() {
 }
 
 #[tokio::test]
+async fn a_scraper_is_served_nothing_but_how_the_service_is() {
+    let world = World::new().await;
+    world.post(1, "a", "text");
+    let (host, _url) = world.reachable_host(&[]).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, host.metrics_router()).into_future());
+    let read = |path: &str| {
+        let url = format!("{url}{path}");
+        async move {
+            let response = reqwest::get(url).await.unwrap();
+            (response.status().as_u16(), response.text().await.unwrap())
+        }
+    };
+    assert_eq!(read("/_health").await, (503, "starting".to_string()));
+    host.discover().await.unwrap();
+    host.sync_due().await.unwrap();
+    assert_eq!(read("/_health").await, (200, "ok".to_string()));
+    let (status, metrics) = read("/metrics").await;
+    assert_eq!(status, 200);
+    assert!(metrics.contains("daemon_sweeps_total 1"), "{metrics}");
+    for path in [
+        "/.well-known/did.json",
+        "/internal/v1/blob?space=a&repo=b&cid=c",
+        "/_live",
+        "/_ready",
+    ] {
+        assert_eq!(read(path).await.0, 404, "{path}");
+    }
+    let refresh = reqwest::Client::new()
+        .post(format!("{url}/internal/v1/spaces/refresh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh.status(), 404);
+}
+
+#[tokio::test]
 async fn the_service_says_who_and_how_it_is() {
     let world = World::new().await;
     world.post(1, "a", "text");
@@ -1361,32 +1400,48 @@ async fn until(mut is_so: impl FnMut() -> bool) {
 
 #[tokio::test]
 async fn the_program_serves_until_it_is_told_to_stop() {
-    let port = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let mut program = std::process::Command::new(env!("CARGO_BIN_EXE_rsky-daemon"))
-        .env("DAEMON_SERVICE_IDENTITY", DAEMON)
-        .env("DAEMON_SERVICE_SIGNING_KEY_HEX", KEY)
-        .env("DAEMON_DB_PATH", dir.path().join("daemon.sqlite"))
-        .env("DAEMON_NOTIFY_BIND", format!("127.0.0.1:{port}"))
-        .env("DAEMON_SPACE_HOST_URL", "https://retired.test")
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let url = format!("http://127.0.0.1:{port}/_health");
-    let serving = async {
-        while !matches!(reqwest::get(&url).await, Ok(answer) if answer.status() == 200) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+    for serves_stream in [false, true] {
+        let [port, stream_port, metrics_port] = [(); 3].map(|()| {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut program = std::process::Command::new(env!("CARGO_BIN_EXE_rsky-daemon"));
+        program
+            .env("DAEMON_SERVICE_IDENTITY", DAEMON)
+            .env("DAEMON_SERVICE_SIGNING_KEY_HEX", KEY)
+            .env("DAEMON_DB_PATH", dir.path().join("daemon.sqlite"))
+            .env("DAEMON_NOTIFY_BIND", format!("127.0.0.1:{port}"))
+            .env("DAEMON_SPACE_HOST_URL", "https://retired.test")
+            .stdout(std::process::Stdio::null());
+        let mut urls = vec![(format!("http://127.0.0.1:{port}/_health"), 200)];
+        if serves_stream {
+            program
+                .env("DAEMON_METRICS_PORT", metrics_port.to_string())
+                .env("DAEMON_STREAM_BIND", format!("127.0.0.1:{stream_port}"))
+                .env("DAEMON_STREAM_SUBSCRIBER_DIDS", "did:web:indexer.test")
+                .env("DAEMON_RELAY_URLS", "http://127.0.0.1:1,http://127.0.0.1:2");
+            let status = "xrpc/network.bsky.jetstream.spaces.getStatus";
+            urls.push((format!("http://127.0.0.1:{stream_port}/{status}"), 401));
+            urls.push((format!("http://127.0.0.1:{metrics_port}/metrics"), 200));
+            urls.push((format!("http://127.0.0.1:{metrics_port}/_health"), 200));
+            urls.push((format!("http://127.0.0.1:{metrics_port}/_live"), 404));
         }
-    };
-    tokio::time::timeout(Duration::from_secs(20), serving)
-        .await
-        .unwrap();
-    let told = std::process::Command::new("kill")
-        .args(["-TERM", &program.id().to_string()])
-        .status();
-    assert!(told.unwrap().success());
-    assert!(program.wait().unwrap().success());
+        let mut program = program.spawn().unwrap();
+        let serving = async {
+            for (url, status) in urls {
+                while !matches!(reqwest::get(&url).await, Ok(answer) if answer.status() == status) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), serving)
+            .await
+            .unwrap();
+        let told = std::process::Command::new("kill")
+            .args(["-TERM", &program.id().to_string()])
+            .status();
+        assert!(told.unwrap().success());
+        assert!(program.wait().unwrap().success());
+    }
 }

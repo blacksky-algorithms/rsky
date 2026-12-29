@@ -9,8 +9,11 @@ use rsky_wintermute::reconcile::workflow::{ReconcileOptions, reconcile, verify_r
 #[derive(Debug, Parser)]
 #[command(name = "reindex_did")]
 struct Args {
+    #[arg(long, required_unless_present = "requested")]
+    did: Option<String>,
+    /// List the actors whose repository was found older than what is indexed.
     #[arg(long)]
-    did: String,
+    requested: bool,
     /// Run the fenced reconciliation.
     #[arg(long)]
     reconcile: bool,
@@ -53,8 +56,20 @@ async fn main() -> Result<()> {
         rsky_wintermute::config::pg_pool_config(8),
     )?;
 
+    if args.requested {
+        for (did, rollback) in rsky_wintermute::reconcile::requests(&pool.get().await?).await? {
+            println!(
+                "{did} exported at {}, indexed to {}",
+                rollback.export_rev, rollback.known_rev
+            );
+        }
+        return Ok(());
+    }
+    let did = args
+        .did
+        .ok_or_else(|| color_eyre::eyre::eyre!("--did is required"))?;
     if let Some(commit_cid) = &args.verify_recovery {
-        let verification = verify_recovery(&pool, &args.did, commit_cid).await?;
+        let verification = verify_recovery(&pool, &did, commit_cid).await?;
         println!("{}", serde_json::to_string_pretty(&verification)?);
         std::process::exit(if verification.acknowledged { 0 } else { 1 });
     }
@@ -80,7 +95,7 @@ async fn main() -> Result<()> {
         &pool,
         &pds,
         &ReconcileOptions {
-            did: args.did.clone(),
+            did,
             workflow_id,
             reset_to_repo: args.reset_to_repo,
             break_glass: args.break_glass,

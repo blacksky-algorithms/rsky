@@ -11,6 +11,7 @@ use crate::metrics::SyncMetrics;
 use crate::store::SpaceStore;
 use crate::types::{Did, NotifyConfig, SpaceCredential, SpaceSyncerConfig, Tid};
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use lexicon_cid::Cid;
 use rsky_identity::safe_fetch::SafeClient;
 use rsky_lexicon::com::atproto::space::{
@@ -77,6 +78,7 @@ pub struct SpaceSyncer<S: SpaceStore> {
     pub(crate) credential: Mutex<Option<SpaceCredential>>,
     auth_lock: Mutex<()>,
     registered: AtomicBool,
+    pub(crate) listed_all_at: Mutex<Option<DateTime<Utc>>>,
     deleted: CancellationToken,
 }
 
@@ -95,6 +97,7 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             credential: Mutex::new(None),
             auth_lock: Mutex::new(()),
             registered: AtomicBool::new(false),
+            listed_all_at: Mutex::new(None),
             deleted: CancellationToken::new(),
         }
     }
@@ -313,6 +316,17 @@ impl<S: SpaceStore> SpaceSyncer<S> {
 
     /// Fetch and CIDv1-raw-SHA256-verify a single blob from a writer's repo host.
     pub async fn fetch_blob(&self, repo: &Did, cid: &Cid) -> Result<Bytes, DaemonError> {
+        let id = self.resources.resolver.resolve(repo, false).await?;
+        self.fetch_blob_from(&id.pds_url, repo, cid).await
+    }
+
+    /// As [`Self::fetch_blob`], from a PDS the caller has already resolved.
+    pub async fn fetch_blob_from(
+        &self,
+        host: &Url,
+        repo: &Did,
+        cid: &Cid,
+    ) -> Result<Bytes, DaemonError> {
         let _permit = self
             .resources
             .blob_transfer_limiter
@@ -320,11 +334,10 @@ impl<S: SpaceStore> SpaceSyncer<S> {
             .await
             .map_err(|_| DaemonError::Store("blob limiter closed".into()))?;
         let cred = self.ensure_credential().await?;
-        let id = self.resources.resolver.resolve(repo, false).await?;
         let client = HttpRepoHost::new(&self.resources.safe_http);
         client
             .get_blob(
-                &id.pds_url,
+                host,
                 &self.config.space,
                 repo,
                 cid,

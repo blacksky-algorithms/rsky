@@ -1,0 +1,146 @@
+{
+  "lexicon": 1,
+  "id": "network.bsky.jetstream.spaces.getStatus",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Reports app-wide archive lifecycle and honest initial coverage, with current source failures. Private source status does not contain credentials, authorization proofs or record contents.",
+      "parameters": {
+        "type": "params",
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "default": 100
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "phase",
+            "knownSpaces",
+            "completedSpaces",
+            "sources",
+            "account"
+          ],
+          "properties": {
+            "archiveId": {
+              "type": "string",
+              "description": "Opaque identity of this archive, persisted before publication and stable across restarts. A replaced archive has a different identity."
+            },
+            "phase": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            },
+            "knownSpaces": {
+              "type": "integer",
+              "description": "Number of spaces in the app catalogue."
+            },
+            "completedSpaces": {
+              "type": "integer",
+              "description": "Number of catalogue spaces whose source is complete, as defined by #source complete."
+            },
+            "cursor": {
+              "type": "string"
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "#source"
+              }
+            },
+            "account": {
+              "type": "ref",
+              "ref": "#account"
+            }
+          }
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "required": [
+        "space",
+        "complete"
+      ],
+      "properties": {
+        "space": {
+          "type": "string",
+          "format": "space-ref"
+        },
+        "complete": {
+          "type": "boolean",
+          "description": "Past progress during this run, not current access. In the default mode, the current state of the space was backfilled (or the space was deleted). In relay-only mode, which runs no historical backfill, notification registration with the space authority succeeded (or the space was deleted); writers are archived from their first notified write onward."
+        },
+        "error": {
+          "type": "string"
+        },
+        "authorization": {
+          "type": "string",
+          "knownValues": [
+            "pending",
+            "authorized",
+            "renewing",
+            "idle",
+            "noEligibleGrant",
+            "insufficientScope",
+            "spaceNotManaged",
+            "providerInvalidResponse",
+            "providerUnavailable",
+            "userNotAuthorized",
+            "appNotAuthorized",
+            "notAuthorized",
+            "delegationInvalid",
+            "attestationInvalid",
+            "spaceNotFound",
+            "spaceDeleted",
+            "authorityUnavailable",
+            "authorityRefused",
+            "credentialInvalid",
+            "credentialRejected"
+          ]
+        },
+        "credentialExpiresAt": {
+          "type": "string",
+          "format": "datetime"
+        }
+      }
+    },
+    "account": {
+      "type": "object",
+      "required": [
+        "connected",
+        "receivedCursor",
+        "appliedCursor"
+      ],
+      "properties": {
+        "connected": {
+          "type": "boolean"
+        },
+        "receivedCursor": {
+          "type": "string"
+        },
+        "appliedCursor": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "replayGapAt": {
+          "type": "string",
+          "format": "datetime"
+        }
+      }
+    }
+  }
+}

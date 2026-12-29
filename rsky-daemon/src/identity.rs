@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rsky_identity::did::atproto_data::{get_did_key_from_multibase, VerificationMaterial};
 use rsky_identity::did::did_resolver::DidResolver;
 use rsky_identity::safe_fetch::NetworkPolicy;
-use rsky_identity::types::{DidDocument, DidResolverOpts, MemoryCache};
+use rsky_identity::types::{DidCache, DidDocument, DidResolverOpts, MemoryCache};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -38,6 +38,7 @@ pub trait IdentityResolver: Send + Sync {
 /// with a 1-hour stale-endpoint grace window across transient DNS/PLC outages.
 pub struct RskyIdentityResolver {
     inner: DidResolver,
+    documents: Arc<MemoryCache>,
     clock: Arc<dyn Clock>,
     last_good: RwLock<HashMap<String, (ResolvedIdentity, DateTime<Utc>)>>,
 }
@@ -54,15 +55,16 @@ impl RskyIdentityResolver {
         policy: NetworkPolicy,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        let cache = Arc::new(MemoryCache::new(None, None));
+        let documents = Arc::new(MemoryCache::new(None, None));
         let inner = DidResolver::new(DidResolverOpts {
             timeout: Some(Duration::from_secs(5)),
             plc_url,
-            did_cache: cache,
+            did_cache: documents.clone(),
         })
         .with_network(policy);
         Self {
             inner,
+            documents,
             clock,
             last_good: RwLock::new(HashMap::new()),
         }
@@ -78,22 +80,43 @@ impl RskyIdentityResolver {
             .ok_or_else(|| DaemonError::Identity(format!("{} has no #atproto key", did.as_str())))
     }
 
-    pub(crate) fn extract_identity(doc: &DidDocument) -> Result<ResolvedIdentity, DaemonError> {
+    /// The current PDS of `did`, resolved afresh; `None` if the directory lacks the DID or its document names no PDS.
+    pub async fn current_pds(&self, did: &Did) -> Result<Option<Url>, DaemonError> {
+        let found = self
+            .inner
+            .resolve(did.as_str().to_string(), Some(true))
+            .await
+            .map_err(|error| DaemonError::Identity(error.to_string()))?;
+        let Some(named) = found.as_ref().and_then(Self::named_pds) else {
+            return Ok(None);
+        };
+        Self::pds_url(&named).map(Some)
+    }
+
+    fn named_pds(doc: &DidDocument) -> Option<String> {
         let pds_full_id = format!("{}#atproto_pds", doc.id);
-        let pds_str = doc
-            .service
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .find(|s| s.id == "#atproto_pds" || s.id == pds_full_id)
-            .map(|s| s.service_endpoint.clone())
-            .ok_or_else(|| {
-                DaemonError::Identity(format!("DID document {} has no #atproto_pds", doc.id))
-            })?;
-        let pds_url = Url::parse(&pds_str)
-            .map_err(|e| DaemonError::Identity(format!("invalid #atproto_pds url: {e}")))?;
+        let services = doc.service.as_deref().unwrap_or(&[]).iter();
+        let mut named = services.filter(|s| s.id == "#atproto_pds" || s.id == pds_full_id);
+        named.next().map(|s| s.service_endpoint.clone())
+    }
+
+    fn pds_url(named: &str) -> Result<Url, DaemonError> {
+        Url::parse(named)
+            .map_err(|e| DaemonError::Identity(format!("invalid #atproto_pds url: {e}")))
+    }
+
+    /// Drop the cached DID document of `did`, so the next lookup resolves it again.
+    pub async fn forget(&self, did: &str) -> Result<(), DaemonError> {
+        let cleared = self.documents.clear_entry(did.to_string()).await;
+        cleared.map_err(|error| DaemonError::Identity(error.to_string()))
+    }
+
+    pub(crate) fn extract_identity(doc: &DidDocument) -> Result<ResolvedIdentity, DaemonError> {
+        let named = Self::named_pds(doc).ok_or_else(|| {
+            DaemonError::Identity(format!("DID document {} has no #atproto_pds", doc.id))
+        })?;
         Ok(ResolvedIdentity {
-            pds_url,
+            pds_url: Self::pds_url(&named)?,
             kem_key: Self::extract_key(doc, "#atproto_kem", true),
             signing_key: Self::extract_key(doc, "#atproto", false),
         })
