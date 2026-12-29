@@ -6,6 +6,7 @@ use crate::actor_store::blob::{BlobMismatch, BlobWorkKind, BlobWorkState};
 use crate::actor_store::blobstore::MemoryBlobStore;
 use crate::actor_store::space::{encode_record, DEFAULT_OPLOG_WINDOW};
 use rsky_lexicon::blob_refs::BlobRef;
+use rsky_lexicon::com::atproto::admin::StatusAttr;
 use rsky_repo::types::{BlobConstraint, PreparedBlobRef, PreparedDelete};
 use serde_json::{json, Value};
 
@@ -229,6 +230,44 @@ async fn a_public_photo_outlives_the_record_in_a_space_that_shared_it() {
     drop(alice);
     assert!(world.serves(&photo).await);
     assert_eq!(world.deletions().await, []);
+}
+
+/// A reversed takedown restores a photo a record in a space still names, and
+/// releases one whose record was deleted while it was taken down.
+#[tokio::test]
+async fn clearing_a_takedown_releases_a_photo_no_record_in_a_space_names() {
+    async fn take_down(world: &World, photo: &BlobRef, applied: bool) {
+        let alice = world.transact().await;
+        let status = StatusAttr {
+            applied,
+            r#ref: None,
+        };
+        let cid = photo.get_cid().unwrap();
+        alice
+            .with_blob_work(alice.blob.update_blob_takedown_status(cid, status))
+            .await
+            .unwrap();
+    }
+    let world = world(false).await;
+    let alice = world.transact().await;
+    let photo = upload(&alice, b"taken down in a space").await;
+    write_to_space(&alice, vec![create("a", &[&photo])]).await;
+    drop(alice);
+    take_down(&world, &photo, true).await;
+    assert!(!world.serves(&photo).await);
+    take_down(&world, &photo, false).await;
+    assert!(world.serves(&photo).await);
+    assert_eq!(world.deletions().await, []);
+
+    take_down(&world, &photo, true).await;
+    let alice = world.transact().await;
+    write_to_space(&alice, vec![delete("a")]).await;
+    drop(alice);
+    assert_eq!(world.deletions().await, []);
+    take_down(&world, &photo, false).await;
+    assert!(!world.serves(&photo).await);
+    assert_eq!(world.deletions().await, [BlobWorkState::Done]);
+    assert!(!world.is_stored(&photo).await);
 }
 
 /// Deleting a post and posting its photo again, to another audience say, uses

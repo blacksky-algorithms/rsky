@@ -375,6 +375,24 @@ pub(crate) fn release_blobs_in(
     Ok(released)
 }
 
+/// Releases a blob whose takedown was just cleared if no record names it
+/// any more: the takedown kept its registration when its last record was
+/// deleted. An upload still in temporary storage is left as it is.
+fn release_cleared_in(
+    conn: &rusqlite::Connection,
+    cid: &str,
+    coexistence: bool,
+    now: &str,
+) -> Result<()> {
+    let promoted = query_strings(
+        conn,
+        "SELECT cid FROM blob WHERE cid = ?1 AND \"tempKey\" IS NULL",
+        &[cid],
+    )?;
+    release_blobs_in(conn, &promoted, coexistence, now)?;
+    Ok(())
+}
+
 /// Records promotions: each temporary key is cleared, and under coexistence
 /// the temporary object, which was copied rather than moved, is left for
 /// the collector.
@@ -1163,7 +1181,8 @@ impl BlobReader {
     /// takedown is the flag alone, and a reversal clears the flag when the
     /// permanent object exists, or restores it by copy from a quarantine the
     /// reference implementation left and clears the flag once the copy is
-    /// confirmed (see `run_restore`).
+    /// confirmed (see `run_restore`). A reversal releases a blob no record
+    /// names any more, in the transaction that clears the flag.
     pub async fn update_blob_takedown_status(&self, blob: Cid, takedown: StatusAttr) -> Result<()> {
         let takedown_ref: Option<String> = match takedown.applied {
             true => match takedown.r#ref {
@@ -1189,6 +1208,9 @@ impl BlobReader {
                         "UPDATE blob SET \"takedownRef\" = ?1 WHERE cid = ?2",
                         rusqlite::params![takedown_ref, cid],
                     )?;
+                    if takedown_ref.is_none() {
+                        release_cleared_in(tx, &cid, coexistence, &stamp)?;
+                    }
                 } else {
                     insert_blob_work_in(
                         tx,
@@ -1341,6 +1363,7 @@ impl BlobReader {
         let id = work.id;
         let key = work.key.clone();
         let stamp = now();
+        let coexistence = self.coexistence;
         self.db
             .tx(move |tx| {
                 let state = match clear_takedown_at_version_in(tx, &key, version)? {
@@ -1358,6 +1381,7 @@ impl BlobReader {
                         None,
                         &stamp,
                     )?;
+                    release_cleared_in(tx, &key, coexistence, &stamp)?;
                 }
                 Ok(())
             })
@@ -1634,10 +1658,11 @@ mod tests {
         let t = test_reader().await;
         let blob = upload(&t, b"takedown me").await;
         let cid = blob.get_cid().unwrap();
-        t.reader
-            .verify_blob_and_make_permanent(prepared_ref(&blob))
-            .await
-            .unwrap();
+        t.write(vec![post_with(
+            "at://did:plc:a/app.bsky.feed.post/1",
+            &blob,
+        )])
+        .await;
 
         let status = t
             .reader
@@ -1965,6 +1990,11 @@ mod tests {
         t.store
             .put_quarantined(cid, b"quarantined by the reference".to_vec());
         assert!(!t.store.has_stored(cid).await.unwrap());
+        let uri = "at://did:plc:a/app.bsky.feed.post/1".to_owned();
+        t.reader
+            .associate_blob(prepared_ref(&blob), uri)
+            .await
+            .unwrap();
 
         t.reader
             .update_blob_takedown_status(cid, takedown(false))
@@ -2003,7 +2033,8 @@ mod tests {
         assert_eq!(t.store.destructive_calls(), 0);
 
         // a reversal with neither object present clears the flag, as the
-        // reference does when there is nothing to move back
+        // reference does when there is nothing to move back, and releases
+        // the blob, which no record names
         let ghost = sha256_to_cid(Sha256::digest(b"ghost").to_vec());
         t.reader
             .db
@@ -2026,8 +2057,51 @@ mod tests {
             .get_blob_takedown_status(ghost)
             .await
             .unwrap()
-            .map(|status| !status.applied)
-            .unwrap_or(false));
+            .is_none());
+        let work = t.reader.blob_work().await.unwrap();
+        assert_eq!(work[2].key, ghost.to_string());
+        assert_eq!(work[2].state, BlobWorkState::GcDeferred);
+        assert_eq!(t.store.destructive_calls(), 0);
+    }
+
+    /// A blob restored from quarantine after its record was deleted is
+    /// released in the transaction that clears its takedown.
+    #[tokio::test]
+    async fn a_restoration_releases_a_blob_no_record_names() {
+        let mut t = test_reader().await;
+        t.reader.coexistence = true;
+        let blob = upload(&t, b"record deleted since").await;
+        let cid = blob.get_cid().unwrap();
+        t.reader
+            .db
+            .run(move |conn| {
+                conn.execute(
+                    "UPDATE blob SET \"takedownRef\" = 'ts-ref', \"tempKey\" = NULL WHERE cid = ?1",
+                    [cid.to_string()],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        t.store
+            .put_quarantined(cid, b"record deleted since".to_vec());
+
+        t.reader
+            .update_blob_takedown_status(cid, takedown(false))
+            .await
+            .unwrap();
+        assert!(row(&t, cid).await.unwrap().takedown_ref.is_some());
+        t.run_pending().await;
+        assert!(row(&t, cid).await.is_none());
+        assert!(t.reader.get_blob_metadata(cid).await.is_err());
+        let work = t.reader.blob_work().await.unwrap();
+        assert_eq!(work[0].state, BlobWorkState::Done);
+        assert_eq!(work[1].kind, BlobWorkKind::Quarantine);
+        assert_eq!(work[2].kind, BlobWorkKind::Permanent);
+        assert_eq!(work[2].state, BlobWorkState::GcDeferred);
+        assert_eq!(t.reader.nonterminal_blob_work().await.unwrap(), 0);
+        assert!(t.store.has_quarantined(&cid));
+        assert_eq!(t.store.destructive_calls(), 0);
     }
 
     /// Takedown, restoration copies then crashes, restriction cleared,
@@ -2316,15 +2390,95 @@ mod tests {
         assert!(!t.store.has_quarantined(&cid));
     }
 
+    /// A takedown keeps a blob's registration when its record is deleted;
+    /// clearing the takedown then releases the blob instead of serving
+    /// content its owner deleted. The scan-quarantine copy is kept.
+    #[tokio::test]
+    async fn clearing_a_takedown_releases_a_blob_whose_record_was_deleted() {
+        let t = test_reader().await;
+        let uri = "at://did:plc:a/app.bsky.feed.post/1";
+        let taken_down = upload(&t, b"taken down by a moderator").await;
+        let rejected = upload(&t, b"rejected by a scan").await;
+        let (taken_down_cid, rejected_cid) =
+            (taken_down.get_cid().unwrap(), rejected.get_cid().unwrap());
+        t.write(vec![post_with(uri, &taken_down)]).await;
+        t.write(vec![post_with(
+            "at://did:plc:a/app.bsky.feed.post/2",
+            &rejected,
+        )])
+        .await;
+        t.reader
+            .update_blob_takedown_status(taken_down_cid, takedown(true))
+            .await
+            .unwrap();
+        assert_eq!(reject(&t, rejected_cid, 0).await, ScanRejection::Applied);
+
+        // with the record still there, a reversal restores the blob
+        t.reader
+            .update_blob_takedown_status(taken_down_cid, takedown(false))
+            .await
+            .unwrap();
+        assert!(t.reader.get_blob(taken_down_cid).await.is_ok());
+        assert!(t.reader.blob_work().await.unwrap().is_empty());
+        t.reader
+            .update_blob_takedown_status(taken_down_cid, takedown(true))
+            .await
+            .unwrap();
+
+        let released = t
+            .write(vec![
+                deletion_of(uri),
+                deletion_of("at://did:plc:a/app.bsky.feed.post/2"),
+            ])
+            .await;
+        assert!(released.is_empty());
+        for cid in [taken_down_cid, rejected_cid] {
+            t.reader
+                .update_blob_takedown_status(cid, takedown(false))
+                .await
+                .unwrap();
+            assert!(row(&t, cid).await.is_none());
+            let unserved = t.reader.get_blob_metadata(cid).await.map(drop).unwrap_err();
+            assert_eq!(unserved.to_string(), "Blob not found");
+            assert!(BlobStore::has_stored(t.store.as_ref(), cid).await.unwrap());
+        }
+        assert!(!t.store.has_quarantined(&taken_down_cid));
+        let work = t.reader.blob_work().await.unwrap();
+        assert_eq!(work.len(), 2);
+        assert!(work.iter().all(|work| work.kind == BlobWorkKind::Permanent
+            && work.state == BlobWorkState::DeletePending));
+
+        t.run_pending().await;
+        for cid in [taken_down_cid, rejected_cid] {
+            assert!(!BlobStore::has_stored(t.store.as_ref(), cid).await.unwrap());
+        }
+        assert!(t.store.has_preserved(rejected_cid).await.unwrap());
+        assert_eq!(t.reader.nonterminal_blob_work().await.unwrap(), 0);
+
+        // an upload still in temporary storage stays an upload
+        let pending = upload(&t, b"never posted").await;
+        let pending_cid = pending.get_cid().unwrap();
+        for applied in [true, false] {
+            t.reader
+                .update_blob_takedown_status(pending_cid, takedown(applied))
+                .await
+                .unwrap();
+        }
+        let kept = row(&t, pending_cid).await.unwrap();
+        assert!(kept.takedown_ref.is_none() && kept.temp_key.is_some());
+        assert_eq!(t.reader.blob_work().await.unwrap().len(), 2);
+    }
+
     #[tokio::test]
     async fn takedown_moves_objects_when_not_coexisting() {
         let t = test_reader().await;
         let blob = upload(&t, b"owned object").await;
         let cid = blob.get_cid().unwrap();
-        t.reader
-            .verify_blob_and_make_permanent(prepared_ref(&blob))
-            .await
-            .unwrap();
+        t.write(vec![post_with(
+            "at://did:plc:a/app.bsky.feed.post/1",
+            &blob,
+        )])
+        .await;
         t.reader
             .update_blob_takedown_status(cid, takedown(true))
             .await
