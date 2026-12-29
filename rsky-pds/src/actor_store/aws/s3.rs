@@ -343,9 +343,11 @@ impl S3BlobStore {
         }
     }
 
-    /// Whether the object exists. Only the store saying it does not is an
-    /// absence; a request that failed any other way is an error, so that an
-    /// unreachable store is never mistaken for a missing object.
+    /// Whether the object exists. The store answering not-found or forbidden
+    /// is an absence: a store answers forbidden for a missing key when the
+    /// credentials may not list the bucket. A request that failed any other
+    /// way is an error, so that an unreachable store is never mistaken for a
+    /// missing object.
     async fn has_key(&self, key: String) -> Result<bool> {
         let res = self
             .client
@@ -357,7 +359,8 @@ impl S3BlobStore {
         match res {
             Ok(_) => Ok(true),
             Err(SdkError::ServiceError(refused))
-                if refused.err().is_not_found() || refused.raw().status().as_u16() == 404 =>
+                if refused.err().is_not_found()
+                    || matches!(refused.raw().status().as_u16(), 403 | 404) =>
             {
                 Ok(false)
             }
@@ -803,7 +806,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn has_key_and_get_object_distinguish_404_from_errors() {
+    async fn has_key_and_get_object_distinguish_absent_from_errors() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -834,6 +837,11 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("HEAD"))
+            .and(path("/bucket/forbidden"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
             .and(path("/bucket/broken"))
             .respond_with(ResponseTemplate::new(500))
             .mount(&server)
@@ -855,6 +863,7 @@ mod tests {
 
         assert!(store.object_exists("present".to_owned()).await.unwrap());
         assert!(!store.object_exists("missing".to_owned()).await.unwrap());
+        assert!(!store.object_exists("forbidden".to_owned()).await.unwrap());
         assert!(store.object_exists("broken".to_owned()).await.is_err());
 
         Mock::given(method("HEAD"))
