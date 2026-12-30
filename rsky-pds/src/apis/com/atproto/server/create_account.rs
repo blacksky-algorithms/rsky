@@ -346,9 +346,6 @@ pub async fn validate_inputs_for_local_pds(
         id_resolver,
     };
     let handle = normalize_and_validate_handle(opts, validation_ctx).await?;
-    if !super::validate_handle(&handle, &cfg.identity.service_handle_domains) {
-        return Err(ApiError::InvalidHandle);
-    };
 
     // Check Handle and Email are still available
     let handle_accnt = account_manager.get_account(&handle, None).await?;
@@ -460,7 +457,241 @@ fn resolve_invite_code(required: bool, provided: Option<&str>) -> Result<Option<
 #[cfg(test)]
 mod tests {
     use super::resolve_invite_code;
+    use super::validate_inputs_for_local_pds;
+    use crate::account_manager::tests::{init_env, test_manager};
     use crate::apis::ApiError;
+    use crate::config::{
+        ActorStoreConfig, BlobstoreConfig, CoreConfig, IdentityConfig, InvitesConfig, ServerConfig,
+        ServiceDbConfig, SubscriptionConfig,
+    };
+    use crate::spaces_migration::{MigrationConfig, MigrationState};
+    use crate::SharedIdResolver;
+    use rsky_identity::safe_fetch::NetworkPolicy;
+    use rsky_identity::types::IdentityResolverOpts;
+    use rsky_identity::IdResolver;
+    use rsky_lexicon::com::atproto::server::CreateAccountInput;
+    use rocket::State;
+    use std::net::UdpSocket;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn build_dns_txt_response(query: &[u8], did: &str) -> Option<Vec<u8>> {
+        if query.len() < 12 {
+            return None;
+        }
+        let mut i = 12;
+        while i < query.len() {
+            let label_len = query[i] as usize;
+            if label_len == 0 {
+                i += 1;
+                break;
+            }
+            i += 1 + label_len;
+        }
+        if i + 4 > query.len() {
+            return None;
+        }
+        let question = &query[12..i + 4];
+        let txt = format!("did={did}");
+        let txt_rdata = {
+            let bytes = txt.as_bytes();
+            let mut out = vec![bytes.len() as u8];
+            out.extend_from_slice(bytes);
+            out
+        };
+        let rdlength = (txt_rdata.len() as u16).to_be_bytes();
+        let mut response = Vec::new();
+        response.extend_from_slice(&query[0..2]);
+        response.extend_from_slice(&[0x81, 0x80]);
+        response.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+        response.extend_from_slice(question);
+        response.extend_from_slice(&[0xc0, 0x0c]);
+        response.extend_from_slice(&[0x00, 0x10, 0x00, 0x01]);
+        response.extend_from_slice(&[0x00, 0x00, 0x0e, 0x10]);
+        response.extend_from_slice(&rdlength);
+        response.extend_from_slice(&txt_rdata);
+        Some(response)
+    }
+
+  /// Backup handle resolution uses nameserver port 8080; keep this test alone on that port.
+    fn spawn_backup_dns_server(did: &str) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let did = did.to_string();
+        std::thread::spawn(move || {
+            let socket = UdpSocket::bind("127.0.0.1:8080").expect("bind backup DNS server");
+            socket
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .ok();
+            while !stop_flag.load(Ordering::Relaxed) {
+                let mut buf = [0u8; 512];
+                let Ok((len, addr)) = socket.recv_from(&mut buf) else {
+                    continue;
+                };
+                if let Some(resp) = build_dns_txt_response(&buf[..len], &did) {
+                    let _ = socket.send_to(&resp, addr);
+                }
+            }
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        stop
+    }
+
+    fn test_server_config(service_handle_domains: Vec<String>) -> ServerConfig {
+        ServerConfig {
+            service: CoreConfig {
+                port: 2583,
+                hostname: "pds.example.com".to_string(),
+                public_url: "https://pds.example.com".to_string(),
+                did: "did:web:pds.example.com".to_string(),
+                version: None,
+                privacy_policy_url: None,
+                terms_of_service_url: None,
+                accepting_imports: true,
+                blob_upload_limit: 5 * 1024 * 1024,
+                contact_email_address: None,
+                dev_mode: false,
+                coexistence: false,
+                write_allowlist_file: None,
+                read_only: false,
+                shutdown_grace_secs: 100,
+                upload_spool_dir: std::env::temp_dir()
+                    .join("rsky-pds-test-spool")
+                    .to_string_lossy()
+                    .to_string(),
+                account_ui_sessions_since: None,
+                account_ui_enabled: true,
+            },
+            mod_service: None,
+            report_service: None,
+            bsky_app_view: None,
+            subscription: SubscriptionConfig {
+                max_buffer: 1,
+                repo_backfill_limit_ms: 1,
+            },
+            invites: InvitesConfig {
+                required: false,
+                interval: None,
+                epoch: None,
+            },
+            identity: IdentityConfig {
+                plc_url: "http://127.0.0.1:1".to_string(),
+                resolver_timeout: 5_000,
+                cache_state_ttl: 0,
+                cache_max_ttl: 0,
+                recovery_did_key: None,
+                service_handle_domains,
+                extra_handle_domains: vec![],
+                handle_backup_name_servers: Some(vec!["127.0.0.1".to_string()]),
+                enable_did_doc_with_session: false,
+            },
+            crawlers: vec![],
+            actor_store: ActorStoreConfig {
+                directory: "/tmp/rsky-test-actors".to_string(),
+                cache_size: 10,
+            },
+            service_db: ServiceDbConfig {
+                account_db_location: "/tmp/rsky-test-account.sqlite".to_string(),
+                sequencer_db_location: "/tmp/rsky-test-sequencer.sqlite".to_string(),
+                did_cache_db_location: "/tmp/rsky-test-did-cache.sqlite".to_string(),
+                lifecycle_db_location: "/tmp/rsky-test-lifecycle.sqlite".to_string(),
+                lock_dir: "/tmp/rsky-test-locks".to_string(),
+                blob_attempts_db_location: "/tmp/rsky-test-blob-attempts.sqlite".to_string(),
+                blob_generations_db_location: "/tmp/rsky-test-blob-generations.sqlite".to_string(),
+                repair_db_location: "/tmp/rsky-test-repair.sqlite".to_string(),
+            },
+            blobstore: BlobstoreConfig::Disk {
+                location: "/tmp/rsky-test-blobs".to_string(),
+                tmp_location: None,
+            },
+            spaces_migration: MigrationConfig {
+                state: MigrationState::Disabled,
+                publish_interval: Duration::from_secs(60),
+            },
+        }
+    }
+
+    fn test_id_resolver() -> SharedIdResolver {
+        SharedIdResolver {
+            id_resolver: tokio::sync::RwLock::new(
+                IdResolver::new(IdentityResolverOpts {
+                    timeout: Some(Duration::from_secs(5)),
+                    plc_url: Some("http://127.0.0.1:1".to_string()),
+                    did_cache: None,
+                    backup_nameservers: Some(vec!["127.0.0.1".to_string()]),
+                })
+                .with_network(NetworkPolicy::PERMISSIVE),
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn migrated_external_custom_domain_handle_is_accepted() {
+        init_env();
+        let did = "did:plc:kxwuqjh2b7atpid3eoxu5h24";
+        let _dns = spawn_backup_dns_server(did);
+        let (_dir, account_manager) = test_manager().await;
+        let cfg = test_server_config(vec![".pds.example.com".to_string()]);
+        let cfg = State::from(&cfg);
+        let id_resolver = test_id_resolver();
+        let id_resolver = State::from(&id_resolver);
+        let input = CreateAccountInput {
+            email: Some("user@example.com".to_string()),
+            handle: "migrate.test".to_string(),
+            did: Some(did.to_string()),
+            invite_code: None,
+            verification_code: None,
+            verification_phone: None,
+            password: Some("password123".to_string()),
+            recovery_key: None,
+            plc_op: None,
+        };
+        let result = validate_inputs_for_local_pds(
+            &cfg,
+            &id_resolver,
+            input,
+            Some(did.to_string()),
+            true,
+            &account_manager,
+        )
+        .await;
+        assert!(result.is_ok(), "expected Ok, got {:?}", result.err());
+        let transformed = result.unwrap();
+        assert_eq!(transformed.handle, "migrate.test");
+        assert_eq!(transformed.did, did);
+    }
+
+    #[tokio::test]
+    async fn external_custom_domain_handle_without_did_is_unsupported() {
+        init_env();
+        let (_dir, account_manager) = test_manager().await;
+        let cfg = test_server_config(vec![".pds.example.com".to_string()]);
+        let cfg = State::from(&cfg);
+        let id_resolver = test_id_resolver();
+        let id_resolver = State::from(&id_resolver);
+        let input = CreateAccountInput {
+            email: Some("user@example.com".to_string()),
+            handle: "migrate.test".to_string(),
+            did: None,
+            invite_code: None,
+            verification_code: None,
+            verification_phone: None,
+            password: Some("password123".to_string()),
+            recovery_key: None,
+            plc_op: None,
+        };
+        let result = validate_inputs_for_local_pds(
+            &cfg,
+            &id_resolver,
+            input,
+            None,
+            false,
+            &account_manager,
+        )
+        .await;
+        assert!(matches!(result, Err(ApiError::UnsupportedDomain)));
+    }
 
     #[test]
     fn unrequired_invite_codes_are_dropped() {
