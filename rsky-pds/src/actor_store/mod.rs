@@ -353,6 +353,8 @@ pub struct ActorStore {
     account_manager: Option<AccountManager>,
     /// Actors whose queued blob work has not started yet.
     queued_blob_work: Arc<Mutex<HashSet<String>>>,
+    /// Blobs still queued here for a scan are not deleted.
+    blob_scans: Option<crate::blob_scan::queue::ScanQueue>,
 }
 
 /// What every write to an actor's store holds: its turn among this process's
@@ -460,7 +462,12 @@ impl ActorStore {
             inflight: Arc::new(Mutex::new(HashMap::new())),
             account_manager: None,
             queued_blob_work: Arc::default(),
+            blob_scans: None,
         }
+    }
+    pub fn with_blob_scans(mut self, queue: Option<crate::blob_scan::queue::ScanQueue>) -> Self {
+        self.blob_scans = queue;
+        self
     }
     pub fn with_account_manager(mut self, account_manager: AccountManager) -> Self {
         self.account_manager = Some(account_manager);
@@ -767,8 +774,18 @@ impl ActorStore {
             return Ok(None);
         }
         let db = self.open_db(did, OpenMode::Write).await?;
-        let blob = BlobReader::new(blobstore.clone(), db, self.coexistence);
-        Ok(Some((blob, locks)))
+        Ok(Some((self.blob_reader(blobstore.clone(), db, did), locks)))
+    }
+
+    pub(crate) fn blob_reader(
+        &self,
+        blobstore: Arc<dyn BlobStore>,
+        db: ActorDb,
+        did: &str,
+    ) -> BlobReader {
+        let mut blob = BlobReader::new(blobstore, db, self.coexistence);
+        blob.scan_hold = self.blob_scans.clone().map(|queue| (queue, did.to_owned()));
+        blob
     }
 
     async fn open_db(&self, did: &str, mode: OpenMode) -> Result<ActorDb> {
@@ -848,6 +865,17 @@ impl ActorStore {
             admission.admit_mutation(did)
         })
         .await
+    }
+
+    /// A write by this process's own background work, admitted in every
+    /// state a worker is.
+    pub async fn transact_worker(
+        &self,
+        did: String,
+        blobstore: Arc<dyn BlobStore>,
+    ) -> Result<ActorStoreTransactor> {
+        self.transact_admitted(did, blobstore, |admission, did| admission.admit_worker(did))
+            .await
     }
 
     /// A write by the maintenance workflow the actor's allowlist entry
@@ -990,13 +1018,34 @@ impl ActorStore {
     /// because the store is going away regardless.
     pub async fn delete_blobs(&self, did: &str, blobstore: Arc<dyn BlobStore>) -> Result<()> {
         self.admission.admit_worker(did)?;
-        if let Some(delete_all) = blobstore.delete_all() {
-            if let Err(err) = delete_all.await {
-                tracing::error!(?err, did, "failed to delete blobs from blobstore");
+        let has_pending_scans = match &self.blob_scans {
+            Some(scans) => scans.has_pending_for_did(did).await.unwrap_or(true),
+            None => false,
+        };
+        if !has_pending_scans {
+            if let Some(delete_all) = blobstore.delete_all() {
+                if let Err(err) = delete_all.await {
+                    tracing::error!(?err, did, "failed to delete blobs from blobstore");
+                }
+                return Ok(());
             }
-        } else if self.exists(did).await? {
+        }
+        if self.exists(did).await? {
             let reader = self.read(did.to_string(), blobstore.clone()).await?;
-            let blob_cids = reader.blob.get_blob_cids().await?;
+            let mut blob_cids = reader.blob.get_blob_cids().await?;
+            if let Some(scans) = &self.blob_scans {
+                let mut filtered = Vec::with_capacity(blob_cids.len());
+                for cid in blob_cids {
+                    if !scans
+                        .is_pending(did, &cid.to_string())
+                        .await
+                        .unwrap_or(true)
+                    {
+                        filtered.push(cid);
+                    }
+                }
+                blob_cids = filtered;
+            }
             for chunk in blob_cids.chunks(500) {
                 if let Err(err) = blobstore.delete_many(chunk.to_vec()).await {
                     tracing::error!(?err, did, "failed to delete blobs from blobstore");

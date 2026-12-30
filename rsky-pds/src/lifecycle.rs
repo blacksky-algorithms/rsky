@@ -1294,7 +1294,7 @@ mod tests {
                 vec![
                     format!("blocks/{DID}/"),
                     format!("tmp/{DID}/"),
-                    format!("quarantine/{DID}/")
+                    format!("quarantine/{DID}/"),
                 ]
             );
             assert_eq!(obligation.manifest, serde_json::json!({"blobs": []}));

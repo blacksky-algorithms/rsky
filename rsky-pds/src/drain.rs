@@ -2,7 +2,6 @@
 //! finishes it under an exclusive lock.
 
 use crate::account_manager::AccountManager;
-use crate::actor_store::blob::BlobReader;
 use crate::actor_store::blobstore::{unavailable, BlobStore};
 use crate::actor_store::{pending_intents_in, ActorStore};
 use crate::locks::LockDir;
@@ -118,7 +117,7 @@ pub async fn drain_did(
         publish_pending(actor_store, sequencer, account_manager, did, None).await?;
         if actor_store.exists(did).await? {
             let db = actor_store.write_db(did).await?;
-            let blob = BlobReader::new(blobstore, db.clone(), actor_store.coexistence);
+            let blob = actor_store.blob_reader(blobstore, db.clone(), did);
             for id in blob.pending_blob_work().await? {
                 blob.run_blob_work(id).await?;
             }

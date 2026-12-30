@@ -1,4 +1,5 @@
 use crate::account_manager::helpers::auth::ServiceJwtParams;
+use crate::blob_scan::{config_from as blob_scan_cfg_from, BlobScanConfig, BlobScanEnv};
 use crate::spaces_migration::MigrationConfig;
 use crate::xrpc_server::auth::create_service_auth_headers;
 use anyhow::{bail, Result};
@@ -20,6 +21,7 @@ pub struct ServerConfig {
     pub actor_store: ActorStoreConfig,
     pub service_db: ServiceDbConfig,
     pub blobstore: BlobstoreConfig,
+    pub blob_scan: Option<BlobScanConfig>,
     pub spaces_migration: MigrationConfig,
 }
 
@@ -90,6 +92,8 @@ pub struct ServiceDbConfig {
     pub blob_generations_db_location: String,
     /// The repair and quarantine journal.
     pub repair_db_location: String,
+    /// The queue of uploaded blobs waiting for a scan.
+    pub blob_scans_db_location: String,
 }
 
 /// Per-location overrides of the layout under the data directory.
@@ -105,6 +109,7 @@ pub struct StorageOverrides {
     pub blob_attempts_db_location: Option<String>,
     pub blob_generations_db_location: Option<String>,
     pub repair_db_location: Option<String>,
+    pub blob_scans_db_location: Option<String>,
 }
 
 pub fn storage_cfg_from(
@@ -144,6 +149,9 @@ pub fn storage_cfg_from(
         repair_db_location: overrides
             .repair_db_location
             .unwrap_or_else(|| db_loc("rsky/repair.sqlite")),
+        blob_scans_db_location: overrides
+            .blob_scans_db_location
+            .unwrap_or_else(|| db_loc("rsky/blob-scans.sqlite")),
     };
     (actor_store, service_db)
 }
@@ -366,6 +374,7 @@ pub fn env_to_cfg() -> ServerConfig {
             blob_attempts_db_location: env_str("PDS_BLOB_ATTEMPTS_DB"),
             blob_generations_db_location: env_str("PDS_BLOB_GENERATIONS_DB"),
             repair_db_location: env_str("PDS_REPAIR_DB"),
+            blob_scans_db_location: env_str("PDS_BLOB_SCAN_DB"),
         },
     );
     let blobstore_cfg = blobstore_cfg_from(BlobstoreEnv {
@@ -394,6 +403,8 @@ pub fn env_to_cfg() -> ServerConfig {
         actor_store: actor_store_cfg,
         service_db: service_db_cfg,
         blobstore: blobstore_cfg,
+        blob_scan: blob_scan_cfg_from(BlobScanEnv::from_env())
+            .expect("invalid blob scan configuration"),
         spaces_migration: MigrationConfig::from_env(),
     }
 }
@@ -702,6 +713,7 @@ mod tests {
             "rsky/blob-attempts.sqlite"
         );
         assert_eq!(service_db.repair_db_location, "rsky/repair.sqlite");
+        assert_eq!(service_db.blob_scans_db_location, "rsky/blob-scans.sqlite");
     }
 
     #[test]
@@ -722,6 +734,10 @@ mod tests {
             "/data/rsky/blob-attempts.sqlite"
         );
         assert_eq!(service_db.repair_db_location, "/data/rsky/repair.sqlite");
+        assert_eq!(
+            service_db.blob_scans_db_location,
+            "/data/rsky/blob-scans.sqlite"
+        );
     }
 
     #[test]
@@ -739,6 +755,7 @@ mod tests {
                 blob_attempts_db_location: Some("/dbs/attempts.sqlite".to_owned()),
                 blob_generations_db_location: None,
                 repair_db_location: Some("/dbs/repair.sqlite".to_owned()),
+                blob_scans_db_location: Some("/dbs/blob-scans.sqlite".to_owned()),
             },
         );
         assert_eq!(actor_store.directory, "/elsewhere/actors");
@@ -750,5 +767,6 @@ mod tests {
         assert_eq!(service_db.lock_dir, "/dbs/locks");
         assert_eq!(service_db.blob_attempts_db_location, "/dbs/attempts.sqlite");
         assert_eq!(service_db.repair_db_location, "/dbs/repair.sqlite");
+        assert_eq!(service_db.blob_scans_db_location, "/dbs/blob-scans.sqlite");
     }
 }

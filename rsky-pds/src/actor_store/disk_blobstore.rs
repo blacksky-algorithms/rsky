@@ -3,6 +3,7 @@ use crate::actor_store::blobstore::{DeleteError, ObjectKind};
 use crate::actor_store::blobstore::{BlobNotFoundError, BlobStore};
 use anyhow::{bail, Result};
 use aws_sdk_s3::primitives::ByteStream;
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use lexicon_cid::Cid;
 use rand::RngCore;
@@ -17,6 +18,7 @@ pub struct DiskBlobStore {
     pub location: PathBuf,
     pub tmp_location: PathBuf,
     pub quarantine_location: PathBuf,
+    pub scan_quarantine_location: PathBuf,
 }
 
 impl DiskBlobStore {
@@ -26,15 +28,21 @@ impl DiskBlobStore {
         tmp_location: Option<&Path>,
         quarantine_location: Option<&Path>,
     ) -> Self {
+        let quarantine_location = quarantine_location
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| location.join("quarantine"));
+        let scan_quarantine_location = quarantine_location
+            .parent()
+            .unwrap_or(location)
+            .join("scan-quarantine");
         DiskBlobStore {
             did,
             location: location.to_path_buf(),
             tmp_location: tmp_location
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| location.join("tempt")),
-            quarantine_location: quarantine_location
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| location.join("quarantine")),
+            quarantine_location,
+            scan_quarantine_location,
         }
     }
 
@@ -54,6 +62,12 @@ impl DiskBlobStore {
 
     pub fn quarantine_path(&self, cid: Cid) -> PathBuf {
         self.quarantine_location
+            .join(&self.did)
+            .join(cid.to_string())
+    }
+
+    pub fn scan_quarantine_path(&self, cid: Cid) -> PathBuf {
+        self.scan_quarantine_location
             .join(&self.did)
             .join(cid.to_string())
     }
@@ -81,7 +95,20 @@ fn translate_err(err: std::io::Error) -> anyhow::Error {
 
 async fn copy_from_temp(tmp_path: &Path, stored_path: &Path) -> Result<()> {
     let data = tokio::fs::read(tmp_path).await.map_err(translate_err)?;
-    Ok(tokio::fs::write(stored_path, data).await?)
+    let staging = stored_path.with_file_name(format!(
+        ".{}.tmp-{}",
+        stored_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("blob"),
+        DiskBlobStore::gen_key()
+    ));
+    tokio::fs::write(&staging, data).await?;
+    if let Err(err) = tokio::fs::rename(&staging, stored_path).await {
+        let _ = remove_file_if_exists(&staging).await;
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 async fn remove_file_if_exists(path: &Path) -> Result<()> {
@@ -114,6 +141,7 @@ impl BlobStore for DiskBlobStore {
             ObjectKind::Permanent => &self.location,
             ObjectKind::Temp => &self.tmp_location,
             ObjectKind::Quarantine => &self.quarantine_location,
+            ObjectKind::ScanQuarantine => &self.scan_quarantine_location,
         };
         root.join(&self.did).join(name).display().to_string()
     }
@@ -143,6 +171,12 @@ impl BlobStore for DiskBlobStore {
     fn object_exists(&self, key: String) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async move { Ok(tokio::fs::try_exists(&key).await?) })
     }
+    fn object_modified(&self, key: String) -> BoxFuture<'_, Result<DateTime<Utc>>> {
+        Box::pin(async move {
+            let metadata = tokio::fs::metadata(&key).await.map_err(translate_err)?;
+            Ok(metadata.modified()?.into())
+        })
+    }
     fn get_object(&self, key: String) -> BoxFuture<'_, Result<Vec<u8>>> {
         Box::pin(async move { tokio::fs::read(&key).await.map_err(translate_err) })
     }
@@ -153,6 +187,14 @@ impl BlobStore for DiskBlobStore {
             }
             tokio::fs::write(&key, bytes).await?;
             Ok(())
+        })
+    }
+    fn copy_object(&self, source: String, target: String) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if let Some(parent) = Path::new(&target).parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            copy_from_temp(Path::new(&source), Path::new(&target)).await
         })
     }
     fn put_temp(&self, bytes: Vec<u8>) -> BoxFuture<'_, Result<String>> {
@@ -211,9 +253,13 @@ impl BlobStore for DiskBlobStore {
     fn unquarantine(&self, cid: Cid) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             self.ensure_dir().await?;
-            tokio::fs::rename(self.quarantine_path(cid), self.stored_path(cid))
-                .await
-                .map_err(translate_err)
+            if tokio::fs::try_exists(self.quarantine_path(cid)).await? {
+                tokio::fs::rename(self.quarantine_path(cid), self.stored_path(cid))
+                    .await
+                    .map_err(translate_err)
+            } else {
+                copy_from_temp(&self.scan_quarantine_path(cid), &self.stored_path(cid)).await
+            }
         })
     }
 
@@ -291,7 +337,12 @@ impl BlobStore for DiskBlobStore {
         Box::pin(async move {
             self.ensure_dir().await?;
             if !BlobStore::has_stored(self, cid).await? {
-                copy_from_temp(&self.quarantine_path(cid), &self.stored_path(cid)).await?;
+                let src = if tokio::fs::try_exists(self.quarantine_path(cid)).await? {
+                    self.quarantine_path(cid)
+                } else {
+                    self.scan_quarantine_path(cid)
+                };
+                copy_from_temp(&src, &self.stored_path(cid)).await?;
             }
             Ok(())
         })
@@ -530,6 +581,9 @@ mod tests {
             .object_key(ObjectKind::Quarantine, "q", 0)
             .starts_with(&prefixes[2]));
         assert!(store
+            .object_key(ObjectKind::ScanQuarantine, "sq", 0)
+            .contains("scan-quarantine/did:plc:disk/sq"));
+        assert!(store
             .list_objects(prefixes[0].clone())
             .await
             .unwrap()
@@ -589,24 +643,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_all_removes_every_per_did_dir() {
+    async fn delete_all_removes_stored_temp_and_quarantine_but_preserves_scan_quarantine() {
         let dir = tempfile::tempdir().unwrap();
         let store = test_store(dir.path());
         let stored = b"stored".to_vec();
         let quarantined = b"quarantined".to_vec();
-        let (stored_cid, quarantined_cid) = (cid_for(&stored), cid_for(&quarantined));
+        let preserved = b"preserved".to_vec();
+        let (stored_cid, quarantined_cid, preserved_cid) =
+            (cid_for(&stored), cid_for(&quarantined), cid_for(&preserved));
         store.put_permanent(stored_cid, stored).await.unwrap();
         store
             .put_permanent(quarantined_cid, quarantined)
             .await
             .unwrap();
         store.quarantine(quarantined_cid).await.unwrap();
+        store.put_permanent(preserved_cid, preserved).await.unwrap();
+        store.preserve(preserved_cid).await.unwrap();
         let temp_key = store.put_temp(b"temp".to_vec()).await.unwrap();
 
         store.delete_all().unwrap().await.unwrap();
         assert!(!store.has_stored(stored_cid).await.unwrap());
         assert!(!store.has_temp(temp_key).await.unwrap());
         assert!(!store.quarantine_path(quarantined_cid).exists());
+        assert!(store.scan_quarantine_path(preserved_cid).exists());
+        let preserved_key =
+            store.object_key(ObjectKind::ScanQuarantine, &preserved_cid.to_string(), 0);
+        let age = Utc::now() - store.object_modified(preserved_key).await.unwrap();
+        assert!(age.num_seconds().abs() < 60, "{age}");
+        let missing = store.object_key(ObjectKind::ScanQuarantine, "missing", 0);
+        let missing = store.object_modified(missing).await.unwrap_err();
+        assert!(missing.downcast_ref::<BlobNotFoundError>().is_some());
 
         // deleting again is a no-op
         store.delete_all().unwrap().await.unwrap();
@@ -622,6 +688,13 @@ mod tests {
             .await
             .unwrap();
         assert!(store.delete_all().unwrap().await.is_err());
+
+        // copy_from_temp cleans up its staging file if rename fails (target is a directory)
+        let src = dir.path().join("src.bin");
+        let dst_dir = dir.path().join("dst-dir");
+        tokio::fs::write(&src, b"payload").await.unwrap();
+        tokio::fs::create_dir_all(&dst_dir).await.unwrap();
+        assert!(copy_from_temp(&src, &dst_dir).await.is_err());
     }
 
     #[tokio::test]

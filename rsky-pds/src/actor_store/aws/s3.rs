@@ -1,7 +1,7 @@
 // based on https://github.com/bluesky-social/atproto/blob/main/packages/aws/src/s3.ts
-use crate::actor_store::blobstore::{BlobStore, DeleteError, ObjectKind};
+use crate::actor_store::blobstore::{BlobNotFoundError, BlobStore, DeleteError, ObjectKind};
 use crate::blob_attempts::{AttemptJournal, AttemptOutcome};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use aws_config::retry::RetryConfig;
 use aws_config::SdkConfig;
 use aws_sdk_s3 as s3;
@@ -9,6 +9,7 @@ use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::put_object::builders::PutObjectFluentBuilder;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use lexicon_cid::Cid;
 use rsky_common::get_random_str;
@@ -183,16 +184,23 @@ impl S3BlobStore {
     }
 
     pub async fn make_permanent(&self, key: String, cid: Cid) -> Result<()> {
-        let already_has = self.has_stored(cid).await?;
-        if !already_has {
-            self.move_object(MoveObject {
-                from: self.get_tmp_path(&key),
-                to: self.get_stored_path(cid),
+        let from = self.get_tmp_path(&key);
+        let to = self.get_stored_path(cid);
+        match self
+            .move_object(MoveObject {
+                from: from.clone(),
+                to,
             })
             .await
-        } else {
-            // already saved, so we no-op & just delete the temp
-            self.delete_key(self.get_tmp_path(&key)).await
+        {
+            Ok(()) => Ok(()),
+            Err(move_err) => {
+                if self.has_stored(cid).await.unwrap_or(false) {
+                    self.delete_key(from).await
+                } else {
+                    Err(move_err)
+                }
+            }
         }
     }
 
@@ -217,11 +225,26 @@ impl S3BlobStore {
     }
 
     pub async fn unquarantine(&self, cid: Cid) -> Result<()> {
-        self.move_object(MoveObject {
-            from: self.get_quarantined_path(cid),
-            to: self.get_stored_path(cid),
-        })
-        .await
+        match self
+            .move_object(MoveObject {
+                from: self.get_quarantined_path(cid),
+                to: self.get_stored_path(cid),
+            })
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if self.has_preserved(cid).await.unwrap_or(false) {
+                    self.copy_object(MoveObject {
+                        from: self.get_scan_quarantined_path(cid),
+                        to: self.get_stored_path(cid),
+                    })
+                    .await
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     async fn get_object(&self, cid: Cid) -> Result<ByteStream> {
@@ -234,8 +257,14 @@ impl S3BlobStore {
             .await;
         match res {
             Ok(res) => Ok(res.body),
-            Err(SdkError::ServiceError(s)) => Err(anyhow::Error::new(s.into_err())),
-            Err(e) => Err(anyhow::Error::new(e.into_service_error())),
+            Err(SdkError::ServiceError(refused)) => {
+                if refused.err().is_no_such_key() || refused.raw().status().as_u16() == 404 {
+                    Err(BlobNotFoundError.into())
+                } else {
+                    Err(anyhow::Error::new(refused.into_err()))
+                }
+            }
+            Err(e) => Err(anyhow::Error::new(e)),
         }
     }
 
@@ -262,11 +291,11 @@ impl S3BlobStore {
     }
 
     pub async fn has_stored(&self, cid: Cid) -> Result<bool> {
-        Ok(self.has_key(self.get_stored_path(cid)).await)
+        self.has_key(self.get_stored_path(cid)).await
     }
 
     pub async fn has_temp(&self, key: String) -> Result<bool> {
-        Ok(self.has_key(self.get_tmp_path(&key)).await)
+        self.has_key(self.get_tmp_path(&key)).await
     }
 
     /// Every key under `prefix`, across pages.
@@ -314,7 +343,12 @@ impl S3BlobStore {
         }
     }
 
-    async fn has_key(&self, key: String) -> bool {
+    /// Whether the object exists. The store answering not-found or forbidden
+    /// is an absence: a store answers forbidden for a missing key when the
+    /// credentials may not list the bucket. A request that failed any other
+    /// way is an error, so that an unreachable store is never mistaken for a
+    /// missing object.
+    async fn has_key(&self, key: String) -> Result<bool> {
         let res = self
             .client
             .head_object()
@@ -322,7 +356,16 @@ impl S3BlobStore {
             .key(key)
             .send()
             .await;
-        res.is_ok()
+        match res {
+            Ok(_) => Ok(true),
+            Err(SdkError::ServiceError(refused))
+                if refused.err().is_not_found()
+                    || matches!(refused.raw().status().as_u16(), 403 | 404) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(classify(err)),
+        }
     }
 
     async fn delete_key(&self, key: String) -> Result<()> {
@@ -397,19 +440,38 @@ impl S3BlobStore {
         .await
     }
 
+    fn get_scan_quarantined_path(&self, cid: Cid) -> String {
+        format!("scan-quarantine/{}/{cid}", self.did)
+    }
+
     pub async fn has_quarantined(&self, cid: Cid) -> Result<bool> {
-        Ok(self.has_key(self.get_quarantined_path(cid)).await)
+        self.has_key(self.get_quarantined_path(cid)).await
     }
 
     pub async fn restore_copy_only(&self, cid: Cid) -> Result<()> {
         if self.has_stored(cid).await? {
             return Ok(());
         }
-        self.copy_object(MoveObject {
-            from: self.get_quarantined_path(cid),
-            to: self.get_stored_path(cid),
-        })
-        .await
+        match self
+            .copy_object(MoveObject {
+                from: self.get_quarantined_path(cid),
+                to: self.get_stored_path(cid),
+            })
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if self.has_preserved(cid).await.unwrap_or(false) {
+                    self.copy_object(MoveObject {
+                        from: self.get_scan_quarantined_path(cid),
+                        to: self.get_stored_path(cid),
+                    })
+                    .await
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 }
 
@@ -427,6 +489,7 @@ impl BlobStore for S3BlobStore {
             ObjectKind::Permanent => format!("blocks/{}/{name}", self.did),
             ObjectKind::Temp => format!("tmp/{}/{name}", self.did),
             ObjectKind::Quarantine => format!("quarantine/{}/{name}", self.did),
+            ObjectKind::ScanQuarantine => format!("scan-quarantine/{}/{name}", self.did),
         }
     }
     fn list_objects(&self, prefix: String) -> BoxFuture<'_, Result<Vec<String>>> {
@@ -436,7 +499,16 @@ impl BlobStore for S3BlobStore {
         Box::pin(async move { self.delete_physical(key).await })
     }
     fn object_exists(&self, key: String) -> BoxFuture<'_, Result<bool>> {
-        Box::pin(async move { Ok(self.has_key(key).await) })
+        Box::pin(async move { self.has_key(key).await })
+    }
+    fn object_modified(&self, key: String) -> BoxFuture<'_, Result<DateTime<Utc>>> {
+        Box::pin(async move {
+            let head = self.client.head_object().bucket(&self.bucket).key(&key);
+            let head = head.send().await.map_err(classify)?;
+            head.last_modified()
+                .and_then(|at| DateTime::from_timestamp(at.secs(), at.subsec_nanos()))
+                .with_context(|| format!("{key} has no Last-Modified"))
+        })
     }
     fn get_object(&self, key: String) -> BoxFuture<'_, Result<Vec<u8>>> {
         Box::pin(async move {
@@ -447,7 +519,15 @@ impl BlobStore for S3BlobStore {
                 .key(key)
                 .send()
                 .await
-                .map_err(classify)?;
+                .map_err(|err| match &err {
+                    SdkError::ServiceError(refused)
+                        if refused.err().is_no_such_key()
+                            || refused.raw().status().as_u16() == 404 =>
+                    {
+                        BlobNotFoundError.into()
+                    }
+                    _ => classify(err),
+                })?;
             Ok(object.body.collect().await?.into_bytes().to_vec())
         })
     }
@@ -462,6 +542,36 @@ impl BlobStore for S3BlobStore {
             })
             .await
         })
+    }
+    fn copy_object(&self, source: String, target: String) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            S3BlobStore::copy_object(
+                self,
+                MoveObject {
+                    from: source,
+                    to: target,
+                },
+            )
+            .await
+        })
+    }
+    fn move_object(&self, source: String, target: String) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if !self.has_key(target.clone()).await? {
+                S3BlobStore::copy_object(
+                    self,
+                    MoveObject {
+                        from: source.clone(),
+                        to: target,
+                    },
+                )
+                .await?;
+            }
+            self.delete_key(source).await
+        })
+    }
+    fn delete_temp(&self, key: String) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move { self.delete_key(self.get_tmp_path(&key)).await })
     }
     fn put_temp(&self, bytes: Vec<u8>) -> BoxFuture<'_, Result<String>> {
         Box::pin(S3BlobStore::put_temp(self, bytes))
@@ -605,6 +715,11 @@ mod tests {
         assert!(store.put_temp(b"unreachable".to_vec()).await.is_err());
         assert!(store.delete(cid).await.is_err());
         assert!(store.delete_many(vec![cid]).await.is_err());
+        // whether an object exists is unknown, not "no", and nothing is
+        // copied on the strength of it
+        assert!(store.has_stored(cid).await.is_err());
+        assert!(store.has_temp("key".to_owned()).await.is_err());
+        assert!(store.has_quarantined(cid).await.is_err());
         assert!(store.restore_copy_only(cid).await.is_err());
         let stored = store.get_stored_path(cid);
         let attempts = journal
@@ -616,7 +731,7 @@ mod tests {
                 .iter()
                 .map(|attempt| attempt.operation.as_str())
                 .collect::<Vec<_>>(),
-            ["put", "delete", "delete", "copy"]
+            ["put", "delete", "delete"]
         );
         // an endpoint that never answers leaves every attempt unconfirmed:
         // the request may still take effect
@@ -626,14 +741,14 @@ mod tests {
             .unwrap_or("")
             .starts_with("ambiguous")));
         let unresolved = journal.unresolved("did:example:alice").await.unwrap();
-        assert_eq!(unresolved.len(), 5, "{unresolved:?}");
+        assert_eq!(unresolved.len(), 4, "{unresolved:?}");
         assert!(unresolved.iter().all(|attempt| attempt.is_unresolved()));
         assert_eq!(
             unresolved
                 .iter()
                 .filter(|attempt| attempt.is_write())
                 .count(),
-            3
+            2
         );
         // the physical-key operations the collector uses
         assert_eq!(
@@ -656,12 +771,16 @@ mod tests {
             store.object_key(ObjectKind::Quarantine, "q", 0),
             "quarantine/did:example:alice/q"
         );
+        assert_eq!(
+            store.object_key(ObjectKind::ScanQuarantine, "sq", 0),
+            "scan-quarantine/did:example:alice/sq"
+        );
         assert!(store.list_objects("blocks/".to_owned()).await.is_err());
         assert!(matches!(
             store.delete_object(stored.clone()).await,
             Err(DeleteError::Ambiguous(_))
         ));
-        assert!(!store.object_exists(stored.clone()).await.unwrap());
+        assert!(store.object_exists(stored.clone()).await.is_err());
         assert!(BlobStore::get_object(&store, stored.clone()).await.is_err());
         assert!(store
             .put_object(stored.clone(), b"x".to_vec())
@@ -684,5 +803,329 @@ mod tests {
         assert!(bare.delete_many(vec![cid]).await.is_err());
         assert!(bare.make_permanent("k".to_owned(), cid).await.is_err());
         assert!(bare.quarantine(cid).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn has_key_and_get_object_distinguish_absent_from_errors() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let cfg = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url(server.uri())
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::SharedCredentialsProvider::new(
+                aws_sdk_s3::config::Credentials::new("k", "s", None, None, "test"),
+            ))
+            .build();
+        let store = S3BlobStore::new(
+            "did:example:alice".to_owned(),
+            &cfg,
+            Some("bucket".to_owned()),
+            false,
+        );
+
+        Mock::given(method("HEAD"))
+            .and(path("/bucket/present"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/bucket/missing"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/bucket/forbidden"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/bucket/broken"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bucket/missing"))
+            .respond_with(
+                ResponseTemplate::new(404).set_body_string(
+                    "<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>",
+                ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bucket/present"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello".to_vec()))
+            .mount(&server)
+            .await;
+
+        assert!(store.object_exists("present".to_owned()).await.unwrap());
+        assert!(!store.object_exists("missing".to_owned()).await.unwrap());
+        assert!(!store.object_exists("forbidden".to_owned()).await.unwrap());
+        assert!(store.object_exists("broken".to_owned()).await.is_err());
+
+        Mock::given(method("HEAD"))
+            .and(path("/bucket/dated"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Last-Modified", "Wed, 21 Oct 2026 07:28:00 GMT"),
+            )
+            .mount(&server)
+            .await;
+        let dated = store.object_modified("dated".to_owned()).await.unwrap();
+        assert_eq!(dated.to_rfc3339(), "2026-10-21T07:28:00+00:00");
+        let undated = store.object_modified("present".to_owned()).await;
+        assert!(undated.unwrap_err().to_string().contains("Last-Modified"));
+        assert!(store.object_modified("missing".to_owned()).await.is_err());
+
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex("^/bucket/?$"))
+            .and(wiremock::matchers::query_param("list-type", "2"))
+            .and(wiremock::matchers::query_param(
+                "prefix",
+                "scan-quarantine/",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<ListBucketResult><IsTruncated>false</IsTruncated>\
+                 <Contents><Key>scan-quarantine/did:example:bob/b</Key></Contents>\
+                 <Contents><Key>scan-quarantine/did:example:alice/a1</Key></Contents>\
+                 <Contents><Key>scan-quarantine/did:example:alice/a2</Key></Contents>\
+                 </ListBucketResult>",
+            ))
+            .mount(&server)
+            .await;
+        let shared = crate::config::BlobstoreConfig::S3(crate::config::S3Config {
+            bucket: Some("bucket".to_owned()),
+            ..Default::default()
+        });
+        let factory = crate::actor_store::blobstore::BlobstoreFactory::new(shared, cfg.clone());
+        assert_eq!(
+            factory.scan_quarantine_dids().await.unwrap(),
+            Some(vec![
+                "did:example:alice".to_owned(),
+                "did:example:bob".to_owned()
+            ])
+        );
+
+        let missing = BlobStore::get_object(&store, "missing".to_owned())
+            .await
+            .unwrap_err();
+        assert!(missing.downcast_ref::<BlobNotFoundError>().is_some());
+        assert_eq!(
+            BlobStore::get_object(&store, "present".to_owned())
+                .await
+                .unwrap(),
+            b"hello"
+        );
+
+        let missing_cid =
+            rsky_common::ipld::sha256_to_cid(sha2::Sha256::digest(b"missing-cid").to_vec());
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex(format!("{missing_cid}$")))
+            .respond_with(
+                ResponseTemplate::new(404).set_body_string(
+                    "<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>",
+                ),
+            )
+            .mount(&server)
+            .await;
+        let err = store.get_bytes(missing_cid).await.unwrap_err();
+        assert!(err.downcast_ref::<BlobNotFoundError>().is_some());
+
+        let broken_cid =
+            rsky_common::ipld::sha256_to_cid(sha2::Sha256::digest(b"broken-cid").to_vec());
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex(format!("{broken_cid}$")))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let err = store.get_bytes(broken_cid).await.unwrap_err();
+        assert!(err.downcast_ref::<BlobNotFoundError>().is_none());
+
+        // Non-ServiceError (connection refused) propagates without panicking
+        let bad_cfg = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url("http://127.0.0.1:1")
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::SharedCredentialsProvider::new(
+                aws_sdk_s3::config::Credentials::new("k", "s", None, None, "test"),
+            ))
+            .build();
+        let bad_store = S3BlobStore::new(
+            "did:example:alice".to_owned(),
+            &bad_cfg,
+            Some("bucket".to_owned()),
+            false,
+        );
+        assert!(bad_store.get_bytes(broken_cid).await.is_err());
+
+        // BlobStore::copy_object, BlobStore::move_object, and S3BlobStore::make_permanent
+        Mock::given(method("HEAD"))
+            .and(path("/bucket/move-dst"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/bucket/copy-dst"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<CopyObjectResult><ETag>\"1\"</ETag></CopyObjectResult>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/bucket/move-dst"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<CopyObjectResult><ETag>\"2\"</ETag></CopyObjectResult>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/bucket/move-src"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        BlobStore::copy_object(&store, "copy-src".to_owned(), "copy-dst".to_owned())
+            .await
+            .unwrap();
+        BlobStore::move_object(&store, "move-src".to_owned(), "move-dst".to_owned())
+            .await
+            .unwrap();
+
+        let ok_cid =
+            rsky_common::ipld::sha256_to_cid(sha2::Sha256::digest(b"make-perm-ok").to_vec());
+        Mock::given(method("PUT"))
+            .and(wiremock::matchers::path_regex(format!("{ok_cid}$")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<CopyObjectResult><ETag>\"3\"</ETag></CopyObjectResult>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(wiremock::matchers::path_regex("tmp-ok$"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        store
+            .make_permanent("tmp-ok".to_owned(), ok_cid)
+            .await
+            .unwrap();
+
+        let dup_cid =
+            rsky_common::ipld::sha256_to_cid(sha2::Sha256::digest(b"make-perm-dup").to_vec());
+        Mock::given(method("PUT"))
+            .and(wiremock::matchers::path_regex(format!("{dup_cid}$")))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(wiremock::matchers::path_regex(format!("{dup_cid}$")))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(wiremock::matchers::path_regex("tmp-dup$"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        store
+            .make_permanent("tmp-dup".to_owned(), dup_cid)
+            .await
+            .unwrap();
+
+        // S3BlobStore unquarantine & restore_copy_only: quarantine move vs scan-quarantine copy-on-restore
+        let q_cid = rsky_common::ipld::sha256_to_cid(sha2::Sha256::digest(b"s3-q").to_vec());
+        Mock::given(method("HEAD"))
+            .and(wiremock::matchers::path_regex(format!(
+                "quarantine/.*/{q_cid}$"
+            )))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(wiremock::matchers::path_regex(format!(
+                "blocks/.*/{q_cid}$"
+            )))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(wiremock::matchers::path_regex(format!(
+                "blocks/.*/{q_cid}$"
+            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<CopyObjectResult><ETag>\"4\"</ETag></CopyObjectResult>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(wiremock::matchers::path_regex(format!(
+                "quarantine/.*/{q_cid}$"
+            )))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        store.restore_copy_only(q_cid).await.unwrap();
+        store.unquarantine(q_cid).await.unwrap();
+
+        let sq_cid = rsky_common::ipld::sha256_to_cid(sha2::Sha256::digest(b"s3-sq").to_vec());
+        Mock::given(method("HEAD"))
+            .and(wiremock::matchers::path_regex(format!(
+                "blocks/.*/{sq_cid}$"
+            )))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(wiremock::matchers::path_regex(format!(
+                "scan-quarantine/.*/{sq_cid}$"
+            )))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(wiremock::matchers::path_regex(format!(
+                "blocks/.*/{sq_cid}$"
+            )))
+            .and(wiremock::matchers::header_regex(
+                "x-amz-copy-source",
+                "scan-quarantine",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<CopyObjectResult><ETag>\"5\"</ETag></CopyObjectResult>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(wiremock::matchers::path_regex(format!(
+                "blocks/.*/{sq_cid}$"
+            )))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        store.restore_copy_only(sq_cid).await.unwrap();
+        store.unquarantine(sq_cid).await.unwrap();
+
+        let missing_q_cid =
+            rsky_common::ipld::sha256_to_cid(sha2::Sha256::digest(b"s3-missing-q").to_vec());
+        Mock::given(method("HEAD"))
+            .and(wiremock::matchers::path_regex(format!("{missing_q_cid}$")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(wiremock::matchers::path_regex(format!("{missing_q_cid}$")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        assert!(store.restore_copy_only(missing_q_cid).await.is_err());
+        assert!(store.unquarantine(missing_q_cid).await.is_err());
     }
 }

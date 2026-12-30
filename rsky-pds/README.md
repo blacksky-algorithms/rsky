@@ -239,6 +239,79 @@ Mount a volume at `PDS_DATA_DIRECTORY` to persist data.
 | `PDS_ENTRYWAY_URL`, `PDS_ENTRYWAY_DID` | Entryway, if used |
 | `PDS_CRAWLERS` | Comma-separated relay hosts to request crawls from |
 
+### Blob scanning
+
+Off unless `PDS_BLOB_SCAN_ENABLED=true` (any unreadable, empty, or zero
+`PDS_BLOB_SCAN_*` value refuses to start). When enabled, `uploadBlob` writes a
+queue row before registering the blob; if the queue database cannot be written,
+`uploadBlob` returns an error so no blob is registered without a scan job.
+Otherwise the upload is answered at once and a worker calls the scanner's XRPC
+procedure `POST <PDS_BLOB_SCAN_URL>/xrpc/community.blacksky.moderation.scanBlob`
+with query parameters `did`, `cid`, `uploadedAt`, and optional `callerIp`, raw
+blob bytes in the body, and `Authorization: Bearer <service JWT>` signed per request by the PDS service
+identity (`iss = PDS_SERVICE_DID`, `aud = PDS_BLOB_SCAN_DID`,
+`lxm = community.blacksky.moderation.scanBlob`). The scanner returns a JSON answer whose `verdict` is
+`allow`, `skipped`, or `reject`.
+
+A rejected blob is moved to `scan-quarantine/<did>/<cid>` (excluded from account
+deletion and collector purges, and restored by copy if a moderator reverses the
+takedown) with `takedownRef = scanId` and cannot be uploaded again until a
+moderator reverses the takedown. Reversing a takedown restores the blob only
+while a record still references it; a blob whose records were all deleted is
+released as their deletion would have released it. Verdict audit
+records, record takedowns/escalations in Ozone, and external reporting (such as
+NCMEC) are the scanner's responsibility; the PDS logs only `scanId` on
+rejection. Only per-blob refusals (`413`, `415`, or any answer whose error name
+is `UnprocessableBlob`) mark a job `failed` immediately, without counting as a
+scanner failure; all other non-200 answers (`400`, `401`, `403`, `404`, `408`,
+`429`, `5xx`, transport errors) are retried with backoff (honoring
+`Retry-After`), pausing into a 60-second single-job probe after consecutive
+scanner failures. A job that is still failing on its 300th attempt, or 72
+hours after it was queued, is marked `failed`. Failed jobs can be put back to `pending` with
+`rsky-pds --requeue-failed-blob-scans`. A blob is not deleted while its scan is
+pending. A read-only process never scans.
+
+A quarantined copy is never removed automatically. It stays after a moderator
+reverses the takedown and after the account is deleted, until an operator
+removes it. `PDS_BLOB_SCAN_QUARANTINE_RETENTION_DAYS` is how long a copy should
+be kept. The clock starts at the stored object's timestamp from its first
+quarantine; a later rejection of the same blob does not restart it.
+
+`rsky-pds --list-scan-quarantine` prints every quarantined copy with its `did`,
+`cid`, `key`, `quarantinedAt`, `expiresAt` and `expired`. With scanning off in
+the environment the retention is unknown: `expiresAt` is `null` and `expired`
+is `false`. `rsky-pds --purge-scan-quarantine` deletes copies and logs each
+one. It is refused while `PDS_COEXISTENCE` is set. It takes exactly one form:
+
+- `--did <did> --cid <cid>` deletes one copy and fails if there is none.
+- `--expired` deletes every copy past its retention. It needs the retention
+  setting.
+- `--all` prints what it would delete. `--all --confirm` deletes everything.
+
+After a purge, reversing the takedown still clears it, but the bytes cannot be
+restored. With one bucket per actor (no `PDS_BLOBSTORE_S3_BUCKET`) the listing
+only covers actors that still have a store directory or an open purge
+obligation.
+
+`/.well-known/did.json` publishes the key that signs the JWT. It is served only
+when scanning is enabled and `PDS_SERVICE_DID` is `did:web:<PDS_HOSTNAME>`.
+
+| Variable | Description |
+|---|---|
+| `PDS_BLOB_SCAN_ENABLED` | `true` to scan uploads (default `false`); requires `PDS_BLOB_SCAN_URL`, `PDS_BLOB_SCAN_DID`, `PDS_BLOB_SCAN_QUARANTINE_RETENTION_DAYS` and `PDS_SERVICE_SIGNING_KEY_K256_PRIVATE_KEY_HEX` |
+| `PDS_BLOB_SCAN_URL` | Scanner base URL; `https` unless loopback or `PDS_BLOB_SCAN_ALLOW_HTTP=true` |
+| `PDS_BLOB_SCAN_DID` | Scanner service DID used as the service JWT `aud` (e.g. `did:web:scanner.example`) |
+| `PDS_BLOB_SCAN_QUARANTINE_RETENTION_DAYS` | Days a quarantined copy is kept before `--purge-scan-quarantine --expired` removes it; required when scanning is enabled (no default) |
+| `PDS_BLOB_SCAN_ALLOW_HTTP` | `true` to allow a plain `http` scanner elsewhere (default `false`) |
+| `PDS_BLOB_SCAN_MAX_SIZE_BYTES` | Larger blobs are skipped and logged (default `10485760`) |
+| `PDS_BLOB_SCAN_MIME_TYPES` | Comma-separated MIME allowlist (`type/subtype`, `type/*`, `*/*`; default `image/*`) |
+| `PDS_BLOB_SCAN_SERVE_POLICY` | `optimistic` (default, and the only policy): a blob is served until a scan rejects it |
+| `PDS_BLOB_SCAN_MAX_CONCURRENCY` | Scans in flight at once (default `4`) |
+| `PDS_BLOB_SCAN_TIMEOUT_MS` | Time allowed for one scan (default `30000`) |
+| `PDS_BLOB_SCAN_FORWARD_IP` | Send the uploader's address as the `callerIp` parameter (default `false`; only enable when the edge proxy overwrites `X-Forwarded-For`) |
+| `PDS_SERVICE_SIGNING_KEY_K256_PRIVATE_KEY_HEX` | secp256k1 private key in hex, required when scanning is enabled (no default); signs the scan service JWT and is published at `/.well-known/did.json` |
+| `PDS_BLOB_SCAN_DB` | The scan queue (default `<PDS_DATA_DIRECTORY>/rsky/blob-scans.sqlite`) |
+
 ### Invites, mail, subscription
 
 | Variable | Description |
@@ -533,7 +606,9 @@ namespace has a confirmed outcome; a namespace another implementation may
 have written, or one with no attempt history, is only ever
 `observed-empty-legacy-uncertain` and is listed again weekly for the first
 quarter after the deletion request and monthly after that, deleting
-whatever reappeared. Outcomes are counted in
+whatever reappeared. While a scan-quarantined copy of the account's blobs
+remains, the outcome is `held` (metric label `purge-held`) and the obligation
+stays open until an operator purges the copy. Outcomes are counted in
 `pds_blob_collector_outcomes_total{outcome}`.
 
 ### Account management without the reference OAuth UI API

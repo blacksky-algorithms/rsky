@@ -3,7 +3,7 @@
 //! directory named by the environment, prints a JSON result, and exits.
 
 use crate::account_manager::AccountManager;
-use crate::actor_store::blobstore::{BlobStore, BlobstoreFactory};
+use crate::actor_store::blobstore::{BlobStore, BlobstoreFactory, ObjectKind};
 use crate::actor_store::ActorStore;
 use crate::admission::Admission;
 use crate::background::BackgroundQueue;
@@ -40,7 +40,12 @@ pub const USAGE: &str = "usage: rsky-pds [<maintenance command>]\n\
   --record-restore <did>               record an actor-store restore at the store's current revision\n\
   --converge-file <file>               one DID per line; reports the ones that diverge\n\
   --collect <did>                      run the blob collector for one actor (never in coexistence)\n\
-  --collect-all                        run the blob collector over every actor and open purge";
+  --collect-all                        run the blob collector over every actor and open purge\n\
+  --requeue-failed-blob-scans          put failed blob scan jobs back to pending\n\
+  --list-scan-quarantine               list scan-quarantined blobs and when their retention ends\n\
+  --purge-scan-quarantine (--did <did> --cid <cid> | --expired | --all [--confirm])\n\
+                                       delete scan-quarantined blobs (never in coexistence);\n\
+                                       --all only lists them unless --confirm is given";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -88,6 +93,13 @@ pub enum Command {
         did: String,
     },
     CollectAll,
+    RequeueFailedBlobScans,
+    ListScanQuarantine,
+    PurgeScanQuarantine {
+        one: Option<(String, String)>,
+        expired: bool,
+        confirm: bool,
+    },
 }
 
 /// `None` means run the server.
@@ -140,6 +152,13 @@ pub fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Option<Comma
         "--converge-file",
         "--collect",
         "--collect-all",
+        "--requeue-failed-blob-scans",
+        "--list-scan-quarantine",
+        "--purge-scan-quarantine",
+        "--cid",
+        "--expired",
+        "--all",
+        "--confirm",
         "--record-restore",
         "--timeout-secs",
         "--did",
@@ -197,6 +216,26 @@ pub fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Option<Comma
         Command::Collect { did }
     } else if args.iter().any(|arg| arg == "--collect-all") {
         Command::CollectAll
+    } else if args.iter().any(|arg| arg == "--requeue-failed-blob-scans") {
+        Command::RequeueFailedBlobScans
+    } else if args.iter().any(|arg| arg == "--list-scan-quarantine") {
+        Command::ListScanQuarantine
+    } else if args.iter().any(|arg| arg == "--purge-scan-quarantine") {
+        let has = |flag: &str| args.iter().any(|arg| arg == flag);
+        let (did, cid) = (value("--did")?, value("--cid")?);
+        let (expired, all, confirm) = (has("--expired"), has("--all"), has("--confirm"));
+        let forms = [did.is_some() || cid.is_some(), expired, all];
+        if forms.iter().filter(|form| **form).count() != 1
+            || did.is_some() != cid.is_some()
+            || (confirm && !all)
+        {
+            bail!("--purge-scan-quarantine takes exactly one of --did <did> --cid <cid>, --expired, or --all [--confirm]\n{USAGE}");
+        }
+        Command::PurgeScanQuarantine {
+            one: did.zip(cid),
+            expired,
+            confirm,
+        }
     } else {
         bail!("no command given\n{USAGE}");
     };
@@ -214,7 +253,9 @@ pub struct Maintenance {
     pub lock_dir: LockDir,
     blobstores: BlobstoreFactory,
     generations_location: String,
+    blob_scans_db_location: String,
     coexistence: bool,
+    scan_quarantine_retention_days: Option<u64>,
 }
 
 impl Maintenance {
@@ -230,6 +271,14 @@ impl Maintenance {
             crate::account_manager::db::get_migrated_db(&cfg.service_db.account_db_location)
                 .await?,
         );
+        let blob_scans = if std::path::Path::new(&cfg.service_db.blob_scans_db_location).exists() {
+            Some(
+                crate::blob_scan::queue::ScanQueue::open(&cfg.service_db.blob_scans_db_location)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let actor_store = ActorStore::new(
             &cfg.actor_store,
             BackgroundQueue::default(),
@@ -238,7 +287,8 @@ impl Maintenance {
         .with_coexistence(cfg.service.coexistence)
         .with_admission(admission)
         .with_account_manager(account_manager.clone())
-        .with_lock_dir(lock_dir.clone());
+        .with_lock_dir(lock_dir.clone())
+        .with_blob_scans(blob_scans);
         let sequencer = SharedSequencer {
             sequencer: RwLock::new(Sequencer::new(
                 crate::sequencer::db::get_migrated_db(&cfg.service_db.sequencer_db_location)
@@ -266,8 +316,48 @@ impl Maintenance {
             lock_dir,
             blobstores,
             generations_location: cfg.service_db.blob_generations_db_location.clone(),
+            blob_scans_db_location: cfg.service_db.blob_scans_db_location.clone(),
             coexistence: cfg.service.coexistence,
+            scan_quarantine_retention_days: cfg
+                .blob_scan
+                .as_ref()
+                .map(|scan| scan.quarantine_retention_days),
         })
+    }
+
+    pub async fn scan_quarantine(&self) -> Result<Vec<serde_json::Value>> {
+        let dids = match self.blobstores.scan_quarantine_dids().await? {
+            Some(dids) => dids,
+            None => {
+                let mut dids = self.actor_store.list_dids().await?;
+                let obligations = self.lifecycle.open_purge_obligations().await?;
+                dids.extend(obligations.into_iter().map(|obligation| obligation.did));
+                dids.sort();
+                dids.dedup();
+                dids
+            }
+        };
+        let now = chrono::Utc::now();
+        let mut objects = Vec::new();
+        for did in dids {
+            let store = self.blobstore(&did);
+            let prefix = store.object_key(ObjectKind::ScanQuarantine, "", 0);
+            for key in store.list_objects(prefix).await? {
+                let quarantined_at = store.object_modified(key.clone()).await?;
+                let expires_at = self
+                    .scan_quarantine_retention_days
+                    .and_then(|days| quarantined_at.checked_add_days(chrono::Days::new(days)));
+                objects.push(serde_json::json!({
+                    "did": did,
+                    "cid": key.rsplit('/').next(),
+                    "key": key,
+                    "quarantinedAt": crate::blob_scan::queue::stamp(quarantined_at),
+                    "expiresAt": expires_at.map(crate::blob_scan::queue::stamp),
+                    "expired": expires_at.is_some_and(|at| at <= now),
+                }));
+            }
+        }
+        Ok(objects)
     }
 
     /// The collector over this data directory; the registry must exist.
@@ -516,6 +606,48 @@ pub async fn run(command: Command) -> Result<(serde_json::Value, i32)> {
                 code,
             ))
         }
+        Command::RequeueFailedBlobScans => {
+            let queue =
+                crate::blob_scan::queue::ScanQueue::open(&maintenance.blob_scans_db_location)
+                    .await?;
+            let requeued = queue.requeue_failed(chrono::Utc::now()).await?;
+            Ok((serde_json::json!({ "requeued": requeued }), 0))
+        }
+        Command::ListScanQuarantine => Ok((maintenance.scan_quarantine().await?.into(), 0)),
+        Command::PurgeScanQuarantine {
+            one,
+            expired,
+            confirm,
+        } => {
+            if maintenance.coexistence {
+                bail!("scan-quarantined blobs are never purged while another implementation shares the store (PDS_COEXISTENCE)");
+            }
+            if expired && maintenance.scan_quarantine_retention_days.is_none() {
+                bail!("--expired needs PDS_BLOB_SCAN_QUARANTINE_RETENTION_DAYS, which is unknown while blob scanning is not enabled");
+            }
+            let mut objects = maintenance.scan_quarantine().await?;
+            objects.retain(|object| match &one {
+                Some((did, cid)) => object["did"] == *did && object["cid"] == *cid,
+                None => !expired || object["expired"] == true,
+            });
+            if one.is_some() && objects.is_empty() {
+                bail!("no scan-quarantined blob matches --did and --cid");
+            }
+            let deleted = one.is_some() || expired || confirm;
+            if deleted {
+                for object in &objects {
+                    let field = |name: &str| object[name].as_str().unwrap_or_default();
+                    let (did, cid, key) = (field("did"), field("cid"), field("key"));
+                    let store = maintenance.blobstore(did);
+                    store.delete_object(key.to_owned()).await?;
+                    tracing::info!(did, cid, key, "scan-quarantined object purged");
+                }
+            }
+            Ok((
+                serde_json::json!({ "deleted": deleted, "objects": objects }),
+                0,
+            ))
+        }
     }
 }
 
@@ -652,6 +784,36 @@ mod tests {
                 did: "did:plc:a".to_owned()
             }
         );
+        assert_eq!(
+            parse(&["--requeue-failed-blob-scans"]).unwrap().unwrap(),
+            Command::RequeueFailedBlobScans
+        );
+        assert_eq!(
+            parse(&["--list-scan-quarantine"]).unwrap().unwrap(),
+            Command::ListScanQuarantine
+        );
+        let one = ("did:plc:a".to_owned(), "bafy".to_owned());
+        for (args, one, expired, confirm) in [
+            (
+                vec!["--did", "did:plc:a", "--cid", "bafy"],
+                Some(one),
+                false,
+                false,
+            ),
+            (vec!["--expired"], None, true, false),
+            (vec!["--all"], None, false, false),
+            (vec!["--all", "--confirm"], None, false, true),
+        ] {
+            let args = [vec!["--purge-scan-quarantine"], args].concat();
+            assert_eq!(
+                parse(&args).unwrap().unwrap(),
+                Command::PurgeScanQuarantine {
+                    one,
+                    expired,
+                    confirm
+                }
+            );
+        }
     }
 
     #[test]
@@ -667,6 +829,20 @@ mod tests {
             vec!["--quarantine-open", "7", "--did", "d"],
             vec!["--quarantine-close", "7"],
             vec!["--quarantine-close", "7", "--external", "maybe"],
+            vec!["--purge-scan-quarantine"],
+            vec!["--purge-scan-quarantine", "--did", "did:plc:a"],
+            vec!["--purge-scan-quarantine", "--cid", "bafy"],
+            vec!["--purge-scan-quarantine", "--cid", "bafy", "--all"],
+            vec!["--purge-scan-quarantine", "--expired", "--all"],
+            vec!["--purge-scan-quarantine", "--expired", "--confirm"],
+            vec![
+                "--purge-scan-quarantine",
+                "--did",
+                "did:plc:a",
+                "--cid",
+                "bafy",
+                "--expired",
+            ],
         ] {
             assert!(parse(&args).is_err(), "{args:?}");
         }

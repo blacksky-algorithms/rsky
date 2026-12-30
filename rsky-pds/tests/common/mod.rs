@@ -442,6 +442,7 @@ fn rocket_config(dir: &std::path::Path) -> RocketConfig {
             blob_attempts_db_location: path("rsky/blob-attempts.sqlite"),
             blob_generations_db_location: path("rsky/blob-generations.sqlite"),
             repair_db_location: path("rsky/repair.sqlite"),
+            blob_scans_db_location: path("rsky/blob-scans.sqlite"),
         }),
         actor_store_directory: Some(path("actors")),
     }
@@ -750,6 +751,7 @@ pub async fn get_client_with_fixture() -> (&'static Fixture, Client) {
             blob_attempts_db_location: journal("blob-attempts.sqlite"),
             blob_generations_db_location: journal("blob-generations.sqlite"),
             repair_db_location: journal("repair.sqlite"),
+            blob_scans_db_location: journal("blob-scans.sqlite"),
         }),
         actor_store_directory: Some(path("actors")),
     };
@@ -790,6 +792,7 @@ pub async fn get_client_with_fixture_copy() -> (&'static Fixture, TempDir, Clien
             blob_attempts_db_location: path("rsky/blob-attempts.sqlite"),
             blob_generations_db_location: path("rsky/blob-generations.sqlite"),
             repair_db_location: path("rsky/repair.sqlite"),
+            blob_scans_db_location: path("rsky/blob-scans.sqlite"),
         }),
         actor_store_directory: Some(path("actors")),
     };

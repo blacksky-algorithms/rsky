@@ -44,6 +44,10 @@ pub struct Metrics {
     pub repo_writes: IntCounterVec,
     pub blob_uploads: IntCounter,
     pub blob_upload_bytes: IntCounter,
+    pub blob_scan_enqueued: IntCounter,
+    pub blob_scan_outcomes: IntCounterVec,
+    pub blob_scan_duration: Histogram,
+    pub blob_scan_queue_depth: IntGaugeVec,
     pub accounts_created: IntCounterVec,
     pub kem_keys: IntCounterVec,
     pub space_write_notices: IntCounterVec,
@@ -130,6 +134,17 @@ impl Metrics {
         .expect("valid metric");
         registry
             .register(Box::new(export_duration.clone()))
+            .expect("unique metric");
+        let blob_scan_duration = Histogram::with_opts(
+            HistogramOpts::new(
+                "pds_blob_scan_duration_seconds",
+                "Time the scanner took to answer for one blob",
+            )
+            .buckets(vec![0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0]),
+        )
+        .expect("valid metric");
+        registry
+            .register(Box::new(blob_scan_duration.clone()))
             .expect("unique metric");
         Metrics {
             http_requests: counter_vec(
@@ -256,6 +271,24 @@ impl Metrics {
                 &registry,
                 "pds_blob_upload_bytes_total",
                 "Bytes accepted across blob uploads",
+            ),
+            blob_scan_enqueued: counter(
+                &registry,
+                "pds_blob_scan_enqueued_total",
+                "Uploaded blobs queued for a scan",
+            ),
+            blob_scan_outcomes: counter_vec(
+                &registry,
+                "pds_blob_scan_outcomes_total",
+                "Blob scan attempts, by what came of them",
+                &["verdict"],
+            ),
+            blob_scan_duration,
+            blob_scan_queue_depth: gauge_vec(
+                &registry,
+                "pds_blob_scan_queue_depth",
+                "Blobs waiting for a scan, and blobs the scanner refused for good",
+                &["state"],
             ),
             accounts_created: counter_vec(
                 &registry,
@@ -441,6 +474,19 @@ pub fn record_repo_write(op: &str) {
 pub fn record_blob_upload(bytes: u64) {
     METRICS.blob_uploads.inc();
     METRICS.blob_upload_bytes.inc_by(bytes);
+}
+
+pub fn record_blob_scan_outcome(verdict: &str) {
+    METRICS
+        .blob_scan_outcomes
+        .with_label_values(&[verdict])
+        .inc();
+}
+
+pub fn set_blob_scan_queue_depth(pending: i64, failed: i64) {
+    let depth = &METRICS.blob_scan_queue_depth;
+    depth.with_label_values(&["pending"]).set(pending);
+    depth.with_label_values(&["failed"]).set(failed);
 }
 
 pub fn record_firehose_subscriber_connected() {

@@ -17,6 +17,7 @@ pub mod auth_verifier;
 pub mod background;
 pub mod blob_attempts;
 pub mod blob_generations;
+pub mod blob_scan;
 pub mod cli;
 pub mod collector;
 pub mod config;
@@ -201,6 +202,10 @@ impl Fairing for Telemetry {
         let publisher = rocket.state::<Option<spaces_migration::Running>>();
         if let Some(publisher) = publisher.and_then(Option::as_ref) {
             publisher.stop(spaces_migration::STOP_GRACE).await;
+        }
+        let scanner = rocket.state::<Option<blob_scan::worker::Running>>();
+        if let Some(scanner) = scanner.and_then(Option::as_ref) {
+            scanner.stop(blob_scan::worker::STOP_GRACE).await;
         }
         if let Some(sequencer) = rocket.state::<SharedSequencer>() {
             sequencer.sequencer.write().await.destroy().await;
@@ -734,12 +739,31 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
     let lock_dir =
         locks::LockDir::new(&cfg.service_db.lock_dir).expect("Failed to create the lock directory");
     let account_manager = account_manager.with_admission(admission.clone());
+    let blob_scan_cfg = cfg.blob_scan.clone();
+    validate_blob_scan_coexistence(cfg.service.coexistence, blob_scan_cfg.is_some())
+        .expect("invalid coexistence + blob scan configuration");
+    let blob_scan_queue = match &blob_scan_cfg {
+        Some(_) if !read_only => Some(
+            blob_scan::queue::ScanQueue::open(&cfg.service_db.blob_scans_db_location)
+                .await
+                .expect("Failed to open the blob scan queue"),
+        ),
+        _ => None,
+    };
     let actor_store = ActorStore::new(&cfg.actor_store, background_queue, lifecycle.clone())
         .with_coexistence(cfg.service.coexistence)
         .with_admission(admission.clone())
         .with_account_manager(account_manager.clone())
         .with_lock_dir(lock_dir)
-        .with_read_only(read_only);
+        .with_read_only(read_only)
+        .with_blob_scans(blob_scan_queue.clone());
+    let blob_scans = match (&blob_scan_cfg, blob_scan_queue) {
+        (Some(scan_cfg), Some(queue)) => Some(
+            blob_scan::BlobScans::from_config(queue, scan_cfg, cfg.service.did.clone())
+                .expect("Failed to build the blob scan client"),
+        ),
+        _ => None,
+    };
     let write_notices = write_notices::WriteNotices::new(
         account_manager.clone(),
         actor_store.clone(),
@@ -792,6 +816,18 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
             tracing::warn!(count = republished.len(), "resumed publication");
         }
     }
+    let blob_scanner = match (&blob_scans, &blob_scan_cfg) {
+        (Some(scans), Some(scan_cfg)) => Some(
+            blob_scan::worker::Scanner::new(
+                scans.clone(),
+                actor_store.clone(),
+                blobstore_factory.clone(),
+                scan_cfg.max_concurrency,
+            )
+            .spawn(),
+        ),
+        _ => None,
+    };
     let enabled = cfg.spaces_migration.state == spaces_migration::MigrationState::Enabled;
     let publisher = if enabled && !read_only {
         let publisher = spaces_migration::Publisher {
@@ -983,6 +1019,7 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
                 community::blacksky::pds::get_publication_frontier::get_publication_frontier,
                 community::lexicon::service::describe::service_describe,
                 well_known::well_known,
+                well_known::well_known_did_doc,
                 oauth::routes::oauth_par,
                 oauth::routes::oauth_token,
                 oauth::routes::oauth_revoke,
@@ -1020,6 +1057,8 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .manage(permission_sets)
         .manage(actor_store)
         .manage(publisher)
+        .manage(blob_scans)
+        .manage(blob_scanner)
         .manage(exports::Exports::from_env())
         .manage(rate_limits::RateLimits::connect_from_env().await)
         .manage(lifecycle)
@@ -1027,9 +1066,19 @@ pub async fn build_rocket(rocket_cfg: Option<RocketConfig>) -> Rocket<Build> {
         .manage(repairs)
 }
 
+fn validate_blob_scan_coexistence(
+    coexistence: bool,
+    blob_scan_enabled: bool,
+) -> anyhow::Result<()> {
+    if coexistence && blob_scan_enabled {
+        anyhow::bail!("PDS_BLOB_SCAN_ENABLED cannot be enabled while PDS_COEXISTENCE=true");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod open_file_limit_tests {
-    use super::raise_open_file_limit;
+    use super::{raise_open_file_limit, validate_blob_scan_coexistence};
 
     fn current() -> libc::rlimit {
         let mut limit = libc::rlimit {
@@ -1051,5 +1100,13 @@ mod open_file_limit_tests {
         let after = current();
         assert!(after.rlim_cur >= before.rlim_cur);
         assert_eq!(after.rlim_max, before.rlim_max);
+    }
+
+    #[test]
+    fn blob_scan_is_rejected_under_coexistence() {
+        assert!(validate_blob_scan_coexistence(false, false).is_ok());
+        assert!(validate_blob_scan_coexistence(true, false).is_ok());
+        assert!(validate_blob_scan_coexistence(false, true).is_ok());
+        assert!(validate_blob_scan_coexistence(true, true).is_err());
     }
 }
