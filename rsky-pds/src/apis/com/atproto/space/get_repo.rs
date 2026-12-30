@@ -159,8 +159,17 @@ pub async fn space_get_repo(
     // A deleted space answers `RepoNotFound` as well, from the read gate in
     // `readable_repo_state_in`, which `export_repo` reaches through
     // `live_repo_state_in`: the reference drops the `space_repo` row on
-    // delete, so the repo is simply gone. A caller holding a space
-    // credential arrives at the same gate and so sees the same name.
+    // delete, so the repo is simply gone. That gate reads the store opened
+    // just above -- the *repo owner's* -- and only the authority's store
+    // carries a `space_def` row for the space, so the gate can answer at all
+    // only when the repo being exported is the authority's own.
+    //
+    // A caller holding a space credential never reaches it, whosever repo
+    // they name: `verify_space_credential_token` asks the **authority's**
+    // store and refuses in the request guard, before this handler runs. The
+    // name still matches, because `SpaceExportAuth` hands
+    // `credential_refusal` the name `RepoNotFound`. Two paths, one answer,
+    // for two different reasons.
     let accepts = |format: &str| {
         accept.is_some_and(|accept| {
             accept
