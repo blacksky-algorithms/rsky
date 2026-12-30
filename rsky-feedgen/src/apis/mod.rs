@@ -1285,7 +1285,7 @@ pub async fn get_cursor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes::{index, BLACKSKY, BLACKSKY_TREND};
+    use crate::routes::{index, BLACKSKY, BLACKSKY_PHOTOS, BLACKSKY_TREND, BLACKSKY_VIDEOS};
     use crate::{ReadReplicaConn1, ReadReplicaConn2};
     use rocket::figment::map;
     use rocket::figment::value::{Map, Value};
@@ -1945,18 +1945,20 @@ mod tests {
                     .expect("valid rocket instance");
                 let bad_cursor = format!("1798626322000::{}", quoted_cursor_cid());
 
-                let rejected = client
-                    .get(format!(
-                        "/xrpc/app.bsky.feed.getFeedSkeleton?feed={}&cursor={}",
-                        BLACKSKY_TREND,
-                        rocket::http::RawStr::new(&bad_cursor).percent_encode()
-                    ))
-                    .dispatch()
-                    .await;
-                assert_eq!(rejected.status(), Status::InternalServerError);
-                let body = rejected.into_string().await.unwrap();
-                assert!(body.contains("malformed cursor"), "{body}");
-                assert!(!body.contains(UNEXPECTED_URI));
+                for feed in [BLACKSKY_TREND, BLACKSKY_VIDEOS, BLACKSKY_PHOTOS] {
+                    let rejected = client
+                        .get(format!(
+                            "/xrpc/app.bsky.feed.getFeedSkeleton?feed={}&cursor={}",
+                            feed,
+                            rocket::http::RawStr::new(&bad_cursor).percent_encode()
+                        ))
+                        .dispatch()
+                        .await;
+                    assert_eq!(rejected.status(), Status::BadRequest);
+                    let body = rejected.into_string().await.unwrap();
+                    assert!(body.contains("malformed cursor"), "{body}");
+                    assert!(!body.contains(UNEXPECTED_URI));
+                }
 
                 let valid = client
                     .get(format!(
