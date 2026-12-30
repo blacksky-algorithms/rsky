@@ -45,10 +45,8 @@ pub async fn space_list_blobs(
     // (`packages/pds/src/api/com/atproto/space/listBlobs.ts`). A deleted repo
     // is still refused.
     //
-    // `3775f0dd` made this change for `listRecords` and left `listBlobs`
-    // alone, reasoning that a missing blob is already an error. That holds for
-    // `getBlob`, which names one blob; this is a list, and an empty one is the
-    // answer. Comail's certification run inventories a new space's blobs
+    // "A missing blob is already an error" holds for `getBlob`, which names
+    // one blob. This is a list, and an empty list is the answer. Comail's certification run inventories a new space's blobs
     // before writing to it and stopped here.
     reader
         .space

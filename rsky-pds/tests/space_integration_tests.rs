@@ -5871,9 +5871,8 @@ async fn unanswerable_beta_mac_requests_are_refused() {
     assert_eq!(body["error"], "InvalidSpaceMac", "{body}");
 }
 
-/// Everywhere else on this branch a space method answers in the form the
-/// caller addressed it in, which is what keeps rsky-daemon 0.10.x, Acorn and
-/// Bulleted working. `getLatestCommit` and `listRepoOps` do not: both answer
+/// Every other space method answers in the form the caller addressed it in,
+/// which is what keeps rsky-daemon 0.10.x, Acorn and Bulleted working. `getLatestCommit` and `listRepoOps` do not: both answer
 /// the beta's unsigned commit (`repo`, `space`, `rev`, `data`) whatever the
 /// caller used, so an alpha client — the daemon among them — cannot parse the
 /// response and cannot sync at all.
@@ -9260,7 +9259,7 @@ async fn get_record_and_get_blob_name_what_is_missing_in_an_empty_space() {
 ///
 /// `applyWrites` was caught carrying an undeclared `commit` by Comail's
 /// certification, at a stage that ran only after the write had already
-/// succeeded (ISSUE_DRAFTS #33). A sweep of the other space outputs against
+/// succeeded. A sweep of the other space outputs against
 /// their lexicons found `createRecord`, `putRecord` and `deleteRecord`
 /// carrying the same field. None of their lexicons declare it -- ours are
 /// byte-identical to the reference's -- and the reference answers
@@ -9506,10 +9505,10 @@ async fn a_space_deleted_after_a_write_reads_as_not_found() {
 /// and `deleted_as_not_found`, and the read gate `readable_repo_state_in` --
 /// and no grep of a handler shows it. Only a real request does.
 ///
-/// It is also the check that was missing. #391 shipped `SpaceDeleted` from
-/// seven read methods that do not declare it, then replaced it with
-/// `SpaceNotFound`, which they do declare but which the reference reserves
-/// for a missing host account. Both passed every other test in this file.
+/// It is also the check that was missing. Two earlier spellings of this
+/// refusal passed every other test in this file: `SpaceDeleted`, which the
+/// seven read methods do not declare, and `SpaceNotFound`, which they do
+/// declare but which the reference reserves for a missing host account.
 ///
 /// **It covers both ways of authenticating a read.** Each case is driven
 /// twice, once with `s.author_token` and once with a space credential minted

@@ -786,7 +786,7 @@ impl SpaceStore {
     /// it does not anchor. So the write succeeds. The beta has a deleted
     /// space's records stay readable to the member's own account (0016 beta,
     /// §Space deletion); whether new ones may still be written is not settled
-    /// here, and this is `main`'s behaviour, not this branch's.
+    /// here. This is long-standing behaviour, left as it was found.
     ///
     /// A caller holding a space credential is refused earlier and elsewhere.
     /// `verify_space_credential_token` asks the **authority's** store whether

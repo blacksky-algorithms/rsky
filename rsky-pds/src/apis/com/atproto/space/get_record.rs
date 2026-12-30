@@ -50,7 +50,7 @@ pub async fn space_get_record(
     // `RecordNotFound` below, not `RepoNotFound` here. The reference gates
     // nothing up front: `getRecord.ts` asserts the read and the account, then
     // answers `RecordNotFound` when the row is missing. A deleted repo is
-    // still refused. The sibling of the `getBlob` change in this commit.
+    // still refused. `getBlob` answers the same way, for the same reason.
     reader
         .space
         .readable_repo_state(&space_id.uri())

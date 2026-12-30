@@ -1656,8 +1656,6 @@ async fn removed_writers_are_collected_after_72_hours() {
 /// write answers on the wire: `open_to_write` resolves the definition first
 /// and maps with `deleted_as_not_found`, so the caller sees `SpaceNotFound`,
 /// which is what the write lexicons declare.
-///
-/// Raised by `anarres-llm` on #391.
 #[tokio::test]
 async fn an_unwritten_space_is_deleted_to_both_read_gates() {
     let (_dir, store) = store().await;

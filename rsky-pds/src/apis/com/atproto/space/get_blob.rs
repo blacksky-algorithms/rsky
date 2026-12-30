@@ -51,8 +51,7 @@ pub async fn space_get_blob(
     // is still a difference that matters: Comail's certification uploads an
     // unreferenced blob and requires 404, or 400 with code `BlobNotFound`,
     // before it will accept that the host withholds it. `RepoNotFound` fails
-    // that check. (`3775f0dd` left this path alone on the opposite reading,
-    // that the name mattered less than whether the call answered.)
+    // that check.
     reader
         .space
         .readable_repo_state(&space_id.uri())
