@@ -180,9 +180,11 @@ pub async fn pipethrough_procedure<T: serde::Serialize>(
         lxm: nsid,
     } = format_url_and_aud(req, None).await?;
     let headers = format_headers(req, aud, nsid, requester).await?;
-    let encoded_body: Option<Vec<u8>> = match body {
+    let encoded_body: Option<ProxiedBody> = match body {
         None => None,
-        Some(body) => Some(serde_json::to_string(&body)?.into_bytes()),
+        Some(body) => Some(ProxiedBody::json(
+            serde_json::to_string(&body)?.into_bytes(),
+        )),
     };
     let req_init = format_req_init(req, url, headers, encoded_body)?;
     let res = make_request(req_init).await?;
@@ -207,27 +209,16 @@ pub async fn pipethrough_procedure_post(
     } = format_url_and_aud(req, None)
         .await
         .map_err(|error| pipethrough_error(&error))?;
-    let mut headers = format_headers(req, aud, nsid, requester)
+    let headers = format_headers(req, aud, nsid, requester)
         .await
         .map_err(|error| pipethrough_error(&error))?;
-    // This is the one path that relays the caller's bytes untouched, so it is
-    // the one path where the caller's encoding still describes what is sent.
-    // The others forward no body or re-serialize one, and labelling those with
-    // an encoding the body no longer has would leave the upstream unable to
-    // read it. The reference PDS sets the body headers beside the body too.
-    if let Some(encoding) = req.header("content-encoding") {
-        headers.insert(
-            "content-encoding",
-            HeaderValue::from_str(encoding).map_err(anyhow::Error::from)?,
-        );
-    }
     // A lexicon procedure's `input` is optional, and when it is present its
     // encoding is whatever the schema says, so the body is forwarded as the
     // bytes it arrived as. Reading it to a string and parsing it as JSON, as
     // this once did, refused every bodyless and every non-JSON procedure, and
     // re-encoded the ones it accepted. The reference PDS pipes the stream
     // through untouched.
-    let encoded_body: Option<Vec<u8>> = match body {
+    let encoded_body: Option<ProxiedBody> = match body {
         None => None,
         Some(body) => {
             let read = body
@@ -240,7 +231,14 @@ pub async fn pipethrough_procedure_post(
             if !read.is_complete() {
                 return Err(ApiError::PayloadTooLarge);
             }
-            Some(read.into_inner())
+            // This path relays the caller's bytes untouched, so the caller's
+            // own `content-type` and `content-encoding` are the ones that
+            // still describe what is being sent.
+            Some(ProxiedBody::relayed(
+                read.into_inner(),
+                req.header("content-type"),
+                req.header("content-encoding"),
+            ))
         }
     };
     let req_init = format_req_init(req, url, headers, encoded_body)?;
@@ -293,9 +291,12 @@ fn configured_audience(aud: Option<String>, path: &str) -> Result<String, ApiErr
 // Request setup/formatting
 // -------------------
 
-const REQ_HEADERS_TO_FORWARD: [&str; 4] = [
+// Headers that describe the request itself rather than its body. The body
+// headers are deliberately absent: this list is applied to every relayed
+// request, and two of the three relay paths send no body at all. See
+// `ProxiedBody`.
+const REQ_HEADERS_TO_FORWARD: [&str; 3] = [
     "accept-language",
-    "content-type",
     "atproto-accept-labelers",
     "x-bsky-topics",
 ];
@@ -385,16 +386,71 @@ fn proxy_request(method: Method, url: Url, headers: HeaderMap) -> Result<Request
     Ok(request.header(USER_AGENT, APP_USER_AGENT).headers(headers))
 }
 
+/// A body to relay, carried together with the headers that describe it.
+///
+/// They travel as one value so a body cannot be sent alongside headers that
+/// describe some other body. Only a request that carries a body says anything
+/// about one: the paths that send none set no `content-type` at all, as the
+/// reference PDS does.
+pub struct ProxiedBody {
+    bytes: Vec<u8>,
+    content_type: Option<String>,
+    content_encoding: Option<String>,
+}
+
+impl ProxiedBody {
+    /// A body this server serialized itself. It knows what it produced, so it
+    /// says so rather than repeating whatever the caller happened to send.
+    pub fn json(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            content_type: Some("application/json".to_string()),
+            content_encoding: None,
+        }
+    }
+
+    /// The caller's bytes, relayed untouched, so the caller's own description
+    /// of them is still the accurate one.
+    pub fn relayed(
+        bytes: Vec<u8>,
+        content_type: Option<&str>,
+        content_encoding: Option<&str>,
+    ) -> Self {
+        Self {
+            bytes,
+            content_type: content_type.map(str::to_string),
+            content_encoding: content_encoding.map(str::to_string),
+        }
+    }
+}
+
 pub fn format_req_init(
     req: &ProxyRequest,
     url: Url,
-    headers: HeaderMap,
-    body: Option<Vec<u8>>,
+    mut headers: HeaderMap,
+    body: Option<ProxiedBody>,
 ) -> Result<RequestBuilder> {
+    // Keyed on whether there is a body, not on the method: a body that was
+    // built for a request is the thing that decides whether these headers
+    // describe anything. Matching the method as well would silently drop both
+    // the bytes and their headers if a path ever relayed a body on another
+    // verb, which is the failure this type exists to prevent.
+    let bytes = match body {
+        Some(body) => {
+            if let Some(content_type) = &body.content_type {
+                headers.insert(CONTENT_TYPE, HeaderValue::from_str(content_type)?);
+            }
+            if let Some(content_encoding) = &body.content_encoding {
+                headers.insert("content-encoding", HeaderValue::from_str(content_encoding)?);
+            }
+            Some(body.bytes)
+        }
+        _ => None,
+    };
     let request = proxy_request(req.method, url, headers)?;
-    Ok(match (req.method, body) {
-        (Method::Post, Some(body)) => request.body(body),
-        _ => request,
+    Ok(match bytes {
+        Some(bytes) => request.body(bytes),
+        None => request,
     })
 }
 
