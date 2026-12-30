@@ -9346,8 +9346,6 @@ async fn space_write_methods_answer_only_their_declared_properties() {
 /// four reads have no repo gate and answer an empty list or the specific
 /// not-found instead. rsky refuses all seven, as `main` did, and uses the one
 /// name for all of them so the two read gates cannot disagree.
-///
-/// Found by `anarres-llm` reviewing #391.
 #[tokio::test]
 async fn a_space_deleted_before_its_first_write_is_still_refused() {
     let s = setup().await;

@@ -347,8 +347,7 @@ pub const ACTOR_DB_MIGRATIONS: &[Migration] = &[
     // row alone, which looks like a gap now that the reads key on `space_def`
     // alone (`space_is_deleted_in`): a stale `space_repo.deleted = 1` beside
     // a `space_def.deleted = 0` would be ignored, and the space would read as
-    // live. Two reviews have asked about it, so the reasoning is recorded
-    // here. That pairing cannot occur:
+    // live. It is not a gap, because that pairing cannot occur:
     //
     // - `DELETE FROM space_def` appears nowhere in this repo's history, so a
     //   definition row is only ever flagged, never dropped and re-inserted

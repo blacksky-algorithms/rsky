@@ -47,11 +47,12 @@ pub async fn space_get_blob(
     // revealing whether an unreferenced blob exists. A deleted repo is still
     // refused.
     //
-    // `3775f0dd` left this path alone, reasoning the difference was "the
-    // error's name rather than whether the call answers". The name is the
-    // thing a caller reads: Comail's certification uploads an unreferenced
-    // blob and requires 404, or 400 with code `BlobNotFound`, before it will
-    // accept that the host withholds it. `RepoNotFound` fails that check.
+    // The name is the thing a caller reads, so a difference in name alone
+    // is still a difference that matters: Comail's certification uploads an
+    // unreferenced blob and requires 404, or 400 with code `BlobNotFound`,
+    // before it will accept that the host withholds it. `RepoNotFound` fails
+    // that check. (`3775f0dd` left this path alone on the opposite reading,
+    // that the name mattered less than whether the call answered.)
     reader
         .space
         .readable_repo_state(&space_id.uri())
