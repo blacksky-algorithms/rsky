@@ -129,8 +129,11 @@ pub async fn index(
     config: &State<FeedGenConfig>,
     _token: Result<AccessToken, AccessTokenError>,
 ) -> Result<
-    Json<crate::models::AlgoResponse>,
-    status::Custom<Json<crate::models::InternalErrorMessageResponse>>,
+    Result<
+        Json<crate::models::AlgoResponse>,
+        status::Custom<Json<crate::models::InternalErrorMessageResponse>>,
+    >,
+    status::BadRequest<Json<crate::models::ValidationErrorMessageResponse>>,
 > {
     let mut is_banned = false;
     let feed = feed.unwrap_or("".into());
@@ -194,15 +197,8 @@ pub async fn index(
             {
                 Ok(response) => Ok(Json(response)),
                 Err(error) => {
-                    eprintln!("Internal Error: {error}");
-                    let internal_error = crate::models::InternalErrorMessageResponse {
-                        code: Some(crate::models::InternalErrorCode::InternalError),
-                        message: Some(error.to_string()),
-                    };
-                    Err(status::Custom(
-                        Status::InternalServerError,
-                        Json(internal_error),
-                    ))
+                    eprintln!("Bad Request: {error}");
+                    return Err(status::BadRequest(Json(error)));
                 }
             }
         }
@@ -218,15 +214,8 @@ pub async fn index(
             {
                 Ok(response) => Ok(Json(response)),
                 Err(error) => {
-                    eprintln!("Internal Error: {error}");
-                    let internal_error = crate::models::InternalErrorMessageResponse {
-                        code: Some(crate::models::InternalErrorCode::InternalError),
-                        message: Some(error.to_string()),
-                    };
-                    Err(status::Custom(
-                        Status::InternalServerError,
-                        Json(internal_error),
-                    ))
+                    eprintln!("Bad Request: {error}");
+                    return Err(status::BadRequest(Json(error)));
                 }
             }
         }
@@ -242,15 +231,8 @@ pub async fn index(
             {
                 Ok(response) => Ok(Json(response)),
                 Err(error) => {
-                    eprintln!("Internal Error: {error}");
-                    let internal_error = crate::models::InternalErrorMessageResponse {
-                        code: Some(crate::models::InternalErrorCode::InternalError),
-                        message: Some(error.to_string()),
-                    };
-                    Err(status::Custom(
-                        Status::InternalServerError,
-                        Json(internal_error),
-                    ))
+                    eprintln!("Bad Request: {error}");
+                    return Err(status::BadRequest(Json(error)));
                 }
             }
         }
@@ -423,7 +405,7 @@ pub async fn index(
         }
     }
 
-    result
+    Ok(result)
 }
 
 #[rocket::put("/cursor?<service>&<sequence>")]

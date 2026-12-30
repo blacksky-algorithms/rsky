@@ -6,6 +6,7 @@ use crate::{FeedGenConfig, ReadReplicaConn, WriteDbConn};
 use chrono::offset::Utc as UtcOffset;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use diesel::dsl::sql;
+use diesel::pg::Pg;
 use diesel::prelude::*;
 use diesel::sql_query;
 use diesel::sql_types::{Array, Bool, Nullable, Text};
@@ -166,65 +167,65 @@ pub enum TrendingMedia {
     OnlyImage,
 }
 
-#[allow(deprecated)]
-pub async fn get_blacksky_trending(
-    limit: Option<i64>,
-    params_cursor: Option<&str>,
-    connection: ReadReplicaConn,
-    config: &FeedGenConfig,
-    media: Option<TrendingMedia>,
-) -> Result<AlgoResponse, ValidationErrorMessageResponse> {
-    // Get the minimum trending percentile from config (e.g. 0.95)
-    let trending_percentile_min = config.trending_percentile_min;
-    let mut base_time_clause = "CURRENT_TIMESTAMP".to_string();
-    let mut cursor_filter = String::new();
+#[derive(Clone, Debug, PartialEq)]
+struct TrendingCursor {
+    indexed_at: String,
+    cid: String,
+}
 
-    // If a cursor is provided, extract its timestamp and cid parts.
-    // We assume the cursor format is "<timestamp_millis>::<cid>".
-    let params_cursor = params_cursor.map(|s| s.to_string());
-    if let Some(ref cursor_str) = params_cursor {
-        let parts: Vec<&str> = cursor_str.split("::").take(2).collect();
-        if parts.len() == 2 {
-            let timestamp_str = parts[0];
-            let cid_cursor = parts[1];
-            if let Ok(timestamp) = timestamp_str.parse::<i64>() {
-                // Convert milliseconds to a proper timestamp.
-                let nanoseconds = 230 * 1_000_000;
-                let datetime = DateTime::<Utc>::from_utc(
-                    NaiveDateTime::from_timestamp(timestamp / 1000, nanoseconds),
-                    Utc,
-                );
-                // Format the timestamp in a SQL-friendly format.
-                let timestr = datetime.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
-                base_time_clause = format!("'{}'", timestr);
-                // Build the cursor filter clause.
-                cursor_filter = format!(
-                    " AND ((\"indexedAt\" < {base_time_clause}) OR (\"indexedAt\" = {base_time_clause} AND cid < '{cid}'))",
-                    base_time_clause = base_time_clause,
-                    cid = cid_cursor
-                );
-            }
-        } else {
-            return Err(ValidationErrorMessageResponse {
-                code: Some(ErrorCode::ValidationError),
-                message: Some("malformed cursor".into()),
-            });
-        }
+const MAX_CURSOR_MILLIS: i64 = 253_402_300_799_999;
+
+fn malformed_cursor() -> ValidationErrorMessageResponse {
+    ValidationErrorMessageResponse {
+        code: Some(ErrorCode::ValidationError),
+        message: Some("malformed cursor".into()),
     }
+}
 
-    // Compute a random percentile threshold between trending_percentile_min and 1.0.
-    let random_percentile: f64 = rand::thread_rng().gen_range(trending_percentile_min..=1.0);
+fn parse_trending_cursor(
+    cursor: Option<&str>,
+) -> Result<Option<TrendingCursor>, ValidationErrorMessageResponse> {
+    let Some(cursor) = cursor else {
+        return Ok(None);
+    };
+    let (millis, cid) = cursor.split_once("::").ok_or_else(malformed_cursor)?;
+    let millis = millis.parse::<i64>().map_err(|_| malformed_cursor())?;
+    if !(0..=MAX_CURSOR_MILLIS).contains(&millis)
+        || cid.is_empty()
+        || !cid.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return Err(malformed_cursor());
+    }
+    let indexed_at =
+        DateTime::<Utc>::from_timestamp(millis / 1000, 230_000_000).ok_or_else(malformed_cursor)?;
+    Ok(Some(TrendingCursor {
+        indexed_at: indexed_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+        cid: cid.to_string(),
+    }))
+}
 
-    // Build the media join clause.
+fn trending_query(
+    has_cursor: bool,
+    media: Option<&TrendingMedia>,
+    percentile: f64,
+    limit: i64,
+) -> String {
+    let (base_time_clause, cursor_filter) = if has_cursor {
+        (
+            "$1",
+            "AND ((\"indexedAt\" < $1::timestamp) OR (\"indexedAt\" = $1::timestamp AND cid < $2))",
+        )
+    } else {
+        ("CURRENT_TIMESTAMP", "")
+    };
     let media_join = match media {
         Some(TrendingMedia::OnlyImage) => "JOIN image i ON p.uri = i.\"postUri\"",
         Some(TrendingMedia::OnlyVideo) => "JOIN video v ON p.uri = v.\"postUri\"",
         None => "",
     };
 
-    // Construct the final SQL query string.
     // We add an extra CTE "filtered_posts" that discards rows where like_count is <= 1.
-    let query_str = format!(
+    format!(
         "WITH recent_likes AS (
         SELECT l.\"subjectUri\", COUNT(*) AS like_count
         FROM public.like l
@@ -266,43 +267,65 @@ pub async fn get_blacksky_trending(
            text, lang, author, \"externalUri\", \"externalTitle\", \"externalDescription\", 
            \"externalThumb\", \"quoteCid\", \"quoteUri\", \"createdAt\", labels
     FROM ranked_posts
-    WHERE percentile_rank >= {random_percentile:.4}
+    WHERE percentile_rank >= {percentile:.4}
       {cursor_filter}
     ORDER BY \"indexedAt\" DESC, cid DESC
-    LIMIT {limit_val};",
-        media_join = media_join,
-        base_time_clause = base_time_clause,
-        random_percentile = random_percentile,
-        cursor_filter = cursor_filter,
-        limit_val = limit.unwrap_or(30)
+    LIMIT {limit};"
+    )
+}
+
+fn load_trending(
+    conn: &mut PgConnection,
+    query: String,
+    cursor: Option<TrendingCursor>,
+) -> AlgoResponse {
+    let query = sql_query(query).into_boxed::<Pg>();
+    let query = match cursor {
+        Some(cursor) => query
+            .bind::<Text, _>(cursor.indexed_at)
+            .bind::<Text, _>(cursor.cid),
+        None => query,
+    };
+    let results = query
+        .load::<Post>(conn)
+        .expect("Error loading post records");
+
+    let cursor = results.last().map(|last_post| {
+        format!(
+            "{}::{}",
+            last_post.indexed_at.timestamp_millis(),
+            last_post.cid
+        )
+    });
+    let feed = results
+        .into_iter()
+        .map(|post| PostResult { post: post.uri })
+        .collect();
+
+    AlgoResponse { cursor, feed }
+}
+
+pub async fn get_blacksky_trending(
+    limit: Option<i64>,
+    params_cursor: Option<&str>,
+    connection: ReadReplicaConn,
+    config: &FeedGenConfig,
+    media: Option<TrendingMedia>,
+) -> Result<AlgoResponse, ValidationErrorMessageResponse> {
+    let cursor = parse_trending_cursor(params_cursor)?;
+
+    // Compute a random percentile threshold between trending_percentile_min and 1.0.
+    let random_percentile: f64 = rand::thread_rng().gen_range(config.trending_percentile_min..=1.0);
+    let query = trending_query(
+        cursor.is_some(),
+        media.as_ref(),
+        random_percentile,
+        limit.unwrap_or(30),
     );
 
-    let result = connection
-        .run(move |conn| {
-            let results = sql_query(query_str)
-                .load::<Post>(conn)
-                .expect("Error loading post records");
-
-            let mut post_results = Vec::new();
-            let mut new_cursor: Option<String> = None;
-
-            if let Some(last_post) = results.last() {
-                let timestamp_millis = last_post.indexed_at.timestamp_millis();
-                new_cursor = Some(format!("{}::{}", timestamp_millis, last_post.cid));
-            }
-
-            for post in results {
-                post_results.push(PostResult { post: post.uri });
-            }
-
-            Ok(AlgoResponse {
-                cursor: new_cursor,
-                feed: post_results,
-            })
-        })
-        .await;
-
-    result
+    Ok(connection
+        .run(move |conn| load_trending(conn, query, cursor))
+        .await)
 }
 
 // Global cache using Moka. Keys are strings (derived from query parameters) and
@@ -1262,7 +1285,7 @@ pub async fn get_cursor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes::{index, BLACKSKY};
+    use crate::routes::{index, BLACKSKY, BLACKSKY_PHOTOS, BLACKSKY_TREND, BLACKSKY_VIDEOS};
     use crate::{ReadReplicaConn1, ReadReplicaConn2};
     use rocket::figment::map;
     use rocket::figment::value::{Map, Value};
@@ -1709,5 +1732,246 @@ mod tests {
         let _ = unban_from_tv(&test_did1);
         let _ = unban_from_tv(&test_did2);
         let _ = unban_from_tv(&test_did3);
+    }
+
+    const TREND_MEMBERS: [&str; 2] = ["did:plc:trendcursor1", "did:plc:trendcursor2"];
+    const TREND_NEW: (&str, &str) = (
+        "at://did:plc:trendcursor1/app.bsky.feed.post/new",
+        "bafytrendcursornew",
+    );
+    const TREND_OLD: (&str, &str) = (
+        "at://did:plc:trendcursor1/app.bsky.feed.post/old",
+        "bafytrendcursorold",
+    );
+    const UNEXPECTED_URI: &str = "at://did:plc:unexpected/app.bsky.feed.post/unexpected";
+
+    fn quoted_cursor_cid() -> String {
+        format!(
+            "x')) UNION SELECT '{UNEXPECTED_URI}','unexpectedcid',NULL,NULL,now(),NULL,NULL,NULL,\
+             NULL,'did:plc:unexpected',NULL,NULL,NULL,NULL,NULL,NULL,now(),CAST(ARRAY[] AS text[]) --"
+        )
+    }
+
+    fn clear_trending_fixture(conn: &mut PgConnection) {
+        for statement in [
+            "DELETE FROM public.like WHERE author LIKE 'did:plc:trendcursor%'",
+            "DELETE FROM post WHERE author LIKE 'did:plc:trendcursor%'",
+            "DELETE FROM membership WHERE did LIKE 'did:plc:trendcursor%'",
+        ] {
+            sql_query(statement).execute(conn).unwrap();
+        }
+    }
+
+    fn seed_trending_fixture(conn: &mut PgConnection) -> DateTime<Utc> {
+        use chrono::{Duration as ChronoDuration, Timelike};
+        use diesel::sql_types::Timestamptz;
+
+        clear_trending_fixture(conn);
+        let new_indexed_at =
+            Utc::now().with_nanosecond(500_000_000).unwrap() - ChronoDuration::minutes(10);
+        let old_indexed_at = new_indexed_at - ChronoDuration::minutes(60);
+        let liked_at = new_indexed_at - ChronoDuration::minutes(90);
+
+        for did in TREND_MEMBERS {
+            sql_query(
+                "INSERT INTO membership (did, included, excluded, list) \
+                 VALUES ($1, true, false, 'blacksky')",
+            )
+            .bind::<Text, _>(did)
+            .execute(conn)
+            .unwrap();
+        }
+        for ((uri, cid), indexed_at) in [(TREND_NEW, new_indexed_at), (TREND_OLD, old_indexed_at)] {
+            sql_query(
+                "INSERT INTO post (uri, cid, \"indexedAt\", author, \"createdAt\", labels) \
+                 VALUES ($1, $2, $3, $4, $3, '{}')",
+            )
+            .bind::<Text, _>(uri)
+            .bind::<Text, _>(cid)
+            .bind::<Timestamptz, _>(indexed_at)
+            .bind::<Text, _>(TREND_MEMBERS[0])
+            .execute(conn)
+            .unwrap();
+            for did in TREND_MEMBERS {
+                sql_query(
+                    "INSERT INTO public.like \
+                     (uri, cid, author, \"subjectCid\", \"subjectUri\", \"createdAt\", \"indexedAt\") \
+                     VALUES ($1, $2, $3, $4, $5, $6, $6)",
+                )
+                .bind::<Text, _>(format!("at://{did}/app.bsky.feed.like/{cid}"))
+                .bind::<Text, _>(format!("{cid}{}", did.len()))
+                .bind::<Text, _>(did)
+                .bind::<Text, _>(cid)
+                .bind::<Text, _>(uri)
+                .bind::<Timestamptz, _>(liked_at)
+                .execute(conn)
+                .unwrap();
+            }
+        }
+        new_indexed_at
+    }
+
+    fn feed_position(response: &AlgoResponse, uri: &str) -> Option<usize> {
+        response.feed.iter().position(|item| item.post == uri)
+    }
+
+    #[test]
+    fn test_trending_cursor_absent() {
+        assert_eq!(parse_trending_cursor(None), Ok(None));
+    }
+
+    #[test]
+    fn test_trending_cursor_valid() {
+        assert_eq!(
+            parse_trending_cursor(Some("1798626322987::bafyreib2rxk3rh6kzwq")),
+            Ok(Some(TrendingCursor {
+                indexed_at: "2026-12-30 10:25:22.230".to_string(),
+                cid: "bafyreib2rxk3rh6kzwq".to_string(),
+            }))
+        );
+    }
+
+    #[test]
+    fn test_trending_cursor_rejects_malformed_input() {
+        let quoted = format!("1798626322000::{}", quoted_cursor_cid());
+        for cursor in [
+            "1798626322000",
+            "notanumber::bafyreib2rxk3rh6kzwq",
+            "-1::bafyreib2rxk3rh6kzwq",
+            "253402300800000::bafyreib2rxk3rh6kzwq",
+            "1798626322000::",
+            "1798626322000::x'",
+            "1798626322000::bafyreib2rxk3rh6kzwq::extra",
+            quoted.as_str(),
+        ] {
+            assert_eq!(
+                parse_trending_cursor(Some(cursor)),
+                Err(malformed_cursor()),
+                "{cursor}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_trending_query_without_cursor() {
+        let query = trending_query(false, None, 0.95, 7);
+        assert!(query.contains("CURRENT_TIMESTAMP"));
+        assert!(!query.contains('$'));
+        assert!(!query.contains("JOIN image"));
+        assert!(!query.contains("JOIN video"));
+        assert!(query.contains("percentile_rank >= 0.9500"));
+        assert!(query.contains("LIMIT 7;"));
+    }
+
+    #[test]
+    fn test_trending_query_with_cursor_uses_placeholders() {
+        let query = trending_query(true, Some(&TrendingMedia::OnlyImage), 0.5, 30);
+        assert!(!query.contains("CURRENT_TIMESTAMP"));
+        assert!(query.contains("\"indexedAt\" = $1::timestamp AND cid < $2"));
+        assert!(query.contains("JOIN image"));
+        assert!(
+            trending_query(true, Some(&TrendingMedia::OnlyVideo), 0.5, 30).contains("JOIN video")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_trending_pages_with_a_bound_cursor() {
+        let mut conn = establish_connection().unwrap();
+        let new_indexed_at = seed_trending_fixture(&mut conn);
+
+        let first = load_trending(&mut conn, trending_query(false, None, 0.0, 100), None);
+        let new_position = feed_position(&first, TREND_NEW.0).unwrap();
+        let old_position = feed_position(&first, TREND_OLD.0).unwrap();
+        assert!(new_position < old_position);
+        assert!(first.cursor.is_some());
+
+        let cursor = parse_trending_cursor(Some(&format!(
+            "{}::{}",
+            new_indexed_at.timestamp_millis(),
+            TREND_NEW.1
+        )))
+        .unwrap();
+        let second = load_trending(&mut conn, trending_query(true, None, 0.0, 100), cursor);
+        assert_eq!(feed_position(&second, TREND_NEW.0), None);
+        assert!(feed_position(&second, TREND_OLD.0).is_some());
+
+        clear_trending_fixture(&mut conn);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_trending_binds_the_cursor_cid() {
+        let mut conn = establish_connection().unwrap();
+        let new_indexed_at = seed_trending_fixture(&mut conn);
+
+        let cursor = TrendingCursor {
+            indexed_at: (new_indexed_at + chrono::Duration::minutes(5))
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string(),
+            cid: quoted_cursor_cid(),
+        };
+        let response = load_trending(
+            &mut conn,
+            trending_query(true, None, 0.0, 100),
+            Some(cursor),
+        );
+        assert_eq!(feed_position(&response, UNEXPECTED_URI), None);
+        assert!(feed_position(&response, TREND_NEW.0).is_some());
+        assert!(feed_position(&response, TREND_OLD.0).is_some());
+
+        clear_trending_fixture(&mut conn);
+    }
+
+    #[rocket::async_test]
+    #[serial_test::serial]
+    async fn test_trending_route_rejects_a_malformed_cursor() {
+        let database_url = env::var("DATABASE_URL").unwrap();
+        async_with_vars(
+            vec![
+                ("READ_REPLICA_URL_1", Some(database_url.clone())),
+                ("READ_REPLICA_URL_2", Some(database_url)),
+            ],
+            async {
+                let config = FeedGenConfig {
+                    show_sponsored_post: false,
+                    sponsored_post_uri: String::new(),
+                    pinned_post_uri: String::new(),
+                    sponsored_post_probability: 0.0,
+                    trending_percentile_min: 0.0,
+                };
+                let client = Client::tracked(before(config))
+                    .await
+                    .expect("valid rocket instance");
+                let bad_cursor = format!("1798626322000::{}", quoted_cursor_cid());
+
+                for feed in [BLACKSKY_TREND, BLACKSKY_VIDEOS, BLACKSKY_PHOTOS] {
+                    let rejected = client
+                        .get(format!(
+                            "/xrpc/app.bsky.feed.getFeedSkeleton?feed={}&cursor={}",
+                            feed,
+                            rocket::http::RawStr::new(&bad_cursor).percent_encode()
+                        ))
+                        .dispatch()
+                        .await;
+                    assert_eq!(rejected.status(), Status::BadRequest);
+                    let body = rejected.into_string().await.unwrap();
+                    assert!(body.contains("malformed cursor"), "{body}");
+                    assert!(!body.contains(UNEXPECTED_URI));
+                }
+
+                let valid = client
+                    .get(format!(
+                        "/xrpc/app.bsky.feed.getFeedSkeleton?feed={}&cursor=1798626322000::bafyreib2rxk3rh6kzwq",
+                        BLACKSKY_TREND
+                    ))
+                    .dispatch()
+                    .await;
+                assert_eq!(valid.status(), Status::Ok);
+                let body = valid.into_json::<AlgoResponse>().await.unwrap();
+                assert_eq!(feed_position(&body, UNEXPECTED_URI), None);
+            },
+        )
+        .await;
     }
 }
