@@ -480,12 +480,13 @@ struct CredentialRevoked;
 /// explicitly; anything else is an invalid token.
 ///
 /// A deleted space is named by `deleted_name`, which the guard type supplies
-/// rather than this function deducing it. `SpaceDeleted` is declared by
-/// `authorizeSpaceSync` and `notifySpaceDeleted` alone, and neither uses this
-/// guard, so no route behind it may answer that name -- and no one substitute
-/// is declared by all of them. Each guard type stands for one set of routes
-/// with one declared name, so choosing the guard chooses the name, and a
-/// route added later cannot be left off a list it never had to be on.
+/// rather than this function deducing it. `authorizeSpaceSync` is the only
+/// space lexicon that declares `SpaceDeleted`, and it does not use this guard
+/// (`notifySpaceDeleted` declares no errors at all), so no route behind this
+/// guard may answer that name -- and no one substitute is declared by all of
+/// them. Each guard type stands for one set of routes with one name they all
+/// declare, so choosing the guard chooses the name, and a route added later
+/// cannot be left off a list it never had to be on.
 fn credential_refusal(error: anyhow::Error, deleted_name: &'static str) -> (Status, ApiError) {
     tracing::debug!(%error, "space credential rejected");
     if error.is::<CredentialRevoked>() {
@@ -524,8 +525,10 @@ impl<'r> FromRequest<'r> for SpaceCredentialAuth {
         match verify_space_credential_token(req, &token).await {
             Ok(auth) => Outcome::Success(auth),
             Err(error) => {
-                // `listWriters`, `listRepos` and `registerNotify` all declare
-                // `SpaceNotFound`; none of them declares `RepoNotFound`.
+                // `SpaceNotFound` is the only name all three routes behind
+                // this guard declare: `listWriters` adds `RepoTakendown` and
+                // `RepoDeactivated`, `registerNotify` adds `RepoNotFound`,
+                // and `listRepos` declares `SpaceNotFound` alone.
                 let (status, error) = credential_refusal(error, "SpaceNotFound");
                 req.local_cache(|| Some(error.clone()));
                 Outcome::Error((status, error))
