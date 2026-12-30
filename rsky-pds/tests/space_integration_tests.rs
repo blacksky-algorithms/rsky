@@ -398,13 +398,16 @@ async fn memberspace_management() {
     let members = body["members"].as_array().unwrap();
     assert_eq!(members.len(), 1, "{body}");
     assert_eq!(members[0]["did"], MEMBER_DID);
-    // The spec-required read/write booleans, plus the metadata clients
-    // render: when added, and at what rev.
+    // The three properties `com.atproto.memberspace.defs#member` declares,
+    // and no others: `memberRev` and `addedAt` are the deprecated
+    // `simplespace` wire's, which declares them, and this route no longer
+    // repeats them. See
+    // `list_members_answers_only_the_properties_its_lexicon_declares`.
     for m in members {
         assert_eq!(m["read"], true);
         assert_eq!(m["write"], true);
-        assert!(!m["memberRev"].as_str().unwrap().is_empty());
-        assert!(!m["addedAt"].as_str().unwrap().is_empty());
+        assert!(m.get("memberRev").is_none(), "{body}");
+        assert!(m.get("addedAt").is_none(), "{body}");
     }
 
     // removeMember empties the list
@@ -9875,5 +9878,132 @@ async fn a_deleted_space_answers_one_name_on_every_route_a_credential_reaches() 
         declared.contains(&name),
         "registerNotify answered `{name}`, which com.atproto.space.registerNotify \
          does not declare. Declared: {declared:?}. Body: {body}"
+    );
+}
+
+/// `com.atproto.memberspace.defs#member` declares exactly `did`, `read` and
+/// `write`. A client that decodes this response strictly against the lexicon
+/// -- which is what the 0016 beta asks of one -- rejects a member object
+/// carrying a property the lexicon does not name, so an undeclared extra is
+/// not a free addition: it is a field every strict reader must be taught
+/// before it can read the list at all.
+///
+/// Read from the vendored lexicon rather than a list written here, so that a
+/// property added to the lexicon is admitted without touching this test.
+#[tokio::test]
+async fn list_members_answers_only_the_properties_its_lexicon_declares() {
+    let s = setup().await;
+    // `addedAt` and `memberRev` are stamped when access is set, so put the
+    // member again: a row that never carried them could pass this vacuously.
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.putMember",
+        &s.author_token,
+        json!({"space": s.space, "did": MEMBER_DID, "read": true, "write": true}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.memberspace.listMembers?space={}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let declared = declared_member_properties();
+    let members = body["members"].as_array().expect("a member list");
+    assert!(
+        !members.is_empty(),
+        "the fixture enrols a member, so an empty list would not test anything: {body}"
+    );
+    for member in members {
+        let undeclared: Vec<&str> = member
+            .as_object()
+            .expect("a member object")
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !declared.iter().any(|declared| declared == name))
+            .collect();
+        assert!(
+            undeclared.is_empty(),
+            "listMembers answered {undeclared:?}, which \
+             com.atproto.memberspace.defs#member does not declare (it declares \
+             {declared:?}): {body}"
+        );
+    }
+}
+
+/// The properties `com.atproto.memberspace.defs#member` declares.
+fn declared_member_properties() -> Vec<String> {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("lexicons")
+        .join("com")
+        .join("atproto")
+        .join("memberspace")
+        .join("defs.json");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("{} is not vendored: {err}", path.display()));
+    let doc: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|err| panic!("{} is not valid JSON: {err}", path.display()));
+    let properties = doc["defs"]["member"]["properties"]
+        .as_object()
+        .unwrap_or_else(|| panic!("{} has no defs#member properties", path.display()));
+    properties.keys().cloned().collect()
+}
+
+/// The deprecated `com.atproto.simplespace.listMembers` is a different wire
+/// from the beta's: it answers `memberRev` and `addedAt` and leaves out
+/// `read`/`write`, and the clients written against it require exactly that.
+/// It has no vendored lexicon to conform to, and keeps its shape while the
+/// beta route is brought in line with the lexicon it does have.
+#[tokio::test]
+async fn the_legacy_simplespace_member_list_keeps_its_own_fields() {
+    let s = setup().await;
+    let (status, body) = post_json(
+        &s.client,
+        "/xrpc/com.atproto.memberspace.putMember",
+        &s.author_token,
+        json!({"space": s.space, "did": MEMBER_DID, "read": true, "write": true}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+
+    let (status, body) = get_json(
+        &s.client,
+        &format!(
+            "/xrpc/com.atproto.simplespace.listMembers?space={}",
+            s.space
+        ),
+        &s.author_token,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let member = body["members"]
+        .as_array()
+        .expect("a member list")
+        .iter()
+        .find(|member| member["did"] == MEMBER_DID)
+        .unwrap_or_else(|| panic!("the enrolled member is listed: {body}"));
+    assert!(
+        member["memberRev"]
+            .as_str()
+            .is_some_and(|rev| !rev.is_empty()),
+        "the legacy list carries a memberRev: {body}"
+    );
+    assert!(
+        member["addedAt"]
+            .as_str()
+            .is_some_and(|stamp| !stamp.is_empty()),
+        "the legacy list carries an addedAt: {body}"
+    );
+    assert!(
+        member.get("read").is_none() && member.get("write").is_none(),
+        "the legacy list leaves out read/write: {body}"
     );
 }
