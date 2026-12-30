@@ -9414,9 +9414,14 @@ async fn a_space_deleted_before_its_first_write_is_still_refused() {
 ///
 /// Both halves now answer the declared `RepoNotFound`.
 ///
-/// Reads authenticated with a *space credential* are a separate path and
-/// still answer `SpaceDeleted` from the request guard
-/// (`rsky-pds/src/space_auth.rs`), which this change does not touch.
+/// Reads authenticated with a *space credential* are refused earlier, by the
+/// request guard in `rsky-pds/src/space_auth.rs`, which asks the authority's
+/// store before any handler runs. It does not answer `SpaceDeleted` either:
+/// the guard type the route asks for names the refusal, so these same read
+/// methods answer the declared `RepoNotFound` over a credential too. The
+/// sweep `sweep_read_refusals_against_their_lexicons` drives both paths, and
+/// `a_deleted_space_answers_one_name_on_every_route_a_credential_reaches`
+/// pins one route per guard type.
 #[tokio::test]
 async fn a_space_deleted_after_a_write_reads_as_not_found() {
     let s = setup().await;

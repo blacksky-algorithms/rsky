@@ -788,9 +788,16 @@ impl SpaceStore {
     /// §Space deletion); whether new ones may still be written is not settled
     /// here, and this is `main`'s behaviour, not this branch's.
     ///
-    /// A caller holding a space credential is no exception: the credential
-    /// guard checks the credential and nothing else, so a credential read
-    /// reaches the same gates and takes the same names as a session read.
+    /// A caller holding a space credential is refused earlier and elsewhere.
+    /// `verify_space_credential_token` asks the **authority's** store whether
+    /// the space is deleted, before any handler runs -- it has to be the
+    /// authority's, because a member's own store holds no `space_def` row for
+    /// a space it does not anchor, which is exactly what keeps the member's
+    /// own reads working after the delete. So a credential read never reaches
+    /// the gates below, and the name it gets is chosen by the guard type the
+    /// route asks for, not by this store: `RepoNotFound` for `SpaceReadAuth`
+    /// and `SpaceExportAuth`, `SpaceNotFound` for `SpaceCredentialAuth` and
+    /// `SpaceMetaAuth`. Each is a name that route's own lexicon declares.
     ///
     /// Together, because `deleteSpace` answers a retry from the tombstone
     /// alone. Were the two separate, a delete that stopped between them would
@@ -2058,8 +2065,14 @@ fn space_is_deleted_in(conn: &Connection, space_uri: &str) -> Result<bool> {
 ///
 /// The write path keeps `SpaceDeleted`, raised by `require_not_deleted` --
 /// `apply_writes_tx` reaches it only through that call, having lost its own
-/// check on the repo row. The request guard in `space_auth.rs` answers the
-/// same name to a caller holding a space credential, before any handler runs.
+/// check on the repo row.
+///
+/// The request guard in `space_auth.rs` refuses a credential read before any
+/// handler runs, so it never arrives here. It does not answer `SpaceDeleted`
+/// either: the guard type the route asks for names the refusal, so the caller
+/// gets `RepoNotFound` from `SpaceReadAuth` and `SpaceExportAuth`, and
+/// `SpaceNotFound` from `SpaceCredentialAuth` and `SpaceMetaAuth` -- in each
+/// case a name that route's lexicon declares.
 fn readable_repo_state_in(conn: &Connection, space_uri: &str) -> Result<Option<SpaceRepoState>> {
     if space_is_deleted_in(conn, space_uri)? {
         return Err(SpaceStoreError::RepoNotFound(space_uri.to_string()).into());
