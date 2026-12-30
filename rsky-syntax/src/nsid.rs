@@ -32,6 +32,20 @@ lazy_static! {
 #[error("InvalidNsidError: {0}")]
 pub struct InvalidNsidError(String);
 
+fn check_name_segment(label: &str) -> Result<(), InvalidNsidError> {
+    if !label.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return Err(InvalidNsidError(
+            "NSID name must start with a letter".into(),
+        ));
+    }
+    if !label.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(InvalidNsidError(
+            "NSID name must only contain letters and digits (no hyphens)".into(),
+        ));
+    }
+    Ok(())
+}
+
 // Human readable constraints on NSID:
 // - a valid domain in reversed notation
 // - followed by an additional period-separated name, which is alphanumeric and starts with a letter
@@ -81,20 +95,7 @@ pub fn ensure_valid_nsid<S: Into<String>>(nsid: S) -> Result<(), InvalidNsidErro
             }
         } else {
             // Validate the final name segment according to updated spec
-
-            // Check if the name starts with a letter
-            if !label.starts_with(|c: char| c.is_ascii_alphabetic()) {
-                return Err(InvalidNsidError(
-                    "NSID name must start with a letter".into(),
-                ));
-            }
-
-            // Check if the name contains only alphanumeric characters (no hyphens)
-            if !label.chars().all(|c| c.is_ascii_alphanumeric()) {
-                return Err(InvalidNsidError(
-                    "NSID name must only contain letters and digits (no hyphens)".into(),
-                ));
-            }
+            check_name_segment(label)?;
         }
     }
 
@@ -128,6 +129,7 @@ impl Nsid {
     }
 
     pub fn create(authority: &str, name: &str) -> Result<Self, InvalidNsidError> {
+        check_name_segment(name)?;
         let mut segments: Vec<String> = authority.split('.').rev().map(String::from).collect();
         segments.push(name.to_string());
         let nsid = segments.join(".");
