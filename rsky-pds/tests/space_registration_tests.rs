@@ -254,6 +254,25 @@ async fn create_post(client: &Client, token: &str, rkey: &str) -> Value {
     response.into_json().await.unwrap()
 }
 
+/// The repo's current revision.
+///
+/// `createRecord` answers the `uri` and `cid` its lexicon declares and nothing
+/// more, so a test that needs the rev a write produced reads it from
+/// `getLatestCommit`, whose lexicon does declare a commit.
+async fn head_rev(client: &Client, token: &str) -> String {
+    let response = client
+        .get(format!(
+            "/xrpc/com.atproto.space.getLatestCommit?space={}&repo={DID}",
+            space()
+        ))
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let body: Value = response.into_json().await.unwrap();
+    body["commit"]["rev"].as_str().unwrap().to_string()
+}
+
 /// The confirmRegistration calls the syncer received.
 async fn confirmations(server: &MockServer) -> Vec<Value> {
     server
@@ -349,7 +368,8 @@ async fn registered_syncers_are_told_of_updates_and_of_their_lapse() {
     assert_eq!(status, Status::Ok, "{body}");
 
     // A write: a repoWrite.
-    let first = create_post(&client, &token, "3kfirst").await;
+    create_post(&client, &token, "3kfirst").await;
+    let first_rev = head_rev(&client, &token).await;
     let updates = space_updates(&server, 1).await;
     assert_eq!(updates.len(), 1, "{updates:?}");
     let update = &updates[0];
@@ -360,7 +380,7 @@ async fn registered_syncers_are_told_of_updates_and_of_their_lapse() {
         "com.atproto.space.defs#repoWrite"
     );
     assert_eq!(update["update"]["repo"], DID);
-    assert_eq!(update["update"]["repoRev"], first["commit"]["rev"]);
+    assert_eq!(update["update"]["repoRev"], first_rev);
     let space_rev = update["update"]["spaceRev"].as_str().unwrap().to_string();
     assert!(rsky_syntax::tid::is_valid_tid(&space_rev), "{update}");
 
@@ -964,11 +984,11 @@ async fn a_syncer_that_registers_again_is_told_of_the_next_update() {
 
     status.store(200, Ordering::SeqCst);
     register().await;
-    let told = create_post(&client, &token, "3ktold").await;
-    let rev = &told["commit"]["rev"];
+    create_post(&client, &token, "3ktold").await;
+    let rev = head_rev(&client, &token).await;
     notices_sent(&client).await;
-    assert_eq!(&last_request(beta).await["update"]["repoRev"], rev);
-    assert_eq!(&last_request(alpha).await["repoRev"], rev);
+    assert_eq!(last_request(beta).await["update"]["repoRev"], rev);
+    assert_eq!(last_request(alpha).await["repoRev"], rev);
 }
 
 async fn last_request(server: &MockServer) -> Value {

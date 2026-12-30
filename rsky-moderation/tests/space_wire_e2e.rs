@@ -138,16 +138,21 @@ async fn provision_memberspace(
         bail!("com.atproto.space.createSpace failed: {body}");
     }
     let create_space_body: Value = create_space_resp.json().await?;
-    let space_alpha_uri = create_space_body["uri"]
-        .as_str()
-        .ok_or_else(|| anyhow!("missing uri in createSpace response: {create_space_body}"))?
-        .to_owned();
     let space_beta_ref = create_space_body["space"]
         .as_str()
         .ok_or_else(|| anyhow!("missing space in createSpace response: {create_space_body}"))?
         .to_owned();
     let space_ref =
         SpaceRef::parse(&space_beta_ref).map_err(|e| anyhow!("invalid space ref: {e}"))?;
+    // `createSpace` answers `space` alone, the one output field its lexicon
+    // declares. It used to send an undeclared `uri` beside it -- the alpha
+    // spelling of the same space -- and this helper read that and bailed
+    // without it. Derive it from the ref the server did send, which carries
+    // the skey the server assigned (this call sends none, so it is a TID).
+    let space_alpha_uri = format!(
+        "at://{}/space/{}/{}",
+        space_ref.space_did, space_ref.space_type, space_ref.skey
+    );
 
     for member_did in members {
         let put_resp = http

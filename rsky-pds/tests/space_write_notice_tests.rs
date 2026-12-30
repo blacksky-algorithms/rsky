@@ -92,10 +92,11 @@ fn space(authority: &str, skey: &str) -> String {
     format!("at://{authority}/space/{SPACE_TYPE}/{skey}")
 }
 
-/// Write a record to the writer's repo in `space`. Answers the repo's new
-/// revision.
-async fn write(client: &Client, token: &str, space: &str, rkey: &str) -> String {
-    let written = post(
+/// Write a record to the writer's repo in `space`, without reading the repo
+/// back. For a space whose authority cannot be resolved, where the write
+/// lands but `getLatestCommit` cannot answer.
+async fn write_only(client: &Client, token: &str, space: &str, rkey: &str) {
+    post(
         client,
         "com.atproto.space.createRecord",
         token,
@@ -103,7 +104,25 @@ async fn write(client: &Client, token: &str, space: &str, rkey: &str) -> String 
                "rkey": rkey, "record": {"text": rkey}}),
     )
     .await;
-    written["commit"]["rev"].as_str().unwrap().to_string()
+}
+
+/// Write a record to the writer's repo in `space`. Answers the repo's new
+/// revision.
+async fn write(client: &Client, token: &str, space: &str, rkey: &str) -> String {
+    write_only(client, token, space, rkey).await;
+    // `createRecord` answers the `uri` and `cid` its lexicon declares and
+    // nothing more, so the revision the write produced is read from
+    // `getLatestCommit`, whose lexicon does declare a commit.
+    let response = client
+        .get(format!(
+            "/xrpc/com.atproto.space.getLatestCommit?space={space}&repo={WRITER}"
+        ))
+        .header(Header::new("Authorization", format!("Bearer {token}")))
+        .dispatch()
+        .await;
+    assert_eq!(response.status(), Status::Ok);
+    let head: Value = response.into_json().await.unwrap();
+    head["commit"]["rev"].as_str().unwrap().to_string()
 }
 
 /// Answers as the test last had it answer, and remembers what it was sent.
@@ -364,7 +383,7 @@ async fn a_notice_waits_for_a_host_to_be_named() {
     set_pds_endpoint(&authority, "");
     let latest = write(&client, &token, &space(&authority, "main"), "3knohost").await;
     let unreadable = space("did:web:localhost%3A1", "main");
-    write(&client, &token, &unreadable, "3knodoc").await;
+    write_only(&client, &token, &unreadable, "3knodoc").await;
     attempts_made(&client).await;
     assert_eq!(waiting(&client).await, 2);
 
@@ -567,7 +586,13 @@ impl App {
             }}),
         )
         .await;
-        (token, created["uri"].as_str().unwrap().to_string())
+        assert!(created["space"].is_string(), "{created}");
+        // The alpha form, which this host still reads, built rather than read
+        // back: createSpace answers only the beta `space`.
+        (
+            token,
+            format!("at://{authority}/space/{SPACE_TYPE}/managed"),
+        )
     }
 }
 
@@ -679,7 +704,8 @@ async fn open_space(client: &Client, authority: &str) -> (String, String) {
         }}),
     )
     .await;
-    (token, created["uri"].as_str().unwrap().to_string())
+    assert!(created["space"].is_string(), "{created}");
+    (token, format!("at://{authority}/space/{SPACE_TYPE}/open"))
 }
 
 /// An authority that moved to another host leaves its store here, deactivated.

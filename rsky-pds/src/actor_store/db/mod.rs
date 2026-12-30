@@ -341,6 +341,28 @@ pub const ACTOR_DB_MIGRATIONS: &[Migration] = &[
     // blob, to tell whether anything still uses it. Used tokens are dropped
     // by their expiry. Before 1.16, deleting a space also marked its members'
     // repos here deleted; those stay theirs to read.
+    //
+    // The `UPDATE` clears only rows whose space the store does not define --
+    // members' repos. It deliberately leaves an *authority's* `space_repo`
+    // row alone, which looks like a gap now that the reads key on `space_def`
+    // alone (`space_is_deleted_in`): a stale `space_repo.deleted = 1` beside
+    // a `space_def.deleted = 0` would be ignored, and the space would read as
+    // live. It is not a gap, because that pairing cannot occur:
+    //
+    // - `DELETE FROM space_def` appears nowhere in this repo's history, so a
+    //   definition row is only ever flagged, never dropped and re-inserted
+    //   with a fresh `deleted = 0`.
+    // - Recreating a deleted space was impossible before 1.16. The
+    //   `create_space_def` of the day answered `SpaceDeleted` to it, so
+    //   `space_def.deleted` had no path from 1 back to 0 at all. Recreate
+    //   arrived later, with `empty_deleted_space`.
+    // - That recreate clears both flags. Its `space_repo` clear is guarded by
+    //   `repo_state_in(..).is_some()`, and `repo_state_in` does not filter on
+    //   `deleted`, so a deleted repo row is always found and always cleared.
+    //
+    // So a store that predates 1.16 carries the two flags in step for its own
+    // spaces, and the members' rows above are the only legacy shape left to
+    // repair.
     Migration {
         name: "010",
         sql: "\

@@ -40,12 +40,6 @@ pub struct RepoRef {
     pub hash: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommitMeta {
-    pub rev: String,
-    pub hash: String,
-}
-
 /// A space commit as the 2026-10-22 spaces alpha defines it: unsigned, and
 /// vouched for per request by the `Atproto-Space-Mac` response header rather
 /// than by a signature. [`SignedCommit`] is the earlier shape, which rsky's
@@ -148,8 +142,10 @@ pub struct GetSpaceParams {
     pub space: String,
 }
 
-/// `getSpace`'s output. Build it with [`GetSpaceOutput::new`], which keeps
-/// `space` and `uri` equal.
+/// `getSpace`'s output. [`GetSpaceOutput::new`] answers what the lexicon
+/// declares and nothing else; the alpha's extra fields are added explicitly,
+/// per caller, with [`GetSpaceOutput::with_alpha_uri`] and
+/// [`GetSpaceOutput::with_legacy_config`].
 #[allow(deprecated)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetSpaceOutput {
@@ -162,13 +158,23 @@ pub struct GetSpaceOutput {
     /// it to `space`, on the spaces branches before they reached `main`.
     /// Clients written against the earlier lexicon require `uri` and reject an
     /// answer without it -- among them `atproto-space-client` up to at least
-    /// `be466e5a`, which Bulleted uses. Sending both lets those clients and
-    /// current ones read the same answer; current clients ignore `uri`, as the
-    /// Lexicon spec asks of fields a schema does not define.
+    /// `be466e5a`, which Bulleted uses.
     ///
-    /// Remove it once the clients that matter accept `space`. `default` lets
-    /// rsky read an answer from a host that sends only `space`.
-    #[serde(default)]
+    /// It is not sent to everyone. The Lexicon spec asks clients to ignore
+    /// fields a schema does not define, but a strict one does not: Comail
+    /// decodes this body with unknown fields disallowed. So the answer is
+    /// chosen per caller, below.
+    ///
+    /// Answered only to a caller that asked in the alpha's own spelling,
+    /// `at://{did}/space/{type}/{skey}` -- which is what those clients send,
+    /// since it is the only spelling their lexicon had. A caller that asks in
+    /// the beta's `at:space/{did}/{type}/{skey}` is a beta client and gets the
+    /// beta's answer, because a strict one refuses two space fields: Comail's
+    /// `MatchesResponseSpace` reads a pair as a host it cannot place. Set with
+    /// [`GetSpaceOutput::with_alpha_uri`].
+    ///
+    /// `default` lets rsky read an answer from a host that sends only `space`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub uri: String,
     pub policy: Policy,
     /// `policy` translated to the `com.atproto.simplespace.defs#config` object
@@ -178,7 +184,8 @@ pub struct GetSpaceOutput {
     /// simplespace API read the space's configuration back from `config`;
     /// among them Acorn, which on a `SpaceExists` from
     /// `simplespace.createSpace` compares `config` against what it asked for.
-    /// Current clients ignore it. Absent unless set with
+    /// Answered on the same condition as `uri`: to a caller that asked in the
+    /// alpha's spelling, which is what Acorn sends. Absent unless set with
     /// [`GetSpaceOutput::with_legacy_config`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<crate::com::atproto::simplespace::TypedConfig>,
@@ -186,15 +193,21 @@ pub struct GetSpaceOutput {
 
 #[allow(deprecated)]
 impl GetSpaceOutput {
-    /// An answer for `space`, with the backwards-compatible `uri` set to the
-    /// same URI.
+    /// The answer the lexicon declares: `space` and `policy`, nothing else.
     pub fn new(space: String, policy: Policy) -> Self {
         Self {
-            uri: space.clone(),
+            uri: String::new(),
             space,
             policy,
             config: None,
         }
+    }
+
+    /// Also answer the space under the alpha's name for it, `uri`. For a
+    /// caller that asked in the alpha's spelling; see [`GetSpaceOutput::uri`].
+    pub fn with_alpha_uri(mut self) -> Self {
+        self.uri = self.space.clone();
+        self
     }
 
     /// Also answer the policy as a legacy simplespace `config`.
@@ -224,10 +237,6 @@ pub struct CreateSpaceInput {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateSpaceOutput {
-    /// The space in the alpha form, `at://{did}/space/{type}/{skey}`. A beta
-    /// host leaves it out.
-    #[serde(default)]
-    pub uri: String,
     /// The space in the 0016 beta form, `at:space/{did}/{type}/{skey}`
     /// (the reference lexicon's only output field).
     pub space: String,
@@ -503,8 +512,6 @@ pub struct CreateRecordInput {
 pub struct CreateRecordOutput {
     pub uri: String,
     pub cid: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub commit: Option<CommitMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -525,8 +532,6 @@ pub struct PutRecordInput {
 pub struct PutRecordOutput {
     pub uri: String,
     pub cid: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub commit: Option<CommitMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -541,10 +546,7 @@ pub struct DeleteRecordInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeleteRecordOutput {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub commit: Option<CommitMeta>,
-}
+pub struct DeleteRecordOutput {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApplyWritesInput {
@@ -589,8 +591,6 @@ impl ApplyWritesOp {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApplyWritesOutput {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub commit: Option<CommitMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub results: Option<Vec<ApplyWritesResult>>,
 }
@@ -1040,10 +1040,15 @@ mod tests {
             public_read: Some(true),
             ..Default::default()
         });
-        // `uri` repeats `space` for clients written against the earlier
-        // lexicon, which named the field `uri`.
+        // `new` is the shape the lexicon declares: `space` and `policy`.
         roundtrip(
             &GetSpaceOutput::new(SPACE.to_string(), policy.clone()),
+            r#"{"space":"at://did:plc:auth/space/com.example.forum/self","policy":{"$type":"com.atproto.memberspace.policy","publicRead":true}}"#,
+        );
+        // `with_alpha_uri` repeats `space` under the name the earlier lexicon
+        // gave it, for a caller that asked in the alpha's spelling.
+        roundtrip(
+            &GetSpaceOutput::new(SPACE.to_string(), policy.clone()).with_alpha_uri(),
             r#"{"space":"at://did:plc:auth/space/com.example.forum/self","uri":"at://did:plc:auth/space/com.example.forum/self","policy":{"$type":"com.atproto.memberspace.policy","publicRead":true}}"#,
         );
         // An answer with only `space`, as the current lexicon defines it, still
@@ -1069,11 +1074,13 @@ mod tests {
         // The simplespace `config` rides beside `policy`, tagged with its
         // `$type`, for clients that read the space back from `config`.
         roundtrip(
-            &GetSpaceOutput::new(SPACE.to_string(), policy).with_legacy_config(Config {
-                policy: Some("managing-app".to_string()),
-                app_access: Some(AppAccess::Open(AppAccessOpen {})),
-                managing_app: Some("did:web:feeds.example#bsky_fg".to_string()),
-            }),
+            &GetSpaceOutput::new(SPACE.to_string(), policy)
+                .with_alpha_uri()
+                .with_legacy_config(Config {
+                    policy: Some("managing-app".to_string()),
+                    app_access: Some(AppAccess::Open(AppAccessOpen {})),
+                    managing_app: Some("did:web:feeds.example#bsky_fg".to_string()),
+                }),
             r#"{"space":"at://did:plc:auth/space/com.example.forum/self","uri":"at://did:plc:auth/space/com.example.forum/self","policy":{"$type":"com.atproto.managedspace.policy","managingApp":"did:web:feeds.example#bsky_fg"},"config":{"$type":"com.atproto.simplespace.defs#config","policy":"managing-app","appAccess":{"$type":"com.atproto.simplespace.defs#appAccessOpen"},"managingApp":"did:web:feeds.example#bsky_fg"}}"#,
         );
     }
@@ -1323,12 +1330,8 @@ mod tests {
             &CreateRecordOutput {
                 uri: format!("{SPACE}/did:plc:writer/com.example.post/3jzfcijpj2z2b"),
                 cid: "bafyreianew".to_string(),
-                commit: Some(CommitMeta {
-                    rev: "3jzfcijpj2z2c".to_string(),
-                    hash: "ab12".to_string(),
-                }),
             },
-            r#"{"uri":"at://did:plc:auth/space/com.example.forum/self/did:plc:writer/com.example.post/3jzfcijpj2z2b","cid":"bafyreianew","commit":{"rev":"3jzfcijpj2z2c","hash":"ab12"}}"#,
+            r#"{"uri":"at://did:plc:auth/space/com.example.forum/self/did:plc:writer/com.example.post/3jzfcijpj2z2b","cid":"bafyreianew"}"#,
         );
     }
 
@@ -1350,7 +1353,6 @@ mod tests {
             &PutRecordOutput {
                 uri: format!("{SPACE}/did:plc:writer/com.example.post/3jzfcijpj2z2b"),
                 cid: "bafyreianew".to_string(),
-                commit: None,
             },
             r#"{"uri":"at://did:plc:auth/space/com.example.forum/self/did:plc:writer/com.example.post/3jzfcijpj2z2b","cid":"bafyreianew"}"#,
         );
@@ -1368,15 +1370,7 @@ mod tests {
             },
             r#"{"space":"at://did:plc:auth/space/com.example.forum/self","repo":"did:plc:writer","collection":"com.example.post","rkey":"3jzfcijpj2z2b"}"#,
         );
-        roundtrip(
-            &DeleteRecordOutput {
-                commit: Some(CommitMeta {
-                    rev: "3jzfcijpj2z2c".to_string(),
-                    hash: "ab12".to_string(),
-                }),
-            },
-            r#"{"commit":{"rev":"3jzfcijpj2z2c","hash":"ab12"}}"#,
-        );
+        roundtrip(&DeleteRecordOutput {}, r#"{}"#);
     }
 
     #[test]
@@ -1427,12 +1421,10 @@ mod tests {
         .unwrap();
         let kinds: Vec<Option<&str>> = typed.writes.iter().map(ApplyWritesOp::kind).collect();
         assert_eq!(kinds, [Some("create"), Some("delete"), None]);
+        // `results`, and nothing else: the lexicon declares no `commit`, and
+        // the type no longer carries one to write by accident.
         roundtrip(
             &ApplyWritesOutput {
-                commit: Some(CommitMeta {
-                    rev: "3jzfcijpj2z2c".to_string(),
-                    hash: "ab12".to_string(),
-                }),
                 results: Some(vec![
                     ApplyWritesResult::Create(CreateResult {
                         uri: "u1".to_string(),
@@ -1445,7 +1437,7 @@ mod tests {
                     ApplyWritesResult::Delete(DeleteResult {}),
                 ]),
             },
-            r#"{"commit":{"rev":"3jzfcijpj2z2c","hash":"ab12"},"results":[{"$type":"com.atproto.space.applyWrites#createResult","uri":"u1","cid":"c1"},{"$type":"com.atproto.space.applyWrites#updateResult","uri":"u2","cid":"c2"},{"$type":"com.atproto.space.applyWrites#deleteResult"}]}"#,
+            r#"{"results":[{"$type":"com.atproto.space.applyWrites#createResult","uri":"u1","cid":"c1"},{"$type":"com.atproto.space.applyWrites#updateResult","uri":"u2","cid":"c2"},{"$type":"com.atproto.space.applyWrites#deleteResult"}]}"#,
         );
     }
 
@@ -1711,5 +1703,21 @@ mod tests {
         assert_eq!(info.space, space);
         let created: CreateSpaceOutput = serde_json::from_value(body).unwrap();
         assert_eq!(created.space, space);
+    }
+
+    /// We are a beta host, so we write what the lexicon declares and nothing
+    /// else: an answer carrying both `space` and the alpha `uri` reads as a
+    /// host a strict client cannot place. The type no longer carries `uri` at
+    /// all, so no handler can write one by accident; serde drops it from an
+    /// alpha host's answer, which is what reading one has always relied on.
+    #[test]
+    fn create_space_answers_only_the_declared_space() {
+        let created = CreateSpaceOutput {
+            space: "at:space/did:plc:auth/com.example.forum/main".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_string(&created).unwrap(),
+            r#"{"space":"at:space/did:plc:auth/com.example.forum/main"}"#
+        );
     }
 }

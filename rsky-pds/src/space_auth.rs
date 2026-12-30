@@ -432,6 +432,15 @@ async fn verify_space_credential_token(
     // was issued before (0016 beta, §Space deletion): members' records become
     // "unreadable to everyone but the member's own account". A lookup that
     // fails refuses, as for revocations.
+    //
+    // This check has to live here, and it has to read the **authority's**
+    // store. A member's own store carries no `space_def` row, so it does not
+    // know the space is gone -- which is precisely what keeps the member's
+    // own reads working after the deletion. Move this to the handler gates
+    // and a credential minted before the delete goes on reading the member's
+    // records; make the member's own store answer it and the member loses the
+    // access the beta grants them. The two stores disagreeing is the design,
+    // not a defect.
     let blobstore_factory = req
         .guard::<&State<crate::actor_store::blobstore::BlobstoreFactory>>()
         .await
@@ -467,11 +476,18 @@ async fn verify_space_credential_token(
 #[error("space credential has been revoked")]
 struct CredentialRevoked;
 
-/// How a refused space credential is answered. A deleted space says so
-/// explicitly, since a syncer keeps its copy after any other refusal (0016
-/// beta, §Space deletion), and so does a revoked credential; anything else is
-/// an invalid token.
-fn credential_refusal(error: anyhow::Error) -> (Status, ApiError) {
+/// How a refused space credential is answered. A revoked credential says so
+/// explicitly; anything else is an invalid token.
+///
+/// A deleted space is named by `deleted_name`, which the guard type supplies
+/// rather than this function deducing it. `authorizeSpaceSync` is the only
+/// space lexicon that declares `SpaceDeleted`, and it does not use this guard
+/// (`notifySpaceDeleted` declares no errors at all), so no route behind this
+/// guard may answer that name -- and no one substitute is declared by all of
+/// them. Each guard type stands for one set of routes with one name they all
+/// declare, so choosing the guard chooses the name, and a route added later
+/// cannot be left off a list it never had to be on.
+fn credential_refusal(error: anyhow::Error, deleted_name: &'static str) -> (Status, ApiError) {
     tracing::debug!(%error, "space credential rejected");
     if error.is::<CredentialRevoked>() {
         let name = "CredentialRevoked".to_string();
@@ -483,7 +499,7 @@ fn credential_refusal(error: anyhow::Error) -> (Status, ApiError) {
     match error.downcast_ref() {
         Some(crate::actor_store::space::SpaceStoreError::SpaceDeleted(_)) => (
             Status::BadRequest,
-            ApiError::BadRequest("SpaceDeleted".to_string(), error.to_string()),
+            ApiError::BadRequest(deleted_name.to_string(), error.to_string()),
         ),
         _ => (
             Status::Unauthorized,
@@ -509,7 +525,11 @@ impl<'r> FromRequest<'r> for SpaceCredentialAuth {
         match verify_space_credential_token(req, &token).await {
             Ok(auth) => Outcome::Success(auth),
             Err(error) => {
-                let (status, error) = credential_refusal(error);
+                // `SpaceNotFound` is the only name all three routes behind
+                // this guard declare: `listWriters` adds `RepoTakendown` and
+                // `RepoDeactivated`, `registerNotify` adds `RepoNotFound`,
+                // and `listRepos` declares `SpaceNotFound` alone.
+                let (status, error) = credential_refusal(error, "SpaceNotFound");
                 req.local_cache(|| Some(error.clone()));
                 Outcome::Error((status, error))
             }
@@ -567,7 +587,11 @@ impl<'r> FromRequest<'r> for SpaceReadAuth {
     type Error = ApiError;
 
     async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        SpaceReadAuth::from_request_admitting(req, &[]).await
+        // The repo reads -- `getLatestCommit`, `getRepoState`, `listRepoOps`,
+        // `listRecords`, `getRecord`. Each declares `RepoNotFound`, which is
+        // what their own read gate answers a session, so one condition keeps
+        // one name whichever way the caller came in.
+        SpaceReadAuth::from_request_admitting(req, &[], "RepoNotFound").await
     }
 }
 
@@ -585,9 +609,26 @@ impl<'r> FromRequest<'r> for SpaceExportAuth {
     type Error = ApiError;
 
     async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        SpaceReadAuth::from_request_admitting(req, &[AuthScope::Takendown])
+        SpaceReadAuth::from_request_admitting(req, &[AuthScope::Takendown], "RepoNotFound")
             .await
             .map(SpaceExportAuth)
+    }
+}
+
+/// [`SpaceReadAuth`] for `getSpace`, the one route behind that guard whose
+/// lexicon declares `SpaceNotFound` and not `RepoNotFound`. It reads a
+/// space's own definition rather than a repo in it, so there is no repo for a
+/// `RepoNotFound` to be about.
+pub struct SpaceMetaAuth(pub SpaceReadAuth);
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for SpaceMetaAuth {
+    type Error = ApiError;
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        SpaceReadAuth::from_request_admitting(req, &[], "SpaceNotFound")
+            .await
+            .map(SpaceMetaAuth)
     }
 }
 
@@ -596,6 +637,7 @@ impl SpaceReadAuth {
     async fn from_request_admitting(
         req: &Request<'_>,
         additional: &[AuthScope],
+        deleted_name: &'static str,
     ) -> Outcome<Self, ApiError> {
         // Basic admin auth carries no bearer, DPoP or credential token, so it
         // is recognised before the hunt below, which would otherwise refuse
@@ -618,7 +660,7 @@ impl SpaceReadAuth {
             return match verify_space_credential_token(req, &token).await {
                 Ok(auth) => Outcome::Success(SpaceReadAuth::Credential(auth)),
                 Err(error) => {
-                    let (status, error) = credential_refusal(error);
+                    let (status, error) = credential_refusal(error, deleted_name);
                     req.local_cache(|| Some(error.clone()));
                     Outcome::Error((status, error))
                 }

@@ -116,7 +116,18 @@ async fn compacted_history_over_the_wire() {
             .dispatch()
             .await;
         assert_eq!(response.status(), Status::Ok);
-        let body: Value = response.into_json().await.unwrap();
+        // `createRecord` answers the `uri` and `cid` its lexicon declares and
+        // nothing more, so the rev each write produced is read from
+        // `getLatestCommit`, whose lexicon does declare a commit.
+        let head = client
+            .get(format!(
+                "/xrpc/com.atproto.space.getLatestCommit?space={space}&repo={DID}"
+            ))
+            .header(auth.clone())
+            .dispatch()
+            .await;
+        assert_eq!(head.status(), Status::Ok);
+        let body: Value = head.into_json().await.unwrap();
         revs.push(body["commit"]["rev"].as_str().unwrap().to_string());
     }
 

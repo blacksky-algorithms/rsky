@@ -19,17 +19,24 @@ pub struct Policy {
 }
 
 /// A member-list entry: required `read` and `write` booleans, which
-/// `putMember` replaces together. `memberRev`/`addedAt` are rsky extensions
-/// carried as optional extra properties.
+/// `putMember` replaces together.
+///
+/// These three are everything `com.atproto.memberspace.defs#member` declares,
+/// and the type carries nothing else. `listMembers` once answered a
+/// `memberRev` and an `addedAt` as well -- rsky extensions no lexicon named --
+/// which a client decoding strictly against the lexicon had to be taught
+/// before it could read the list at all. The store still keeps both values,
+/// and the deprecated `com.atproto.simplespace.listMembers` still answers
+/// them, from [`crate::com::atproto::simplespace::Member`], which is the wire
+/// that declares them.
+///
+/// An input carrying either name is still accepted and ignored, as before:
+/// serde drops properties a struct does not name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub did: String,
     pub read: bool,
     pub write: bool,
-    #[serde(rename = "memberRev", skip_serializing_if = "Option::is_none")]
-    pub member_rev: Option<String>,
-    #[serde(rename = "addedAt", skip_serializing_if = "Option::is_none")]
-    pub added_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,8 +53,7 @@ pub struct RemoveMemberInput {
     pub did: String,
 }
 
-/// `putMembers` (0016 beta): add members or change their access in one
-/// call. Each entry's `memberRev`/`addedAt` are ignored.
+/// `putMembers` (0016 beta): add members or change their access in one call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PutMembersInput {
     pub space: String,
@@ -124,10 +130,8 @@ mod tests {
                 did: "did:plc:member".to_string(),
                 read: true,
                 write: false,
-                member_rev: Some("3jzfcijpj2z2a".to_string()),
-                added_at: Some("2026-01-01T00:00:00.000Z".to_string()),
             },
-            r#"{"did":"did:plc:member","read":true,"write":false,"memberRev":"3jzfcijpj2z2a","addedAt":"2026-01-01T00:00:00.000Z"}"#,
+            r#"{"did":"did:plc:member","read":true,"write":false}"#,
         );
     }
 
@@ -168,8 +172,6 @@ mod tests {
                     did: "did:plc:member".to_string(),
                     read: true,
                     write: true,
-                    member_rev: None,
-                    added_at: None,
                 }],
             },
             r#"{"cursor":"c1","members":[{"did":"did:plc:member","read":true,"write":true}]}"#,

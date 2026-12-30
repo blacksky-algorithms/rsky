@@ -2,6 +2,7 @@ use crate::actor_store::blobstore::BlobstoreFactory;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::simplespace::adapters::{config_to_policy, new_create_error_to_old};
 use crate::apis::com::atproto::space::create_space::space_create_space;
+use crate::apis::com::atproto::space::internal_error;
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
 use crate::write_notices::WriteNotices;
@@ -10,6 +11,7 @@ use rocket::State;
 #[allow(deprecated)]
 use rsky_lexicon::com::atproto::simplespace::{CreateSpaceInput, CreateSpaceOutput};
 use rsky_lexicon::com::atproto::space as new_space;
+use rsky_space::space_id::SpaceId;
 
 /// DEPRECATED: Create a space using old simplespace API.
 ///
@@ -66,8 +68,16 @@ pub async fn simplespace_create_space(
     .await
     .map_err(new_create_error_to_old)?;
 
+    // The successor answers only the beta `space`, the one property its
+    // lexicon declares. This legacy method's own lexicon declares `uri`, the
+    // alpha form, and clients of it read that, so convert rather than carry
+    // the successor's field across. The skey may have been minted by the
+    // successor, so it is read back from the answer and not from the input.
+    let created = result.into_inner().space;
+    let uri = SpaceId::parse(&created)
+        .map_err(internal_error("created space is not a space uri"))?
+        .uri();
+
     // Return response
-    Ok(Json(CreateSpaceOutput {
-        uri: result.into_inner().uri,
-    }))
+    Ok(Json(CreateSpaceOutput { uri }))
 }

@@ -1,6 +1,6 @@
 //! Translation utilities between old simplespace config format and new policy format.
 
-use crate::actor_store::space::SpacePolicy;
+use crate::actor_store::space::{MemberRow, SpacePolicy};
 use crate::apis::ApiError;
 #[allow(deprecated)]
 use rsky_lexicon::com::atproto::simplespace;
@@ -153,28 +153,25 @@ pub fn old_member_to_new(did: String) -> memberspace::Member {
         did,
         read: true,
         write: true,
-        member_rev: None,
-        added_at: None,
     }
 }
 
-/// Translate new member to old member format.
+/// Build the old member shape from a stored row.
 ///
-/// The new memberspace::Member includes both new fields (read/write) and
-/// legacy fields (member_rev/added_at). Old clients expect only the legacy fields.
-///
-/// IMPORTANT: The new Member type already includes member_rev and added_at as
-/// optional fields (rsky extensions). The database stores these values, so they
-/// will be populated when queried.
+/// The old wire is `did`, `memberRev` and `addedAt`; the clients written
+/// against it require those and do not know `read`/`write`. It takes the row
+/// rather than a [`memberspace::Member`] because that type carries only the
+/// three properties `com.atproto.memberspace.defs#member` declares, and
+/// `memberRev`/`addedAt` are not among them -- they are this wire's, and the
+/// store is where both still live.
 ///
 /// Information preserved: did, member_rev, added_at
 /// Information discarded: read, write
-pub fn new_member_to_old(member: &memberspace::Member) -> simplespace::Member {
+pub fn member_row_to_old(row: &MemberRow) -> simplespace::Member {
     simplespace::Member {
-        did: member.did.clone(),
-        // Preserve legacy fields - these are already populated from database
-        member_rev: member.member_rev.clone().unwrap_or_default(),
-        added_at: member.added_at.clone().unwrap_or_default(),
+        did: row.did.clone(),
+        member_rev: row.member_rev.clone(),
+        added_at: row.added_at.clone(),
     }
 }
 
@@ -532,34 +529,36 @@ mod tests {
     }
 
     #[test]
-    fn test_new_member_to_old() {
-        let new_member = memberspace::Member {
+    fn test_member_row_to_old() {
+        let row = MemberRow {
             did: "did:plc:example".to_string(),
             read: true,
             write: true,
-            member_rev: Some("rev123".to_string()),
-            added_at: Some("2026-01-01T00:00:00Z".to_string()),
+            member_rev: "rev123".to_string(),
+            added_at: "2026-01-01T00:00:00Z".to_string(),
         };
 
-        let old_member = new_member_to_old(&new_member);
+        let old_member = member_row_to_old(&row);
         assert_eq!(old_member.did, "did:plc:example");
         assert_eq!(old_member.member_rev, "rev123");
         assert_eq!(old_member.added_at, "2026-01-01T00:00:00Z");
     }
 
     #[test]
-    fn test_new_member_to_old_with_empty_fields() {
-        let new_member = memberspace::Member {
+    fn test_member_row_to_old_with_empty_fields() {
+        // A row seeded before either field was stamped carries empty strings,
+        // which the old wire sends as the empty strings it always sent.
+        let row = MemberRow {
             did: "did:plc:example".to_string(),
             read: false,
             write: true,
-            member_rev: None,
-            added_at: None,
+            member_rev: String::new(),
+            added_at: String::new(),
         };
 
-        let old_member = new_member_to_old(&new_member);
+        let old_member = member_row_to_old(&row);
         assert_eq!(old_member.did, "did:plc:example");
-        assert_eq!(old_member.member_rev, ""); // Empty string for None
-        assert_eq!(old_member.added_at, ""); // Empty string for None
+        assert_eq!(old_member.member_rev, "");
+        assert_eq!(old_member.added_at, "");
     }
 }

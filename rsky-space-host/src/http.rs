@@ -280,12 +280,19 @@ async fn get_space(
 ) -> Result<Json<GetSpaceOutput>, ApiError> {
     require_space_credential(&state, &headers, "GET", "com.atproto.space.getSpace").await?;
     require_this_space(&state, &params.space)?;
-    // `new` also sets `uri`, for clients of the spaces specification before
-    // the field was renamed `space`; see `GetSpaceOutput::uri`.
-    Ok(Json(GetSpaceOutput::new(
-        state.authority.space_uri(),
-        state.authority.space_policy(&state.policy),
-    )))
+    // `uri`, for clients of the spaces specification from before that field
+    // was renamed `space`; see `GetSpaceOutput::uri`. The PDS answers it only
+    // to a caller that asked in the alpha's spelling, which is the tell that
+    // it is such a client. Here there is no choice to make: `require_this_space`
+    // above compares the query against `Authority::space_uri`, which is always
+    // the alpha form, so every caller that gets this far asked that way.
+    Ok(Json(
+        GetSpaceOutput::new(
+            state.authority.space_uri(),
+            state.authority.space_policy(&state.policy),
+        )
+        .with_alpha_uri(),
+    ))
 }
 
 async fn get_space_credential(

@@ -225,7 +225,9 @@ async fn uploads_are_scanned_behind_the_request_and_rejected_blobs_are_taken_dow
     )
     .await;
     assert_eq!(status, Status::Ok, "{body}");
-    let space = body["uri"].as_str().unwrap().to_owned();
+    // `createSpace` answers `space` alone, the one output field its lexicon
+    // declares. It does not send the undeclared `uri` that once sat beside it.
+    let space = body["space"].as_str().unwrap().to_owned();
     let (_, private_clean) = upload(&client, &token, png(b"SPACE")).await;
     let (_, private_match) = upload(&client, &token, png(b"SPACE LATE MATCH")).await;
     for (rkey, blob) in [("3kclean", &private_clean), ("3kmatch", &private_match)] {

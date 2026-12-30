@@ -1,4 +1,5 @@
 use crate::actor_store::blobstore::BlobstoreFactory;
+use crate::actor_store::space::MemberRow;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::memberspace::require_memberspace;
 use crate::apis::com::atproto::space::repo_not_found;
@@ -9,18 +10,20 @@ use rocket::serde::json::Json;
 use rocket::State;
 use rsky_lexicon::com::atproto::memberspace::{ListMembersOutput, Member};
 
-/// List a memberspace's members and their `read`/`write` access. A `read_self`
-/// grant suffices — this is a query, not a management procedure.
-#[tracing::instrument(skip_all)]
-#[rocket::get("/xrpc/com.atproto.memberspace.listMembers?<space>&<limit>&<cursor>")]
-pub async fn memberspace_list_members(
+/// Read a memberspace's member page and the cursor to the next one.
+///
+/// Both `com.atproto.memberspace.listMembers` and the deprecated
+/// `com.atproto.simplespace.listMembers` answer from here. They differ only in
+/// the wire they build from these rows, so the gates and the paging live here
+/// once rather than in each of them.
+pub(crate) async fn member_page(
     space: String,
     limit: Option<i64>,
     cursor: Option<String>,
     auth: AccessSpaceRead,
     actor_store: &State<ActorStore>,
     blobstore_factory: &State<BlobstoreFactory>,
-) -> Result<Json<ListMembersOutput>, ApiError> {
+) -> Result<(Vec<MemberRow>, Option<String>), ApiError> {
     let space_id = parse_space_uri(&space)?;
     let credentials = auth.access.credentials.expect("credentials populated");
     let did = credentials.did.clone().expect("did populated");
@@ -46,21 +49,45 @@ pub async fn memberspace_list_members(
     } else {
         None
     };
+    // The authority is never listed: it reads and writes its own space
+    // without being a member. A row for it is one `createSpace` seeded
+    // before it stopped; skipped after the cursor is taken, so paging is
+    // unchanged.
+    let members = members
+        .into_iter()
+        .filter(|row| row.did != space_id.authority)
+        .collect();
+    Ok((members, cursor))
+}
+
+/// List a memberspace's members and their `read`/`write` access. A `read_self`
+/// grant suffices -- this is a query, not a management procedure.
+///
+/// The answer carries the three properties
+/// `com.atproto.memberspace.defs#member` declares and nothing more. The store
+/// also keeps a `member_rev` and an `added_at` for each row; those belong to
+/// the deprecated `simplespace` wire, which declares them, and are not
+/// repeated here.
+#[tracing::instrument(skip_all)]
+#[rocket::get("/xrpc/com.atproto.memberspace.listMembers?<space>&<limit>&<cursor>")]
+pub async fn memberspace_list_members(
+    space: String,
+    limit: Option<i64>,
+    cursor: Option<String>,
+    auth: AccessSpaceRead,
+    actor_store: &State<ActorStore>,
+    blobstore_factory: &State<BlobstoreFactory>,
+) -> Result<Json<ListMembersOutput>, ApiError> {
+    let (members, cursor) =
+        member_page(space, limit, cursor, auth, actor_store, blobstore_factory).await?;
     Ok(Json(ListMembersOutput {
         cursor,
-        // The authority is never listed: it reads and writes its own space
-        // without being a member. A row for it is one `createSpace` seeded
-        // before it stopped; skipped after the cursor is taken, so paging is
-        // unchanged.
         members: members
             .into_iter()
-            .filter(|row| row.did != space_id.authority)
             .map(|row| Member {
                 did: row.did,
                 read: row.read,
                 write: row.write,
-                member_rev: (!row.member_rev.is_empty()).then_some(row.member_rev),
-                added_at: (!row.added_at.is_empty()).then_some(row.added_at),
             })
             .collect(),
     }))

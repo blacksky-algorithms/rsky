@@ -3,8 +3,7 @@ use crate::actor_store::space::SpaceWrite;
 use crate::actor_store::ActorStore;
 use crate::apis::com::atproto::space::publish::reject_managed_collections;
 use crate::apis::com::atproto::space::{
-    commit_meta, commit_space_writes, open_to_write, parse_space_uri, require_repo_matches_subject,
-    space_error,
+    commit_space_writes, open_to_write, parse_space_uri, require_repo_matches_subject, space_error,
 };
 use crate::apis::ApiError;
 use crate::auth_verifier::AccessSpace;
@@ -63,15 +62,13 @@ pub async fn space_delete_record(
         .map_err(space_error)?;
     // Idempotent, as `com.atproto.repo.deleteRecord` is.
     if record.is_none() && swap_record.is_none() {
-        return Ok(Json(DeleteRecordOutput { commit: None }));
+        return Ok(Json(DeleteRecordOutput {}));
     }
     let write = SpaceWrite::Delete {
         collection,
         rkey,
         swap_cid: swap_record,
     };
-    let commit = commit_space_writes(store, write_notices, &space_id, vec![write]).await?;
-    Ok(Json(DeleteRecordOutput {
-        commit: Some(commit_meta(&commit)),
-    }))
+    commit_space_writes(store, write_notices, &space_id, vec![write]).await?;
+    Ok(Json(DeleteRecordOutput {}))
 }
