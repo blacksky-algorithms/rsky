@@ -13,9 +13,12 @@ pub fn less_than_ago_s(time: DateTime<UtcOffset>, range: i32) -> bool {
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .expect("timestamp in micros since UNIX epoch")
-        .as_secs() as usize;
-    let x = time.timestamp() as usize + range as usize;
-    now < x
+        .as_secs() as i64;
+    // Signed arithmetic with saturation, so degenerate values do not overflow
+    // Latest acceptable timestamp 
+    let boundary = time.timestamp().saturating_add(range as i64);
+    // Is t before the latest acceptable timestamp?
+    now < boundary
 }
 
 /// Parse a datetime string to microseconds since epoch.
