@@ -48,9 +48,9 @@ pub fn ensure_valid_did<S: Into<String>>(did: S) -> Result<(), InvalidDidError> 
     }
 
     let method = parts[1];
-    if !method.chars().all(|c| c.is_ascii_lowercase()) {
+    if method.is_empty() || !method.chars().all(|c| c.is_ascii_lowercase()) {
         return Err(InvalidDidError(
-            "DID method must be lower-case letters".into(),
+            "DID method must be one or more lower-case letters".into(),
         ));
     }
 
