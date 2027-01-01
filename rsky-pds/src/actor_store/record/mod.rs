@@ -242,7 +242,19 @@ impl RecordReader {
     pub async fn list_collections(&mut self) -> Result<Vec<String>> {
         self.db
             .run(|conn| {
-                let mut stmt = conn.prepare("SELECT collection FROM record GROUP BY collection")?;
+                // Walk the distinct collections through record_collection_idx,
+                // one index seek per collection. GROUP BY scanned one index
+                // entry per record, which took tens of seconds on accounts
+                // with hundreds of thousands of records (#387).
+                let mut stmt = conn.prepare(
+                    "WITH RECURSIVE cols(collection) AS (\
+                       SELECT MIN(collection) FROM record \
+                       UNION ALL \
+                       SELECT (SELECT MIN(collection) FROM record WHERE collection > cols.collection) \
+                       FROM cols WHERE collection IS NOT NULL\
+                     ) \
+                     SELECT collection FROM cols WHERE collection IS NOT NULL",
+                )?;
                 let collections = stmt
                     .query_map([], |row| row.get::<_, String>(0))?
                     .collect::<Result<Vec<String>, rusqlite::Error>>()?;
@@ -796,6 +808,35 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn list_collections_returns_each_collection_once_in_order() {
+        let (_dir, mut reader) = test_reader().await;
+        assert!(reader.list_collections().await.unwrap().is_empty());
+
+        for (i, collection) in [
+            "app.bsky.feed.post",
+            "app.bsky.graph.follow",
+            "app.bsky.feed.post",
+            "app.bsky.feed.like",
+            "app.bsky.graph.follow",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let uri = format!("at://did:example:alice/{collection}/3jt5vlkorlk{i:02}");
+            index_with_block(&reader, &uri, post_record("hello"), "rev-1").await;
+        }
+
+        assert_eq!(
+            reader.list_collections().await.unwrap(),
+            [
+                "app.bsky.feed.like",
+                "app.bsky.feed.post",
+                "app.bsky.graph.follow"
+            ]
+        );
     }
 
     #[tokio::test]
